@@ -7562,6 +7562,11 @@ export class MeerkatClient {
     )
       ? MeerkatClient.requireBooleanField(capabilities, "tracked_input_cancel", context)
       : false;
+    // A host that declared nothing leaves the member out, and it stays out
+    // of the reading; a stated one must be a boolean.
+    if (Object.prototype.hasOwnProperty.call(capabilities, "member_work_orders")) {
+      MeerkatClient.requireBooleanField(capabilities, "member_work_orders", context);
+    }
     MeerkatClient.requireStringField(capabilities, "engine_version", context);
     const protocolMin = MeerkatClient.requireNonNegativeIntegerField(
       capabilities,

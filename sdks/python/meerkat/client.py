@@ -8925,6 +8925,14 @@ class MeerkatClient:
                 "tracked_input_cancel",
                 context,
             )
+        # A host that declared nothing leaves the member out.
+        member_work_orders = False
+        if "member_work_orders" in capabilities:
+            member_work_orders = MeerkatClient._require_bool_field(
+                capabilities,
+                "member_work_orders",
+                context,
+            )
         return WireHostCapabilityFlags(
             approval_forwarding=MeerkatClient._require_bool_field(
                 capabilities,
@@ -8960,6 +8968,7 @@ class MeerkatClient:
             protocol_max=protocol_max,
             protocol_min=protocol_min,
             live_endpoint=live_endpoint,
+            member_work_orders=member_work_orders,
             resolvable_providers=resolvable_providers,
             tracked_input_cancel=tracked_input_cancel,
         )

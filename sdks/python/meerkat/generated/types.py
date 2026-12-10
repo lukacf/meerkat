@@ -4808,6 +4808,7 @@ advertising a provider this build's enum lacks must stay representable
     protocol_max: int
     protocol_min: int
     live_endpoint: Optional[str] = None
+    member_work_orders: Optional[bool] = None
     resolvable_providers: Optional[list[str]] = None
     tracked_input_cancel: Optional[bool] = None
 
@@ -6696,6 +6697,7 @@ class BridgeCapabilities:
     hard_cancel_member: Optional[bool] = None
     interrupt_member: Optional[bool] = None
     mcp: Optional[bool] = None
+    member_work_orders: Optional[bool] = None
     memory_store: Optional[bool] = None
     observe_member: Optional[bool] = None
     resolvable_providers: Optional[list[Provider]] = None

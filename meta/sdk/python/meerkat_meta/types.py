@@ -5613,7 +5613,9 @@ class MobHostCapabilities:
     member for; the vocabulary is open, and a name this SDK does not know
     is kept. ``live_endpoint`` is the host's live base URL, and ``None``
     for a host that serves no live channel. ``tracked_input_cancel`` is
-    false for a host that did not state it.
+    false for a host that did not state it. ``member_work_orders`` is true
+    for a host that declared that members placed on it may act on work
+    orders offered to them, and false for a host that did not state it.
     """
 
     protocol_min: int
@@ -5628,6 +5630,7 @@ class MobHostCapabilities:
     tracked_input_cancel: bool = False
     resolvable_providers: tuple[str, ...] = ()
     live_endpoint: str | None = None
+    member_work_orders: bool = False
 
     @classmethod
     def from_dict(cls, data: Any, owner: str = "MobHostCapabilities") -> MobHostCapabilities:
@@ -5656,6 +5659,11 @@ class MobHostCapabilities:
             ),
             resolvable_providers=tuple(providers),
             live_endpoint=_host_optional_text(answer, "live_endpoint", owner),
+            member_work_orders=(
+                _host_flag(answer, "member_work_orders", owner)
+                if "member_work_orders" in answer
+                else False
+            ),
         )
 
 

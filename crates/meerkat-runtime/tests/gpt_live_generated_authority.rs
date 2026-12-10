@@ -8841,7 +8841,9 @@ fn a_turn_held_open_across_an_executor_stop_does_not_refuse_the_next_turn_start(
 }
 
 /// The same start with no stop in between: any start of a fresh turn on a
-/// channel that still records another turn open supersedes the held turn.
+/// channel that still records another turn open supersedes the held turn,
+/// and the transition says so with an effect of its own beside the turn's
+/// start.
 #[test]
 fn a_turn_start_over_a_held_turn_abandons_the_held_turn() {
     let mut authority = opened_authority();
@@ -8849,8 +8851,101 @@ fn a_turn_start_over_a_held_turn_abandons_the_held_turn() {
     observe_user_turn_started(&mut authority, HELD_INTERACTION, HELD_TURN)
         .expect("the first turn starts");
 
-    observe_user_turn_started(&mut authority, NEXT_INTERACTION, NEXT_TURN)
+    let superseding = observe_user_turn_started(&mut authority, NEXT_INTERACTION, NEXT_TURN)
         .expect("a fresh turn starts over the held one");
+    assert_eq!(
+        open_turn_and_interaction(&authority),
+        (
+            Some(NEXT_TURN.to_string()),
+            Some(NEXT_INTERACTION.to_string())
+        )
+    );
+    assert!(
+        authority
+            .state()
+            .live_abandoned_interactions
+            .contains(HELD_INTERACTION)
+    );
+    assert_eq!(
+        superseding.effects(),
+        &[
+            mm::MeerkatMachineEffect::LiveProviderTurnStarted {
+                channel_id: CHANNEL.to_string(),
+                interaction_id: NEXT_INTERACTION.to_string(),
+                provider_turn_ref: NEXT_TURN.to_string(),
+            },
+            mm::MeerkatMachineEffect::LiveHeldProviderTurnAbandoned {
+                channel_id: CHANNEL.to_string(),
+                superseding_interaction_id: NEXT_INTERACTION.to_string(),
+                superseding_provider_turn_ref: NEXT_TURN.to_string(),
+            },
+        ],
+        "the turn's start, then the fact that it took a held turn's place"
+    );
+}
+
+/// A start on a channel with no open turn is what it was: nothing is
+/// abandoned, and the transition emits the turn's start alone.
+#[test]
+fn a_turn_start_on_a_channel_with_no_open_turn_abandons_nothing() {
+    let mut authority = opened_authority();
+    bind_only(&mut authority);
+    let first = observe_user_turn_started(&mut authority, HELD_INTERACTION, HELD_TURN)
+        .expect("the first turn starts");
+    assert!(authority.state().live_abandoned_interactions.is_empty());
+    assert_eq!(
+        first.effects(),
+        &[mm::MeerkatMachineEffect::LiveProviderTurnStarted {
+            channel_id: CHANNEL.to_string(),
+            interaction_id: HELD_INTERACTION.to_string(),
+            provider_turn_ref: HELD_TURN.to_string(),
+        }],
+    );
+    observe_user_turn_finished(&mut authority, HELD_TURN).expect("the first turn ends");
+    let second = observe_user_turn_started(&mut authority, NEXT_INTERACTION, NEXT_TURN)
+        .expect("the second turn starts after the first ended");
+    assert!(
+        authority.state().live_abandoned_interactions.is_empty(),
+        "a turn that follows a finished turn abandons nothing"
+    );
+    assert_eq!(
+        second.effects(),
+        &[mm::MeerkatMachineEffect::LiveProviderTurnStarted {
+            channel_id: CHANNEL.to_string(),
+            interaction_id: NEXT_INTERACTION.to_string(),
+            provider_turn_ref: NEXT_TURN.to_string(),
+        }],
+    );
+}
+
+/// The held turn's interaction was abandoned before the new turn starts (an
+/// abandon removes the channel's active interaction and leaves the turn
+/// recorded as open). The new turn's start is taken all the same.
+#[test]
+fn a_turn_start_over_a_held_turn_whose_interaction_was_abandoned_starts() {
+    let mut authority = opened_authority();
+    bind_only(&mut authority);
+    observe_user_turn_started(&mut authority, HELD_INTERACTION, HELD_TURN)
+        .expect("the first turn starts");
+    apply(
+        &mut authority,
+        mm::MeerkatMachineInput::AbandonLiveInteraction {
+            channel_id: CHANNEL.to_string(),
+            runtime_id: runtime_id(),
+            fence_token: fence(),
+            generation: generation(),
+            interaction_id: HELD_INTERACTION.to_string(),
+        },
+    )
+    .expect("the open turn's interaction is abandoned");
+    assert_eq!(
+        open_turn_and_interaction(&authority),
+        (Some(HELD_TURN.to_string()), None),
+        "premise: the turn stays recorded as open with no active interaction"
+    );
+
+    observe_user_turn_started(&mut authority, NEXT_INTERACTION, NEXT_TURN)
+        .expect("a fresh turn starts over the turn whose interaction was abandoned");
     assert_eq!(
         open_turn_and_interaction(&authority),
         (
@@ -8866,21 +8961,40 @@ fn a_turn_start_over_a_held_turn_abandons_the_held_turn() {
     );
 }
 
-/// A start on a channel with no open turn is what it was: nothing is
-/// abandoned.
+/// An interaction other than the held turn's own, active on the channel
+/// while the turn is still recorded as open, is a state the machine cannot
+/// be in. No transition leads there (every arm that sets a channel's active
+/// interaction either sets it with the turn or requires that no turn is
+/// recorded), and the generated invariant
+/// `live_provider_turn_occupancy_has_exact_interaction` refuses a recovered
+/// state that has it. The new arm's guard on the active interaction restates
+/// that invariant; it is never the only thing that stands between such a
+/// state and a turn start.
 #[test]
-fn a_turn_start_on_a_channel_with_no_open_turn_abandons_nothing() {
-    let mut authority = opened_authority();
-    bind_only(&mut authority);
-    observe_user_turn_started(&mut authority, HELD_INTERACTION, HELD_TURN)
+fn another_interaction_active_over_a_held_turn_is_no_state_of_the_machine() {
+    const OTHER_INTERACTION: &str = "66666666-6666-4666-8666-666666666666";
+    let mut seed = opened_authority();
+    bind_only(&mut seed);
+    observe_user_turn_started(&mut seed, HELD_INTERACTION, HELD_TURN)
         .expect("the first turn starts");
-    assert!(authority.state().live_abandoned_interactions.is_empty());
-    observe_user_turn_finished(&mut authority, HELD_TURN).expect("the first turn ends");
-    observe_user_turn_started(&mut authority, NEXT_INTERACTION, NEXT_TURN)
-        .expect("the second turn starts after the first ended");
+    let mut state = seed.state().clone();
+    state
+        .live_interaction_channel_by_id
+        .insert(OTHER_INTERACTION.to_string(), CHANNEL.to_string());
+    state
+        .live_active_interaction_by_channel
+        .insert(CHANNEL.to_string(), OTHER_INTERACTION.to_string());
+
+    let refusal = mm::MeerkatMachineAuthority::recover_from_state(state)
+        .map(|_| ())
+        .expect_err("a state with another interaction active over a held turn is refused");
     assert!(
-        authority.state().live_abandoned_interactions.is_empty(),
-        "a turn that follows a finished turn abandons nothing"
+        matches!(
+            &refusal,
+            mm::MeerkatMachineTransitionError::RecoveredStateInvariantRejected { invariant, .. }
+                if *invariant == "live_provider_turn_occupancy_has_exact_interaction"
+        ),
+        "{refusal:?}"
     );
 }
 

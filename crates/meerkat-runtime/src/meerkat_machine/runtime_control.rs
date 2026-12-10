@@ -3915,17 +3915,16 @@ mod live_context_mirror_tests {
         (machine, session_id, channel_id)
     }
 
-    /// One user turn observation for the turn `turn_name` on a bound voice
-    /// channel, through the public observation API, under the channel's
-    /// current execution binding: the turn's start, or its end when
-    /// `finished`.
-    async fn observe_held_turn_row_user_turn(
+    /// The provider's observation of the user turn `turn_name` on a bound
+    /// voice channel, under the channel's current execution binding: the
+    /// turn's start, or its end when `finished`.
+    async fn held_turn_row_observation(
         machine: &crate::MeerkatMachine,
         session_id: &SessionId,
         channel_id: &meerkat_live::LiveChannelId,
         turn_name: &str,
         finished: bool,
-    ) -> Result<(), RuntimeDriverError> {
+    ) -> meerkat_live::LiveSidebandObservation {
         let state = machine
             .session_dsl_state(session_id)
             .await
@@ -3951,30 +3950,91 @@ mod live_context_mirror_tests {
             format!("provider-{turn_name}"),
         )
         .expect("turn");
+        let kind = if finished {
+            meerkat_live::LiveSidebandObservationKind::TurnFinished {
+                turn,
+                role: meerkat_live::LiveSidebandTurnRole::User,
+                transcript: "spoken input".into(),
+            }
+        } else {
+            meerkat_live::LiveSidebandObservationKind::TurnStarted {
+                turn,
+                role: meerkat_live::LiveSidebandTurnRole::User,
+            }
+        };
+        meerkat_live::LiveSidebandObservation::new(provider_binding, kind)
+    }
+
+    /// One user turn observation for the turn `turn_name` through the
+    /// public observation API: the turn's start, or its end when `finished`.
+    async fn observe_held_turn_row_user_turn(
+        machine: &crate::MeerkatMachine,
+        session_id: &SessionId,
+        channel_id: &meerkat_live::LiveChannelId,
+        turn_name: &str,
+        finished: bool,
+    ) -> Result<(), RuntimeDriverError> {
+        let observation =
+            held_turn_row_observation(machine, session_id, channel_id, turn_name, finished).await;
         if finished {
             machine
-                .observe_live_provider_turn_finished(&meerkat_live::LiveSidebandObservation::new(
-                    provider_binding,
-                    meerkat_live::LiveSidebandObservationKind::TurnFinished {
-                        turn,
-                        role: meerkat_live::LiveSidebandTurnRole::User,
-                        transcript: "spoken input".into(),
-                    },
-                ))
+                .observe_live_provider_turn_finished(&observation)
                 .await
                 .map(|_| ())
         } else {
             machine
-                .observe_live_provider_turn_started(&meerkat_live::LiveSidebandObservation::new(
-                    provider_binding,
-                    meerkat_live::LiveSidebandObservationKind::TurnStarted {
-                        turn,
-                        role: meerkat_live::LiveSidebandTurnRole::User,
-                    },
-                ))
+                .observe_live_provider_turn_started(&observation)
                 .await
                 .map(|_| ())
         }
+    }
+
+    /// The authority a turn start returns says whether the start took the
+    /// place of a turn the channel still recorded as open. A holder of a
+    /// record of the channel's open turn (the delegation coordinator)
+    /// replaces its record on that fact alone.
+    #[tokio::test]
+    async fn a_turn_start_over_a_held_turn_says_so_on_its_authority() {
+        let (machine, session_id, channel_id) = bound_experimental_live_machine(0).await;
+        let first =
+            held_turn_row_observation(&machine, &session_id, &channel_id, "first-turn", false)
+                .await;
+        let first = machine
+            .observe_live_provider_turn_started(&first)
+            .await
+            .expect("the first turn starts");
+        assert!(
+            !first.superseded_held_turn(),
+            "a start on a channel with no open turn supersedes nothing"
+        );
+
+        let second =
+            held_turn_row_observation(&machine, &session_id, &channel_id, "second-turn", false)
+                .await;
+        let second = machine
+            .observe_live_provider_turn_started(&second)
+            .await
+            .expect("the second turn starts while the first is still recorded as open");
+        assert!(
+            second.superseded_held_turn(),
+            "the start that took the place of a held turn says so"
+        );
+        assert_ne!(second.interaction_id(), first.interaction_id());
+
+        observe_held_turn_row_user_turn(&machine, &session_id, &channel_id, "second-turn", true)
+            .await
+            .expect("the second turn ends");
+        let third =
+            held_turn_row_observation(&machine, &session_id, &channel_id, "third-turn", false)
+                .await;
+        let third = machine
+            .observe_live_provider_turn_started(&third)
+            .await
+            .expect("the third turn starts after the second ended");
+        assert!(
+            !third.superseded_held_turn(),
+            "a start after a finished turn supersedes nothing"
+        );
     }
 
     /// A user turn is open on a bound voice channel when the runtime's
@@ -10684,6 +10744,21 @@ impl MeerkatMachine {
                     && effect_turn == &provider_turn_ref
             )
         }) {
+            // The start took the place of a turn the channel still recorded
+            // as open: the machine abandoned that turn's interaction in the
+            // same transition and says so with an effect of its own.
+            let superseded_held_turn = effects.as_slice().iter().any(|effect| {
+                matches!(
+                    effect,
+                    crate::meerkat_machine::dsl::MeerkatMachineEffect::LiveHeldProviderTurnAbandoned {
+                        channel_id: effect_channel,
+                        superseding_interaction_id: effect_interaction,
+                        superseding_provider_turn_ref: effect_turn,
+                    } if effect_channel == &channel
+                        && effect_interaction == &interaction_id.to_string()
+                        && effect_turn == &provider_turn_ref
+                )
+            });
             // A started user turn starts the conversation: quiet history held
             // for it (guard `quiet_history_waits_for_the_conversation`) may
             // now be replayed, during this turn.
@@ -10692,6 +10767,7 @@ impl MeerkatMachine {
                 binding: runtime_binding,
                 interaction_id,
                 provider_turn_ref,
+                superseded_held_turn,
             })
         } else {
             Err(RuntimeDriverError::Internal(

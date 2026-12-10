@@ -4973,5 +4973,63 @@ async fn a_user_turn_held_open_across_an_executor_stop_does_not_hold_the_channel
         Some(meerkat_runtime::live_execution::LiveDelegationScheduleState::Created),
         "the delegation joined to the later turn is admitted"
     );
-    fx.handle.shutdown().await.expect("shutdown");
+    // The channel is still bound: the fixture's close retires it (and settles
+    // the admitted delegation nothing claimed) before the mob shuts down.
+    fx.close().await;
+}
+
+/// The coordinator replaces its record of the channel's open turn only when
+/// the machine says the start took a held turn's place. A record the machine
+/// knows nothing of (here: the turn's end reached the machine, never the
+/// coordinator) is not replaced on a start the machine did not mark, and the
+/// start keeps its refusal.
+#[tokio::test]
+async fn a_turn_start_the_machine_did_not_mark_keeps_the_duplicate_refusal() {
+    let fx = fixture(false).await;
+    let turn = |name: &str| {
+        LiveSidebandTurnRef::__from_provider_observation(
+            fx.binding.channel_id(),
+            format!("{name}-turn"),
+            format!("{name}-provider-turn"),
+        )
+        .expect("turn")
+    };
+    let started = |turn: LiveSidebandTurnRef| {
+        LiveSidebandObservation::new(
+            fx.provider_binding.clone(),
+            LiveSidebandObservationKind::TurnStarted {
+                turn,
+                role: meerkat_live::LiveSidebandTurnRole::User,
+            },
+        )
+    };
+    fx.coordinator
+        .observe_turn_started(&started(turn("first")))
+        .await
+        .expect("the first turn starts");
+    // The end reaches the machine and not the coordinator.
+    fx.runtime
+        .observe_live_provider_turn_finished(&LiveSidebandObservation::new(
+            fx.provider_binding.clone(),
+            LiveSidebandObservationKind::TurnFinished {
+                turn: turn("first"),
+                role: meerkat_live::LiveSidebandTurnRole::User,
+                transcript: "spoken input".to_string(),
+            },
+        ))
+        .await
+        .expect("the machine takes the first turn's end");
+
+    let refusal = fx
+        .coordinator
+        .observe_turn_started(&started(turn("second")))
+        .await
+        .expect_err("a start the machine did not mark does not replace the coordinator's record");
+    assert_eq!(
+        refusal,
+        "provider turn start duplicated an active local turn projection"
+    );
+    // The channel is still bound: the fixture's close retires it before the
+    // mob shuts down.
+    fx.close().await;
 }

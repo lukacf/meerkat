@@ -1300,6 +1300,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `AgentCompletionCarryOutstandingClassified`(outstanding: Bool)
 - `InputAcknowledgeResolved`(input_id: String, disposition: InputAcknowledgeDisposition)
 - `CompletionNoticeOwedClassified`(owed: Bool)
+- `LiveHeldProviderTurnAbandoned`(channel_id: String, superseding_interaction_id: String, superseding_provider_turn_ref: String)
 
 ## Helpers
 - `agent_completion_told_reach`(applied: u64, carried: u64) -> `u64`
@@ -18502,6 +18503,54 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `interaction_unique`
   - `channel_has_no_active_provider_turn`
 - Emits: `LiveProviderTurnStarted`
+- To: `Running`
+
+### `ObserveLiveProviderTurnStartedOverHeldTurnIdle`
+- From: `Idle`
+- On: `ObserveLiveProviderTurnStarted`(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)
+- Guards:
+  - `identities_present`
+  - `runtime_binding_matches`
+  - `fence_binding_matches`
+  - `generation_binding_matches`
+  - `interaction_unique`
+  - `channel_holds_a_provider_turn`
+  - `held_turn_has_an_interaction`
+  - `no_other_interaction_is_active`
+  - `held_interaction_has_no_live_worker`
+- Emits: `LiveProviderTurnStarted`, `LiveHeldProviderTurnAbandoned`
+- To: `Idle`
+
+### `ObserveLiveProviderTurnStartedOverHeldTurnAttached`
+- From: `Attached`
+- On: `ObserveLiveProviderTurnStarted`(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)
+- Guards:
+  - `identities_present`
+  - `runtime_binding_matches`
+  - `fence_binding_matches`
+  - `generation_binding_matches`
+  - `interaction_unique`
+  - `channel_holds_a_provider_turn`
+  - `held_turn_has_an_interaction`
+  - `no_other_interaction_is_active`
+  - `held_interaction_has_no_live_worker`
+- Emits: `LiveProviderTurnStarted`, `LiveHeldProviderTurnAbandoned`
+- To: `Attached`
+
+### `ObserveLiveProviderTurnStartedOverHeldTurnRunning`
+- From: `Running`
+- On: `ObserveLiveProviderTurnStarted`(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)
+- Guards:
+  - `identities_present`
+  - `runtime_binding_matches`
+  - `fence_binding_matches`
+  - `generation_binding_matches`
+  - `interaction_unique`
+  - `channel_holds_a_provider_turn`
+  - `held_turn_has_an_interaction`
+  - `no_other_interaction_is_active`
+  - `held_interaction_has_no_live_worker`
+- Emits: `LiveProviderTurnStarted`, `LiveHeldProviderTurnAbandoned`
 - To: `Running`
 
 ### `ObserveLiveAssistantTurnStartedIdle`

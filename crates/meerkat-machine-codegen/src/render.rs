@@ -1145,6 +1145,12 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     // new arm of the published Destroy input, after every variant listed
     // above.
     "DestroyUnbound",
+    // A user turn start on a channel that still records another turn open:
+    // a new arm of the published ObserveLiveProviderTurnStarted input, after
+    // every variant listed above.
+    "ObserveLiveProviderTurnStartedOverHeldTurnIdle",
+    "ObserveLiveProviderTurnStartedOverHeldTurnAttached",
+    "ObserveLiveProviderTurnStartedOverHeldTurnRunning",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.

@@ -383,6 +383,25 @@ them.
   between) do not join the request either, because a turn joins a request
   whole or not at all.
 
+- On a GPT Live voice channel, a user turn that was open when the member's
+  runtime stopped no longer blocks the channel after the member resumes. The
+  channel stays open across a stop. The end of the turn that was open arrives
+  while the runtime is stopped, is refused, and is not sent again, so after
+  the resume the channel still recorded that turn as open and refused the
+  start of every later user turn: nothing the user said afterwards on that
+  channel became a turn or a request, until the channel was closed and opened
+  again. Now the start of a new turn on a channel that still records an
+  earlier turn as open takes that turn's place, whatever kept its end from
+  arriving: the earlier turn is abandoned, its end is refused if it still
+  arrives, and the channel goes on taking turns. One warning in the log names
+  the channel when this happens. Earlier releases with the GPT Live channel
+  are affected. Not covered: a request the earlier turn had handed off and
+  that no worker had taken up is not run (it was not run before either,
+  since its turn never ended), and the user is not told; and while a worker
+  for the earlier turn is starting or running, the new turn's start is still
+  refused as before, because abandoning that turn would cancel work the user
+  asked for.
+
 - A job's end is no longer told to the operations registry of a
   registration its session no longer has, and that registry no longer
   replaces the session's stored operations row. Two paths take a

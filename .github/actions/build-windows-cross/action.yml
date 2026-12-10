@@ -163,6 +163,7 @@ runs:
         TARGET: x86_64-pc-windows-msvc
         # The workflow-ref checkout this action is loaded from.
         MARKER_GUARD: ${{ github.action_path }}/../../../scripts/check-release-binary-markers
+        SHAPE_CHECK: ${{ github.action_path }}/../../../scripts/check-release-archive-shape
       run: |
         set -euo pipefail
         BINARIES=("rkat" "rkat-rpc" "rkat-rest" "rkat-mcp")
@@ -184,6 +185,10 @@ runs:
           "${MARKER_GUARD}" "$src"
           # The exe sits at the archive root, matching the previous 7z layout.
           zip -j -q "dist/${artifact_name}" "$src"
+          # Read back with the SDKs' own reader before the caller stamps,
+          # attests or uploads it: the one exe and nothing else, since a
+          # published archive is never replaced and the SDKs pin its digest.
+          python3 "${SHAPE_CHECK}" "dist/${artifact_name}"
           echo "packaged=${bin} -> dist/${artifact_name}"
         done
         echo "dist_dir=dist" >> "${GITHUB_OUTPUT}"

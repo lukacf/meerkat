@@ -266,6 +266,14 @@ stage an application update.
 Agent teams have no in-place update path. Tell the guide what should change,
 review the revised plan and install the new team into a new folder.
 
+An installed agent team also keeps the Meta release its package pins: Forge
+does not move it to a newer release. To use a newer release, install that
+release's package as a new team in a new folder. A package of another release
+unpacked over an installed team does not start: the start refuses the
+folder's storage marker and leaves the team's state as it is. Its `install.sh`
+has by then installed that package's Meta SDK and gateways into the folder;
+the installed team's own package and `install.sh` install its own again.
+
 Each installed application keeps the Meta release it was installed with.
 Moving an application from an earlier release to Meta 0.9.4 or later needs a
 one-way offline state migration that Forge does not run: such an update is

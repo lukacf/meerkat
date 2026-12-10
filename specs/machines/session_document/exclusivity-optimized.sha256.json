@@ -8,7 +8,7 @@
     "model_sha256": "c06ebcc3833403b3cdaf1f2b8bad1f868994a03426efad2a4f2ba24d3af3d44d",
     "config_sha256": "7554da188753930189ba2ea7641df2851f75d977d63dedefe996910146b51049",
     "incoming_companion_sha256": "43271e18e06e8fa268b5c481d082037e796dab6a3f36a0fc6c7ef9d176e9477f",
-    "output_companion_sha256": "3f51dbe345f628b9d5dd6607bf5b1ccf2567a03e1399c21f7aab2cc25f9fc47e",
+    "output_companion_sha256": "d90940df301f6e5b77a85b3186c50aa95e1adf444c1ac327c1e4cf095751ee49",
     "admitted_transitions": {
       "AdmitLiveAssistantPlaybackTarget": [
         "SessionIdValues",
@@ -16,6 +16,10 @@
         "StringValues",
         "StringValues",
         "StringValues",
+        "0..2"
+      ],
+      "ApplyPendingToolResults": [
+        "SessionIdValues",
         "0..2"
       ],
       "ArchiveSessionDocumentActive": [
@@ -597,6 +601,10 @@
         "item_id",
         "content_index"
       ],
+      "ApplyPendingToolResults": [
+        "session_id",
+        "result_count"
+      ],
       "ArchiveSessionDocumentActive": [
         "session_id",
         "runtime_backed",
@@ -1032,6 +1040,96 @@
         "fork_or_rewrite_directive",
         "session_id"
       ]
+    },
+    "dead_bindings": {
+      "ApplyPendingToolResults": [
+        "result_count",
+        "session_id"
+      ],
+      "ArchiveSessionDocumentActive": [
+        "durable_document_present",
+        "runtime_backed"
+      ],
+      "ArchiveSessionDocumentAlreadyArchived": [
+        "durable_document_present",
+        "runtime_backed"
+      ],
+      "ArchiveSessionDocumentCompleteRetire": [
+        "durable_document_present",
+        "runtime_backed"
+      ],
+      "ClassifyDurableTailAmbiguous": [
+        "candidate_id",
+        "session_id"
+      ],
+      "ClassifyDurableTailCompleted": [
+        "candidate_id",
+        "session_id"
+      ],
+      "ClassifyDurableTailContinuable": [
+        "candidate_id",
+        "session_id"
+      ],
+      "ClassifyDurableTailRepairable": [
+        "candidate_id",
+        "session_id"
+      ],
+      "ClassifyLiveContextCommittedRow": [
+        "provenance",
+        "row_kind",
+        "session_id"
+      ],
+      "ResolveRealtimeMaterializeAlreadyDone": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeAssistant": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeAssistantMissingCompletion": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeSkipped": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeUser": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeWaitForPredecessor": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeWaitForReadyText": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeUserContentFinalEmpty": [
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserContentFinalReplayOrConflict": [
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserContentFinalStore": [
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserTranscriptFinalEmpty": [
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserTranscriptFinalReplayOrConflict": [
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserTranscriptFinalStore": [
+        "segment_matches"
+      ],
+      "ResolveSessionDocumentLifecycleMergeArchivedAbsorbing": [
+        "session_id"
+      ],
+      "ResolveSessionDocumentLifecycleMergeAuthority": [
+        "session_id"
+      ],
+      "TranscriptEditFork": [
+        "session_id"
+      ],
+      "TranscriptEditRewrite": [
+        "session_id"
+      ]
     }
   },
   "deep": {
@@ -1041,7 +1139,7 @@
     "model_sha256": "c06ebcc3833403b3cdaf1f2b8bad1f868994a03426efad2a4f2ba24d3af3d44d",
     "config_sha256": "b614c94e6427ddce110349e3416ac552b98bcde86daecad99d0d51ad57fdbeb9",
     "incoming_companion_sha256": "43271e18e06e8fa268b5c481d082037e796dab6a3f36a0fc6c7ef9d176e9477f",
-    "output_companion_sha256": "3f51dbe345f628b9d5dd6607bf5b1ccf2567a03e1399c21f7aab2cc25f9fc47e",
+    "output_companion_sha256": "d90940df301f6e5b77a85b3186c50aa95e1adf444c1ac327c1e4cf095751ee49",
     "admitted_transitions": {
       "AdmitLiveAssistantPlaybackTarget": [
         "SessionIdValues",
@@ -1049,6 +1147,10 @@
         "StringValues",
         "StringValues",
         "StringValues",
+        "0..2"
+      ],
+      "ApplyPendingToolResults": [
+        "SessionIdValues",
         "0..2"
       ],
       "ArchiveSessionDocumentActive": [
@@ -1630,6 +1732,10 @@
         "item_id",
         "content_index"
       ],
+      "ApplyPendingToolResults": [
+        "session_id",
+        "result_count"
+      ],
       "ArchiveSessionDocumentActive": [
         "session_id",
         "runtime_backed",
@@ -2063,6 +2169,96 @@
       ],
       "TranscriptEditRewrite": [
         "fork_or_rewrite_directive",
+        "session_id"
+      ]
+    },
+    "dead_bindings": {
+      "ApplyPendingToolResults": [
+        "result_count",
+        "session_id"
+      ],
+      "ArchiveSessionDocumentActive": [
+        "durable_document_present",
+        "runtime_backed"
+      ],
+      "ArchiveSessionDocumentAlreadyArchived": [
+        "durable_document_present",
+        "runtime_backed"
+      ],
+      "ArchiveSessionDocumentCompleteRetire": [
+        "durable_document_present",
+        "runtime_backed"
+      ],
+      "ClassifyDurableTailAmbiguous": [
+        "candidate_id",
+        "session_id"
+      ],
+      "ClassifyDurableTailCompleted": [
+        "candidate_id",
+        "session_id"
+      ],
+      "ClassifyDurableTailContinuable": [
+        "candidate_id",
+        "session_id"
+      ],
+      "ClassifyDurableTailRepairable": [
+        "candidate_id",
+        "session_id"
+      ],
+      "ClassifyLiveContextCommittedRow": [
+        "provenance",
+        "row_kind",
+        "session_id"
+      ],
+      "ResolveRealtimeMaterializeAlreadyDone": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeAssistant": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeAssistantMissingCompletion": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeSkipped": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeUser": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeWaitForPredecessor": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeWaitForReadyText": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeUserContentFinalEmpty": [
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserContentFinalReplayOrConflict": [
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserContentFinalStore": [
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserTranscriptFinalEmpty": [
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserTranscriptFinalReplayOrConflict": [
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserTranscriptFinalStore": [
+        "segment_matches"
+      ],
+      "ResolveSessionDocumentLifecycleMergeArchivedAbsorbing": [
+        "session_id"
+      ],
+      "ResolveSessionDocumentLifecycleMergeAuthority": [
+        "session_id"
+      ],
+      "TranscriptEditFork": [
+        "session_id"
+      ],
+      "TranscriptEditRewrite": [
         "session_id"
       ]
     }

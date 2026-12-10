@@ -32,6 +32,13 @@
 //!   (`crate::identity_creation::IDENTITY_TOOLS`) that way too: a member is
 //!   offered them only while the host's identity surface is mounted on its
 //!   session, so a member build can come without them.
+//! - **Gate.** For the same reason the hook hands Core each identity tool
+//!   name of a member's own grant gate (a profile's `tools.grant_gated`) as
+//!   an entry the gate installs where the build mounts the tool
+//!   (`gate_identity_tools_where_mounted`): a member's own gate refuses its
+//!   build for a gated tool name the build mounts nowhere, and a build
+//!   without the identity tools must not be refused for one of their names.
+//!   Every other gated name stays an own entry.
 //! - **Surface.** The slot is late-bound: the runtime fills it
 //!   (`AskUserSurface`) once it keeps durable decisions and serves its
 //!   long-term agents. A call answers `no_human_surface` at once, holding
@@ -153,6 +160,48 @@ fn declare_stock_tools(restriction: Option<&mut meerkat_core::ops::DeclaredToolR
         .chain(crate::identity_creation::IDENTITY_TOOLS)
     {
         names.insert(name);
+    }
+}
+
+/// Hand Core each identity tool name
+/// ([`crate::identity_creation::IDENTITY_TOOLS`]) of a member build's own
+/// grant gate as an entry the gate installs where the build mounts the tool
+/// (`SessionBuildOptions::grant_gated_tools_where_mounted`).
+///
+/// A member's own gate refuses its build for a gated tool name that the
+/// build mounts nowhere and that no pending tool source could provide: such
+/// a name is one an operator got wrong. An identity tool's name is no such
+/// name. A member is offered the identity tools only while the host's
+/// identity surface is mounted on its session, so a member build can come
+/// without them: the build of a member that the mob's own start restores,
+/// before the gateway has attached that surface, does. That build was
+/// refused for the name, and the start left the member broken. An entry the
+/// gate installs where the build mounts the tool never refuses the build,
+/// and it gates the tool from the moment it appears, so the gate holds the
+/// tool as before once the gateway has published it to the member.
+///
+/// Only the eight exact names move. Every other name of the own gate stays
+/// an own entry and is judged as before, a misspelt identity tool's name
+/// included. The own gate stays `Some`, emptied or not: a member build
+/// always names its gate, and a build that named none would be given the
+/// gate its session recorded as its own. Two builds that were refused are
+/// built now: one on a host that never offers the identity tools, where the
+/// entry gates nothing the member has, and one whose tool policy denies the
+/// gated identity tool, where the deny wins and nothing is gated.
+fn gate_identity_tools_where_mounted(
+    own: Option<&mut meerkat_core::tool_grant::GrantGatedTools>,
+    where_mounted: &mut Option<meerkat_core::tool_grant::GrantGatedTools>,
+) {
+    let Some(own) = own else {
+        return;
+    };
+    for name in crate::identity_creation::IDENTITY_TOOLS {
+        if own.tools.remove(name) {
+            where_mounted
+                .get_or_insert_with(Default::default)
+                .tools
+                .insert(name);
+        }
     }
 }
 
@@ -420,6 +469,9 @@ impl AskUserSlot {
     /// names its deny list may name on every build (`declare_stock_tools`:
     /// the stock names and the identity tools' names): a deny of `ask_user`
     /// or of an identity tool is a deny of a known name on each of them.
+    /// Its own grant gate's identity tool names are handed to Core as
+    /// entries the gate installs where the build mounts the tool
+    /// (`gate_identity_tools_where_mounted`).
     pub(crate) fn mount(&self, req: &mut CreateSessionRequest) {
         let Some(build) = req.build.as_mut() else {
             return;
@@ -428,6 +480,10 @@ impl AskUserSlot {
             return;
         };
         declare_stock_tools(build.declared_tool_restriction.as_mut());
+        gate_identity_tools_where_mounted(
+            build.grant_gated_tools.as_mut(),
+            &mut build.grant_gated_tools_where_mounted,
+        );
         if crate::native_realm::built_through_surface_gate(build) {
             tracing::debug!(
                 member = %binding.member,

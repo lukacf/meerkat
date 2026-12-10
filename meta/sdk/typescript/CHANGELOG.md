@@ -37,6 +37,19 @@
     the typed path for an instance of `DecisionPresentation` only: a
     camelCase object that was not passed through its constructor is a
     record, and the gateway refuses its members.
+- `MetaBuilder.sessionIdentityConfigRoot(path)`: the root of the members'
+  comms key pairs, sent as `runtime_options.session_identity_config_root`.
+  With it the gateway keeps each member session's key pair under
+  `<path>/.rkat/session_comms_identity` and looks nowhere else; without it
+  they stay under the per-user default of the account that runs the gateway,
+  as before. The gateway already takes the option, and the Rust builder sets
+  it; the TypeScript builder had no setter, so a host could send the key
+  only from a hand-built `meta/init` payload. A host that keeps its state
+  directory on storage that moves between machines can now keep the key
+  pairs with it: a restored member's comms endpoint must match the one its
+  state recorded, and a start that does not find the key pairs brings every
+  restored member up broken. An empty path throws. The Python builder has
+  the same method, `session_identity_config_root(path)`.
 - `MetaBuilder.onInitProgress(handler)`, with the types `InitProgress` and
   `InitProgressHandler`: a host observes the gateway's startup phases while
   `connect()` waits. The handler is called once for each

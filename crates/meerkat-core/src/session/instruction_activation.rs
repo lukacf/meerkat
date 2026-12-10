@@ -900,34 +900,65 @@ pub(crate) fn refuse_own_retired_activation_head(
     }
 }
 
-/// [`materialize_instruction_activation_messages`] without the whole-transcript
-/// check, for a projection of a prefix of the rows: the session's model
-/// boundary judges its whole transcript first.
-pub(crate) fn project_instruction_activation_rows(
+/// A copy of `messages` as `session_id`'s model reads their instruction
+/// activation rows: [`materialize_instruction_activation_messages`] without
+/// the whole-transcript check.
+fn project_instruction_activation_rows(
     session_id: &SessionId,
     messages: &[Message],
 ) -> Result<Vec<Message>, String> {
     messages
         .iter()
         .map(|message| {
-            let Message::System(system) = message else {
-                return Ok(message.clone());
-            };
-            let Some(identity) = system.instruction_activation.as_ref() else {
-                return Ok(message.clone());
-            };
-            let body = activation_row_body(identity, system)?;
-            if &identity.origin_session_id == session_id {
-                return Ok(message.clone());
-            }
-            // A copied row reads the same whether the source retired its
-            // body or not: the header names the body's length only.
-            let mut inherited = system.clone();
-            inherited.content = render_inherited_v2(identity, session_id, body.byte_len());
-            inherited.retired_instruction_body = None;
-            Ok(Message::System(inherited))
+            Ok(inherited_activation_row(session_id, message)?.unwrap_or_else(|| message.clone()))
         })
         .collect()
+}
+
+/// [`materialize_instruction_activation_messages`] without the
+/// whole-transcript check and over rows the caller owns, for a projection of
+/// a prefix of the rows: the session's model boundary judges its whole
+/// transcript first. A copied row is replaced where it stands and no other
+/// row is written, so the projection makes no second copy of the
+/// transcript. On an error the rows before the failing one are projected
+/// already; the caller drops the rows.
+pub(crate) fn project_instruction_activation_rows_in_place(
+    session_id: &SessionId,
+    messages: &mut [Message],
+) -> Result<(), String> {
+    for message in messages {
+        if let Some(inherited) = inherited_activation_row(session_id, message)? {
+            *message = inherited;
+        }
+    }
+    Ok(())
+}
+
+/// What `session_id`'s model reads in place of `message` when it is an
+/// instruction activation row another session wrote (a row a fork copied):
+/// the inherited header. `None` for every other row, which the model reads
+/// as it is stored. An activation row whose bytes do not match its identity
+/// fails, whoever wrote it.
+fn inherited_activation_row(
+    session_id: &SessionId,
+    message: &Message,
+) -> Result<Option<Message>, String> {
+    let Message::System(system) = message else {
+        return Ok(None);
+    };
+    let Some(identity) = system.instruction_activation.as_ref() else {
+        return Ok(None);
+    };
+    let body = activation_row_body(identity, system)?;
+    if &identity.origin_session_id == session_id {
+        return Ok(None);
+    }
+    // A copied row reads the same whether the source retired its
+    // body or not: the header names the body's length only.
+    let mut inherited = system.clone();
+    inherited.content = render_inherited_v2(identity, session_id, body.byte_len());
+    inherited.retired_instruction_body = None;
+    Ok(Some(Message::System(inherited)))
 }
 
 /// Keys inherited by a fork that lack an explicit child-origin activation.

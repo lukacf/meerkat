@@ -417,6 +417,11 @@ service and then prints:
 The service has not reported verified native readiness. Its owned unit remains available for status or stop.
 ```
 
+One start that Forge runs has a shorter limit until a later change: when
+Forge updates an application that runs as a background service, it waits 270
+seconds in all for the new version's start, whatever steps that start
+reports, and then puts the previous version back.
+
 Forge can also give the application's gateway a limit of its own, counted
 from the moment the gateway accepts the start: 1,200 seconds under a Forge
 that follows the application's steps, 240 seconds otherwise. When that limit

@@ -1397,6 +1397,30 @@ mod tests {
         );
     }
 
+    /// A stamp is a fact of one buffer in one process and no part of what a
+    /// session prints. Two sessions decoded from the same stored bytes hold
+    /// two stamps and print the same Debug text.
+    #[test]
+    fn two_sessions_decoded_from_the_same_bytes_print_the_same_debug_text() {
+        let mut stored = crate::Session::new();
+        stored.push(user("the first row"));
+        stored.push(user("the second row"));
+        let document = serde_json::to_vec(&stored).unwrap();
+        let first = crate::Session::decode_whole_blob_document(&document).unwrap();
+        let second = crate::Session::decode_whole_blob_document(&document).unwrap();
+        assert_ne!(
+            first.session().transcript_rows_stamp(),
+            second.session().transcript_rows_stamp(),
+            "two buffers made in one process answer two stamps"
+        );
+
+        assert_eq!(
+            format!("{:?}", first.session()),
+            format!("{:?}", second.session()),
+            "equal documents print equal text"
+        );
+    }
+
     #[test]
     fn boundary_ring_answers_prefix_queries_after_appends() {
         let mut messages = TranscriptMessages::from_vec(transcript(5));

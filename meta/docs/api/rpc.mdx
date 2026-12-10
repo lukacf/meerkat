@@ -11165,7 +11165,8 @@ generation). Nothing on this path shortens `args` or `content`.
 row's `seq`, until an answer is empty. A row appears after the gateway has
 drained the event and the log has flushed it (`flush_interval_ms`, 1000 by
 default), so a reader that follows a running turn asks again until the
-turn's closing event (`run_completed` or `run_failed`) is there.
+turn's closing event (`run_completed` or `run_failed`) is there. The log's
+first flush tick comes one interval after its start.
 
 **A tool event names no run.** Bind it to its run by position: the events
 of one `session_id` between a `run_started` and the next `run_completed` or

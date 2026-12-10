@@ -55,6 +55,7 @@ function runGatewayCases() {
     output = spawnSync(process.execPath, [
       "--import", "tsx", "--test", "--test-concurrency=1", "--test-reporter=tap",
       "tests/agent-memory-real-smoke.test.ts", "tests/work-orders-real-gateway.test.ts",
+      "tests/decision-presentations-real-gateway.test.ts",
     ], {
       cwd: sdk, encoding: "utf8",
       env: { ...env, HOME: home, USERPROFILE: home, TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot },
@@ -77,6 +78,10 @@ function runGatewayCases() {
     "an order between two mobs of one gateway, and the refusals that tell nothing",
     "the same declaration applied again leaves the receiving half as it was",
     "the offerer reads the result the other side closed with",
+    "a presentation given as a record is recorded by the gateway",
+    "a typed presentation built from the rendering is recorded by the gateway",
+    "a typed presentation that shows nothing is refused incomplete by the gateway",
+    "the typed value rules are the gateway's own and no stricter",
   ];
   // Match TAP results, not '# Subtest:' headings. A skipped suite, a TODO or
   // a repeated result must not produce a pass receipt, even on exit zero.

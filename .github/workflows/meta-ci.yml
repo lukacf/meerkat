@@ -390,9 +390,9 @@ jobs:
           OPENAI_API_KEY: meta-ci-bootstrap-only-not-a-secret
       # The SDK productization row: one ignored test of the integration
       # target sdk_productization. After TypeScript validate, it runs the
-      # named keyless SQLite memory and work-order cases and both SDKs'
-      # parity and productization scripts against the rpc_gateway the test
-      # build links (the Python SDK installed into a
+      # named keyless SQLite memory, work-order and decision presentation
+      # cases and both SDKs' parity and productization scripts against the
+      # rpc_gateway the test build links (the Python SDK installed into a
       # fresh venv), and asserts each script's summary: nothing failed and
       # exactly the listed check names. No other lane runs it, since it is
       # ignored, so it runs here when this job runs on a push or on a
@@ -400,7 +400,7 @@ jobs:
       # nothing is a failure.
       # The step then reads its own output and fails unless it holds the
       # row's PASS line once, the summary line of one test run and passed,
-      # the six named TypeScript gateway passes, and the four parity and
+      # the ten named TypeScript gateway passes, and the four parity and
       # productization summaries (with counts and names). The target
       # holds this one test: a second test in it changes the summary line
       # and fails the step until the step names it. The step sets no
@@ -442,7 +442,7 @@ jobs:
           }
           need 1 "^ +PASS \\[[^]]*\\] +(\\([0-9]+/[0-9]+\\) +)?meerkat-meta::sdk_productization ${row}\$"
           need 1 '^ +Summary \[[^]]*\] 1 test run: 1 passed( \(1 slow\))?, 0 skipped$'
-          need 1 '^ *TypeScript gateway acceptance: 6 named cases passed$'
+          need 1 '^ *TypeScript gateway acceptance: 10 named cases passed$'
           need 1 '^ *SDK SUMMARY typescript parity: 8 passed, 0 failed: .+'
           need 1 '^ *SDK SUMMARY typescript productization: 12 passed, 0 failed: .+'
           need 1 '^ *SDK SUMMARY python parity: 8 passed, 0 failed: .+'

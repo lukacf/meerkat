@@ -4,7 +4,7 @@ description: "Understand Meta's lightweight roster projection, deep member statu
 icon: "users"
 ---
 
-*Mirrored from Meerkat Meta main at [b4deac11b6cb](https://github.com/lukacf/meerkat/commit/b4deac11b6cb9a7c851b42464e40d9e86f8b8c67) on 2026-12-08; Meta version 0.9.21 at that commit.*
+*Mirrored from Meerkat Meta main at [2626efda51ba](https://github.com/lukacf/meerkat/commit/2626efda51ba7188621d8d6440d51aaedc1bf970) on 2026-12-10; Meta version 0.9.22 at that commit.*
 
 The mob roster is the operational view of the members known to a mob. Roster
 reads return lightweight `MobMemberListEntry` projections. Deep execution
@@ -492,7 +492,11 @@ What to know:
   that fails or is not answered in time leaves the member owed: the mob
   tries again at once when the member is Live again and then on its own
   retry, at most 30 seconds after its previous attempt ended, and the entry
-  reaches the first run that starts after a write succeeded. A write an
+  reaches the first run that starts after a write succeeded. One case is on
+  no clock: a member that is not loaded and whose conversation answers that
+  it is not there (it stays archived until the member's wake) is asked
+  once, and again when the member is Live, is seated on another
+  conversation or is owed a later change. A write an
   owner refuses, or a session service that keeps no durable session
   document, blocks the member: the record is not tried again until a write
   selects the member again, the member is seated again, or the mob

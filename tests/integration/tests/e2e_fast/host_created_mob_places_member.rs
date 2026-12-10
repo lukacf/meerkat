@@ -279,16 +279,17 @@ async fn rpc_call(router: &MethodRouter, method: &str, params: Value) -> Value {
         .unwrap_or_else(|error| panic!("{method} was refused: {error:?}"))
 }
 
-/// The stock JSON-RPC server does not place a member, and says why, typed.
+/// The stock JSON-RPC server does not place a member, and names the cause.
 ///
 /// The server gives every mob it builds a tools provider of its own (its
 /// clients' callback tools), and a member built on another host cannot
 /// carry such tools. MobMachine refuses a placement in a mob that has them
 /// instead of launching a member without them. The walk is the guide's:
 /// `mob/create`, `mob/bind_host`, `mob/spawn` with the bind report's host id
-/// as `placement`. The bind goes through; the spawn is refused with the
-/// machine's own word for the cause, nothing is built on the host and the
-/// mob seats nobody.
+/// as `placement`. The bind goes through; the spawn is refused, nothing is
+/// built on the host and the mob seats nobody. The refusal carries
+/// MobMachine's token for the cause in its message and has no data member,
+/// so the row reads the token and not the sentence around it.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_stock_rpc_server_refuses_a_placement_for_its_mobs_own_tools() {
     let _guard = REAL_COMMS_TEST_LOCK.lock().await;
@@ -337,12 +338,14 @@ async fn the_stock_rpc_server_refuses_a_placement_for_its_mobs_own_tools() {
     .await
     .expect_err("the stock server places no member");
     assert_eq!(
-        (refusal.code, refusal.message.as_str()),
-        (
-            -32602,
-            "spawn admission denied: NonPortableMobDefaultExternalTools"
-        ),
-        "the placement is refused for the mob's own tools, by MobMachine's word: {refusal:?}"
+        refusal.code, -32602,
+        "the placement is refused as a request the server cannot take: {refusal:?}"
+    );
+    assert!(
+        refusal
+            .message
+            .contains("NonPortableMobDefaultExternalTools"),
+        "the placement is refused for the mob's own tools, by MobMachine's token: {refusal:?}"
     );
 
     // Nothing was built on the host, and the mob seats nobody.

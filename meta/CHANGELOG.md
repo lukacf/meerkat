@@ -130,29 +130,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   carries. It reads the same in the activity rail, the logs, the Today story
   and the transcript. A reason the Console does not know still shows the row
   and the skill.
-- WorkGraph waits: a holder that a claim names by the session owner key of a
-  member's session is judged as that member (see Changed). The gateway reads
-  whose member's session it is from its stored record of the session, and
-  the lane of the member's mob says whether the member can hold work itself,
-  as for a holder named by its name or by its member owner key. A shared
-  member is woken once, in the session it is in then. A member private to a
-  person that is named as a holder by the key of its session is not woken as
-  a holder, as when it is named by its name or by its member owner key:
-  nobody takes a turn, the wait is told, `owner_wake` reads `owed`, and the
-  wake ends as `undeliverable` at the wait's deadline plus seven days. Where
-  the record of the session cannot be read now, the gateway asks again after
-  its pause, unless the session has ended, which ends the wake as before. A
-  waiter is woken as before, whoever it is.
-
-- Python and TypeScript SDKs: an init deadline (`init_deadline(seconds)`,
-  `initDeadline(ms)`) no longer fails an init that the gateway settled while
-  the host's event loop was busy. The deadline is noticed on the host's
-  loop. A loop held by other work noticed it late, after the settlement had
-  arrived, and `connect()` still raised `InitOutcomeUnknownError` and asked
-  the gateway to shut down. An init that has settled by the time the
-  deadline is noticed is now reported as it settled, `ready` or `failed`. In
-  TypeScript the old behaviour took work that held the thread from an I/O
-  callback or what follows one; work in a timer callback did not show it.
 - The event log's last flush runs inside `UnifiedRuntime::shutdown`. A batch
   the log still held at a clean stop was written only when the runtime was
   dropped, after `shutdown()` had returned. A host that closed its store's
@@ -181,11 +158,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   ...`). The log's first flush tick comes one flush interval after the log
   starts, like every later one. It was due at the start, so events the log
   was handed before its flush task first ran were written at once, whatever
-  the interval was; where the store refused that write and the runtime
-  stopped next, the line of that flush promised a retry ahead of the last
-  flush's line. The shutdown report is as it was: the line carries the
-  outcome of the last flush. A runtime that is dropped without a shutdown
-  is as before: its last flush runs only if the executor lives long enough.
+  the interval was; where the store refused that write at the start and the
+  runtime stopped next, the line of that flush promised a retry ahead of
+  the last flush's line. The shutdown report is as it was: the line carries
+  the outcome of the last flush. A runtime that is dropped without a
+  shutdown is as before: its last flush runs only if the executor lives
+  long enough.
+- WorkGraph waits: a holder that a claim names by the session owner key of a
+  member's session is judged as that member (see Changed). The gateway reads
+  whose member's session it is from its stored record of the session, and
+  the lane of the member's mob says whether the member can hold work itself,
+  as for a holder named by its name or by its member owner key. A shared
+  member is woken once, in the session it is in then. A member private to a
+  person that is named as a holder by the key of its session is not woken as
+  a holder, as when it is named by its name or by its member owner key:
+  nobody takes a turn, the wait is told, `owner_wake` reads `owed`, and the
+  wake ends as `undeliverable` at the wait's deadline plus seven days. Where
+  the record of the session cannot be read now, the gateway asks again after
+  its pause, unless the session has ended, which ends the wake as before. A
+  waiter is woken as before, whoever it is.
+
+- Python and TypeScript SDKs: an init deadline (`init_deadline(seconds)`,
+  `initDeadline(ms)`) no longer fails an init that the gateway settled while
+  the host's event loop was busy. The deadline is noticed on the host's
+  loop. A loop held by other work noticed it late, after the settlement had
+  arrived, and `connect()` still raised `InitOutcomeUnknownError` and asked
+  the gateway to shut down. An init that has settled by the time the
+  deadline is noticed is now reported as it settled, `ready` or `failed`. In
+  TypeScript the old behaviour took work that held the thread from an I/O
+  callback or what follows one; work in a timer callback did not show it.
 
 ### Known issues
 

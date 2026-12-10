@@ -294,8 +294,11 @@ class ReleaseVersionScriptsTests(unittest.TestCase):
     def assertStoppedBeforeStaging(self, top, hook):
         """The hook ended with the check's failure: the bump is made, nothing is staged, and a second run is not skipped."""
         self.assertEqual(hook.returncode, 1, hook.stdout + hook.stderr)
-        self.assertIn(
-            "release-hook: the in-repo pin check fails on the bumped tree; nothing is staged",
+        # The hook's own line ends what it prints.
+        self.assertTrue(
+            hook.stderr.rstrip().splitlines()[-1].startswith(
+                "release-hook: the in-repo pin check fails on the bumped tree; nothing is staged"
+            ),
             hook.stderr,
         )
         self.assertNotIn("release-hook: staging SDK version files", hook.stdout)
@@ -318,18 +321,73 @@ class ReleaseVersionScriptsTests(unittest.TestCase):
         hook = self.release_in(top, check=False)
 
         self.assertStoppedBeforeStaging(top, hook)
-        self.assertIn(
-            f"{readme}:1: requirement meerkat-meta==0.8.0: pins meerkat-meta 0.8.0, "
-            "below its version 0.8.1 in this tree",
+        # Printed by the bump, which goes on past it, and again by the hook's
+        # own run of the check, which stops on it.
+        self.assertEqual(
+            hook.stderr.count(
+                f"{readme}:1: requirement meerkat-meta==0.8.0: pins meerkat-meta 0.8.0, "
+                "below its version 0.8.1 in this tree"
+            ),
+            2,
             hook.stderr,
         )
+        # The bump moved the pins of two manifests outside Meta's root before
+        # the stop. The next run's bump finds them moved and names none, so
+        # the stopped run keeps their names for the run that completes.
+        moved = [
+            "connect/sdk/python/pyproject.toml",
+            "connect/sdk/typescript/package.json",
+        ]
+        kept = top / "meta/.release-hook-moved-pins"
+        self.assertEqual(
+            kept.read_text(), "".join(f"0.8.1\t{path}\n" for path in moved)
+        )
 
-        # With the pin put right the same command completes and stages the release.
+        # With the pin put right the same command completes and stages the
+        # release, with the manifests the stopped run moved.
         (top / readme).write_text("Install `meerkat-meta==0.8.1`.\n")
-        self.release_in(top)
+        rerun = self.release_in(top)
+        self.assertNotIn("moved in-repo pins in", rerun.stdout)
         staged = self.staged_in(top)
         self.assertIn("meta/sdk/python/pyproject.toml", staged)
+        for path in moved:
+            self.assertIn(path, staged, f"{path} was moved by the stopped run and not staged")
+        # The file put right by hand is not the hook's to stage.
+        self.assertEqual(
+            self.run_command("git", "diff", "--name-only", cwd=top).stdout.splitlines(),
+            [readme],
+        )
+        self.assertFalse(kept.exists())
+        self.assertEqual((top / "meta/.release-hook-done").read_text(), "0.8.1\n")
+
+    def test_release_hook_stages_no_file_kept_for_another_version(self):
+        # The names a stopped run keeps belong to its version. A list left by
+        # a release that was given up names files this run did not move: they
+        # are not staged, whatever has changed in them since.
+        readme = "connect/README.md"
+        top = self.joined_repository({readme: "Notes.\n"})
+        (top / "meta/.release-hook-moved-pins").write_text(f"0.7.5\t{readme}\n")
+        (top / readme).write_text("Notes, changed by hand.\n")
+
+        self.release_in(top)
+
+        staged = self.staged_in(top)
+        self.assertNotIn(readme, staged)
         self.assertIn("connect/sdk/python/pyproject.toml", staged)
+        self.assertFalse((top / "meta/.release-hook-moved-pins").exists())
+
+    def test_release_hook_completes_when_a_kept_file_is_gone(self):
+        # A file a stopped run moved can be gone by the run that completes, as
+        # when the manifest was removed in between. Its name is passed over: a
+        # path that matches nothing would end the staging with an error.
+        top = self.joined_repository()
+        (top / "meta/.release-hook-moved-pins").write_text("0.8.1\tconnect/gone/package.json\n")
+
+        self.release_in(top)
+
+        staged = self.staged_in(top)
+        self.assertIn("connect/sdk/python/pyproject.toml", staged)
+        self.assertIn("connect/sdk/typescript/package.json", staged)
         self.assertEqual((top / "meta/.release-hook-done").read_text(), "0.8.1\n")
 
     def test_release_hook_stops_when_published_release_inputs_are_a_second_release_behind(self):

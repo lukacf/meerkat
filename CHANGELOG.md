@@ -415,6 +415,34 @@ them.
   archive is written again after its read by `tar` in any spelling or by
   `zip`. The release guide lists what a pass of the check does not say.
 
+- An approval file store that holds no record is opened without a sync
+  call once it exists. Up to 0.9.22 every open of `approvals.json` synced
+  each directory from the filesystem root down to the store, then the store
+  file and its directory, also for a realm that had never stored an
+  approval: 13 sync calls at every host start for a realm directory 11
+  levels deep. The open that creates the store still does that, once. A
+  later open that finds the store file without a record, and without the
+  marker of an unfinished commit, still resolves the path and opens every
+  directory of it, and syncs none: that store was published behind those
+  barriers, and a record is only ever added or replaced, never removed. A
+  host that opened the store this way syncs the chain of directories once:
+  before the first record it stores is acknowledged, and before it serves
+  a record or settles an unfinished commit of another owner of the file. A
+  store that holds a record is opened as before, at every open. The
+  chain's directory syncs are now issued together: each is still made,
+  also after another has failed, and each must succeed. A directory on the
+  path that cannot be opened is reported at the start, as before. What
+  moves is the report of a directory that opens and cannot be synced, for a
+  store that exists without a record: it fails the first approval the host
+  stores, or the first read that would serve a record, with nothing
+  written, where it used to leave the approval service unavailable from
+  the start. `rkat realm delete` and `rkat realm prune` now sync the realms
+  root after each realm they remove, and report a removal whose sync fails
+  as failed; until now a removal reached the disk only when something else
+  synced that directory, which the walk at a sibling realm's open did by
+  the way. The file's format and the store's files are unchanged, and on a
+  platform without a directory barrier the store still refuses to open.
+
 - Canonical TLC exclusivity checks evaluate proved guard prefixes before
   unrelated bindings and order independent inputs by first guard use. The
   compiler stays private to `xtask`; digest manifests and drift checks guard
@@ -789,6 +817,34 @@ them.
   delivery is acknowledged as any delivery for a session without a
   registration is. The two removals are in the source since 0.9.0 (the
   archive's) and 0.9.6 (the settlement's).
+
+- A stop and resume of a mob in one process no longer answers an internal
+  error when the mob has an owner and an external member. An external
+  member is bound to a peer process and to no local session; it is spawned
+  under a session its host supplies, and that session owns the member's
+  operation. A mob has an owner when it was created for a session. After a
+  stop, a resume on the same handle bound the member's operation a second
+  time, under the mob's owner. A peer has one live operation binding, and
+  the one the member's spawn had reserved was still live, so the second
+  binding was refused and the resume answered
+  `internal error: member peer '<id>' is already bound to a different or
+  exact placed lifecycle operation`. The member stayed on the roster,
+  MobMachine held no restore failure for it, and a retirement after the
+  failed resume succeeded. It made no difference whether the member had
+  been spawned under the mob's owner or under another session. A resume
+  now keeps the binding the member's spawn reserved, with the operation
+  where the spawn registered it, as it keeps a session member's binding
+  under the session that spawned it; it moves no binding, and a member
+  without one is bound as before. Not affected: a mob without an owner
+  (its resume binds no operation for such a member), a cold start (a new
+  process holds none of the earlier one's bindings), a resume after a cold
+  start, and members placed on a member host. Before this release a
+  process restart clears it: the mob starts from its store and serves the
+  member. One case is left as it was: a binding whose owner's operations
+  registry is no longer live (sealed, or retired with its owner) is not
+  kept, and a resume still answers the same error for it. By source the
+  path is in 0.9.0 through 0.9.22; it was run on the development tree
+  only. No error code, wire shape or public type changes.
 
 - `meerkat-mob-mcp`: a healthy mob store is no longer quarantined by an
   earlier load's late answer. A load of a mob's store books its result at

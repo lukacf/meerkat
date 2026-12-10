@@ -16,7 +16,11 @@ import {
 } from "./live.js";
 import { ToolResultContent } from "./tool-content.js";
 import { parseToolCallRequester } from "./tool-requester.js";
-import { parseMilliseconds, type HostToolCall } from "./host-tool-call.js";
+import {
+  parseMilliseconds,
+  parseToolCallDedupeKey,
+  type HostToolCall,
+} from "./host-tool-call.js";
 import { runAsToolCallback } from "./decisions.js";
 import { ContractMismatchError } from "./errors.js";
 import {
@@ -540,11 +544,15 @@ export class CallbackDispatcher {
       // refuses inside it, and inside the work it starts. The gateway names
       // the run's requester here, never in the arguments; absent or
       // malformed is no requester. The call itself is the third argument:
-      // what it has left, and the signal a cut by the gateway aborts.
+      // what it has left, the signal a cut by the gateway aborts, and the
+      // call's dedupe key when the gateway sent one (a call without a key
+      // has no `dedupeKey` member).
+      const dedupeKey = parseToolCallDedupeKey(params.dedupe_key);
       const call: HostToolCall = {
         tool: toolName,
         timeLimitMs: parseMilliseconds(params.time_limit_ms),
         signal: callbackContext?.signal ?? new AbortController().signal,
+        ...(dedupeKey === undefined ? {} : { dedupeKey }),
       };
       const result = await runAsToolCallback(async () =>
         handler(args, parseToolCallRequester(params.requester), call),

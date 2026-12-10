@@ -5694,6 +5694,61 @@ if (section()) {
     const repeated = rendered.filter((name, index) => rendered.indexOf(name) !== index);
     assert.deepEqual(repeated, [], `${paths}: rows of the plan share a job name`);
   }
+  // The gate's record takes row_products for the rows the matrices hold: a
+  // planned row that no listed job stands for is recorded from it as one
+  // that did not run, and from nothing else, so a row a matrix holds and
+  // row_products lacks could fail to run unseen. Lane by lane, row_products
+  // therefore names exactly the rows of the matrices that the lane's jobs in
+  // ci.yml expand: both waves of a two-wave lane together, the placeholder
+  // of an empty matrix left out, by the job name each row renders, on a push
+  // and on a pull request. Which output a job expands is read from the job.
+  {
+    const workflow = readFileSync(resolve(root, ".github/workflows/ci.yml"), "utf8");
+    const expandedBy = (job) => {
+      const expanded = jobLines(workflow, job)
+        .map((line) => /^ {6}matrix: \$\{\{ fromJSON\(needs\.changes\.outputs\.(\w+)\) \}\}$/.exec(line))
+        .filter(Boolean);
+      assert.equal(expanded.length, 1, `ci.yml's ${job} job expands one matrix of the plan`);
+      return expanded[0][1];
+    };
+    const matrices = Object.fromEntries(Object.entries(LANE_JOBS).map(([lane, { jobs }]) => [lane, jobs.map(expandedBy)]));
+    const every = Object.values(matrices).flat();
+    assert.equal(new Set(every).size, every.length, "no two jobs of the planned lanes expand one matrix");
+    const withRows = new Set();
+    for (const paths of [
+      ["crates/meerkat-core/src/lib.rs"],
+      ["meta/crates/meerkat-meta/src/lib.rs"],
+      ["connect/crates/meerkat-connect/src/lib.rs"],
+      ["Cargo.lock", "Makefile"],
+    ]) {
+      for (const event of ["push", "pull_request"]) {
+        const github = run(["--format", "github", "--event", event, "--", ...paths]);
+        assert.equal(github.status, 0, github.stderr);
+        const lines = Object.fromEntries(
+          github.stdout.trim().split("\n").map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]),
+        );
+        const lanes = JSON.parse(lines.row_products);
+        assert.deepEqual(
+          Object.keys(lanes).sort(),
+          Object.keys(LANE_JOBS).sort(),
+          `${paths} on ${event}: row_products has the lanes of the gate's record, and no other`,
+        );
+        for (const [lane, outputs] of Object.entries(matrices)) {
+          const held = outputs
+            .flatMap((output) => JSON.parse(lines[output]).include)
+            .filter((row) => row.name !== "none")
+            .map((row) => LANE_JOBS[lane].name(row))
+            .sort();
+          const named = lanes[lane].map((row) => LANE_JOBS[lane].name(row)).sort();
+          assert.deepEqual(named, held, `${paths} on ${event}: row_products.${lane} names the rows of ${outputs.join(" and ")}`);
+          if (held.length > 0) withRows.add(lane);
+        }
+      }
+    }
+    // An empty list beside an empty matrix holds nothing: each lane has rows
+    // in one of those plans.
+    assert.deepEqual([...withRows].sort(), Object.keys(LANE_JOBS).sort(), "each planned lane has rows in one of the plans compared");
+  }
   // A push runs no downstream Clippy row: the products' closure-check rows
   // type-check them against a changed Core, so those are the downstream
   // rows; without a Core change a product's own rows are just its own.

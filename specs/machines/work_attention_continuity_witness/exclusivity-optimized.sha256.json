@@ -1,0 +1,576 @@
+{
+  "version": 1,
+  "schema": "WorkAttentionContinuityWitnessMachine",
+  "ci": {
+    "requested_profile": "ci",
+    "admission_profile": "ci",
+    "disposition": "optimized",
+    "model_sha256": "1e9d80f6377f9a9e9f18ba2592edcc7a1e443d920a686c6dc92569e276da954a",
+    "config_sha256": "6ec59998a907685857ae35706a4ccc05ff585fe0645341b39e2ad400c0babc16",
+    "incoming_companion_sha256": "290f79966bc2bf8167d5c925ed9266e0f60897829b06db0e2bf5b7001fa19ee6",
+    "output_companion_sha256": "10eb648f0cd24bda57138b5c21e0a8e2a546c571502e6cac5473450656ef360e",
+    "admitted_transitions": {
+      "IntendStartAnnounced": [
+        "AttentionAttemptBindingValues",
+        "0..2",
+        "0..2"
+      ],
+      "IntendStartPutBack": [
+        "AttentionAttemptBindingValues",
+        "0..2",
+        "0..2"
+      ],
+      "ObserveAnotherEpoch": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ObserveAnotherLedger": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ObserveCountsTheLedger": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ObserveUnseatsOnAResolutionNeverAnnounced": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ObserveUnseatsOnAStartLeftPending": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ObserveUnseatsOnAStartNeverCounted": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ObserveUnseatsOnAnAnnouncedResolutionTheLedgerLacks": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ObserveUnseatsOnStartsTheLedgerLacks": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ReseatASeatedWitness": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ReseatAnUnseatedWitness": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ReseatWhereNoWitnessWas": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "SettleStartAnotherEpoch": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "SettleStartAnotherLedger": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "SettleStartLeft": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "SettleStartNothingPending": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "SettleStartRolledBack": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "SettleStartRolledForward": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "StartCommittedAlreadyCounted": [
+        "AttentionAttemptBindingValues",
+        "0..2",
+        "0..2"
+      ],
+      "StartCommittedCounted": [
+        "AttentionAttemptBindingValues",
+        "0..2",
+        "0..2"
+      ],
+      "StartNotCommittedWithdrawn": [
+        "AttentionAttemptBindingValues",
+        "0..2"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:AttentionAttemptBindingValues": "AttentionAttemptBindingValuesCi",
+      "cfg:AttentionLedgerIdentityValues": "AttentionLedgerIdentityValuesCi",
+      "model:AttentionAttemptBindingValuesCi": "{\"alpha\", \"beta\"}",
+      "model:AttentionLedgerIdentityValuesCi": "{\"alpha\", \"beta\"}",
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]",
+      "model:OptionAttentionLedgerIdentityValues": "{None} \\cup {Some(x) : x \\in AttentionLedgerIdentityValues}",
+      "model:Some(v)": "[tag |-> \"some\", value |-> v]"
+    },
+    "binding_orders": {
+      "IntendStartAnnounced": [
+        "ledger_starts_after",
+        "attempt_count",
+        "binding"
+      ],
+      "IntendStartPutBack": [
+        "ledger_starts_after",
+        "binding",
+        "attempt_count"
+      ],
+      "ObserveAnotherEpoch": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_starts",
+        "ledger_resolutions"
+      ],
+      "ObserveAnotherLedger": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_starts",
+        "ledger_resolutions"
+      ],
+      "ObserveCountsTheLedger": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_resolutions",
+        "ledger_starts"
+      ],
+      "ObserveUnseatsOnAResolutionNeverAnnounced": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_resolutions",
+        "ledger_starts"
+      ],
+      "ObserveUnseatsOnAStartLeftPending": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_resolutions",
+        "ledger_starts"
+      ],
+      "ObserveUnseatsOnAStartNeverCounted": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_resolutions",
+        "ledger_starts"
+      ],
+      "ObserveUnseatsOnAnAnnouncedResolutionTheLedgerLacks": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_resolutions",
+        "ledger_starts"
+      ],
+      "ObserveUnseatsOnStartsTheLedgerLacks": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_resolutions",
+        "ledger_starts"
+      ],
+      "ReseatASeatedWitness": [
+        "store_identity",
+        "epoch",
+        "starts",
+        "resolutions"
+      ],
+      "ReseatAnUnseatedWitness": [
+        "store_identity",
+        "epoch",
+        "starts",
+        "resolutions"
+      ],
+      "ReseatWhereNoWitnessWas": [
+        "store_identity",
+        "epoch",
+        "starts",
+        "resolutions"
+      ],
+      "SettleStartAnotherEpoch": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_starts",
+        "row_known",
+        "row_starts"
+      ],
+      "SettleStartAnotherLedger": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_starts",
+        "row_known",
+        "row_starts"
+      ],
+      "SettleStartLeft": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_starts",
+        "row_known",
+        "row_starts"
+      ],
+      "SettleStartNothingPending": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_starts",
+        "row_known",
+        "row_starts"
+      ],
+      "SettleStartRolledBack": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_starts",
+        "row_known",
+        "row_starts"
+      ],
+      "SettleStartRolledForward": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_starts",
+        "row_known",
+        "row_starts"
+      ],
+      "StartCommittedAlreadyCounted": [
+        "binding",
+        "attempt_count",
+        "ledger_starts_after"
+      ],
+      "StartCommittedCounted": [
+        "binding",
+        "attempt_count",
+        "ledger_starts_after"
+      ],
+      "StartNotCommittedWithdrawn": [
+        "binding",
+        "attempt_count"
+      ]
+    }
+  },
+  "deep": {
+    "requested_profile": "deep",
+    "admission_profile": "deep",
+    "disposition": "optimized",
+    "model_sha256": "1e9d80f6377f9a9e9f18ba2592edcc7a1e443d920a686c6dc92569e276da954a",
+    "config_sha256": "059d837f7ee2e6c87c70ae54d03b94932af8a38a127f4a6348f7045629adb499",
+    "incoming_companion_sha256": "290f79966bc2bf8167d5c925ed9266e0f60897829b06db0e2bf5b7001fa19ee6",
+    "output_companion_sha256": "10eb648f0cd24bda57138b5c21e0a8e2a546c571502e6cac5473450656ef360e",
+    "admitted_transitions": {
+      "IntendStartAnnounced": [
+        "AttentionAttemptBindingValues",
+        "0..2",
+        "0..2"
+      ],
+      "IntendStartPutBack": [
+        "AttentionAttemptBindingValues",
+        "0..2",
+        "0..2"
+      ],
+      "ObserveAnotherEpoch": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ObserveAnotherLedger": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ObserveCountsTheLedger": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ObserveUnseatsOnAResolutionNeverAnnounced": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ObserveUnseatsOnAStartLeftPending": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ObserveUnseatsOnAStartNeverCounted": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ObserveUnseatsOnAnAnnouncedResolutionTheLedgerLacks": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ObserveUnseatsOnStartsTheLedgerLacks": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ReseatASeatedWitness": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ReseatAnUnseatedWitness": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ReseatWhereNoWitnessWas": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "SettleStartAnotherEpoch": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "SettleStartAnotherLedger": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "SettleStartLeft": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "SettleStartNothingPending": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "SettleStartRolledBack": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "SettleStartRolledForward": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "StartCommittedAlreadyCounted": [
+        "AttentionAttemptBindingValues",
+        "0..2",
+        "0..2"
+      ],
+      "StartCommittedCounted": [
+        "AttentionAttemptBindingValues",
+        "0..2",
+        "0..2"
+      ],
+      "StartNotCommittedWithdrawn": [
+        "AttentionAttemptBindingValues",
+        "0..2"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:AttentionAttemptBindingValues": "AttentionAttemptBindingValuesDeep",
+      "cfg:AttentionLedgerIdentityValues": "AttentionLedgerIdentityValuesDeep",
+      "model:AttentionAttemptBindingValuesDeep": "{\"alpha\", \"beta\"}",
+      "model:AttentionLedgerIdentityValuesDeep": "{\"alpha\", \"beta\"}",
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]",
+      "model:OptionAttentionLedgerIdentityValues": "{None} \\cup {Some(x) : x \\in AttentionLedgerIdentityValues}",
+      "model:Some(v)": "[tag |-> \"some\", value |-> v]"
+    },
+    "binding_orders": {
+      "IntendStartAnnounced": [
+        "ledger_starts_after",
+        "attempt_count",
+        "binding"
+      ],
+      "IntendStartPutBack": [
+        "ledger_starts_after",
+        "binding",
+        "attempt_count"
+      ],
+      "ObserveAnotherEpoch": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_starts",
+        "ledger_resolutions"
+      ],
+      "ObserveAnotherLedger": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_starts",
+        "ledger_resolutions"
+      ],
+      "ObserveCountsTheLedger": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_resolutions",
+        "ledger_starts"
+      ],
+      "ObserveUnseatsOnAResolutionNeverAnnounced": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_resolutions",
+        "ledger_starts"
+      ],
+      "ObserveUnseatsOnAStartLeftPending": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_resolutions",
+        "ledger_starts"
+      ],
+      "ObserveUnseatsOnAStartNeverCounted": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_resolutions",
+        "ledger_starts"
+      ],
+      "ObserveUnseatsOnAnAnnouncedResolutionTheLedgerLacks": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_resolutions",
+        "ledger_starts"
+      ],
+      "ObserveUnseatsOnStartsTheLedgerLacks": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_resolutions",
+        "ledger_starts"
+      ],
+      "ReseatASeatedWitness": [
+        "store_identity",
+        "epoch",
+        "starts",
+        "resolutions"
+      ],
+      "ReseatAnUnseatedWitness": [
+        "store_identity",
+        "epoch",
+        "starts",
+        "resolutions"
+      ],
+      "ReseatWhereNoWitnessWas": [
+        "store_identity",
+        "epoch",
+        "starts",
+        "resolutions"
+      ],
+      "SettleStartAnotherEpoch": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_starts",
+        "row_known",
+        "row_starts"
+      ],
+      "SettleStartAnotherLedger": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_starts",
+        "row_known",
+        "row_starts"
+      ],
+      "SettleStartLeft": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_starts",
+        "row_known",
+        "row_starts"
+      ],
+      "SettleStartNothingPending": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_starts",
+        "row_known",
+        "row_starts"
+      ],
+      "SettleStartRolledBack": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_starts",
+        "row_known",
+        "row_starts"
+      ],
+      "SettleStartRolledForward": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_starts",
+        "row_known",
+        "row_starts"
+      ],
+      "StartCommittedAlreadyCounted": [
+        "binding",
+        "attempt_count",
+        "ledger_starts_after"
+      ],
+      "StartCommittedCounted": [
+        "binding",
+        "attempt_count",
+        "ledger_starts_after"
+      ],
+      "StartNotCommittedWithdrawn": [
+        "binding",
+        "attempt_count"
+      ]
+    }
+  }
+}

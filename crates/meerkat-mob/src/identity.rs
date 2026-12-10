@@ -1676,15 +1676,18 @@ impl IdentityIntentRecord {
 }
 
 mod created;
+pub(crate) use created::SeatLabelRow;
 pub use created::{
     CREATED_IDENTITY_SCHEMA_VERSION, CreatedIdentityObservation, CreatedIdentityPresence,
     CreatedIdentityProvenance, CreatedIdentityRecord, CreatedIdentitySpec,
-    IDENTITY_CHANGE_BATCH_MAX, IDENTITY_CHANGE_RECEIPT_SCHEMA_VERSION, IdentityAddressability,
-    IdentityAdoptedFrom, IdentityChangeConsent, IdentityChangeEntryOutcome, IdentityChangeKind,
-    IdentityChangeReceipt, IdentityChangeReceiptEntry, IdentityChangeReceiptObservation,
-    IdentityChangeRequester, IdentityEntered, IdentityPolicyOutcome, IdentityPreparationMode,
-    IdentityRemovalRecord, IdentitySourceEvidence, OwnedEdgeAdmission, OwnedIdentityEdge,
-    PendingRoleMigration, classify_created_identity_row,
+    IDENTITY_CHANGE_BATCH_MAX, IDENTITY_CHANGE_RECEIPT_SCHEMA_VERSION,
+    IDENTITY_TOOL_CHOICE_NOT_TAKEN, IdentityAddressability, IdentityAdoptedFrom,
+    IdentityChangeConsent, IdentityChangeEntryOutcome, IdentityChangeKind, IdentityChangeReceipt,
+    IdentityChangeReceiptEntry, IdentityChangeReceiptObservation, IdentityChangeRequester,
+    IdentityEntered, IdentityPolicyOutcome, IdentityPreparationMode, IdentityRemovalRecord,
+    IdentitySourceEvidence, IdentityToolChoiceGate, IdentityToolFamily, IdentityToolOverrides,
+    IdentityToolSwitch, OwnedEdgeAdmission, OwnedIdentityEdge, PendingRoleMigration,
+    classify_created_identity_row, identity_single_tool_family, identity_single_tool_names,
 };
 mod created_set;
 pub(crate) use created_set::created_set_digest_of_rows;

@@ -65,6 +65,23 @@ pub enum CoreApplyFailureCauseKind {
     ExecutorControlFailed,
     ExecutorInternal,
     Unknown,
+    /// The executor refused the request before anything of it ran, and the
+    /// same request offered again would be refused again. The runtime ends
+    /// the run's inputs as never executed after this one apply, without
+    /// offering them again, and keeps the runtime that refused the request.
+    ///
+    /// An executor gives this kind only for a request of which nothing ran
+    /// under an earlier apply either. What a caller may rely on is this
+    /// kind, on the failed apply it was answered. The reason the runtime
+    /// stores for the input ("never executed") is stored for other ends too
+    /// (a run that never began executing, a request refused for its
+    /// reasoning effort level) and does not by itself say that nothing of
+    /// the request ran. A refusal of a
+    /// request an earlier apply held (a stage attempt past the first, a
+    /// resumed run) is not this kind: it stays a rejected primitive, whose
+    /// input is offered again up to the runtime's attempt cap and then ends
+    /// by that cap, which says nothing of whether the request ran.
+    RequestRefused,
 }
 
 impl CoreApplyFailureCauseKind {
@@ -79,6 +96,7 @@ impl CoreApplyFailureCauseKind {
             Self::ExecutorControlFailed => "ExecutorControlFailed",
             Self::ExecutorInternal => "ExecutorInternal",
             Self::Unknown => "Unknown",
+            Self::RequestRefused => "RequestRefused",
         }
     }
 
@@ -93,6 +111,7 @@ impl CoreApplyFailureCauseKind {
             "ExecutorControlFailed" => Some(Self::ExecutorControlFailed),
             "ExecutorInternal" => Some(Self::ExecutorInternal),
             "Unknown" => Some(Self::Unknown),
+            "RequestRefused" => Some(Self::RequestRefused),
             _ => None,
         }
     }
@@ -103,11 +122,12 @@ impl CoreApplyFailureCauseKind {
 pub struct CoreApplyFailureCause {
     pub kind: CoreApplyFailureCauseKind,
     pub message: String,
-    /// The typed reason of the agent error that failed the apply, when the
-    /// failed turn's error must carry it: a scoped tool grant gate the
-    /// session's build refused. The runtime puts it on the failed run's
-    /// [`TurnErrorMetadata::reason`], so a surface answers the refusal as it
-    /// answers the session error. `None` for every other failure.
+    /// The typed reason of the error that failed the apply, when the failed
+    /// turn's error must carry it: a scoped tool grant gate the session's
+    /// build refused, or a refused `reasoning_effort` level. The runtime
+    /// puts it on the failed run's [`TurnErrorMetadata::reason`], so a
+    /// surface answers the turn as it answers the session error. `None` for
+    /// every other failure.
     pub reason: Option<crate::event::AgentErrorReason>,
 }
 
@@ -166,6 +186,12 @@ impl CoreApplyFailureCause {
         Self::new(CoreApplyFailureCauseKind::Unknown, message)
     }
 
+    /// The request was refused before anything of it ran, under this apply
+    /// or an earlier one ([`CoreApplyFailureCauseKind::RequestRefused`]).
+    pub fn request_refused(message: impl Into<String>) -> Self {
+        Self::new(CoreApplyFailureCauseKind::RequestRefused, message)
+    }
+
     pub fn from_agent_error(error: &AgentError) -> Self {
         match error.primary_error() {
             AgentError::HookDenied { .. } => Self::hook_denied(error.to_string()),
@@ -190,6 +216,12 @@ impl CoreApplyFailureCause {
     pub fn from_session_error(error: &SessionError) -> Self {
         match error.primary_error() {
             SessionError::Agent(agent_error) => Self::from_agent_error(agent_error),
+            // A build that provider authentication prevented carries no
+            // typed reason: the reason is a closed set a released process
+            // decodes strictly, and this cause and the turn error made from
+            // it keep their released members. The failure's sentence is the
+            // message. A surface that holds the typed failure answers it
+            // itself (JSON-RPC records it for the turn's inputs).
             _ => Self::runtime_turn(error.to_string()),
         }
     }
@@ -367,6 +399,14 @@ impl CoreExecutorError {
 
     pub fn apply_failed_runtime_turn(message: impl Into<String>) -> Self {
         Self::apply_failed(CoreApplyFailureCause::runtime_turn(message))
+    }
+
+    /// A failed apply whose cause is a refused request
+    /// ([`CoreApplyFailureCauseKind::RequestRefused`]): nothing of the
+    /// request ran, under this apply or an earlier one, and the runtime does
+    /// not offer it again.
+    pub fn apply_failed_request_refused(message: impl Into<String>) -> Self {
+        Self::apply_failed(CoreApplyFailureCause::request_refused(message))
     }
 
     pub fn terminal_failure(
@@ -1827,6 +1867,10 @@ pub enum SettledRunCause {
     /// later start found the run.
     RequeueExpired,
     /// The runtime refused to resume the run.
+    ///
+    /// The same cause also names the end of a run left marked resumable with
+    /// no input bound to it: nothing refused that run, there was nothing to
+    /// resume. Its terminal reads as a refused resume's.
     ResumeRefused,
     /// A stop that keeps no work ended the run before it resumed.
     Cancelled,
@@ -2173,6 +2217,29 @@ pub trait CoreExecutorTranscriptNoticeHandle: Send + Sync {
     ) -> Result<(), CoreExecutorError>;
 }
 
+/// Whether the runtime's loop can show that a dispatch is the first one of
+/// its run's inputs. The loop states it to the executor right before the
+/// `apply` it speaks of ([`CoreExecutor::state_first_dispatch`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RunFirstDispatch {
+    /// The loop staged the run's inputs for this dispatch, the runtime's
+    /// machine holds one stage of each of them, and the run is no resumed
+    /// one: nothing of the run was handed to an executor before.
+    Shown,
+    /// A first dispatch cannot be shown. The inputs were staged before (a
+    /// failed apply returned one to its lane, a restart rolled a staged
+    /// input back, or a staging was refused before any executor was
+    /// called), or the run is resumed (it is dispatched again without a new
+    /// stage, from a committed round or from its inputs), or the loop could
+    /// not read the machine's count for every input. An earlier apply may
+    /// have run some of the request. The loop logs which of these it knew.
+    ///
+    /// The machine counts more than dispatches, so a request of which
+    /// nothing ran can read so too.
+    NotShown,
+}
+
 /// The interface core exposes for the runtime layer to apply run primitives.
 ///
 /// The runtime layer creates an implementation that wraps an `Agent` and
@@ -2184,6 +2251,22 @@ pub trait CoreExecutorTranscriptNoticeHandle: Send + Sync {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 pub trait CoreExecutor: Send + Sync {
+    /// The runtime's loop says, right before each [`Self::apply`] it makes
+    /// for a run, whether it can show that this dispatch is the first one
+    /// of the run's inputs.
+    ///
+    /// The default keeps nothing: an executor that asks nothing of a first
+    /// dispatch needs no change. An executor that reads the statement keeps
+    /// it with the run it names and reads it in the `apply` of that run; an
+    /// `apply` with no statement for its run is read as
+    /// [`RunFirstDispatch::NotShown`], never as a first dispatch. An
+    /// executor that hands `apply` on to another executor hands this
+    /// statement on to it too, or that executor reads every dispatch as
+    /// one that cannot be shown first.
+    fn state_first_dispatch(&mut self, run_id: &RunId, first_dispatch: RunFirstDispatch) {
+        let _ = (run_id, first_dispatch);
+    }
+
     /// Explicit support for forwarding the native work context into every
     /// model/tool boundary. The runtime refuses governed admission when the
     /// selected executor does not implement this contract.
@@ -2622,6 +2705,21 @@ mod tests {
     }
 
     #[test]
+    fn the_request_refused_kind_has_a_text_form_and_reads_back_from_it() {
+        let err = CoreExecutorError::apply_failed_request_refused("refused before it ran");
+        let cause = err.apply_failure_cause();
+
+        assert_eq!(cause.kind, CoreApplyFailureCauseKind::RequestRefused);
+        assert_eq!(cause.kind.as_str(), "RequestRefused");
+        assert_eq!(
+            CoreApplyFailureCauseKind::from_wire_str("RequestRefused"),
+            Some(CoreApplyFailureCauseKind::RequestRefused)
+        );
+        assert!(cause.reason().is_none());
+        assert!(!err.requires_runtime_teardown());
+    }
+
+    #[test]
     fn hook_denial_agent_error_maps_to_typed_apply_failure_cause() {
         let error = AgentError::HookDenied {
             hook_id: crate::hooks::HookId::new("guard"),
@@ -2678,5 +2776,30 @@ mod tests {
             CoreApplyFailureCause::runtime_turn("loop-minted").reason(),
             None
         );
+    }
+
+    /// A build that provider authentication prevented crosses the executor
+    /// boundary as an ordinary apply failure of the turn: the cause carries
+    /// the failure's sentence as its message and no typed reason, so the
+    /// failed turn's error is what a released process writes for it.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_provider_auth_failure_crosses_the_executor_boundary_without_a_typed_reason() {
+        let failure = crate::service::SessionProviderAuthFailure {
+            kind: crate::AuthErrorKind::UserReauthRequired,
+            provider: crate::Provider::OpenAI,
+            realm_id: Some(crate::RealmId::parse("global").unwrap()),
+            binding_id: Some(crate::BindingId::parse("copilot_openai").unwrap()),
+        };
+        let session_error = SessionError::provider_auth_failure(failure);
+        let sentence = session_error.to_string();
+        let err = CoreExecutorError::apply_failed_from_session_error(session_error);
+        let cause = err.apply_failure_cause();
+        assert_eq!(
+            cause,
+            CoreApplyFailureCause::runtime_turn(sentence),
+            "the cause is the plain apply failure over the failure's sentence"
+        );
+        assert_eq!(cause.reason(), None);
     }
 }

@@ -80,6 +80,48 @@ pub enum WorkGraphError {
         unexpected_objects: Vec<String>,
         changed_objects: Vec<String>,
     },
+    /// An item write that carries a mark for the attention weighing ledger
+    /// was valid and was NOT made: what the write owes the ledger could not
+    /// be told or recorded (a weighing record of the item, its binding or
+    /// the ledger's head does not read). Nothing was committed: no item, no
+    /// move, no mark. The operation may be asked again later through the
+    /// same entry; a write that drops the mark is no way around it.
+    ///
+    /// As [`crate::WorkGraphService`] answers it, the error names a binding
+    /// only to its own caller: `binding_id` is the binding whose record or
+    /// body did not read where that binding is the bound caller's own, and
+    /// `None` otherwise (and when the ledger's head is what does not
+    /// read). `detail` is one fixed sentence and decides nothing; what the
+    /// store said is written to the host's log. A store's own answer
+    /// (`AttentionMarkedWriteError`, converted by `From`) carries the
+    /// store's binding and text as they are.
+    ///
+    /// The same answer, with `binding_id` `None`, is given to any write that
+    /// appends an event through a store object that was built for a host
+    /// that opted in to the ledger and holds no continuity witness, over a
+    /// file that holds a ledger: only a witness holder's write is accounted
+    /// for by the ledger, so that write would pass it. Nothing was committed
+    /// there either; the write is made through the host that holds the
+    /// witness. Its `detail` is a fixed sentence of its own that says so; it
+    /// names no binding, and the service answers it as it is.
+    #[error(
+        "the item write was not made: its part in the attention weighing ledger could not be recorded (binding {binding_id:?}): {detail}"
+    )]
+    AttentionMarkNotMade {
+        binding_id: Option<String>,
+        detail: String,
+    },
+    /// The commit call of an item write that carries a mark for the
+    /// attention weighing ledger failed, and whether the write was
+    /// committed is NOT known: the call can fail after the transaction
+    /// became durable as well as before. The write and its part in the
+    /// ledger went the same way. Read the item again before asking again:
+    /// a caller neither reports the write as not made nor makes it again
+    /// on this answer. `detail` is the storage engine's text, for a log.
+    #[error(
+        "the commit call of the item write failed and whether the write was committed is not known; read the item again: {detail}"
+    )]
+    CommitNotKnown { detail: String },
 }
 
 impl WorkGraphError {

@@ -5,29 +5,28 @@ icon: "rocket"
 ---
 
 <Note>
-Download the complete CLI archive from the
-[Connect 0.9.16 release](https://github.com/lukacf/meerkat/releases/tag/connect-v0.9.16).
-Platform: Linux x86_64 with glibc 2.39, the floor read from the released
-binaries. No macOS arm64 products are part of this release. Verify the
-accompanying checksum before running it.
+Choose a published `connect-vX.Y.Z` tag from [Connect releases](https://github.com/lukacf/meerkat/releases?q=connect-v).
+Check the release's platform list. Connect 0.9.16 shipped Linux x86_64 binaries
+requiring glibc 2.39 and no macOS arm64 archive. Download the complete CLI
+archive and verify its accompanying checksum before running it.
 See [platforms and installation options](/availability) for application integration.
 </Note>
 
 ## Standalone CLI
 
-Install [Meerkat Core 0.9.16](https://github.com/lukacf/meerkat/releases/tag/v0.9.16),
-the Core release Connect 0.9.16 was built and released with,
-for ordinary `rkat` agent work after setup. The Connect archive supplies its own Python, Node/npm, integration
+For ordinary `rkat` agent work after setup, install Core at the version in the
+root `Cargo.toml` (`workspace.package.version`) at the selected Connect tag. The Connect archive supplies its own Python, Node/npm, integration
 library and setup resources; you do not need to install those separately.
 
 <Steps>
   <Step title="Download and extract the complete CLI archive">
-    Download the CLI archive and its `.sha256` companion:
+    Set `CONNECT_VERSION` to the numeric part of your selected tag. For a release that lists Linux x86_64, download its CLI archive and `.sha256` companion:
 
     ```sh
-    platform=linux-x86_64 # 0.9.16 has no macos-arm64 archive.
-    archive="meerkat-connect-0.9.16-$platform.tar.gz"
-    release=https://github.com/lukacf/meerkat/releases/download/connect-v0.9.16
+    : "${CONNECT_VERSION:?Set CONNECT_VERSION from the published Connect tag}"
+    platform=linux-x86_64
+    archive="meerkat-connect-${CONNECT_VERSION}-$platform.tar.gz"
+    release="https://github.com/lukacf/meerkat/releases/download/connect-v${CONNECT_VERSION}"
     curl -fLO "$release/$archive"
     curl -fLO "$release/$archive.sha256"
     ```

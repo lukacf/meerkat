@@ -1,0 +1,1373 @@
+# WorkExchangeLifecycleMachine Mapping Note
+
+<!-- GENERATED_COVERAGE_START -->
+## Generated Coverage
+This section is generated from the Rust machine catalog. Do not edit it by hand.
+
+### Machine
+- `WorkExchangeLifecycleMachine`
+
+### Code Anchors
+- `work_exchange_lifecycle` (machine `WorkExchangeLifecycleMachine`): `crates/meerkat-workgraph/src/machines/work_exchange_lifecycle.rs` — WorkExchangeLifecycleMachine owns the applied work order exchange declaration of one host realm: the table of rows as the record holds it (which rows are in force and at which generation, which are withdrawn and since which revision, and for each pair id the highest generation of it that was settled); the step from one declaration to the next (a row kept, withdrawn or started as a new generation, a rollback refused, the applied revision with other content a conflict, a new row refused over too many withdrawn rows); the phases of an apply from its mark to the three ends of its record's write, with the swap of the table and the replacement of every seat mark in one transition; what became of the declaration the launch carried, a launch that speaks for no composition and a refused launch included; the seat marks an apply made and their forgetting at every load of a member's mob; which use a row admits, in a run that declared the table and between two mobs of this host; the settle of a withdrawn row no graph holds an open half of, which raises its pair's settled generation; and whether the host may ask to end an open half (of a row withdrawn in the table, or of a generation at or below its pair's settled one, never of a row in force). Every input carries what the shell read as raw facts, rows, members and seats are references the machine compares and never reads, and an input out of its order is no input of the lifecycle
+
+### Scenarios
+- `work_exchange_open` — work_exchange_lifecycle_machine.rs::the_run_is_opened_once opens a run that speaks and one that speaks for no composition with what the open states, and answers a second open as no input in whatever phase
+- `work_exchange_record_read` — work_exchange_lifecycle_machine.rs::a_read_exchanges_the_whole_table_for_the_record hands in a record's rows in force, withdrawn and settled and takes them as the table at the record's revision, begins the next read with no table and takes a record with no document as a table at revision 0, and answers each input of a read out of its order as no input
+- `work_exchange_unreadable_record` — work_exchange_lifecycle_machine.rs::a_record_that_is_no_table_is_held_unreadable_and_puts_no_row_in_force holds a record unreadable where its document is not read, two rows are in force for one pair id, a reference stands twice, a row is withdrawn at or before its generation or has none, a row stands at its pair's settled generation, a pair id has two settled entries, a settled entry has no generation, or a generation, a withdrawal or a settled entry is later than the revision; then no row, no settled entry and no mark stands, nothing is applied or settled over it, no row is in force, no offer is applied and the host may not ask to end a half
+- `work_exchange_candidate_launch` — work_exchange_lifecycle_machine.rs::a_launch_that_speaks_for_no_composition_reads_once_and_changes_nothing lets a launch that speaks for no composition read the record once, refuses its second read, its apply, its settle and its change, lists the row it read as not in force and admitting nothing, forgets nothing at a load, takes its declaration once as not applied (over a table and over a record that is no table), and refuses a launch whose declaration holds a row of another gateway
+- `work_exchange_apply_refusals` — work_exchange_lifecycle_machine.rs::an_apply_is_refused_in_the_order_of_its_checks refuses an apply whose declaration holds a row of another gateway before anything is read, answers one before the record is read as no input, then refuses records that keep nothing, a declaration with no revision (as no input) and a lower revision as a rollback, and begins a declaration in an idle run only
+- `work_exchange_declaration_step` — work_exchange_lifecycle_machine.rs::a_declaration_steps_the_table_by_each_rows_authority withdraws every row in force a declaration does not keep, keeps a row declared with the same authority at its generation, starts a new generation at the declaration's revision for another authority of a pair and for a new pair, names a new acceptor only where no row in force names it, answers a pair declared twice and a wrong row reference as no input, judges without changing anything, leaves the table as read when the declaration is given up, and marks a kept row whose content changed
+- `work_exchange_applied_revision` — work_exchange_lifecycle_machine.rs::the_applied_revision_is_the_same_declaration_or_a_conflict judges a declaration at the applied revision as a conflict where it has fewer rows, another row, another authority or other content, stages nothing for it and neither pins nor marks it; judges the same rows as unchanged, writes nothing and replaces every mark by the seats the apply read, keeping a seat only for a member a row names whose mob has the same load number, stated at the read and at the pin
+- `work_exchange_apply_written` — work_exchange_lifecycle_machine.rs::an_apply_marks_its_rows_before_the_write_and_swaps_when_it_is_written marks the rows an apply removes and the member it newly names before its record is written, answers a marked row as pending, a kept row as in force and a staged row as not in force, answers every name of the newly named member's mob as not known, and at a write known to have written swaps the table at the new revision and replaces every mark in the one transition
+- `work_exchange_write_ends` — work_exchange_lifecycle_machine.rs::a_write_known_not_to_have_written_clears_the_apply_and_one_of_no_known_outcome_keeps_its_marks leaves the run as it was before the apply at a write known not to have written; at a write of no known outcome keeps the marked row pending and the newly named member not known, ends the whole mob's not known, begins no change over it, and clears what the apply marked at the next read of the record, whose table at the written revision this run did not declare
+- `work_exchange_withdrawn_limit` — work_exchange_lifecycle_machine.rs::a_new_row_is_refused_over_too_many_withdrawn_rows_and_a_removal_never_is judges a declaration that puts a new row in force over more withdrawn rows than the limit as too many withdrawn and never marks it, takes the same step within the limit, and never refuses a declaration that puts no row in force: every row in force is withdrawn at its revision
+- `work_exchange_launch_standings` — work_exchange_lifecycle_machine.rs::the_declaration_a_launch_carried_gets_one_standing answers the launch's declaration before the record is read and without a revision as no input, takes it once, and gives it its standing without a write: older than the applied one, not applied over a record that is no table, the same as the applied one (this run then declared the table and its rows are in force), in conflict with the applied one, or too many withdrawn; a launch's declaration is not given up, and an apply's mark and pin are no inputs for it
+- `work_exchange_launch_write` — work_exchange_lifecycle_machine.rs::a_launch_applies_a_newer_declaration_by_its_record_or_is_refused asks for the record's write for a launch's newer declaration and marks the member it newly names before that write, so that every name of that member's mob is not known while it is under way; applies it when the write is known to have written, with what it marked cleared, no seat pinned and the launch's declaration standing as the applied one; refuses the launch, with no way out, where the declaration was not recorded, was recorded with no known outcome, or holds a row of another gateway
+- `work_exchange_settle` — work_exchange_lifecycle_machine.rs::a_withdrawn_row_is_settled_only_where_no_graph_holds_an_open_half answers a settle before the record is read as no input, refuses it where the records keep nothing, for a row that is not withdrawn and where either graph holds an open half; settles nothing where the write did not answer written; and at a write known to have written takes the row out of the table, keeps its generation as its pair's settled entry and keeps a mark only for a member another row names. The host may ask to end a half of a withdrawn or settled row only
+- `work_exchange_load` — work_exchange_lifecycle_machine.rs::a_load_of_a_mob_forgets_every_mark_of_its_members forgets every mark of a member of a mob when a load of it begins and when it is loaded, in an idle run and inside an apply's write alike, leaves the marks of other mobs, and refuses a load in a run that is not opened
+- `work_exchange_use` — work_exchange_lifecycle_machine.rs::a_row_admits_a_use_only_in_a_run_that_declared_the_table admits no use of a row this run did not declare; in a run that declared the table admits a member's own offer only by a member the row names, to its acceptor and from exactly the seat an apply marked, admits what the host carries back, carries in and what the acceptor holds without a mark, admits only the pair's row in force at its generation, answers a use of a row an apply marked as not decided, and admits nothing under a row between a mob and itself
+- `work_exchange_offer` — work_exchange_lifecycle_machine.rs::an_offer_is_answered_from_the_mark_of_an_apply_in_this_load answers an offer to a member as not applied before the record is read, as not declared where no row in force names the member as its acceptor, as not applied where a row in force names it and no apply pinned its seat, and as applied at the seat an apply pinned; a mark under the reference of another member is no mark of the asked one
+- `work_exchange_declared_revision` — work_exchange_lifecycle_machine.rs::a_table_read_at_another_revision_is_not_the_one_this_run_declared answers the table as declared by this run only at the revision an apply answered at: a table read later at another revision is not declared, puts no row in force and admits no use, until an apply answers at that revision; an offer to a member whose seat is pinned is then not known, never applied, until that apply answers, while a member no row names stays not declared; the launch's declaration holds its revision the same way
+- `work_exchange_launch_marks` — work_exchange_lifecycle_machine.rs::the_launch_marks_its_rows_and_its_newly_named_members_as_an_apply_does marks the row a launch's newer declaration withdraws and the member it newly names before its record is written, as an apply does: in a run that declared the table the marked row is pending, a use under it is not decided and every name of the newly named member's mob is not known during the write; at a write known to have written swaps the table, clears what the launch marked, pins no seat and leaves the marks an apply left
+- `work_exchange_withdrawn_names_nobody` — work_exchange_lifecycle_machine.rs::a_withdrawn_row_names_nobody_for_a_new_offer answers an offer to a member only a withdrawn row names as not declared, though the mark of that member is kept; a declaration that names the member again under a new pair id names it newly: not known during the write, and still not known after a write of no known outcome
+- `work_exchange_pinned_row` — work_exchange_lifecycle_machine.rs::an_offer_is_applied_only_by_a_row_that_stood_at_the_pin answers an offer as applied only where a row in force that stood at the latest pin names the member: a mark kept for a member a withdrawn row names does not apply a row put in force later, whether the launch's declaration put it in force after an apply withdrew the member's row or a write of no known outcome had written it and the record was read back; the member is declared and not applied until an apply pins at the row's revision; a member a row that stood at the pin names is applied as before under the launch's declaration, and not known under the table read back, which this run did not declare
+- `work_exchange_pinned_row_offers` — work_exchange_lifecycle_machine.rs::a_members_own_offer_is_admitted_only_under_a_row_that_stood_at_the_pin admits a member's own offer only under a row in force that stood at the latest pin: under a row the launch's declaration put in force after an apply, the mark that apply left admits no offer, while the host's own carrying is admitted and the rows that stood at the pin admit as before, until an apply pins at the row's revision; a run whose table only the launch declared answers the same; and under a table a write of no known outcome left and this run did not declare, no use is admitted until the apply made again pins
+- `work_exchange_unresolved_offer` — work_exchange_lifecycle_machine.rs::an_offer_to_a_member_a_lost_write_newly_names_is_not_known_until_the_record_is_read_again answers an offer to a member that a write of no known outcome newly names as not known while the machine stands unresolved, and every other name as it stands; after the record is read again answers that member as not declared where the write had not written and as declared and not applied where it had, until the apply made again pins its seat, and a member whose seat is pinned as not known under the table read back until that apply answers; a member a row in force names is never answered as not declared
+- `work_exchange_launch_stands` — work_exchange_lifecycle_machine.rs::whether_the_launchs_declaration_stands_as_the_applied_one_is_the_machines_answer answers whether the launch's declaration stands as the applied one: not for a run that is not opened, never for a launch that speaks for no composition, not where the launch carried none or got another standing, not before the launch's write is known to have written; it stands once the launch applied it or carried the applied one, until an apply at run time swaps the table to another revision, a later read finds the table at another revision or the record is no table; a question that meets a read is no input
+- `work_exchange_change` — work_exchange_lifecycle_machine.rs::whether_a_change_may_begin_is_asked_before_the_record_is_read refuses the question in a run that is not opened, refuses a change whose declaration holds a row of another gateway first and then one where the records keep nothing, lets a change begin otherwise, and answers the question as out of its order while a read or a write is under way
+- `work_exchange_questions_out_of_place` — work_exchange_lifecycle_machine.rs::a_question_that_meets_a_read_is_a_fault_and_one_to_a_run_not_opened_is_refused answers every question that meets a read under way as no input of the lifecycle, never as nothing in force, and refuses every question to a run that is not opened
+- `work_exchange_sever_at_or_below` — work_exchange_lifecycle_machine.rs::the_sever_is_asked_at_or_below_the_highest_settled_generation_of_its_pair answers the sever's question by the pair's one settled entry: the host may ask to end a half at that generation and at every generation below it, though the record keeps no entry of the lower ones, and for a row withdrawn in the table above it; it may not ask above the entry for a row the table does not hold, for a row in force whatever its pair's entry says, for no generation, or for a pair with no entry
+- `work_exchange_settled_entry` — work_exchange_lifecycle_machine.rs::a_pair_keeps_one_settled_entry_which_a_settle_raises_and_never_lowers keeps one settled entry for a pair id, the highest generation of it that was settled: the first settle of a pair makes its entry, a settle of a higher generation raises it, and a settle of a lower generation leaves it where it is; the settled row leaves the table each time, and the sever's question follows the raised entry
+- `work_exchange_totality` — work_exchange_lifecycle_machine.rs::every_phase_answers_every_input gives every input to a machine in each of the nine phases: each has an arm, answers at most once, and an input that is refused or is no input of the lifecycle changes nothing
+
+### Transitions
+- `OpenSpeaking`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_open`
+- `OpenCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_open`
+- `OpenAgainCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_open`
+- `OpenAgainRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `OpenAgainIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `OpenAgainReading`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_open`
+- `OpenAgainDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `OpenAgainMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_open`
+- `OpenAgainUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `OpenAgainSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `BeginRecordReadIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_record_read`, `work_exchange_declared_revision`
+- `BeginRecordReadUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_write_ends`, `work_exchange_pinned_row`, `work_exchange_pinned_row_offers`, `work_exchange_unresolved_offer`
+- `BeginRecordReadCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_candidate_launch`
+- `BeginRecordReadCandidateAgain`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_candidate_launch`
+- `BeginRecordReadOutOfOrderClosed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_record_read`
+- `BeginRecordReadOutOfOrderRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_write`
+- `BeginRecordReadOutOfOrderReading`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_record_read`
+- `BeginRecordReadOutOfOrderDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `BeginRecordReadOutOfOrderMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `BeginRecordReadOutOfOrderSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `AdoptRowInForce`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_record_read`
+- `AdoptRowWithdrawn`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_record_read`
+- `AdoptRowInForceMalformed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_unreadable_record`
+- `AdoptRowWithdrawnMalformed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_unreadable_record`
+- `AdoptRowOutOfOrderClosed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `AdoptRowOutOfOrderCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `AdoptRowOutOfOrderRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `AdoptRowOutOfOrderIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_record_read`
+- `AdoptRowOutOfOrderDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `AdoptRowOutOfOrderMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `AdoptRowOutOfOrderUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `AdoptRowOutOfOrderSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `AdoptSettled`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_record_read`, `work_exchange_sever_at_or_below`, `work_exchange_settled_entry`
+- `AdoptSettledMalformed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_unreadable_record`
+- `AdoptSettledOutOfOrderClosed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `AdoptSettledOutOfOrderCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `AdoptSettledOutOfOrderRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `AdoptSettledOutOfOrderIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_record_read`
+- `AdoptSettledOutOfOrderDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `AdoptSettledOutOfOrderMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `AdoptSettledOutOfOrderUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `AdoptSettledOutOfOrderSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `EndRecordRead`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_record_read`, `work_exchange_write_ends`, `work_exchange_declared_revision`, `work_exchange_pinned_row`, `work_exchange_pinned_row_offers`, `work_exchange_unresolved_offer`
+- `EndRecordReadCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_candidate_launch`
+- `EndRecordReadUnreadable`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_unreadable_record`, `work_exchange_launch_stands`
+- `EndRecordReadUnreadableCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_candidate_launch`
+- `EndRecordReadOutOfOrderClosed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `EndRecordReadOutOfOrderCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `EndRecordReadOutOfOrderRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `EndRecordReadOutOfOrderIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_record_read`
+- `EndRecordReadOutOfOrderDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `EndRecordReadOutOfOrderMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `EndRecordReadOutOfOrderUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `EndRecordReadOutOfOrderSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ApplyRouteNotServedCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_candidate_launch`
+- `ApplyRouteNotServedIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_refusals`
+- `ApplyByACandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_candidate_launch`
+- `ApplyRecordsKeepNothing`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_refusals`
+- `ApplyOverUnreadable`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_unreadable_record`
+- `ApplyBeforeARead`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_refusals`
+- `ApplyWithoutRevision`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_refusals`
+- `ApplyRollback`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_refusals`
+- `BeginApply`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_refusals`, `work_exchange_declaration_step`
+- `LaunchTakenTwiceCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_candidate_launch`
+- `LaunchTakenTwiceIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_standings`
+- `LaunchRouteNotServedCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_candidate_launch`
+- `LaunchRouteNotServed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_write`
+- `LaunchBeforeAReadCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_candidate_launch`
+- `LaunchBeforeAReadIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_standings`
+- `LaunchOverUnreadableCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_candidate_launch`
+- `LaunchOverUnreadableIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_standings`
+- `LaunchByACandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_candidate_launch`, `work_exchange_launch_stands`
+- `LaunchWithoutRevision`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_standings`
+- `LaunchOlderThanApplied`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_standings`, `work_exchange_launch_stands`
+- `BeginLaunch`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_standings`, `work_exchange_launch_write`, `work_exchange_launch_marks`, `work_exchange_pinned_row`, `work_exchange_pinned_row_offers`
+- `BeginDeclarationOutOfOrderClosed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_refusals`
+- `BeginDeclarationOutOfOrderRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_write`
+- `BeginDeclarationOutOfOrderReading`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `BeginDeclarationOutOfOrderDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_refusals`
+- `BeginDeclarationOutOfOrderMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `BeginDeclarationOutOfOrderUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_write_ends`
+- `BeginDeclarationOutOfOrderSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `DeclareRowTwice`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_declaration_step`
+- `DeclareRowAgainstAnotherRow`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_declaration_step`
+- `DeclareRowKept`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_declaration_step`, `work_exchange_launch_marks`, `work_exchange_withdrawn_names_nobody`, `work_exchange_pinned_row`, `work_exchange_pinned_row_offers`
+- `DeclareRowStaged`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_declaration_step`, `work_exchange_launch_write`, `work_exchange_launch_marks`, `work_exchange_withdrawn_names_nobody`, `work_exchange_pinned_row`, `work_exchange_pinned_row_offers`
+- `DeclareRowStaleReference`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_declaration_step`
+- `DeclareRowDiffers`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_applied_revision`
+- `DeclareRowOutOfOrderClosed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `DeclareRowOutOfOrderCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `DeclareRowOutOfOrderRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `DeclareRowOutOfOrderIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_declaration_step`
+- `DeclareRowOutOfOrderReading`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `DeclareRowOutOfOrderMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `DeclareRowOutOfOrderUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `DeclareRowOutOfOrderSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `JudgeUnchanged`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_applied_revision`, `work_exchange_pinned_row`, `work_exchange_pinned_row_offers`, `work_exchange_unresolved_offer`
+- `JudgeConflict`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_applied_revision`
+- `JudgeTooManyWithdrawn`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_withdrawn_limit`
+- `JudgeStep`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_declaration_step`, `work_exchange_withdrawn_limit`, `work_exchange_withdrawn_names_nobody`, `work_exchange_pinned_row`, `work_exchange_pinned_row_offers`, `work_exchange_unresolved_offer`
+- `JudgeDeclarationOutOfOrderClosed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `JudgeDeclarationOutOfOrderCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `JudgeDeclarationOutOfOrderRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `JudgeDeclarationOutOfOrderIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_declaration_step`
+- `JudgeDeclarationOutOfOrderReading`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `JudgeDeclarationOutOfOrderMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `JudgeDeclarationOutOfOrderUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `JudgeDeclarationOutOfOrderSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `AbandonDeclaration`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_declaration_step`, `work_exchange_applied_revision`, `work_exchange_withdrawn_limit`
+- `AbandonLaunchDeclaration`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_standings`
+- `AbandonDeclarationOutOfOrderClosed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `AbandonDeclarationOutOfOrderCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `AbandonDeclarationOutOfOrderRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `AbandonDeclarationOutOfOrderIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_declaration_step`
+- `AbandonDeclarationOutOfOrderReading`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `AbandonDeclarationOutOfOrderMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_written`
+- `AbandonDeclarationOutOfOrderUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `AbandonDeclarationOutOfOrderSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `MarkApply`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_written`, `work_exchange_withdrawn_limit`, `work_exchange_withdrawn_names_nobody`, `work_exchange_pinned_row`, `work_exchange_pinned_row_offers`, `work_exchange_unresolved_offer`, `work_exchange_launch_stands`
+- `MarkApplyAtTheAppliedRevision`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_applied_revision`
+- `MarkApplyOverTheLimit`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_withdrawn_limit`
+- `MarkApplyForTheLaunch`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_standings`
+- `MarkApplyOutOfOrderClosed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `MarkApplyOutOfOrderCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `MarkApplyOutOfOrderRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `MarkApplyOutOfOrderIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `MarkApplyOutOfOrderReading`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `MarkApplyOutOfOrderMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_written`, `work_exchange_launch_marks`
+- `MarkApplyOutOfOrderUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `MarkApplyOutOfOrderSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `PinUnchanged`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_applied_revision`, `work_exchange_settle`, `work_exchange_declared_revision`, `work_exchange_pinned_row`, `work_exchange_pinned_row_offers`, `work_exchange_unresolved_offer`
+- `PinUnchangedOverAnotherDeclaration`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_applied_revision`, `work_exchange_apply_written`
+- `PinUnchangedForTheLaunch`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_standings`
+- `PinUnchangedOutOfOrderClosed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `PinUnchangedOutOfOrderCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `PinUnchangedOutOfOrderRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `PinUnchangedOutOfOrderIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_applied_revision`
+- `PinUnchangedOutOfOrderReading`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `PinUnchangedOutOfOrderMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `PinUnchangedOutOfOrderUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `PinUnchangedOutOfOrderSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `LaunchSameAsApplied`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_standings`, `work_exchange_launch_stands`
+- `LaunchConflictsWithApplied`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_standings`
+- `LaunchTooManyWithdrawn`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_standings`
+- `LaunchMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_write`, `work_exchange_declared_revision`, `work_exchange_launch_marks`, `work_exchange_pinned_row`, `work_exchange_pinned_row_offers`, `work_exchange_launch_stands`
+- `ConcludeLaunchForAnApply`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_written`
+- `ConcludeLaunchOutOfOrderClosed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ConcludeLaunchOutOfOrderCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ConcludeLaunchOutOfOrderRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ConcludeLaunchOutOfOrderIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_standings`
+- `ConcludeLaunchOutOfOrderReading`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ConcludeLaunchOutOfOrderMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ConcludeLaunchOutOfOrderUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ConcludeLaunchOutOfOrderSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ApplyWritten`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_written`, `work_exchange_withdrawn_limit`, `work_exchange_withdrawn_names_nobody`, `work_exchange_pinned_row`, `work_exchange_pinned_row_offers`, `work_exchange_launch_stands`
+- `ApplyWrittenForTheLaunch`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_write`, `work_exchange_launch_marks`
+- `ApplyWrittenOutOfOrderClosed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ApplyWrittenOutOfOrderCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ApplyWrittenOutOfOrderRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ApplyWrittenOutOfOrderIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_written`
+- `ApplyWrittenOutOfOrderReading`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ApplyWrittenOutOfOrderDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ApplyWrittenOutOfOrderUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ApplyWrittenOutOfOrderSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `LaunchWritten`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_write`, `work_exchange_declared_revision`, `work_exchange_launch_marks`, `work_exchange_pinned_row`, `work_exchange_pinned_row_offers`, `work_exchange_launch_stands`
+- `LaunchWrittenForAnApply`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_written`
+- `LaunchWrittenOutOfOrderClosed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `LaunchWrittenOutOfOrderCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `LaunchWrittenOutOfOrderRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `LaunchWrittenOutOfOrderIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_write`
+- `LaunchWrittenOutOfOrderReading`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `LaunchWrittenOutOfOrderDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `LaunchWrittenOutOfOrderUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `LaunchWrittenOutOfOrderSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ApplyNotWritten`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_write_ends`
+- `LaunchNotWritten`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_write`
+- `ApplyNotWrittenOutOfOrderClosed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ApplyNotWrittenOutOfOrderCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ApplyNotWrittenOutOfOrderRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ApplyNotWrittenOutOfOrderIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_write_ends`
+- `ApplyNotWrittenOutOfOrderReading`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ApplyNotWrittenOutOfOrderDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ApplyNotWrittenOutOfOrderUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ApplyNotWrittenOutOfOrderSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ApplyOutcomeNotKnown`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_write_ends`, `work_exchange_withdrawn_names_nobody`, `work_exchange_pinned_row`, `work_exchange_pinned_row_offers`, `work_exchange_unresolved_offer`
+- `LaunchOutcomeNotKnown`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_write`
+- `ApplyOutcomeNotKnownOutOfOrderClosed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ApplyOutcomeNotKnownOutOfOrderCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ApplyOutcomeNotKnownOutOfOrderRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ApplyOutcomeNotKnownOutOfOrderIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_write_ends`
+- `ApplyOutcomeNotKnownOutOfOrderReading`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ApplyOutcomeNotKnownOutOfOrderDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ApplyOutcomeNotKnownOutOfOrderUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ApplyOutcomeNotKnownOutOfOrderSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `SettleByACandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_candidate_launch`
+- `SettleRecordsKeepNothing`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_settle`
+- `SettleOverUnreadable`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_unreadable_record`
+- `SettleBeforeARead`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_settle`
+- `SettleNoSuchRow`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_settle`
+- `SettleHoldsOpenHalf`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_settle`
+- `SettleWithdrawn`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_settle`, `work_exchange_settled_entry`
+- `SettleWithdrawnOutOfOrderClosed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `SettleWithdrawnOutOfOrderRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `SettleWithdrawnOutOfOrderReading`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `SettleWithdrawnOutOfOrderDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `SettleWithdrawnOutOfOrderMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `SettleWithdrawnOutOfOrderUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_write_ends`
+- `SettleWithdrawnOutOfOrderSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_settle`
+- `SettleWritten`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_settle`, `work_exchange_settled_entry`
+- `SettleWrittenOutOfOrderClosed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `SettleWrittenOutOfOrderCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `SettleWrittenOutOfOrderRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `SettleWrittenOutOfOrderIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_settle`
+- `SettleWrittenOutOfOrderReading`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `SettleWrittenOutOfOrderDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `SettleWrittenOutOfOrderMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `SettleWrittenOutOfOrderUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `SettleNotSettled`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_settle`
+- `SettleNotSettledOutOfOrderClosed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `SettleNotSettledOutOfOrderCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `SettleNotSettledOutOfOrderRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `SettleNotSettledOutOfOrderIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_settle`
+- `SettleNotSettledOutOfOrderReading`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `SettleNotSettledOutOfOrderDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `SettleNotSettledOutOfOrderMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `SettleNotSettledOutOfOrderUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `MobLoadBeganIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_load`
+- `MobLoadBeganReading`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `MobLoadBeganDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `MobLoadBeganMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_load`
+- `MobLoadBeganUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `MobLoadBeganSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `MobLoadBeganUnderACandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_candidate_launch`
+- `MobLoadBeganOutOfOrderClosed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_load`
+- `MobLoadBeganOutOfOrderRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `MobLoadedIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_load`
+- `MobLoadedReading`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `MobLoadedDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `MobLoadedMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `MobLoadedUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `MobLoadedSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `MobLoadedUnderACandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_candidate_launch`
+- `MobLoadedOutOfOrderClosed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_load`
+- `MobLoadedOutOfOrderRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_write`
+- `ClassifyRowNotOpenClosed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_questions_out_of_place`
+- `ClassifyRowNotOpenRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_write`
+- `ClassifyRowWhileReading`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_questions_out_of_place`
+- `ClassifyRowUnderNoTableCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_candidate_launch`
+- `ClassifyRowNotDeclaredIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_unreadable_record`, `work_exchange_write_ends`, `work_exchange_launch_standings`, `work_exchange_use`, `work_exchange_declared_revision`
+- `ClassifyRowNotDeclaredDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyRowNotDeclaredMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyRowNotDeclaredUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyRowNotDeclaredSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyRowPendingIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyRowPendingDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyRowPendingMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_written`, `work_exchange_launch_marks`
+- `ClassifyRowPendingUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_write_ends`
+- `ClassifyRowPendingSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyRowInForceIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_written`, `work_exchange_launch_standings`, `work_exchange_use`, `work_exchange_declared_revision`, `work_exchange_launch_marks`
+- `ClassifyRowInForceDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyRowInForceMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_written`, `work_exchange_launch_marks`
+- `ClassifyRowInForceUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyRowInForceSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyRowNotInForceIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_written`, `work_exchange_launch_marks`
+- `ClassifyRowNotInForceDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyRowNotInForceMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_written`
+- `ClassifyRowNotInForceUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyRowNotInForceSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyUseNotOpenClosed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_questions_out_of_place`
+- `ClassifyUseNotOpenRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyUseWhileReading`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_questions_out_of_place`
+- `ClassifyUseUnderNoTableCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_candidate_launch`
+- `ClassifyUseNotDeclaredIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_use`, `work_exchange_declared_revision`, `work_exchange_pinned_row_offers`
+- `ClassifyUseNotDeclaredDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyUseNotDeclaredMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyUseNotDeclaredUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyUseNotDeclaredSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyUseOfNoRowInForceIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_use`, `work_exchange_launch_marks`
+- `ClassifyUseOfNoRowInForceDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyUseOfNoRowInForceMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyUseOfNoRowInForceUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyUseOfNoRowInForceSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyUseNotAdmittedIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_use`, `work_exchange_pinned_row_offers`
+- `ClassifyUseNotAdmittedDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyUseNotAdmittedMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_use`
+- `ClassifyUseNotAdmittedUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyUseNotAdmittedSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyUseUndecidedIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyUseUndecidedDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyUseUndecidedMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_use`, `work_exchange_launch_marks`
+- `ClassifyUseUndecidedUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyUseUndecidedSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyUseAdmittedIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_use`, `work_exchange_declared_revision`, `work_exchange_pinned_row_offers`
+- `ClassifyUseAdmittedDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_use`, `work_exchange_launch_marks`
+- `ClassifyUseAdmittedMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyUseAdmittedUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyUseAdmittedSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOfferNotOpenClosed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_questions_out_of_place`
+- `ClassifyOfferNotOpenRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOfferWhileReading`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_questions_out_of_place`
+- `ClassifyOfferUnderNoTableCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_candidate_launch`
+- `ClassifyOfferOverNoTableIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_unreadable_record`, `work_exchange_offer`
+- `ClassifyOfferOverNoTableDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOfferOverNoTableMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOfferOverNoTableUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOfferOverNoTableSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOfferNotKnownIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOfferNotKnownDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOfferNotKnownMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_written`, `work_exchange_launch_write`, `work_exchange_launch_marks`, `work_exchange_withdrawn_names_nobody`, `work_exchange_unresolved_offer`
+- `ClassifyOfferNotKnownUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOfferNotKnownSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOfferMayBeNamedIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOfferMayBeNamedDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOfferMayBeNamedMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOfferMayBeNamedUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_write_ends`, `work_exchange_withdrawn_names_nobody`, `work_exchange_unresolved_offer`
+- `ClassifyOfferMayBeNamedSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOfferNotDeclaredIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_offer`, `work_exchange_declared_revision`, `work_exchange_launch_marks`, `work_exchange_withdrawn_names_nobody`, `work_exchange_unresolved_offer`
+- `ClassifyOfferNotDeclaredDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOfferNotDeclaredMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOfferNotDeclaredUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_unresolved_offer`
+- `ClassifyOfferNotDeclaredSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOfferAppliedIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_written`, `work_exchange_offer`, `work_exchange_declared_revision`, `work_exchange_withdrawn_names_nobody`, `work_exchange_pinned_row`, `work_exchange_unresolved_offer`
+- `ClassifyOfferAppliedDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_unresolved_offer`
+- `ClassifyOfferAppliedMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_written`, `work_exchange_launch_marks`
+- `ClassifyOfferAppliedUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_write_ends`, `work_exchange_withdrawn_names_nobody`, `work_exchange_unresolved_offer`
+- `ClassifyOfferAppliedSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOfferPinnedUnderAnotherTableIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_declared_revision`, `work_exchange_pinned_row`, `work_exchange_unresolved_offer`
+- `ClassifyOfferPinnedUnderAnotherTableDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOfferPinnedUnderAnotherTableMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOfferPinnedUnderAnotherTableUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOfferPinnedUnderAnotherTableSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOfferNotAppliedIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_write_ends`, `work_exchange_launch_write`, `work_exchange_load`, `work_exchange_offer`, `work_exchange_launch_marks`, `work_exchange_pinned_row`, `work_exchange_unresolved_offer`
+- `ClassifyOfferNotAppliedDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_unresolved_offer`
+- `ClassifyOfferNotAppliedMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOfferNotAppliedUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOfferNotAppliedSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifySeverNotOpenClosed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_questions_out_of_place`
+- `ClassifySeverNotOpenRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifySeverWhileReading`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_questions_out_of_place`
+- `ClassifyChangeNotOpenClosed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_change`
+- `ClassifyChangeNotOpenRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyChangeOutOfOrderReading`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_change`
+- `ClassifyChangeOutOfOrderDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyChangeOutOfOrderMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_change`
+- `ClassifyChangeOutOfOrderSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyChangeRouteNotServedCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_candidate_launch`
+- `ClassifyChangeRouteNotServedIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_change`
+- `ClassifyChangeRouteNotServedUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyChangeByACandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_candidate_launch`
+- `ClassifyChangeRecordsKeepNothingIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_change`
+- `ClassifyChangeRecordsKeepNothingUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyChangeMayBeginIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_change`
+- `ClassifyChangeMayBeginUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_write_ends`
+- `ClassifySeverUnderNoTableCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_candidate_launch`
+- `ClassifySeverMayBeAskedIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_settle`, `work_exchange_sever_at_or_below`, `work_exchange_settled_entry`
+- `ClassifySeverMayBeAskedDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifySeverMayBeAskedMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifySeverMayBeAskedUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifySeverMayBeAskedSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_settle`
+- `ClassifySeverMustNotBeAskedIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_unreadable_record`, `work_exchange_settle`, `work_exchange_sever_at_or_below`, `work_exchange_settled_entry`
+- `ClassifySeverMustNotBeAskedDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifySeverMustNotBeAskedMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifySeverMustNotBeAskedUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifySeverMustNotBeAskedSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyTableNotOpenClosed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_questions_out_of_place`
+- `ClassifyTableNotOpenRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_write`
+- `ClassifyTableWhileReading`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_questions_out_of_place`
+- `ClassifyTableUnderNoTableCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_candidate_launch`
+- `ClassifyTableNotDeclaredIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_unreadable_record`, `work_exchange_write_ends`, `work_exchange_launch_standings`, `work_exchange_use`, `work_exchange_declared_revision`
+- `ClassifyTableNotDeclaredDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyTableNotDeclaredMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyTableNotDeclaredUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyTableNotDeclaredSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyTableDeclaredIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_standings`, `work_exchange_launch_write`, `work_exchange_use`, `work_exchange_declared_revision`, `work_exchange_launch_marks`, `work_exchange_pinned_row_offers`, `work_exchange_launch_stands`
+- `ClassifyTableDeclaredDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyTableDeclaredMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyTableDeclaredUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyTableDeclaredSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyLaunchNotOpenClosed`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_stands`, `work_exchange_questions_out_of_place`
+- `ClassifyLaunchNotOpenRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyLaunchWhileReading`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_stands`, `work_exchange_questions_out_of_place`
+- `ClassifyLaunchUnderNoTableCandidate`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_stands`
+- `ClassifyLaunchDoesNotStandIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_stands`
+- `ClassifyLaunchDoesNotStandDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyLaunchDoesNotStandMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_stands`
+- `ClassifyLaunchDoesNotStandUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyLaunchDoesNotStandSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyLaunchStandsIdle`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_stands`
+- `ClassifyLaunchStandsDeclaring`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyLaunchStandsMarked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_stands`
+- `ClassifyLaunchStandsUnresolved`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyLaunchStandsSettling`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: (unclaimed)
+
+### Effects
+- `RecordAdopted`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_record_read`, `work_exchange_candidate_launch`, `work_exchange_write_ends`, `work_exchange_declared_revision`, `work_exchange_pinned_row`, `work_exchange_pinned_row_offers`, `work_exchange_unresolved_offer`
+- `RecordHeldUnreadable`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_unreadable_record`, `work_exchange_candidate_launch`, `work_exchange_launch_stands`
+- `LaunchStandingSet`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_candidate_launch`, `work_exchange_launch_standings`, `work_exchange_launch_write`, `work_exchange_declared_revision`, `work_exchange_launch_marks`, `work_exchange_pinned_row`, `work_exchange_pinned_row_offers`, `work_exchange_launch_stands`
+- `LaunchRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_candidate_launch`, `work_exchange_launch_write`
+- `DeclarationJudged`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_declaration_step`, `work_exchange_applied_revision`, `work_exchange_withdrawn_limit`, `work_exchange_withdrawn_names_nobody`, `work_exchange_pinned_row`, `work_exchange_pinned_row_offers`, `work_exchange_unresolved_offer`
+- `RecordWriteRequested`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_written`, `work_exchange_withdrawn_limit`, `work_exchange_launch_write`, `work_exchange_launch_marks`, `work_exchange_withdrawn_names_nobody`, `work_exchange_pinned_row`, `work_exchange_pinned_row_offers`, `work_exchange_unresolved_offer`
+- `ApplyAnswered`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_applied_revision`, `work_exchange_apply_written`, `work_exchange_withdrawn_limit`, `work_exchange_declared_revision`, `work_exchange_pinned_row`, `work_exchange_pinned_row_offers`, `work_exchange_unresolved_offer`
+- `ApplyEnded`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_write_ends`, `work_exchange_withdrawn_names_nobody`, `work_exchange_pinned_row`, `work_exchange_pinned_row_offers`, `work_exchange_unresolved_offer`
+- `SettleWriteRequested`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_settle`, `work_exchange_settled_entry`
+- `RowSettled`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_settle`, `work_exchange_settled_entry`
+- `SettleEnded`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_settle`
+- `RowInForce`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_written`, `work_exchange_launch_standings`, `work_exchange_use`, `work_exchange_declared_revision`, `work_exchange_launch_marks`
+- `RowPending`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_written`, `work_exchange_write_ends`, `work_exchange_launch_marks`
+- `RowNotInForce`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_unreadable_record`, `work_exchange_candidate_launch`, `work_exchange_apply_written`, `work_exchange_write_ends`, `work_exchange_launch_standings`, `work_exchange_use`, `work_exchange_declared_revision`, `work_exchange_launch_marks`
+- `UseAdmitted`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_use`, `work_exchange_declared_revision`, `work_exchange_launch_marks`, `work_exchange_pinned_row_offers`
+- `UseUndecided`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_use`, `work_exchange_launch_marks`
+- `UseNotAdmitted`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_candidate_launch`, `work_exchange_use`, `work_exchange_declared_revision`, `work_exchange_launch_marks`, `work_exchange_pinned_row_offers`
+- `OfferAppliedInThisLoad`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_written`, `work_exchange_write_ends`, `work_exchange_offer`, `work_exchange_declared_revision`, `work_exchange_launch_marks`, `work_exchange_withdrawn_names_nobody`, `work_exchange_pinned_row`, `work_exchange_unresolved_offer`
+- `OfferNotDeclared`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_offer`, `work_exchange_declared_revision`, `work_exchange_launch_marks`, `work_exchange_withdrawn_names_nobody`, `work_exchange_unresolved_offer`
+- `OfferNotApplied`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_unreadable_record`, `work_exchange_candidate_launch`, `work_exchange_write_ends`, `work_exchange_launch_write`, `work_exchange_load`, `work_exchange_offer`, `work_exchange_launch_marks`, `work_exchange_pinned_row`, `work_exchange_unresolved_offer`
+- `OfferNotKnown`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_written`, `work_exchange_write_ends`, `work_exchange_launch_write`, `work_exchange_declared_revision`, `work_exchange_launch_marks`, `work_exchange_withdrawn_names_nobody`, `work_exchange_pinned_row`, `work_exchange_unresolved_offer`
+- `SeverMayBeAsked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_settle`, `work_exchange_sever_at_or_below`, `work_exchange_settled_entry`
+- `SeverMustNotBeAsked`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_unreadable_record`, `work_exchange_candidate_launch`, `work_exchange_settle`, `work_exchange_sever_at_or_below`, `work_exchange_settled_entry`
+- `ChangeMayBegin`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_write_ends`, `work_exchange_change`
+- `TableDeclared`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_standings`, `work_exchange_launch_write`, `work_exchange_use`, `work_exchange_declared_revision`, `work_exchange_launch_marks`, `work_exchange_pinned_row_offers`, `work_exchange_launch_stands`
+- `TableNotDeclared`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_unreadable_record`, `work_exchange_candidate_launch`, `work_exchange_write_ends`, `work_exchange_launch_standings`, `work_exchange_use`, `work_exchange_declared_revision`
+- `LaunchDeclarationStands`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_stands`
+- `LaunchDeclarationDoesNotStand`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_launch_stands`
+- `InputRefused`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_unreadable_record`, `work_exchange_candidate_launch`, `work_exchange_apply_refusals`, `work_exchange_launch_write`, `work_exchange_settle`, `work_exchange_load`, `work_exchange_launch_stands`, `work_exchange_change`, `work_exchange_questions_out_of_place`
+- `InputInvalid`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_open`, `work_exchange_record_read`, `work_exchange_candidate_launch`, `work_exchange_apply_refusals`, `work_exchange_declaration_step`, `work_exchange_applied_revision`, `work_exchange_apply_written`, `work_exchange_write_ends`, `work_exchange_withdrawn_limit`, `work_exchange_launch_standings`, `work_exchange_launch_write`, `work_exchange_settle`, `work_exchange_launch_marks`, `work_exchange_launch_stands`, `work_exchange_change`, `work_exchange_questions_out_of_place`
+
+### Invariants
+- `a_row_stands_in_one_place`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_record_read`
+- `a_row_is_whole`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_declaration_step`
+- `withdrawn_rows_say_when`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_record_read`
+- `one_row_in_force_for_a_pair`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_record_read`
+- `generations_stand_within_the_revision`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_unreadable_record`
+- `no_table_holds_no_row`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_unreadable_record`
+- `a_settled_row_is_gone`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_record_read`, `work_exchange_settle`, `work_exchange_sever_at_or_below`, `work_exchange_settled_entry`
+- `a_declaration_is_staged_only_inside_an_apply`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_declaration_step`
+- `rows_are_marked_only_by_an_apply`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_written`, `work_exchange_write_ends`, `work_exchange_launch_write`, `work_exchange_launch_marks`, `work_exchange_unresolved_offer`
+- `a_newly_named_member_is_named_by_no_standing_row`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_written`, `work_exchange_withdrawn_names_nobody`
+- `a_write_is_of_a_higher_revision`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_written`, `work_exchange_launch_write`
+- `a_settle_names_one_withdrawn_row`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_settle`, `work_exchange_settled_entry`
+- `a_candidate_changes_nothing`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_candidate_launch`
+- `a_change_stands_on_a_read_record`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_refusals`
+- `an_apply_is_of_records_that_keep_it`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_refusals`
+- `a_change_is_made_by_a_launch_that_speaks`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_apply_refusals`
+- `a_standing_names_its_launch`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_candidate_launch`, `work_exchange_launch_standings`, `work_exchange_launch_stands`
+- `a_mark_is_whole`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_applied_revision`, `work_exchange_load`
+- `a_mark_names_a_declared_member`
+  - anchors: `work_exchange_lifecycle`
+  - scenarios: `work_exchange_applied_revision`, `work_exchange_settle`, `work_exchange_launch_marks`, `work_exchange_pinned_row`
+
+
+<!-- GENERATED_COVERAGE_END -->

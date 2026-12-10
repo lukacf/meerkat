@@ -33,6 +33,163 @@ pub use resolve::{
     resolve_reasoning_effort, supported_reasoning_levels,
 };
 
+/// The cause a provider reports when a device sign-in lease requires a new
+/// sign-in. An operator-token lease with the same admission verdict does not
+/// establish this cause. The built-in Copilot backend reports it.
+pub const REASONING_CAUSE_NEW_SIGN_IN_REQUIRED: &str = "new_sign_in_required";
+
+/// The cause a provider reports when a held, typed token-exchange outage
+/// leaves no usable account token.
+pub const REASONING_CAUSE_TOKEN_EXCHANGE_UNAVAILABLE: &str = "token_exchange_unavailable";
+
+/// The cause a provider reports when its token exchange was refused and the
+/// answer named neither a rate limit nor an action on the account, so no
+/// usable account token is left and nothing says whether a later attempt
+/// passes. The built-in Copilot backend reports it.
+pub const REASONING_CAUSE_TOKEN_EXCHANGE_REFUSED: &str = "token_exchange_refused";
+
+/// Why a route's reasoning levels cannot be read now, as the client that
+/// serves the session reports it ([`ReasoningEffortUnavailable::cause`],
+/// [`ReasoningEffortRefusal::cause`]).
+///
+/// Closed: every decision that depends on the cause matches it without a
+/// wildcard ([`Self::passes_by_itself`], [`Self::requires_new_sign_in`]), so
+/// a cause added here does not compile until it is decided at each of them.
+/// On the wire the cause is its name, an open string
+/// ([`REASONING_CAUSE_NEW_SIGN_IN_REQUIRED`],
+/// [`REASONING_CAUSE_TOKEN_EXCHANGE_UNAVAILABLE`],
+/// [`REASONING_CAUSE_TOKEN_EXCHANGE_REFUSED`]): a name this build does
+/// not know reads as [`Self::Other`], which keeps the name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum ReasoningEffortCause {
+    /// A device sign-in lease requires a new sign-in. An operator-token
+    /// lease with the same admission verdict does not establish this cause.
+    NewSignInRequired,
+    /// A held, typed token-exchange outage leaves no usable account token.
+    TokenExchangeUnavailable,
+    /// The token exchange was refused, and the answer named neither a rate
+    /// limit nor an action on the account. Nothing says whether a later
+    /// attempt passes: it may, and when it keeps being refused a person
+    /// signs in again or checks the account's access.
+    TokenExchangeRefused,
+    /// A cause this build does not know, by its wire name. It is never a
+    /// required sign-in, and the refusal that carries it keeps the answer
+    /// of its reason.
+    Other(UnknownReasoningEffortCause),
+}
+
+/// The wire name of a cause this build does not know. Built only by reading
+/// a name ([`ReasoningEffortCause::from_name`]), which answers the known
+/// variant for a known name: a value of this type never holds one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UnknownReasoningEffortCause(String);
+
+impl UnknownReasoningEffortCause {
+    /// The name as it was read.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl ReasoningEffortCause {
+    /// The cause a wire name states: the known variant for a known name,
+    /// [`Self::Other`] with the name for any other.
+    pub fn from_name(name: impl Into<String>) -> Self {
+        let name = name.into();
+        match name.as_str() {
+            REASONING_CAUSE_NEW_SIGN_IN_REQUIRED => Self::NewSignInRequired,
+            REASONING_CAUSE_TOKEN_EXCHANGE_UNAVAILABLE => Self::TokenExchangeUnavailable,
+            REASONING_CAUSE_TOKEN_EXCHANGE_REFUSED => Self::TokenExchangeRefused,
+            _ => Self::Other(UnknownReasoningEffortCause(name)),
+        }
+    }
+
+    /// The cause's wire name.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::NewSignInRequired => REASONING_CAUSE_NEW_SIGN_IN_REQUIRED,
+            Self::TokenExchangeUnavailable => REASONING_CAUSE_TOKEN_EXCHANGE_UNAVAILABLE,
+            Self::TokenExchangeRefused => REASONING_CAUSE_TOKEN_EXCHANGE_REFUSED,
+            Self::Other(name) => name.as_str(),
+        }
+    }
+
+    /// Whether levels that cannot be read for this cause can become
+    /// readable with no act of a person, so that an identical later request
+    /// may succeed.
+    pub const fn passes_by_itself(&self) -> bool {
+        match self {
+            // A person has to sign in.
+            Self::NewSignInRequired => false,
+            // The outage is held as transient.
+            Self::TokenExchangeUnavailable => true,
+            // Not known either way: the provider gave no reason. Only a
+            // cause known to need a person makes a refusal not retryable,
+            // so this one keeps the answer of its reason; the refusal's
+            // words say what to do when it keeps being refused.
+            Self::TokenExchangeRefused => true,
+            // Decided, not defaulted: a cause this build does not know
+            // changes nothing, so the refusal keeps the released answer of
+            // its reason, as a refusal with no cause does.
+            Self::Other(_) => true,
+        }
+    }
+
+    /// Whether the caller is told to sign in again.
+    pub const fn requires_new_sign_in(&self) -> bool {
+        match self {
+            Self::NewSignInRequired => true,
+            Self::TokenExchangeUnavailable => false,
+            // It may pass with no sign-in; the words name the sign-in as
+            // what to do if it does not.
+            Self::TokenExchangeRefused => false,
+            // A cause this build does not know is never taken for it.
+            Self::Other(_) => false,
+        }
+    }
+
+    /// What the refusal of a level whose source cannot be read tells the
+    /// caller to do, after "the account's model list is not loaded".
+    const fn what_to_do(cause: Option<&Self>) -> &'static str {
+        match cause {
+            // An identical request cannot succeed before the sign-in, so
+            // the words do not say to try again.
+            Some(Self::NewSignInRequired) => ". Sign in again before making a new request.",
+            // Both directions, because the provider stated neither.
+            Some(Self::TokenExchangeRefused) => {
+                ". The provider refused the account's token exchange and named neither a rate \
+                 limit nor an action on the account: try again, and if it is refused again, \
+                 sign in again or check the account's access."
+            }
+            None | Some(Self::TokenExchangeUnavailable | Self::Other(_)) => {
+                "; try again once it is"
+            }
+        }
+    }
+}
+
+impl From<String> for ReasoningEffortCause {
+    fn from(name: String) -> Self {
+        Self::from_name(name)
+    }
+}
+
+impl From<ReasoningEffortCause> for String {
+    fn from(cause: ReasoningEffortCause) -> Self {
+        match cause {
+            ReasoningEffortCause::Other(name) => name.0,
+            known => known.as_str().to_owned(),
+        }
+    }
+}
+
+impl std::fmt::Display for ReasoningEffortCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// The provider API a request is sent on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -275,14 +432,15 @@ pub enum ReasoningEffortRefusalReason {
 }
 
 impl ReasoningEffortRefusalReason {
-    /// Whether the reason is retryable in meaning: an identical later
+    /// Whether the reason alone is transient in meaning: an identical later
     /// request can succeed with no configuration change. True only for
     /// [`Self::SupportedLevelsUnavailable`] (the account's model list is not
     /// loaded). [`Self::SupportedLevelsUnknown`] is not transient: it holds
     /// until a configuration changes, like every other reason.
     ///
-    /// Meerkat itself never retries a refused level; the caller decides
-    /// when to ask again.
+    /// A known cause can narrow an individual refusal's retryability; use
+    /// [`ReasoningEffortRefusal::is_retryable`] for that decision. Meerkat
+    /// itself never retries a refused level; the caller decides when to ask again.
     pub const fn is_transient(self) -> bool {
         matches!(self, Self::SupportedLevelsUnavailable)
     }
@@ -306,13 +464,32 @@ pub enum ReasoningFactsSource {
     Operator,
 }
 
+/// Held diagnostics for an unavailable reasoning-level source.
+///
+/// Returned by [`crate::AgentLlmClient::on_reasoning_effort_unavailable`].
+/// Empty by default; missing facts are never inferred from a missing list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReasoningEffortUnavailable {
+    /// An optional cause observed from typed account state, with the same
+    /// meaning as [`ReasoningEffortRefusal::cause`].
+    pub cause: Option<ReasoningEffortCause>,
+    /// An optional absolute eligibility time already held by the account.
+    /// It is not a recovery promise or a newly calculated retry interval.
+    pub not_before: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 /// A refused `reasoning_effort` level: what was requested, for which model
-/// and route, and why. Raised before any provider request is sent.
+/// and route, and why. Raised before any inference request is sent. (Before a
+/// run is refused for a level source that cannot be read, the session's
+/// client may bring that source up to date, which can ask the account's own
+/// endpoints: [`crate::AgentLlmClient::refresh_reasoning_effort_source`].)
 ///
 /// `route`, `supported` and `facts` are always serialized, as `null` when
 /// absent (`facts` is absent exactly when `supported` is). The two
-/// `conflicting_*` fields are serialized only when present. The `Display`
-/// text is for people and is not a contract; read the fields.
+/// `conflicting_*` fields and the optional `cause` and `not_before` diagnostics
+/// are serialized only when present. The `Display` text is for people and is
+/// not a contract; read the fields.
 ///
 /// Non-exhaustive: a later release can add a field, so code outside this
 /// crate reads the fields and does not build the value with a struct
@@ -358,6 +535,134 @@ pub struct ReasoningEffortRefusal {
     /// level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflicting_level: Option<EffortLevel>,
+    /// An optional typed account-state cause for unavailable levels.
+    /// `token_exchange_unavailable` describes a held transient exchange outage;
+    /// `token_exchange_refused` a token exchange that was refused while naming
+    /// neither a rate limit nor an action on the account, so nothing says
+    /// whether a retry passes;
+    /// `new_sign_in_required` means a device sign-in lease requires a new sign-in,
+    /// without claiming that a token was refused. Absent cause means cause unknown;
+    /// unknown strings are retained. The built-in Copilot backend reports all
+    /// three for a device sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
+    pub cause: Option<ReasoningEffortCause>,
+    /// Absolute RFC3339 eligibility time from a stored account deadline,
+    /// written in UTC. This is neither a countdown nor a promise that
+    /// retrying then will recover the model list. Presence is tolerant:
+    /// absent when no time was reported, and absence does not say that no
+    /// deadline applies. The form is closed: a value that is not an RFC3339
+    /// timestamp is outside the documented shape, and neither this type nor
+    /// an SDK parser reads a refusal that carries one.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_rfc3339_timestamp"
+    )]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "nullable_timestamp_schema")
+    )]
+    pub not_before: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Read a refusal's `not_before`: absent or `null` is no time, and a present
+/// value is an RFC 3339 date-time and nothing else.
+fn deserialize_rfc3339_timestamp<'de, D>(
+    deserializer: D,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(value) = Option::<String>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    parse_rfc3339_timestamp(&value)
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("not_before is not an RFC 3339 date-time"))
+}
+
+/// An RFC 3339 date-time, by its form first: a four-digit year, a two-digit
+/// month and day, `T` or `t`, a two-digit hour, minute and second, an
+/// optional fraction, then `Z`, `z` or a signed offset of a two-digit hour
+/// and minute with a colon. The time library's own reader also takes
+/// spellings outside that form (a space as the separator, numbers without
+/// padding, `UTC`, an offset without its colon), which the SDK parsers
+/// refuse; checking the form here makes every reader take the same values.
+/// The library then checks the calendar and the ranges.
+fn parse_rfc3339_timestamp(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let [
+        y1,
+        y2,
+        y3,
+        y4,
+        b'-',
+        mo1,
+        mo2,
+        b'-',
+        d1,
+        d2,
+        b'T' | b't',
+        h1,
+        h2,
+        b':',
+        mi1,
+        mi2,
+        b':',
+        s1,
+        s2,
+        rest @ ..,
+    ] = value.as_bytes()
+    else {
+        return None;
+    };
+    let all_digits = |bytes: &[&u8]| bytes.iter().all(|byte| byte.is_ascii_digit());
+    if !all_digits(&[y1, y2, y3, y4, mo1, mo2, d1, d2, h1, h2, mi1, mi2, s1, s2]) {
+        return None;
+    }
+    let zone = match rest {
+        [b'.', fraction @ ..] => {
+            let digits = fraction
+                .iter()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+            if digits == 0 {
+                return None;
+            }
+            fraction.get(digits..)?
+        }
+        zone => zone,
+    };
+    let zone_holds = match zone {
+        [b'Z' | b'z'] => true,
+        [b'+' | b'-', oh1, oh2, b':', om1, om2] => all_digits(&[oh1, oh2, om1, om2]),
+        _ => false,
+    };
+    if !zone_holds {
+        return None;
+    }
+    // The library is given the upper-case letters it writes itself.
+    let canonical = value.replace('t', "T").replace('z', "Z");
+    chrono::DateTime::parse_from_rfc3339(&canonical)
+        .ok()
+        .map(|time| time.with_timezone(&chrono::Utc))
+}
+
+impl ReasoningEffortRefusal {
+    /// Whether an identical later request may succeed without a configuration
+    /// change or a required new sign-in. Unknown or absent causes preserve the
+    /// reason's historical class. This does not schedule an automatic retry.
+    ///
+    /// The cause is read by its type
+    /// ([`ReasoningEffortCause::passes_by_itself`]), never by its name.
+    pub fn is_retryable(&self) -> bool {
+        self.reason.is_transient()
+            && match &self.cause {
+                // No cause was reported: cause unknown, the reason's answer.
+                None => true,
+                Some(cause) => cause.passes_by_itself(),
+            }
+    }
 }
 
 // A refusal's `route`, `supported` and `facts` are always serialized, as
@@ -376,6 +681,13 @@ fn nullable_levels_schema(generator: &mut schemars::SchemaGenerator) -> schemars
 #[cfg(feature = "schema")]
 fn nullable_facts_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
     generator.subschema_for::<Option<ReasoningFactsSource>>()
+}
+
+// A refusal's `not_before` is a timestamp for every reader: the schema states
+// the format the typed reader requires.
+#[cfg(feature = "schema")]
+fn nullable_timestamp_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({ "type": ["string", "null"], "format": "date-time" })
 }
 
 /// ` on <backend>/<api>` in a refusal's text, or nothing for a refusal that
@@ -431,12 +743,15 @@ impl fmt::Display for ReasoningEffortRefusal {
                  '{model}'{on_route}: no source states the levels this route accepts; \
                  provider_params can set a provider-specific effort"
             ),
-            Reason::SupportedLevelsUnavailable => write!(
-                f,
-                "reasoning effort '{requested}' cannot be checked for {provider} model \
-                 '{model}'{on_route}: the account's model list is not loaded; try again once \
-                 it is"
-            ),
+            Reason::SupportedLevelsUnavailable => {
+                write!(
+                    f,
+                    "reasoning effort '{requested}' cannot be checked for {provider} model \
+                     '{model}'{on_route}: the account's model list is not loaded"
+                )?;
+                // The words follow the cause, decided for each one.
+                f.write_str(ReasoningEffortCause::what_to_do(self.cause.as_ref()))
+            }
             Reason::ConflictingProviderEffort => {
                 write!(f, "reasoning effort '{requested}' conflicts with {param}")?;
                 if let Some(level) = self.conflicting_level {
@@ -880,6 +1195,8 @@ mod tests {
             facts: Some(ReasoningFactsSource::Catalog),
             conflicting_param: None,
             conflicting_level: None,
+            cause: None,
+            not_before: None,
         }
     }
 
@@ -897,6 +1214,8 @@ mod tests {
             facts: None,
             conflicting_param: None,
             conflicting_level: None,
+            cause: None,
+            not_before: None,
         }
     }
 
@@ -979,6 +1298,39 @@ mod tests {
             conflict
         );
 
+        // Optional diagnostics follow the conflict members, without moving
+        // any of the original fields or changing their literal wire shape.
+        let annotated = ReasoningEffortRefusal {
+            cause: Some(crate::ReasoningEffortCause::from_name(
+                "future_unavailability_cause",
+            )),
+            not_before: Some(
+                "2020-01-02T03:04:05Z"
+                    .parse()
+                    .expect("an absolute UTC instant"),
+            ),
+            ..conflict
+        };
+        let serialized = serde_json::to_string(&annotated).expect("a refusal serializes");
+        assert_eq!(
+            serialized,
+            compact(
+                r#"{
+  "requested": "high", "provider": "openai", "model": "test-openai-default",
+  "route": {"backend": "copilot", "api": "responses"},
+  "reason": "conflicting_provider_effort", "supported": ["low", "medium", "high"],
+  "facts": "account",
+  "conflicting_param": "provider_params.provider_tag.reasoning_effort",
+  "conflicting_level": "low",
+  "cause": "future_unavailability_cause", "not_before": "2020-01-02T03:04:05Z" }"#
+            )
+        );
+        assert_eq!(
+            serde_json::from_str::<ReasoningEffortRefusal>(&serialized)
+                .expect("diagnostics read back in the typed refusal"),
+            annotated
+        );
+
         // A refusal that names no route (no client observation) writes
         // `route` as an explicit `null`, in its place, and reads back. A
         // document that leaves the key out reads as the same refusal.
@@ -1027,8 +1379,157 @@ mod tests {
         }
     }
 
-    /// One message per reason, as documented. The messages are for people; no
-    /// surface parses them.
+    fn unavailable_refusal_wire() -> serde_json::Value {
+        serde_json::to_value(openai_refusal(
+            ReasoningEffortRefusalReason::SupportedLevelsUnavailable,
+            copilot(ModelApi::Responses),
+        ))
+        .expect("the existing unavailable refusal serializes")
+    }
+
+    #[test]
+    fn refusal_diagnostics_require_an_absolute_timestamp() {
+        for invalid in ["7s", "2020-01-02T03:04:05"] {
+            let mut wire = unavailable_refusal_wire();
+            wire["not_before"] = serde_json::json!(invalid);
+            assert!(
+                serde_json::from_value::<ReasoningEffortRefusal>(wire).is_err(),
+                "relative or offset-less time must not cross the typed boundary: {invalid}"
+            );
+        }
+
+        // An explicit offset identifies an absolute instant; output is UTC.
+        let mut wire = unavailable_refusal_wire();
+        wire["not_before"] = serde_json::json!("2020-01-02T04:04:05+01:00");
+        let refusal: ReasoningEffortRefusal =
+            serde_json::from_value(wire).expect("an absolute timestamp with an offset reads");
+        assert_eq!(
+            serde_json::to_value(refusal).expect("serialize the UTC timestamp")["not_before"],
+            serde_json::json!("2020-01-02T03:04:05Z")
+        );
+    }
+
+    /// The cause is a type: each known cause reads from and writes its one
+    /// wire name, a name this build does not know is kept as it was read
+    /// and is never a known cause, and both decisions that follow the cause
+    /// (whether a refusal can pass by itself, whether the caller is told to
+    /// sign in) are stated for every variant.
+    #[test]
+    fn every_cause_is_decided_by_its_type() {
+        for (name, cause, passes_by_itself, sign_in) in [
+            (
+                REASONING_CAUSE_NEW_SIGN_IN_REQUIRED,
+                ReasoningEffortCause::NewSignInRequired,
+                false,
+                true,
+            ),
+            (
+                REASONING_CAUSE_TOKEN_EXCHANGE_UNAVAILABLE,
+                ReasoningEffortCause::TokenExchangeUnavailable,
+                true,
+                false,
+            ),
+            (
+                REASONING_CAUSE_TOKEN_EXCHANGE_REFUSED,
+                ReasoningEffortCause::TokenExchangeRefused,
+                true,
+                false,
+            ),
+        ] {
+            assert_eq!(ReasoningEffortCause::from_name(name), cause);
+            assert_eq!(cause.as_str(), name);
+            assert_eq!(cause.to_string(), name);
+            assert_eq!(
+                serde_json::to_value(&cause).expect("a cause serializes"),
+                serde_json::json!(name)
+            );
+            assert_eq!(
+                serde_json::from_value::<ReasoningEffortCause>(serde_json::json!(name))
+                    .expect("a cause reads"),
+                cause
+            );
+            assert_eq!(cause.passes_by_itself(), passes_by_itself, "{name}");
+            assert_eq!(cause.requires_new_sign_in(), sign_in, "{name}");
+        }
+        // Names this build does not know, a near miss of a known one
+        // included: kept, never a known cause, never a sign-in, and the
+        // refusal keeps its reason's answer.
+        for name in [
+            "future_unavailability_cause",
+            "new_sign_in_require",
+            "New_Sign_In_Required",
+            " new_sign_in_required",
+            "",
+        ] {
+            let cause = ReasoningEffortCause::from_name(name);
+            assert!(
+                matches!(&cause, ReasoningEffortCause::Other(unknown) if unknown.as_str() == name),
+                "{name:?} is kept as a cause this build does not know: {cause:?}"
+            );
+            assert_eq!(cause.as_str(), name);
+            assert_eq!(String::from(cause.clone()), name);
+            assert!(cause.passes_by_itself(), "{name:?}");
+            assert!(!cause.requires_new_sign_in(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn refusal_diagnostics_preserve_known_cause_and_absolute_time() {
+        let mut wire = unavailable_refusal_wire();
+        wire["cause"] = serde_json::json!("token_exchange_unavailable");
+        wire["not_before"] = serde_json::json!("2020-01-02T03:04:05Z");
+
+        let refusal: ReasoningEffortRefusal =
+            serde_json::from_value(wire.clone()).expect("the open refusal accepts diagnostics");
+        let returned = serde_json::to_value(refusal).expect("the typed refusal serializes");
+        assert_eq!(
+            returned, wire,
+            "the typed refusal must preserve the cause and the absolute eligibility instant"
+        );
+    }
+
+    #[test]
+    fn refusal_diagnostics_preserve_unknown_future_cause() {
+        let mut wire = unavailable_refusal_wire();
+        wire["cause"] = serde_json::json!("future_unavailability_cause");
+
+        let refusal: ReasoningEffortRefusal =
+            serde_json::from_value(wire.clone()).expect("cause is an open vocabulary");
+        assert_eq!(
+            serde_json::to_value(refusal).expect("the typed refusal serializes"),
+            wire,
+            "an unknown cause must survive the typed boundary without changing the reason"
+        );
+    }
+
+    #[test]
+    fn refusal_diagnostics_keep_legacy_wire_without_fields() {
+        let wire = unavailable_refusal_wire();
+        assert!(wire.get("cause").is_none());
+        assert!(wire.get("not_before").is_none());
+        let refusal: ReasoningEffortRefusal =
+            serde_json::from_value(wire.clone()).expect("a legacy refusal remains readable");
+        assert_eq!(
+            serde_json::to_value(refusal).expect("the legacy refusal serializes"),
+            wire,
+            "absent diagnostics must not add null members to an existing refusal"
+        );
+    }
+
+    #[test]
+    fn refusal_diagnostics_keep_closed_reason_set() {
+        let mut wire = unavailable_refusal_wire();
+        wire["reason"] = serde_json::json!("future_refusal_reason");
+        wire["cause"] = serde_json::json!("future_unavailability_cause");
+        assert!(
+            serde_json::from_value::<ReasoningEffortRefusal>(wire).is_err(),
+            "an open cause does not make the existing reason vocabulary open"
+        );
+    }
+
+    /// One message per reason, as documented, and a second one for a level
+    /// that cannot be checked while a new sign-in is required. The messages
+    /// are for people; no surface parses them.
     #[test]
     fn refusal_messages_are_the_documented_texts() {
         use ReasoningEffortRefusalReason as Reason;
@@ -1076,6 +1577,58 @@ mod tests {
             "reasoning effort 'high' cannot be checked for openai model 'test-openai-default' on \
              copilot/responses: the account's model list is not loaded; try again once it is"
         );
+
+        // The words follow the cause: a required new sign-in, and a token
+        // exchange refused without a stated reason. Any other cause, and a
+        // time, keep the words above.
+        let unavailable = |cause: Option<&str>| ReasoningEffortRefusal {
+            cause: cause.map(crate::ReasoningEffortCause::from_name),
+            ..openai_refusal(
+                Reason::SupportedLevelsUnavailable,
+                copilot(ModelApi::Responses),
+            )
+        };
+        assert_eq!(
+            unavailable(Some(REASONING_CAUSE_TOKEN_EXCHANGE_UNAVAILABLE)).to_string(),
+            "reasoning effort 'high' cannot be checked for openai model 'test-openai-default' on \
+             copilot/responses: the account's model list is not loaded; try again once it is"
+        );
+        assert_eq!(
+            unavailable(Some("future_unavailability_cause")).to_string(),
+            "reasoning effort 'high' cannot be checked for openai model 'test-openai-default' on \
+             copilot/responses: the account's model list is not loaded; try again once it is"
+        );
+        let timed = ReasoningEffortRefusal {
+            not_before: Some(
+                "2020-01-02T03:04:05Z"
+                    .parse()
+                    .expect("an absolute UTC instant"),
+            ),
+            ..unavailable(None)
+        };
+        assert_eq!(
+            timed.to_string(),
+            "reasoning effort 'high' cannot be checked for openai model 'test-openai-default' on \
+             copilot/responses: the account's model list is not loaded; try again once it is"
+        );
+        assert_eq!(
+            unavailable(Some(REASONING_CAUSE_NEW_SIGN_IN_REQUIRED)).to_string(),
+            "reasoning effort 'high' cannot be checked for openai model 'test-openai-default' on \
+             copilot/responses: the account's model list is not loaded. Sign in again before \
+             making a new request."
+        );
+        // Refused with no stated reason: both directions, and still
+        // retryable, because nothing says it will not pass.
+        let refused = unavailable(Some(REASONING_CAUSE_TOKEN_EXCHANGE_REFUSED));
+        assert_eq!(
+            refused.to_string(),
+            "reasoning effort 'high' cannot be checked for openai model 'test-openai-default' on \
+             copilot/responses: the account's model list is not loaded. The provider refused \
+             the account's token exchange and named neither a rate limit nor an action on the \
+             account: try again, and if it is refused again, sign in again or check the \
+             account's access."
+        );
+        assert!(refused.is_retryable());
 
         let conflict =
             |reason: Reason, param: &str, level: Option<EffortLevel>| ReasoningEffortRefusal {
@@ -1179,6 +1732,11 @@ mod tests {
             .to_string(),
             "reasoning effort 'high' cannot be checked for openai model 'test-openai-default': the \
              account's model list is not loaded; try again once it is"
+        );
+        assert_eq!(
+            unrouted(unavailable(Some(REASONING_CAUSE_NEW_SIGN_IN_REQUIRED))).to_string(),
+            "reasoning effort 'high' cannot be checked for openai model 'test-openai-default': the \
+             account's model list is not loaded. Sign in again before making a new request."
         );
         assert_eq!(
             unrouted(thinking_type).to_string(),

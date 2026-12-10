@@ -89,6 +89,27 @@ pub(super) const MEMBER_RETIRE_TOTAL_TIMEOUT: Duration = Duration::from_secs(30)
 #[cfg(test)]
 pub(super) const MEMBER_RETIRE_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a retirement waits for the sends of the answers the member's
+/// session owes for ended peer inputs, in the one quiesce that follows the
+/// detach of the member's ingress, before it removes the member from its
+/// peers' trust. A third of a retire's budget
+/// ([`MEMBER_RETIRE_TOTAL_TIMEOUT`]): 10 of 30 seconds (3 of 10 in a test
+/// build). A retirement that is taken up again waits it once, and what
+/// follows the wait keeps the rest.
+#[cfg(feature = "runtime-adapter")]
+pub(super) const MEMBER_RETIRE_OWED_ANSWER_SEND_WAIT: Duration =
+    Duration::from_secs(MEMBER_RETIRE_TOTAL_TIMEOUT.as_secs() / 3);
+
+/// How long a retirement waits for the host of a placed member to quiesce
+/// it, before it removes the member from its peers' trust: the host's own
+/// wait for the sends of owed answers (a third of a retire's budget), the
+/// cancels before it and the round trips. Half of a retire's budget
+/// ([`MEMBER_RETIRE_TOTAL_TIMEOUT`]): 15 of 30 seconds (5 of 10 in a test
+/// build). A host that does not answer within it is recorded as unavailable
+/// and the retirement goes on with the rest of its budget.
+pub(super) const MEMBER_RETIRE_PLACED_QUIESCE_BOUND: Duration =
+    Duration::from_secs(MEMBER_RETIRE_TOTAL_TIMEOUT.as_secs() / 2);
+
 #[cfg(not(test))]
 pub(super) const EXPLICIT_RESUME_RETIRE_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -263,6 +284,19 @@ fn deferred_terminal_kind_matches_outcome(
     }
 }
 
+/// The text of a member incarnation's kickoff key.
+pub(super) fn kickoff_key_text(agent_runtime_id: &AgentRuntimeId) -> String {
+    format!("mob-kickoff:{agent_runtime_id}")
+}
+
+/// A second observer of the result from the same authoritative turn admission.
+type KickoffTurnObserver = tokio::sync::oneshot::Sender<
+    Result<
+        meerkat_runtime::completion::CompletionOutcome,
+        meerkat_runtime::completion::CompletionWaitError,
+    >,
+>;
+
 /// Collapse the observer set for one batched runtime primitive into the single
 /// event sender accepted by `StartTurnRequest` without losing request-local
 /// streams. Every destination here is already the output of
@@ -434,6 +468,16 @@ pub struct ProvisionMemberRequest {
     /// on the worker's exact registration before the worker's actor is
     /// created.
     pub(crate) continuity_intent: super::handle::SpawnContinuityIntent,
+    /// The generation of the member incarnation this provision builds, from
+    /// the mob runtime's own facts: the roster entry a restore or a wake
+    /// rebuilds, or the generation MobMachine answered for the spawn this
+    /// build belongs to. With the build's mob incarnation witness it is the
+    /// member's seat, which the backend binds the member's WorkGraph service
+    /// to (see `work_order_host::member_bound_workgraph_service`). `None`
+    /// where the caller
+    /// holds no such fact: the member's service then stays unbound, so it
+    /// can act on no work order. Never read from a request or a session.
+    pub(crate) member_generation: Option<crate::ids::Generation>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -451,6 +495,61 @@ pub(crate) enum RuntimeRevivalIntent {
     /// prepared comes back typed (`MobError::MemberRegistrationRefused`), and
     /// the transaction's own rollback removes that registration.
     ColdRestore,
+    /// The successor of a respawn, provisioned through a spawn. It is no
+    /// revival: it provisions exactly as `None` does. The spawn's activation
+    /// restores the predecessor's wiring after the build, so the session is
+    /// built with the accept of its comms listeners held (see
+    /// [`hold_restored_member_listeners`]) and the activation releases them
+    /// once that wiring is realized.
+    RespawnRestore,
+}
+
+impl RuntimeRevivalIntent {
+    /// Whether this provision revives or restores a member (a spawn, a
+    /// respawn's included, does not).
+    fn is_revival(self) -> bool {
+        match self {
+            Self::None | Self::RespawnRestore => false,
+            Self::MissingLiveMaterialization | Self::ColdRestore => true,
+        }
+    }
+
+    /// Whether the caller of this provision restores the member's trust
+    /// rows in a later step of its own (see
+    /// [`hold_restored_member_listeners`]). A spawn that is no respawn does
+    /// not: nothing would release its listeners.
+    #[cfg(feature = "runtime-adapter")]
+    fn restores_trust_rows_after_the_build(self) -> bool {
+        match self {
+            Self::None => false,
+            Self::MissingLiveMaterialization | Self::ColdRestore | Self::RespawnRestore => true,
+        }
+    }
+}
+
+/// Whether the member's session is built with the accept of its comms
+/// listeners held. Every restore of a member builds the session first and
+/// restores the trust rows of the edges MobMachine holds afterwards, in a
+/// step that releases the listeners (`CommsRuntime::release_held_listeners`):
+/// a cold restore (a boot resume or a wake) at its topology step, an explicit
+/// Resume's rebuild at the Resume's topology step, a registration reload's
+/// revival once its topology has drained, a respawn's successor once its
+/// spawn's wiring step has realized the restored wiring. An envelope a wired
+/// peer in another process sends in between then waits in the listener's
+/// queue instead of being judged against an empty trust store.
+///
+/// Every provision states it on the bindings it builds from, so a request a
+/// failed build left behind is never taken by a build that does not ask.
+#[cfg(feature = "runtime-adapter")]
+fn hold_restored_member_listeners(
+    bindings: &meerkat_core::SessionRuntimeBindings,
+    intent: RuntimeRevivalIntent,
+) {
+    if intent.restores_trust_rows_after_the_build() {
+        bindings.request_peer_listener_hold();
+    } else {
+        let _ = bindings.take_peer_listener_hold_request();
+    }
 }
 
 #[doc(hidden)]
@@ -2041,8 +2140,9 @@ pub trait MobProvisioner: Send + Sync {
         member_ref: &MemberRef,
         req: StartTurnRequest,
         completion_tx: Option<super::handle::ExactTurnCompletionSender>,
+        operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
     ) -> Result<(), MobError> {
-        let _ = (member_ref, req, completion_tx);
+        let _ = (member_ref, req, completion_tx, operator_notice);
         Err(MobError::UnsupportedForMode {
             mode: crate::MobRuntimeMode::AutonomousHost,
             reason: "host human input is not supported by this provisioner".to_string(),
@@ -2069,6 +2169,45 @@ pub trait MobProvisioner: Send + Sync {
             reason: "governed input is not supported by this provisioner".to_string(),
         })
     }
+    /// Admit one WorkGraph attention continuation to the member's session
+    /// through native admission, as a continuation: no turn request and no
+    /// prompt is built from it. A second handover of the same continuation
+    /// (the same idempotency key) is answered with the admission of the
+    /// first. Returns the session's canonical admission unchanged; a
+    /// refusal stays the runtime's typed verdict. An implementation that
+    /// admits no continuation refuses, and nothing is handed over: that is
+    /// this default.
+    #[cfg(feature = "runtime-adapter")]
+    async fn admit_attention_continuation(
+        &self,
+        member_ref: &MemberRef,
+        input: meerkat_runtime::ContinuationInput,
+        completion_tx: super::handle::ExactTurnCompletionSender,
+    ) -> Result<super::handle::MemberInputAdmission, MobError> {
+        let _ = (member_ref, input, completion_tx);
+        Err(MobError::UnsupportedForMode {
+            mode: crate::MobRuntimeMode::TurnDriven,
+            reason: "a WorkGraph attention continuation is not supported by this provisioner"
+                .to_string(),
+        })
+    }
+
+    #[cfg(feature = "runtime-adapter")]
+    async fn admit_kickoff_turn(
+        &self,
+        member_ref: &MemberRef,
+        operation: Option<&OperationId>,
+        req: StartTurnRequest,
+        incarnation: &AgentRuntimeId,
+        observer: KickoffTurnObserver,
+    ) -> Result<InputId, MobError> {
+        let _ = (member_ref, operation, req, incarnation, observer);
+        Err(MobError::UnsupportedForMode {
+            mode: crate::MobRuntimeMode::TurnDriven,
+            reason: "this provisioner cannot admit a keyed kickoff turn".to_string(),
+        })
+    }
+
     async fn admit_turn_for_operation(
         &self,
         member_ref: &MemberRef,
@@ -2487,6 +2626,35 @@ pub struct SessionBackend {
     // provisions, shared by its clones: each member build carries a receiver
     // for its session (see `provision_member_until_created`).
     member_session_authorities: Arc<super::member_session_authority::MemberSessionAuthorities>,
+    // The shared work guard of the mob actor this backend provisions for
+    // (see `work_guard`), shared by its clones: every owner task this
+    // backend detaches on that actor's side holds a guard from it. A backend
+    // built with no actor behind it keeps a counter of its own.
+    work_guards: super::work_guard::WorkGuardCounter,
+    // The mob's answers about its members for work orders, installed once
+    // by the mob's builder as soon as a handle of the mob exists, before any
+    // member is built, and shared by this backend's clones. Each member's
+    // bound WorkGraph service asks them about the acceptor of a new offer
+    // and holds the offer's commit on them. Empty on a backend no mob
+    // builder set up: its members' services carry no answers and admit no
+    // offer to a mob member.
+    work_order_host_facts: Arc<std::sync::OnceLock<Arc<dyn meerkat::WorkOrderHostFacts>>>,
+    // Whether every member tool surface this backend builds offers the work
+    // order tools: the host's own choice
+    // (`MobBuilder::with_member_work_order_tools`), set by the mob's builder
+    // beside the answers, before any member is built, and shared by this
+    // backend's clones. Never set by the answers being there, and off on a
+    // backend no builder asked: its member surfaces offer no order tool.
+    member_work_order_tools: Arc<std::sync::atomic::AtomicBool>,
+    // What the register tools of every member tool surface this backend
+    // builds are made from: the register's store and the answers its inputs
+    // ask. The host's own choice
+    // (`MobBuilder::with_member_work_register_tools`), installed once by the
+    // mob's builder before any member is built, and shared by this backend's
+    // clones. Empty on a backend no builder asked: it builds no register
+    // service, and its member surfaces offer no register tool.
+    member_work_register_tools:
+        Arc<std::sync::OnceLock<crate::work_register_host::MemberWorkRegisterTools>>,
 }
 
 #[cfg(feature = "runtime-adapter")]
@@ -3166,6 +3334,11 @@ pub struct MemberSessionDisposalArc {
     /// executor-residency sidecar map (ADJ-23) so disposal clears the same
     /// entries the materializer registered.
     runtime_sessions: Arc<RwLock<HashMap<SessionId, Arc<RuntimeSessionState>>>>,
+    /// The shared work guard the detached owners of this arc's disposal
+    /// steps hold: the mob actor's when a `SessionBackend` of that actor
+    /// owns this arc, otherwise a counter of its own that nobody reads (a
+    /// host's materializer is not the mob actor's side).
+    work_guards: super::work_guard::WorkGuardCounter,
 }
 
 /// What a durability-degraded registration became ahead of its exact
@@ -3361,7 +3534,14 @@ impl MemberSessionDisposalArc {
             runtime_adapter,
             ops_adapter: None,
             runtime_sessions: Arc::new(RwLock::new(HashMap::new())),
+            work_guards: super::work_guard::WorkGuardCounter::new(),
         }
+    }
+
+    /// Count this arc's detached owners into `work_guards`.
+    fn with_work_guards(mut self, work_guards: super::work_guard::WorkGuardCounter) -> Self {
+        self.work_guards = work_guards;
+        self
     }
 
     pub(super) fn with_runtime_sessions(
@@ -3374,6 +3554,7 @@ impl MemberSessionDisposalArc {
             runtime_adapter,
             ops_adapter: None,
             runtime_sessions,
+            work_guards: super::work_guard::WorkGuardCounter::new(),
         }
     }
 
@@ -3388,7 +3569,28 @@ impl MemberSessionDisposalArc {
             runtime_adapter,
             ops_adapter: Some(ops_adapter),
             runtime_sessions,
+            work_guards: super::work_guard::WorkGuardCounter::new(),
         }
+    }
+
+    /// End the work a member's session has admitted, ahead of the member's
+    /// retirement: its current run and what is queued behind it, by the
+    /// cancels a retirement runs before it ends the session. Nothing is
+    /// archived and the session stays registered. A member host calls it for
+    /// a placed member that its mob is retiring.
+    pub(super) async fn cancel_admitted_work_before_retire_until(
+        &self,
+        session_id: &SessionId,
+        deadline: Instant,
+    ) -> Result<(), SessionError> {
+        Self::cancel_active_runtime_turn_before_retire_with_adapter_until(
+            self.runtime_adapter.as_ref(),
+            self.ops_adapter.as_ref(),
+            &self.work_guards,
+            session_id,
+            deadline,
+        )
+        .await
     }
 
     /// Full member-session disposal with the typed first-serve verdict
@@ -4082,12 +4284,15 @@ impl MemberSessionDisposalArc {
                 Self::retirement_remaining(session_id, deadline, "runtime_control_retire")?;
             let task_adapter = Arc::clone(adapter);
             let (retire_result_tx, retire_result_rx) = oneshot::channel();
-            cleanup_spawner.spawn_detached(async move {
+            // The owner outlives a caller past its deadline: it holds a work
+            // guard from here to its end.
+            let work_guard = self.work_guards.take("runtime_control_retire_owner");
+            cleanup_spawner.spawn_detached(work_guard.settled_after(async move {
                 let result = task_adapter
                     .retire_runtime_control_plane_before(&runtime_id, deadline)
                     .await;
                 let _ = retire_result_tx.send((boundary, result));
-            });
+            }));
             let (boundary, result) = tokio::time::timeout(remaining, retire_result_rx)
                 .await
                 .map_err(|_| {
@@ -4192,7 +4397,11 @@ impl MemberSessionDisposalArc {
             let task_session_id = session_id.clone();
             let task_pending_key = pending_key.clone();
             let task_pending = Arc::clone(&pending);
-            cleanup_spawner.spawn_detached(async move {
+            // The owner outlives a caller past its deadline, and lives until
+            // the boundary it acquired is consumed: it holds a work guard
+            // from here to its end.
+            let work_guard = self.work_guards.take("turn_finalization_boundary_owner");
+            cleanup_spawner.spawn_detached(work_guard.settled_after(async move {
                 let result = std::panic::AssertUnwindSafe(
                     RuntimeTurnFinalizationBoundaryLease::acquire(
                         &task_session_service,
@@ -4222,7 +4431,7 @@ impl MemberSessionDisposalArc {
                 }
                 drop(acquisitions);
                 task_pending.completed.notify_waiters();
-            });
+            }));
 
             let (result, consumed_tx) = tokio::time::timeout(remaining, result_rx)
                 .await
@@ -4500,6 +4709,7 @@ impl MemberSessionDisposalArc {
         Self::cancel_active_runtime_turn_before_retire_with_adapter_until(
             self.runtime_adapter.as_ref(),
             self.ops_adapter.as_ref(),
+            &self.work_guards,
             session_id,
             deadline,
         )
@@ -4509,11 +4719,13 @@ impl MemberSessionDisposalArc {
     pub(super) async fn cancel_active_runtime_turn_before_retire_with_adapter(
         runtime_adapter: Option<&Arc<MeerkatMachine>>,
         ops_adapter: Option<&Arc<super::ops_adapter::MobOpsAdapter>>,
+        work_guards: &super::work_guard::WorkGuardCounter,
         session_id: &SessionId,
     ) -> Result<(), SessionError> {
         Self::cancel_active_runtime_turn_before_retire_with_adapter_until(
             runtime_adapter,
             ops_adapter,
+            work_guards,
             session_id,
             Instant::now() + MEMBER_RETIRE_TOTAL_TIMEOUT,
         )
@@ -4684,9 +4896,13 @@ impl MemberSessionDisposalArc {
         }
     }
 
+    /// `work_guards` is the shared work guard of the caller's side (the mob
+    /// actor's for a member retirement): each cancel owner this call
+    /// detaches holds a guard from it to its end.
     pub(super) async fn cancel_active_runtime_turn_before_retire_with_adapter_until(
         runtime_adapter: Option<&Arc<MeerkatMachine>>,
         ops_adapter: Option<&Arc<super::ops_adapter::MobOpsAdapter>>,
+        work_guards: &super::work_guard::WorkGuardCounter,
         session_id: &SessionId,
         deadline: Instant,
     ) -> Result<(), SessionError> {
@@ -4894,12 +5110,13 @@ impl MemberSessionDisposalArc {
                 let task_session_id = session_id.clone();
                 let task_run_id = active_run_id.clone();
                 let (cancel_result_tx, mut cancel_result_rx) = oneshot::channel();
-                cleanup_spawner.spawn_detached(async move {
+                let work_guard = work_guards.take("cooperative_run_cancel_owner");
+                cleanup_spawner.spawn_detached(work_guard.settled_after(async move {
                     let result = task_adapter
                         .cancel_after_boundary_run_if_current(&task_session_id, &task_run_id)
                         .await;
                     let _ = cancel_result_tx.send(result);
-                });
+                }));
                 match tokio::time::timeout(callback_wait, &mut cancel_result_rx).await {
                     Ok(Ok(Ok(_))) => {}
                     Ok(Ok(Err(error))) => {
@@ -4957,7 +5174,8 @@ impl MemberSessionDisposalArc {
                 let task_session_id = session_id.clone();
                 let task_run_id = active_run_id.clone();
                 let (hard_cancel_result_tx, mut hard_cancel_result_rx) = oneshot::channel();
-                cleanup_spawner.spawn_detached(async move {
+                let work_guard = work_guards.take("hard_run_cancel_owner");
+                cleanup_spawner.spawn_detached(work_guard.settled_after(async move {
                     let result = task_adapter
                         .hard_cancel_run_if_current(
                             &task_session_id,
@@ -4966,7 +5184,7 @@ impl MemberSessionDisposalArc {
                         )
                         .await;
                     let _ = hard_cancel_result_tx.send(result);
-                });
+                }));
                 let retain_hard_cancel_attempt = match tokio::time::timeout(
                     callback_wait,
                     &mut hard_cancel_result_rx,
@@ -5207,7 +5425,10 @@ impl MemberSessionDisposalArc {
             let task_owner = self.clone();
             let task_session_id = session_id.clone();
             let (result_tx, result_rx) = oneshot::channel();
-            cleanup_spawner.spawn_detached(async move {
+            // The owner outlives a caller past its deadline: it holds a work
+            // guard from here to its end.
+            let work_guard = self.work_guards.take("archive_then_unregister_owner");
+            cleanup_spawner.spawn_detached(work_guard.settled_after(async move {
                 let result = std::panic::AssertUnwindSafe(
                     task_owner.archive_with_authority_then_unregister_under_boundary(
                         &task_session_id,
@@ -5224,7 +5445,7 @@ impl MemberSessionDisposalArc {
                     )))
                 });
                 let _ = result_tx.send(result);
-            });
+            }));
             tokio::time::timeout(remaining, result_rx)
                 .await
                 .map_err(|_| {
@@ -5552,6 +5773,26 @@ fn member_runtime_detachment(
     }
 }
 
+/// Say on the turn metadata of a prompt the mob builds that the prompt is
+/// host work, on which nobody waits for an answer in prose
+/// ([`meerkat_core::service::OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY`]).
+/// The member's runtime reads the mark where it decides whether the turn
+/// answers a caller's prompt, and takes it off before the metadata is read
+/// for anything else: the prompt's origin, requester, replay identity and
+/// tools are those of the same prompt without the mark.
+pub(super) fn mark_turn_metadata_as_host_work(
+    metadata: &mut meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata,
+) {
+    metadata
+        .turn_tool_overlay
+        .get_or_insert_with(meerkat_core::service::TurnToolOverlay::default)
+        .dispatch_context
+        .insert(
+            meerkat_core::service::OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY.to_string(),
+            serde_json::Value::Bool(true),
+        );
+}
+
 /// Whether `session_id`'s registration refused a run-start hold or release
 /// because it is leaving through its unregister
 /// ([`meerkat_runtime::MeerkatMachine::unregister_owed`]), or was removed
@@ -5839,7 +6080,12 @@ impl SessionBackend {
                 retirements.insert(session_id.clone(), observer.clone());
                 let backend = self.clone();
                 let task_session_id = session_id.clone();
-                tokio::spawn(async move {
+                // The shared owner runs to its end whoever still waits for
+                // it: it holds a work guard from here to its end.
+                let work_guard = self
+                    .work_guards
+                    .take("explicit_resume_exact_attachment_retirement");
+                tokio::spawn(work_guard.settled_after(async move {
                     let result = backend
                         .retire_exact_attachment_for_explicit_resume_owned(
                             &task_session_id,
@@ -5847,7 +6093,7 @@ impl SessionBackend {
                         )
                         .await;
                     let _ = result_tx.send(result);
-                });
+                }));
                 observer
             }
         };
@@ -5920,11 +6166,16 @@ impl SessionBackend {
         }
         let backend = self.clone();
         let task_session_id = session_id.clone();
-        let retirement = tokio::spawn(async move {
+        // The retirement runs to its end past the caller's deadline: it
+        // holds a work guard from here to its end.
+        let work_guard = self
+            .work_guards
+            .take("explicit_resume_live_attachment_retirement");
+        let retirement = tokio::spawn(work_guard.settled_after(async move {
             backend
                 .retire_exact_attachment_for_explicit_resume_owned(&task_session_id, own_live)
                 .await
-        });
+        }));
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .ok_or_else(pending)?;
@@ -6077,6 +6328,13 @@ impl SessionBackend {
                                 .registration_is_current_without_runtime_owner(&registration)
                                 .await
                         {
+                            if own_live != OwnLiveAttachment::Release {
+                                self.set_aside_reporters_for_registration_rebuild(
+                                    adapter,
+                                    &registration,
+                                )
+                                .await;
+                            }
                             let released = match own_live.requeue_for_rebuild() {
                                 None => {
                                     adapter
@@ -6129,6 +6387,16 @@ impl SessionBackend {
                     "exact attachment for '{session_id}' changed before explicit-resume takeover"
                 ))
             })?;
+
+            if own_live != OwnLiveAttachment::Release
+                && let Some(registration) = adapter
+                    .current_session_registration_witness(session_id)
+                    .await
+            {
+                // The retirement lease pins this exact attachment and registration.
+                self.set_aside_reporters_for_registration_rebuild(adapter, &registration)
+                    .await;
+            }
 
             // The retirement lease retains exact M. Release B before the
             // process-owned teardown reacquires B for post-stop cleanup.
@@ -6491,7 +6759,56 @@ impl SessionBackend {
             member_surface_gate_routes: Default::default(),
             durable_resume: None,
             member_session_authorities: Arc::default(),
+            work_guards: super::work_guard::WorkGuardCounter::new(),
+            work_order_host_facts: Arc::default(),
+            member_work_order_tools: Arc::default(),
+            member_work_register_tools: Arc::default(),
         }
+    }
+
+    /// Count this backend's detached owners, and its disposal arc's, into
+    /// the mob actor's shared work guard.
+    pub(super) fn with_work_guards(
+        mut self,
+        work_guards: super::work_guard::WorkGuardCounter,
+    ) -> Self {
+        self.disposal = self.disposal.with_work_guards(work_guards.clone());
+        self.work_guards = work_guards;
+        self
+    }
+
+    /// Offer the responsibility register's tools on every member tool
+    /// surface this backend builds from here on, made from `tools`
+    /// (`MobBuilder::with_member_work_register_tools`), unless they are
+    /// offered: the first install stands, as for the work order answers. The
+    /// mob's builder calls it, where the host asked, before any member is
+    /// built; nothing turns it off again.
+    pub(super) fn offer_member_work_register_tools(
+        &self,
+        tools: impl FnOnce() -> crate::work_register_host::MemberWorkRegisterTools,
+    ) {
+        let _ = self.member_work_register_tools.get_or_init(tools);
+    }
+
+    /// Offer the work order tools on every member tool surface this backend
+    /// builds from here on (`MobBuilder::with_member_work_order_tools`). The
+    /// mob's builder calls it, where the host asked, before any member is
+    /// built; nothing turns it off again.
+    pub(super) fn offer_member_work_order_tools(&self) {
+        self.member_work_order_tools
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Install the mob's work order answers, unless they are installed: one
+    /// mob runtime has one set of answers, and the first install stands. A
+    /// resume installs them from its preview handle before it restores any
+    /// member, and the runtime's start asks again with the launched handle,
+    /// which reads the same roster and the same published state.
+    pub(super) fn ensure_work_order_host_facts(
+        &self,
+        facts: impl FnOnce() -> Arc<dyn meerkat::WorkOrderHostFacts>,
+    ) {
+        let _ = self.work_order_host_facts.get_or_init(facts);
     }
 
     /// Whether this backend still holds an operation binding for `session_id`.
@@ -6761,6 +7078,25 @@ impl SessionBackend {
         self.runtime_sessions.read().await.get(session_id).cloned()
     }
 
+    /// This registration is being replaced for a member that stays seated,
+    /// not released for good. A reporter on an older registration of the
+    /// same member must not follow it.
+    async fn set_aside_reporters_for_registration_rebuild(
+        &self,
+        adapter: &MeerkatMachine,
+        registration: &meerkat_runtime::RuntimeSessionRegistrationWitness,
+    ) {
+        if let Some(registry) = adapter
+            .ops_lifecycle_registry_if_current_registration(registration)
+            .await
+        {
+            self.ops_adapter.set_aside_reporters_for_rebuild(
+                registration.session_id(),
+                &(registry as Arc<dyn OpsLifecycleRegistry>),
+            );
+        }
+    }
+
     /// Release a detached registration (durability-ready, no committed
     /// executor attachment) so the member can be re-attached (#1248).
     ///
@@ -6795,6 +7131,8 @@ impl SessionBackend {
             unregister = ?unregister,
             "member reload found a detached runtime registration; completing its unregister and re-attaching the session"
         );
+        self.set_aside_reporters_for_registration_rebuild(adapter, &registration)
+            .await;
         let admission = adapter
             .observe_unregister_session_registration_if_current(&registration)
             .await
@@ -6924,7 +7262,10 @@ impl SessionBackend {
         if let Some(applied_tx) = llm_identity_applied_tx {
             let _ = applied_tx.send(Ok(None));
         }
-        tokio::spawn(async move {
+        // The tail of an admitted direct turn: nothing of the actor holds
+        // it between the turn's terminal and the completion's answer.
+        let work_guard = self.work_guards.take("direct_session_turn_tail");
+        tokio::spawn(work_guard.settled_after(async move {
             let terminal = match task.await {
                 Ok(Ok(result)) => Ok(super::handle::ExactTurnCompletion {
                     session_id: session_id.clone(),
@@ -6945,7 +7286,7 @@ impl SessionBackend {
             } else if let Err(error) = terminal.and_then(super::handle::legacy_exact_turn_result) {
                 tracing::warn!(%session_id, %error, "standalone admitted turn failed");
             }
-        });
+        }));
         Ok(())
     }
 
@@ -7078,25 +7419,95 @@ impl SessionBackend {
         result
     }
 
-    fn runtime_input_from_turn_request(req: &StartTurnRequest) -> Result<Input, MobError> {
-        // The canonical `RuntimeTurnMetadata` carrier owns render metadata and
-        // skill references; only handling/overlay retain a flat fallback on
-        // `StartTurnRuntimeSemantics`.
+    /// The runtime input of work the mob gives a member that is not host
+    /// human input: `runtime_input_from_turn_request` with the host-work
+    /// mark on the prompt's own turn metadata
+    /// (`mark_turn_metadata_as_host_work`). The prompt is of the operator
+    /// origin, as every prompt the mob builds is, and nobody waits on it for
+    /// an answer in prose (a schedule's fire, another agent's message,
+    /// delegated work, the mob's own orchestration), so the member's turn
+    /// may end by declaring no action, as a turn woken by a peer or an event
+    /// may. Host human input is built without the mark
+    /// (`admit_host_human_turn`) unless its host states that it is a
+    /// scheduled send.
+    fn host_work_runtime_input(
+        req: &StartTurnRequest,
+        kickoff: Option<&AgentRuntimeId>,
+    ) -> Result<Input, MobError> {
+        let mut input = Self::lower_runtime_turn_input(req, kickoff)?;
+        if let Input::Prompt(prompt) = &mut input
+            && let Some(metadata) = prompt.turn_metadata.as_mut()
+        {
+            mark_turn_metadata_as_host_work(metadata);
+        }
+        Ok(input)
+    }
+
+    /// The turn metadata a member's runtime input takes from a turn
+    /// request, for a prompt and for a flow step alike. The canonical
+    /// `RuntimeTurnMetadata` carrier owns render metadata and skill
+    /// references; only handling and overlay retain a flat fallback on
+    /// `StartTurnRuntimeSemantics`. The metadata's overlay stands before the
+    /// request's flat one, except where it holds only statements about the
+    /// turn or its prompt: those are nobody's tool selection, and the flat
+    /// overlay then decides the turn's tools.
+    fn turn_metadata_from_turn_request(
+        req: &StartTurnRequest,
+    ) -> meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata {
         let mut turn_metadata = req.runtime.turn_metadata.clone().unwrap_or_default();
         turn_metadata.handling_mode = Some(
             turn_metadata
                 .handling_mode
                 .unwrap_or(req.runtime.handling_mode),
         );
-        if turn_metadata.turn_tool_overlay.is_none() {
-            turn_metadata.turn_tool_overlay = req.runtime.turn_tool_overlay.clone();
-        }
+        turn_metadata.turn_tool_overlay =
+            meerkat_core::service::TurnToolOverlay::of_turn_metadata_or_request(
+                turn_metadata.turn_tool_overlay.take(),
+                req.runtime.turn_tool_overlay.clone(),
+            );
+        turn_metadata
+    }
+
+    fn flow_step_input_from_turn_request(
+        req: &StartTurnRequest,
+        run_id: &RunId,
+        step_id: &crate::StepId,
+    ) -> Input {
+        meerkat_runtime::mob_adapter::create_flow_step_input(
+            step_id.as_str(),
+            req.prompt.clone(),
+            &run_id.to_string(),
+            0,
+            Some(Self::turn_metadata_from_turn_request(req)),
+        )
+    }
+
+    fn runtime_input_from_turn_request(req: &StartTurnRequest) -> Result<Input, MobError> {
+        Self::lower_runtime_turn_input(req, None)
+    }
+
+    fn lower_runtime_turn_input(
+        req: &StartTurnRequest,
+        kickoff: Option<&AgentRuntimeId>,
+    ) -> Result<Input, MobError> {
+        let mut turn_metadata = Self::turn_metadata_from_turn_request(req);
         turn_metadata
             .system_prompts
             .extend(req.system_prompt.iter().cloned());
         let prompt = req.prompt.clone();
-        let (idempotency_key, correlation_id) = match &req.runtime.input_identity {
-            Some(identity) => {
+        let (idempotency_key, correlation_id) = match (kickoff, &req.runtime.input_identity) {
+            (Some(_), Some(_)) => {
+                return Err(MobError::Internal(
+                    "a kickoff cannot also name an external input".into(),
+                ));
+            }
+            (Some(id), None) => (
+                Some(meerkat_runtime::identifiers::IdempotencyKey::new(
+                    kickoff_key_text(id),
+                )),
+                None,
+            ),
+            (None, Some(identity)) => {
                 let correlation_id =
                     uuid::Uuid::parse_str(&identity.correlation_id).map_err(|_| {
                         MobError::Internal(
@@ -7119,7 +7530,7 @@ impl SessionBackend {
                     )),
                 )
             }
-            None => (None, None),
+            (None, None) => (None, None),
         };
         Ok(Input::Prompt(PromptInput {
             header: InputHeader {
@@ -7166,6 +7577,8 @@ impl SessionBackend {
             llm_identity_applied_tx,
             meerkat_runtime::accept::InputReplayPolicy::KeyOnly,
             None,
+            None,
+            None,
         )
         .await
     }
@@ -7180,6 +7593,8 @@ impl SessionBackend {
         llm_identity_applied_tx: Option<super::handle::MemberTurnLlmIdentityAppliedSender>,
         replay_policy: meerkat_runtime::accept::InputReplayPolicy,
         custody: Option<super::handle::GovernedInputCustody>,
+        operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
+        kickoff_tx: Option<KickoffTurnObserver>,
     ) -> Result<Option<super::handle::MemberInputAdmission>, MobError> {
         let adapter = self.runtime_adapter.as_ref().ok_or_else(|| {
             MobError::Internal(format!(
@@ -7218,8 +7633,22 @@ impl SessionBackend {
             )?;
             // A host's custody is handed to native admission here, which
             // alone settles it from this point.
-            let accept_result =
-                match custody.and_then(super::handle::GovernedInputCustody::into_native) {
+            let custody = custody.and_then(super::handle::GovernedInputCustody::into_native);
+            let accept_result = if let Some(mark) = operator_notice {
+                // The host's urgent operator notice goes in through the
+                // runtime's notice entry: the mark is that call's
+                // argument, and no input carries it.
+                adapter
+                    .accept_operator_notice_with_completion_for_attachment(
+                        state.witness(),
+                        input,
+                        mark,
+                        replay_policy,
+                        custody,
+                    )
+                    .await
+            } else {
+                match custody {
                     Some(custody) => adapter
                         .accept_input_with_completion_for_attachment_and_replay_policy_with_custody(
                             state.witness(),
@@ -7237,7 +7666,8 @@ impl SessionBackend {
                             )
                             .await
                     }
-                };
+                }
+            };
 
             let (outcome, handle) = match accept_result {
                 Ok(result) => result,
@@ -7398,7 +7828,11 @@ impl SessionBackend {
             );
             let completion_adapter = Arc::clone(adapter);
             let completion_session_service = Arc::clone(&self.session_service);
-            tokio::spawn(async move {
+            // The tail of an admitted member turn (the committed projection
+            // to the parent, the deferred events, the completion's answer):
+            // nothing of the actor holds it after the admission.
+            let work_guard = self.work_guards.take("member_turn_tail");
+            tokio::spawn(work_guard.settled_after(async move {
                 // The committed terminal comes with the outcome, so a typed
                 // terminal (an expired requeue) is answered from it.
                 let (completion, input_terminal) =
@@ -7420,6 +7854,9 @@ impl SessionBackend {
                         &completion,
                     )
                     .await;
+                if let Some(observer) = kickoff_tx {
+                    let _ = observer.send(completion.clone());
+                }
                 let result = runtime_completion_to_exact_turn(
                     &completion_session_id,
                     &completion_input_id,
@@ -7436,7 +7873,7 @@ impl SessionBackend {
                 if let Some(completion_tx) = completion_tx {
                     let _ = completion_tx.send(result);
                 }
-            });
+            }));
 
             Ok(admission)
         }
@@ -7686,6 +8123,20 @@ fn runtime_completion_to_exact_turn(
             terminal,
         });
     }
+    // A wait answered "a later input superseded this one" is a terminal of
+    // its own, typed from the answer; no error text is made from it.
+    let completion = match completion {
+        Err(meerkat_runtime::completion::CompletionWaitError::Superseded { superseded_by }) => {
+            return Ok(super::handle::ExactTurnCompletion {
+                session_id: session_id.clone(),
+                terminal: super::handle::ExactTurnTerminal::Superseded {
+                    input_id: input_id.clone(),
+                    superseded_by,
+                },
+            });
+        }
+        other => other,
+    };
     let outcome = completion.map_err(|error| {
         MobError::Internal(format!("runtime completion waiter failed: {error}"))
     })?;
@@ -8156,6 +8607,9 @@ impl RuntimeSessionState {
         witness: RuntimeExecutorAttachmentWitness,
         actor_witness: meerkat_session::LiveSessionActorWitness,
     ) -> Self {
+        // This exact actor is entering a mob attachment, including when a
+        // later live resume reuses this attachment without rebuilding it.
+        actor_witness.relinquish_standalone_mint();
         let queued_turn_owner = Arc::new(RuntimeQueuedTurnOwner::new(witness.clone()));
         Self {
             attachment_witness: witness,
@@ -8217,6 +8671,7 @@ impl RuntimeSessionState {
                 actor_witness.session_id()
             )));
         }
+        actor_witness.relinquish_standalone_mint();
         *self
             .actor_witness
             .lock()
@@ -8602,6 +9057,9 @@ struct AttachedSessionActorRecoveryContext {
         Arc<dyn super::MemberRuntimeRegistrationHook>,
         super::MemberRuntimeBuildIdentity,
     )>,
+    /// The shared work guard of the backend that asked for the recovery:
+    /// the recovery's owner task holds a guard from it.
+    work_guards: super::work_guard::WorkGuardCounter,
 }
 
 #[cfg(feature = "runtime-adapter")]
@@ -8618,6 +9076,7 @@ async fn create_attached_session_actor_recovery_owned(
         actor_witness_slot,
         req,
         surface_check,
+        work_guards,
     } = context;
     boundary.require_session(&session_id)?;
     if prepared.witness().session_id() != &session_id || state.witness() != prepared.witness() {
@@ -8640,7 +9099,10 @@ async fn create_attached_session_actor_recovery_owned(
     let host_runtime = MemberHostRuntime::of_caller();
     let wait_session_id = session_id.clone();
     let (result_tx, result_rx) = oneshot::channel();
-    cleanup_spawner.spawn_detached(async move {
+    // The owner outlives a caller whose own future is dropped: it holds a
+    // work guard from here to its end.
+    let work_guard = work_guards.take("attached_session_actor_recovery_owner");
+    cleanup_spawner.spawn_detached(work_guard.settled_after(async move {
         let _boundary = boundary;
         let create_result = host_runtime
             .materialize(
@@ -8768,7 +9230,7 @@ async fn create_attached_session_actor_recovery_owned(
         // outcome. The actor and attachment remain one valid resumable
         // incarnation; callers resolve the outcome through discovery/retry.
         let _ = result_tx.send(result);
-    });
+    }));
     result_rx.await.map_err(|error| {
         MobError::Internal(format!(
             "owned actor-only recovery for '{wait_session_id}' ended without a result: {error}"
@@ -8901,6 +9363,15 @@ pub(super) struct PreparedServiceActorTransaction {
     // its agent was finished under; recorded by the member's tool-surface
     // gate during actor creation.
     surface_selection: super::registration_hook::MemberSurfaceSelectionSlot,
+    // The shared work guard this transaction's owner tasks count into: the
+    // mob actor's once `carry_work_guard` handed it over, until then a
+    // counter of its own that nobody reads.
+    work_guards: super::work_guard::WorkGuardCounter,
+    // The guard this transaction carries itself, from `carry_work_guard`
+    // until its commit, its awaited abort, or the end of the cleanup its
+    // drop detaches: an armed transaction dropped with its caller's future
+    // counts from before that drop, not from when its cleanup is polled.
+    work_guard: Option<super::work_guard::WorkGuard>,
     armed: bool,
 }
 
@@ -8932,8 +9403,21 @@ impl PreparedServiceActorTransaction {
             settlement_ledger: None,
             pending_attachment_teardowns: PendingAttachmentTeardowns::new(),
             surface_selection: Default::default(),
+            work_guards: super::work_guard::WorkGuardCounter::new(),
+            work_guard: None,
             armed: true,
         })
+    }
+
+    /// Count this transaction into `work_guards`, the shared work guard of
+    /// the mob actor it provisions for: it carries one guard itself from
+    /// here on, and every owner task it detaches holds one of its own.
+    pub(super) fn carry_work_guard(&mut self, work_guards: super::work_guard::WorkGuardCounter) {
+        let carried = work_guards.take("prepared_actor_transaction");
+        if let Some(previous) = self.work_guard.replace(carried) {
+            previous.settle();
+        }
+        self.work_guards = work_guards;
     }
 
     /// The selection this member's agent was finished under, once its
@@ -9095,7 +9579,13 @@ impl PreparedServiceActorTransaction {
         let session_id = self.session_id.clone();
         let wait_session_id = session_id.clone();
         let (result_tx, result_rx) = oneshot::channel();
-        cleanup_spawner.spawn_detached(async move {
+        // The owner outlives a caller whose own future is dropped: it holds
+        // a work guard from here to its end.
+        let work_guard = self.work_guards.take("actor_create_owner");
+        // The owner task's future is built in a frame of its own and handed
+        // to the spawner as a pointer: handed over by value it sat once in
+        // this poll frame and once more in each frame of the spawn below it.
+        let owner_task = meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
             let mut transaction = self;
             let revivable = route.is_revivable();
             let refusals = super::registration_hook::HostRefusalSlot::default();
@@ -9308,18 +9798,26 @@ impl PreparedServiceActorTransaction {
                         // A held setup stopped at its bound carries no build
                         // diagnostics: it keeps its typed failure, with the
                         // abort's cleanup error in it.
-                        (MobError::HeldSpawnExpired { member, cleanup: None }, Err(cleanup_error)) => {
+                        (
                             MobError::HeldSpawnExpired {
                                 member,
-                                cleanup: Some(Box::new(cleanup_error)),
-                            }
-                        }
-                        (MobError::HeldSpawnAborted { member, cleanup: None }, Err(cleanup_error)) => {
+                                cleanup: None,
+                            },
+                            Err(cleanup_error),
+                        ) => MobError::HeldSpawnExpired {
+                            member,
+                            cleanup: Some(Box::new(cleanup_error)),
+                        },
+                        (
                             MobError::HeldSpawnAborted {
                                 member,
-                                cleanup: Some(Box::new(cleanup_error)),
-                            }
-                        }
+                                cleanup: None,
+                            },
+                            Err(cleanup_error),
+                        ) => MobError::HeldSpawnAborted {
+                            member,
+                            cleanup: Some(Box::new(cleanup_error)),
+                        },
                         (materialization_error, Err(cleanup_error)) => {
                             // Build diagnostics may contain host-local command
                             // stderr or backend detail. Keep both diagnostics
@@ -9341,6 +9839,7 @@ impl PreparedServiceActorTransaction {
                 }
             }
         });
+        cleanup_spawner.spawn_detached(work_guard.settled_after(owner_task));
         result_rx.await.map_err(|error| {
             MobError::Internal(format!(
                 "owned actor create for '{wait_session_id}' ended without a result: {error}"
@@ -9414,7 +9913,13 @@ impl PreparedServiceActorTransaction {
         let session_id = self.session_id.clone();
         let wait_session_id = session_id.clone();
         let (result_tx, result_rx) = oneshot::channel();
-        cleanup_spawner.spawn_detached(async move {
+        // The owner outlives a caller whose own future is dropped: it holds
+        // a work guard from here to its end.
+        let work_guard = self.work_guards.take("attachment_commit_owner");
+        // The owner task's future is built in a frame of its own and handed
+        // to the spawner as a pointer: handed over by value it sat once in
+        // this poll frame and once more in each frame of the spawn below it.
+        let owner_task = meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
             let mut transaction = self;
             // Teardowns handed off while B is still held. They are adopted by
             // the transaction below and joined only after B is released.
@@ -9471,6 +9976,16 @@ impl PreparedServiceActorTransaction {
                             boundary,
                             &mut teardowns,
                             move |_| {
+                                #[cfg(test)]
+                                if provision_finish_test_hooks::take(
+                                    published_actor.session_id(),
+                                    provision_finish_test_hooks::ProvisionFinishFault::AtAttachmentCommit,
+                                ) {
+                                    return Err(MobError::Internal(format!(
+                                        "injected failure of the provision of '{}' at its attachment commit",
+                                        published_actor.session_id()
+                                    )));
+                                }
                                 // A member held before its publication may
                                 // have been closed through its session service
                                 // meanwhile. Its registry revokes the actor's
@@ -9548,11 +10063,9 @@ impl PreparedServiceActorTransaction {
 
             match commit_result {
                 Ok((committed_state, committed_operation)) => {
-                    if let Err(payload) = result_tx.send(Ok((
-                        committed_state,
-                        committed_operation,
-                        transaction,
-                    ))) {
+                    if let Err(payload) =
+                        result_tx.send(Ok((committed_state, committed_operation, transaction)))
+                    {
                         let Ok((_state, committed_operation, transaction)) = payload else {
                             tracing::error!(
                                 %session_id,
@@ -9584,6 +10097,7 @@ impl PreparedServiceActorTransaction {
                 }
             }
         });
+        cleanup_spawner.spawn_detached(work_guard.settled_after(owner_task));
         result_rx.await.map_err(|error| {
             MobError::Internal(format!(
                 "owned local attachment transaction for '{wait_session_id}' ended without a result: {error}"
@@ -9703,6 +10217,21 @@ impl PreparedServiceActorTransaction {
         pending_attachment_teardowns: PendingAttachmentTeardowns,
         settlement_ledger: Option<Arc<ProvisionSettlementLedger>>,
     ) -> Result<(), MobError> {
+        // The comms runtime of the actor this provision built, taken before
+        // anything is cleaned, while that actor is live: B is still held
+        // here (a cleanup that lost B has the live witness alone to go by),
+        // so the session's runtime is this incarnation's. A release below
+        // goes to this runtime and to no other. Looked up by the session's
+        // id after the cleanup, the runtime could be a successor's: two of
+        // the attachment's error ends mean the exact attachment was no
+        // longer current. A provision that built no actor releases nothing.
+        let built_comms = match actor_witness_slot.witness() {
+            Some(actor_witness) if actor_witness.is_live() => session_service
+                .comms_runtime(&session_id)
+                .await
+                .map(|comms| Arc::downgrade(&comms)),
+            _ => None,
+        };
         // Every path inside this call releases B when its future completes.
         let retained = Self::cleanup_retained_parts_under_boundary(
             session_id.clone(),
@@ -9725,6 +10254,22 @@ impl PreparedServiceActorTransaction {
             }
         }
         let outcome = merge_owned_cleanup_outcome(&session_id, retained, teardown_errors);
+        if outcome.is_err()
+            && let Some(comms) = built_comms.as_ref().and_then(std::sync::Weak::upgrade)
+        {
+            // This cleanup did not settle, so the session this provision
+            // built may stand: once its executor attachment serves, a
+            // retirement that fails keeps the attachment and its actor, and
+            // no drop ends them. The provision answers an error and no
+            // receipt, so no step of a rebuild is left to release the
+            // listeners it built with their accept held: they are not left
+            // bound and silent (a session built without the hold is left as
+            // it is). This cleanup runs once for its provision. Where the
+            // session is ended all the same (before the attachment is made,
+            // by the prepared claim's drop; while it is pending, by its
+            // teardown), the release changes nothing that lasts.
+            comms.release_held_listeners();
+        }
         record_owned_cleanup_settlement(settlement_ledger.as_ref(), &outcome);
         outcome
     }
@@ -9739,6 +10284,14 @@ impl PreparedServiceActorTransaction {
         committed_runtime_attachment: Option<(Arc<MeerkatMachine>, Arc<RuntimeSessionState>)>,
         settlement_ledger: Option<Arc<ProvisionSettlementLedger>>,
     ) -> Result<(), MobError> {
+        #[cfg(test)]
+        if committed_runtime_attachment.is_none()
+            && provision_finish_test_hooks::take_owned_cleanup_fault(&session_id)
+        {
+            return Err(MobError::Internal(format!(
+                "injected failure of the owned cleanup of '{session_id}'"
+            )));
+        }
         let mut boundary = Some(boundary.ok_or_else(|| {
             MobError::Internal(format!(
                 "actor cleanup for '{session_id}' lost its turn-finalization boundary"
@@ -9763,6 +10316,18 @@ impl PreparedServiceActorTransaction {
                     );
                 }
             };
+            // The injected failure takes the same steps as a retirement that
+            // could not be prepared, the last arm below.
+            #[cfg(test)]
+            if provision_finish_test_hooks::take_owned_cleanup_fault(&session_id) {
+                state.mark_retirement_uncertain();
+                drop(boundary.take());
+                let detail = format!(
+                    "injected failure of the owned cleanup of '{session_id}': its exact attachment retirement was not prepared"
+                );
+                retain(detail.clone());
+                return Err(MobError::Internal(detail));
+            }
             match adapter
                 .prepare_executor_attachment_retirement_under_runtime_turn_boundary(
                     &attachment_witness,
@@ -9931,7 +10496,14 @@ impl PreparedServiceActorTransaction {
         let settlement_ledger = self.settlement_ledger.take();
         let cleanup_spawner = self.cleanup_spawner.clone();
         let (result_tx, result_rx) = oneshot::channel();
-        cleanup_spawner.spawn_detached(async move {
+        // The abort's owner holds a work guard of its own from here to its
+        // end; the guard this transaction carried ends with the hand-over,
+        // after the owner's is taken.
+        let work_guard = self.work_guards.take("actor_transaction_abort_owner");
+        if let Some(carried) = self.work_guard.take() {
+            carried.settle();
+        }
+        cleanup_spawner.spawn_detached(work_guard.settled_after(async move {
             // The owner both performs the cleanup and publishes its terminal
             // fact. The observer below never writes settlement.
             let result = Self::cleanup_owned_parts(
@@ -9946,7 +10518,7 @@ impl PreparedServiceActorTransaction {
             )
             .await;
             let _ = result_tx.send(result);
-        });
+        }));
         self.armed = false;
         match result_rx.await {
             Ok(result) => result,
@@ -9962,13 +10534,24 @@ impl PreparedServiceActorTransaction {
     pub(super) fn commit(&mut self) {
         self.committed_runtime_attachment.take();
         self.armed = false;
+        // Committed: nothing is left for this transaction to clean up.
+        if let Some(carried) = self.work_guard.take() {
+            carried.settle();
+        }
     }
 }
 
 #[cfg(feature = "runtime-adapter")]
 impl Drop for PreparedServiceActorTransaction {
     fn drop(&mut self) {
+        // The guard this transaction carried: settled here when nothing is
+        // left to clean up, otherwise moved into the detached cleanup below
+        // and settled at that cleanup's end.
+        let carried_work_guard = self.work_guard.take();
         if !self.armed {
+            if let Some(carried) = carried_work_guard {
+                carried.settle();
+            }
             return;
         }
         self.armed = false;
@@ -9990,7 +10573,7 @@ impl Drop for PreparedServiceActorTransaction {
                 self.session_id
             ));
         }
-        self.cleanup_spawner.spawn_detached(async move {
+        let cleanup = async move {
             if let Err(error) = PreparedServiceActorTransaction::cleanup_owned_parts(
                 session_id.clone(),
                 session_service,
@@ -10009,7 +10592,11 @@ impl Drop for PreparedServiceActorTransaction {
                     "cancelled actor materialization cleanup failed"
                 );
             }
-        });
+            if let Some(carried) = carried_work_guard {
+                carried.settle();
+            }
+        };
+        self.cleanup_spawner.spawn_detached(cleanup);
     }
 }
 
@@ -12074,6 +12661,12 @@ mod tests {
             .expect("construct actor transaction");
             let ledger = Arc::new(ProvisionSettlementLedger::default());
             transaction.record_settlement_into(Some(Arc::clone(&ledger)));
+            // The transaction carries one work guard from the hand-over of
+            // the counter.
+            let work_guards = crate::runtime::work_guard::WorkGuardCounter::new();
+            transaction.carry_work_guard(work_guards.clone());
+            assert_eq!(work_guards.open(), 1);
+            assert_eq!(work_guards.total(), 1);
 
             // Start the real abort and then drop its observer future. The
             // owned cleanup task keeps running; only the observation is gone.
@@ -12081,6 +12674,9 @@ mod tests {
             let _ =
                 tokio::time::timeout(std::time::Duration::from_millis(20), &mut abort_future).await;
             drop(abort_future);
+            // The abort took a guard of its own for its owner task, and the
+            // one the transaction carried ended with that hand-over.
+            assert_eq!(work_guards.total(), 2);
 
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
@@ -12094,6 +12690,17 @@ mod tests {
                 );
                 tokio::task::yield_now().await;
             }
+            // The owner task settles its guard at its end, with no observer
+            // left: nothing stays open and nothing is lost.
+            while work_guards.open() != 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the abort owner must settle its work guard at its end"
+                );
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(work_guards.lost(), 0);
+            assert_eq!(work_guards.total(), 2);
         }
 
         #[tokio::test]
@@ -12163,6 +12770,43 @@ mod tests {
 
     #[cfg(feature = "runtime-adapter")]
     #[test]
+    fn ordinary_turn_keeps_its_correlation_even_for_a_kickoff_shaped_key() {
+        let key = "mob-kickoff:ordinary:0";
+        let correlation = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, key.as_bytes());
+        let request = meerkat_core::service::StartTurnRequest {
+            injected_context: Vec::new(),
+            prompt: "ordinary work".into(),
+            system_prompt: None,
+            event_tx: None,
+            runtime: meerkat_core::service::StartTurnRuntimeSemantics::default()
+                .with_input_identity(meerkat_core::service::StartTurnInputIdentity {
+                    idempotency_key: key.to_string(),
+                    correlation_id: correlation.to_string(),
+                }),
+        };
+        let input =
+            SessionBackend::runtime_input_from_turn_request(&request).expect("ordinary admission");
+        assert_eq!(
+            input
+                .header()
+                .idempotency_key
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some(key)
+        );
+        assert_eq!(
+            input
+                .header()
+                .correlation_id
+                .as_ref()
+                .map(ToString::to_string),
+            Some(correlation.to_string())
+        );
+    }
+
+    #[cfg(feature = "runtime-adapter")]
+    #[test]
     fn runtime_turn_input_preserves_per_turn_system_prompt() {
         let request = meerkat_core::service::StartTurnRequest {
             injected_context: Vec::new(),
@@ -12184,6 +12828,91 @@ mod tests {
                 .system_prompts,
             ["updated member instructions"],
             "runtime-backed delivery must not drop the StartTurnRequest System row"
+        );
+    }
+
+    /// A turn request whose metadata was stamped by the runtime carries an
+    /// overlay that holds only the runtime's statement, and its caller's
+    /// tool selection as the request's flat overlay.
+    #[cfg(feature = "runtime-adapter")]
+    fn stamped_request_with_a_flat_overlay() -> meerkat_core::service::StartTurnRequest {
+        let stamped = meerkat_runtime::runtime_stamped_prompt_turn_metadata(None);
+        assert!(
+            stamped
+                .turn_tool_overlay
+                .as_ref()
+                .is_some_and(meerkat_core::service::TurnToolOverlay::holds_only_turn_statements),
+            "stamped metadata holds an overlay of statements only"
+        );
+        meerkat_core::service::StartTurnRequest {
+            injected_context: Vec::new(),
+            prompt: meerkat_core::types::ContentInput::Text("do the work".to_string()),
+            system_prompt: None,
+            event_tx: None,
+            runtime: meerkat_core::service::StartTurnRuntimeSemantics::new(
+                meerkat_core::types::HandlingMode::Queue,
+                Some(meerkat_core::service::TurnToolOverlay {
+                    blocked_tools: Some(vec![meerkat_core::types::ToolName::from("shell")]),
+                    ..Default::default()
+                }),
+                Some(stamped),
+            ),
+        }
+    }
+
+    /// The caller's flat tool overlay beside stamped metadata still decides
+    /// the member prompt's tools: the statements-only overlay of the
+    /// metadata does not stand in for it.
+    #[cfg(feature = "runtime-adapter")]
+    #[test]
+    fn runtime_turn_input_keeps_a_flat_overlay_beside_stamped_metadata() {
+        let request = stamped_request_with_a_flat_overlay();
+        let input = SessionBackend::runtime_input_from_turn_request(&request)
+            .expect("the request lowers to a prompt input");
+        let meerkat_runtime::Input::Prompt(prompt) = input else {
+            panic!("member turn must lower to a prompt input");
+        };
+        let overlay = prompt
+            .turn_metadata
+            .expect("runtime metadata is always present")
+            .turn_tool_overlay
+            .expect("the turn's overlay");
+        assert_eq!(
+            overlay.blocked_tools,
+            Some(vec![meerkat_core::types::ToolName::from("shell")]),
+            "the caller's flat overlay decides the turn's tools"
+        );
+        assert_eq!(
+            overlay
+                .dispatch_context
+                .get(meerkat_core::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY),
+            Some(&serde_json::json!(true)),
+            "the runtime's statement is carried on it"
+        );
+    }
+
+    /// A flow step's turn metadata takes the flat overlay by the same rule.
+    #[cfg(feature = "runtime-adapter")]
+    #[test]
+    fn flow_step_turn_metadata_keeps_a_flat_overlay_beside_stamped_metadata() {
+        let request = stamped_request_with_a_flat_overlay();
+        let input = SessionBackend::flow_step_input_from_turn_request(
+            &request,
+            &crate::RunId::new(),
+            &crate::StepId::from("review"),
+        );
+        let meerkat_runtime::Input::FlowStep(step) = input else {
+            panic!("expected a flow step input");
+        };
+        let overlay = step
+            .turn_metadata
+            .expect("flow step metadata")
+            .turn_tool_overlay
+            .expect("the turn's overlay");
+        assert_eq!(
+            overlay.blocked_tools,
+            Some(vec![meerkat_core::types::ToolName::from("shell")]),
+            "the caller's flat overlay decides the step's tools"
         );
     }
 
@@ -12552,6 +13281,53 @@ mod tests {
                 (session_id.clone(), input_id.clone())
             ),
             other => panic!("expected the typed expired answer, got {other:?}"),
+        }
+    }
+
+    /// A wait that was answered "a later input superseded this one while it
+    /// waited" reaches the exact-turn carrier as a terminal of its own that
+    /// names both inputs: never an internal error made from the wait
+    /// answer's text. The adapter of a plain mob result answers an internal
+    /// error that names neither input: no typed public answer is defined for
+    /// a superseded member turn.
+    #[test]
+    fn a_superseded_wait_reaches_the_exact_turn_carrier_as_a_value() {
+        use super::super::handle::ExactTurnTerminal;
+        let session_id = SessionId::new();
+        let input_id = meerkat_core::lifecycle::InputId::new();
+        let later = meerkat_core::lifecycle::InputId::new();
+        let superseded_wait = || {
+            Err(
+                meerkat_runtime::completion::CompletionWaitError::Superseded {
+                    superseded_by: later.clone(),
+                },
+            )
+        };
+        let superseded =
+            runtime_completion_to_exact_turn(&session_id, &input_id, superseded_wait(), None)
+                .expect("a superseded wait is carried typed, not as an internal error");
+        assert_eq!(superseded.session_id, session_id);
+        assert!(
+            matches!(
+                &superseded.terminal,
+                ExactTurnTerminal::Superseded { input_id: carried, superseded_by }
+                    if carried == &input_id && superseded_by == &later
+            ),
+            "the carrier names the superseded input and the one that replaced it: {superseded:?}"
+        );
+
+        match runtime_completion_to_mob_result(&session_id, &input_id, superseded_wait(), None) {
+            Err(MobError::Internal(text)) => {
+                assert!(
+                    !text.contains(&input_id.to_string()) && !text.contains(&later.to_string()),
+                    "the internal error names no input: {text}"
+                );
+                assert!(
+                    !text.contains("runtime completion waiter failed"),
+                    "the internal error is not made from the wait answer's text: {text}"
+                );
+            }
+            other => panic!("expected an internal error that names no input, got {other:?}"),
         }
     }
 
@@ -13389,6 +14165,8 @@ pub(super) struct MobSessionRuntimeExecutor {
     bridge_session_id: SessionId,
     state: Arc<RuntimeSessionState>,
     runtime_sessions: Arc<RwLock<HashMap<SessionId, Arc<RuntimeSessionState>>>>,
+    /// What the runtime's loop stated of the dispatch it makes next.
+    stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch,
 }
 
 #[cfg(feature = "runtime-adapter")]
@@ -13408,6 +14186,7 @@ impl MobSessionRuntimeExecutor {
             bridge_session_id,
             state,
             runtime_sessions,
+            stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch::default(),
         }
     }
 }
@@ -13914,6 +14693,14 @@ fn member_reconfigure_apply_failure(
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl CoreExecutor for MobSessionRuntimeExecutor {
+    fn state_first_dispatch(
+        &mut self,
+        run_id: &meerkat_core::lifecycle::RunId,
+        first_dispatch: meerkat_core::lifecycle::RunFirstDispatch,
+    ) {
+        self.stated_first_dispatch.state(run_id, first_dispatch);
+    }
+
     fn supports_work_authorization(&self) -> bool {
         true
     }
@@ -14039,6 +14826,36 @@ impl CoreExecutor for MobSessionRuntimeExecutor {
                 self.bridge_session_id
             )));
         }
+        // An input stored with a WorkGraph attention projection is turned
+        // away when the store no longer holds that projection as current:
+        // the member's model is not called under a binding that was stopped,
+        // paused, reassigned or revised after the input was made. It is
+        // refused before the turn's context is taken, as the first check of
+        // this apply is. The overlay injected further down is read from the
+        // store at this apply and needs no such check.
+        let first_dispatch = self.stated_first_dispatch.take_for(&run_id);
+        // Re-read membership at dispatch from the executor's own session,
+        // not from the queued projection or the writer that triggered it.
+        let member_reader = match self.workgraph_service.as_ref() {
+            Some(service) if service.audience_membership_installed() => Some(
+                service
+                    .for_session_caller(&self.bridge_session_id)
+                    .await
+                    .map_err(|error| {
+                        CoreExecutorError::apply_failed_primitive_rejected(error.to_string())
+                    })?,
+            ),
+            _ => None,
+        };
+        let workgraph = member_reader.as_ref().or(self.workgraph_service.as_ref());
+        let attention_checked = meerkat::surface::validate_workgraph_attention_turn_overlay(
+            workgraph,
+            primitive
+                .turn_metadata()
+                .and_then(|meta| meta.turn_tool_overlay.as_ref()),
+            meerkat::surface::WorkGraphAttentionTurnDispatch::of(first_dispatch, &primitive),
+        )
+        .await?;
 
         let contributing_input_ids = primitive.contributing_input_ids().to_vec();
         let queued_context = self
@@ -14080,14 +14897,14 @@ impl CoreExecutor for MobSessionRuntimeExecutor {
             )
             .with_typed_turn_appends(primitive.typed_turn_appends()),
         };
-        meerkat::surface::inject_workgraph_attention_turn_overlay(
+        let attention_turn = meerkat::surface::inject_checked_workgraph_attention_turn_overlay(
+            attention_checked,
             self.session_service.as_ref(),
-            self.workgraph_service.as_ref(),
+            workgraph,
             &self.bridge_session_id,
             &mut req,
         )
-        .await
-        .map_err(|error| CoreExecutorError::apply_failed_primitive_rejected(error.to_string()))?;
+        .await?;
 
         // A per-turn LLM selection belongs to this exact serialized runtime
         // primitive, not to admission-time mutation of shared session state.
@@ -14114,7 +14931,8 @@ impl CoreExecutor for MobSessionRuntimeExecutor {
             llm_identity_application.resolve_success(None);
         }
 
-        self.session_service
+        let applied = self
+            .session_service
             .apply_runtime_turn(
                 &self.bridge_session_id,
                 run_id,
@@ -14125,8 +14943,13 @@ impl CoreExecutor for MobSessionRuntimeExecutor {
                 },
                 contributing_input_ids,
             )
-            .await
-            .map_err(CoreExecutorError::apply_failed_from_session_error)
+            .await;
+        attention_turn
+            .ended(meerkat::surface::WorkGraphAttentionTurnOutcome::of(
+                &applied,
+            ))
+            .await;
+        applied.map_err(CoreExecutorError::apply_failed_from_session_error)
     }
 
     async fn checkpoint_committed_session_snapshot(
@@ -14272,6 +15095,19 @@ impl SessionBackend {
     /// it.
     async fn provision_member_until_created(
         &self,
+        req: ProvisionMemberRequest,
+    ) -> Result<ProvisionFinish, MobError> {
+        // The body is built in a frame of its own: a caller holds this
+        // function's arguments and a pointer, not the body's whole future.
+        meerkat_runtime::stack_relief::box_in_own_frame(|| {
+            self.provision_member_until_created_body(req)
+        })
+        .await
+    }
+
+    /// [`Self::provision_member_until_created`]'s body, built in a frame of its own.
+    async fn provision_member_until_created_body(
+        &self,
         mut req: ProvisionMemberRequest,
     ) -> Result<ProvisionFinish, MobError> {
         // Every cancellation-sensitive resource below is represented by an
@@ -14288,15 +15124,44 @@ impl SessionBackend {
         // build that resolves WorkGraph on receives this mob's scoped
         // service and its grant instead. A build with WorkGraph off ignores
         // both.
+        //
+        // The surface a member receives is the member's own: its service is
+        // bound to the member in its seat, the actor of every work order
+        // input the member makes, and carries this mob's answers about the
+        // acceptor of an offer (`work_order_host::member_bound_workgraph_service`). A build
+        // with no member binding receives the scoped service as it is. It
+        // offers the work order tools only where the host asked for them on
+        // this mob's member surfaces
+        // (`MobBuilder::with_member_work_order_tools`), and the register
+        // tools, over the member's own register service, only where the host
+        // asked for those (`MobBuilder::with_member_work_register_tools`).
         if let (Some(workgraph), Some(build)) = (
             backend.workgraph_service.as_ref(),
             req.create_session.build.as_mut(),
         ) && build.workgraph_tools.is_none()
         {
             build.workgraph_namespace_grant = Some(workgraph.namespace_grant().clone());
-            build.workgraph_tools = Some(Arc::new(meerkat::WorkGraphToolSurface::new(
-                workgraph.clone(),
-            )));
+            // Commit attribution requires the member binding. The stronger
+            // order actor additionally requires a witnessed seat. Keep the
+            // writer even when that seat cannot be bound.
+            let members_own = match build.mob_member_binding.as_ref().and_then(|binding| {
+                meerkat::WorkOwnerKey::mob_agent(&binding.mob_id, &binding.member).ok()
+            }) {
+                Some(key) => workgraph
+                    .clone()
+                    .with_commit_origin(meerkat::WorkGraphCommitOrigin::Member(key)),
+                None => workgraph.clone(),
+            };
+            build.workgraph_tools = Some(crate::work_order_host::member_workgraph_tool_surface(
+                &members_own,
+                build,
+                req.member_generation,
+                backend.work_order_host_facts.get(),
+                backend
+                    .member_work_order_tools
+                    .load(std::sync::atomic::Ordering::Acquire),
+                backend.member_work_register_tools.get(),
+            ));
         }
         // Every member build carries its external tools inside this runtime's
         // receiver for its session, whatever the member's mob tools: the
@@ -14441,7 +15306,7 @@ impl SessionBackend {
                         .filter(|witness| witness.is_parent_owned(session_id))
                 })
             }
-            RuntimeRevivalIntent::None => None,
+            RuntimeRevivalIntent::None | RuntimeRevivalIntent::RespawnRestore => None,
         };
         let rebind_superseded_ops_binding =
             missing_live_revival || superseded_ops_binding.is_some();
@@ -14638,6 +15503,7 @@ impl SessionBackend {
                 let bindings = prepared.bindings_clone();
                 let ops_registry = Arc::clone(bindings.ops_lifecycle());
                 if let Some(ref mut build) = req.create_session.build {
+                    hold_restored_member_listeners(&bindings, req.runtime_revival_intent);
                     build.runtime_build_mode =
                         meerkat_core::runtime_epoch::RuntimeBuildMode::SessionOwned(bindings);
                 }
@@ -14723,6 +15589,7 @@ impl SessionBackend {
                         requested_materialization.authorize_revival(resume_route, authorization)?;
                 }
                 if let Some(ref mut build) = req.create_session.build {
+                    hold_restored_member_listeners(&bindings, req.runtime_revival_intent);
                     build.runtime_build_mode =
                         meerkat_core::runtime_epoch::RuntimeBuildMode::SessionOwned(bindings);
                 }
@@ -14768,6 +15635,9 @@ impl SessionBackend {
                 // Every owner task this transaction spawns now records its
                 // exact cleanup outcome for `provision_member_settled`.
                 transaction.record_settlement_into(backend.settlement_ledger.clone());
+                // And the transaction and its owner tasks count into this
+                // backend's shared work guard.
+                transaction.carry_work_guard(backend.work_guards.clone());
                 Some(transaction)
             }
         } else {
@@ -14868,6 +15738,7 @@ impl SessionBackend {
                             actor_witness_slot: actor_witness_slot.clone(),
                             req: req.create_session,
                             surface_check: attached_surface_check.take(),
+                            work_guards: backend.work_guards.clone(),
                         },
                     )
                 })
@@ -14966,7 +15837,7 @@ impl SessionBackend {
         req: ProvisionMemberRequest,
     ) -> Result<HeldMemberProvision, MobError> {
         if req.session_origin != ProvisionSessionOrigin::Fresh
-            || req.runtime_revival_intent != RuntimeRevivalIntent::None
+            || req.runtime_revival_intent.is_revival()
             || !matches!(req.binding, RuntimeBinding::Session)
             || self.runtime_adapter.is_none()
             || self.member_runtime_registration_hook.is_none()
@@ -15045,6 +15916,15 @@ impl ProvisionFinish {
         let finalize_result = async {
         #[cfg(test)]
         provision_finish_test_hooks::wait_before_bind(&created_bridge_session_id).await;
+        #[cfg(test)]
+        if provision_finish_test_hooks::take(
+            &created_bridge_session_id,
+            provision_finish_test_hooks::ProvisionFinishFault::AfterBindHold,
+        ) {
+            return Err(MobError::Internal(format!(
+                "injected failure of the provision of '{created_bridge_session_id}' after its bind hold"
+            )));
+        }
         // Runtime-backed paths retain the exact prepared materialization for
         // the subsequent attachment transaction.
         if pre_registered {
@@ -15093,14 +15973,14 @@ impl ProvisionFinish {
                 );
             }
             (None, None, Some(generated_owner_session_id)) => {
-                let Some((prepared_owner_session_id, registry)) = prepared_ops_binding else {
+                let Some((prepared_owner_session_id, registry)) = prepared_ops_binding.as_ref() else {
                     return Err(MobError::Internal(
                         "mob provisioner received generated operation owner authority without prepared generated bindings"
                             .into(),
                     ));
                 };
                 if generated_owner_session_id != created_bridge_session_id
-                    || prepared_owner_session_id != created_bridge_session_id
+                    || prepared_owner_session_id != &created_bridge_session_id
                 {
                     return Err(MobError::Internal(format!(
                         "generated pending spawn operation owner '{generated_owner_session_id}' did not match created bridge session '{created_bridge_session_id}'"
@@ -15120,7 +16000,7 @@ impl ProvisionFinish {
                         created_bridge_session_id.clone(),
                         superseded_ops_binding.as_ref(),
                         generated_owner_session_id,
-                        registry,
+                        Arc::clone(registry),
                     )?;
                     if let super::ops_adapter::RevivedSessionOpsBinding::ParentOwnerEnded {
                         owner_bridge_session_id,
@@ -15146,7 +16026,7 @@ impl ProvisionFinish {
                         .bind_session_registry_installing(
                             created_bridge_session_id.clone(),
                             generated_owner_session_id,
-                            registry,
+                            Arc::clone(registry),
                         )?;
                     #[cfg(test)]
                     if provision_finish_test_hooks::take(
@@ -15238,9 +16118,25 @@ impl ProvisionFinish {
             bridge_session_id = %created_bridge_session_id,
             "SessionBackend::provision_member atomically committed attachment and operation"
         );
+        #[cfg(test)]
+        if provision_finish_test_hooks::take(
+            &created_bridge_session_id,
+            provision_finish_test_hooks::ProvisionFinishFault::AfterAttachmentServes,
+        ) {
+            return Err(MobError::Internal(format!(
+                "injected failure of the provision of '{created_bridge_session_id}' after its attachment serves"
+            )));
+        }
         let operation_id = committed_operation.disarm()?;
         if let Some(transaction) = actor_transaction.as_mut() {
             transaction.commit();
+        }
+        // The fallible attachment commit, operation disarm and provisional
+        // cleanup boundary are all behind us. The local registry that was
+        // prepared for this exact registration is also the right registry
+        // for its reporters when this member itself reports to a parent.
+        if let Some((session_id, local_registry)) = prepared_ops_binding.as_ref() {
+            backend.ops_adapter.owner_registration_published(session_id, local_registry);
         }
         Ok(MemberSpawnReceipt {
             member_ref: MemberRef::from_bridge_session_id(created_bridge_session_id),
@@ -15299,6 +16195,18 @@ pub(crate) mod provision_finish_test_hooks {
     pub(crate) enum ProvisionFinishFault {
         /// Right after it bound its generated operation owner.
         AfterGeneratedBind,
+        /// Right after the bind hold, before anything of the finish ran.
+        /// Every provision passes it, whatever it binds: a rebuild of a
+        /// session that rebinds its registry never reaches the generated
+        /// bind.
+        AfterBindHold,
+        /// At the serving commit of its executor attachment, inside the
+        /// commit's own callback: the attachment is made and pending, and
+        /// the refused commit leaves it to its teardown.
+        AtAttachmentCommit,
+        /// Right before it disarms its committed operation, the last step
+        /// before the receipt: its executor attachment serves.
+        AfterAttachmentServes,
     }
 
     static FAULTS: Mutex<Vec<(SessionId, ProvisionFinishFault)>> = Mutex::new(Vec::new());
@@ -15332,6 +16240,66 @@ pub(crate) mod provision_finish_test_hooks {
             }
             None => false,
         }
+    }
+
+    static OWNED_CLEANUP_FAULTS: Mutex<Vec<SessionId>> = Mutex::new(Vec::new());
+
+    /// The next owned cleanup of a failed or cancelled provision of
+    /// `session` does not settle, once: it cleans nothing and answers an
+    /// error. Where the provision's executor attachment serves, it fails as
+    /// a retirement of that attachment that could not be prepared does: the
+    /// retirement is marked uncertain and the attachment is recorded as
+    /// retained. The pending attachments the provision handed to their
+    /// teardown are joined all the same.
+    pub(crate) fn fail_owned_cleanup(session: &SessionId) {
+        OWNED_CLEANUP_FAULTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(session.clone());
+    }
+
+    /// Whether the cleanup failure armed for `session` has not fired yet.
+    pub(crate) fn owned_cleanup_fault_armed(session: &SessionId) -> bool {
+        OWNED_CLEANUP_FAULTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|armed| armed == session)
+    }
+
+    pub(super) fn take_owned_cleanup_fault(session: &SessionId) -> bool {
+        let mut faults = OWNED_CLEANUP_FAULTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match faults.iter().position(|armed| armed == session) {
+            Some(index) => {
+                faults.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Run the owned cleanup of a provision of `session` that built no
+    /// actor and lost its turn boundary: the cleanup has nothing of its own
+    /// to clean and answers an error. A row uses it to show what such a
+    /// cleanup leaves alone on a session of that id it did not build.
+    #[cfg(feature = "runtime-adapter")]
+    pub(crate) async fn owned_cleanup_of_a_provision_that_built_no_actor(
+        session_service: std::sync::Arc<dyn super::MobSessionService>,
+        session: &SessionId,
+    ) -> Result<(), crate::error::MobError> {
+        super::PreparedServiceActorTransaction::cleanup_owned_parts(
+            session.clone(),
+            session_service,
+            None,
+            None,
+            meerkat_session::LiveSessionActorWitnessSlot::default(),
+            None,
+            super::PendingAttachmentTeardowns::new(),
+            None,
+        )
+        .await
     }
 
     /// A provision held before it binds its operation owner: its session and
@@ -16376,7 +17344,7 @@ impl MobProvisioner for SessionBackend {
             self.ops_adapter
                 .report_member_progress(member_ref, "turn dispatched")
                 .await?;
-            let input = Self::runtime_input_from_turn_request(&req)?;
+            let input = Self::host_work_runtime_input(&req, None)?;
             return self
                 .execute_runtime_input(&session_id, input, req.event_tx)
                 .await;
@@ -16436,7 +17404,7 @@ impl MobProvisioner for SessionBackend {
                 session_id = %session_id,
                 "SessionBackend::admit_turn building runtime input"
             );
-            let input = Self::runtime_input_from_turn_request(&req)?;
+            let input = Self::host_work_runtime_input(&req, None)?;
             tracing::debug!(
                 session_id = %session_id,
                 input_id = %input.id(),
@@ -16478,7 +17446,7 @@ impl MobProvisioner for SessionBackend {
             self.ops_adapter
                 .report_member_progress(member_ref, "turn dispatched")
                 .await?;
-            let input = Self::runtime_input_from_turn_request(&req)?;
+            let input = Self::host_work_runtime_input(&req, None)?;
             return self
                 .admit_runtime_input(
                     &session_id,
@@ -16519,9 +17487,20 @@ impl MobProvisioner for SessionBackend {
         member_ref: &MemberRef,
         req: StartTurnRequest,
         completion_tx: Option<super::handle::ExactTurnCompletionSender>,
+        operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
     ) -> Result<(), MobError> {
         let session_id = Self::require_session(member_ref, "admit host human turn")?;
+        // Host human input answers a person: the prompt is built without the
+        // host-work mark, so the member's runtime refuses a declaration of
+        // no action in its turn. The one exception is the host's own
+        // statement that the input is a scheduled send
+        // (`WorkSpec::as_scheduled_send`), which arrives as that mark on the
+        // request's turn metadata and stays on the prompt built from it.
         let input = Self::runtime_input_from_turn_request(&req)?;
+        // The operator's notice mark is handed to the runtime here and
+        // nowhere else in the mob: this is the host human input's own
+        // admission, and every other work reaches the member through an
+        // admission that carries none.
         self.admit_runtime_input_with_replay_policy(
             &session_id,
             input,
@@ -16529,6 +17508,8 @@ impl MobProvisioner for SessionBackend {
             completion_tx,
             None,
             meerkat_runtime::accept::InputReplayPolicy::ExactPrompt,
+            None,
+            operator_notice,
             None,
         )
         .await
@@ -16560,12 +17541,109 @@ impl MobProvisioner for SessionBackend {
             None,
             meerkat_runtime::accept::InputReplayPolicy::ExactPrompt,
             custody,
+            None,
+            None,
         )
         .await?
         .ok_or_else(|| {
             MobError::Internal(format!(
                 "governed input admission returned no canonical input: {session_id}"
             ))
+        })
+    }
+
+    #[cfg(feature = "runtime-adapter")]
+    async fn admit_attention_continuation(
+        &self,
+        member_ref: &MemberRef,
+        input: meerkat_runtime::ContinuationInput,
+        completion_tx: super::handle::ExactTurnCompletionSender,
+    ) -> Result<super::handle::MemberInputAdmission, MobError> {
+        let session_id = Self::require_session(member_ref, "admit attention continuation")?;
+        if self.runtime_adapter.is_none() {
+            return Err(MobError::UnsupportedForMode {
+                mode: crate::MobRuntimeMode::TurnDriven,
+                reason: "a WorkGraph attention continuation requires a runtime-backed member"
+                    .to_string(),
+            });
+        }
+        if input.continuation_kind != meerkat_runtime::ContinuationKind::WorkgraphAttention {
+            return Err(MobError::UnsupportedForMode {
+                mode: crate::MobRuntimeMode::TurnDriven,
+                reason: "only a WorkGraph attention continuation is admitted here".to_string(),
+            });
+        }
+        // The contract of this door, as of the handle's: only the hand-over
+        // of a started attention turn, under that start's key, is admitted.
+        // The provisioner is the last place of the mob before the session,
+        // and a caller that reaches it without the handle is held to the
+        // same.
+        if !super::state::attention_continuation_carries_its_start(&input) {
+            return Err(MobError::AttentionContinuationUnbound { session_id });
+        }
+        // A second handover is matched by the continuation's own key: it
+        // is the attempt key of the started turn the continuation carries.
+        // No operator notice: only host human input carries one, and a
+        // continuation is internal work of the mob.
+        self.admit_runtime_input_with_replay_policy(
+            &session_id,
+            Input::Continuation(input),
+            None,
+            Some(completion_tx),
+            None,
+            meerkat_runtime::accept::InputReplayPolicy::KeyOnly,
+            None,
+            None,
+            None,
+        )
+        .await?
+        .ok_or_else(|| {
+            MobError::Internal(format!(
+                "attention continuation admission returned no canonical input: {session_id}"
+            ))
+        })
+    }
+
+    #[cfg(feature = "runtime-adapter")]
+    async fn admit_kickoff_turn(
+        &self,
+        member_ref: &MemberRef,
+        operation: Option<&OperationId>,
+        req: StartTurnRequest,
+        incarnation: &AgentRuntimeId,
+        observer: KickoffTurnObserver,
+    ) -> Result<InputId, MobError> {
+        let session_id = Self::require_session(member_ref, "admit kickoff turn")?;
+        if let Some(operation) = operation {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.ops_adapter.report_member_progress_for_operation(
+                member_ref,
+                operation,
+                "turn dispatched",
+            )?;
+            #[cfg(target_arch = "wasm32")]
+            let _ = operation;
+        } else {
+            self.ops_adapter
+                .report_member_progress(member_ref, "turn dispatched")
+                .await?;
+        }
+        let input = Self::host_work_runtime_input(&req, Some(incarnation))?;
+        self.admit_runtime_input_with_replay_policy(
+            &session_id,
+            input,
+            req.event_tx,
+            None,
+            None,
+            meerkat_runtime::accept::InputReplayPolicy::KeyOnly,
+            None,
+            None,
+            Some(observer),
+        )
+        .await?
+        .map(|admission| admission.input_id)
+        .ok_or_else(|| {
+            MobError::Internal("kickoff turn received no runtime input admission".into())
         })
     }
 
@@ -16604,7 +17682,7 @@ impl MobProvisioner for SessionBackend {
                 operation_id = %operation_id,
                 "SessionBackend::admit_turn_for_operation reported member progress"
             );
-            let input = Self::runtime_input_from_turn_request(&req)?;
+            let input = Self::host_work_runtime_input(&req, None)?;
             tracing::debug!(
                 session_id = %session_id,
                 input_id = %input.id(),
@@ -16629,26 +17707,7 @@ impl MobProvisioner for SessionBackend {
     ) -> Result<(), MobError> {
         let session_id = Self::require_session(member_ref, "start flow step")?;
         if self.runtime_adapter.is_some() {
-            let input = meerkat_runtime::mob_adapter::create_flow_step_input(
-                step_id.as_str(),
-                req.prompt.clone(),
-                &run_id.to_string(),
-                0,
-                Some({
-                    // Consume the canonical carrier; flats only backfill
-                    // handling/overlay.
-                    let mut turn_metadata = req.runtime.turn_metadata.clone().unwrap_or_default();
-                    turn_metadata.handling_mode = Some(
-                        turn_metadata
-                            .handling_mode
-                            .unwrap_or(req.runtime.handling_mode),
-                    );
-                    if turn_metadata.turn_tool_overlay.is_none() {
-                        turn_metadata.turn_tool_overlay = req.runtime.turn_tool_overlay.clone();
-                    }
-                    turn_metadata
-                }),
-            );
+            let input = Self::flow_step_input_from_turn_request(&req, run_id, step_id);
             return self
                 .admit_runtime_input(&session_id, input, req.event_tx, None, None)
                 .await
@@ -17457,6 +18516,46 @@ impl MultiBackendProvisioner {
         dispatcher: Option<meerkat_runtime::meerkat_machine::MeerkatCompositionSignalDispatcher>,
     ) -> Self {
         self.session.composition_signal_dispatcher = dispatcher;
+        self
+    }
+
+    /// Install the mob's work order answers on the session backend, unless
+    /// they are installed: each member's bound WorkGraph service asks them
+    /// (see [`crate::MobWorkOrderHostFacts`]). The mob's builder calls this
+    /// as soon as a handle of the mob exists, before any member is built.
+    pub(super) fn ensure_work_order_host_facts(
+        &self,
+        facts: impl FnOnce() -> Arc<dyn meerkat::WorkOrderHostFacts>,
+    ) {
+        self.session.ensure_work_order_host_facts(facts);
+    }
+
+    /// Offer the work order tools on every member tool surface the session
+    /// backend builds from here on
+    /// (`MobBuilder::with_member_work_order_tools`). The mob's builder calls
+    /// it, where the host asked, before any member is built.
+    pub(super) fn offer_member_work_order_tools(&self) {
+        self.session.offer_member_work_order_tools();
+    }
+
+    /// Offer the responsibility register's tools on every member tool
+    /// surface the session backend builds from here on
+    /// (`MobBuilder::with_member_work_register_tools`). The mob's builder
+    /// calls it, where the host asked, before any member is built.
+    pub(super) fn offer_member_work_register_tools(
+        &self,
+        tools: impl FnOnce() -> crate::work_register_host::MemberWorkRegisterTools,
+    ) {
+        self.session.offer_member_work_register_tools(tools);
+    }
+
+    /// Count the detached owners of this provisioner's session backend into
+    /// the mob actor's shared work guard (see `work_guard`).
+    pub(super) fn with_work_guards(
+        mut self,
+        work_guards: super::work_guard::WorkGuardCounter,
+    ) -> Self {
+        self.session = self.session.with_work_guards(work_guards);
         self
     }
 
@@ -19106,6 +20205,7 @@ impl MobProvisioner for MultiBackendProvisioner {
                         direct_member_incarnation: None,
                         held_bound: req.held_bound,
                         continuity_intent: req.continuity_intent,
+                        member_generation: req.member_generation,
                     })
                 })
                 .await
@@ -19142,19 +20242,24 @@ impl MobProvisioner for MultiBackendProvisioner {
                             ));
                         }
                     };
-                self.external_member_ref(
-                    req.create_session,
-                    owner_bridge_session_id,
-                    ops_registry,
-                    ExternalBindingTarget {
-                        peer_name: req.peer_name,
-                        peer_id,
-                        address,
-                        bootstrap_token,
-                        pubkey,
-                        direct_member_incarnation,
-                    },
-                )
+                // Built in a frame of its own, as the session arm is. Awaited
+                // in place, this arm's future was held by value in a frame
+                // that lies beneath every session-bound provision too.
+                meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                    self.external_member_ref(
+                        req.create_session,
+                        owner_bridge_session_id,
+                        ops_registry,
+                        ExternalBindingTarget {
+                            peer_name: req.peer_name,
+                            peer_id,
+                            address,
+                            bootstrap_token,
+                            pubkey,
+                            direct_member_incarnation,
+                        },
+                    )
+                })
                 .await
             }
             RuntimeBinding::HostMaterialized { host } => Err(MobError::Internal(format!(
@@ -21099,11 +22204,12 @@ impl MobProvisioner for MultiBackendProvisioner {
         member_ref: &MemberRef,
         req: StartTurnRequest,
         completion_tx: Option<super::handle::ExactTurnCompletionSender>,
+        operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
     ) -> Result<(), MobError> {
         match member_ref {
             MemberRef::Session { .. } => {
                 self.session
-                    .admit_host_human_turn(member_ref, req, completion_tx)
+                    .admit_host_human_turn(member_ref, req, completion_tx, operator_notice)
                     .await
             }
             MemberRef::BackendPeer { .. } => Err(MobError::UnsupportedForMode {
@@ -21132,6 +22238,46 @@ impl MobProvisioner for MultiBackendProvisioner {
                 reason: "governed input requires a local session-backed member".to_string(),
             }),
         }
+    }
+
+    #[cfg(feature = "runtime-adapter")]
+    async fn admit_attention_continuation(
+        &self,
+        member_ref: &MemberRef,
+        input: meerkat_runtime::ContinuationInput,
+        completion_tx: super::handle::ExactTurnCompletionSender,
+    ) -> Result<super::handle::MemberInputAdmission, MobError> {
+        match member_ref {
+            MemberRef::Session { .. } => {
+                self.session
+                    .admit_attention_continuation(member_ref, input, completion_tx)
+                    .await
+            }
+            MemberRef::BackendPeer { .. } => Err(MobError::UnsupportedForMode {
+                mode: crate::MobRuntimeMode::TurnDriven,
+                reason: super::state::ATTENTION_CONTINUATION_NEEDS_LOCAL_SESSION.to_string(),
+            }),
+        }
+    }
+
+    #[cfg(feature = "runtime-adapter")]
+    async fn admit_kickoff_turn(
+        &self,
+        member_ref: &MemberRef,
+        operation: Option<&OperationId>,
+        req: StartTurnRequest,
+        incarnation: &AgentRuntimeId,
+        observer: KickoffTurnObserver,
+    ) -> Result<InputId, MobError> {
+        if member_ref.bridge_session_id().is_none() {
+            return Err(MobError::UnsupportedForMode {
+                mode: crate::MobRuntimeMode::TurnDriven,
+                reason: "a kickoff turn requires a local runtime session".into(),
+            });
+        }
+        self.session
+            .admit_kickoff_turn(member_ref, operation, req, incarnation, observer)
+            .await
     }
 
     async fn admit_turn_for_operation(

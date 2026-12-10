@@ -712,9 +712,20 @@ impl MemberRoute {
 /// native host's does. A realm the state root cannot resolve is a storage
 /// refusal; documents that do not read, compose or validate are refused as
 /// invalid params, as a `meerkat_config_path` file is.
-pub(crate) async fn read_native_realm_config(
+///
+/// Beside the configuration it answers what the realm's documents state
+/// about the WorkGraph attention weighing ledger: the two `[tools]` keys,
+/// layered over the raw documents of the same chain by Core's effective
+/// reader. The typed configuration does not carry them.
+pub(crate) async fn read_native_realm_host(
     selection: &NativeRealmSelection,
-) -> Result<meerkat_core::Config, MemberRouteRefusal> {
+) -> Result<
+    (
+        meerkat_core::Config,
+        meerkat_core::WorkGraphAttentionHostKeys,
+    ),
+    MemberRouteRefusal,
+> {
     let unreadable =
         |reason: String| MemberRouteRefusal::realm_unreadable(&selection.realm_id, reason);
     let invalid = |reason: String| MemberRouteRefusal::config_invalid(&selection.realm_id, reason);
@@ -756,8 +767,13 @@ pub(crate) async fn read_native_realm_config(
         user_document,
         meerkat_models::canonical(),
     ));
-    let mut config = meerkat_core::EffectiveConfigReader::new(source)
+    let reader = meerkat_core::EffectiveConfigReader::new(source);
+    let mut config = reader
         .effective_config(realm)
+        .await
+        .map_err(|error| invalid(error.to_string()))?;
+    let workgraph_attention = reader
+        .workgraph_attention_host_keys(realm)
         .await
         .map_err(|error| invalid(error.to_string()))?;
     config
@@ -766,7 +782,18 @@ pub(crate) async fn read_native_realm_config(
     config
         .validate(meerkat_models::canonical())
         .map_err(|error| invalid(error.to_string()))?;
-    Ok(config)
+    Ok((config, workgraph_attention))
+}
+
+/// The configuration [`read_native_realm_host`] answers, for the rows that
+/// read nothing else.
+#[cfg(test)]
+pub(crate) async fn read_native_realm_config(
+    selection: &NativeRealmSelection,
+) -> Result<meerkat_core::Config, MemberRouteRefusal> {
+    read_native_realm_host(selection)
+        .await
+        .map(|(config, _)| config)
 }
 
 /// What init's profile checks resolve first: the binding's target, whose
@@ -2112,6 +2139,7 @@ impl meerkat_mob::SpawnMemberCustomizer for MemberAuthBindingCustomizer {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(
     clippy::expect_used,
     clippy::unwrap_used,

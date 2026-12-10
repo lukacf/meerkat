@@ -4,7 +4,7 @@ description: "The host's rules for changes of long-term agents: who may create, 
 icon: "id-card"
 ---
 
-*Mirrored from Meerkat Meta main at [70db4ab7b685](https://github.com/lukacf/meerkat/commit/70db4ab7b68552c8cbf6d1314502d656e70af071) on 2026-11-25; Meta version 0.9.18 at that commit.*
+*Mirrored from Meerkat Meta main at [2626efda51ba](https://github.com/lukacf/meerkat/commit/2626efda51ba7188621d8d6440d51aaedc1bf970) on 2026-12-10; Meta version 0.9.22 at that commit.*
 
 Available from Meerkat Meta 0.9.15.
 
@@ -80,8 +80,8 @@ and of what this release carries out are not reached.
 The sample lets the host's archive of an assistant through without a
 decision while a removal waits for one. That does not make an archive the
 harmless one: it stops the agent until an unarchive, and it is refused
-`owns_mobs` while the agent still owns mobs it created (see the `archive`
-class below).
+`owns_mobs` while the agent still owns mobs it created, a kept mob aside
+(see the `archive` class below).
 
 | Member | Meaning |
 |--------|---------|
@@ -89,7 +89,7 @@ class below).
 | `reserved_keys.labels` | Label keys a request sets only as an authority field. Every label key a selector of the policy reads is reserved too, without being listed. |
 | `authority_fields` | The reserved label keys a request may set, each with the values it may take (`{"values": [...]}`). An authority field is set only under a human decision. |
 | `peers` | Which agents a new or updated agent may list as peers: `rules` (each `{id, target, outcome, reason?}`) and `default`. A peer outcome is `allow`, `require_approval` or `deny` (the default). |
-| `approval` | Which outcome each change gets: `rules`, `default` (`{"kind": "deny"}` unless the host says otherwise) and `timeouts_ms`, the decision timeout per change class (24 hours for `create`, 4 hours for the others, at most 7 days). |
+| `approval` | Which outcome each change gets: `rules`, `default` (`{"kind": "deny"}` unless the host says otherwise) and `timeouts_ms`, the decision timeout per change class (24 hours for `create`, 4 hours for the others, at most 7 days). Its member `tools` holds the rules for a change of an agent's tools, which is no change class: see [Rules for a change of tools](#rules-for-a-change-of-tools). |
 | `preparation` | Which profiles' new agents the host prepares before their first use: `{"<profile>": {"mode": "required"}}`. See [Preparation](#preparation). A profile the policy does not name needs none. |
 
 ## Preparation
@@ -163,8 +163,8 @@ A rule is `{change, requester, target, outcome}`.
 | `peers` | Peers added or removed |
 | `authority` | An authority field set. A rule that lets it through without a human decision is refused at init |
 | `profile` | A move to another profile: the agent then has that profile's model, tools and skills, on the same conversation |
-| `archive` | An archive, and an unarchive. An archive of an agent that still owns mobs it created is refused `owns_mobs`: have the agent destroy them first (see [`meta/identity/archive`](/meta/api/rpc#meta%2Fidentity%2Farchive-meta%2Fidentity%2Funarchive-meta%2Fidentity%2Fremove-meta%2Fidentity%2Fadopt)) |
-| `remove` | A removal: permanent, the name is never available again. Whatever the rule's outcome, a removal of an agent that still owns mobs it created is refused `owns_mobs`: have the agent destroy its mobs first |
+| `archive` | An archive, and an unarchive. An archive of an agent that still owns mobs it created is refused `owns_mobs` (a mob a member release recorded as kept does not count): have the agent destroy them first (see [`meta/identity/archive`](/meta/api/rpc#meta%2Fidentity%2Farchive-meta%2Fidentity%2Funarchive-meta%2Fidentity%2Fremove-meta%2Fidentity%2Fadopt)) |
+| `remove` | A removal: permanent, the name is never available again. Whatever the rule's outcome, a removal of an agent that still owns mobs it created is refused `owns_mobs` (a kept mob does not count): have the agent destroy its mobs first |
 | `adopt` | The release of a configured agent from configuration (see [Adopting configured agents](#adopting-configured-agents)) |
 
 **`requester`** selects who asks, as the transport attributed it, never as a
@@ -195,8 +195,11 @@ and as the update leaves it, so a rule for either governs the update.
 | `require_approval` | The change is held for a person acting for `approver` (`{"id": "..."}`, or `{"label": "..."}` for the value of one of the requesting agent's authority labels). Nothing is written until it is decided; a person cannot approve their own request |
 | `deny` | The change is refused `change_denied` |
 
-A held change answers `pending_decision` and is a durable decision of kind
-`identity.<change>`: a person decides it through the
+A held change answers `pending_decision` and is a durable decision whose
+kind names the operation that was asked, not a change class:
+`identity.create`, `identity.update`, `identity.remove`,
+`identity.archive`, `identity.unarchive` or `identity.adopt`. A person
+decides it through the
 [durable decision methods](/meta/api/rpc#durable-decision-methods), and Meerkat
 then carries it out by itself, as the requester that asked. Its requester
 withdraws it with `meta/identity/withdraw`, and so does the host's operator
@@ -232,7 +235,16 @@ and does not decide it (see
 A person's approval is evidence, never authority over the policy. When an
 approved change is carried out, the policy the launch has then is asked
 again: if its rules deny the change now, nothing is executed, the decision
-ends refused and `meta/identity/operation` says the change was denied. A
+ends refused and `meta/identity/operation` says the change was denied. The
+change is asked again under every set of rules it was asked under when it
+was requested: a create that gives an agent tool overrides is asked as a
+create and under the
+[rules for a change of tools](#rules-for-a-change-of-tools), and tools
+rules that no longer admit it refuse the whole
+create, so no agent is created. Its tool overrides are also judged again,
+of the mob as it is then: a switch the agent's record may not hold there is
+refused `unsupported` at the family's field, as the same request made then
+would be (see [Tool overrides](/meta/api/rpc#tool-overrides)). A
 launch without an enabled policy carries nothing out: the decision stays
 as it is until a launch with a policy runs, or its deadline passes. A host
 that turns its policy off does not get its held changes refused for that:
@@ -298,6 +310,106 @@ ceiling tied to the creator: an agent created at run time is the same kind
 of agent as a configured one, and who asked for it is recorded and grants
 or limits nothing. The host's rule is the only control, so say in it which
 profiles it is for.
+
+## Rules for a change of tools
+
+A change of an agent's tool overrides (the tools and tool families it is
+given beyond its profile's, see
+[Tool overrides](/meta/api/rpc#tool-overrides)) is no change class. It has
+rules of its own, under `approval.tools`:
+
+```json
+{ "approval": {
+    "tools": {
+      "rules": [
+        { "requester": { "kind": "host", "surface": "rpc" },
+          "target": { "profile": ["assistant"] },
+          "outcome": { "kind": "allow" } },
+        { "requester": { "kind": "human" },
+          "target": { "profile": ["assistant"] },
+          "outcome": { "kind": "require_approval", "approver": { "id": "owner" } } }
+      ],
+      "timeout_ms": 3600000
+    }
+  }
+}
+```
+
+- A rule is `{requester, target, outcome}`: the selectors and the outcome
+  of an [approval rule](#approval-rules), with the same meaning. It names
+  no change class. The outcome kinds a launch refuses in an approval rule
+  (`notify`, `review`) are refused here too, at
+  `approval.tools.rules[N].outcome.kind`.
+- Where the member is absent, or no rule of it governs the change for the
+  requester and the agent, the change is refused `change_denied` (with
+  `change: "tools"`), whatever `approval.rules` and `approval.default`
+  say. A policy written before the member existed opens nothing.
+- `timeout_ms` is the decision timeout of a change these rules hold for a
+  person, where the rule that decided gives none of its own in its
+  outcome: from 1 to `approval.timeouts_ms.max`, both included. Where it
+  is absent, it is the smaller of four hours and
+  `approval.timeouts_ms.max`. A value out of range is refused at
+  `approval.tools.timeout_ms`.
+- `approval.rules[].change` takes the nine change classes of the table
+  under [Approval rules](#approval-rules) only: `tools` there is refused
+  when the policy is loaded, and `approval.timeouts_ms` has no `tools`.
+- A policy without the member keeps the canonical form it had, and so its
+  revision. A release that does not know the member refuses a policy that
+  gives it: remove `approval.tools` before running an earlier release.
+
+Nothing its profile gives can be taken from one agent. A change of tools
+that these rules hold for a person is a durable decision of kind
+`identity.update`: it is an update.
+
+A request can be of a change class and a change of tools at once: a
+create that gives an agent tool overrides, an update that changes tools
+beside something else, and an update that moves an agent, or changes its
+authority labels, while its record holds tool overrides (that one is
+asked for the agent as the update leaves it). Both sets of rules are
+asked, and the stricter outcome holds (`deny` over `require_approval`
+over `allow`); the decision's timeout is that of whichever decided, and
+where the two are equally strict the class's rule is the one that
+decided. An
+update that returns the agent to its profile in every family is asked the
+tools rules for the agent as it is only (see
+[Tool overrides](/meta/api/rpc#tool-overrides)).
+
+On the Console, a tools rule is asked only for a caller
+the Console's access configuration lets change that agent's tools: an
+administrator of the configuration, or, where its rules are enforced, a
+caller the rules give `agent.tool_grants.manage` on the agent beside the
+change's own action. The rule asked is the one for the caller as the
+requester: `human` for a signed-in person, the `host` on the `console`
+surface for a caller who is no signed-in person. The Console refuses
+every other caller the request before the policy is
+asked (see [On the Console](/meta/api/rpc#on-the-console)). The same holds for
+an update that moves an agent, or changes any of its labels, while its
+record holds tool overrides: the caller needs the agent's tools on the
+agent as it is and as the update leaves it, and a caller who lacks either
+cannot move or relabel such an agent, and cannot reset it first.
+
+An interim limit of that path: a tools rule that holds the change for a
+person (`require_approval`, `review`) is carried out on the Console for an
+administrator only. A caller whose right on the agent the Console judges
+is refused such a change `approval_unavailable`, and nothing is held: the
+caller's right is asked when the change is requested and is not asked
+again when a held change is carried out. A rule that allows the change at
+once, or notifies, serves such a caller, and the host's own surfaces are
+held as every such change is. A request that was held while its
+requester was an administrator is not refused by this limit: it is
+carried out or refused on its decision, as an administrator's held
+change is.
+
+One limit of this build for a change of tools, not of its rules: a
+tools rule that admits an `agent` requester is not yet carried out. An
+agent's request to set tool overrides is refused `unsupported`, and so is
+an agent's update that moves or relabels an agent whose record holds
+them.
+
+In a mob created beside the launch mob, a tools rule that selects by an
+agent's name (in its requester or its target) admits nothing by itself: a
+tools rule that names no agent must govern the change first, and the rule
+by name then takes part only where its outcome is stricter.
 
 ## Who asked is recorded, and decides nothing
 

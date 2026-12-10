@@ -155,6 +155,7 @@ struct AskingModel {
     tools: Arc<Mutex<Vec<String>>>,
     /// The id the model's provider gives its tool call.
     call_id: Arc<str>,
+    allow_free_text: bool,
 }
 
 impl AskingModel {
@@ -168,7 +169,14 @@ impl AskingModel {
             requests: Arc::default(),
             tools: Arc::default(),
             call_id: Arc::from(call_id),
+            allow_free_text: false,
         }
+    }
+
+    /// Explicitly opt this synthetic question producer into written replies.
+    fn with_written_replies(mut self) -> Self {
+        self.allow_free_text = true;
+        self
     }
 
     /// The first request whose messages hold every one of `needles`, once
@@ -227,22 +235,27 @@ impl LlmClient for AskingModel {
             .push(serde_json::to_string(&request.messages).expect("request messages serialize"));
         if asks {
             let call_id = self.call_id.to_string();
+            let allow_free_text = self.allow_free_text;
             return Box::pin(async_stream::stream! {
+                let mut args = json!({
+                    "title": "Release plan",
+                    "questions": [{
+                        "id": "day",
+                        "prompt": "Which day?",
+                        "choices": [
+                            {"id": "mon", "label": "Monday"},
+                            {"id": "fri", "label": "Friday"},
+                        ],
+                        "recommended": "mon",
+                    }],
+                });
+                if allow_free_text {
+                    args["questions"][0]["allow_free_text"] = json!(true);
+                }
                 yield Ok(LlmEvent::ToolCallComplete {
                     id: call_id,
                     name: "ask_user".to_string(),
-                    args: json!({
-                        "title": "Release plan",
-                        "questions": [{
-                            "id": "day",
-                            "prompt": "Which day?",
-                            "choices": [
-                                {"id": "mon", "label": "Monday"},
-                                {"id": "fri", "label": "Friday"},
-                            ],
-                            "recommended": "mon",
-                        }],
-                    }),
+                    args,
                     meta: None,
                 });
                 yield Ok(LlmEvent::Done {
@@ -494,7 +507,40 @@ async fn a_member_asks_a_person_and_reads_the_answer_on_its_next_turn() {
         .get(&other.decision_id)
         .expect("the other decision");
 
-    // The person answers on the Console; the member's next turn reads it.
+    // An omitted opt-in stays strict even if the person submits prose: the
+    // reply is at fault in that one answer, and the refusal names it.
+    let written_refused = console_rpc(
+        &app,
+        "meta/gating/decide",
+        json!({
+            "pending_id": pending_id,
+            "decision": "approve",
+            "presented_digest": set["subject_digest"],
+            "answers": [{"question_id": "day", "answer": {
+                "kind": "free_text", "text": "Approve Friday instead."
+            }}],
+        }),
+    )
+    .await;
+    // The embedding host's reply names a choice the question does not have:
+    // the same refusal, on its own connection.
+    let host_refused = stdio_rpc(
+        &runtime,
+        "meta/gating/decide",
+        json!({
+            "pending_id": pending_id,
+            "approver_id": "person:host",
+            "decision": "approve",
+            "presented_digest": set["subject_digest"],
+            "answers": [{"question_id": "day", "answer": {"kind": "choice", "choice_id": "sun"}}],
+        }),
+    )
+    .await;
+    // Neither attempt ended the request: the same set is listed as it was.
+    let listed_after_refusals = console_rpc(&app, "meta/gating/questions", json!({})).await;
+
+    // The person corrects the answer on the same request, on the Console;
+    // the member's next turn reads it.
     let decided = console_rpc(
         &app,
         "meta/gating/decide",
@@ -538,22 +584,28 @@ async fn a_member_asks_a_person_and_reads_the_answer_on_its_next_turn() {
         tools.iter().any(|tool| tool == "ask_user"),
         "the member's model is offered the tool: {tools:?}"
     );
-    // A plain member's first turn: the tools its profile gives it (comms)
-    // and `ask_user`, nothing else. Mounting the tool composes no catalog
-    // control tools and moves nothing behind the tool catalog.
+    // A plain member's first turn: the tools its profile gives it (comms),
+    // the handover tool every member that can be compacted has, and Meta's
+    // two stock tools (`ask_user` and `alert_user`), nothing else. Mounting
+    // them composes no catalog control tools and moves nothing behind the
+    // tool catalog.
     let mut offered = tools.clone();
     offered.sort();
     assert_eq!(
         offered,
         vec![
+            "acknowledge_arrival",
+            "alert_user",
             "ask_user",
+            meerkat_core::COMPACTION_HANDOVER_TOOL_NAME,
             "peers",
             "reply_to_peer",
             "send_message",
             "send_request",
             "send_response",
+            "send_status",
         ],
-        "the member's tool list is its list without the tool, plus the tool"
+        "the member's tool list is its list without the stock tools, plus the two"
     );
     assert!(asked.contains("answer_by"), "{asked}");
     assert_eq!(set["origin"], json!({ "identity": IDENTITY }), "{listed}");
@@ -579,6 +631,39 @@ async fn a_member_asks_a_person_and_reads_the_answer_on_its_next_turn() {
     assert_eq!(other_after.state.phase, DecisionPhase::Open);
     assert!(other_after.outcome.is_none());
     assert!(other_after.presentations.is_empty());
+    // A reply at fault in one answer is refused with that answer named, on
+    // the Console and on stdio, and the set stays open as it was.
+    assert!(written_refused["error"].is_object(), "{written_refused}");
+    let named = |reason: &str| {
+        json!({
+            "kind": "decision_field_invalid",
+            "field": { "name": "answer", "question_id": "day" },
+            "reason": reason,
+        })
+    };
+    assert_eq!(
+        (
+            &written_refused["error"]["code"],
+            &written_refused["error"]["data"]
+        ),
+        (&json!(-32602), &named("free_text_not_allowed")),
+        "the Console names the answer at fault: {written_refused}"
+    );
+    assert_eq!(
+        (
+            &host_refused["error"]["code"],
+            &host_refused["error"]["data"]
+        ),
+        (&json!(-32602), &named("unknown_choice")),
+        "stdio names the answer at fault: {host_refused}"
+    );
+    assert_eq!(
+        listed_after_refusals["result"]["question_sets"],
+        json!([set]),
+        "a refused reply leaves the set open as it was: {listed_after_refusals}"
+    );
+    // The corrected reply is taken on the same request, and the member
+    // reads its answer once.
     assert_eq!(
         decided["result"]["pending_id"],
         json!(pending_id),
@@ -587,6 +672,27 @@ async fn a_member_asks_a_person_and_reads_the_answer_on_its_next_turn() {
     assert_eq!(decided["result"]["kind"], json!("question_set"));
     assert_eq!(decided["result"]["outcome"], json!("answered"));
     assert!(told.contains(&pending_id), "{told}");
+    // The turn that reads the answer holds one result for the set.
+    let messages: Vec<meerkat_core::Message> = serde_json::from_str(&told).unwrap();
+    let told_of_the_set = messages
+        .iter()
+        .filter(|message| {
+            matches!(
+                message,
+                meerkat_core::Message::User(input)
+                    if input.text_content().contains("ask_user_result\n")
+                        && input.text_content().contains(&pending_id)
+            )
+        })
+        .count();
+    assert_eq!(
+        told_of_the_set, 1,
+        "the member is told of the set once: {told}"
+    );
+    assert!(
+        !told.contains("Approve Friday instead.") && !told.contains(r#"\"choice_id\":\"sun\""#),
+        "nothing of a refused reply reaches the member: {told}"
+    );
     assert_eq!(
         listed_after["result"],
         json!({ "question_sets": [] }),
@@ -596,6 +702,75 @@ async fn a_member_asks_a_person_and_reads_the_answer_on_its_next_turn() {
         passes_after.is_some_and(|passes| passes >= 1),
         "{passes_after:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_reads_its_opted_in_written_reply_as_the_actual_text() {
+    use meerkat_core::ask_user::{
+        AskUserAnswer, AskUserOutcome, AskUserQuestionAnswer, AskUserResult,
+    };
+
+    let state = tempfile::tempdir().unwrap();
+    let model = AskingModel::new().with_written_replies();
+    let runtime = runtime(state.path(), &model).await;
+    let app = runtime.build_console_json_router(decision_state());
+    send_ask(&runtime).await;
+    model
+        .request_with(&[CALL_ID, r#"\"outcome\":\"asked\""#])
+        .await;
+    let listed = console_rpc(&app, "meta/gating/questions", json!({})).await;
+    let set = &listed["result"]["question_sets"][0];
+    assert_eq!(set["origin"], json!({"identity": IDENTITY}));
+    assert_eq!(set["questions"][0]["allow_free_text"], json!(true));
+    let pending_id = set["pending_id"].as_str().expect("pending id");
+    let text = "  Wednesday, after review.\nKeep the café open.  ";
+    let decided = console_rpc(
+        &app,
+        "meta/gating/decide",
+        json!({
+            "pending_id": pending_id,
+            "decision": "approve",
+            "presented_digest": set["subject_digest"],
+            "answers": [{"question_id": "day", "answer": {"kind": "free_text", "text": text}}],
+        }),
+    )
+    .await;
+    assert_eq!(decided["result"]["outcome"], json!("answered"), "{decided}");
+    // This model belongs to the original asking member, not a replacement
+    // session or a second member. Inspect the input on its next model turn.
+    let told = model
+        .request_with(&["ask_user_result\\n", r#"\"outcome\":\"answered\""#])
+        .await;
+    let messages: Vec<meerkat_core::Message> = serde_json::from_str(&told).unwrap();
+    let delivered = messages.iter().find_map(|message| {
+        let meerkat_core::Message::User(message) = message else {
+            return None;
+        };
+        let text = message.text_content();
+        let (_, body) = text.split_once("ask_user_result\n")?;
+        serde_json::Deserializer::from_str(body)
+            .into_iter::<AskUserResult>()
+            .next()?
+            .ok()
+    });
+    let listed_after = console_rpc(&app, "meta/gating/questions", json!({})).await;
+    runtime.shutdown().await;
+
+    assert_eq!(
+        delivered,
+        Some(AskUserResult::ended(
+            AskUserOutcome::Answered,
+            pending_id,
+            vec![AskUserQuestionAnswer {
+                question_id: "day".to_string(),
+                answer: AskUserAnswer::FreeText {
+                    text: text.trim().to_string(),
+                },
+            }],
+        )),
+        "the original member receives the written text, not a choice label: {told}"
+    );
+    assert_eq!(listed_after["result"], json!({"question_sets": []}));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -25,6 +25,14 @@ use meerkat_core::{
 use serde_json::value::RawValue;
 use tokio::sync::{Notify, mpsc};
 
+mod appended_block_rows;
+mod event_carrier_rows;
+mod hook_denial_rows;
+mod no_action_rows;
+mod provider_tool_content_rows;
+mod refused_arguments_rows;
+mod tool_result_rows;
+
 fn mock_usage() -> Usage {
     TurnUsage::host_declared(
         meerkat_core::Provider::Other,
@@ -49,6 +57,9 @@ enum Step {
     Tools(Vec<(&'static str, &'static str, &'static str)>),
     /// A final answer.
     Answer(&'static str),
+    /// A response given as its blocks and its stop reason, for content the
+    /// other steps cannot hold.
+    Response(Vec<AssistantBlock>, StopReason),
     /// No answer ever: the run is stopped here, as by a crash.
     Hang,
 }
@@ -128,6 +139,9 @@ impl AgentLlmClient for ScriptedClient {
                 StopReason::EndTurn,
                 mock_usage(),
             )),
+            Step::Response(blocks, stop_reason) => {
+                Ok(LlmStreamResult::new(blocks, stop_reason, mock_usage()))
+            }
             Step::Hang => {
                 self.hung.notify_one();
                 std::future::pending().await
@@ -161,10 +175,34 @@ struct RecordingTools {
     /// Hold the first call (it signals `entered`) until the row releases
     /// it, so the row can act while the round's tools run.
     release_first_call: Mutex<Option<Arc<Notify>>>,
+    /// A tool whose execution class is told from its arguments: Detached
+    /// under a runner that cannot resume when they say `"background": true`,
+    /// Fast otherwise.
+    background_tool: Option<&'static str>,
+    /// The call ids an execution plan was resolved for.
+    plans_resolved: Mutex<Vec<String>>,
 }
+
+/// The runner of [`RecordingTools`]'s background tool.
+const BACKGROUND_RUNNER: &str = "recording.background";
 
 impl RecordingTools {
     fn new(tools: Vec<ToolDef>, hang_on: Option<&'static str>) -> Arc<Self> {
+        Self::build(tools, hang_on, None)
+    }
+
+    /// Like [`Self::new`], with the tool `name` as one whose call runs
+    /// Detached under a runner that cannot resume when its arguments say
+    /// `"background": true`, and Fast otherwise.
+    fn with_background_tool(tools: Vec<ToolDef>, name: &'static str) -> Arc<Self> {
+        Self::build(tools, None, Some(name))
+    }
+
+    fn build(
+        tools: Vec<ToolDef>,
+        hang_on: Option<&'static str>,
+        background_tool: Option<&'static str>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             tools: tools.into_iter().map(Arc::new).collect(),
             dispatched: Mutex::new(Vec::new()),
@@ -173,7 +211,36 @@ impl RecordingTools {
             boundary_cancel: Mutex::new(None),
             fence_on_first_dispatch: Mutex::new(None),
             release_first_call: Mutex::new(None),
+            background_tool,
+            plans_resolved: Mutex::new(Vec::new()),
         })
+    }
+
+    /// The call ids an execution plan was resolved for, in order.
+    fn plans_resolved(&self) -> Vec<String> {
+        self.plans_resolved.lock().unwrap().clone()
+    }
+
+    /// What the background tool declares: Fast by default, and Detached
+    /// under a runner that cannot resume.
+    fn background_contract() -> meerkat_core::ToolExecutionContract {
+        let detached = meerkat_core::DetachedToolExecutionPolicy::new(
+            meerkat_core::RunnerIdentity::new(BACKGROUND_RUNNER, "v1").unwrap(),
+            meerkat_core::RestartClass::NonResumable,
+            meerkat_core::IdempotencyScope::InteractionAndArguments,
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        meerkat_core::ToolExecutionContract::new(
+            std::collections::BTreeSet::from([
+                meerkat_core::ToolExecutionMode::Fast,
+                meerkat_core::ToolExecutionMode::Detached,
+            ]),
+            meerkat_core::ToolExecutionMode::Fast,
+            None,
+            Some(detached),
+        )
+        .unwrap()
     }
 
     /// Hold the first call until the returned signal is notified.
@@ -209,11 +276,137 @@ impl AgentToolDispatcher for RecordingTools {
         Arc::clone(&self.tools)
     }
 
+    /// The catalog a dispatcher has by default, with the background tool's
+    /// contract on its entry.
+    fn tool_catalog(&self) -> Arc<[meerkat_core::ToolCatalogEntry]> {
+        self.tools
+            .iter()
+            .map(|tool| {
+                let entry = meerkat_core::ToolCatalogEntry::session_inline(Arc::clone(tool), true);
+                if self.background_tool == Some(tool.name.as_str()) {
+                    entry.with_execution_contract(Self::background_contract())
+                } else {
+                    entry
+                }
+            })
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    /// Resolves as a dispatcher does by default, and records the call. The
+    /// background tool's mode is read from its arguments.
+    fn resolve_execution_plan(
+        &self,
+        call: ToolCallView<'_>,
+        _dispatch_context: &ToolDispatchContext,
+        resolution_context: &meerkat_core::ToolExecutionResolutionContext,
+    ) -> Result<meerkat_core::ResolvedToolExecutionPlan, meerkat_core::ToolExecutionResolutionError>
+    {
+        self.plans_resolved
+            .lock()
+            .unwrap()
+            .push(call.id.to_string());
+        let catalog = self.tool_catalog();
+        let entry = catalog
+            .iter()
+            .find(|entry| entry.tool.name == call.name)
+            .ok_or_else(|| meerkat_core::ToolExecutionResolutionError::NotFound {
+                tool_name: call.name.to_string(),
+            })?;
+        if let Some(reason) = entry.callability.unavailable_reason() {
+            return Err(meerkat_core::ToolExecutionResolutionError::Unavailable {
+                tool_name: call.name.to_string(),
+                reason,
+            });
+        }
+        let deadlines = resolution_context.deadlines().clone();
+        if self.background_tool != Some(call.name) {
+            return entry
+                .execution
+                .resolve_default(deadlines)
+                .map_err(meerkat_core::ToolExecutionResolutionError::from);
+        }
+        let arguments: serde_json::Value =
+            serde_json::from_str(call.args.get()).map_err(|error| {
+                meerkat_core::ToolExecutionResolutionError::InvalidArguments {
+                    tool_name: call.name.to_string(),
+                    reason: error.to_string(),
+                }
+            })?;
+        let mode = if arguments["background"] == true {
+            meerkat_core::ToolExecutionMode::Detached
+        } else {
+            meerkat_core::ToolExecutionMode::Fast
+        };
+        entry
+            .execution
+            .resolve(mode, deadlines)
+            .map_err(meerkat_core::ToolExecutionResolutionError::from)
+    }
+
     async fn dispatch(
         &self,
         call: ToolCallView<'_>,
     ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
-        Ok(ToolResult::new(call.id.to_string(), format!("{} ok", call.name), false).into())
+        match call.name {
+            // The declaring tool, answering as the builtin does: its own
+            // answer says the turn ends, and the declaration rides typed on
+            // the dispatch's outcome.
+            meerkat_core::NO_ACTION_TOOL_NAME => {
+                let args: serde_json::Value = serde_json::from_str(call.args.get()).unwrap();
+                let reason = meerkat_core::KnownNoActionReason::from_word(
+                    args["reason"].as_str().expect("a reason"),
+                )
+                .expect("a reason this build knows");
+                Ok(
+                    meerkat_core::ToolDispatchOutcome::sync_result(ToolResult::new(
+                        call.id.to_string(),
+                        serde_json::json!({
+                            "declared": "no_action",
+                            "reason": reason.as_str(),
+                            "turn": "ends"
+                        })
+                        .to_string(),
+                        false,
+                    ))
+                    .with_no_action_declaration(reason),
+                )
+            }
+            // A call that waits for an external callback: it suspends the
+            // turn.
+            no_action_rows::ASK => Err(meerkat_core::ToolError::callback_pending(
+                call.name,
+                serde_json::json!({ "question": "approve?" }),
+            )),
+            // A tool that appends an assistant message after the round's
+            // results.
+            no_action_rows::NOTE => Ok(meerkat_core::ToolDispatchOutcome::new(
+                ToolResult::new(call.id.to_string(), "noted".to_string(), false),
+                Vec::new(),
+                vec![meerkat_core::SessionEffect::AppendAssistantBlocks {
+                    blocks: vec![AssistantBlock::Text {
+                        text: no_action_rows::NOTE_TEXT.to_string(),
+                        meta: None,
+                    }],
+                }],
+            )),
+            // A tool that a host writes: it answers with structured data
+            // built from the raw JSON text its arguments name, as it stands.
+            tool_result_rows::RAW_STRUCTURED => {
+                let args: serde_json::Value = serde_json::from_str(call.args.get()).unwrap();
+                let text = args["json"].as_str().expect("a JSON text").to_string();
+                let data = RawValue::from_string(text).expect("the text is taken as raw JSON");
+                Ok(ToolResult::with_blocks(
+                    call.id.to_string(),
+                    vec![meerkat_core::types::ContentBlock::Structured { data }],
+                    false,
+                )
+                .into())
+            }
+            _ => {
+                Ok(ToolResult::new(call.id.to_string(), format!("{} ok", call.name), false).into())
+            }
+        }
     }
 
     async fn dispatch_with_context(
@@ -733,10 +926,14 @@ async fn a_run_resumed_after_its_second_commit_asks_the_model_next() {
     .await;
     let (tx, mut rx) = mpsc::channel(1024);
     let result = agent
-        .resume_run(cursor.clone(), receipt, Some(tx), None, Vec::new())
+        .resume_run_counted(cursor.clone(), receipt, Some(tx), None, Vec::new())
         .await
         .expect("the resumed run completes");
-    assert_eq!(result.text, "done");
+    assert_eq!(
+        result.model_request_count, None,
+        "transport entry before the crash has no durable witness"
+    );
+    assert_eq!(result.result.text, "done");
     assert!(tools.dispatched().is_empty(), "no tool runs again");
     assert_eq!(client.calls(), 1);
     let request = &client.requests()[0];
@@ -2078,7 +2275,7 @@ async fn resume_refuses_a_foreign_receipt_or_other_inputs() {
     )
     .await;
     let error = agent
-        .resume_run(
+        .resume_run_counted(
             cursor,
             receipt(&tail, &RunId::new(), 1),
             None,
@@ -2087,7 +2284,15 @@ async fn resume_refuses_a_foreign_receipt_or_other_inputs() {
         )
         .await
         .expect_err("another run's receipt is refused");
-    assert!(error.to_string().contains("checkpoint receipt"), "{error}");
+    assert!(
+        error.error.to_string().contains("checkpoint receipt"),
+        "{error}"
+    );
+    assert_eq!(
+        error.model_request_count, None,
+        "pre-crash sends remain unknown even on a preflight error"
+    );
+    assert!(error.model_requests.is_empty(), "no post-restart send");
 
     assert_eq!(client.calls(), 0);
     assert!(tools.dispatched().is_empty());
@@ -2215,4 +2420,80 @@ fn the_dedupe_key_tells_a_reused_call_id_apart() {
         context.tool_call_dedupe_key(view(&first_args)).is_none(),
         "a call dispatched between rounds carries no key"
     );
+}
+
+/// A resumed run is given no product guidance: the session its build
+/// continues is owed the text, the resumed run's requests carry no block of
+/// it and the engine is not asked, and the guidance stays owed until the
+/// session's next fresh content run, which gives it.
+#[tokio::test]
+async fn a_resumed_run_is_given_no_owed_guidance() {
+    use crate::agent::guidance_run_start_tests::{
+        AWAITING_RUN_START, GuidanceEngine, guidance, guidance_blocks, owe_guidance, status,
+    };
+
+    let client = ScriptedClient::new(vec![
+        Step::Tools(vec![("call-1", "probe", "{}")]),
+        Step::Hang,
+    ]);
+    let tools = RecordingTools::new(RecordingTools::probes(), None);
+    let checkpointer = RecordingCheckpointer::new();
+    let mut agent = build_agent(
+        fresh_session(),
+        &client,
+        &tools,
+        Some(Arc::clone(&checkpointer)),
+        true,
+        None,
+    )
+    .await;
+    run_until_stopped(agent.run("start".into()), &client.hung).await;
+    let (mut tail, receipt) = checkpointer.tail();
+    let cursor = cursor_of(&tail).expect("the second commit wrote a cursor");
+
+    // The build that continues the session after the restart matches the
+    // guidance: the session is owed it.
+    owe_guidance(&mut tail);
+    let engine = GuidanceEngine::new(true);
+    let client = ScriptedClient::new(vec![Step::Answer("done"), Step::Answer("next")]);
+    let tools = RecordingTools::new(RecordingTools::probes(), None);
+    let mut agent: TestAgent = AgentBuilder::new()
+        .resume_session(tail)
+        .with_turn_state_handle(Arc::new(
+            crate::agent::test_turn_state_handle::TestTurnStateHandle::new(),
+        ))
+        .with_checkpointer(RecordingCheckpointer::new())
+        .with_skill_engine(engine.runtime())
+        .with_product_guidance(vec![guidance()], meerkat_core::GuidanceBuildRoad::Open)
+        .build_standalone(Arc::clone(&client), Arc::clone(&tools), Arc::new(NoopStore))
+        .await;
+    let result = agent
+        .resume_run(cursor, receipt, None, None, Vec::new())
+        .await
+        .expect("the resumed run completes");
+    assert_eq!(result.text, "done");
+    assert!(
+        guidance_blocks(&client.requests()[0])
+            .iter()
+            .all(|count| *count == 0),
+        "the resumed run's request carries no guidance block"
+    );
+    assert!(
+        guidance_blocks(agent.session().messages())
+            .iter()
+            .all(|count| *count == 0),
+        "the resumed run adds no guidance block to the transcript"
+    );
+    assert_eq!(engine.asked(), 0, "the resumed run resolves nothing");
+    assert_eq!(status(agent.session()), Some(AWAITING_RUN_START));
+
+    agent.run("a content run".into()).await.unwrap();
+    assert_eq!(
+        guidance_blocks(agent.session().messages())
+            .into_iter()
+            .sum::<usize>(),
+        1,
+        "the next fresh content run gives it"
+    );
+    assert_eq!(engine.asked(), 1);
 }

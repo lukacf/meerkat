@@ -71,6 +71,33 @@ fn auto_keeps_the_responses_and_chat_bodies_byte_identical() {
 }
 
 #[test]
+fn root_union_tool_parameters_keep_every_target_shape_on_both_wires() {
+    let path = json!({"type": "string"});
+    let inline = json!({"type": "object", "properties": {"body": {"type": "string"}}});
+    for keyword in ["oneOf", "anyOf"] {
+        for (first, second) in [(&path, &inline), (&inline, &path)] {
+            let schema = json!({"type": "object", (keyword): [
+                {"type": "object", "properties": {"target": first}, "required": ["target"]},
+                {"type": "object", "properties": {"target": second}, "required": ["target"]}
+            ]});
+            let tool = Arc::new(ToolDef::new("lookup", "Look up a target", schema.clone()));
+            let request =
+                LlmRequest::new("gpt-5.5", vec![Message::User(UserMessage::text("lookup"))])
+                    .with_tools(vec![Arc::clone(&tool)]);
+            let responses_body = responses(&request).unwrap();
+            let chat_body = chat(&request).unwrap();
+            let expected = json!({
+                "type": "object", "properties": {"target": {"anyOf": [first, second]}},
+                "required": ["target"]
+            });
+            assert_eq!(responses_body["tools"][0]["parameters"], expected);
+            assert_eq!(chat_body["tools"][0]["function"]["parameters"], expected);
+            assert_eq!(tool.input_schema, schema);
+        }
+    }
+}
+
+#[test]
 fn responses_lowers_every_choice_to_its_native_value() {
     for (choice, expected) in [
         (ToolChoice::Required, json!("required")),

@@ -1338,7 +1338,7 @@ fn projection_file(
 
 /// The suffix of the composition manifest 0.9.3 writes beside a durable mob
 /// store (`<store>.composition.json`), and nowhere else.
-const COMPOSITION_MANIFEST_SUFFIX: &str = ".composition.json";
+pub(super) const COMPOSITION_MANIFEST_SUFFIX: &str = ".composition.json";
 
 /// The directory's mob storage: the store `--mob-store` names, else
 /// `event_log.sqlite3` in the directory, else none. A composition manifest
@@ -2566,6 +2566,7 @@ pub(crate) fn state_dir_mob_store(state_dir: &Path) -> Result<Option<PathBuf>, S
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 pub(super) mod tests {
     use super::*;

@@ -229,6 +229,9 @@ CROSS_AREA_READS = {
     ("Makefile", "sdk/python/"): {"python"},
     ("Makefile", "sdk/typescript/"): set(),
     ("Makefile", "scripts/"): set(),
+    # make test-sdk-held-question-rows is the local form of the step the
+    # rust-integration shard runs; no CI lane runs the Makefile target.
+    ("Makefile", "scripts/run-sdk-held-question-rows.sh"): set(),
     ("Makefile", "skippable"): set(),
     (".pre-commit-config.yaml", "scripts/"): set(),
     # Contract tests, the classifier and release scripts run in fmt-lint,
@@ -241,6 +244,9 @@ CROSS_AREA_READS = {
     ("scripts/", "sdk/typescript/"): set(),
     ("scripts/", "scripts/"): set(),
     ("scripts/", "scripts/memory-evals"): set(),
+    # The classifier names the script and the workflow contract test reads
+    # it; both run in meta-checks, which always runs.
+    ("scripts/", "scripts/run-sdk-held-question-rows.sh"): set(),
     ("scripts/", "docs/"): set(),
     ("scripts/", "skippable"): set(),
     # The same holds for their reads of release.yml and meta-release.yml (the
@@ -767,6 +773,8 @@ class CiChangesTests(unittest.TestCase):
             ("crates/meerkat-meta/src/rpc.rs", {"python", "flow_editor", "console"}),
             ("crates/meerkat-meta/src/rpc/mob_methods.rs", {"python"}),
             # Sources the console and flow editor contract tests read.
+            ("crates/meerkat-meta/src/ask_user/decide_field.rs", {"python", "console"}),
+            ("crates/meerkat-meta/src/identity_first/runtime/launch_preview.rs", {"python"}),
             ("crates/meerkat-meta/src/rpc/topology_methods.rs", {"python", "console"}),
             ("crates/meerkat-meta/src/unified_runtime/http.rs", {"flow_editor"}),
             ("crates/meerkat-meta/src/rpc_gateway.rs", {"python", "extension_state"}),
@@ -784,7 +792,9 @@ class CiChangesTests(unittest.TestCase):
                 self.assertEqual(self.lanes(path), RUST_PR_LANES | lanes)
         # Narrow: neighbours of a backend module are not its inputs.
         for path in ("crates/meerkat-meta/src/http_console_tests/mod.rs", "crates/meerkat-meta/src/rpc_types.rs",
-                     "crates/meerkat-meta/src/bin/meta_gateway.rs", "crates/meerkat-meta/src/mobpack_helpers.rs"):
+                     "crates/meerkat-meta/src/bin/meta_gateway.rs", "crates/meerkat-meta/src/mobpack_helpers.rs",
+                     "crates/meerkat-meta/src/ask_user/alerts.rs",
+                     "crates/meerkat-meta/src/identity_first/runtime/launch_preview_tests.rs"):
             with self.subTest(path=path):
                 self.assertEqual(self.lanes(path), RUST_PR_LANES)
 
@@ -812,8 +822,13 @@ class CiChangesTests(unittest.TestCase):
                       reads[("flow-editor/", "crates/")])
         self.assertIn("console/src/lib/voice-session.test.ts -> "
                       "crates/meerkat-meta/tests/fixtures/console_voice_v1.json", reads[("console/", "crates/")])
+        self.assertIn("console/src/lib/decision-field-vocabulary.vitest.test.ts -> "
+                      "crates/meerkat-meta/src/ask_user/decide_field.rs", reads[("console/", "crates/")])
         self.assertIn("sdk/python/tests/test_role_migrations.py -> "
                       "crates/meerkat-meta/tests/fixtures/role_migrations_init_params.json",
+                      reads[("sdk/python/", "crates/")])
+        self.assertIn("sdk/python/tests/test_identity_launch_preview.py -> "
+                      "crates/meerkat-meta/src/identity_first/runtime/launch_preview.rs",
                       reads[("sdk/python/", "crates/")])
         for (reader, area), found in sorted(reads.items()):
             required = CROSS_AREA_READS.get((reader, area), set())
@@ -916,6 +931,9 @@ class CiChangesTests(unittest.TestCase):
             (("Makefile",), {"python", "flow_editor"}),
             ((".config/nextest.toml",), {"rust", "integration"}),
             (("scripts/memory-evals",), {"integration", "console"}),
+            # The rust-integration shard that builds the seed step's test
+            # target runs the SDKs' held-question rows with this script.
+            (("scripts/run-sdk-held-question-rows.sh",), {"integration", "console"}),
             # The SQLite lock profile rows, lib tests the test job runs, read
             # release.yml's shipped binaries and MODULE.bazel's SQLite flags.
             ((".github/workflows/release.yml",), {"rust"}),
@@ -1149,11 +1167,14 @@ class MonorepoTests(unittest.TestCase):
             # The root files every Rust job runs, marked.
             ("scripts/repo-cargo", "//scripts/repo-cargo"),
             (".github/actions/setup-sccache-ci/action.yml", "//.github/actions/setup-sccache-ci/action.yml"),
+            # The release candidate declaration, marked like them.
+            ("ci/release-candidate", "//ci/release-candidate"),
             # Nothing else: Core, Connect, the root CI, its scripts and docs.
             ("crates/meerkat-core/src/lib.rs", None),
             ("connect/crates/meerkat-connect/src/main.rs", None),
             (".github/workflows/ci.yml", None),
             ("scripts/ci-cargo-lanes.mjs", None),
+            ("ci/products.json", None),
             ("docs/index.mdx", None),
             ("Makefile", None),
             ("metadata/notes.md", None),
@@ -1202,6 +1223,9 @@ class MonorepoTests(unittest.TestCase):
         self.assertEqual((meta, set(lanes), set(deferred)), (True, CONSOLE_LANES, set()))
         meta, lanes, deferred = self.classify("pull_request", "meta/crates/meerkat-meta/src/memory/steward_prompt_v0.md")
         self.assertEqual((meta, set(lanes), set(deferred)), (True, RUST_PR_LANES, set(ci_changes.RUST_DEFERRED_LANES)))
+        meta, lanes, deferred = self.classify("pull_request", "meta/crates/meerkat-meta/src/ask_user/decide_field.rs")
+        self.assertEqual((meta, set(lanes)), (True, RUST_PR_LANES | {"console", "python"}))
+        self.assertFalse({"console", "python"} & set(deferred))
         # A docs-only change of Meta's reaches Meta (its checks run) and no lane.
         self.assertEqual(self.classify("pull_request", "meta/docs/guide.mdx"), (True, frozenset(), frozenset()))
         # The root's build configuration is Meta's: the lanes that compile.
@@ -1219,6 +1243,16 @@ class MonorepoTests(unittest.TestCase):
                      ".github/actions/setup-rust-ci/action.yml"):
             with self.subTest(path=path):
                 self.assertEqual(self.classify("pull_request", path), every)
+        # A change that declares its head a release candidate reaches Meta
+        # with every lane, on the pull request and on the push, whatever else
+        # it changes: the Meta release requires meta-checks at that commit.
+        candidate = ci_changes.MONOREPO_CANDIDATE_FILE
+        self.assertTrue((MONOREPO / candidate).is_file(), f"{candidate} names nothing at the monorepo's root")
+        self.assertFalse((ROOT / candidate).exists(), f"meta/{candidate} would share the root's name")
+        for event in ("pull_request", "push"):
+            with self.subTest(event=event, path=candidate):
+                self.assertEqual(self.classify(event, candidate), every)
+                self.assertEqual(self.classify(event, candidate, ".github/workflows/ci.yml"), every)
         # A push that reaches Meta, a dispatch and an empty diff run every lane.
         self.assertEqual(self.classify("push", "meta/docs/guide.mdx"), every)
         self.assertEqual(self.classify("workflow_dispatch", "crates/meerkat-core/src/lib.rs"), every)

@@ -412,6 +412,280 @@ async fn item_lifecycle_end_to_end() {
     runtime.mob_handle().stop().await.expect("stop");
 }
 
+/// `meta/workgraph/events` gives its reader none of the events of an item
+/// the reader is not given. The method reads with the runtime's own service
+/// value, which the host put in no audience. Nothing of a confidential item
+/// is in any member of the answer, the page's cut and its mark are of what
+/// the reader is given, and the answer is byte for byte the same when the
+/// confidential item has one event and when it has ten.
+///
+/// The residual, stated as its own assertion at the end: an event's
+/// sequence is its place in the one ledger of the store, so the sequences
+/// of two events the reader is given are apart by the places it was not
+/// given.
+#[tokio::test(flavor = "multi_thread")]
+async fn workgraph_events_give_a_reader_outside_an_audience_none_of_its_events() {
+    const MORE_CONFIDENTIAL_EVENTS: usize = 9;
+    const CONFIDENTIAL_TITLE: &str = "the acquisition's price";
+
+    let runtime = build_runtime().await;
+    let finance = meerkat::WorkAudience::new("finance").expect("an audience name");
+    // The host's own value over the same store: it writes the items.
+    let host = runtime
+        .workgraph_service()
+        .expect("the runtime's workgraph service")
+        .with_audience_grant(meerkat::WorkGraphAudienceGrant::host().assigning([finance.clone()]));
+    // The host opts its store into named audiences before it writes one.
+    meerkat::WorkGraphStore::opt_into_named_audiences(host.store().as_ref())
+        .await
+        .expect("the host's opt-in");
+    let retitled = |item: meerkat::WorkItem, title: String| {
+        let host = host.clone();
+        async move {
+            let request: meerkat::UpdateWorkItemRequest = serde_json::from_value(json!({
+                "id": item.id,
+                "expected_revision": item.revision,
+                "title": title,
+            }))
+            .expect("update request");
+            host.update(request).await.expect("the write")
+        }
+    };
+    let read = |params: Value| {
+        let runtime = &runtime;
+        async move {
+            let response = rpc(runtime, "meta/workgraph/events", params).await;
+            result(&response).clone()
+        }
+    };
+    let seqs = |page: &Value| -> Vec<i64> {
+        page["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .map(|event| event["seq"].as_i64().expect("a sequence"))
+            .collect()
+    };
+
+    let public = host
+        .create(meerkat::CreateWorkItemRequest {
+            title: "the quarter's plan".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("the public item");
+    let mut confidential = host
+        .create_with_audience(
+            meerkat::CreateWorkItemRequest {
+                title: CONFIDENTIAL_TITLE.to_string(),
+                labels: std::collections::BTreeSet::from(["price-sensitive".to_string()]),
+                ..Default::default()
+            },
+            finance,
+        )
+        .await
+        .expect("the confidential item");
+
+    // One confidential event, then ten: the same answer, byte for byte.
+    let with_one = read(json!({})).await;
+    for n in 0..MORE_CONFIDENTIAL_EVENTS {
+        confidential = retitled(confidential, format!("{CONFIDENTIAL_TITLE}, revision {n}")).await;
+    }
+    let with_ten = read(json!({})).await;
+    assert_eq!(with_one.to_string(), with_ten.to_string());
+
+    // None of the item's events, and nothing of the item in any member.
+    let own = seqs(&with_ten);
+    assert_eq!(own.len(), 1, "{with_ten}");
+    assert_eq!(
+        with_ten["events"][0]["item_id"],
+        json!(public.id),
+        "{with_ten}"
+    );
+    let answer = with_ten.to_string();
+    for told in [
+        confidential.id.as_str(),
+        CONFIDENTIAL_TITLE,
+        "price-sensitive",
+        "finance",
+    ] {
+        assert!(
+            !answer.contains(told),
+            "the answer holds {told:?}: {answer}"
+        );
+    }
+    // Count, cut and mark are of what the reader is given.
+    assert_eq!(with_ten["truncated"], json!(false), "{with_ten}");
+    assert!(with_ten.get("next_after_seq").is_none(), "{with_ten}");
+    assert_eq!(
+        with_ten["event_high_water_mark"],
+        json!(own[0]),
+        "{with_ten}"
+    );
+
+    // The reader's next event: its page is cut and continued over its own
+    // events alone.
+    retitled(public, "the quarter's plan, revised".to_string()).await;
+    let first = read(json!({ "limit": 1 })).await;
+    assert_eq!(seqs(&first), vec![own[0]], "{first}");
+    assert_eq!(first["truncated"], json!(true), "{first}");
+    assert_eq!(first["next_after_seq"], json!(own[0]), "{first}");
+    let second = read(json!({ "after_seq": own[0], "limit": 1 })).await;
+    let later = seqs(&second);
+    assert_eq!(later.len(), 1, "{second}");
+    assert_eq!(second["truncated"], json!(false), "{second}");
+    assert_eq!(second["event_high_water_mark"], json!(later[0]), "{second}");
+    assert!(
+        !second.to_string().contains(confidential.id.as_str()),
+        "{second}"
+    );
+
+    // THE RESIDUAL. The reader's two events are apart by the places of the
+    // events it was not given: one confidential create and the writes after
+    // it. This is what a sequence still tells; a feed that gives a reader no
+    // place in the ledger turns exactly this assertion.
+    let withheld = i64::try_from(1 + MORE_CONFIDENTIAL_EVENTS).expect("a count");
+    assert_eq!(later[0] - own[0] - 1, withheld);
+    runtime.mob_handle().stop().await.expect("stop");
+}
+
+/// A finish-by target through Meta's methods. The answer of each call says
+/// what was kept: the item is answered with `finish_by` beside its own
+/// members while it has a target, and without the key when it has none. A
+/// verb that does not name the target keeps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn finish_by_rides_the_item_through_meta_methods() {
+    const FINISH: &str = "2030-01-02T03:04:05Z";
+    const LATER: &str = "2030-01-03T03:04:05Z";
+    let runtime = build_runtime().await;
+
+    // create: the answer of the one call carries the committed item's id,
+    // revision and target.
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/create",
+        json!({ "title": "with a target", "finish_by": FINISH }),
+    )
+    .await;
+    let item = result(&response)["item"].clone();
+    assert_eq!(item["finish_by"], json!(FINISH), "{item}");
+    let item_id = item["id"].as_str().expect("item id").to_string();
+    let revision = item["revision"].as_u64().expect("revision");
+
+    // A read by that id, a list and a snapshot answer the same target.
+    let response = rpc(&runtime, "meta/workgraph/get", json!({ "id": item_id })).await;
+    assert_eq!(result(&response)["item"]["finish_by"], json!(FINISH));
+    assert_eq!(result(&response)["item"]["revision"], json!(revision));
+    let response = rpc(&runtime, "meta/workgraph/list", json!({})).await;
+    let listed = result(&response)["items"].as_array().unwrap().clone();
+    assert_eq!(listed.len(), 1, "one item, created once: {listed:?}");
+    assert_eq!(listed[0]["finish_by"], json!(FINISH));
+    let response = rpc(&runtime, "meta/workgraph/snapshot", json!({})).await;
+    assert_eq!(result(&response)["items"][0]["finish_by"], json!(FINISH));
+
+    // The target gates nothing: the item is ready now.
+    let response = rpc(&runtime, "meta/workgraph/ready", json!({})).await;
+    let ready = result(&response)["items"].as_array().unwrap().clone();
+    assert_eq!(ready.len(), 1, "{ready:?}");
+    assert_eq!(ready[0]["finish_by"], json!(FINISH));
+
+    // An update that names no target keeps it; so does a released verb.
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/update",
+        json!({ "id": item_id, "expected_revision": revision, "description": "kept" }),
+    )
+    .await;
+    let item = result(&response)["item"].clone();
+    assert_eq!(item["finish_by"], json!(FINISH));
+    let revision = item["revision"].as_u64().expect("revision");
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/evidence/add",
+        json!({
+            "id": item_id,
+            "expected_revision": revision,
+            "evidence": { "kind": "note", "id": "note-1", "summary": "kept" },
+        }),
+    )
+    .await;
+    let item = result(&response)["item"].clone();
+    assert_eq!(item["finish_by"], json!(FINISH));
+    let revision = item["revision"].as_u64().expect("revision");
+
+    // A malformed operation is refused as invalid params and writes nothing.
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/update",
+        json!({
+            "id": item_id,
+            "expected_revision": revision,
+            "finish_by": { "op": "clear", "value": null },
+        }),
+    )
+    .await;
+    assert_eq!(error_code(&response), -32602, "{response:#?}");
+    let response = rpc(&runtime, "meta/workgraph/get", json!({ "id": item_id })).await;
+    assert_eq!(result(&response)["item"]["revision"], json!(revision));
+    assert_eq!(result(&response)["item"]["finish_by"], json!(FINISH));
+
+    // set, then clear: each answers what the item then holds.
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/update",
+        json!({
+            "id": item_id,
+            "expected_revision": revision,
+            "finish_by": { "op": "set", "value": LATER },
+        }),
+    )
+    .await;
+    let item = result(&response)["item"].clone();
+    assert_eq!(item["finish_by"], json!(LATER));
+    let revision = item["revision"].as_u64().expect("revision");
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/update",
+        json!({
+            "id": item_id,
+            "expected_revision": revision,
+            "finish_by": { "op": "clear" },
+        }),
+    )
+    .await;
+    let item = result(&response)["item"].clone();
+    assert!(item.get("finish_by").is_none(), "{item}");
+    let response = rpc(&runtime, "meta/workgraph/get", json!({ "id": item_id })).await;
+    assert!(result(&response)["item"].get("finish_by").is_none());
+
+    // A goal takes its target in its own create, and its status answers it.
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/goal/create",
+        json!({
+            "title": "a goal with a target",
+            "target": { "kind": "identity", "identity": "helper" },
+            "finish_by": FINISH,
+        }),
+    )
+    .await;
+    let goal = result(&response).clone();
+    assert_eq!(goal["item"]["finish_by"], json!(FINISH), "{goal}");
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/goal/status",
+        json!({ "binding_id": goal["attention"]["binding_id"] }),
+    )
+    .await;
+    assert_eq!(result(&response)["item"]["finish_by"], json!(FINISH));
+    assert_eq!(result(&response)["item"]["id"], goal["item"]["id"]);
+
+    // An item created without a target is answered without the key.
+    let plain = create_item(&runtime, "no target").await;
+    assert!(plain.get("finish_by").is_none(), "{plain}");
+    runtime.mob_handle().stop().await.expect("stop");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn claim_accepts_flat_owner_wire_form() {
     let runtime = build_runtime().await;
@@ -1315,6 +1589,524 @@ async fn session_and_identity_goal_targets_conflict_as_the_same_member() {
             .unwrap()
             .contains(&session_binding),
         "{response:#?}"
+    );
+    runtime.mob_handle().stop().await.expect("stop");
+}
+
+// ---------------------------------------------------------------------------
+// The identity form for a name that is not its own member id
+// ---------------------------------------------------------------------------
+//
+// `team:helper` is a name the roster cannot seat as it is written: its
+// member is seated under the member id `mk--team_chelper`
+// (`meerkat_mob::ids::member_id_for_name`).
+
+/// A member whose name is not its own member id, seated as the runtime
+/// seats a member a caller names, and its session.
+async fn spawn_encoded_member(runtime: &UnifiedRuntime) -> String {
+    runtime
+        .spawn_many(vec![SpawnMemberSpec::from_wire(
+            "worker".to_string(),
+            "team:helper".to_string(),
+            None,
+            None,
+            None,
+        )])
+        .await
+        .expect("spawn a member whose name is not its own member id");
+    runtime
+        .mob_handle()
+        .resolve_bridge_session_id_observation(&AgentIdentity::from("mk--team_chelper"))
+        .await
+        .expect("the member is seated under its member id")
+        .to_string()
+}
+
+/// The owner key of that member: its member id under its mob.
+fn encoded_member_key(runtime: &UnifiedRuntime) -> Value {
+    json!({
+        "kind": "agent",
+        "id": format!("mob/{}/agent/mk--team_chelper", runtime_mob_id(runtime)),
+    })
+}
+
+/// How many events the WorkGraph holds.
+async fn event_count(runtime: &UnifiedRuntime) -> usize {
+    let page = rpc(runtime, "meta/workgraph/events", json!({ "limit": 200 })).await;
+    result(&page)["events"].as_array().unwrap().len()
+}
+
+/// The session form stores the member's owner key: its member id under its
+/// mob.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_goal_on_a_name_that_is_not_its_member_id_keys_the_member_id() {
+    let runtime = build_runtime().await;
+    let session_id = spawn_encoded_member(&runtime).await;
+
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/goal/create",
+        json!({
+            "title": "session-form goal",
+            "target": { "kind": "session", "session_id": session_id },
+        }),
+    )
+    .await;
+    let goal = result(&response).clone();
+    assert_eq!(
+        goal["attention"]["target"],
+        json!({ "kind": "lowered_owner", "owner_key": encoded_member_key(&runtime) }),
+        "{goal:#?}"
+    );
+    runtime.mob_handle().stop().await.expect("stop");
+}
+
+/// The identity form takes a member's name and stores the member's owner
+/// key: the same key the session form stores for that member.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_identity_goal_on_a_name_that_is_not_its_member_id_keys_the_member_id() {
+    let runtime = build_runtime().await;
+    let session_id = spawn_encoded_member(&runtime).await;
+
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/goal/create",
+        json!({
+            "title": "identity-form goal",
+            "target": { "kind": "identity", "identity": "team:helper" },
+        }),
+    )
+    .await;
+    let identity_goal = result(&response).clone();
+    assert_eq!(
+        identity_goal["attention"]["target"],
+        json!({ "kind": "lowered_owner", "owner_key": encoded_member_key(&runtime) }),
+        "the identity form stores the member's key: {identity_goal:#?}"
+    );
+
+    // Free the member, then the session form: the same key.
+    let binding_id = identity_goal["attention"]["binding_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let item_revision = identity_goal["item"]["revision"].as_u64().unwrap();
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/goal/confirm",
+        json!({ "binding_id": binding_id, "expected_revision": item_revision }),
+    )
+    .await;
+    let item_revision = result(&response)["item"]["revision"].as_u64().unwrap();
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/goal/request_close",
+        json!({ "binding_id": binding_id, "expected_revision": item_revision }),
+    )
+    .await;
+    assert!(response["error"].is_null(), "{response:#?}");
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/goal/create",
+        json!({
+            "title": "session-form goal",
+            "target": { "kind": "session", "session_id": session_id },
+        }),
+    )
+    .await;
+    assert_eq!(
+        result(&response)["attention"]["target"],
+        identity_goal["attention"]["target"],
+        "both forms store one key for one member"
+    );
+    runtime.mob_handle().stop().await.expect("stop");
+}
+
+/// A member takes one occupying binding, in whichever form each goal names
+/// it, also when its name is not its own member id.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_and_identity_goal_targets_conflict_for_a_name_that_is_not_its_member_id() {
+    let runtime = build_runtime().await;
+    let session_id = spawn_encoded_member(&runtime).await;
+
+    // Identity first, session second.
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/goal/create",
+        json!({
+            "title": "identity-form goal",
+            "target": { "kind": "identity", "identity": "team:helper" },
+        }),
+    )
+    .await;
+    let identity_goal = result(&response).clone();
+    let identity_binding = identity_goal["attention"]["binding_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/goal/create",
+        json!({
+            "title": "session-form goal for the same member",
+            "target": { "kind": "session", "session_id": session_id },
+        }),
+    )
+    .await;
+    assert_eq!(error_code(&response), -32042, "{response:#?}");
+    assert!(
+        response["error"]["data"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains(&identity_binding),
+        "{response:#?}"
+    );
+
+    // Free the member, then session first, identity second.
+    let item_revision = identity_goal["item"]["revision"].as_u64().unwrap();
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/goal/confirm",
+        json!({ "binding_id": identity_binding, "expected_revision": item_revision }),
+    )
+    .await;
+    let item_revision = result(&response)["item"]["revision"].as_u64().unwrap();
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/goal/request_close",
+        json!({ "binding_id": identity_binding, "expected_revision": item_revision }),
+    )
+    .await;
+    assert!(response["error"].is_null(), "{response:#?}");
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/goal/create",
+        json!({
+            "title": "session-form goal",
+            "target": { "kind": "session", "session_id": session_id },
+        }),
+    )
+    .await;
+    let session_binding = result(&response)["attention"]["binding_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/goal/create",
+        json!({
+            "title": "identity-form goal for the same member",
+            "target": { "kind": "identity", "identity": "team:helper" },
+        }),
+    )
+    .await;
+    assert_eq!(error_code(&response), -32042, "{response:#?}");
+    assert!(
+        response["error"]["data"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains(&session_binding),
+        "{response:#?}"
+    );
+    runtime.mob_handle().stop().await.expect("stop");
+}
+
+/// The host may bind a name before its member exists. The key stored for
+/// such a name is the member id the name will have.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_identity_goal_on_a_name_no_member_holds_keys_the_member_id_it_will_have() {
+    let runtime = build_runtime().await;
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/goal/create",
+        json!({
+            "title": "work for a later member",
+            "target": { "kind": "identity", "identity": "team:later" },
+        }),
+    )
+    .await;
+    let goal = result(&response).clone();
+    assert_eq!(goal["attention"]["status"]["state"], json!("active"));
+    assert_eq!(
+        goal["attention"]["target"]["owner_key"]["id"],
+        json!(format!(
+            "mob/{}/agent/mk--team_clater",
+            runtime_mob_id(&runtime)
+        ))
+    );
+    runtime.mob_handle().stop().await.expect("stop");
+}
+
+/// A name that holds a `/` is refused in the identity form, on a goal and
+/// on a reassignment, with the answer the owner key's validation of its
+/// last segment gives (`-32602`, no data), and the refused request writes
+/// nothing. The name is validated as it is written: that its member id
+/// (`mk--team_x2f_helper`) holds no `/` does not admit it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_identity_target_on_a_name_with_a_slash_is_refused_and_writes_nothing() {
+    let runtime = build_runtime().await;
+    let refused = |response: &Value| {
+        response["error"]["code"] == json!(-32602)
+            && response["error"]["data"].is_null()
+            && response["error"]["message"]
+                == json!(
+                    "Invalid params: invalid work graph input: mob attention owner key \
+                     agent_identity must be non-empty and must not contain '/'"
+                )
+    };
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/goal/create",
+        json!({
+            "title": "work for a name with a slash",
+            "target": { "kind": "identity", "identity": "team/helper" },
+        }),
+    )
+    .await;
+    assert!(refused(&response), "{response:#?}");
+    let listed = rpc(&runtime, "meta/workgraph/attention/list", json!({})).await;
+    assert!(
+        result(&listed)["attention"].as_array().unwrap().is_empty(),
+        "no binding: {listed:#?}"
+    );
+    let items = rpc(&runtime, "meta/workgraph/list", json!({})).await;
+    assert!(
+        result(&items)["items"].as_array().unwrap().is_empty(),
+        "no item: {items:#?}"
+    );
+    assert_eq!(event_count(&runtime).await, 0, "no event");
+
+    // A reassignment onto such a name: refused, the binding stays.
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/goal/create",
+        json!({
+            "title": "movable work",
+            "target": { "kind": "identity", "identity": "holder" },
+            "mode": "coordinate",
+        }),
+    )
+    .await;
+    let movable = result(&response).clone();
+    let events_before = event_count(&runtime).await;
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/attention/reassign",
+        json!({
+            "binding_id": movable["attention"]["binding_id"],
+            "expected_revision": movable["attention"]["machine_state"]["revision"],
+            "target": { "kind": "identity", "identity": "team/helper" },
+        }),
+    )
+    .await;
+    assert!(refused(&response), "{response:#?}");
+    let status = rpc(
+        &runtime,
+        "meta/workgraph/goal/status",
+        json!({ "binding_id": movable["attention"]["binding_id"] }),
+    )
+    .await;
+    assert_eq!(
+        result(&status)["attention"],
+        movable["attention"],
+        "the binding is as it was"
+    );
+    assert_eq!(event_count(&runtime).await, events_before, "no event");
+    runtime.mob_handle().stop().await.expect("stop");
+}
+
+/// A generated runtime alias in the identity form is a name like any other:
+/// it is never reduced to the identity it was generated for, so it names
+/// no member of that identity.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_identity_goal_never_reduces_a_generated_alias_to_its_identity() {
+    let runtime = build_runtime().await;
+    let _session_id = spawn_encoded_member(&runtime).await;
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/goal/create",
+        json!({
+            "title": "named by a generated alias",
+            "target": { "kind": "identity", "identity": "rt:team:helper:0" },
+        }),
+    )
+    .await;
+    let goal = result(&response).clone();
+    assert_eq!(
+        goal["attention"]["target"]["owner_key"]["id"],
+        json!(format!(
+            "mob/{}/agent/mk--rt_cteam_chelper_c0",
+            runtime_mob_id(&runtime)
+        ))
+    );
+    runtime.mob_handle().stop().await.expect("stop");
+}
+
+/// The identity form takes an identity's name. A string that begins with
+/// the marker of an encoded member id is refused there (`-32602`, no
+/// data), on a goal and on a reassignment, and the refused request writes
+/// nothing: no item, no binding, no event, and a binding it named stays as
+/// it was. The owner form takes an owner key as it is written: given this
+/// member's key it stores that key.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_identity_target_refuses_the_encoded_spelling_of_a_member_id_and_writes_nothing() {
+    let runtime = build_runtime().await;
+    let _session_id = spawn_encoded_member(&runtime).await;
+    let refused = |response: &Value| {
+        response["error"]["code"] == json!(-32602)
+            && response["error"]["data"].is_null()
+            && response["error"]["message"]
+                .as_str()
+                .is_some_and(|message| {
+                    message.contains(
+                        "target.identity may not use the reserved encoded roster-id namespace",
+                    )
+                })
+    };
+
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/goal/create",
+        json!({
+            "title": "named by the encoded id",
+            "target": { "kind": "identity", "identity": "mk--team_chelper" },
+        }),
+    )
+    .await;
+    assert!(refused(&response), "{response:#?}");
+    // The name is trimmed before it is read, so the marker is refused
+    // behind leading whitespace too.
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/goal/create",
+        json!({
+            "title": "named by the encoded id behind whitespace",
+            "target": { "kind": "identity", "identity": "  mk--team_chelper" },
+        }),
+    )
+    .await;
+    assert!(refused(&response), "{response:#?}");
+    let listed = rpc(&runtime, "meta/workgraph/attention/list", json!({})).await;
+    assert!(
+        result(&listed)["attention"].as_array().unwrap().is_empty(),
+        "no binding: {listed:#?}"
+    );
+    let items = rpc(&runtime, "meta/workgraph/list", json!({})).await;
+    assert!(
+        result(&items)["items"].as_array().unwrap().is_empty(),
+        "no item: {items:#?}"
+    );
+    assert_eq!(event_count(&runtime).await, 0, "no event");
+
+    // A reassignment onto the encoded spelling: refused, the binding stays.
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/goal/create",
+        json!({
+            "title": "movable work",
+            "target": { "kind": "identity", "identity": "holder" },
+            "mode": "coordinate",
+        }),
+    )
+    .await;
+    let movable = result(&response).clone();
+    let events_before = event_count(&runtime).await;
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/attention/reassign",
+        json!({
+            "binding_id": movable["attention"]["binding_id"],
+            "expected_revision": movable["attention"]["machine_state"]["revision"],
+            "target": { "kind": "identity", "identity": "mk--team_chelper" },
+        }),
+    )
+    .await;
+    assert!(refused(&response), "{response:#?}");
+    let status = rpc(
+        &runtime,
+        "meta/workgraph/goal/status",
+        json!({ "binding_id": movable["attention"]["binding_id"] }),
+    )
+    .await;
+    assert_eq!(
+        result(&status)["attention"],
+        movable["attention"],
+        "the binding is as it was"
+    );
+    assert_eq!(event_count(&runtime).await, events_before, "no event");
+
+    // The owner form stores the key it is given.
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/goal/create",
+        json!({
+            "title": "named by its key",
+            "target": { "kind": "owner", "owner_key": encoded_member_key(&runtime) },
+        }),
+    )
+    .await;
+    assert_eq!(
+        result(&response)["attention"]["target"],
+        json!({ "kind": "lowered_owner", "owner_key": encoded_member_key(&runtime) }),
+    );
+    runtime.mob_handle().stop().await.expect("stop");
+}
+
+/// An owner key is taken as it is written. A key whose last segment is the
+/// name `team:helper` is the key of a name no member holds: it is accepted
+/// and stored unchanged, and it is not the key a goal in the identity form
+/// stores. A goal in the identity form is admitted beside it, and a list
+/// filtered by that key shows that key's binding only.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_key_holding_the_name_is_taken_as_written_and_is_not_the_identity_forms_key() {
+    let runtime = build_runtime().await;
+    let _session_id = spawn_encoded_member(&runtime).await;
+    let name_key = json!({
+        "kind": "agent",
+        "id": format!("mob/{}/agent/team:helper", runtime_mob_id(&runtime)),
+    });
+    let name_target = json!({ "kind": "lowered_owner", "owner_key": name_key });
+
+    // Accepted, stored as written.
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/goal/create",
+        json!({ "title": "bound by a key holding the name", "target": name_target }),
+    )
+    .await;
+    let name_goal = result(&response).clone();
+    assert_eq!(
+        name_goal["attention"]["target"], name_target,
+        "{name_goal:#?}"
+    );
+
+    // A goal in the identity form is another target.
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/goal/create",
+        json!({
+            "title": "a goal for the member",
+            "target": { "kind": "identity", "identity": "team:helper" },
+        }),
+    )
+    .await;
+    let member_goal = result(&response).clone();
+    assert_eq!(
+        member_goal["attention"]["target"]["owner_key"],
+        encoded_member_key(&runtime)
+    );
+
+    // A list filtered by the key holding the name shows its binding only.
+    let listed = rpc(
+        &runtime,
+        "meta/workgraph/attention/list",
+        json!({ "target": name_target }),
+    )
+    .await;
+    let listed = result(&listed)["attention"].as_array().unwrap().clone();
+    assert_eq!(listed.len(), 1, "{listed:#?}");
+    assert_eq!(
+        listed[0]["binding_id"],
+        name_goal["attention"]["binding_id"]
     );
     runtime.mob_handle().stop().await.expect("stop");
 }
@@ -2733,4 +3525,83 @@ async fn bootstrap_migrates_legacy_child_member_bindings_and_reports_them() {
             .len(),
         1
     );
+}
+
+// ---------------------------------------------------------------------------
+// The finish-by target through Meta's dispatch
+// ---------------------------------------------------------------------------
+
+/// Whether `value` is the instant 2031-03-04T05:06:07 UTC, in either
+/// spelling of the zone.
+fn is_the_target(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|text| text == "2031-03-04T05:06:07Z" || text == "2031-03-04T05:06:07+00:00")
+}
+
+/// `meta/workgraph/create` and `meta/workgraph/goal/create` carry a
+/// `finish_by` target through Meta's dispatch to the created item, and
+/// `meta/workgraph/get` reads it back. An item created without one holds
+/// none, and a value that is not an instant is refused as invalid params.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_and_goal_create_carry_a_finish_by_target() {
+    let runtime = build_runtime().await;
+    let target = "2031-03-04T05:06:07Z";
+
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/create",
+        json!({ "title": "an item with a target", "finish_by": target }),
+    )
+    .await;
+    let item = result(&response)["item"].clone();
+    assert!(
+        is_the_target(&item["finish_by"]),
+        "create must carry the target to the item: {item:#?}"
+    );
+    let response = rpc(&runtime, "meta/workgraph/get", json!({ "id": item["id"] })).await;
+    assert!(
+        is_the_target(&result(&response)["item"]["finish_by"]),
+        "the created item must read back with its target: {response:#?}"
+    );
+
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/goal/create",
+        json!({
+            "title": "a goal with a target",
+            "target": { "kind": "identity", "identity": "helper" },
+            "finish_by": target,
+        }),
+    )
+    .await;
+    let goal = result(&response).clone();
+    assert!(
+        is_the_target(&goal["item"]["finish_by"]),
+        "goal/create must carry the target to the goal's item: {goal:#?}"
+    );
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/get",
+        json!({ "id": goal["item"]["id"] }),
+    )
+    .await;
+    assert!(
+        is_the_target(&result(&response)["item"]["finish_by"]),
+        "the goal's item must read back with its target: {response:#?}"
+    );
+
+    let plain = create_item(&runtime, "an item without a target").await;
+    assert!(
+        plain.get("finish_by").is_none_or(Value::is_null),
+        "an item created without a target holds none: {plain:#?}"
+    );
+
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/create",
+        json!({ "title": "a target that is no instant", "finish_by": "next week" }),
+    )
+    .await;
+    assert_eq!(error_code(&response), -32602, "{response:#?}");
 }

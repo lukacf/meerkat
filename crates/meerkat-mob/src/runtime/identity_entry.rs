@@ -126,8 +126,12 @@ pub(crate) const LEGACY_IDENTITY_LABEL: &str = "agent_identity";
 /// custody of its desired record (see the module docs). Custody decides only
 /// where that record lives, which recovery and writer use it, and the name
 /// guards and reservations that follow; never the member's profile, labels,
-/// tools, grants or wiring. A created entry may be hosted on its first use or
-/// held for its host's held protocol, as a declared one may.
+/// grants or wiring. Its tools are its profile's too, except that a created
+/// entry's row may hold tool overrides
+/// ([`crate::identity::IdentityToolOverrides`]), which every build of its
+/// member applies to the profile it resolved; no other custody holds them.
+/// A created entry may be hosted on its first use or held for its host's
+/// held protocol, as a declared one may.
 ///
 /// The handle's entry reads and the journal's rows answer with this type.
 /// MobMachine's own state holds the generated machine enum of the same name
@@ -684,6 +688,34 @@ impl std::iter::Sum for IdentityRecordRows {
     }
 }
 
+/// The ordinary identity row counts and the saved tool choices observed in
+/// the same store snapshot. A row can hold several choices but counts once.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct IdentityStoreRowCensus {
+    /// Counts under the same rule as the running mob's identity census.
+    pub rows: IdentityRecordRows,
+    /// Readable rows with nonempty tool overrides, including archived rows.
+    /// For `rows.unreadable` other rows the presence of a choice is unknown.
+    pub tool_choices: usize,
+}
+
+impl std::ops::AddAssign for IdentityStoreRowCensus {
+    fn add_assign(&mut self, other: Self) {
+        self.rows += other.rows;
+        self.tool_choices += other.tool_choices;
+    }
+}
+
+impl std::iter::Sum for IdentityStoreRowCensus {
+    fn sum<I: Iterator<Item = Self>>(counts: I) -> Self {
+        counts.fold(Self::default(), |mut total, counts| {
+            total += counts;
+            total
+        })
+    }
+}
+
 /// Why [`crate::MobStorage::read_identity_record_rows`] or
 /// [`crate::MobStorage::identity_record_rows`] refused or failed to count a
 /// mob store's identity-store rows. The readers never create, migrate or
@@ -1056,6 +1088,16 @@ pub enum MemberLifecycleEvent {
     /// entry; none for any other end. `rotation` is set when a rotation's
     /// terminal step retired it and seated the identity's next incarnation
     /// in the same step ([`RetiredRotation`]); such an end has no cause.
+    /// `jobs_not_ended` names, by job id, the background shell jobs of that
+    /// session that had not ended when the retirement recorded its row: jobs
+    /// the session's archive asked to end whose end was not yet recorded,
+    /// and jobs it did not reach. A job named here may have ended since (its
+    /// own read says). It is `Some` when the retirement's read of the
+    /// archived session answered, and an empty list is then that read's
+    /// word that none was left; it is `None` when nothing is known: the
+    /// retirement archived no session, the session service could not say or
+    /// refused the read, or the row was written by an earlier release.
+    /// `None` is never "no job was left".
     #[non_exhaustive]
     Retired {
         agent_identity: AgentIdentity,
@@ -1065,6 +1107,7 @@ pub enum MemberLifecycleEvent {
         identity_entry: Option<IdentityEntryOrigin>,
         cause: Option<MemberRetirementCause>,
         rotation: Option<RetiredRotation>,
+        jobs_not_ended: Option<Vec<String>>,
     },
     /// A legacy member reset carried the member to its next generation.
     #[non_exhaustive]
@@ -1098,9 +1141,16 @@ pub struct MemberLifecycleRecord {
 pub struct MemberLifecyclePage {
     /// The page's member lifecycle facts, in journal order.
     pub records: Vec<MemberLifecycleRecord>,
-    /// The cursor to read the next page after: the last journal event this
-    /// page read, a lifecycle fact or not. The page is the last one for now
-    /// when it read nothing (`next` is the cursor it was asked for).
+    /// The cursor to read the next page after. A page that filled its limit
+    /// answers its last journal event, a lifecycle fact or not. A page that
+    /// read every event after its cursor answers the larger of the page's
+    /// own next (its last event, or the cursor it was asked for when it
+    /// read none) and the journal's latest cursor as it was read before the
+    /// page's events (a host's record's, when records are the journal's
+    /// last rows): an event that lands between those two reads is in the
+    /// page, and `next` is then that event's cursor. With nothing after the
+    /// cursor it was asked for, `next` is that cursor: the last page for
+    /// now.
     pub next: MobJournalCursor,
 }
 
@@ -1479,6 +1529,7 @@ fn member_lifecycle_event(kind: &MobEventKind) -> Option<MemberLifecycleEvent> {
             identity_entry: facts.identity_entry,
             cause: facts.cause,
             rotation: facts.rotation.clone(),
+            jobs_not_ended: facts.jobs_not_ended.clone(),
         }),
         MobEventKind::MemberReset {
             agent_identity,
@@ -2619,6 +2670,7 @@ mod tests {
                         unknown_identity_entry: None,
                         rotation: Some(rotation.clone()),
                         identity_ended: false,
+                        jobs_not_ended: Some(vec!["job-a".to_string()]),
                     },
                 ),
             ),
@@ -2642,6 +2694,7 @@ mod tests {
                     identity_entry: Some(IdentityEntryOrigin::Declared),
                     cause: None,
                     rotation: Some(rotation),
+                    jobs_not_ended: Some(vec!["job-a".to_string()]),
                 },
                 MemberLifecycleEvent::Spawned {
                     agent_identity: identity.clone(),
@@ -2663,6 +2716,7 @@ mod tests {
                     identity_entry: None,
                     cause: None,
                     rotation: None,
+                    jobs_not_ended: None,
                 },
             ],
             "the read answers the facts each row records"

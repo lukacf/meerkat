@@ -35,13 +35,219 @@ The agent-side shell tool submits a durable, non-resumable job when
 The receipt contains a stable `job_id`. Use `shell_job_status`, `shell_jobs`,
 and `shell_job_cancel` from the same shell tool surface.
 
+### When the job ends
+
+A background job that the agent started with its own `shell` call wakes that
+agent when it ends. If the agent is idle when the job completes, fails or is
+cancelled, the runtime starts one turn for it, with no prompt, poll or other
+input. The first model request of that turn holds the job's durable completion
+record: a `BackgroundJob` system notice with the `job_id` of the receipt, the
+terminal status, and the result (its first 4096 characters;
+`shell_job_status` returns the whole output). The record stays in the
+transcript. When several of the agent's own jobs have ended by the time the
+turn starts, the turn carries one record for each, each with its own job id
+and result, up to eight; any further job is reported by the ordinary notice
+in the same request. A job that has its record in the request gets no second
+notice beside it, and a result that was cut ends with a line that names
+`shell_job_status`.
+
+While one of the agent's own jobs is still running, the session stays loaded
+for it: a notice for something else (a host's job, a monitor) does not unload
+the session the agent is waiting in.
+
+Everything else starts no turn of its own. It is reported as a notice at the
+agent's next model request, with the one exception the list names:
+
+- A job that ends while a turn of the agent is running. That turn's next
+  model request carries the notice. If the turn ends before another model
+  request, the agent gets its turn for the job then.
+- A job the host started for the session, and a script monitor. A monitor's
+  declared delivery decides how its signals arrive.
+- A job whose process could not be started. The `shell` call that asked for
+  it returns the failure, in the turn that made the call.
+- A job that a session built again finds or starts: the exception. A job
+  that waits in the session whose call asked for it is not that case: a
+  background command over a limit on running processes waits and is started
+  later. It is the agent's own job from the call that asked for it, like one
+  that starts at once: its end gives the agent a turn, also when its process
+  could not be started in the end. The session stays loaded for it for as
+  long as it waits; behind a mob's or the realm's limit that is as long as
+  other sessions hold the places. The exception is a session that was built
+  again in the same host process: it took no call. A waiting job its tools
+  start, and a job of an earlier build of the session that it finds, is not
+  its agent's own: building the session again starts no turn for the job,
+  and the job's end starts none. A notice at the agent's next model request
+  is not guaranteed for such a job. To learn its end, call
+  `shell_job_status` with the job id the original call returned. A waiting
+  job that was cancelled before it ran ends as a notice, and so does one an
+  earlier host process left waiting.
+- A job whose starter is no longer permitted, in a governed realm. There the
+  turn is a governed turn: the host's delivery owner starts it as a resume of
+  the work the starting run held, and checks again the original invocation,
+  its grant and its ceilings at that moment. A job's identity is no
+  authority, and nothing of the starting turn's authority is kept for it. If
+  the invocation was withdrawn, the grant revoked or narrowed, or the
+  session's work superseded, no turn starts; the same holds after a restart
+  of the host. The job's end is then reported in the first request of the
+  agent's next governed turn.
+- A governed starter on a host with no delivery owner. The product surfaces
+  arm one. An embedder that composes its runtime with the low-level
+  `build_runtime_backed_service` and arms none gets the notice only; the
+  committed continuation stays pending, and the session stays loaded until
+  its next turn takes the job's end.
+- A job whose worker was lost, and a job that a rebuilt session or a
+  restarted host finds again. Only an end that the job's own running attempt
+  observed wakes the agent, and only in the session that started the job.
+  After a restart the job's end is reported by the ordinary notice, in the
+  first model request of the restarted session's next prompt: a restarted
+  session reads its jobs at its first model request, whether or not the
+  agent uses its shell, and a job that still runs under a lease then is
+  read again at the first model request after that lease's end.
+  `shell_job_status` still answers the job by its id. That notice names the
+  job by its operation id, not by the job id of the start receipt. Where
+  recovery terminated the job's process, which was still running, the
+  recovery notice reports the job instead, under its job id, and the
+  ordinary notice is not added beside it. A host
+  that is stopped or killed while a job-end turn is queued or running is
+  such a restart and loses that one wake: that turn is not kept across it
+  (one that was running and held no durable input is not continued: what
+  it had committed stays in the transcript as an interrupted turn's. One
+  that a durable input had joined, a peer's durable steer for example,
+  continues on that input after the restart, as any run that holds an
+  ephemeral input beside a durable one), the session loads, and the
+  job's end is then reported by that notice as for any restart.
+- A cancellation that is only requested, and the cancellation of a job that
+  was not running or whose worker was lost. A running job's committed
+  cancellation is the end that wakes the agent.
+
+A job's end counts as taken when the turn that told it completes. If the turn
+whose request carried the notice fails or is cancelled, the end is told
+again: the first request of the session's next turn carries it, once per
+turn, until a turn completes. Several ends are held so together: an end that
+arrives while another is taken by no turn is told beside it, each by one
+notice in the request and under its own job, and the turn that completes
+takes all it was told. For a job the agent itself started, the idle
+agent then gets its turn for the job, with the durable record. A limit:
+after a turn that failed hard, that turn's own notice stays in the transcript
+where its failure committed it, and the job-end turn adds the record beside
+it. The `background_job_completed` event of a durable job is emitted once
+per end, when the end is first told; telling it again emits none, also after
+the session was unloaded and built again or its host was started again. The
+job's own durable record holds that its event was emitted and whether a
+completed turn took its end, and it is written before the event is emitted.
+A session built again tells an end no completed turn took, without a second
+event, and tells nothing of an end a completed turn took (`shell_job_status`
+still answers the job). Where the transcript kept the end's durable record
+or its notice (a job-end turn that was cut off after a round had committed,
+also by a kill of the host), the session built again tells the end by what
+the transcript kept and adds no notice beside it: the kept block is matched
+by the job's id, read from the job's durable record. If the job store cannot
+be read at that moment, the end is told by a notice, also beside a kept
+record; it is never left untold. An end whose event was not yet emitted when the
+session was unloaded gets it once, at the first prompt of the rebuilt
+session, whose first model request tells the end. An event is never emitted
+twice and can be lost in
+three cases: the host stops between writing the record and emitting the
+event; an earlier release ended the job (its record holds nothing of the
+event, and none is emitted on a guess; a job that an earlier release started
+and this release ends gets its event like any other); the job store cannot
+be read or written when the event is due. While
+an end that a turn told is taken by no completed turn, the session stays
+loaded: a notice for something else does not unload it.
+
+A notice does not need a loaded session. An operation with no durable record
+of its own (a wait on a job, for one) can end without starting a turn while
+its session is idle, and the idle session is then unloaded with the end
+still untold. The end is kept with the session's stored operations, and the
+first model request of the session's next prompt carries it, once. No turn
+starts for it at that prompt either. The kept end is no work for a host's
+start: a start that finds only such an end does not load the session for it.
+If the host process died before its runtime had woken for the end, the next
+start wakes the session once for it; after that the end is kept in the same
+way and no later start wakes the session for it again. An operation that was
+still running when its session was unloaded is not kept this way. Nor is a
+shell job: its own durable record tells its end (above), the kept operations
+hold nothing of it, and a job that still runs when its session is unloaded
+is not told as terminated by the session built again.
+
+This is a bounded behaviour, not automatic continuation without end: at most
+eight such turns in a row, then the ordinary notice. The count starts again
+when the agent is given a prompt, a peer message or request, an external
+event or a flow step. An input the runtime produces itself, such as another
+detached job's completion, does not restart it. In a governed realm one
+job-end wake starts one governed turn: its first request holds the durable
+record of the first of the agent's jobs that ended, and the ordinary notice
+of any other job that ended by then. If no turn comes of the first (its
+starter is no longer permitted), the next job that ended is handed over; the
+refused hand-over still takes one of the eight places. If a wake is cut off
+between reserving such a turn and settling it, or its runtime retires or
+stops there, that place stays counted until a content input that follows a
+later settled wake: until then the agent has one job-end turn fewer, and the
+limit is never exceeded.
+
+One ended job starts at most one job-end turn. In a governed realm that is
+kept by the host's delivery inbox: the job's end is one continuation, under
+one key for the session and the job that is claimed once, and it is admitted
+once. The session's state machine bounds the wakes and answers whether a
+starter's work may still be resumed; it does not itself record that an end
+was already handed over.
+
+A job's end waits for its governed turn. A session keeps a bounded number of
+its ended operations. From the moment a job of a governed run ends with an end
+its running attempt observed (completed, failed, or a cancellation the attempt
+applied), and until a turn has taken that end or the delivery owner has
+refused it for good, the
+session keeps the ended job and its completion past that bound: while the end
+waits to be handed over, while its delivery waits for the delivery owner, and
+after its admission until its turn starts. So the delivery owner can still
+confirm the end however many of the session's other operations end in the
+meantime, a later end that waits behind an earlier delivery is still handed
+over, and a turn that starts first still reports the end. What is kept past
+the bound is the agent's own ended jobs with such an end, whose end no turn
+has taken and whose
+delivery was not refused; one turn takes every such end at once, and they
+leave when the session's next operation ends. An end the attempt did not
+observe (a lost worker, a job that needs attention) starts no turn and is not
+kept.
+
+An end that a turn reports only by the ordinary notice has these limits. A
+turn that ends in failure or is cancelled on a living host does not lose the
+end: the session stays loaded and its next turn reports the end again, as
+above. If the host is killed in that turn, the end is reported again after
+the restart, in the first model request of the session's next prompt, and
+that notice names the job by its operation id. The session is also unloaded, and the
+record that the end was told and not taken goes with it, where it cannot go
+on: a failure after which the runtime tears the session down (for example a
+session whose live state is gone), a store whose fence another writer took,
+and a host that unloads the session itself. A session built again after such
+a teardown or after the host's own
+unload is told the end by the failed turn's own notice, where its failure
+committed it to the transcript. Where nothing kept that notice (the turn was
+cancelled, or a resumed run was kept for the next start), the end is reported
+in the first model request of the first prompt of the session built again, by
+the ordinary notice that names the job by its operation id, whether or not
+the agent uses its shell; `shell_job_status`
+still answers the job. The takeover of a store by another writer is a stated
+limit that no test exercises: the host that lost the store tears the session
+down, and the new owner starts it from the store, whose cursor holds
+completed tellings only. A session keeps its 256 most recent ends for the
+notice: an end pushed out of that window before a turn's request listed it
+is told by no notice while the session stays loaded, and `shell_job_status`
+still answers its job; an end of the agent's own job that waits for its
+governed turn is kept past the window, as above. The durable record of a
+handed-over end has no such limit: it is kept in the transcript.
+
 The job record and its terminal delivery survive restart, but the Unix process
 does not become resumable. If the process is lost, the current attempt becomes
 `worker_lost` after its committed lease expires. Meerkat never silently
 replays a non-resumable shell command.
 
-`command: "some-command &"` is different. It follows the foreground shell
-path, creates no Meerkat job ID, and leaves any surviving child unmanaged.
+Adding `&` to the command does not create a durable job. Without
+`background: true`, Meerkat uses the foreground shell path and returns no
+`job_id`. Even when the shell exits normally, the runtime attempts to
+terminate its process group. If cleanup fails, the tool reports an error
+and the runtime retains custody of the group and retries cleanup. A shell
+exit code is not proof that every descendant has exited.
 
 ## Lifecycle And Restart Contract
 

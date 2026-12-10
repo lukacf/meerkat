@@ -27,6 +27,10 @@ export interface GraphLayoutInput {
   measure?: TextMeasure;
   /** Force: positions to start from (the cache, or the last settled run). */
   positions?: ReadonlyMap<string, LayoutPoint>;
+  /** Layered: wrap the cards that have no link in their block into a grid at `width`. */
+  wrapLoose?: boolean;
+  /** Layered: keep the row of a link that skips ranks clear of the cards between. */
+  clearSkippedRows?: boolean;
 }
 
 /** The layout a view draws: `force` above 150 nodes draws `clusters`. */
@@ -96,7 +100,13 @@ export function computeGraphLayout(input: GraphLayoutInput): GraphLayout {
   const nodes = toLayoutNodes(input.nodes, density, input.measure);
   const edges = toLayoutEdges(input.edges);
   const lanes = (input.lanes ?? []).map((lane) => ({ id: lane.id, label: lane.label }));
-  const options = { width: input.width ?? 0, height: input.height ?? 0, density };
+  const options = {
+    width: input.width ?? 0,
+    height: input.height ?? 0,
+    density,
+    wrapLoose: input.wrapLoose,
+    clearSkippedRows: input.clearSkippedRows,
+  };
   const kind = effectiveLayoutKind(input.layout, nodes.length);
   switch (kind) {
     case "lanes":

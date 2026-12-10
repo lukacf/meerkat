@@ -14,10 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import re
 import socket
-import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -27,38 +25,31 @@ import pytest
 from meerkat_meta import MEMBER_STATE_ACTIVE, MEMBER_STATE_BROKEN, Meta
 from meerkat_meta.errors import RpcError
 
+from .gateway_lookup import find_gateway, report
+
 
 def _resolve_gateway_bin() -> str:
-    override = os.environ.get("META_GATEWAY_BIN", "").strip()
-    if override:
-        return override
-    repo_root = Path(__file__).resolve().parents[3]
-    try:
-        result = subprocess.run(
-            [str(repo_root / "scripts" / "repo-cargo"), "--print-env", "CARGO_TARGET_DIR"],
-            cwd=repo_root,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    except (OSError, subprocess.CalledProcessError):
-        return ""
-    for line in result.stdout.splitlines():
-        if line.startswith("CARGO_TARGET_DIR="):
-            target_dir = line.split("=", 1)[1].strip()
-            if target_dir:
-                return str(Path(target_dir) / "debug" / "rpc_gateway")
-    return ""
+    """The gateway the rows of this file, and of the files that share this
+    lookup, run against: the one ``META_GATEWAY_BIN`` names, or else the one
+    this tree built, with either Cargo wrapper (see ``gateway_lookup``).
+    Empty where there is none."""
+    return find_gateway().path
 
 
-_GATEWAY_BIN = _resolve_gateway_bin()
+_GATEWAY = report(find_gateway())
+_GATEWAY_BIN = _GATEWAY.path
+# Why a row that runs against ``_GATEWAY_BIN`` is skipped where there is no
+# gateway: every path that was looked at, and the command that builds one.
+_NO_GATEWAY = _GATEWAY.missing_reason()
 
-pytestmark = pytest.mark.skipif(
-    not (_GATEWAY_BIN and os.path.isfile(_GATEWAY_BIN)),
-    reason="META_GATEWAY_BIN not set to a built rpc_gateway",
-)
+pytestmark = pytest.mark.skipif(not _GATEWAY.found, reason=_NO_GATEWAY)
 
 _MODEL = "wire-cross-mob-fake"
+_LOCAL_MODEL_FIELDS = (
+    f'model = "{_MODEL}"\n'
+    'provider = "self_hosted"\n'
+    'self_hosted_server_id = "local"'
+)
 _TRIGGER = re.compile(r"SCRIPTED-SEND peer_id=([0-9a-f-]+) body=([a-z0-9-]+)")
 
 
@@ -68,9 +59,7 @@ def _mob_toml(mob_id: str) -> str:
 id = "{mob_id}"
 
 [profiles.worker]
-model = "{_MODEL}"
-provider = "self_hosted"
-self_hosted_server_id = "local"
+{_LOCAL_MODEL_FIELDS}
 external_addressable = true
 
 [profiles.worker.tools]
@@ -144,13 +133,20 @@ class _FakeModel:
                 self.wfile.write(payload)
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.base_url = f"http://127.0.0.1:{self._server.server_address[1]}"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
+        try:
+            self.base_url = f"http://127.0.0.1:{self._server.server_address[1]}"
+            self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+            self._thread.start()
+        except Exception:
+            # shutdown() waits for serve_forever(); a failed thread start has no loop.
+            self._server.server_close()
+            raise
 
     def close(self) -> None:
-        self._server.shutdown()
-        self._server.server_close()
+        try:
+            self._server.shutdown()
+        finally:
+            self._server.server_close()
 
     def answer(self, body: dict) -> list[dict]:
         text = json.dumps(body.get("messages", []))
@@ -234,6 +230,21 @@ def _free_loopback_address() -> str:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))
         return f"127.0.0.1:{probe.getsockname()[1]}"
+
+
+def _apart_from_the_wake_contact_address(info: dict) -> dict:
+    """``info``, a socket member's ``peer_info`` answer, without the address
+    of its mob's wake contact, which must be there as a TCP address.
+
+    The contact is the mob's own identity on a listener of the mob's. A fixed
+    member address (``member_comms_tcp(address)``) fixes the member's
+    listener only: the mobs of these rows name no address for their own, so
+    each start of a gateway binds a port the kernel picks, and a restart
+    keeps everything of the answer but that one address."""
+    kept = dict(info)
+    address = kept.pop("wake_contact_address", None)
+    assert isinstance(address, str) and address.startswith("tcp://"), info
+    return kept
 
 
 async def _gateway(
@@ -435,7 +446,10 @@ async def test_a_wire_between_gateways_with_fixed_member_addresses_survives_a_re
         other = await a.get_member("alice")
         assert other.state == MEMBER_STATE_ACTIVE, other
         assert bob["comms_name"] in other.wired_to, other
-        assert await b.peer_info("bob") == bob
+        again = await b.peer_info("bob")
+        kept_before = _apart_from_the_wake_contact_address(bob)
+        kept_after = _apart_from_the_wake_contact_address(again)
+        assert kept_after == kept_before, (bob, again)
 
         # No second wire: both directions deliver.
         assert await _exchange(fake, a, "alice", bob["peer_id"], "xgw-fixed-after-a-to-b")

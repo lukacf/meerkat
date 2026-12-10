@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use meerkat::surface::{
     NoopScheduleMobHost, ScheduledEventDispatch, ScheduledPromptDispatch,
     SharedScheduleTargetAdapter, SurfaceScheduleMobHost, SurfaceScheduleSessionHost,
-    accept_schedule_runtime_input_with_reconciliation,
+    WakePromptDelivery, accept_schedule_runtime_input_with_reconciliation, admit_wake_prompt,
     recover_mob_member_identity_from_session_target, schedule_host_supported,
     schedule_runtime_correlation_id, schedule_runtime_delivery_idempotency_key,
     spawn_schedule_host,
@@ -199,6 +199,57 @@ impl SurfaceScheduleSessionHost for RpcScheduleTargetAdapter {
             .deliver_scheduled_event(session_id, occurrence, identity, dispatch)
             .await
     }
+
+    /// The session service's own observation of the session's durable
+    /// source: a committed archive says the session is durably gone, so its
+    /// wake ends; a committed session is present; any other session gets no
+    /// such fact and is probed.
+    ///
+    /// One committed session is never delivered a wake by this runtime: a
+    /// help session it holds only as a stored record. Its help tools exist
+    /// only in the live session that ran it, so the runtime does not rebuild
+    /// it from storage (`SessionRuntime::refuse_cold_help_session`), and a
+    /// wake admitted for it would be an input that ends without a turn. The
+    /// standing states that from the same read: the session is neither live
+    /// nor staged here and its stored record carries the help marker.
+    async fn wake_session_standing(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<meerkat::surface::WakeSessionStanding, ScheduleDomainError> {
+        let runtime = self.upgrade_runtime()?;
+        let standing =
+            meerkat::surface::observed_wake_session_standing(&runtime.service, session_id).await?;
+        if !matches!(standing, meerkat::surface::WakeSessionStanding::Present) {
+            return Ok(standing);
+        }
+        let stored = runtime
+            .stored_session_not_live_here(session_id)
+            .await
+            .map_err(|error| ScheduleDomainError::Internal(error.message))?;
+        Ok(
+            match stored
+                .as_ref()
+                .and_then(|session| meerkat::help::HelpSessionNotResumable::check(session).err())
+            {
+                Some(refusal) => meerkat::surface::WakeSessionStanding::NeverDeliveredHere {
+                    detail: refusal.to_string(),
+                },
+                None => standing,
+            },
+        )
+    }
+
+    async fn deliver_wake_prompt(
+        &self,
+        session_id: &SessionId,
+        identity: &ScheduleDeliveryIdentity,
+        dispatch: ScheduledPromptDispatch,
+    ) -> Result<WakePromptDelivery, ScheduleDomainError> {
+        let runtime = self.upgrade_runtime()?;
+        runtime
+            .deliver_wake_prompt(session_id, identity, dispatch)
+            .await
+    }
 }
 
 impl SessionRuntime {
@@ -222,12 +273,12 @@ impl SessionRuntime {
 
         let session_host: Arc<dyn SurfaceScheduleSessionHost> =
             Arc::new(RpcScheduleTargetAdapter::new(self));
-        let mob_host = rpc_schedule_mob_host(self);
-        let shared_adapter = Arc::new(SharedScheduleTargetAdapter::new(
-            self.schedule_service(),
-            session_host,
-            mob_host,
-        ));
+        // The host serves the waits of the store its agents' WorkGraph
+        // tools write to: while it runs, it lends that store its timer.
+        let shared_adapter = Arc::new(
+            self.schedule_target_adapter(session_host)
+                .with_workgraph_waits(self.workgraph_store()),
+        );
         *slot = Some(spawn_schedule_host(
             self.schedule_service(),
             shared_adapter,
@@ -238,6 +289,32 @@ impl SessionRuntime {
             stale_handle.shutdown().await;
         }
         Ok(())
+    }
+
+    /// The delivery adapter of this runtime's schedule host over
+    /// `session_host`, with the runtime's mob host and the stock reader of
+    /// what a wake refers to: a work item is read through the WorkGraph
+    /// service the runtime's sessions' own tools read, as the wake's
+    /// target. A runtime with no realm identity has no WorkGraph scope and
+    /// attaches no reader.
+    fn schedule_target_adapter(
+        self: &Arc<Self>,
+        session_host: Arc<dyn SurfaceScheduleSessionHost>,
+    ) -> SharedScheduleTargetAdapter {
+        let adapter = SharedScheduleTargetAdapter::new(
+            self.schedule_service(),
+            session_host,
+            rpc_schedule_mob_host(self),
+        );
+        match self.workgraph_service() {
+            Ok(workgraph) => {
+                adapter.with_wake_reader(meerkat::surface::workgraph_schedule_wake_reader(
+                    workgraph,
+                    self.persistent_service(),
+                ))
+            }
+            Err(_) => adapter,
+        }
     }
 
     /// Arm the schedule firing host as soon as this runtime can execute
@@ -345,16 +422,27 @@ impl SessionRuntime {
         .map_err(|error| ScheduleDomainError::Internal(error.message))
     }
 
-    async fn deliver_scheduled_prompt(
+    /// Ready a session for a delivery of the schedule host: its runtime
+    /// executor is attached, and its peer ingress is kept as it was.
+    async fn ready_session_for_scheduled_delivery(
         self: &Arc<Self>,
         session_id: &SessionId,
-        occurrence: &Occurrence,
-        identity: &ScheduleDeliveryIdentity,
-        dispatch: ScheduledPromptDispatch,
-    ) -> Result<DeliveryDispatch, ScheduleDomainError> {
-        self.ensure_runtime_executor(session_id)
+    ) -> Result<(), ScheduleDomainError> {
+        self.ready_session_for_scheduled_delivery_typed(session_id)
             .await
-            .map_err(rpc_to_schedule)?;
+            .map_err(ScheduledSessionUnready::into_error)
+    }
+
+    /// The one body of [`Self::ready_session_for_scheduled_delivery`], with
+    /// the hosting claim's refusal of a session another runtime owner serves
+    /// kept typed for the wake's answer.
+    async fn ready_session_for_scheduled_delivery_typed(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+    ) -> Result<(), ScheduledSessionUnready> {
+        self.ensure_runtime_executor_typed(session_id)
+            .await
+            .map_err(ScheduledSessionUnready::from_executor)?;
 
         let comms_rt = self.service.comms_runtime(session_id).await;
         #[cfg(feature = "comms")]
@@ -375,6 +463,50 @@ impl SessionRuntime {
                 .await
                 .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
         }
+        Ok(())
+    }
+
+    /// The same session delivery as [`Self::deliver_scheduled_prompt`], for
+    /// a wake no occurrence fired: the session is readied as for a scheduled
+    /// prompt and the prompt is admitted under the wake's own key. A wake
+    /// delivered again under that key finds the first admission and admits
+    /// nothing.
+    ///
+    /// A session another runtime owner serves is answered as one this host
+    /// does not deliver the wake to, from the hosting claim's typed refusal:
+    /// that owner's host delivers the wake, and no later pass of this host
+    /// mends it. Every other refusal of the readying is answered as the
+    /// error it is, so the wake stays owed and is asked again; a stored
+    /// session whose durable run is withheld from resume is among them.
+    async fn deliver_wake_prompt(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+        identity: &ScheduleDeliveryIdentity,
+        dispatch: ScheduledPromptDispatch,
+    ) -> Result<WakePromptDelivery, ScheduleDomainError> {
+        if let Err(unready) = self
+            .ready_session_for_scheduled_delivery_typed(session_id)
+            .await
+        {
+            return unready.into_wake_answer(session_id);
+        }
+        admit_wake_prompt(identity, dispatch, |input| {
+            self.runtime_adapter
+                .accept_input_with_completion(session_id, input)
+        })
+        .await
+        .map(WakePromptDelivery::admitted)
+    }
+
+    async fn deliver_scheduled_prompt(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+        occurrence: &Occurrence,
+        identity: &ScheduleDeliveryIdentity,
+        dispatch: ScheduledPromptDispatch,
+    ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+        self.ready_session_for_scheduled_delivery(session_id)
+            .await?;
 
         let turn_metadata = Some(
             meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata {
@@ -458,29 +590,8 @@ impl SessionRuntime {
         identity: &ScheduleDeliveryIdentity,
         dispatch: ScheduledEventDispatch,
     ) -> Result<DeliveryDispatch, ScheduleDomainError> {
-        self.ensure_runtime_executor(session_id)
-            .await
-            .map_err(rpc_to_schedule)?;
-
-        let comms_rt = self.service.comms_runtime(session_id).await;
-        #[cfg(feature = "comms")]
-        let peer_ingress_enabled = {
-            let keep_alive = self
-                .staged_or_persisted_keep_alive(session_id)
-                .await
-                .map_err(rpc_to_schedule)?;
-            self.preserve_existing_peer_ingress(session_id, keep_alive)
-                .await
-                .map_err(rpc_to_schedule)?
-        };
-        #[cfg(not(feature = "comms"))]
-        let peer_ingress_enabled = false;
-        if comms_rt.is_some() || peer_ingress_enabled {
-            self.runtime_adapter
-                .update_peer_ingress_context(session_id, peer_ingress_enabled, comms_rt)
-                .await
-                .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
-        }
+        self.ready_session_for_scheduled_delivery(session_id)
+            .await?;
 
         let input = meerkat_runtime::Input::ExternalEvent(meerkat_runtime::ExternalEventInput {
             objective_id: None,
@@ -514,6 +625,8 @@ impl SessionRuntime {
             handling_mode: meerkat_core::types::HandlingMode::Queue,
             render_metadata: dispatch.render_metadata,
         });
+        // The wake's typed facts, as a scheduled prompt's turn gets them.
+        let turn_context = meerkat::surface::scheduled_turn_context(occurrence)?;
 
         accept_schedule_runtime_input_with_reconciliation(
             self.runtime_adapter.as_ref(),
@@ -524,7 +637,11 @@ impl SessionRuntime {
             dispatch.materialized_session_id,
             |input| {
                 self.runtime_adapter
-                    .accept_input_with_completion(session_id, input)
+                    .accept_queued_external_event_with_turn_context(
+                        session_id,
+                        input,
+                        turn_context.clone(),
+                    )
             },
         )
         .await
@@ -541,6 +658,63 @@ impl SessionRuntime {
 
 fn rpc_to_schedule(error: crate::protocol::RpcError) -> ScheduleDomainError {
     ScheduleDomainError::Internal(error.message)
+}
+
+/// Why a session is not ready for a delivery of the schedule host.
+enum ScheduledSessionUnready {
+    /// Another runtime owner serves the session: the hosting claim's typed
+    /// refusal, kept as the session error it is.
+    ServedElsewhere(Box<meerkat_core::service::SessionError>),
+    /// Readying it failed in another way.
+    Failed(ScheduleDomainError),
+}
+
+impl From<ScheduleDomainError> for ScheduledSessionUnready {
+    fn from(error: ScheduleDomainError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl ScheduledSessionUnready {
+    /// A refusal of the executor's readying, by the typed class of the
+    /// session error where it is one, never by an error's text.
+    fn from_executor(unready: super::RuntimeExecutorUnready) -> Self {
+        match unready {
+            super::RuntimeExecutorUnready::ColdAttach(error)
+                if matches!(
+                    error.primary_error(),
+                    meerkat_core::service::SessionError::ServedElsewhere { .. }
+                ) =>
+            {
+                Self::ServedElsewhere(error)
+            }
+            other => Self::Failed(rpc_to_schedule(other.into_rpc())),
+        }
+    }
+
+    /// What a delivery of a fired occurrence is answered: the error the
+    /// readying's RPC answer carries, as before.
+    fn into_error(self) -> ScheduleDomainError {
+        match self {
+            Self::ServedElsewhere(error) => rpc_to_schedule(super::session_error_to_rpc(*error)),
+            Self::Failed(error) => error,
+        }
+    }
+
+    /// What a wake no occurrence fired is answered: a session another
+    /// runtime owner serves as one this host does not deliver the wake to,
+    /// any other refusal as the error it is.
+    fn into_wake_answer(
+        self,
+        session_id: &SessionId,
+    ) -> Result<WakePromptDelivery, ScheduleDomainError> {
+        match self {
+            Self::ServedElsewhere(_) => Ok(WakePromptDelivery::never_delivered_here(format!(
+                "session {session_id} is served by another runtime owner on this realm: this host makes no second live copy of it for a wake"
+            ))),
+            Self::Failed(error) => Err(error),
+        }
+    }
 }
 
 /// What a scheduled mob target hears while the RPC host has no mob state.
@@ -624,6 +798,34 @@ impl SurfaceScheduleMobHost for RpcScheduleMobHost {
             .await
     }
 
+    /// A wake outside a fired occurrence goes to the current mob host: it
+    /// owns the member's lane, and the trait's default would own no
+    /// identity.
+    async fn deliver_identity_wake(
+        &self,
+        schedule_id: &meerkat::ScheduleId,
+        identity: &ScheduleDeliveryIdentity,
+        binding: &IdentityTargetBinding,
+    ) -> Result<Option<meerkat::surface::IdentityWakeDelivery>, ScheduleDomainError> {
+        let host = self.current()?;
+        host.deliver_identity_wake(schedule_id, identity, binding)
+            .await
+    }
+
+    /// The wake goes to the current mob host with the occurrence: a host
+    /// that carries a member's wake is handed it here, where the trait's
+    /// default would make this wrapper's own released deliveries.
+    async fn deliver_owned_occurrence_with_wake(
+        &self,
+        occurrence: &Occurrence,
+        identity: &ScheduleDeliveryIdentity,
+        wake: &meerkat::surface::ScheduledWake<'_>,
+    ) -> Result<Option<DeliveryDispatch>, ScheduleDomainError> {
+        let host = self.current()?;
+        host.deliver_owned_occurrence_with_wake(occurrence, identity, wake)
+            .await
+    }
+
     /// A redelivery is the current mob host's to decide: its existing-only
     /// answer reads the mob's durable external-delivery record, where the
     /// trait default answers an unproven late one not admitted unread. A
@@ -651,6 +853,39 @@ impl SurfaceScheduleMobHost for RpcScheduleMobHost {
         let host = self.current().map_err(redelivery_mob_host_unavailable)?;
         host.deliver_existing_identity_target(occurrence, identity, binding, existing)
             .await
+    }
+
+    /// Whether a member's mob is held is the current mob host's to state.
+    /// A gone runtime cannot say.
+    async fn identity_holding(
+        &self,
+        binding: &IdentityTargetBinding,
+    ) -> meerkat::surface::MobIdentityHolding {
+        match self.current() {
+            Ok(host) => host.identity_holding(binding).await,
+            Err(_) => meerkat::surface::MobIdentityHolding::CannotSay,
+        }
+    }
+
+    /// Which member of a mob a name names is the current mob state's to
+    /// say. A live runtime that holds no mob state now (the state is being
+    /// composed, or the runtime is shutting down) cannot read any mob's
+    /// membership now, and that is no statement about the name: the answer
+    /// of a host that has no mobs, that no member is named, would let a
+    /// wake end that a member is still owed. A gone runtime cannot say.
+    async fn member_named(&self, mob_id: &str, name: &str) -> meerkat::surface::MobMemberNamed {
+        use meerkat::surface::MobMemberNamed;
+        let Some(runtime) = self.runtime.upgrade() else {
+            return MobMemberNamed::CannotSay;
+        };
+        match runtime.mob_state() {
+            Some(state) => {
+                MobMcpScheduleHost::new(state)
+                    .member_named(mob_id, name)
+                    .await
+            }
+            None => MobMemberNamed::NotNow,
+        }
     }
 }
 
@@ -870,6 +1105,472 @@ mod tests {
             .expect("the first attempt's terminal");
     }
 
+    /// A session host for the wake row: the mob host delivers its
+    /// occurrence, so nothing reaches this one.
+    #[cfg(feature = "mob")]
+    struct NoSessionDeliveries;
+
+    #[cfg(feature = "mob")]
+    #[async_trait::async_trait]
+    impl meerkat::surface::SurfaceScheduleSessionHost for NoSessionDeliveries {
+        async fn probe_session_target(
+            &self,
+            _binding: &meerkat::SessionTargetBinding,
+        ) -> Result<meerkat::TargetProbeOutcome, meerkat::ScheduleDomainError> {
+            Ok(meerkat::TargetProbeOutcome::Ready)
+        }
+
+        async fn materialize_session(
+            &self,
+            _occurrence: &meerkat::Occurrence,
+            _create: &meerkat::SessionMaterializationSpec,
+        ) -> Result<meerkat_core::types::SessionId, meerkat::ScheduleDomainError> {
+            Err(meerkat::ScheduleDomainError::Internal(
+                "the wake row materializes no session".to_string(),
+            ))
+        }
+
+        async fn deliver_prompt(
+            &self,
+            _session_id: &meerkat_core::types::SessionId,
+            _occurrence: &meerkat::Occurrence,
+            _identity: &meerkat::ScheduleDeliveryIdentity,
+            _dispatch: meerkat::surface::ScheduledPromptDispatch,
+        ) -> Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError> {
+            Err(meerkat::ScheduleDomainError::Internal(
+                "the wake row delivers to no session".to_string(),
+            ))
+        }
+
+        async fn deliver_event(
+            &self,
+            _session_id: &meerkat_core::types::SessionId,
+            _occurrence: &meerkat::Occurrence,
+            _identity: &meerkat::ScheduleDeliveryIdentity,
+            _dispatch: meerkat::surface::ScheduledEventDispatch,
+        ) -> Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError> {
+            Err(meerkat::ScheduleDomainError::Internal(
+                "the wake row delivers to no session".to_string(),
+            ))
+        }
+    }
+
+    /// The wake reader of the wake row: it answers one text for every work
+    /// item and records as which session it was asked.
+    #[cfg(feature = "mob")]
+    struct RecordingWakeReader {
+        asked_as: Arc<std::sync::Mutex<Vec<meerkat_core::types::SessionId>>>,
+    }
+
+    #[cfg(feature = "mob")]
+    #[async_trait::async_trait]
+    impl meerkat::ScheduleWakeReader for RecordingWakeReader {
+        async fn read_work_item(
+            &self,
+            target: &meerkat_core::types::SessionId,
+            _id: &str,
+        ) -> meerkat::ScheduleWakeRead {
+            self.asked_as
+                .lock()
+                .expect("asked lock")
+                .push(target.clone());
+            meerkat::ScheduleWakeRead::Current {
+                text: "status: as the member reads it".to_string(),
+            }
+        }
+    }
+
+    /// Seat member `deploy-monitor` in a new mob `ops-wake` of an in-memory
+    /// mob state, create a schedule that sends to it and reads a work item
+    /// at its wake, and deliver the schedule's first occurrence through an
+    /// adapter over `mob_host`. Answers the member's session and the
+    /// sessions the wake's reader was asked as.
+    #[cfg(feature = "mob")]
+    async fn deliver_a_members_wake_through(
+        mob_state: &Arc<meerkat_mob_mcp::MobMcpState>,
+        mob_host: Arc<dyn SurfaceScheduleMobHost>,
+    ) -> (
+        meerkat_core::types::SessionId,
+        Vec<meerkat_core::types::SessionId>,
+    ) {
+        let member = meerkat_mob::AgentIdentity::from("deploy-monitor");
+        let mob_id = meerkat_mob::MobId::from("ops-wake");
+        mob_state
+            .mob_spawn(
+                &mob_id,
+                meerkat_mob::ProfileName::from("worker"),
+                member.clone(),
+                Some(meerkat_mob::MobRuntimeMode::TurnDriven),
+                None,
+                None,
+            )
+            .await
+            .expect("the member is seated");
+        let member_session = mob_state
+            .mob_resolve_bridge_session_id(&mob_id, &member)
+            .await
+            .expect("the member's session is read")
+            .expect("the member has a session");
+        let store =
+            Arc::new(meerkat::MemoryScheduleStore::new()) as Arc<dyn meerkat::ScheduleStore>;
+        let service = meerkat::ScheduleService::new(store);
+        let asked_as = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let adapter = meerkat::surface::SharedScheduleTargetAdapter::new(
+            service.clone(),
+            Arc::new(NoSessionDeliveries),
+            mob_host,
+        )
+        .with_wake_reader(Arc::new(RecordingWakeReader {
+            asked_as: Arc::clone(&asked_as),
+        }));
+        let schedule = service
+            .create_with_options(
+                meerkat::CreateScheduleRequest {
+                    name: Some("member-wake".to_string()),
+                    description: None,
+                    trigger: meerkat::TriggerSpec::Interval(meerkat::IntervalTriggerSpec {
+                        start_at_utc: chrono::Utc::now(),
+                        every_seconds: 60,
+                        end_at_utc: None,
+                    }),
+                    target: meerkat::TargetBinding::Mob(Box::new(
+                        meerkat::MobTargetBinding::Member {
+                            mob_id: "ops-wake".to_string(),
+                            member_id: "deploy-monitor".to_string(),
+                            action: meerkat::ScheduledMobAction::Send {
+                                content: "Check deploy state.".to_string().into(),
+                                render_metadata: None,
+                            },
+                        },
+                    )),
+                    misfire_policy: meerkat::MisfirePolicy::Skip,
+                    overlap_policy: meerkat::OverlapPolicy::AllowConcurrent,
+                    missing_target_policy: meerkat::MissingTargetPolicy::Skip,
+                    labels: Default::default(),
+                    planning_horizon_days: Some(1),
+                    planning_horizon_occurrences: Some(1),
+                },
+                &meerkat::ScheduleDefinitionOptions::default()
+                    .with_read_at_wake(vec![meerkat::ScheduleWakeReference::work_item("item-1")]),
+            )
+            .await
+            .expect("schedule create");
+        let occurrence = service
+            .list_occurrences(&schedule.schedule_id)
+            .await
+            .expect("list occurrences")
+            .into_iter()
+            .next()
+            .expect("the create planned an occurrence");
+        let identity = meerkat::ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+        let dispatch =
+            meerkat::ScheduleTargetDelivery::deliver_occurrence(&adapter, &occurrence, &identity)
+                .await
+                .expect("delivery dispatch");
+        let terminal = dispatch.completion.await.expect("delivery completion");
+        assert_eq!(
+            terminal.phase,
+            meerkat::OccurrencePhase::Completed,
+            "the member takes the wake: {terminal:?}"
+        );
+        let asked = asked_as.lock().expect("asked lock").clone();
+        (member_session, asked)
+    }
+
+    /// The RPC host's mob host hands a scheduled wake on to the mob host it
+    /// wraps: a member's wake is composed for that member, so the
+    /// schedule's work item is read once, as the member's current session.
+    /// The trait's default the wrapper fell back to made the wrapper's own
+    /// released delivery, and nothing was read for the wake.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn a_members_scheduled_wake_reaches_the_mob_host_through_the_rpc_mob_host() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_, bundle) = meerkat::open_realm_persistence_in(
+            temp.path(),
+            "schedule-member-wake",
+            Some(meerkat_store::RealmBackend::Sqlite),
+            None,
+        )
+        .await
+        .expect("realm persistence");
+        let config_store: Arc<dyn meerkat_core::ConfigStore> =
+            Arc::new(meerkat_core::MemoryConfigStore::new(
+                meerkat_core::Config::default(),
+                meerkat_models::canonical(),
+            ));
+        let runtime = Arc::new(
+            SessionRuntime::new_with_config_store(
+                meerkat::AgentFactory::new(temp.path().join("sessions")),
+                meerkat_core::Config::default(),
+                config_store,
+                1,
+                bundle,
+                crate::router::NotificationSink::noop(),
+            )
+            .expect("compose the RPC session runtime"),
+        );
+        let mob_state = meerkat_mob_mcp::MobMcpState::new_in_memory();
+        let definition: meerkat_mob::MobDefinition = serde_json::from_value(serde_json::json!({
+            "id": "ops-wake",
+            "profiles": {
+                "worker": {
+                    "model": "gpt-5.4",
+                    "external_addressable": true,
+                    "tools": { "comms": true }
+                }
+            }
+        }))
+        .expect("test mob definition should decode");
+        mob_state
+            .mob_create_definition(definition)
+            .await
+            .expect("the mob is created");
+        runtime.set_mob_state(Arc::clone(&mob_state));
+
+        let (member_session, asked_as) =
+            deliver_a_members_wake_through(&mob_state, rpc_schedule_mob_host(&runtime)).await;
+
+        assert_eq!(
+            asked_as,
+            vec![member_session],
+            "the wake reached the mob host: its item is read once, as the member"
+        );
+    }
+
+    /// A session host that keeps the request-only context of each
+    /// scheduled prompt it is handed and lets the host it wraps do
+    /// everything else, the delivery included.
+    struct KeepingWakeContexts<H> {
+        host: H,
+        contexts: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    }
+
+    #[async_trait]
+    impl<H: SurfaceScheduleSessionHost> SurfaceScheduleSessionHost for KeepingWakeContexts<H> {
+        async fn probe_session_target(
+            &self,
+            binding: &SessionTargetBinding,
+        ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
+            self.host.probe_session_target(binding).await
+        }
+
+        async fn probe_identity_target(
+            &self,
+            binding: &IdentityTargetBinding,
+        ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
+            self.host.probe_identity_target(binding).await
+        }
+
+        async fn resolve_identity_target(
+            &self,
+            binding: &IdentityTargetBinding,
+        ) -> Result<Option<SessionId>, ScheduleDomainError> {
+            self.host.resolve_identity_target(binding).await
+        }
+
+        async fn recover_session_target_identity(
+            &self,
+            binding: &SessionTargetBinding,
+        ) -> Result<Option<IdentityTargetBinding>, ScheduleDomainError> {
+            self.host.recover_session_target_identity(binding).await
+        }
+
+        async fn materialize_session(
+            &self,
+            occurrence: &Occurrence,
+            create: &SessionMaterializationSpec,
+        ) -> Result<SessionId, ScheduleDomainError> {
+            self.host.materialize_session(occurrence, create).await
+        }
+
+        fn decides_existing_admission(&self) -> bool {
+            self.host.decides_existing_admission()
+        }
+
+        async fn deliver_prompt(
+            &self,
+            session_id: &SessionId,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            dispatch: ScheduledPromptDispatch,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            self.contexts.lock().expect("contexts lock").push(
+                dispatch
+                    .transient_turn_context
+                    .as_ref()
+                    .map(|context| context.as_str().to_string()),
+            );
+            self.host
+                .deliver_prompt(session_id, occurrence, identity, dispatch)
+                .await
+        }
+
+        async fn deliver_event(
+            &self,
+            session_id: &SessionId,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            dispatch: ScheduledEventDispatch,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            self.host
+                .deliver_event(session_id, occurrence, identity, dispatch)
+                .await
+        }
+
+        async fn deliver_wake_prompt(
+            &self,
+            session_id: &SessionId,
+            identity: &ScheduleDeliveryIdentity,
+            dispatch: ScheduledPromptDispatch,
+        ) -> Result<meerkat::surface::WakePromptDelivery, ScheduleDomainError> {
+            self.host
+                .deliver_wake_prompt(session_id, identity, dispatch)
+                .await
+        }
+
+        async fn make_wake_target_live(
+            &self,
+            session_id: &SessionId,
+        ) -> Result<(), ScheduleDomainError> {
+            self.host.make_wake_target_live(session_id).await
+        }
+    }
+
+    /// The RPC runtime's schedule host reads the work item a wake refers to
+    /// as the wake's target: a session that is live in the runtime is
+    /// handed the item as its own `workgraph_get` answers it, through the
+    /// adapter the runtime composes and the runtime's own session host.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_rpc_host_hands_a_live_session_the_work_item_its_wake_refers_to() {
+        use meerkat::ScheduleTargetDelivery as _;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_, bundle) = meerkat::open_realm_persistence_in(
+            temp.path(),
+            "schedule-wake-read",
+            Some(meerkat_store::RealmBackend::Sqlite),
+            None,
+        )
+        .await
+        .expect("realm persistence");
+        let config_store: Arc<dyn meerkat_core::ConfigStore> =
+            Arc::new(meerkat_core::MemoryConfigStore::new(
+                meerkat_core::Config::default(),
+                meerkat_models::canonical(),
+            ));
+        let runtime = Arc::new(
+            SessionRuntime::new_with_config_store(
+                meerkat::AgentFactory::new(temp.path().join("sessions")).workgraph(true),
+                meerkat_core::Config::default(),
+                config_store,
+                4,
+                bundle,
+                crate::router::NotificationSink::noop(),
+            )
+            .expect("compose the RPC session runtime"),
+        );
+        runtime.set_realm_context(
+            Some(meerkat_core::connection::RealmId::parse("schedule-wake-read").expect("realm id")),
+            None,
+            Some("sqlite".to_string()),
+        );
+        runtime.set_default_llm_client(Some(Arc::new(meerkat_client::TestClient::default())));
+        let session_id = runtime
+            .create_or_resume_session_without_turn(
+                AgentBuildConfig::new("gpt-5.4"),
+                None,
+                None,
+                Default::default(),
+            )
+            .await
+            .expect("an idle session is materialized live");
+        let workgraph = runtime
+            .workgraph_service()
+            .expect("the runtime's WorkGraph");
+        let created = meerkat::handle_unscoped_workgraph_tools_call(
+            &workgraph,
+            "workgraph_create",
+            &serde_json::json!({ "title": "the item a wake refers to" }),
+        )
+        .await
+        .expect("the item is created");
+        let id = created["item"]["id"].as_str().expect("the item's id");
+        let own_read = meerkat::handle_unscoped_workgraph_tools_call(
+            &workgraph,
+            "workgraph_get",
+            &serde_json::json!({ "id": id }),
+        )
+        .await
+        .expect("the item is read")
+        .to_string();
+
+        let schedule_service = runtime.schedule_service();
+        let schedule = schedule_service
+            .create_with_options(
+                meerkat::CreateScheduleRequest {
+                    name: Some("rpc-wake-reads-the-item".to_string()),
+                    description: None,
+                    trigger: meerkat::TriggerSpec::Interval(meerkat::IntervalTriggerSpec {
+                        start_at_utc: chrono::Utc::now(),
+                        every_seconds: 60,
+                        end_at_utc: None,
+                    }),
+                    target: meerkat::TargetBinding::session(SessionTargetBinding::ExactSession {
+                        session_id: session_id.clone(),
+                        action: meerkat::ScheduledSessionAction::Prompt {
+                            prompt: meerkat_core::ContentInput::Text(
+                                "look at the item".to_string(),
+                            ),
+                            system_prompt: None,
+                            render_metadata: None,
+                            skill_refs: Vec::new(),
+                            additional_instructions: Vec::new(),
+                        },
+                    }),
+                    misfire_policy: meerkat::MisfirePolicy::Skip,
+                    overlap_policy: meerkat::OverlapPolicy::AllowConcurrent,
+                    missing_target_policy: meerkat::MissingTargetPolicy::Skip,
+                    labels: Default::default(),
+                    planning_horizon_days: Some(1),
+                    planning_horizon_occurrences: Some(1),
+                },
+                &meerkat::ScheduleDefinitionOptions::default()
+                    .with_read_at_wake(vec![meerkat::ScheduleWakeReference::work_item(id)]),
+            )
+            .await
+            .expect("schedule create");
+        let occurrence = schedule_service
+            .list_occurrences(&schedule.schedule_id)
+            .await
+            .expect("list occurrences")
+            .into_iter()
+            .next()
+            .expect("the create planned an occurrence");
+
+        let contexts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let adapter = runtime.schedule_target_adapter(Arc::new(KeepingWakeContexts {
+            host: RpcScheduleTargetAdapter::new(&runtime),
+            contexts: Arc::clone(&contexts),
+        }));
+        let identity = ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+        let dispatch = adapter
+            .deliver_occurrence(&occurrence, &identity)
+            .await
+            .expect("the wake is delivered to the live session");
+        dispatch.completion.await.expect("delivery completion");
+        let context = contexts.lock().expect("contexts lock")[0]
+            .clone()
+            .expect("a fired occurrence carries the host's context for the turn");
+        assert!(
+            context.contains(r#""outcome":"current""#),
+            "the item was read for the live session: {context}"
+        );
+        assert!(
+            context.ends_with(&own_read),
+            "the turn is handed the item as the session's own read answers it: {context}"
+        );
+    }
+
     /// The RPC host's mob host forwards a redelivery to the mob host it
     /// wraps, so a late one reads the mob's durable external-delivery
     /// record: a mob target and a mob member's identity whose first attempt
@@ -1012,6 +1713,194 @@ mod tests {
         );
 
         runtime.try_shutdown().await.expect("shutdown");
+    }
+
+    /// The RPC host's mob host passes the question whether it holds a
+    /// member's mob on to the mob host it wraps: a mob of its mob state is
+    /// held, and a mob that state never held is not held here. Without a
+    /// mob state it cannot say, as the trait's default answers.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn the_rpc_mob_host_passes_on_whether_a_members_mob_is_held() {
+        use meerkat::surface::MobIdentityHolding;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_, bundle) = meerkat::open_realm_persistence_in(
+            temp.path(),
+            "schedule-mob-holding",
+            Some(meerkat_store::RealmBackend::Sqlite),
+            None,
+        )
+        .await
+        .expect("realm persistence");
+        let config_store: Arc<dyn meerkat_core::ConfigStore> =
+            Arc::new(meerkat_core::MemoryConfigStore::new(
+                meerkat_core::Config::default(),
+                meerkat_models::canonical(),
+            ));
+        let runtime = Arc::new(
+            SessionRuntime::new_with_config_store(
+                meerkat::AgentFactory::new(temp.path().join("sessions")),
+                meerkat_core::Config::default(),
+                config_store,
+                1,
+                bundle,
+                crate::router::NotificationSink::noop(),
+            )
+            .expect("compose the RPC session runtime"),
+        );
+        let host = rpc_schedule_mob_host(&runtime);
+        let member_of = |mob_id: &str| {
+            IdentityTargetBinding::resumable(
+                meerkat::surface::mob_member_schedule_identity(&meerkat_core::MobMemberBinding {
+                    mob_id: mob_id.to_string(),
+                    role: "worker".to_string(),
+                    member: "deploy-monitor".to_string(),
+                }),
+                meerkat::ScheduledSessionAction::Prompt {
+                    prompt: "Your wait ended.".to_string().into(),
+                    system_prompt: None,
+                    render_metadata: None,
+                    skill_refs: Vec::new(),
+                    additional_instructions: Vec::new(),
+                },
+            )
+        };
+        assert_eq!(
+            host.identity_holding(&member_of("ops")).await,
+            MobIdentityHolding::CannotSay,
+            "a runtime with no mob state cannot say"
+        );
+
+        let mob_state = meerkat_mob_mcp::MobMcpState::new_in_memory();
+        let definition: meerkat_mob::MobDefinition = serde_json::from_value(serde_json::json!({
+            "id": "ops",
+            "profiles": {
+                "worker": {
+                    "model": "gpt-5.4",
+                    "external_addressable": true,
+                    "tools": { "comms": true }
+                }
+            }
+        }))
+        .expect("test mob definition should decode");
+        mob_state
+            .mob_create_definition(definition)
+            .await
+            .expect("the mob the runtime's mob state holds");
+        runtime.set_mob_state(Arc::clone(&mob_state));
+        assert_eq!(
+            host.identity_holding(&member_of("ops")).await,
+            MobIdentityHolding::HeldHere,
+            "the mob state's answer for a mob it holds is passed on"
+        );
+        assert_eq!(
+            host.identity_holding(&member_of("never-made")).await,
+            MobIdentityHolding::NotHeldHere,
+            "and so is its answer for a mob it never held"
+        );
+
+        runtime.try_shutdown().await.expect("shutdown");
+    }
+
+    /// The RPC host's mob host passes the question which member of a mob a
+    /// name names on to the mob host it wraps, so a holder named by its name
+    /// is woken on this host: a member of a mob of its mob state is named by
+    /// its name, and a name that mob holds nothing for names no member.
+    /// Without a mob state (the runtime is not composed yet, or is shutting
+    /// down) no mob's membership can be read now: the wrapper answers that,
+    /// and not that no member is named, which would let a wake end that a
+    /// member is still owed. A runtime that is gone states no fact.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn the_rpc_mob_host_passes_on_which_member_a_name_names() {
+        use meerkat::surface::MobMemberNamed;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_, bundle) = meerkat::open_realm_persistence_in(
+            temp.path(),
+            "schedule-mob-naming",
+            Some(meerkat_store::RealmBackend::Sqlite),
+            None,
+        )
+        .await
+        .expect("realm persistence");
+        let config_store: Arc<dyn meerkat_core::ConfigStore> =
+            Arc::new(meerkat_core::MemoryConfigStore::new(
+                meerkat_core::Config::default(),
+                meerkat_models::canonical(),
+            ));
+        let runtime = Arc::new(
+            SessionRuntime::new_with_config_store(
+                meerkat::AgentFactory::new(temp.path().join("sessions")),
+                meerkat_core::Config::default(),
+                config_store,
+                1,
+                bundle,
+                crate::router::NotificationSink::noop(),
+            )
+            .expect("compose the RPC session runtime"),
+        );
+        let host = rpc_schedule_mob_host(&runtime);
+        assert_eq!(
+            host.member_named("ops-naming", "deploy-monitor").await,
+            MobMemberNamed::NotNow,
+            "a runtime with no mob state cannot read a mob's members now"
+        );
+
+        let mob_state = meerkat_mob_mcp::MobMcpState::new_in_memory();
+        let definition: meerkat_mob::MobDefinition = serde_json::from_value(serde_json::json!({
+            "id": "ops-naming",
+            "profiles": {
+                "worker": {
+                    "model": "gpt-5.4",
+                    "external_addressable": true,
+                    "tools": { "comms": true }
+                }
+            }
+        }))
+        .expect("test mob definition should decode");
+        let mob_id = mob_state
+            .mob_create_definition(definition)
+            .await
+            .expect("the mob the runtime's mob state holds");
+        mob_state
+            .mob_spawn(
+                &mob_id,
+                meerkat_mob::ProfileName::from("worker"),
+                meerkat_mob::AgentIdentity::from("deploy-monitor"),
+                Some(meerkat_mob::MobRuntimeMode::TurnDriven),
+                None,
+                None,
+            )
+            .await
+            .expect("the member is seated");
+        runtime.set_mob_state(Arc::clone(&mob_state));
+        assert_eq!(
+            host.member_named("ops-naming", "deploy-monitor").await,
+            MobMemberNamed::Member {
+                member_id: "deploy-monitor".to_string()
+            },
+            "the mob state's answer for a member of a mob it holds is passed on"
+        );
+        assert_eq!(
+            host.member_named("ops-naming", "nobody-of-that-name").await,
+            MobMemberNamed::NoMember,
+            "and so is its answer for a name the mob holds nothing for"
+        );
+        assert_eq!(
+            host.member_named("never-made", "deploy-monitor").await,
+            MobMemberNamed::CannotSay,
+            "and for a mob it never held, which is not its to speak of"
+        );
+
+        runtime.try_shutdown().await.expect("shutdown");
+        drop(runtime);
+        assert_eq!(
+            host.member_named("ops-naming", "deploy-monitor").await,
+            MobMemberNamed::CannotSay,
+            "a runtime that is gone states no fact"
+        );
     }
 
     /// A scheduled fire into a session that another runtime over the same
@@ -1911,3 +2800,8 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[path = "schedule_host_wait_rows.rs"]
+mod wait_rows;

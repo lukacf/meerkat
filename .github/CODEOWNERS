@@ -1,12 +1,10 @@
-# The maintainer owns every path.
-* @lukacf
-
-# CI, release and dependency-update configuration, and the scripts and make
-# targets CI and the release run. The default above names the same owner;
-# these entries keep it on these paths if the default changes (the last
-# matching pattern wins). Whether a pull request needs a code owner's review
-# is a repository rule, not this file.
+# Governance paths. A pull request that changes one of these needs an
+# owner's review unless the builder identity (the GitHub App
+# `meerkat-builder`) merges it: the ruleset "Governance paths: owner review,
+# builder exempt" exempts that App and nobody else. The maintainer reviews
+# no pull requests. Every other path has no owner here. In all cases the
+# required check of the "Protect MAIN" ruleset has to pass.
+#
+# CI, release and dependency-update configuration.
 /.github/ @lukacf
 /renovate.json @lukacf
-/Makefile @lukacf
-/scripts/ @lukacf

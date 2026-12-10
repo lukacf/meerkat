@@ -13,6 +13,8 @@
 //! provider whose client reports a scripted route observation (the provider
 //! family's direct route unless a row scripts another), so binding selection,
 //! catalog validation and client construction are the factory's real path.
+//! One row uses a real provider runtime over scripted HTTP answers instead,
+//! and says so.
 //! That is why this lives under `factory`: the registry slot is private.
 
 use std::sync::{Arc, Mutex as StdMutex};
@@ -113,14 +115,48 @@ fn test_config() -> Config {
 /// What the fake provider layer observed, and the route its clients report.
 #[derive(Default)]
 struct Script {
+    diagnostics: StdMutex<meerkat_core::ReasoningEffortUnavailable>,
+    diagnostic_calls: std::sync::atomic::AtomicUsize,
     /// Every provider call: the provider that served it and its model.
     served: StdMutex<Vec<(Provider, String)>>,
     /// Scripted route observations, newest last; a provider with none
     /// reports its family's direct route.
     routes: StdMutex<Vec<(Provider, Option<ReasoningRouteObservation>)>>,
+    /// How often a client was asked to bring its level source up to date.
+    source_refreshes: std::sync::atomic::AtomicUsize,
+    /// The route a provider's clients report once they were asked to: what
+    /// their source states after a reload. Taken by the first reload.
+    reloads_to: StdMutex<Option<(Provider, Option<ReasoningRouteObservation>)>>,
 }
 
 impl Script {
+    fn enable_diagnostics(&self) {
+        let mut value = self.diagnostics.lock().unwrap();
+        value.cause = Some(meerkat_core::ReasoningEffortCause::from_name(
+            "fixture_unavailable",
+        ));
+        value.not_before = Some("2020-01-02T03:04:05Z".parse().unwrap());
+    }
+
+    fn diagnostic_calls(&self) -> usize {
+        self.diagnostic_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn source_refreshes(&self) -> usize {
+        self.source_refreshes
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The next reload of `provider`'s level source makes its clients
+    /// report `observation`.
+    fn reload_to(&self, provider: Provider, observation: Option<ReasoningRouteObservation>) {
+        *self
+            .reloads_to
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((provider, observation));
+    }
+
     fn served(&self) -> Vec<(Provider, String)> {
         self.served
             .lock()
@@ -163,6 +199,28 @@ struct RouteClient {
 
 #[async_trait]
 impl LlmClient for RouteClient {
+    fn on_reasoning_effort_unavailable(&self) -> meerkat_core::ReasoningEffortUnavailable {
+        self.script
+            .diagnostic_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.script.diagnostics.lock().unwrap().clone()
+    }
+
+    async fn refresh_reasoning_effort_source(&self) {
+        self.script
+            .source_refreshes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let reloaded = self
+            .script
+            .reloads_to
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some((provider, observation)) = reloaded {
+            self.script.set_route(provider, observation);
+        }
+    }
+
     fn reasoning_route(&self) -> Option<ReasoningRouteObservation> {
         self.script.route(self.provider)
     }
@@ -403,12 +461,14 @@ fn copilot_responses(account: AccountLevelStatement) -> ReasoningRouteObservatio
 #[tokio::test]
 async fn build_refuses_an_unsupported_level_typed() {
     let harness = Harness::new();
+    harness.script.enable_diagnostics();
     let refusal = expect_refused(
         harness
             .build(NARROW_MODEL, Provider::Anthropic, Some(EffortLevel::Max))
             .await,
     );
     assert_eq!(refusal_json(&refusal), narrow_model_refusal_document());
+    assert_eq!(harness.script.diagnostic_calls(), 0);
     assert_eq!(
         BuildAgentError::ReasoningEffortRefused(Box::new(refusal.clone())).to_string(),
         "reasoning effort 'max' is not supported by anthropic model 'claude-opus-4-5' on \
@@ -436,6 +496,7 @@ async fn build_refuses_an_unsupported_level_typed() {
 #[tokio::test]
 async fn a_build_without_a_level_is_not_judged() {
     let harness = Harness::new();
+    harness.script.enable_diagnostics();
     harness.script.set_route(Provider::Anthropic, None);
     let mut agent = harness
         .build(NARROW_MODEL, Provider::Anthropic, None)
@@ -446,6 +507,7 @@ async fn a_build_without_a_level_is_not_judged() {
         .await
         .expect("the turn runs");
     assert_eq!(result.text, ANSWER);
+    assert_eq!(harness.script.diagnostic_calls(), 0);
 }
 
 /// The session service's builder answers the refused build as the typed
@@ -508,6 +570,7 @@ async fn a_refused_build_is_the_typed_session_error() {
 #[tokio::test]
 async fn build_refuses_unknown_and_unavailable_support_typed() {
     let harness = Harness::new();
+    harness.script.enable_diagnostics();
 
     // An uncatalogued model on the direct route.
     let mut build = harness.build_config(
@@ -554,6 +617,8 @@ async fn build_refuses_unknown_and_unavailable_support_typed() {
         })
     );
 
+    assert_eq!(harness.script.diagnostic_calls(), 0);
+
     // An account route whose model list is not loaded: the transient reason.
     harness.script.set_route(
         Provider::OpenAI,
@@ -570,9 +635,11 @@ async fn build_refuses_unknown_and_unavailable_support_typed() {
             "requested": "high", "provider": "openai", "model": OPENAI_MODEL,
             "route": {"backend": "copilot", "api": "responses"},
             "reason": "supported_levels_unavailable", "supported": null, "facts": null,
+            "cause": "fixture_unavailable", "not_before": "2020-01-02T03:04:05Z",
         })
     );
     assert!(refusal.reason.is_transient());
+    assert_eq!(harness.script.diagnostic_calls(), 1);
 
     // An account entry that states no levels: unknown, although the model
     // has a catalog row that lists the level.
@@ -624,9 +691,81 @@ async fn build_refuses_unknown_and_unavailable_support_typed() {
         .await
         .unwrap_or_else(|error| panic!("a level the account's list states builds: {error}"));
 
+    assert_eq!(
+        harness.script.diagnostic_calls(),
+        1,
+        "other reasons and accepted levels do not call the hook"
+    );
     assert!(
         harness.script.served().is_empty(),
         "no refused or accepted build makes a provider request: {:?}",
+        harness.script.served()
+    );
+}
+
+/// A build that names a level is not refused at once for a level source
+/// that cannot be read now: the client it built is asked once to bring the
+/// source up to date, and the level is judged again on what it then states,
+/// as at a run's start. A source that stays unreadable refuses the build
+/// with what the client reports, after that one request; a source whose
+/// list loads builds, and nobody is asked why. No provider request is made
+/// either way.
+#[tokio::test]
+async fn a_build_reloads_an_unreadable_level_source_once_before_it_refuses() {
+    let harness = Harness::new();
+    harness.script.enable_diagnostics();
+    harness.script.set_route(
+        Provider::OpenAI,
+        Some(copilot_responses(AccountLevelStatement::ListUnavailable)),
+    );
+
+    // The source stays unreadable.
+    let refusal = expect_refused(
+        harness
+            .build(OPENAI_MODEL, Provider::OpenAI, Some(EffortLevel::High))
+            .await,
+    );
+    assert!(refusal.reason.is_transient());
+    assert_eq!(
+        harness.script.source_refreshes(),
+        1,
+        "the client is asked once to bring its level source up to date"
+    );
+    assert_eq!(
+        harness.script.diagnostic_calls(),
+        1,
+        "and once why, for the refusal that stands"
+    );
+
+    // The list loads on the reload.
+    harness.script.reload_to(
+        Provider::OpenAI,
+        Some(copilot_responses(AccountLevelStatement::Stated(vec![
+            EffortLevel::Low,
+            EffortLevel::Medium,
+            EffortLevel::High,
+        ]))),
+    );
+    harness
+        .build(OPENAI_MODEL, Provider::OpenAI, Some(EffortLevel::High))
+        .await
+        .unwrap_or_else(|error| panic!("the level is accepted on the reloaded list: {error}"));
+    assert_eq!(harness.script.source_refreshes(), 2);
+    assert_eq!(
+        harness.script.diagnostic_calls(),
+        1,
+        "nothing is refused, so nobody is asked why"
+    );
+
+    // A build whose level the route takes at once reloads nothing.
+    harness
+        .build(OPENAI_MODEL, Provider::OpenAI, Some(EffortLevel::High))
+        .await
+        .unwrap_or_else(|error| panic!("the list is loaded: {error}"));
+    assert_eq!(harness.script.source_refreshes(), 2);
+    assert!(
+        harness.script.served().is_empty(),
+        "no build makes a provider request: {:?}",
         harness.script.served()
     );
 }
@@ -1039,6 +1178,84 @@ mod live {
         assert_eq!(harness.durable_identity().await, report.new_identity);
     }
 
+    /// The selected admission judgment reports the actual client's diagnostics
+    /// once and leaves the live and durable identities intact. Publishing a
+    /// stated list makes the identical later reconfiguration acceptable.
+    #[tokio::test]
+    async fn unavailable_reconfigure_reports_selected_client_diagnostics_once() {
+        let harness = LiveHarness::new().await;
+        let before = harness.durable_identity().await;
+        harness.script.clear_served();
+        harness.script.enable_diagnostics();
+        harness.script.set_route(
+            Provider::OpenAI,
+            Some(copilot_responses(AccountLevelStatement::ListUnavailable)),
+        );
+        let request = || SessionLlmReconfigureRequest {
+            model: Some(OPENAI_MODEL.to_string()),
+            provider: Some(Provider::OpenAI.as_str().to_string()),
+            self_hosted_server_id: None,
+            provider_params: None,
+            auth_binding: Some(TurnMetadataOverride::Set(binding(OPENAI_BINDING))),
+            reasoning_effort: Some(TurnMetadataOverride::Set(EffortLevel::High)),
+        };
+        let error = harness
+            .adapter
+            .reconfigure_session_llm_identity(&harness.session_id, request())
+            .await
+            .expect_err("an unavailable list refuses the strict level");
+        let RuntimeDriverError::ReasoningEffortRefused(refusal) = &error else {
+            panic!("expected typed refusal, got {error:?}");
+        };
+        assert_eq!(
+            refusal.reason,
+            meerkat_core::ReasoningEffortRefusalReason::SupportedLevelsUnavailable
+        );
+        assert_eq!(
+            refusal
+                .cause
+                .as_ref()
+                .map(meerkat_core::ReasoningEffortCause::as_str),
+            Some("fixture_unavailable")
+        );
+        assert_eq!(
+            refusal.not_before,
+            Some("2020-01-02T03:04:05Z".parse().unwrap())
+        );
+        assert_eq!(harness.script.diagnostic_calls(), 1);
+        assert!(harness.script.served().is_empty());
+        assert_eq!(harness.durable_identity().await, before);
+        assert_eq!(
+            harness
+                .service
+                .live_session_llm_identity(&harness.session_id)
+                .await
+                .expect("live identity"),
+            before
+        );
+        harness.script.set_route(
+            Provider::OpenAI,
+            Some(copilot_responses(AccountLevelStatement::Stated(vec![
+                EffortLevel::High,
+            ]))),
+        );
+        let report = harness
+            .adapter
+            .reconfigure_session_llm_identity(&harness.session_id, request())
+            .await
+            .expect("the same requested identity is now accepted");
+        assert_eq!(report.previous_identity, before);
+        assert_eq!(report.new_identity.model, OPENAI_MODEL);
+        assert_eq!(report.new_identity.provider, Provider::OpenAI);
+        assert_eq!(harness.durable_identity().await, report.new_identity);
+        harness.run_turn("the accepted identity runs").await;
+        assert_eq!(
+            harness.script.diagnostic_calls(),
+            1,
+            "accepted build and run judgments do not invoke the hook"
+        );
+    }
+
     /// A hot swap that clears the level with the model change is not judged:
     /// the target carries no level.
     #[tokio::test]
@@ -1062,4 +1279,202 @@ mod live {
             None
         );
     }
+}
+/// A build on a GitHub Copilot device sign-in whose model listing answers
+/// 401 to the first token and to the one minted after it is the typed
+/// sign-in failure, through the factory's real path: the realm's binding,
+/// the stored sign-in, the Copilot runtime's own resolution and mint (over
+/// scripted HTTP answers), and the session service's builder. The caller
+/// receives the provider-auth failure of kind `user_reauth_required` as
+/// typed data, not a refused level, although the build names a strict
+/// reasoning effort level: the resolution runs before the level is judged.
+#[cfg(all(feature = "copilot", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn a_build_whose_listing_refuses_the_token_twice_is_the_typed_sign_in_failure() {
+    use meerkat_copilot::CopilotScriptedAnswer;
+    use meerkat_core::auth::{
+        PersistedAuthMode, PersistedTokens, ProviderAuthPersistence, TokenKey, TokenStore as _,
+    };
+    use meerkat_session::ephemeral::SessionAgentBuilder as _;
+
+    const COPILOT_BINDING: &str = "copilot_openai";
+    const COPILOT_ACCOUNT: &str = "github_copilot";
+
+    let token = |name: &str| CopilotScriptedAnswer {
+        status: 200,
+        body: json!({
+            "token": name,
+            "expires_at": chrono::Utc::now().timestamp() + 3600,
+            "refresh_in": 1800,
+            "endpoints": {"api": "https://copilot.example.test"}
+        }),
+    };
+    let unauthorized = || CopilotScriptedAnswer {
+        status: 401,
+        body: json!({"message": "expired"}),
+    };
+    let (runtime, requests) =
+        meerkat_copilot::CopilotRuntime::with_scripted_answers_for_tests(vec![
+            token("derived-one"),
+            unauthorized(),
+            token("derived-two"),
+            unauthorized(),
+        ]);
+
+    // The realm: one Copilot device sign-in route for the OpenAI family.
+    let mut section = RealmConfigSection::default();
+    section.backend.insert(
+        COPILOT_BINDING.to_string(),
+        BackendProfileConfig {
+            provider: Provider::OpenAI.as_str().to_string(),
+            backend_kind: OpenAiBackendKind::Copilot.as_str().to_string(),
+            base_url: None,
+            options: serde_json::Value::Null,
+            server: None,
+        },
+    );
+    section.auth.insert(
+        COPILOT_BINDING.to_string(),
+        meerkat_core::AuthProfileConfig {
+            provider: Provider::OpenAI.as_str().to_string(),
+            auth_method: "github_copilot_oauth".to_string(),
+            source: CredentialSourceSpec::ManagedStore,
+            constraints: Default::default(),
+            metadata_defaults: Default::default(),
+        },
+    );
+    section.binding.insert(
+        COPILOT_BINDING.to_string(),
+        ProviderBindingConfig {
+            backend_profile: COPILOT_BINDING.to_string(),
+            auth_profile: COPILOT_BINDING.to_string(),
+            credential_account: Some(
+                meerkat_core::CredentialAccountId::parse(COPILOT_ACCOUNT).expect("valid account"),
+            ),
+            default_model: None,
+            policy: Default::default(),
+            provider_default: true,
+        },
+    );
+    let mut config = Config::default();
+    config.realm.insert(REALM.to_string(), section);
+
+    // The stored device sign-in, published to the lease the build resolves
+    // under.
+    let identity =
+        meerkat_core::AuthCredentialIdentity::Account(meerkat_core::CredentialAccountRef {
+            realm: RealmId::parse(REALM).expect("valid realm"),
+            account: meerkat_core::CredentialAccountId::parse(COPILOT_ACCOUNT)
+                .expect("valid account"),
+        });
+    let machine = meerkat_runtime::MeerkatMachine::ephemeral();
+    let session = Session::new();
+    let bindings = machine
+        .prepare_bindings(session.id().clone())
+        .await
+        .expect("an ephemeral machine prepares session-owned bindings");
+    let auth_lease = bindings.auth_lease().clone();
+    let store = Arc::new(meerkat_providers::auth_store::EphemeralTokenStore::new());
+    let persistence = ProviderAuthPersistence::new(
+        store.clone(),
+        Arc::new(meerkat_providers::auth_store::InMemoryCoordinator::new()),
+    );
+    let tokens = PersistedTokens {
+        auth_mode: PersistedAuthMode::GithubCopilotOauth,
+        primary_secret: Some(format!("{}-{}-{}", "stub", "source", "token")),
+        refresh_token: None,
+        id_token: None,
+        expires_at: None,
+        last_refresh: Some(chrono::Utc::now()),
+        scopes: vec!["read:user".to_string()],
+        account_id: None,
+        metadata: serde_json::Value::Null,
+    };
+    let transition = meerkat_core::publish_token_lifecycle_acquired_for_identity(
+        &auth_lease,
+        &identity,
+        &tokens,
+    )
+    .expect("the sign-in is published to the lease");
+    let key = TokenKey::from_credential_identity(&identity);
+    let marked =
+        meerkat_core::mark_tokens_lifecycle_published_for_transition(&key, &tokens, &transition)
+            .expect("the stored sign-in carries its publication");
+    store
+        .save(&meerkat_core::AdmissionGuard::none(), &key, &marked)
+        .await
+        .expect("the sign-in is stored");
+    let phase = || {
+        auth_lease
+            .snapshot(&meerkat_core::handles::LeaseKey::from_credential_identity(
+                &identity,
+            ))
+            .phase
+    };
+
+    // The factory, with the real OpenAI provider runtime over the scripted
+    // Copilot runtime in its registry.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut factory = AgentFactory::new(temp.path().join("sessions"))
+        .with_provider_auth_persistence(persistence)
+        .builtins(false);
+    factory.provider_registry = Arc::new(ProviderRuntimeRegistry::empty().with_runtime(Arc::new(
+        meerkat_openai::OpenAiProviderRuntime::with_copilot(Arc::new(runtime)),
+    )));
+    let builder = crate::FactoryAgentBuilder::new(factory, config);
+    let request = meerkat_core::service::CreateSessionRequest {
+        injected_context: Vec::new(),
+        model: OPENAI_MODEL.to_string(),
+        prompt: meerkat_core::ContentInput::Text(String::new()),
+        system_prompt: crate::SystemPromptOverride::Inherit,
+        max_tokens: None,
+        event_tx: None,
+        initial_turn: meerkat_core::service::InitialTurnPolicy::Defer,
+        deferred_prompt_policy: meerkat_core::service::DeferredPromptPolicy::Discard,
+        build: Some(meerkat_core::service::SessionBuildOptions {
+            provider: Some(Provider::OpenAI),
+            realm_id: Some(RealmId::parse(REALM).expect("valid realm")),
+            auth_binding: Some(binding(COPILOT_BINDING)),
+            override_image_generation: ToolCategoryOverride::Disable,
+            provider_params: level(EffortLevel::High),
+            runtime_build_mode: meerkat_core::RuntimeBuildMode::SessionOwned(bindings.clone()),
+            ..Default::default()
+        }),
+        labels: None,
+    };
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let error = match builder.build_agent(&request, tx).await {
+        Ok(_) => panic!("a sign-in the listing refused twice must not build"),
+        Err(error) => error,
+    };
+
+    // The witnesses of the scene: the listing's two answers, not the row,
+    // marked the sign-in, in four requests (a mint and its listing, twice).
+    assert_eq!(requests.count(), 4);
+    assert_eq!(
+        phase(),
+        Some(meerkat_core::handles::AuthLeasePhase::ReauthRequired)
+    );
+
+    assert!(
+        !matches!(
+            &error,
+            meerkat_core::SessionError::Agent(
+                meerkat_core::error::AgentError::ReasoningEffortRefused(_)
+            )
+        ),
+        "a sign-in failure is not a refused reasoning effort level: {error:?}"
+    );
+    let data = error.structured_data().expect("structured auth failure");
+    assert_eq!(
+        data,
+        json!({
+            "cause": "provider_auth",
+            "kind": "user_reauth_required",
+            "provider": "openai",
+            "realm_id": REALM,
+            "binding_id": COPILOT_BINDING,
+            "agent_build_failure_cause": "LlmIdentityUnresolvable",
+        })
+    );
 }

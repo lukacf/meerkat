@@ -145,6 +145,24 @@ pub trait ToolSurfaceGate: Send + Sync {
         &self,
         surface: &PreparedToolSurface,
     ) -> Result<ToolSurfaceSelection, ToolSurfaceRefusal>;
+
+    /// The native tools this host keeps for the construction, asked once
+    /// before the construction is composed. `None` (the default): every tool
+    /// the construction's own configuration mounts, as without a gate.
+    /// `Some(names)`: a tool of one of the runtime's own families (source
+    /// kind builtin, shell, comms, memory, schedule, work graph or mob) is
+    /// composed only when the set names it; the others are absent from the
+    /// dispatcher, from its catalog and from the visible list, not hidden.
+    /// The set never leaves out a tool the host itself supplies (source kind
+    /// callback, registered bundle or MCP server), a tool without
+    /// provenance, or the runtime's own control tools for a deferred catalog
+    /// and for tool grants. The answer only narrows: a name the
+    /// configuration does not mount is ignored and never adds a tool. It is
+    /// a fact of the host (what its recorded surface holds), never a name an
+    /// agent supplied.
+    async fn mounted_native_tools(&self) -> Result<Option<crate::ToolNameSet>, ToolSurfaceRefusal> {
+        Ok(None)
+    }
 }
 
 /// One session registration's tool-surface gate, installed at most once by
@@ -246,6 +264,18 @@ impl ToolSurfaceGate for SlotBoundGate {
         }
         Ok(selection)
     }
+
+    async fn mounted_native_tools(&self) -> Result<Option<crate::ToolNameSet>, ToolSurfaceRefusal> {
+        let ended = || ToolSurfaceRefusal::new("the session registration has ended");
+        if self.slot.retired() {
+            return Err(ended());
+        }
+        let mounted = self.gate.mounted_native_tools().await?;
+        if self.slot.retired() {
+            return Err(ended());
+        }
+        Ok(mounted)
+    }
 }
 
 #[cfg(test)]
@@ -277,6 +307,57 @@ mod tests {
         clone.retire();
         assert!(slot.current().is_none(), "retired for every holder");
         assert!(slot.install(Arc::new(Refuses)).is_err(), "terminal");
+    }
+
+    /// Names the native tools its host keeps.
+    struct Keeps(&'static [&'static str]);
+
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    impl ToolSurfaceGate for Keeps {
+        async fn decide(
+            &self,
+            _surface: &PreparedToolSurface,
+        ) -> Result<ToolSurfaceSelection, ToolSurfaceRefusal> {
+            Err(ToolSurfaceRefusal::new("not asked"))
+        }
+
+        async fn mounted_native_tools(
+            &self,
+        ) -> Result<Option<crate::ToolNameSet>, ToolSurfaceRefusal> {
+            let mut names = crate::ToolNameSet::new();
+            for name in self.0 {
+                names.insert(*name);
+            }
+            Ok(Some(names))
+        }
+    }
+
+    /// A gate that says nothing about native tools names none: the
+    /// construction is composed as without a gate. A gate that names them is
+    /// heard through its registration's slot, and a slot whose registration
+    /// ended refuses the question as it refuses a decision.
+    #[tokio::test]
+    async fn a_gates_native_tools_are_none_by_default_and_reach_through_the_slot() {
+        assert_eq!(
+            Refuses.mounted_native_tools().await.unwrap(),
+            None,
+            "the default names no native tools"
+        );
+
+        let slot = ToolSurfaceGateSlot::default();
+        slot.install(Arc::new(Keeps(&["peers", "send_message"])))
+            .unwrap();
+        let exported = slot.current().unwrap();
+        let named = exported.mounted_native_tools().await.unwrap().unwrap();
+        assert!(named.contains("peers") && named.contains("send_message"));
+        assert!(!named.contains("reply_to_peer"));
+
+        slot.retire();
+        assert!(
+            exported.mounted_native_tools().await.is_err(),
+            "an ended registration names nothing"
+        );
     }
 
     /// Selects, but ends its registration while deciding.

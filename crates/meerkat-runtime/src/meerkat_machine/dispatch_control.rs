@@ -341,12 +341,15 @@ impl MeerkatMachine {
     /// The rest of a Destroy once its caller holds M: realize and commit it
     /// under M, then publish its terminal batches once M and the live
     /// lifecycle lease are released. Runs in the task the Destroy command
-    /// spawns, which owns them and the announcement, so a caller dropped
-    /// mid-await cannot interrupt it.
+    /// spawns, which owns them and the announcements, so a caller dropped
+    /// mid-await cannot interrupt it. `peer_end_answers` is owed at the
+    /// destroy's commit; the task runs its pass once this returns, whatever
+    /// it returns.
     async fn realize_and_publish_destroy(
         &self,
         destroy: MutationGuardedDestroy,
         runless_terminal: &mut super::RunlessTerminalAnnouncement,
+        peer_end_answers: &mut super::OwedPeerEndAnswerPass,
     ) -> Result<DestroyReport, RuntimeControlPlaneError> {
         let MutationGuardedDestroy {
             runtime_id,
@@ -447,6 +450,7 @@ impl MeerkatMachine {
         };
         let staged_dsl = Self::stage_dsl_transition_on_authority(
             &drv.shared_dsl_authority(),
+            &drv.quiescence_counter(),
             destroy_input,
             "Destroy",
         );
@@ -470,6 +474,7 @@ impl MeerkatMachine {
             &mut drv,
             prepared_destroy.lifecycle,
             runless_terminal,
+            peer_end_answers,
         ))
         .await
         {
@@ -1030,7 +1035,7 @@ impl MeerkatMachine {
 
                         let result = {
                             let mut drv = driver.lock().await;
-                            let displaced_input_id = resolved.displaced_queued_input_id().cloned();
+                            let displaced_input = resolved.displaced_queued_input();
                             let result = drv
                                 .accept_resolved_input_with_credential(
                                     input,
@@ -1041,7 +1046,7 @@ impl MeerkatMachine {
                                 .map_err(Self::control_plane_error_from_driver_error)?;
                             Self::wake_displaced_input_observers(
                                 &completions,
-                                displaced_input_id,
+                                displaced_input,
                                 &result,
                                 &mut runless_terminal,
                             )
@@ -1250,13 +1255,37 @@ impl MeerkatMachine {
                         )
                         .await?;
 
-                    self.apply_session_dsl_input(
-                        &session_id,
-                        crate::meerkat_machine::dsl::MeerkatMachineInput::Recycle,
-                        "Recycle",
-                    )
-                    .await
-                    .map_err(RuntimeControlPlaneError::Internal)?;
+                    if let Err(refusal) = self
+                        .apply_session_dsl_input(
+                            &session_id,
+                            crate::meerkat_machine::dsl::MeerkatMachineInput::Recycle,
+                            "Recycle",
+                        )
+                        .await
+                    {
+                        // The machine decides: it takes no recycle while it
+                        // holds a run marked resumable. This only words that
+                        // refusal, naming the run, so the caller can act on
+                        // it; the machine's own text follows. The run is
+                        // named only when the machine itself says the mark is
+                        // what it refuses for (it would take the recycle with
+                        // the run released); every other failure keeps its
+                        // own text.
+                        let marked_run = {
+                            let drv = driver.lock().await;
+                            Self::recycle_refused_for_marked_run(
+                                &drv.shared_dsl_authority(),
+                                &refusal,
+                            )
+                        };
+                        return Err(RuntimeControlPlaneError::Internal(match marked_run {
+                            Some(run_id) => format!(
+                                "recycle refused: run {run_id} is marked resumable; resume, \
+                                 release or settle it before a recycle ({refusal})"
+                            ),
+                            None => refusal,
+                        }));
+                    }
 
                     let (transferred, active_after_recycle) = {
                         let mut drv = driver.lock().await;
@@ -1525,10 +1554,11 @@ impl MeerkatMachine {
                         .await?;
                     // From here the destroy changes the session: it runs in
                     // one task that owns M, the live lifecycle lease, the
-                    // announcement and the handles it needs, spawned with no
+                    // announcements and the handles it needs, spawned with no
                     // await since M was taken, so a caller dropped mid-await
                     // only detaches it, and the destroy commits and
                     // publishes, or fails typed, as a whole.
+                    let destroyed_session_id = session_id.clone();
                     let destroy = MutationGuardedDestroy {
                         runtime_id,
                         session_id,
@@ -1539,9 +1569,27 @@ impl MeerkatMachine {
                     let machine = self.clone();
                     let destroy = crate::tokio::spawn(async move {
                         let mut runless_terminal = runless_terminal;
-                        machine
-                            .realize_and_publish_destroy(destroy, &mut runless_terminal)
-                            .await
+                        // Bound while the destroy holds M: the pass acts on
+                        // the registration this destroy ends.
+                        let mut peer_end_answers = machine
+                            .owed_peer_end_answer_pass(&destroyed_session_id)
+                            .await;
+                        let outcome = machine
+                            .realize_and_publish_destroy(
+                                destroy,
+                                &mut runless_terminal,
+                                &mut peer_end_answers,
+                            )
+                            .await;
+                        // M and the lease are released. The destroy ended
+                        // the session for the peer records the machine held
+                        // marked: what it made owed is sent now, by this
+                        // task and not by the destroy's caller, also when a
+                        // step after the destroy's commit failed. A destroy
+                        // whose commit did not land owes no pass.
+                        runless_terminal.release();
+                        peer_end_answers.release().await;
+                        outcome
                     });
                     let report = destroy.await.map_err(|error| {
                         RuntimeControlPlaneError::Internal(format!(
@@ -2863,14 +2911,15 @@ impl MeerkatMachine {
         };
         // The target is looked at once, here: one answer says whether a
         // client for it can be built now and whether it takes the level the
-        // session holds. A target that definitely refuses the level is
-        // evidence for generated authority, which denies the switch below. A
-        // target that can be built and whose levels cannot be read now is
-        // neither accepted nor refused: the switch is carried out on that
-        // evidence, as it was before the level was judged. A look that fails
-        // for any other reason decides nothing and holds the request, as
-        // before. A target that is already applied is not looked at: the
-        // switch has happened.
+        // session holds. A target that refuses the level, with a refusal
+        // that cannot pass by itself, is evidence for generated authority,
+        // which denies the switch below. A target that can be built and
+        // whose levels cannot be read now, with a refusal that may pass by
+        // itself, is neither accepted nor refused: the switch is carried out
+        // on that evidence, as it was before the level was judged. A look
+        // that fails for any other reason decides nothing and holds the
+        // request, as before. A target that is already applied is not looked
+        // at: the switch has happened.
         let evidence = if !target_already_applied && target_carries_transcript {
             match self
                 .inspect_switch_target(
@@ -2889,14 +2938,17 @@ impl MeerkatMachine {
                     inspected_identity: None,
                 },
                 // The host built the target's client and could not read the
-                // levels its route accepts. Holding the request here would
-                // stop the session's runtime for a condition that passes by
-                // itself, so the switch is carried out and the session goes
-                // on serving: each request is refused, typed and as
-                // retryable, by the check before every provider request,
-                // until the levels can be read.
+                // levels its route accepts, and the refusal says a later
+                // identical request may succeed. Holding the request here
+                // would stop the session's runtime for a condition that
+                // passes by itself, so the switch is carried out and the
+                // session goes on serving: each request is refused, typed
+                // and as retryable, by the check before every provider
+                // request, until the levels can be read. (A refusal that
+                // cannot pass by itself never arrives here: the look answers
+                // it as `Refused`.)
                 Err(RuntimeDriverError::ReasoningEffortRefused(refusal))
-                    if refusal.reason.is_transient() =>
+                    if refusal.is_retryable() =>
                 {
                     tracing::warn!(
                         session_id = %session_id,
@@ -3194,14 +3246,18 @@ impl MeerkatMachine {
     /// ([`SessionLlmReconfigureHost::inspect_target_session_llm_identity`])
     /// and turn its answer into the evidence the routing machine reads.
     ///
-    /// Only a typed refusal of the level that is not transient becomes
-    /// `Refused`: it is what a caller's own set of that level on that target
-    /// is refused with. It is evidence, not a decision: generated authority
-    /// denies the request, or matches no arm when the request must not be
-    /// denied. Every other error is returned and decides nothing here: the
-    /// caller carries a committed switch out on the typed refusal that says
-    /// the levels cannot be read now, holds it on any other, and fails a
-    /// direct request on each.
+    /// Only a typed refusal of the level that cannot pass by itself becomes
+    /// `Refused`, by the refusal's own
+    /// [`meerkat_core::ReasoningEffortRefusal::is_retryable`]: a reason that
+    /// is not transient, or levels that cannot be read while the client
+    /// names a cause that needs a person (a new sign-in). It is what a
+    /// caller's own set of that level on that target is refused with. It is
+    /// evidence, not a decision: generated authority denies the request, or
+    /// matches no arm when the request must not be denied. Every other error
+    /// is returned and decides nothing here: the caller carries a committed
+    /// switch out on the typed refusal that says the levels cannot be read
+    /// now and may be read later, holds it on any other, and fails a direct
+    /// request on each.
     async fn inspect_switch_target(
         &self,
         session_id: &SessionId,
@@ -3226,9 +3282,7 @@ impl MeerkatMachine {
                 self.note_legacy_host_trust(session_id).await;
                 Ok(TargetReasoningEffortVerdict::LegacyUnverified)
             }
-            Err(RuntimeDriverError::ReasoningEffortRefused(refusal))
-                if !refusal.reason.is_transient() =>
-            {
+            Err(RuntimeDriverError::ReasoningEffortRefused(refusal)) if !refusal.is_retryable() => {
                 tracing::warn!(
                     session_id = %session_id,
                     request_id = %request_id.0,

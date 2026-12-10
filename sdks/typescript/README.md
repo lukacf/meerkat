@@ -255,6 +255,15 @@ async deleteSchedule(scheduleId: string): Promise<Schedule>
 async listScheduleOccurrences(scheduleId: string, options?: ScheduleOccurrencesOptions): Promise<ScheduleOccurrencesResult>
 async listScheduleTools(): Promise<ScheduleToolsResult>
 async callScheduleTool(request: ScheduleToolCallRequest): Promise<Record<string, unknown>>
+// callScheduleTool answers a write tool (meerkat_schedule_create, _update, _pause,
+// _resume, _delete) with the whole schedule, as before; `answer: "receipt"` in its
+// arguments asks for a short receipt of the write (schedule_id, phase, revision,
+// next_occurrence_ordinal, changed, and on a create or an update that sets the
+// target also `target`: the kind and ids of the stored target, without its
+// action). An agent's own call of these tools, and of the
+// WorkGraph tools that write, is answered the receipt by default: a program that
+// reads an agent's tool result events finds the receipt there, not the whole
+// schedule or `item`.
 
 // WorkGraph is read-only from the SDK; agents mutate it through WorkGraph tools.
 async getWorkGraphItem(itemId: string, options?: WorkGraphItemLookupOptions): Promise<WorkItem>
@@ -264,6 +273,14 @@ async getWorkGraphSnapshot(filter?: WorkGraphSnapshotFilter): Promise<WorkGraphS
 async listWorkGraphEvents(filter?: WorkGraphEventFilter): Promise<WorkEventsResult>
 async getWorkGraphGoalStatus(params: GoalStatusRequest): Promise<GoalStatusResult>
 async listWorkGraphAttention(params?: AttentionListRequest): Promise<AttentionListResult>
+// Work orders: reads only, made for the party the host bound on the server's
+// WorkGraph service; a plain rkat-rpc binds none and refuses actor_required.
+async getWorkGraphOrder(orderId: string): Promise<WorkOrderRead>
+async listWorkGraphOrders(filter?: WorkOrderFilter): Promise<WorkOrdersResult>
+// The responsibility register: one read, of one responsibility named by its
+// id or its work item, made for the party the host bound; a plain rkat-rpc
+// binds none and refuses actor_required. The register is unstable.
+async readWorkGraphRegister(target: { responsibilityId: string } | { workId: string }): Promise<WorkRegisterReadback>
 
 async readMobEvents(mobId: string, options?: MobEventsOptions): Promise<MobEventsResult>
 async spawnMobMembers(mobId: string, specs: SpawnSpec[]): Promise<MobSpawnManyResultEntry[]>
@@ -601,6 +618,44 @@ console.log(updated.config);
 
 await client.close();
 ```
+
+## Skill Resources Example
+
+A realm's `skills.resources` configuration states which filesystem skills
+serve resources to its sessions (`skill_list_resources`,
+`skill_read_resource`): a skill's own `references/*.md`, and one shared
+Markdown document of a plugin for the skills an entry names. Write it with
+`patchConfig` as a plain object; a skill is named by its key in the wire form
+`{ source_uuid, skill_name }`, as `listSkills()` returns it:
+
+```ts
+const keys = Object.fromEntries(
+  (await client.listSkills()).map((entry) => [entry.key.skill_name, entry.key]),
+);
+await client.patchConfig({
+  skills: {
+    resources: {
+      skills: [keys["release-notes"]],
+      shared_documents: [
+        {
+          plugin_root: "/opt/plugins/team",
+          document: "docs/conventions.md",
+          skills: [keys["release-notes"], keys["changelog"]],
+        },
+      ],
+    },
+  },
+});
+```
+
+Each named skill then lists the document as `shared/docs/conventions.md`
+under its own key; a skill the entry does not name is refused. The
+declaration is in force for the next session, with no restart. The two tools
+are builtin tools, which `rkat-rpc` offers a session unless it is created
+with `enableBuiltins: false`. A declaration that cannot be
+served is refused at the write: `MeerkatError` with code `"-32602"`, whose
+`details` name the refused entry (`key`) and the `reason`. See the
+[TypeScript SDK guide](https://docs.rkat.ai/sdks/typescript/overview#skill-resources).
 
 ## Structured Output Example
 

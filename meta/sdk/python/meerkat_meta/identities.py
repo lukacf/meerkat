@@ -11,7 +11,9 @@ method.
 Writes: ``create`` (1 to 256 agents, all or nothing), ``update``,
 ``archive``, ``unarchive``, ``remove``, ``adopt``, ``settle_preparation``,
 ``withdraw`` and ``changes_hold``. Reads: ``list``, ``get``, ``operation``,
-``directory`` and ``plan``. A read never wakes an agent.
+``directory``, ``plan``, ``tools`` and ``launch_preview`` (what the next
+start of the mob would do with each agent, :class:`LaunchPreview`). A read
+never wakes an agent.
 
 Requests are spelled once, here, as every surface writes them: a create
 names ``agents: [{name, profile, ...}]`` (:class:`AgentSpec`), a change of
@@ -35,16 +37,20 @@ A change answers one typed outcome:
 Vocabulary: refusal kinds
 (:data:`~meerkat_meta.errors.IDENTITY_REFUSAL_KINDS`), the outcome tokens
 (:data:`IDENTITY_OUTCOMES`), an instruction outcome's kinds and reasons
-(:data:`INSTRUCTION_OUTCOME_KINDS`, :data:`INSTRUCTION_NEXT_SESSION_REASONS`)
-and a seat (:data:`AGENT_SEATS`) are closed: a new value is a breaking
-change, and each set is checked against the gateway's own. A gateway newer
-than this SDK may still send one this SDK does not list: it reaches you as
-its token, never as an exception. Advisory values (an agent's ``readiness``,
-a change's ``state``, a provenance's ``entered`` and consent, a directory
-verdict, a plan's ``outcome`` and ``change``, an agent's ``addressability``
-and ``runtime_mode_override`` as read back, the ``effect`` on an agent's
-schedules) are open: a value this SDK does not know is kept as the gateway
-sent it.
+(:data:`INSTRUCTION_OUTCOME_KINDS`, :data:`INSTRUCTION_NEXT_SESSION_REASONS`),
+a seat (:data:`AGENT_SEATS`) and the reasons a tool may not be added to an
+agent or handed back (:data:`AGENT_TOOL_REASONS`) are closed: a new value is
+a breaking change, and each set is checked against the gateway's own. So are
+a launch preview's words and reasons (:data:`LAUNCH_CHANGE_KINDS`,
+:data:`LAUNCH_CHANGE_REASONS`, :data:`LAUNCH_SESSION_STATES`,
+:data:`LAUNCH_SESSION_REASONS`). A
+gateway newer than this SDK may still send one this SDK does not list: it
+reaches you as its token, never as an exception. Advisory values (an
+agent's ``readiness``, a change's ``state``, a provenance's ``entered`` and
+consent, a directory verdict, a plan's ``outcome`` and ``change``, an
+agent's ``addressability`` and ``runtime_mode_override`` as read back, the
+``effect`` on an agent's schedules) are open: a value this SDK does not
+know is kept as the gateway sent it.
 """
 
 from __future__ import annotations
@@ -57,10 +63,15 @@ from .errors import ContractMismatchError, IdentityRefusal
 
 __all__ = [
     "AGENT_SEATS",
+    "AGENT_TOOL_REASONS",
     "IDENTITY_CHANGES",
     "IDENTITY_OUTCOMES",
     "INSTRUCTION_NEXT_SESSION_REASONS",
     "INSTRUCTION_OUTCOME_KINDS",
+    "LAUNCH_CHANGE_KINDS",
+    "LAUNCH_CHANGE_REASONS",
+    "LAUNCH_SESSION_REASONS",
+    "LAUNCH_SESSION_STATES",
     "AgentDirectoryPage",
     "AgentOutcome",
     "AgentPage",
@@ -70,6 +81,15 @@ __all__ = [
     "AgentSet",
     "AgentSpec",
     "AgentSummary",
+    "AgentToolActive",
+    "AgentToolChoice",
+    "AgentToolEntry",
+    "AgentToolResolved",
+    "AgentToolSwitchable",
+    "AgentToolUnit",
+    "AgentToolUsable",
+    "AgentToolsChangeRefusal",
+    "AgentToolsPage",
     "CreateAgents",
     "DirectoryPeer",
     "DirectoryProfile",
@@ -87,6 +107,11 @@ __all__ = [
     "IdentityRefused",
     "IdentityWithdrawn",
     "InstructionOutcome",
+    "LaunchChange",
+    "LaunchPreview",
+    "LaunchPreviewAgent",
+    "LaunchRole",
+    "LaunchSession",
     "ScheduleRef",
     "SchedulesFollowed",
     "SourceEvidence",
@@ -123,6 +148,34 @@ INSTRUCTION_NEXT_SESSION_REASONS: frozenset[str] = frozenset(
 #: Whether the agent a create committed is seated, a closed vocabulary
 #: (:attr:`AgentOutcome.seat`).
 AGENT_SEATS: frozenset[str] = frozenset({"seated", "owed"})
+#: Why a tool may not be added to an agent, or handed back by it, a closed
+#: vocabulary (:attr:`AgentToolChoice.reason`). A save of a single tool is
+#: refused in the same words: most of the tokens name the ``feature`` of its
+#: ``unsupported`` refusal, and ``access_denied`` is a refusal's kind.
+#: ``no_access_configuration`` and ``tool_given_by_profile`` are said by the
+#: read alone: a save that names a tool the profile gives is not refused,
+#: the name is left out.
+#:
+#: ``access_denied`` on an entry has three meanings, and the page says which
+#: (:attr:`AgentToolsPage.change_refusal`, its ``kind``): the caller's
+#: surface refuses it a change of the agent's tools (``access_denied``, or
+#: another kind of the surface's, such as ``approval_unavailable``); the
+#: host's identity policy does not give the change (``change_denied``); the
+#: agent is one its host configures (``owner_read_only``).
+AGENT_TOOL_REASONS: frozenset[str] = frozenset(
+    {
+        "tool_choices_not_taken_by_this_build",
+        "access_denied",
+        "no_access_configuration",
+        "tool_grant_required",
+        "tool_family_has_no_table",
+        "tool_given_by_profile",
+        "tool_not_offered_by_host",
+        "tool_held_by_a_member",
+        "tool_overrides_of_a_placed_agent",
+        "tool_overrides_by_an_agent",
+    }
+)
 #: The changes of the family, as ``plan`` names them.
 IDENTITY_CHANGES: tuple[str, ...] = (
     "create",
@@ -525,12 +578,15 @@ class InstructionOutcome:
     what the outcome says.
 
     ``kind`` is one of :data:`INSTRUCTION_OUTCOME_KINDS`:
-    ``applies_at_next_run`` (a run that starts within moments of the change
-    may still use the earlier instructions); ``applies_after_compaction``
-    (the agent's model takes new instructions only at the head of what it
-    reads: the change waits for a compaction at the start of a run, which a
-    short conversation may never reach; a reset of the agent brings it into
-    effect and gives the agent's conversation up);
+    ``applies_at_next_run`` (the answer on every model that takes a system
+    instruction; a run that starts within moments of the change may still
+    use the earlier instructions); ``applies_after_compaction`` (answered by
+    an earlier gateway only, for an agent whose model takes new
+    instructions only at the head of what it reads: there the change waits
+    for a compaction at the start of a run, which a short conversation may
+    never reach, and a reset of the agent brings it into effect and gives
+    the agent's conversation up; the gateway now answers
+    ``applies_at_next_run`` for such an agent);
     ``applies_at_next_session`` (the change does not reach the agent as it
     runs now and applies when it next starts afresh, for ``reason``, one of
     :data:`INSTRUCTION_NEXT_SESSION_REASONS`); ``unchanged``.
@@ -976,6 +1032,12 @@ class IdentityChangePlan:
     ``outcome`` is what the host's rules give it (advisory; today ``allow``
     and ``require_approval``); a change they deny is refused, not planned.
     ``change`` is the change class whose rule decided (advisory).
+    ``tools_outcome`` is on the plan of a change of a class that also
+    changes or carries an agent's tools: what the host's rules for a change
+    of tools gave by themselves (advisory, the vocabulary of ``outcome``);
+    ``outcome`` is then the stricter of the two. It is ``None`` on a plan
+    with no tools in it and on the plan of an update of tools alone, whose
+    ``change`` is ``tools`` and whose ``outcome`` is that answer.
     ``approver_id`` is who decides, when the outcome names one.
     ``subject_digest`` is the digest of ``rendering``, the text a decider
     would be shown, whole: it is what a decision would bind. ``schedules``
@@ -997,6 +1059,7 @@ class IdentityChangePlan:
     approver_id: str | None = None
     schedules: SchedulesFollowed | None = None
     roster_listing_superseded: bool = False
+    tools_outcome: str | None = None
 
     @classmethod
     def from_dict(cls, raw: Any) -> IdentityChangePlan:
@@ -1012,6 +1075,7 @@ class IdentityChangePlan:
             approver_id=_optional(data, "approver_id", str),
             schedules=_schedules(data),
             roster_listing_superseded=data.get("roster_listing_superseded") is True,
+            tools_outcome=_optional(data, "tools_outcome", str),
         )
 
 
@@ -1042,3 +1106,551 @@ class IdentityChangesHold:
     def from_dict(cls, raw: Any) -> IdentityChangesHold:
         what = "a changes hold"
         return cls(held=_required(_object(raw, what), "held", bool, what))
+
+
+# ---------------------------------------------------------------------------
+# An agent's tools (``meta/identity/tools``)
+# ---------------------------------------------------------------------------
+
+
+def _tools_read_params(name: str | None, profile: str | None) -> dict[str, Any]:
+    """The params of the tools read: the agent, a profile alone, or the
+    agent as it would stand on a profile. At least one is named."""
+    if name is None and profile is None:
+        raise ValueError("name the agent, a profile, or both")
+    params: dict[str, Any] = {}
+    if name is not None:
+        params["name"] = name
+    if profile is not None:
+        params["profile"] = profile
+    return params
+
+
+@dataclass(frozen=True)
+class AgentToolChoice:
+    """Whether one tool may be added to an agent, or handed back by it, by
+    the caller that read the page.
+
+    ``reason`` says why not, one of :data:`AGENT_TOOL_REASONS`. It is
+    ``None`` where ``allowed`` is ``True``, and it may be ``None`` where
+    ``allowed`` is ``False`` too: a tool the agent's record already holds,
+    or whose family the record enables, is not added again and reads
+    ``allowed`` ``False`` with no reason. A hand-back speaks for the
+    caller's right at the read: it is allowed on every entry, also one the
+    record holds nothing for, and the reasons a tool is not added
+    (``tool_given_by_profile``, ``tool_family_has_no_table``,
+    ``tool_grant_required``, ``tool_not_offered_by_host``) never sit on it.
+    An entry is no promise that the host offers its tool: whether an agent
+    has a tool is said by the entry's ``profile`` and ``stored`` and by its
+    unit's states.
+
+    Where the caller may not change the agent's tools at all, both choices
+    of every entry read that one reason, in place of any other.
+    ``access_denied`` is the reason of every such case that has no token of
+    its own: the caller's surface refuses it, the host's identity policy
+    does not give it this change, or the agent is one its host configures.
+    Which of them it is, and so what a person can do about it, is said by
+    the page (:attr:`AgentToolsPage.change_refusal`, its ``kind``), not by
+    the entry. The cases that have a token read it:
+    ``no_access_configuration`` (the host lists no administrator),
+    ``tool_choices_not_taken_by_this_build`` and
+    ``tool_overrides_of_a_placed_agent``.
+
+    A person adds a tool with the right to assign that tool (the action
+    ``agent.tools.assign:<tool name>`` of the host's access rules) and
+    ``agent.tool_grants.manage`` on the agent; handing a tool back takes
+    ``agent.tool_grants.manage`` alone.
+
+    The vocabulary is closed, and a gateway newer than this SDK may still
+    send a token this SDK does not list: it is kept as its token and
+    :attr:`known_reason` is false. Treat such an entry as not allowed for a
+    reason you do not know.
+    """
+
+    allowed: bool
+    reason: str | None = None
+
+    @property
+    def known_reason(self) -> bool:
+        """Whether ``reason`` is one of :data:`AGENT_TOOL_REASONS`. ``False``
+        where there is no reason."""
+        return self.reason in AGENT_TOOL_REASONS
+
+    @classmethod
+    def from_dict(cls, raw: Any, what: str = "a tool choice") -> AgentToolChoice:
+        data = _object(raw, what)
+        return cls(
+            allowed=_required(data, "allowed", bool, what),
+            reason=_optional(data, "reason", str),
+        )
+
+
+@dataclass(frozen=True)
+class AgentToolEntry:
+    """One tool of a family, as the tools read lists it for an agent.
+
+    ``name`` is the tool's name, what a stored choice names. ``title`` is
+    what to show for it (today the tool's name) and ``description`` says
+    what it does where the gateway gives one (today it gives none).
+    ``profile`` says whether the agent's profile gives the tool (``on``,
+    ``off``, ``not_known``). ``stored`` is ``add`` where the agent's record
+    adds the tool beyond its profile and ``None`` where it stores nothing
+    for it: no record takes a tool away. A tool the profile gives is never
+    stored: an addition that only restates the profile is left out of the
+    record, and the tool reads ``tool_given_by_profile``. ``add`` and
+    ``hand_back`` say whether the caller may add the tool to the agent and
+    hand it back (:class:`AgentToolChoice`).
+    """
+
+    name: str
+    title: str
+    profile: str
+    add: AgentToolChoice
+    hand_back: AgentToolChoice
+    description: str | None = None
+    stored: str | None = None
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> AgentToolEntry:
+        what = "a tool entry"
+        data = _object(raw, what)
+        return cls(
+            name=_required(data, "name", str, what),
+            title=_required(data, "title", str, what),
+            profile=_required(data, "profile", str, what),
+            add=AgentToolChoice.from_dict(data.get("add"), "a tool entry's add"),
+            hand_back=AgentToolChoice.from_dict(
+                data.get("hand_back"), "a tool entry's hand_back"
+            ),
+            description=_optional(data, "description", str),
+            stored=_optional(data, "stored", str),
+        )
+
+
+@dataclass(frozen=True)
+class AgentToolResolved:
+    """What the agent's next build mounts of one family: ``state`` (``on``,
+    ``off``, ``not_known``), and ``lock``, what holds whatever the switch
+    says (``None`` when nothing does)."""
+
+    state: str
+    lock: str | None = None
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> AgentToolResolved:
+        what = "a tool unit's resolved"
+        data = _object(raw, what)
+        return cls(
+            state=_required(data, "state", str, what),
+            lock=_optional(data, "lock", str),
+        )
+
+
+@dataclass(frozen=True)
+class AgentToolActive:
+    """What the agent's member has mounted of one family now: ``state``
+    (``on``, ``off``, ``not_known``), read from ``source`` (``live``, its
+    session; ``recorded``, its last recorded build, published at
+    ``as_of_ms``; ``none``)."""
+
+    state: str
+    source: str
+    as_of_ms: int | None = None
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> AgentToolActive:
+        what = "a tool unit's active"
+        data = _object(raw, what)
+        return cls(
+            state=_required(data, "state", str, what),
+            source=_required(data, "source", str, what),
+            as_of_ms=_optional(data, "as_of_ms", int),
+        )
+
+
+@dataclass(frozen=True)
+class AgentToolUsable:
+    """Whether one family can be called now: ``state`` (``yes``, ``no``,
+    ``not_known``), and why not where a ``reason`` is known."""
+
+    state: str
+    reason: str | None = None
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> AgentToolUsable:
+        what = "a tool unit's usable"
+        data = _object(raw, what)
+        return cls(
+            state=_required(data, "state", str, what),
+            reason=_optional(data, "reason", str),
+        )
+
+
+@dataclass(frozen=True)
+class AgentToolSwitchable:
+    """Which switches a change by the caller may store for one family as a
+    whole, and why not where one is ``False``.
+
+    ``enable`` is answered for the caller that read the page. A person the
+    access rules of a Console give the agent's tools adds single tools
+    alone, and reads ``enable`` ``False`` with the reason ``access_denied``
+    on every unit whose enable the family offers; a unit whose enable was
+    refused already keeps its own reason. Every other caller reads what the
+    family offers, and whether that caller may change the agent's tools at
+    all is the page's ``can_change``. ``disable`` is ``False`` for every
+    caller: no record takes a family away."""
+
+    enable: bool
+    disable: bool
+    reason: str | None = None
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> AgentToolSwitchable:
+        what = "a tool unit's switchable"
+        data = _object(raw, what)
+        return cls(
+            enable=_required(data, "enable", bool, what),
+            disable=_required(data, "disable", bool, what),
+            reason=_optional(data, "reason", str),
+        )
+
+
+@dataclass(frozen=True)
+class AgentToolUnit:
+    """One unit of an agent's tools: a tool family (``kind`` ``family``,
+    ``id`` its name).
+
+    ``preset`` is the profile's switch for the family (``on``, ``off``,
+    ``not_known``). Four states are kept apart, four facts with four
+    sources: ``override`` (what the agent's record stores for the family:
+    ``inherit``, ``enable``, ``disable``; ``None`` on a read of a profile
+    alone), ``resolved`` (what the next build mounts), ``active`` (what the
+    member has mounted now) and ``usable`` (whether it can be called now),
+    the last two ``None`` on a read of a profile alone. A family is on for
+    an agent only where ``active.state`` is ``on`` from a ``live`` source
+    and ``usable.state`` is ``yes``. ``grants`` are the grants the family
+    comes with when it is mounted and ``tools`` the family's tools the
+    member has mounted; each is empty when there is none.
+
+    A ``resolved`` ``on`` says that the agent's next build mounts the
+    family, not that it mounts all of it. Where the agent's record adds
+    single tools of a family its profile has off, that build mounts the
+    family for those tools alone: the unit reads ``preset`` ``off``,
+    ``override`` ``inherit`` and ``resolved`` ``on``, and its entries say
+    which tools (``stored`` ``add``). To tell the whole family from single
+    tools of it, read the entries, or ``override``.
+
+    ``entries`` lists every tool of the family once
+    (:class:`AgentToolEntry`): what the agent's profile gives, what its
+    record adds, and whether the caller may add the tool or hand it back.
+    The state words and the locks are advisory: a word this SDK does not
+    know is kept as the gateway sent it.
+    """
+
+    kind: str
+    id: str
+    preset: str
+    resolved: AgentToolResolved
+    switchable: AgentToolSwitchable
+    override: str | None = None
+    active: AgentToolActive | None = None
+    usable: AgentToolUsable | None = None
+    grants: tuple[str, ...] = ()
+    tools: tuple[str, ...] = ()
+    entries: tuple[AgentToolEntry, ...] = ()
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> AgentToolUnit:
+        what = "a tool unit"
+        data = _object(raw, what)
+        active = data.get("active")
+        usable = data.get("usable")
+        entries = data.get("entries")
+        if not isinstance(entries, list):
+            raise ContractMismatchError("a tool unit has no entries")
+        return cls(
+            kind=_required(data, "kind", str, what),
+            id=_required(data, "id", str, what),
+            preset=_required(data, "preset", str, what),
+            resolved=AgentToolResolved.from_dict(data.get("resolved")),
+            switchable=AgentToolSwitchable.from_dict(data.get("switchable")),
+            override=_optional(data, "override", str),
+            active=AgentToolActive.from_dict(active) if active is not None else None,
+            usable=AgentToolUsable.from_dict(usable) if usable is not None else None,
+            grants=_strings(data.get("grants")),
+            tools=_strings(data.get("tools")),
+            entries=tuple(AgentToolEntry.from_dict(entry) for entry in entries),
+        )
+
+
+@dataclass(frozen=True)
+class AgentToolsChangeRefusal:
+    """Why a change of the agent's tools by the caller would be refused,
+    whatever it stores: the ``kind`` of the refusal such a change would get,
+    the ``feature`` an ``unsupported`` one names, and the ``change`` class a
+    ``change_denied`` one names.
+
+    ``kind`` is where a page says why its entries read ``access_denied``.
+    It is one of the gateway's refusal kinds, kept as sent. A refusal by
+    the caller's surface reads ``access_denied`` (the caller holds no right
+    to this change, or the host's rules are not enforced for it: an
+    administrator can make the change), ``approval_unavailable`` (the
+    host's rules would hold the change for a decision, and this caller can
+    ask for none: a person a Console judges by right) or
+    another kind of the surface's. ``change_denied`` says that the host's
+    identity policy does not give the change, to any caller it judges, and
+    ``owner_read_only`` that the agent is one its host configures: it is
+    changed there. Of these only ``access_denied`` is ever an entry's
+    reason."""
+
+    kind: str
+    feature: str | None = None
+    change: str | None = None
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> AgentToolsChangeRefusal:
+        what = "a tools change refusal"
+        data = _object(raw, what)
+        return cls(
+            kind=_required(data, "kind", str, what),
+            feature=_optional(data, "feature", str),
+            change=_optional(data, "change", str),
+        )
+
+
+@dataclass(frozen=True)
+class AgentToolsPage:
+    """The tools of one agent, or of a profile alone: what the tools read
+    answers.
+
+    ``profile`` is the profile the units were read on. ``spec_digest`` and
+    ``spec_revision`` are the agent's record's, the ones ``get`` answers and
+    an update names as ``expected_spec_digest``; ``None`` on a read of a
+    profile alone. ``can_change`` says whether a change of the agent's tools
+    by the caller would be judged on its content; where it is ``False``,
+    ``change_refusal`` says how such a change would be refused.
+    ``access_configured`` is ``False`` where nobody can add a tool until the
+    host lists an administrator. ``removal`` says whether a tool can be
+    taken away from what the agent's profile gives: ``not_supported``, the
+    one value there is. ``units`` lists every tool family once
+    (:class:`AgentToolUnit`), each with its tools as ``entries``.
+
+    This SDK reads an agent's tools and sends no choice of them: an update
+    never names the agent's stored tools, so it leaves them as they are.
+    """
+
+    profile: str
+    can_change: bool
+    access_configured: bool
+    removal: str
+    units: tuple[AgentToolUnit, ...] = ()
+    spec_digest: str | None = None
+    spec_revision: int | None = None
+    change_refusal: AgentToolsChangeRefusal | None = None
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> AgentToolsPage:
+        what = "a tools page"
+        data = _object(raw, what)
+        units = data.get("units")
+        if not isinstance(units, list):
+            raise ContractMismatchError("a tools page has no units")
+        refusal = data.get("change_refusal")
+        return cls(
+            profile=_required(data, "profile", str, what),
+            can_change=_required(data, "can_change", bool, what),
+            access_configured=_required(data, "access_configured", bool, what),
+            removal=_required(data, "removal", str, what),
+            units=tuple(AgentToolUnit.from_dict(unit) for unit in units),
+            spec_digest=_optional(data, "spec_digest", str),
+            spec_revision=_optional(data, "spec_revision", int),
+            change_refusal=(
+                AgentToolsChangeRefusal.from_dict(refusal) if refusal is not None else None
+            ),
+        )
+
+
+# ---------------------------------------------------------------------------
+# The preview of the mob's next start (``meta/identity/launch_preview``)
+# ---------------------------------------------------------------------------
+
+#: What a start would do with an agent, in a word: a closed vocabulary
+#: (:attr:`LaunchChange.kind`).
+LAUNCH_CHANGE_KINDS: frozenset[str] = frozenset(
+    {"create", "keep", "change_role", "refused", "unknown"}
+)
+#: Why a start would do it, a closed vocabulary (:attr:`LaunchChange.reason`):
+#: the verdict the stored mob gives the agent's declaration, its refusal or
+#: note of it, or the cause that kept it from deciding.
+LAUNCH_CHANGE_REASONS: frozenset[str] = frozenset(
+    {
+        "kept",
+        "seat_owed",
+        "hosted_on_first_use",
+        "await_held_creation",
+        "preparation_pending",
+        "runtime_mode_restamp",
+        "role_migrate",
+        "role_rotate",
+        "role_migration_held",
+        "lifecycle_in_flight",
+        "name_held_by_worker",
+        "host_adopted",
+        "record_only",
+        "duplicate_declaration",
+        "name_removed",
+        "name_unreadable",
+        "owned_by_store",
+        "first_boot_row_refused",
+        "reserved_name",
+        "undecided",
+    }
+)
+#: Where an agent's session stands, in a word: a closed vocabulary
+#: (:attr:`LaunchSession.state`).
+LAUNCH_SESSION_STATES: frozenset[str] = frozenset(
+    {"resumable", "fresh", "unrestorable", "unknown_until_launch"}
+)
+#: Why an agent's session stands there, a closed vocabulary
+#: (:attr:`LaunchSession.reason`).
+LAUNCH_SESSION_REASONS: frozenset[str] = frozenset(
+    {
+        "durable_copy_held",
+        "session_never_built",
+        "no_stored_session",
+        "first_boot_fresh",
+        "rotation",
+        "durable_copy_missing",
+        "member_broken",
+        "no_local_session",
+        "session_not_read",
+        "not_decided",
+    }
+)
+
+
+@dataclass(frozen=True)
+class LaunchChange:
+    """What a start would do with one agent.
+
+    ``kind`` is the word (:data:`LAUNCH_CHANGE_KINDS`): ``create`` (the
+    stored mob holds no life of the agent to continue), ``keep`` (it holds
+    the agent under the role the roster names), ``change_role`` (it holds
+    the agent under another role), ``refused`` (the start would refuse the
+    agent) or ``unknown`` (it cannot be told before the start). ``reason``
+    says why (:data:`LAUNCH_CHANGE_REASONS`) and ``detail`` says it as a
+    sentence a person can read.
+    """
+
+    kind: str
+    reason: str
+    detail: str
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> LaunchChange:
+        what = "a previewed change"
+        data = _object(raw, what)
+        return cls(
+            kind=_required(data, "kind", str, what),
+            reason=_required(data, "reason", str, what),
+            detail=_required(data, "detail", str, what),
+        )
+
+
+@dataclass(frozen=True)
+class LaunchRole:
+    """The role the stored mob holds an agent under (``stored``; ``None``
+    where it records none or the record did not read) and the role the
+    launch's roster names (``requested``)."""
+
+    requested: str
+    stored: str | None = None
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> LaunchRole:
+        what = "a previewed role"
+        data = _object(raw, what)
+        return cls(
+            requested=_required(data, "requested", str, what),
+            stored=_optional(data, "stored", str),
+        )
+
+
+@dataclass(frozen=True)
+class LaunchSession:
+    """Where an agent's session stands.
+
+    ``state`` is the word (:data:`LAUNCH_SESSION_STATES`): ``resumable``
+    (a durable copy of the session the agent would continue on is held),
+    ``fresh`` (the agent would start on a session with no history),
+    ``unrestorable`` (the session the agent was on cannot be continued) or
+    ``unknown_until_launch``. ``reason`` says why
+    (:data:`LAUNCH_SESSION_REASONS`) and ``detail`` says it as a sentence.
+    """
+
+    state: str
+    reason: str
+    detail: str
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> LaunchSession:
+        what = "a previewed session"
+        data = _object(raw, what)
+        return cls(
+            state=_required(data, "state", str, what),
+            reason=_required(data, "reason", str, what),
+            detail=_required(data, "detail", str, what),
+        )
+
+
+@dataclass(frozen=True)
+class LaunchPreviewAgent:
+    """One agent of a launch preview: its ``name``, what the start would do
+    with it (``change``), its roles (``role``) and where its session stands
+    (``session``)."""
+
+    name: str
+    change: LaunchChange
+    role: LaunchRole
+    session: LaunchSession
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> LaunchPreviewAgent:
+        what = "a previewed agent"
+        data = _object(raw, what)
+        return cls(
+            name=_required(data, "name", str, what),
+            change=LaunchChange.from_dict(data.get("change")),
+            role=LaunchRole.from_dict(data.get("role")),
+            session=LaunchSession.from_dict(data.get("session")),
+        )
+
+
+@dataclass(frozen=True)
+class LaunchPreview:
+    """What the next start of the mob would do with each agent the launch
+    registered, read without starting anything.
+
+    A preview promises nothing about a later start: that start decides again
+    on the state it finds. It names the agents the launch's roster lists
+    (and the ones served from their own records) and no other: a stored
+    agent the roster no longer lists is not in it. ``identities`` is in
+    name order. ``revision`` is the revision of the mob's stored definition
+    the preview was read over; the Console answers it to an administrator
+    only, so it is ``None`` for any other Console caller, and for a mob
+    whose store holds no definition.
+    """
+
+    identities: tuple[LaunchPreviewAgent, ...] = ()
+    revision: int | None = None
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> LaunchPreview:
+        data = _object(raw, "a launch preview")
+        identities = data.get("identities")
+        if not isinstance(identities, list):
+            raise ContractMismatchError("a launch preview has no identities")
+        return cls(
+            identities=tuple(LaunchPreviewAgent.from_dict(agent) for agent in identities),
+            revision=_optional(data, "revision", int),
+        )

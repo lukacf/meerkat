@@ -7,8 +7,11 @@ use meerkat_machine_schema::catalog::dsl::{
     dsl_mob_machine_production_schema, dsl_mob_store_restore_lifecycle_machine,
     dsl_occurrence_lifecycle_machine, dsl_schedule_lifecycle_machine,
     dsl_temporary_council_lifecycle_machine, dsl_tool_grant_lifecycle_machine_production_schema,
-    dsl_work_attention_lifecycle_machine, dsl_work_item_admission_machine,
-    dsl_workgraph_lifecycle_machine,
+    dsl_work_attention_continuity_witness_machine, dsl_work_attention_lifecycle_machine,
+    dsl_work_declared_rows_lifecycle_machine, dsl_work_exchange_lifecycle_machine,
+    dsl_work_item_admission_machine, dsl_work_order_lifecycle_machine,
+    dsl_work_responsibility_lifecycle_machine, dsl_work_ruling_lifecycle_machine,
+    dsl_work_wait_lifecycle_machine, dsl_workgraph_lifecycle_machine,
     meerkat_machine::{MeerkatMachineInput, MeerkatMachineInputVariant},
     meerkat_machine_runtime_internal_input_variants,
     mob_machine::{MobMachineInput, MobMachineInputVariant},
@@ -226,6 +229,48 @@ fn phase1_schema_parity_cases() -> Vec<SchemaParityCase> {
             catalog_schema: dsl_host_store_writer_fence_machine,
             production_schema:
                 meerkat_runtime::machine_schema_exports::host_store_writer_fence_schema,
+        },
+        SchemaParityCase {
+            machine: "WorkAttentionContinuityWitnessMachine",
+            catalog_schema: dsl_work_attention_continuity_witness_machine,
+            production_schema:
+                meerkat_workgraph::machine_schema_exports::work_attention_continuity_witness_schema,
+        },
+        SchemaParityCase {
+            machine: "WorkWaitLifecycleMachine",
+            catalog_schema: dsl_work_wait_lifecycle_machine,
+            production_schema:
+                meerkat_workgraph::machine_schema_exports::work_wait_lifecycle_schema,
+        },
+        SchemaParityCase {
+            machine: "WorkOrderLifecycleMachine",
+            catalog_schema: dsl_work_order_lifecycle_machine,
+            production_schema:
+                meerkat_workgraph::machine_schema_exports::work_order_lifecycle_schema,
+        },
+        SchemaParityCase {
+            machine: "WorkRulingLifecycleMachine",
+            catalog_schema: dsl_work_ruling_lifecycle_machine,
+            production_schema:
+                meerkat_workgraph::machine_schema_exports::work_ruling_lifecycle_schema,
+        },
+        SchemaParityCase {
+            machine: "WorkResponsibilityLifecycleMachine",
+            catalog_schema: dsl_work_responsibility_lifecycle_machine,
+            production_schema:
+                meerkat_workgraph::machine_schema_exports::work_responsibility_lifecycle_schema,
+        },
+        SchemaParityCase {
+            machine: "WorkExchangeLifecycleMachine",
+            catalog_schema: dsl_work_exchange_lifecycle_machine,
+            production_schema:
+                meerkat_workgraph::machine_schema_exports::work_exchange_lifecycle_schema,
+        },
+        SchemaParityCase {
+            machine: "WorkDeclaredRowsLifecycleMachine",
+            catalog_schema: dsl_work_declared_rows_lifecycle_machine,
+            production_schema:
+                meerkat_workgraph::machine_schema_exports::work_declared_rows_lifecycle_schema,
         },
     ]
 }
@@ -649,16 +694,35 @@ fn mob_runtime_parity_runtime_internal_manifest_has_typed_reasons() {
 fn meerkat_runtime_parity_runtime_internal_manifest_has_typed_reasons() {
     let catalog_inputs = generated_meerkat_input_variants();
     let records = meerkat_runtime::canonical_meerkat_machine_runtime_internal_classifications();
+    // The inputs classified after the released list: the same typed
+    // records, in the list that is open to new members.
+    let later_records =
+        meerkat_runtime::canonical_meerkat_machine_later_runtime_internal_classifications();
     let distinct_reasons = records.iter().fold(Vec::new(), |mut reasons, record| {
         if !reasons.contains(&record.reason) {
             reasons.push(record.reason);
         }
         reasons
     });
-    let classified = records
+    let released = records
         .iter()
         .map(|record| record.input.input_variant())
         .collect::<BTreeSet<_>>();
+    let later = later_records
+        .iter()
+        .map(|record| record.input.input_variant())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        later.len(),
+        later_records.len(),
+        "a runtime-internal input classified after the released list is classified once"
+    );
+    assert!(
+        released.is_disjoint(&later),
+        "a runtime-internal input is classified in the released list or in the later one, never in both: {:?}",
+        released.intersection(&later).collect::<Vec<_>>()
+    );
+    let classified = released.union(&later).copied().collect::<BTreeSet<_>>();
     let declared = meerkat_machine_runtime_internal_input_variants()
         .into_iter()
         .collect::<BTreeSet<_>>();
@@ -691,6 +755,13 @@ fn meerkat_runtime_parity_runtime_internal_manifest_has_typed_reasons() {
         "MeerkatMachine runtime-internal manifest must expose typed generated input variants"
     );
     for record in records {
+        assert!(
+            catalog_inputs.contains(&record.input.input_variant()),
+            "runtime-internal MeerkatMachine record {:?} must name a catalog input",
+            record.input
+        );
+    }
+    for record in later_records {
         assert!(
             catalog_inputs.contains(&record.input.input_variant()),
             "runtime-internal MeerkatMachine record {:?} must name a catalog input",

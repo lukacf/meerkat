@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# RUSTC_WRAPPER for the CI Clippy lanes (ci.yml `clippy`).
+# RUSTC_WRAPPER for the CI Clippy lanes (ci.yml `clippy`), and for the lanes
+# that build or check meerkat-meta's library test target: for them it is
+# sccache with one argument added to that one compilation (see below).
 #
 # `cargo clippy` makes clippy-driver the workspace wrapper, so Cargo runs a
 # workspace member as
@@ -17,9 +19,71 @@
 # clippy-driver would have run, so they cache like any `cargo check` crate.
 # Packages Clippy lints, and every invocation when `--no-deps` is not in
 # effect, still go through clippy-driver unchanged.
+#
+# One target gets one more argument, under Clippy and in a plain build or
+# check alike. rustc numbers every query and trait-evaluation task of a
+# compilation with a 32-bit index. Without its dependency graph
+# (CARGO_INCREMENTAL=0, as the CI lanes run) each task takes a fresh number,
+# and meerkat-meta's library test target passes the limit: the compiler stops
+# with "assertion failed: value <= 0xFFFF_FF00" (rustc_middle dep_graph).
+# Clippy over the whole target met it on the main push of 2e50403cca, about
+# an hour in; a unit row's build of one part of it met it at 21c3ce87ff, at
+# the end of the build. With the graph, equal tasks share one node and the
+# count stays far below the limit, so the library test target of each crate
+# in DEP_GRAPH_TEST_TARGETS is compiled with `-C incremental`, in the
+# directory Cargo itself uses for it, whatever the lane's CARGO_INCREMENTAL
+# says. Every other crate keeps the lane's setting and its sccache hits.
 set -euo pipefail
 
 sccache="${SCCACHE_PATH:-sccache}"
+
+# Crate names (as rustc sees them) whose library test target needs the graph.
+DEP_GRAPH_TEST_TARGETS=(meerkat_meta)
+
+# Prints the incremental directory for this invocation when it compiles the
+# library test target of a listed crate as a primary package, by the compiler
+# itself or by Clippy's driver, and carries no incremental argument yet;
+# prints nothing otherwise.
+dep_graph_directory() {
+  (( $# >= 2 )) || return 0
+  case "$(basename -- "$1")" in
+    clippy-driver* | rustc | rustc.exe) ;;
+    *) return 0 ;;
+  esac
+  [[ -n "${CARGO_PRIMARY_PACKAGE:-}" ]] || return 0
+  local crate="" out_dir="" is_test=0 previous="" arg listed
+  for arg in "$@"; do
+    case "${previous}" in
+      --crate-name) crate="${arg}" ;;
+      --out-dir) out_dir="${arg}" ;;
+      -C)
+        if [[ "${arg}" == incremental=* ]]; then
+          return 0
+        fi
+        ;;
+    esac
+    case "${arg}" in
+      --test) is_test=1 ;;
+      --out-dir=*) out_dir="${arg#--out-dir=}" ;;
+      -Cincremental=*) return 0 ;;
+    esac
+    previous="${arg}"
+  done
+  (( is_test )) || return 0
+  [[ "${out_dir}" == */deps ]] || return 0
+  for listed in "${DEP_GRAPH_TEST_TARGETS[@]}"; do
+    if [[ "${crate}" == "${listed}" ]]; then
+      printf '%s\n' "${out_dir%/deps}/incremental"
+      return 0
+    fi
+  done
+}
+
+dep_graph_dir="$(dep_graph_directory "$@")"
+if [[ -n "${dep_graph_dir}" ]]; then
+  mkdir -p "${dep_graph_dir}"
+  set -- "$@" -C "incremental=${dep_graph_dir}"
+fi
 
 if (( $# >= 2 )) && [[ "$(basename -- "$1")" == clippy-driver* ]] \
   && [[ -z "${CARGO_PRIMARY_PACKAGE:-}" ]]; then

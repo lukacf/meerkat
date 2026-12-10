@@ -27,8 +27,8 @@
 //!   suspect matter."
 //! - **Usage audit** (§9.2): a sample of the injection ledger plus bounded
 //!   evidence windows; load-bearing verdicts update
-//!   `UsageStats::judged_useful_count` via `UsageEvent::JudgedUseful` and
-//!   inform the consolidate phase's ranking.
+//!   `UsageStats::judged_useful_count` where the write limit permits it.
+//!   The verdict still informs the consolidate phase's ranking.
 //! - **Consolidate**: the model emits a `StagedMutationBatch`-shaped op
 //!   list plus verdicts (proposals, quarantine, open loops,
 //!   contradictions) and the working-set ordering. Strict parse, one
@@ -83,7 +83,8 @@ use crate::identity_first::agent_memory::{
     AgentMemoryError, compact_whitespace, truncate_utf8_boundary,
 };
 use crate::memory::capabilities::{
-    EvidenceRefResolver, PendingHarvest, PendingPromotion, PendingProposal, StewardStore,
+    EvidenceRefResolver, GatedPromotionCommit, GatedPromotionEnd, PendingHarvest, PendingPromotion,
+    PendingProposal, StewardStore,
 };
 use crate::memory::completion::{CompletionStop, UNTERMINATED_STREAM, completion_stop};
 use crate::memory::coordinator::DEFAULT_INSTRUCTION_HEADER;
@@ -91,9 +92,10 @@ use crate::memory::distiller::TranscriptSource;
 use crate::memory::events::{MemoryEventSink, MemoryTimelineEvent};
 use crate::memory::factory_handle::FactoryModelClientHandle;
 use crate::memory::guards::{BackgroundBudget, BackgroundBudgetConfig};
+use crate::memory::guidance::{StageGuidance, with_guidance};
 use crate::memory::records::{
     EvidenceRef, ManifestTier, MemoryAuthor, MemoryKind, MemoryRecord, MemoryScope,
-    NewMemoryRecord, RecordMeta, RecordStatus, TrustTier, UsageEvent,
+    NewMemoryRecord, RecordMeta, RecordStatus, TrustTier,
 };
 use crate::memory::review::{
     QuarantineDecision, QuarantineReviewError, QuarantineReviewOutcome, QuarantineReviewRefusal,
@@ -127,7 +129,13 @@ const MAX_EVIDENCE_MESSAGES_PER_REQUEST: usize = 32;
 const MAX_GATHERED_TOTAL_BYTES: usize = 48 * 1024;
 
 /// Queue caps per dream.
-const MAX_PROPOSALS_PER_DREAM: usize = 32;
+pub(crate) const MAX_PROPOSALS_PER_DREAM: usize = 32;
+/// How many of the realm's most recently updated records are read for the
+/// record a gated promotion's batch created
+/// ([`StewardEngine::record_promoted_from`]). It is read for a batch that
+/// was applied right before a process ended, and nothing is written while a
+/// gateway is down, so that record is among the newest.
+const PROMOTED_RECORD_LOOKBACK: usize = 256;
 const MAX_QUARANTINE_PER_DREAM: usize = 16;
 const MAX_HARVESTS_PER_DREAM: usize = 4;
 /// How many waiting exit interviews one dream looks at, oldest first, to
@@ -567,6 +575,81 @@ pub struct StewardConfig {
     /// [`DistillerConfig`]: crate::memory::distiller::DistillerConfig
     /// [`HygienistConfig`]: crate::memory::hygienist::HygienistConfig
     pub max_output_tokens: Option<u32>,
+}
+
+/// What a Steward is given beside its [`StewardConfig`] and its write
+/// limit. The default is a Steward with none of it; a new option is a new
+/// member here, set with a method of its own.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct StewardOptions {
+    /// The deployment's guidance for this stage: what belongs in agent
+    /// memory in this deployment and what belongs elsewhere. Placed as the
+    /// last section of the two prompts in which a dream judges what to
+    /// keep: consolidation, and the exit interview of a retired identity.
+    /// `None`: both are the prompts a Steward without options sends.
+    pub guidance: Option<StageGuidance>,
+}
+
+impl StewardOptions {
+    /// These options with `guidance` as the stage's guidance.
+    #[must_use]
+    pub fn with_guidance(mut self, guidance: StageGuidance) -> Self {
+        self.guidance = Some(guidance);
+        self
+    }
+}
+
+/// The steward's write limit (`agent_memory.steward.write_scopes`): a
+/// closed set, ordered from loose to strict. Shell law, applied to every op
+/// a dream would commit; an op it stops is a recorded skip or a hold, never
+/// silent.
+///
+/// It is not a privacy boundary between identities: one dream's prompt
+/// still holds the records of every identity the dream covers, and
+/// [`Self::OwnIdentity`] checks only the lineage the model declares.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StewardWriteScopes {
+    /// No limit.
+    #[default]
+    All,
+    /// The steward changes nothing in a mob or realm scope: no create,
+    /// promotion, supersede, tombstone, retier or rank there. Identity
+    /// scopes are written as without a limit. A person's operator scope has
+    /// its own switch (`operator_scope`) and is not affected.
+    Identity,
+    /// As [`Self::Identity`], and a create or supersede in an identity's
+    /// scope must name its source records (`derived_from`, or the prior it
+    /// supersedes), all of them in that same scope.
+    OwnIdentity,
+}
+
+impl StewardWriteScopes {
+    /// The configuration value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Identity => "identity",
+            Self::OwnIdentity => "own_identity",
+        }
+    }
+
+    /// Parse a configuration value; `None` for anything outside the set.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "all" => Some(Self::All),
+            "identity" => Some(Self::Identity),
+            "own_identity" => Some(Self::OwnIdentity),
+            _ => None,
+        }
+    }
+
+    /// Whether the limit keeps the steward out of `scope` altogether.
+    pub fn excludes(self, scope: &MemoryScope) -> bool {
+        !matches!(self, Self::All)
+            && matches!(scope, MemoryScope::Mob { .. } | MemoryScope::Realm { .. })
+    }
 }
 
 impl Default for StewardConfig {
@@ -1172,6 +1255,10 @@ pub enum DreamOutcome {
 pub struct StewardEngine {
     profile: StewardProfile,
     config: StewardConfig,
+    write_scopes: StewardWriteScopes,
+    /// What the engine was given beside its config and its write limit
+    /// ([`Self::with_options`]).
+    options: StewardOptions,
     handle: Arc<dyn StewardClientHandle>,
     store: Arc<dyn StewardStore>,
     transcripts: Arc<dyn TranscriptSource>,
@@ -1226,6 +1313,8 @@ impl StewardEngine {
             budget,
             realm: realm.into(),
             operator_routing: false,
+            write_scopes: StewardWriteScopes::All,
+            options: StewardOptions::default(),
             signals: AtomicU64::new(0),
             run_counter: AtomicU64::new(0),
         }
@@ -1244,6 +1333,45 @@ impl StewardEngine {
     #[cfg(test)]
     pub(crate) fn transcripts_in_tests(&self) -> &Arc<dyn TranscriptSource> {
         &self.transcripts
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_scopes_in_tests(&self) -> StewardWriteScopes {
+        self.write_scopes
+    }
+
+    /// Limit where a dream may write. This does not change which records it reads.
+    #[must_use]
+    pub fn with_write_scopes(mut self, write_scopes: StewardWriteScopes) -> Self {
+        self.write_scopes = write_scopes;
+        self
+    }
+
+    /// This engine with `options` in the place of the ones it has. An
+    /// engine that is given none runs as [`Self::new`] made it. The write
+    /// limit is no part of the options ([`Self::with_write_scopes`]).
+    #[must_use]
+    pub fn with_options(mut self, options: StewardOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// The deployment's guidance the consolidation prompt and the exit
+    /// interview prompt of this engine's dreams end with, if it was given
+    /// one.
+    pub fn guidance(&self) -> Option<&StageGuidance> {
+        self.options.guidance.as_ref()
+    }
+
+    /// The detail a dream's run sheet and its completed event hold: the
+    /// run's own, and under guidance the guidance the dream ran under, by
+    /// version and size. A dream without guidance has no such member.
+    fn run_detail(&self, run: &DreamRun) -> serde_json::Value {
+        let mut detail = run.detail();
+        if let (Some(guidance), Some(members)) = (self.guidance(), detail.as_object_mut()) {
+            members.insert("guidance".to_string(), guidance.run_detail());
+        }
+        detail
     }
 
     pub fn with_gating(mut self, gating: Arc<dyn MemoryGatingBridge>) -> Self {
@@ -1464,13 +1592,14 @@ impl StewardEngine {
                     run_id = %run.run_id,
                     ops_committed = run.ops_committed,
                     skips = run.skips.len(),
+                    guidance_version = self.guidance().map(StageGuidance::version),
                     "agent memory steward: dream completed"
                 );
                 self.emit(MemoryTimelineEvent::DreamCompleted {
                     realm: self.realm.clone(),
                     run_id: run.run_id.clone(),
                     ops_committed: run.ops_committed,
-                    detail: run.detail(),
+                    detail: self.run_detail(run),
                 });
             }
         }
@@ -1628,7 +1757,7 @@ impl StewardEngine {
             realm: self.realm.clone(),
             run_id: run.run_id.clone(),
             ops_committed: run.ops_committed,
-            detail: run.detail(),
+            detail: self.run_detail(run),
         });
     }
 
@@ -1819,22 +1948,30 @@ impl StewardEngine {
                 .push(format!("audit-verdict persistence failed: {err}"));
         }
 
-        // Consolidate.
+        // Consolidate. The deployment's guidance, where the engine was given
+        // one, is the last section of this prompt.
         let mob_context_text = self.render_mob_context_for(partition);
         let consolidate_template = self.profile.phase_template("consolidate")?;
-        let consolidate_prompt = consolidate_template
-            .replace("{{mob_context}}", &mob_context_text)
-            .replace("{{overview}}", &orient.text)
-            .replace("{{signals}}", &signals_text)
-            .replace("{{usage_verdicts}}", &usage_text)
-            .replace(
-                "{{gathered}}",
-                if gathered.is_empty() {
-                    "(nothing gathered)"
-                } else {
-                    &gathered
-                },
-            );
+        let consolidate_prompt = with_guidance(
+            self.guidance(),
+            crate::memory::prompt_render::fill(
+                &consolidate_template,
+                &[
+                    ("{{mob_context}}", mob_context_text.as_str()),
+                    ("{{overview}}", orient.text.as_str()),
+                    ("{{signals}}", signals_text.as_str()),
+                    ("{{usage_verdicts}}", usage_text.as_str()),
+                    (
+                        "{{gathered}}",
+                        if gathered.is_empty() {
+                            "(nothing gathered)"
+                        } else {
+                            gathered.as_str()
+                        },
+                    ),
+                ],
+            ),
+        );
         let reply: ConsolidateReply = self
             .structured_call(
                 consolidate_prompt,
@@ -1860,8 +1997,22 @@ impl StewardEngine {
             .map(|meta| meta.id.clone())
             .chain(signals.quarantine.iter().map(|record| record.id.clone()))
             .collect();
-        let (ops, created_ids) =
-            self.map_consolidate_ops(reply.ops, &known_ids, &signals.operator_ids, run_id, run);
+        let record_scopes = self
+            .consolidate_record_scopes(&reply.ops, &known_ids, run)
+            .await;
+        let law = ConsolidateWriteLaw {
+            partition: Some(partition),
+            write_scopes: self.write_scopes,
+            record_scopes: &record_scopes,
+        };
+        let (ops, created_ids) = self.map_consolidate_ops(
+            reply.ops,
+            &known_ids,
+            &signals.operator_ids,
+            &law,
+            run_id,
+            run,
+        );
         let committed = self
             .commit_group(ops, StagedBatchKind::FreshWrite, run_id, "consolidate", run)
             .await;
@@ -1982,6 +2133,8 @@ impl StewardEngine {
             .take(MAX_WORKING_SET)
             .map(|id| created_ids.get(id).cloned().unwrap_or_else(|| id.clone()))
             .collect();
+        // A rank is a write too: the limit keeps it out of an excluded scope.
+        let mut excluded_ranks: HashSet<String> = HashSet::new();
         let live: HashSet<String> = match self
             .store
             .records_by_ids(&self.realm, &rank_candidates)
@@ -1995,6 +2148,13 @@ impl StewardEngine {
                     record.status != RecordStatus::Tombstoned
                         && !record.scope.kept_apart_by_its_key()
                 })
+                .filter(|record| {
+                    let excluded = self.write_scopes.excludes(&record.scope);
+                    if excluded {
+                        excluded_ranks.insert(record.id.clone());
+                    }
+                    !excluded
+                })
                 .map(|record| record.id)
                 .collect(),
             Err(err) => {
@@ -2005,6 +2165,13 @@ impl StewardEngine {
         };
         let mut rank_ops = Vec::new();
         for id in rank_candidates {
+            if excluded_ranks.contains(&id) {
+                run.skips.push(format!(
+                    "rank for '{id}' dropped: steward write_scopes is '{}'",
+                    self.write_scopes.as_str()
+                ));
+                continue;
+            }
             if !live.contains(&id) {
                 run.skips
                     .push(format!("rank for '{id}' dropped: not a live record"));
@@ -2032,7 +2199,7 @@ impl StewardEngine {
                     started_at_ms,
                     completed_at_ms: now_ms(),
                     ops_committed: run.ops_committed as u64,
-                    detail: run.detail().to_string(),
+                    detail: self.run_detail(run).to_string(),
                 },
             )
             .await
@@ -2055,15 +2222,7 @@ impl StewardEngine {
             if now.saturating_sub(promotion.created_at_ms) < PROMOTION_EXPIRY_MS {
                 continue;
             }
-            let token = crate::memory::staged::StageToken {
-                realm: self.realm.clone(),
-                token: promotion.stage_token.clone(),
-            };
-            let _ = self.store.discard_stage(token).await;
-            if self
-                .settle_promotion(&promotion.pending_id, "expired")
-                .await
-            {
+            if self.end_promotion(&promotion, "expired").await {
                 run.skips.push(format!(
                     "gated promotion '{}' expired unresolved after {}d",
                     promotion.pending_id,
@@ -2492,10 +2651,15 @@ impl StewardEngine {
         let mut rounds = 0usize;
         while rounds < self.profile.params.max_gather_rounds && budget > 0 {
             rounds += 1;
-            let mut prompt = template
-                .replace("{{overview}}", overview)
-                .replace("{{signals}}", signals)
-                .replace("{{request_budget}}", &budget.to_string());
+            let budget_text = budget.to_string();
+            let mut prompt = crate::memory::prompt_render::fill(
+                &template,
+                &[
+                    ("{{overview}}", overview),
+                    ("{{signals}}", signals),
+                    ("{{request_budget}}", budget_text.as_str()),
+                ],
+            );
             if !gathered.is_empty() {
                 prompt.push_str(&format!(
                     "\n\nALREADY GATHERED (round {rounds}):\n{gathered}\nRequest only what is \
@@ -2682,16 +2846,41 @@ impl StewardEngine {
             ));
             return Ok(Vec::new());
         }
+        // A revision whose keeper answered that it is kept is not judged
+        // again: the answer stands while that revision is the record's
+        // content, and a record that is rewritten is a new revision.
+        let mut turn_injected: Vec<String> = Vec::new();
+        let mut listed = HashSet::new();
+        for entry in &turn_ledger {
+            if listed.insert(entry.record_id.as_str()) {
+                turn_injected.push(entry.record_id.clone());
+            }
+        }
+        let kept = self
+            .store
+            .kept_revisions(&self.realm, &turn_injected)
+            .await
+            .map_err(store_err)?;
         // Deterministic sample: most-recently-turn-injected records first.
         let mut seen = HashSet::new();
         let mut sampled: Vec<&crate::memory::records::InjectionLogEntry> = Vec::new();
         for entry in turn_ledger.iter().copied() {
+            if kept.contains(&entry.record_id) {
+                continue;
+            }
             if seen.insert(entry.record_id.clone()) {
                 sampled.push(entry);
             }
             if sampled.len() >= USAGE_RECORDS_JUDGED {
                 break;
             }
+        }
+        if sampled.is_empty() {
+            run.phases.push((
+                "usage_audit".to_string(),
+                "every turn-injected record was answered as kept, skipped".to_string(),
+            ));
+            return Ok(Vec::new());
         }
         let ids: Vec<String> = sampled
             .iter()
@@ -2708,7 +2897,8 @@ impl StewardEngine {
         // forgotten since, or that now lies in a scope this dream does not
         // cover, is not judged either: nothing of it enters the prompt.
         records.retain(|record| {
-            !record.scope.kept_apart_by_its_key()
+            record.scope.realm() == self.realm
+                && !record.scope.kept_apart_by_its_key()
                 && !matches!(
                     record.status,
                     crate::memory::records::RecordStatus::Tombstoned
@@ -2744,14 +2934,17 @@ impl StewardEngine {
         // (a build-surface session key points at spawn assembly, not at a
         // turn where the record could have proven useful), of the records
         // that are judged.
-        let judged: HashSet<&str> = records.iter().map(|record| record.id.as_str()).collect();
+        let mut judged: HashMap<&str, &MemoryScope> = records
+            .iter()
+            .map(|record| (record.id.as_str(), &record.scope))
+            .collect();
         let mut evidence_text = String::new();
         let mut sessions_seen = HashSet::new();
         for entry in turn_ledger.iter().copied() {
             if evidence_text.len() > MAX_GATHERED_TOTAL_BYTES / 2 {
                 break;
             }
-            if !judged.contains(entry.record_id.as_str()) {
+            if !judged.contains_key(entry.record_id.as_str()) {
                 continue;
             }
             let Some(session) = entry.session_key.as_deref() else {
@@ -2795,9 +2988,13 @@ impl StewardEngine {
             evidence_text.push_str("(no evidence windows resolvable)");
         }
         let template = self.profile.phase_template("usage_audit")?;
-        let prompt = template
-            .replace("{{usage_sample}}", &sample_text)
-            .replace("{{evidence}}", &evidence_text);
+        let prompt = crate::memory::prompt_render::fill(
+            &template,
+            &[
+                ("{{usage_sample}}", sample_text.as_str()),
+                ("{{evidence}}", evidence_text.as_str()),
+            ],
+        );
         let verdicts: Vec<UsageVerdict> = self
             .structured_call(
                 prompt,
@@ -2805,21 +3002,34 @@ impl StewardEngine {
                 "exactly one JSON array of {record_id, verdict, rationale} objects",
             )
             .await?;
-        let known: HashSet<&str> = records.iter().map(|record| record.id.as_str()).collect();
         let mut applied = Vec::new();
-        let mut load_bearing_ids = Vec::new();
         for verdict in verdicts {
-            if !known.contains(verdict.record_id.as_str()) {
+            let id = verdict.record_id.as_str();
+            let Some(&scope) = judged.get(id) else {
                 run.skips.push(format!(
-                    "usage verdict for unknown record '{}', dropped",
-                    verdict.record_id
+                    "usage verdict for unknown or already judged record '{id}', dropped"
                 ));
                 continue;
-            }
+            };
             match verdict.verdict.as_str() {
                 "load_bearing" => {
                     run.verdicts.usage_load_bearing += 1;
-                    load_bearing_ids.push(verdict.record_id.clone());
+                    if self.write_scopes.excludes(scope) {
+                        run.skips.push(format!(
+                            "usage counter for '{id}' skipped: steward write_scopes is '{}'",
+                            self.write_scopes.as_str()
+                        ));
+                    } else {
+                        match self.store.mark_judged_useful_in_scope(scope, id).await {
+                            Ok(true) => {}
+                            Ok(false) => run.skips.push(format!(
+                                "usage counter for '{id}' skipped: no current row in its scope"
+                            )),
+                            Err(err) => run
+                                .skips
+                                .push(format!("usage counter for '{id}' skipped: {err}")),
+                        }
+                    }
                 }
                 "dead_weight" => run.verdicts.usage_dead_weight += 1,
                 "unknown" => {}
@@ -2829,16 +3039,8 @@ impl StewardEngine {
                     continue;
                 }
             }
+            judged.remove(id);
             applied.push((verdict.record_id, verdict.verdict, verdict.rationale));
-        }
-        if !load_bearing_ids.is_empty()
-            && let Err(err) = self
-                .store
-                .mark_usage(&load_bearing_ids, UsageEvent::JudgedUseful)
-                .await
-        {
-            run.skips
-                .push(format!("mark_usage(JudgedUseful) failed: {err}"));
         }
         run.phases.push((
             "usage_audit".to_string(),
@@ -2865,6 +3067,7 @@ impl StewardEngine {
         raw_ops: Vec<RawStewardOp>,
         known_ids: &HashSet<String>,
         operator_ids: &HashSet<String>,
+        law: &ConsolidateWriteLaw<'_>,
         run_id: &str,
         run: &mut DreamRun,
     ) -> (Vec<StagedOp>, HashMap<String, String>) {
@@ -2876,12 +3079,33 @@ impl StewardEngine {
             run_id,
             run,
             self.operator_routing,
+            law,
         )
     }
 }
 
+/// Where a consolidate op may write: a create lands only in a scope the
+/// dream covers, and the steward's write limit
+/// ([`StewardWriteScopes`]) applies to every op.
+struct ConsolidateWriteLaw<'a> {
+    /// The dream's slice of the realm. `None` covers every scope (the eval
+    /// harness, which maps a reply outside any dream).
+    partition: Option<&'a DreamPartition>,
+    write_scopes: StewardWriteScopes,
+    /// The scope of each existing record the ops name. Read from the store
+    /// only when a limit is set; an id it does not hold has no known scope.
+    record_scopes: &'a HashMap<String, MemoryScope>,
+}
+
+/// What a dream run's skips record for a create whose scope the mapper
+/// cannot use: a scope it cannot build, and a scope the dream does not
+/// cover. One wording for both, with no kind and no key; the reason is in
+/// the log.
+const UNUSABLE_SCOPE_SKIP: &str = "create op with missing/unknown scope, dropped";
+
 /// Shell-side sanitation of a consolidate op list (free so the eval
 /// harness exercises the exact production mapping).
+#[allow(clippy::too_many_arguments)]
 fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher>(
     realm: &str,
     raw_ops: Vec<RawStewardOp>,
@@ -2890,6 +3114,7 @@ fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher
     run_id: &str,
     run: &mut DreamRun,
     allow_operator: bool,
+    law: &ConsolidateWriteLaw<'_>,
 ) -> (Vec<StagedOp>, HashMap<String, String>) {
     // First pass: collect declared create ids for namespacing.
     let mut created_ids: HashMap<String, String> = HashMap::new();
@@ -2915,10 +3140,38 @@ fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher
             .cloned()
             .unwrap_or_else(|| id.to_string())
     };
-    let known = |id: &str| known_ids.contains(id) || created_ids.contains_key(id);
+    let limited = law.write_scopes != StewardWriteScopes::All;
+    // The scope each op that declares an id writes, for the ops after it,
+    // and the declared ids whose op was dropped: a later op that names one
+    // is dropped on its own, where it would fail the whole group at
+    // validation.
+    let mut declared_scopes: HashMap<String, MemoryScope> = HashMap::new();
+    let mut dropped: HashSet<String> = HashSet::new();
+    let mut declaring: Option<(String, usize)> = None;
 
     let mut ops = Vec::new();
     for raw in raw_ops {
+        if let Some((id, len)) = declaring.take()
+            && ops.len() == len
+        {
+            dropped.insert(id);
+        }
+        if (raw.op == "create" || raw.op == "supersede")
+            && let Some(id) = raw.id.as_deref()
+        {
+            declaring = Some((id.to_string(), ops.len()));
+        }
+        let known = |id: &str| {
+            known_ids.contains(id) || (created_ids.contains_key(id) && !dropped.contains(id))
+        };
+        // The scope of a record an op names: the scope an earlier op of
+        // this group writes, or an existing record's as the store read it.
+        let scope_of = |id: &str| -> Option<MemoryScope> {
+            declared_scopes
+                .get(id)
+                .or_else(|| law.record_scopes.get(id))
+                .cloned()
+        };
         let drop_op = |reason: String, run: &mut DreamRun| {
             tracing::warn!(run_id, reason, "agent memory steward: op dropped");
             run.skips.push(reason);
@@ -3037,12 +3290,54 @@ fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher
                         .as_ref()
                         .and_then(|scope| scope_for_realm(realm, &scope.kind, &scope.key))
                     else {
+                        drop_op(UNUSABLE_SCOPE_SKIP.to_string(), run);
+                        continue;
+                    };
+                    // A create into a scope the dream does not cover is
+                    // dropped. The run's skips record it as a create whose
+                    // scope cannot be used; the reason goes to the log only,
+                    // and never the key the model wrote.
+                    if let Some(partition) = law.partition
+                        && !partition.covers(&scope)
+                    {
+                        tracing::warn!(
+                            run_id,
+                            scope_kind = scope.kind_str(),
+                            "agent memory steward: create op dropped: the dream does not cover \
+                             its scope"
+                        );
+                        run.skips.push(UNUSABLE_SCOPE_SKIP.to_string());
+                        continue;
+                    }
+                    if law.write_scopes.excludes(&scope) {
                         drop_op(
-                            "create op with missing/unknown scope, dropped".to_string(),
+                            format!(
+                                "create op targets {} scope, dropped: steward write_scopes is \
+                                 '{}'",
+                                scope.kind_str(),
+                                law.write_scopes.as_str()
+                            ),
                             run,
                         );
                         continue;
-                    };
+                    }
+                    if law.write_scopes == StewardWriteScopes::OwnIdentity
+                        && let Some(reason) =
+                            own_identity_refusal(&scope, &raw.derived_from, scope_of, true)
+                    {
+                        drop_op(
+                            format!(
+                                "create op into {} '{}' dropped: {reason}",
+                                scope.kind_str(),
+                                scope.key()
+                            ),
+                            run,
+                        );
+                        continue;
+                    }
+                    if let Some(id) = raw.id.as_deref() {
+                        declared_scopes.insert(id.to_string(), scope.clone());
+                    }
                     ops.push(StagedOp::Create {
                         id: raw.id.as_deref().map(resolve),
                         scope,
@@ -3064,6 +3359,31 @@ fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher
                             run,
                         );
                         continue;
+                    }
+                    // A supersede writes its prior's scope.
+                    let prior_scope = scope_of(prior);
+                    if limited {
+                        let refusal = excluded_target(law.write_scopes, prior_scope.as_ref())
+                            .or_else(|| {
+                                let scope = prior_scope.as_ref()?;
+                                (law.write_scopes == StewardWriteScopes::OwnIdentity)
+                                    .then(|| {
+                                        own_identity_refusal(
+                                            scope,
+                                            &raw.derived_from,
+                                            scope_of,
+                                            false,
+                                        )
+                                    })
+                                    .flatten()
+                            });
+                        if let Some(reason) = refusal {
+                            drop_op(format!("supersede op on '{prior}' dropped: {reason}"), run);
+                            continue;
+                        }
+                    }
+                    if let (Some(id), Some(scope)) = (raw.id.as_deref(), prior_scope) {
+                        declared_scopes.insert(id.to_string(), scope);
                     }
                     ops.push(StagedOp::Supersede {
                         id: raw.id.as_deref().map(resolve),
@@ -3094,6 +3414,12 @@ fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher
                     drop_op(format!("tombstone op for unknown '{id}', dropped"), run);
                     continue;
                 }
+                if limited
+                    && let Some(reason) = excluded_target(law.write_scopes, scope_of(id).as_ref())
+                {
+                    drop_op(format!("tombstone op on '{id}' dropped: {reason}"), run);
+                    continue;
+                }
                 ops.push(StagedOp::Tombstone {
                     id: resolve(id),
                     rationale: raw.rationale.clone(),
@@ -3116,6 +3442,12 @@ fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher
                 }
                 if !known(id) {
                     drop_op(format!("retier op for unknown '{id}', dropped"), run);
+                    continue;
+                }
+                if limited
+                    && let Some(reason) = excluded_target(law.write_scopes, scope_of(id).as_ref())
+                {
+                    drop_op(format!("retier op on '{id}' dropped: {reason}"), run);
                     continue;
                 }
                 let Some(trust) = raw.trust.as_deref().and_then(TrustTier::parse) else {
@@ -3149,7 +3481,197 @@ fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher
     (ops, created_ids)
 }
 
+/// Why the write limit stops an op on an existing record whose scope is
+/// `scope`; `None` when it does not. A record whose scope is not known
+/// (`scope` is `None`) is not written under a limit.
+fn excluded_target(
+    write_scopes: StewardWriteScopes,
+    scope: Option<&MemoryScope>,
+) -> Option<String> {
+    match scope {
+        None => Some(format!(
+            "steward write_scopes is '{}' and the record's scope is not known",
+            write_scopes.as_str()
+        )),
+        Some(scope) if write_scopes.excludes(scope) => Some(format!(
+            "the record is in {} scope and steward write_scopes is '{}'",
+            scope.kind_str(),
+            write_scopes.as_str()
+        )),
+        Some(_) => None,
+    }
+}
+
+/// `write_scopes = "own_identity"`: every source a write names must be a
+/// record of the scope it writes (`target`), and a create must name at
+/// least one. `None` when the write passes. The sources are the lineage the
+/// model declares; text taken from a record it does not declare is not seen
+/// here.
+fn own_identity_refusal(
+    target: &MemoryScope,
+    sources: &[String],
+    scope_of: impl Fn(&str) -> Option<MemoryScope>,
+    sources_required: bool,
+) -> Option<String> {
+    if sources_required && sources.is_empty() {
+        return Some(
+            "steward write_scopes is 'own_identity' and the op names no source record".to_string(),
+        );
+    }
+    sources
+        .iter()
+        .find(|source| scope_of(source.as_str()).as_ref() != Some(target))
+        .map(|source| {
+            format!(
+                "steward write_scopes is 'own_identity' and its source '{source}' is not a \
+                 record of that scope"
+            )
+        })
+}
+
 impl StewardEngine {
+    /// The scope of each existing record the consolidate ops name, for the
+    /// write limit. Empty without a limit: nothing is read then. A failed
+    /// read leaves the scopes unknown, and the mapper drops an op on a
+    /// record whose scope it does not know.
+    async fn consolidate_record_scopes(
+        &self,
+        raw_ops: &[RawStewardOp],
+        known_ids: &HashSet<String>,
+        run: &mut DreamRun,
+    ) -> HashMap<String, MemoryScope> {
+        if self.write_scopes == StewardWriteScopes::All {
+            return HashMap::new();
+        }
+        let ids: Vec<String> = raw_ops
+            .iter()
+            .flat_map(|raw| {
+                raw.id
+                    .iter()
+                    .chain(raw.prior.iter())
+                    .chain(raw.derived_from.iter())
+            })
+            .filter(|id| known_ids.contains(id.as_str()))
+            .cloned()
+            .collect::<BTreeSet<String>>()
+            .into_iter()
+            .collect();
+        if ids.is_empty() {
+            return HashMap::new();
+        }
+        match self.store.records_by_ids(&self.realm, &ids).await {
+            Ok(records) => records
+                .into_iter()
+                .map(|record| (record.id, record.scope))
+                .collect(),
+            Err(err) => {
+                run.skips.push(format!(
+                    "write_scopes: the scopes of the records the ops name could not be read \
+                     ({err}); ops on existing records are dropped"
+                ));
+                HashMap::new()
+            }
+        }
+    }
+
+    /// The backstop behind every door of the write limit: the first op of
+    /// `ops` that would write a scope the limit excludes, described; `None`
+    /// when the group may commit, and at once when there is no limit. The
+    /// doors drop or hold such an op before it gets here, so a hit refuses
+    /// the whole group: a group is one unit. An existing record's scope is
+    /// read from the store; a failed read, or a record the store does not
+    /// hold, refuses the group too.
+    async fn excluded_scope_op(&self, ops: &[StagedOp]) -> Option<String> {
+        let write_scopes = self.write_scopes;
+        if write_scopes == StewardWriteScopes::All {
+            return None;
+        }
+        let mut ids = BTreeSet::new();
+        for op in ops {
+            match op {
+                StagedOp::Supersede { prior, .. } => {
+                    ids.insert(prior.clone());
+                }
+                StagedOp::Tombstone { id, .. }
+                | StagedOp::Retier { id, .. }
+                | StagedOp::SetRank { id, .. } => {
+                    ids.insert(id.clone());
+                }
+                StagedOp::Create { .. } => {}
+            }
+            if write_scopes == StewardWriteScopes::OwnIdentity
+                && let StagedOp::Create { derived_from, .. }
+                | StagedOp::Supersede { derived_from, .. } = op
+            {
+                ids.extend(derived_from.iter().cloned());
+            }
+        }
+        let ids: Vec<_> = ids.into_iter().collect();
+        let mut scopes: HashMap<String, MemoryScope> = if ids.is_empty() {
+            HashMap::new()
+        } else {
+            match self.store.records_by_ids(&self.realm, &ids).await {
+                Ok(records) => records
+                    .into_iter()
+                    .map(|record| (record.id, record.scope))
+                    .collect(),
+                Err(err) => {
+                    return Some(format!(
+                        "steward write_scopes is '{}' and the scopes of its records could not \
+                         be read ({err})",
+                        write_scopes.as_str()
+                    ));
+                }
+            }
+        };
+        for op in ops {
+            let (target, scope, declared) = match op {
+                StagedOp::Create { id, scope, .. } => (None, Some(scope.clone()), id.as_ref()),
+                StagedOp::Supersede { id, prior, .. } => (
+                    Some(prior.as_str()),
+                    scopes.get(prior).cloned(),
+                    id.as_ref(),
+                ),
+                StagedOp::Tombstone { id, .. }
+                | StagedOp::Retier { id, .. }
+                | StagedOp::SetRank { id, .. } => {
+                    (Some(id.as_str()), scopes.get(id).cloned(), None)
+                }
+            };
+            let refusal = excluded_target(write_scopes, scope.as_ref()).or_else(|| {
+                let scope = scope.as_ref()?;
+                if write_scopes != StewardWriteScopes::OwnIdentity
+                    || !matches!(scope, MemoryScope::Identity { .. })
+                {
+                    return None;
+                }
+                let (StagedOp::Create { derived_from, .. }
+                | StagedOp::Supersede { derived_from, .. }) = op
+                else {
+                    return None;
+                };
+                own_identity_refusal(
+                    scope,
+                    derived_from,
+                    |id| scopes.get(id).cloned(),
+                    target.is_none(),
+                )
+            });
+            if let Some(reason) = refusal {
+                let kind = op.kind_str();
+                return Some(match target {
+                    Some(id) => format!("{kind} op on '{id}': {reason}"),
+                    None => format!("{kind} op: {reason}"),
+                });
+            }
+            // Only a preceding, admitted op can supply an in-batch source.
+            if let (Some(id), Some(scope)) = (declared, scope) {
+                scopes.insert(id.clone(), scope);
+            }
+        }
+        None
+    }
+
     /// Stage → validate → commit one atomic op group. Validation failures
     /// drop the whole group loudly (the group is a semantic unit; §8.4
     /// crash semantics guarantee nothing partial lands). Returns committed
@@ -3168,6 +3690,16 @@ impl StewardEngine {
         run: &mut DreamRun,
     ) -> usize {
         if ops.is_empty() {
+            return 0;
+        }
+        if let Some(reason) = self.excluded_scope_op(&ops).await {
+            tracing::warn!(
+                run_id,
+                group,
+                reason,
+                "agent memory steward: group refused by the write limit"
+            );
+            run.skips.push(format!("group '{group}' refused: {reason}"));
             return 0;
         }
         let batch = StagedMutationBatch {
@@ -3250,11 +3782,14 @@ impl StewardEngine {
         } else {
             "inactive: the shell holds every accept until the operator scope is turned on."
         };
-        let prompt = self
-            .profile
-            .phase_template("operator_proposals")?
-            .replace("{{operator_scope}}", operator_scope)
-            .replace("{{proposals}}", &render_operator_proposals(&shown));
+        let proposals_text = render_operator_proposals(&shown);
+        let prompt = crate::memory::prompt_render::fill(
+            &self.profile.phase_template("operator_proposals")?,
+            &[
+                ("{{operator_scope}}", operator_scope),
+                ("{{proposals}}", proposals_text.as_str()),
+            ],
+        );
         let reply: OperatorProposalReply = self
             .structured_call(
                 prompt,
@@ -3316,6 +3851,31 @@ impl StewardEngine {
                     proposal.proposal_id
                 ));
                 continue;
+            }
+            // A proposal carries no source record IDs. Its author, evidence
+            // and destination are not proof of same-identity lineage. Hold
+            // it rather than staging a write or an approval it cannot pass.
+            if matches!(verdict.verdict.as_str(), "accept" | "promote_pending_gate") {
+                let reason = excluded_target(self.write_scopes, Some(&proposal.scope)).or_else(|| {
+                    (self.write_scopes == StewardWriteScopes::OwnIdentity
+                        && matches!(&proposal.scope, MemoryScope::Identity { .. }))
+                    .then(|| "steward write_scopes is 'own_identity' and the proposal names no source record".to_string())
+                });
+                if let Some(reason) = reason {
+                    run.skips.push(format!(
+                        "proposal '{}' held: {reason}",
+                        proposal.proposal_id
+                    ));
+                    if self
+                        .store
+                        .set_proposal_status(&self.realm, &proposal.proposal_id, "held")
+                        .await
+                        .is_ok()
+                    {
+                        run.verdicts.proposals_held += 1;
+                    }
+                    continue;
+                }
             }
             match verdict.verdict.as_str() {
                 // §10.1 deterministic law (shell, not LLM judgment): a
@@ -3384,7 +3944,8 @@ impl StewardEngine {
                         && !self.operator_routing =>
                 {
                     run.skips.push(format!(
-                        "proposal '{}' targets operator scope while operator_scope is off;                          held for re-dream",
+                        "proposal '{}' targets operator scope while operator_scope is off; \
+                         held for re-dream",
                         proposal.proposal_id
                     ));
                     if self
@@ -3564,6 +4125,23 @@ impl StewardEngine {
             // No verdict event here: a judgment is not an applied outcome.
             // A release or tombstone is reported by the store once its review
             // commits, a promotion by its gate, and a hold changes nothing.
+            //
+            // The write limit: a quarantined record of an excluded scope is
+            // neither released nor tombstoned by the dream (both change that
+            // scope in place); an operator reviews it.
+            if self.write_scopes.excludes(&record.scope)
+                && matches!(verdict.verdict.as_str(), "release" | "tombstone")
+            {
+                run.skips.push(format!(
+                    "quarantine {} of '{}' skipped: the record is in {} scope and steward \
+                     write_scopes is '{}'",
+                    verdict.verdict,
+                    record.id,
+                    record.scope.kind_str(),
+                    self.write_scopes.as_str()
+                ));
+                continue;
+            }
             match verdict.verdict.as_str() {
                 // Release and tombstone run the store's review transaction,
                 // the one an operator's decision runs (memory/review.rs):
@@ -3778,6 +4356,17 @@ impl StewardEngine {
             ));
             return false;
         };
+        // The write limit: no promotion into an excluded scope is staged
+        // for an operator to approve.
+        if self.write_scopes.excludes(&scope) {
+            run.skips.push(format!(
+                "gated promotion of '{source_id}' not staged: it targets {} scope and steward \
+                 write_scopes is '{}'",
+                scope.kind_str(),
+                self.write_scopes.as_str()
+            ));
+            return false;
+        }
         let title = record.title.clone();
         let mut ops = vec![StagedOp::Create {
             id: None,
@@ -3868,8 +4457,9 @@ impl StewardEngine {
     }
 
     /// Resolve a gating decision for one of this realm's staged
-    /// promotions. Called by [`PromotionGateResolver`]; unknown pending
-    /// ids are not ours and are ignored.
+    /// promotions. Called by [`PromotionGateResolver`], and by a gateway's
+    /// start for the ends no steward heard; unknown pending ids are not
+    /// ours and are ignored.
     pub async fn resolve_gating_notice(&self, notice: GatingResolutionNotice) {
         // A pre-epoch sequential pending ID was reissued by every restart, so
         // a decision under one (including a gate restored from such a
@@ -3901,43 +4491,126 @@ impl StewardEngine {
             }
         };
         if notice.approved {
-            let token = crate::memory::staged::StageToken {
-                realm: self.realm.clone(),
-                token: promotion.stage_token.clone(),
-            };
-            match self.store.commit(token).await {
-                Ok(receipt) => {
-                    self.settle_promotion(&notice.pending_id, "committed").await;
-                    // Proposal-sourced gates (record_id carries the "prop-"
-                    // token minted by `propose`) resolve their proposal on
-                    // approval — otherwise the proposal re-enters every
-                    // later dream forever and mints duplicates.
-                    self.resolve_gated_proposal(&promotion.record_id, "accepted")
-                        .await;
+            // The write limit wins over an approval: a promotion staged
+            // while the steward had no limit is not committed into a scope
+            // the limit now excludes. Its batch is discarded and it is
+            // settled as expired (one whose batch was applied before is
+            // published already, and is settled committed).
+            if self.write_scopes != StewardWriteScopes::All
+                && matches!(promotion.scope_kind.as_str(), "mob" | "realm")
+            {
+                tracing::warn!(
+                    pending_id = %notice.pending_id,
+                    record_id = %promotion.record_id,
+                    scope_kind = %promotion.scope_kind,
+                    write_scopes = self.write_scopes.as_str(),
+                    "agent memory steward: approved promotion not committed: the steward's \
+                     write_scopes excludes its target scope; marking expired"
+                );
+                self.end_promotion(&promotion, "expired").await;
+                return;
+            }
+            // An approval is three writes: the staged batch, the resolution
+            // of the proposal the promotion was made from (an open proposal
+            // is judged again by every later dream, and a second approval
+            // would publish its record twice) and the promotion's
+            // settlement. They are the store's one unit
+            // ([`StewardStore::commit_gated_promotion`]).
+            match self
+                .store
+                .commit_gated_promotion(&self.realm, &notice.pending_id)
+                .await
+            {
+                Ok(GatedPromotionCommit::Committed(receipt)) => {
                     tracing::info!(
                         pending_id = %notice.pending_id,
                         record_id = %promotion.record_id,
                         applied_ops = receipt.applied_ops,
                         "agent memory steward: gated promotion committed on approval"
                     );
-                    self.emit(MemoryTimelineEvent::RecordPromoted {
-                        realm: self.realm.clone(),
-                        record_id: receipt
-                            .memory_ids
-                            .first()
-                            .cloned()
-                            .unwrap_or_else(|| promotion.record_id.clone()),
-                        source_record_id: Some(promotion.record_id.clone()),
-                        scope_kind: promotion.scope_kind.clone(),
-                        scope_key: promotion.scope_key.clone(),
-                        proposal_id: None,
-                        gated: true,
-                    });
+                    self.emit(
+                        self.promoted(
+                            &promotion,
+                            receipt
+                                .memory_ids
+                                .into_iter()
+                                .next()
+                                .unwrap_or_else(|| promotion.record_id.clone()),
+                        ),
+                    );
+                }
+                Ok(GatedPromotionCommit::AlreadyApplied { memory_ids }) => {
+                    // A process ended after the batch was applied and
+                    // before the promotion was settled; the store told the
+                    // batch by what its own transaction left.
+                    tracing::warn!(
+                        pending_id = %notice.pending_id,
+                        record_id = %promotion.record_id,
+                        "agent memory steward: gated promotion was committed before it was \
+                         settled; settled committed"
+                    );
+                    self.emit(
+                        self.promoted(
+                            &promotion,
+                            memory_ids
+                                .into_iter()
+                                .next()
+                                .unwrap_or_else(|| promotion.record_id.clone()),
+                        ),
+                    );
+                }
+                Ok(GatedPromotionCommit::NotPending) => {
+                    tracing::info!(
+                        pending_id = %notice.pending_id,
+                        "agent memory steward: gated promotion was already resolved; left as it is"
+                    );
+                }
+                Err(err @ (AgentMemoryError::Io(_) | AgentMemoryError::Timeout(_))) => {
+                    // The store could not write now, and it applies an
+                    // approval whole or not at all: nothing was published
+                    // and the promotion still waits. The gating audit keeps
+                    // the approval, and the gateway's next start applies it.
+                    tracing::warn!(
+                        pending_id = %notice.pending_id,
+                        record_id = %promotion.record_id,
+                        error = %err,
+                        "agent memory steward: the approval of a gated promotion could not be \
+                         written; the promotion still waits, and the approval is applied when \
+                         the gateway next starts"
+                    );
                 }
                 Err(err) => {
-                    // Nothing was published: the batch is gone (expired, or
-                    // invalidated by an operator's tombstone) or no longer
-                    // validates against its origin.
+                    // The batch cannot be applied: its token is spent or
+                    // unknown, or the batch no longer validates against its
+                    // origin. The bundled store tells a batch that was
+                    // applied before by what the batch's own transaction
+                    // left and answers `AlreadyApplied`, so only a store
+                    // that keeps the trait's own `commit_gated_promotion`
+                    // comes here with one: a process that ended between its
+                    // commit and the writes that follow left an applied
+                    // batch, its token spent, behind a promotion that still
+                    // waits. For a promotion made from a record the lineage
+                    // the batch wrote shows it, and the promotion is settled
+                    // as what it is.
+                    if let Some(promoted) = self.record_promoted_from(&promotion).await {
+                        tracing::warn!(
+                            pending_id = %notice.pending_id,
+                            record_id = %promotion.record_id,
+                            promoted_id = %promoted,
+                            "agent memory steward: gated promotion was committed before it was \
+                             settled; marking committed"
+                        );
+                        if self.settle_promotion(&notice.pending_id, "committed").await {
+                            self.emit(self.promoted(&promotion, promoted));
+                        }
+                        return;
+                    }
+                    // Nothing was published, as far as the records tell: the
+                    // batch is gone (expired, or invalidated by an operator's
+                    // tombstone) or no longer validates against its origin.
+                    // (An applied batch of a promotion made from a proposal
+                    // leaves no lineage, so in such a store that one reads
+                    // as gone too.)
                     tracing::warn!(
                         pending_id = %notice.pending_id,
                         error = %err,
@@ -3968,20 +4641,20 @@ impl StewardEngine {
                 ),
             }
         } else {
-            let token = crate::memory::staged::StageToken {
-                realm: self.realm.clone(),
-                token: promotion.stage_token.clone(),
-            };
-            let _ = self.store.discard_stage(token).await;
             // A withdrawal (`meta/gating/withdraw`) is the requester's, not an
             // operator verdict: like a timeout it leaves the proposal held and
-            // re-dreamable instead of rejecting it.
-            let status = if notice.cause == "timeout_fallback" || notice.cause == "withdrawn" {
+            // re-dreamable instead of rejecting it. So does a gate the gating
+            // owner no longer knows ([`GATE_NOT_KNOWN_CAUSE`]): nobody decided
+            // it.
+            let status = if matches!(
+                notice.cause.as_str(),
+                "timeout_fallback" | "withdrawn" | GATE_NOT_KNOWN_CAUSE
+            ) {
                 "expired"
             } else {
                 "denied"
             };
-            if !self.settle_promotion(&notice.pending_id, status).await {
+            if !self.end_promotion(&promotion, status).await {
                 return;
             }
             // An explicit operator denial rejects a proposal-sourced gate's
@@ -3999,6 +4672,127 @@ impl StewardEngine {
                 "agent memory steward: gated promotion discarded"
             );
         }
+    }
+
+    /// The record a gated promotion's batch created, where the lineage the
+    /// batch wrote shows that it was applied. Asked only of a store that
+    /// keeps the trait's own [`StewardStore::commit_gated_promotion`]: the
+    /// bundled store tells an applied batch by its audit rows and never
+    /// leaves one behind a promotion that waits.
+    ///
+    /// The batch of a promotion made from a record creates the promoted
+    /// record, which names the source in its `derived_from`, and tombstones
+    /// the source, in one transaction: a tombstoned source together with a
+    /// record of the target scope that names it is that batch's doing. A
+    /// promotion made from a proposal leaves no such lineage (the record
+    /// its batch creates names no source), and `None` is answered for it:
+    /// a write is not recognised by its content.
+    async fn record_promoted_from(&self, promotion: &PendingPromotion) -> Option<String> {
+        let source = self
+            .store
+            .records_by_ids(&self.realm, std::slice::from_ref(&promotion.record_id))
+            .await
+            .ok()?
+            .into_iter()
+            .next()?;
+        if source.status != RecordStatus::Tombstoned {
+            return None;
+        }
+        self.store
+            .recent_records(&self.realm, PROMOTED_RECORD_LOOKBACK)
+            .await
+            .ok()?
+            .into_iter()
+            .find(|record| {
+                record.scope.kind_str() == promotion.scope_kind
+                    && record.scope.key() == promotion.scope_key
+                    && record.derived_from.contains(&promotion.record_id)
+            })
+            .map(|record| record.id)
+    }
+
+    /// The timeline's word of a gated promotion that is published: the
+    /// record `record_id` its batch created, from the source the promotion
+    /// was made from.
+    fn promoted(&self, promotion: &PendingPromotion, record_id: String) -> MemoryTimelineEvent {
+        MemoryTimelineEvent::RecordPromoted {
+            realm: self.realm.clone(),
+            record_id,
+            source_record_id: Some(promotion.record_id.clone()),
+            scope_kind: promotion.scope_kind.clone(),
+            scope_key: promotion.scope_key.clone(),
+            proposal_id: None,
+            gated: true,
+        }
+    }
+
+    /// End a gated promotion with no approval applied: its gate ran out,
+    /// was withdrawn, rejected or is no longer known, the store's own
+    /// expiry came, or the steward may not write where an approval would
+    /// publish. Its staged batch is discarded and it is settled `status`
+    /// (`denied` or `expired`), as the store's one unit
+    /// ([`StewardStore::end_gated_promotion`]). True where this call
+    /// settled it so.
+    ///
+    /// A promotion the store shows as published already (a process ended
+    /// between its batch and its settlement, in a release that made the
+    /// writes one after the other) is published whatever became of its
+    /// gate: the store settles it committed, and its publication is told on
+    /// the timeline. That is no settlement as `status`, and false is
+    /// answered.
+    async fn end_promotion(&self, promotion: &PendingPromotion, status: &str) -> bool {
+        match self
+            .store
+            .end_gated_promotion(&self.realm, &promotion.pending_id, status)
+            .await
+        {
+            Ok(GatedPromotionEnd::Ended) => true,
+            Ok(GatedPromotionEnd::AlreadyApplied { memory_ids }) => {
+                tracing::warn!(
+                    pending_id = %promotion.pending_id,
+                    record_id = %promotion.record_id,
+                    status,
+                    "agent memory steward: gated promotion was committed before it was \
+                     settled; settled committed, whatever end its gate had"
+                );
+                self.emit(
+                    self.promoted(
+                        promotion,
+                        memory_ids
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| promotion.record_id.clone()),
+                    ),
+                );
+                false
+            }
+            Ok(GatedPromotionEnd::NotPending) => {
+                tracing::info!(
+                    pending_id = %promotion.pending_id,
+                    status,
+                    "agent memory steward: gated promotion was already resolved; left as it is"
+                );
+                false
+            }
+            Err(err) => {
+                tracing::warn!(
+                    pending_id = %promotion.pending_id,
+                    status,
+                    error = %err,
+                    "agent memory steward: gated promotion resolution failed"
+                );
+                false
+            }
+        }
+    }
+
+    /// This realm's promotions that wait on a gate, oldest first: what a
+    /// gateway reads at its start to settle the ones whose gate ended while
+    /// no steward listened.
+    pub(crate) async fn waiting_promotions(
+        &self,
+    ) -> Result<Vec<PendingPromotion>, AgentMemoryError> {
+        self.store.pending_promotions(&self.realm).await
     }
 
     /// Resolve a gated promotion's mapping if it is still pending. False
@@ -4212,16 +5006,23 @@ impl StewardEngine {
                 truncate_utf8_boundary(&render_defanged(&record.body), MAX_RENDERED_BODY_BYTES),
             ));
         }
-        let prompt = template
-            .replace("{{mob_context}}", mob_context_text)
-            .replace(
-                "{{identity}}",
-                &format!(
-                    "identity '{}' (retired: {})",
-                    harvest.identity, harvest.cause
-                ),
-            )
-            .replace("{{records}}", &records_text);
+        let identity_text = format!(
+            "identity '{}' (retired: {})",
+            harvest.identity, harvest.cause
+        );
+        // The deployment's guidance, where the engine was given one, is the
+        // last section of the interview's prompt.
+        let prompt = with_guidance(
+            self.guidance(),
+            crate::memory::prompt_render::fill(
+                template,
+                &[
+                    ("{{mob_context}}", mob_context_text),
+                    ("{{identity}}", identity_text.as_str()),
+                    ("{{records}}", records_text.as_str()),
+                ],
+            ),
+        );
         let verdicts: Vec<HarvestVerdict> = self
             .structured_call(
                 prompt,
@@ -4253,6 +5054,18 @@ impl StewardEngine {
                             "harvest promote of quarantined '{}' downgraded to keep \
                              (quarantine promotion is gated)",
                             record.id
+                        ));
+                        continue;
+                    }
+                    // The write limit: nothing is promoted into mob scope.
+                    // The verdict becomes a keep, so the source is not
+                    // tombstoned either.
+                    if self.write_scopes != StewardWriteScopes::All {
+                        run.skips.push(format!(
+                            "harvest promote of '{}' downgraded to keep: steward write_scopes \
+                             is '{}'",
+                            record.id,
+                            self.write_scopes.as_str()
                         ));
                         continue;
                     }
@@ -4356,27 +5169,67 @@ impl MemberAgentEventSink for StewardTriggers {
     }
 }
 
+/// The cause of the notice a gateway replays, at its start, for a promotion
+/// whose gate the gating owner neither holds nor kept an end of (a gate
+/// dropped at the owner's bound on pending requests, or one whose end has
+/// left its bounded audit): nobody can decide such a gate.
+/// [`StewardEngine::resolve_gating_notice`] settles it as a timeout: the
+/// promotion is expired, and its source may be proposed again.
+pub(crate) const GATE_NOT_KNOWN_CAUSE: &str = "gate_not_known";
+
 /// Wires gating decisions back to staged promotion commits (§10.2). The
 /// runtime notifies synchronously from inside its handle lock; this
 /// resolver defers the store work onto the runtime.
+///
+/// It settles the ends it is told one at a time, in the order it is told
+/// them: an escalation re-keys its promotion to the successor gate before
+/// the end of that successor is settled, also where the two are told one
+/// right after the other. Registered through
+/// `UnifiedRuntime::register_gating_resolution_observer` on a runtime that
+/// keeps its gating state across restarts, it is told of an end once the
+/// state that records it is written, in the order the ends were decided,
+/// so no approval is applied whose record a restart would not find.
 pub struct PromotionGateResolver {
-    engine: Arc<StewardEngine>,
-    handle: tokio::runtime::Handle,
+    /// The ends this resolver was told, on their way to the one task that
+    /// settles them in that order.
+    ends: tokio::sync::mpsc::UnboundedSender<GatingResolutionNotice>,
 }
 
 impl PromotionGateResolver {
     pub fn new(engine: Arc<StewardEngine>, handle: tokio::runtime::Handle) -> Self {
-        Self { engine, handle }
+        let (ends, mut told) = tokio::sync::mpsc::unbounded_channel::<GatingResolutionNotice>();
+        handle.spawn(async move {
+            while let Some(notice) = told.recv().await {
+                let pending_id = notice.pending_id.clone();
+                let engine = Arc::clone(&engine);
+                // Each settlement runs in a task of its own, so that one
+                // that fails does not end the ones after it, and is awaited
+                // here, so that the next end is settled after this one.
+                let settled =
+                    tokio::spawn(async move { engine.resolve_gating_notice(notice).await }).await;
+                if let Err(error) = settled {
+                    tracing::error!(
+                        %pending_id,
+                        %error,
+                        "agent memory steward: the settlement of the end of a gate did not \
+                         complete"
+                    );
+                }
+            }
+        });
+        Self { ends }
     }
 }
 
 impl GatingResolutionObserver for PromotionGateResolver {
     fn on_gating_resolution(&self, notice: &GatingResolutionNotice) {
-        let engine = self.engine.clone();
-        let notice = notice.clone();
-        self.handle.spawn(async move {
-            engine.resolve_gating_notice(notice).await;
-        });
+        if self.ends.send(notice.clone()).is_err() {
+            tracing::warn!(
+                pending_id = %notice.pending_id,
+                "agent memory steward: the task that settles the ends of gates is gone; this \
+                 end is not settled here"
+            );
+        }
     }
 }
 
@@ -4684,7 +5537,10 @@ fn now_ms() -> u64 {
 pub mod eval {
     use std::collections::{HashMap, HashSet};
 
-    use super::{ConsolidateReply, DreamRun, map_consolidate_ops_impl, parse_object};
+    use super::{
+        ConsolidateReply, ConsolidateWriteLaw, DreamRun, StewardWriteScopes,
+        map_consolidate_ops_impl, parse_object,
+    };
     use crate::memory::records::{MemoryAuthor, MemoryScope, RecordStatus, TrustTier};
     use crate::memory::staged::{
         DEFAULT_TOMBSTONE_RECREATE_WINDOW_MS, StagedBatchKind, StagedBatchView,
@@ -4722,6 +5578,12 @@ pub mod eval {
             run_id,
             &mut run,
             allow_operator,
+            // A reply mapped outside a dream: no partition, no write limit.
+            &ConsolidateWriteLaw {
+                partition: None,
+                write_scopes: StewardWriteScopes::All,
+                record_scopes: &HashMap::new(),
+            },
         );
         Ok(EvalConsolidateOutcome {
             ops,
@@ -4825,17 +5687,25 @@ pub mod eval {
         usage_verdicts: &str,
         gathered: &str,
     ) -> Result<String, super::StewardError> {
-        Ok(profile
-            .phase_template("consolidate")?
-            .replace("{{mob_context}}", mob_context)
-            .replace("{{overview}}", overview)
-            .replace("{{signals}}", signals)
-            .replace("{{usage_verdicts}}", usage_verdicts)
-            .replace("{{gathered}}", gathered))
+        Ok(crate::memory::prompt_render::fill(
+            &profile.phase_template("consolidate")?,
+            &[
+                ("{{mob_context}}", mob_context),
+                ("{{overview}}", overview),
+                ("{{signals}}", signals),
+                ("{{usage_verdicts}}", usage_verdicts),
+                ("{{gathered}}", gathered),
+            ],
+        ))
     }
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+mod kept_revision_tests;
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(
     clippy::cloned_ref_to_slice_refs,
     clippy::expect_used,
@@ -4857,7 +5727,9 @@ mod tests {
     use meerkat_client::types::LlmStream;
     use std::sync::Mutex as StdMutex;
 
-    const REALM: &str = "team";
+    mod removal_binding;
+
+    pub(super) const REALM: &str = "team";
 
     #[tokio::test]
     async fn complete_text_uses_final_assistant_output() {
@@ -5013,7 +5885,7 @@ mod tests {
     /// the prompt to the scripted replies.
     type Answer = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-    struct ScriptedLlm {
+    pub(super) struct ScriptedLlm {
         replies: StdMutex<Vec<String>>,
         /// The stop reason each reply ends with, in reply order. A reply
         /// past the end of this list ends its turn.
@@ -5057,7 +5929,7 @@ mod tests {
             }
         }
 
-        fn prompts(&self) -> Vec<String> {
+        pub(super) fn prompts(&self) -> Vec<String> {
             self.prompts
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -5138,7 +6010,7 @@ mod tests {
 
     // -- scripted sources / bridges -------------------------------------------
 
-    struct ScriptedTranscripts {
+    pub(super) struct ScriptedTranscripts {
         sessions: StdMutex<HashMap<String, Vec<String>>>,
         /// Sessions of members private to a person.
         private: StdMutex<HashSet<String>>,
@@ -5173,7 +6045,7 @@ mod tests {
                 .insert(session.to_string());
         }
 
-        fn insert(&self, session: &str, messages: Vec<&str>) {
+        pub(super) fn insert(&self, session: &str, messages: Vec<&str>) {
             self.sessions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -5336,7 +6208,7 @@ mod tests {
 
     // -- store seeding ----------------------------------------------------------
 
-    fn identity_scope(identity: &str) -> MemoryScope {
+    pub(super) fn identity_scope(identity: &str) -> MemoryScope {
         MemoryScope::Identity {
             realm: REALM.to_string(),
             identity: identity.to_string(),
@@ -5362,7 +6234,7 @@ mod tests {
         }
     }
 
-    async fn seed_active(
+    pub(super) async fn seed_active(
         store: &SqliteAgentMemoryStore,
         id: &str,
         scope: &MemoryScope,
@@ -5371,7 +6243,7 @@ mod tests {
     ) {
         let batch = StagedMutationBatch {
             kind: StagedBatchKind::FreshWrite,
-            realm: REALM.to_string(),
+            realm: scope.realm().to_owned(),
             author: MemoryAuthor::Application,
             ops: vec![StagedOp::Create {
                 id: Some(id.to_string()),
@@ -5421,18 +6293,18 @@ mod tests {
         receipt.memory_id
     }
 
-    struct Fixture {
-        engine: Arc<StewardEngine>,
-        store: Arc<SqliteAgentMemoryStore>,
-        llm: Arc<ScriptedLlm>,
-        events: Arc<CollectingEventSink>,
+    pub(super) struct Fixture {
+        pub(super) engine: Arc<StewardEngine>,
+        pub(super) store: Arc<SqliteAgentMemoryStore>,
+        pub(super) llm: Arc<ScriptedLlm>,
+        pub(super) events: Arc<CollectingEventSink>,
         gating: Arc<ScriptedGatingBridge>,
         conflicts: Arc<CapturingConflictBridge>,
-        transcripts: Arc<ScriptedTranscripts>,
+        pub(super) transcripts: Arc<ScriptedTranscripts>,
         _dir: tempfile::TempDir,
     }
 
-    fn build_fixture(replies: Vec<String>, pending_ids: Vec<&str>) -> Fixture {
+    pub(super) fn build_fixture(replies: Vec<String>, pending_ids: Vec<&str>) -> Fixture {
         build_fixture_with_gate(replies, pending_ids, Arc::new(TaintedSessionGate))
     }
 
@@ -5449,6 +6321,15 @@ mod tests {
         pending_ids: Vec<&str>,
         gate: Arc<dyn LlmWriteGate>,
     ) -> Fixture {
+        build_fixture_with_scopes(llm, pending_ids, gate, StewardWriteScopes::All)
+    }
+
+    fn build_fixture_with_scopes(
+        llm: ScriptedLlm,
+        pending_ids: Vec<&str>,
+        gate: Arc<dyn LlmWriteGate>,
+        write_scopes: StewardWriteScopes,
+    ) -> Fixture {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = SqliteAgentMemoryStore::open(dir.path()).expect("store");
         store.set_llm_write_gate(gate);
@@ -5461,14 +6342,9 @@ mod tests {
         let gating = Arc::new(ScriptedGatingBridge::new(pending_ids));
         let conflicts = Arc::new(CapturingConflictBridge::default());
         let transcripts = Arc::new(ScriptedTranscripts::new());
-        let config = StewardConfig {
-            enabled: true,
-            min_signals: 1,
-            ..StewardConfig::default()
-        };
         let engine = StewardEngine::new(
             StewardProfile::embedded_default(),
-            config,
+            dream_config(),
             Arc::new(ScriptedHandle {
                 client: llm.clone(),
             }),
@@ -5476,6 +6352,7 @@ mod tests {
             transcripts.clone(),
             REALM,
         )
+        .with_write_scopes(write_scopes)
         .with_events(events.clone())
         .with_gating(gating.clone())
         .with_conflicts(conflicts.clone())
@@ -5492,15 +6369,15 @@ mod tests {
         }
     }
 
-    fn json_reply(value: serde_json::Value) -> String {
+    pub(super) fn json_reply(value: serde_json::Value) -> String {
         value.to_string()
     }
 
-    fn empty_gather() -> String {
+    pub(super) fn empty_gather() -> String {
         json_reply(serde_json::json!({"requests": []}))
     }
 
-    fn empty_consolidate() -> String {
+    pub(super) fn empty_consolidate() -> String {
         json_reply(serde_json::json!({
             "ops": [], "proposal_verdicts": [], "quarantine_verdicts": [],
             "open_loop_escalations": [], "contradictions": [], "working_set": []
@@ -9068,13 +9945,13 @@ mod tests {
         };
         assert_eq!(run.verdicts.proposals_held, 1, "{:?}", run.skips);
         assert_eq!(run.verdicts.proposals_accepted, 0);
-        assert!(
-            run.skips
-                .iter()
-                .any(|skip| skip.contains("operator scope while operator_scope is off")),
-            "{:?}",
-            run.skips
+        // The skip is shown to a reader as it is written: its whole text
+        // is pinned, with single spaces between the words.
+        let held = format!(
+            "proposal '{proposal_id}' targets operator scope while operator_scope is off; held \
+             for re-dream"
         );
+        assert!(run.skips.contains(&held), "{:?}", run.skips);
         let manifest = fixture
             .store
             .manifest(&[operator_scope()], ManifestTier::Full)
@@ -9163,6 +10040,11 @@ mod tests {
                 "run-1",
                 &mut run,
                 routing,
+                &ConsolidateWriteLaw {
+                    partition: None,
+                    write_scopes: StewardWriteScopes::All,
+                    record_scopes: &HashMap::new(),
+                },
             );
             assert!(
                 ops.is_empty(),
@@ -10699,6 +11581,930 @@ mod tests {
         assert!(failure_row.completed_at_ms > 0);
     }
 
+    // -- the steward's write limit (`write_scopes`) -------------------------------
+
+    mod write_limit_doors;
+
+    fn dream_config() -> StewardConfig {
+        StewardConfig {
+            enabled: true,
+            min_signals: 1,
+            ..StewardConfig::default()
+        }
+    }
+
+    fn build_fixture_limited(
+        replies: Vec<String>,
+        pending_ids: Vec<&str>,
+        write_scopes: StewardWriteScopes,
+    ) -> Fixture {
+        build_fixture_with_scopes(
+            ScriptedLlm::new(replies),
+            pending_ids,
+            Arc::new(TaintedSessionGate),
+            write_scopes,
+        )
+    }
+
+    /// A second engine over a fixture's store and model, as a restart with
+    /// another configuration or roster is.
+    fn engine_over(
+        fixture: &Fixture,
+        config: StewardConfig,
+        write_scopes: StewardWriteScopes,
+        mobs: Arc<dyn MobPurposeSource>,
+    ) -> Arc<StewardEngine> {
+        Arc::new(
+            StewardEngine::new(
+                StewardProfile::embedded_default(),
+                config,
+                Arc::new(ScriptedHandle {
+                    client: fixture.llm.clone(),
+                }),
+                fixture.store.clone(),
+                fixture.transcripts.clone(),
+                REALM,
+            )
+            .with_write_scopes(write_scopes)
+            .with_mob_context(mobs),
+        )
+    }
+
+    fn consolidate_with(
+        ops: serde_json::Value,
+        proposal_verdicts: serde_json::Value,
+        quarantine_verdicts: serde_json::Value,
+        working_set: serde_json::Value,
+    ) -> String {
+        json_reply(serde_json::json!({
+            "ops": ops,
+            "proposal_verdicts": proposal_verdicts,
+            "quarantine_verdicts": quarantine_verdicts,
+            "open_loop_escalations": [], "contradictions": [],
+            "working_set": working_set
+        }))
+    }
+
+    fn script_consolidate(fixture: &Fixture, reply: String) {
+        let mut replies = fixture.llm.replies.lock().unwrap();
+        let slot = replies
+            .iter_mut()
+            .find(|reply| reply.as_str() == "PLACEHOLDER-CONSOLIDATE")
+            .expect("consolidate slot");
+        *slot = reply;
+    }
+
+    async fn completed_dream(engine: &Arc<StewardEngine>) -> DreamRun {
+        engine.note_session_completed();
+        let outcome = engine.dream_now().await;
+        let DreamOutcome::Completed(run) = outcome else {
+            panic!("dream must complete: {outcome:?}");
+        };
+        run
+    }
+
+    async fn titles_in(fixture: &Fixture, scope: &MemoryScope) -> Vec<String> {
+        fixture
+            .store
+            .manifest(std::slice::from_ref(scope), ManifestTier::Full)
+            .await
+            .expect("manifest")
+            .into_iter()
+            .map(|meta| meta.title)
+            .collect()
+    }
+
+    async fn record_of(fixture: &Fixture, id: &str) -> MemoryRecord {
+        fixture
+            .store
+            .records_by_ids(REALM, &[id.to_string()])
+            .await
+            .expect("read")
+            .remove(0)
+    }
+
+    #[tokio::test]
+    async fn usage_verdicts_are_readable_but_counter_writes_stay_in_scope() {
+        for limit in [
+            StewardWriteScopes::All,
+            StewardWriteScopes::Identity,
+            StewardWriteScopes::OwnIdentity,
+        ] {
+            let records = [
+                ("mem-own", identity_scope("identity:worker")),
+                ("mem-mob", mob_scope()),
+                (
+                    "mem-realm",
+                    MemoryScope::Realm {
+                        realm: REALM.to_owned(),
+                    },
+                ),
+            ];
+            let usage = records.each_ref().map(|(id, _)| {
+                serde_json::json!({"record_id": id, "verdict": "load_bearing", "rationale": "used in a turn"})
+            });
+            let fixture = build_fixture_limited(
+                vec![
+                    empty_gather(),
+                    serde_json::to_string(&usage).unwrap(),
+                    empty_consolidate(),
+                ],
+                vec![],
+                limit,
+            );
+            let mut ledger = Vec::new();
+            for (id, scope) in &records {
+                seed_active(&fixture.store, id, scope, id, "used in a turn").await;
+                ledger.push(InjectionLogEntry {
+                    record_id: (*id).to_owned(),
+                    identity: "identity:worker".to_owned(),
+                    session_key: None,
+                    surface: InjectionSurface::Turn,
+                    at_ms: 1,
+                });
+            }
+            // Revision ids are not unique across realm files.
+            let foreign = MemoryScope::Realm {
+                realm: "second-realm".to_owned(),
+            };
+            seed_active(
+                &fixture.store,
+                "mem-own",
+                &foreign,
+                "foreign",
+                "stays untouched",
+            )
+            .await;
+            fixture.store.log_injections(REALM, &ledger).await.unwrap();
+            let run = completed_dream(&fixture.engine).await;
+            assert_eq!(run.verdicts.usage_load_bearing, 3, "{:?}", run.skips);
+            for (id, _) in &records {
+                let usage = record_of(&fixture, id).await.usage;
+                let changed = *id == "mem-own" || limit == StewardWriteScopes::All;
+                assert_eq!(usage.judged_useful_count, u64::from(changed));
+                assert_eq!(usage.last_useful_at_ms.is_some(), changed);
+                assert_eq!(
+                    run.skips.iter().any(|skip| skip.contains(*id)
+                        && skip.contains("usage counter")
+                        && skip.contains("write_scopes")),
+                    !changed
+                );
+            }
+            let rows = fixture
+                .store
+                .records_by_ids(foreign.realm(), &["mem-own".to_owned()])
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].usage, crate::memory::records::UsageStats::default());
+            assert!(
+                !fixture
+                    .store
+                    .mark_judged_useful_in_scope(&mob_scope(), "mem-own")
+                    .await
+                    .unwrap()
+            );
+        }
+    }
+
+    fn limit_skips(run: &DreamRun) -> usize {
+        run.skips
+            .iter()
+            .filter(|skip| skip.contains("write_scopes"))
+            .count()
+    }
+
+    /// One dream through three doors into mob scope: a consolidate create
+    /// (beside a create in an identity's scope), the plain accept of a mob
+    /// proposal, and a harvest promotion (beside a harvest tombstone).
+    async fn mob_doors_dream(write_scopes: StewardWriteScopes) -> (Fixture, DreamRun) {
+        let fixture = build_fixture_limited(
+            vec![
+                empty_gather(),
+                "PLACEHOLDER-CONSOLIDATE".to_string(),
+                json_reply(serde_json::json!([
+                    {"record_id": "mem-r1", "verdict": "promote", "rationale": "durable"},
+                    {"record_id": "mem-r2", "verdict": "tombstone", "rationale": "stale"}
+                ])),
+            ],
+            vec![],
+            write_scopes,
+        );
+        seed_active(
+            &fixture.store,
+            "mem-r1",
+            &identity_scope("identity:retiree"),
+            "Shared deploy gotcha",
+            "the whole mob needs this",
+        )
+        .await;
+        seed_active(
+            &fixture.store,
+            "mem-r2",
+            &identity_scope("identity:retiree"),
+            "My scratch note",
+            "member-local trivia",
+        )
+        .await;
+        let proposal_id = fixture
+            .store
+            .propose(
+                &mob_scope(),
+                new_record("Refund gotcha", "use finance_approve first"),
+                MemoryAuthor::Agent {
+                    identity: "identity:worker".to_string(),
+                },
+            )
+            .await
+            .expect("propose");
+        fixture
+            .engine
+            .note_identity_retired("identity:retiree", Some("sess-r"), "retire")
+            .await;
+        script_consolidate(
+            &fixture,
+            consolidate_with(
+                serde_json::json!([
+                    {"op": "create", "kind": "fact",
+                     "scope": {"kind": "mob", "key": "mob:main"},
+                     "title": "Shared insight", "body": "everyone should know this"},
+                    {"op": "create", "kind": "fact",
+                     "scope": {"kind": "identity", "key": "identity:worker"},
+                     "title": "Worker-only insight", "body": "the worker should know this"}
+                ]),
+                serde_json::json!([
+                    {"proposal_id": proposal_id, "verdict": "accept", "rationale": "useful"}
+                ]),
+                serde_json::json!([]),
+                serde_json::json!([]),
+            ),
+        );
+        let run = completed_dream(&fixture.engine).await;
+        (fixture, run)
+    }
+
+    /// Without a limit the three doors commit into mob scope, as before the
+    /// key existed.
+    #[tokio::test]
+    async fn write_scopes_all_commits_into_mob_scope_as_before() {
+        let (fixture, run) = mob_doors_dream(StewardWriteScopes::All).await;
+        let mut titles = mob_titles(&fixture).await;
+        titles.sort();
+        assert_eq!(
+            titles,
+            vec!["Refund gotcha", "Shared deploy gotcha", "Shared insight"],
+            "{:?}",
+            run.skips
+        );
+        assert_eq!(limit_skips(&run), 0, "{:?}", run.skips);
+        assert_eq!(
+            record_of(&fixture, "mem-r1").await.status,
+            RecordStatus::Tombstoned
+        );
+    }
+
+    #[tokio::test]
+    async fn write_scopes_identity_drops_a_consolidate_create_into_mob_scope() {
+        let (fixture, run) = mob_doors_dream(StewardWriteScopes::Identity).await;
+        assert!(
+            !mob_titles(&fixture)
+                .await
+                .contains(&"Shared insight".to_string()),
+            "{:?}",
+            run.skips
+        );
+        // One dropped op is not a dropped group: the identity create lands.
+        assert!(
+            titles_in(&fixture, &identity_scope("identity:worker"))
+                .await
+                .contains(&"Worker-only insight".to_string()),
+            "{:?}",
+            run.skips
+        );
+        assert!(
+            run.skips
+                .iter()
+                .any(|skip| skip.contains("create op") && skip.contains("write_scopes")),
+            "{:?}",
+            run.skips
+        );
+    }
+
+    #[tokio::test]
+    async fn write_scopes_identity_holds_the_accept_of_a_mob_proposal() {
+        let (fixture, run) = mob_doors_dream(StewardWriteScopes::Identity).await;
+        assert!(
+            !mob_titles(&fixture)
+                .await
+                .contains(&"Refund gotcha".to_string()),
+            "{:?}",
+            run.skips
+        );
+        assert_eq!(run.verdicts.proposals_accepted, 0, "{:?}", run.skips);
+        assert_eq!(run.verdicts.proposals_held, 1, "{:?}", run.skips);
+        let proposals = fixture
+            .store
+            .pending_proposals(REALM, 8)
+            .await
+            .expect("proposals");
+        assert_eq!(proposals.len(), 1, "the proposal waits for a later dream");
+        assert_eq!(proposals[0].status, "held");
+        assert!(
+            run.skips
+                .iter()
+                .any(|skip| skip.contains("proposal") && skip.contains("write_scopes")),
+            "{:?}",
+            run.skips
+        );
+    }
+
+    #[tokio::test]
+    async fn write_scopes_identity_keeps_a_harvest_promote_and_its_source() {
+        let (fixture, run) = mob_doors_dream(StewardWriteScopes::Identity).await;
+        assert!(mob_titles(&fixture).await.is_empty(), "{:?}", run.skips);
+        // The promotion became a keep: its source is not tombstoned.
+        assert_eq!(
+            record_of(&fixture, "mem-r1").await.status,
+            RecordStatus::Active,
+            "{:?}",
+            run.skips
+        );
+        // The interview's other verdict still applies, and the interview ends.
+        assert_eq!(
+            record_of(&fixture, "mem-r2").await.status,
+            RecordStatus::Tombstoned
+        );
+        assert_eq!(run.verdicts.harvests_completed, 1);
+        assert!(
+            fixture
+                .store
+                .pending_harvests(REALM, 8)
+                .await
+                .expect("harvests")
+                .is_empty()
+        );
+        assert!(
+            run.skips
+                .iter()
+                .any(|skip| skip.contains("harvest promote") && skip.contains("write_scopes")),
+            "{:?}",
+            run.skips
+        );
+    }
+
+    /// In-place changes of a mob record put new text into, or take text out
+    /// of, a scope the limit keeps the steward out of: each is dropped, and
+    /// so is its rank.
+    #[tokio::test]
+    async fn write_scopes_identity_drops_supersede_tombstone_and_retier_of_a_mob_record() {
+        let fixture = build_fixture_limited(
+            vec![
+                empty_gather(),
+                consolidate_with(
+                    serde_json::json!([
+                        {"op": "supersede", "id": "s1", "prior": "mem-m1", "kind": "fact",
+                         "title": "Reworded shared note", "body": "new text for everyone"},
+                        {"op": "tombstone", "id": "mem-m2", "rationale": "stale"},
+                        {"op": "retier", "id": "mem-m3", "trust": "untrusted",
+                         "rationale": "doubtful"},
+                        {"op": "tombstone", "id": "mem-w1", "rationale": "stale"}
+                    ]),
+                    serde_json::json!([]),
+                    serde_json::json!([]),
+                    serde_json::json!(["mem-m1", "mem-w2"]),
+                ),
+            ],
+            vec![],
+            StewardWriteScopes::Identity,
+        );
+        for (id, title) in [
+            ("mem-m1", "Shared note one"),
+            ("mem-m2", "Shared note two"),
+            ("mem-m3", "Shared note three"),
+        ] {
+            seed_active(&fixture.store, id, &mob_scope(), title, "shared body").await;
+        }
+        for (id, title) in [("mem-w1", "Worker note one"), ("mem-w2", "Worker note two")] {
+            seed_active(
+                &fixture.store,
+                id,
+                &identity_scope("identity:worker"),
+                title,
+                "worker body",
+            )
+            .await;
+        }
+        let run = completed_dream(&fixture.engine).await;
+
+        let m1 = record_of(&fixture, "mem-m1").await;
+        assert_eq!(m1.status, RecordStatus::Active, "{:?}", run.skips);
+        assert_eq!(m1.working_set_rank, None, "{:?}", run.skips);
+        assert_eq!(
+            record_of(&fixture, "mem-m2").await.status,
+            RecordStatus::Active,
+            "{:?}",
+            run.skips
+        );
+        assert_eq!(
+            record_of(&fixture, "mem-m3").await.trust,
+            TrustTier::AgentObserved,
+            "{:?}",
+            run.skips
+        );
+        let mut titles = mob_titles(&fixture).await;
+        titles.sort();
+        assert_eq!(
+            titles,
+            vec!["Shared note one", "Shared note three", "Shared note two"]
+        );
+        // The ops on the identity's records apply.
+        assert_eq!(
+            record_of(&fixture, "mem-w1").await.status,
+            RecordStatus::Tombstoned,
+            "{:?}",
+            run.skips
+        );
+        assert_eq!(
+            record_of(&fixture, "mem-w2").await.working_set_rank,
+            Some(1)
+        );
+        assert_eq!(run.ops_committed, 2, "{:?}", run.skips);
+        assert_eq!(limit_skips(&run), 4, "{:?}", run.skips);
+    }
+
+    /// No promotion is staged for an operator to approve: not for a
+    /// quarantined record, not for a proposal, not for the accept of a
+    /// proposal that was tainted when it was made.
+    #[tokio::test]
+    async fn write_scopes_identity_stages_no_promotion_gate() {
+        let fixture = build_fixture_limited(
+            vec![empty_gather(), "PLACEHOLDER-CONSOLIDATE".to_string()],
+            vec!["gate-1", "gate-2", "gate-3"],
+            StewardWriteScopes::Identity,
+        );
+        let quarantined = seed_quarantined(
+            &fixture.store,
+            "identity:worker",
+            "Quarantined fact",
+            "body of the quarantined fact",
+        )
+        .await;
+        let agent = MemoryAuthor::Agent {
+            identity: "identity:worker".to_string(),
+        };
+        let clean = fixture
+            .store
+            .propose(
+                &mob_scope(),
+                new_record("Clean proposal", "a clean body"),
+                agent.clone(),
+            )
+            .await
+            .expect("propose");
+        let mut tainted_record = new_record("Tainted proposal", "a tainted body");
+        tainted_record.evidence = vec![EvidenceRef {
+            session_id: "tainted-sess".to_string(),
+            generation: 0,
+            revision: None,
+            range: None,
+        }];
+        let tainted = fixture
+            .store
+            .propose(&mob_scope(), tainted_record, agent)
+            .await
+            .expect("propose");
+        script_consolidate(
+            &fixture,
+            consolidate_with(
+                serde_json::json!([]),
+                serde_json::json!([
+                    {"proposal_id": clean, "verdict": "promote_pending_gate",
+                     "rationale": "worth sharing"},
+                    {"proposal_id": tainted, "verdict": "accept", "rationale": "worth sharing"}
+                ]),
+                serde_json::json!([
+                    {"record_id": quarantined, "verdict": "promote_pending_gate",
+                     "rationale": "worth sharing", "target_mob": "mob:main"}
+                ]),
+                serde_json::json!([]),
+            ),
+        );
+        let run = completed_dream(&fixture.engine).await;
+
+        assert_eq!(
+            fixture.gating.calls.lock().unwrap().len(),
+            0,
+            "{:?}",
+            run.skips
+        );
+        assert!(
+            fixture
+                .store
+                .pending_promotions(REALM)
+                .await
+                .expect("promotions")
+                .is_empty()
+        );
+        assert!(mob_titles(&fixture).await.is_empty());
+        assert_eq!(run.verdicts.quarantine_gated, 0);
+        assert_eq!(run.verdicts.proposals_gated, 0);
+        assert!(matches!(
+            record_of(&fixture, &quarantined).await.status,
+            RecordStatus::Quarantined { .. }
+        ));
+        let proposals = fixture
+            .store
+            .pending_proposals(REALM, 8)
+            .await
+            .expect("proposals");
+        assert_eq!(proposals.len(), 2);
+        assert!(
+            proposals.iter().all(|proposal| proposal.status == "held"),
+            "{proposals:?}"
+        );
+        assert_eq!(limit_skips(&run), 3, "{:?}", run.skips);
+    }
+
+    /// A promotion staged while the steward had no limit is not committed
+    /// by an approval that arrives once it has one: the limit wins.
+    #[tokio::test]
+    async fn write_scopes_identity_expires_a_promotion_staged_before_the_limit() {
+        let fixture = build_fixture(
+            vec![empty_gather(), "PLACEHOLDER-CONSOLIDATE".to_string()],
+            vec!["gate-1"],
+        );
+        let quarantined = seed_quarantined(
+            &fixture.store,
+            "identity:worker",
+            "Quarantined fact",
+            "body of the quarantined fact",
+        )
+        .await;
+        script_consolidate(
+            &fixture,
+            consolidate_with(
+                serde_json::json!([]),
+                serde_json::json!([]),
+                serde_json::json!([
+                    {"record_id": quarantined, "verdict": "promote_pending_gate",
+                     "rationale": "worth sharing", "target_mob": "mob:main"}
+                ]),
+                serde_json::json!([]),
+            ),
+        );
+        let run = completed_dream(&fixture.engine).await;
+        assert_eq!(run.verdicts.quarantine_gated, 1, "{:?}", run.skips);
+
+        let limited = engine_over(
+            &fixture,
+            dream_config(),
+            StewardWriteScopes::Identity,
+            Arc::new(SingleMobSource),
+        );
+        limited
+            .resolve_gating_notice(GatingResolutionNotice {
+                pending_id: "gate-1".to_string(),
+                action_id: "gate-action-000001".to_string(),
+                approved: true,
+                next_pending_id: None,
+                cause: "approval_decided".to_string(),
+            })
+            .await;
+
+        assert!(mob_titles(&fixture).await.is_empty());
+        assert!(matches!(
+            record_of(&fixture, &quarantined).await.status,
+            RecordStatus::Quarantined { .. }
+        ));
+        assert!(
+            fixture
+                .store
+                .pending_promotions(REALM)
+                .await
+                .expect("promotions")
+                .is_empty(),
+            "the promotion is settled, not left pending"
+        );
+        // Settled as expired, which is what an operator reads of it.
+        let status: String = rusqlite::Connection::open(fixture.store.path_for_realm(REALM))
+            .expect("open")
+            .query_row(
+                "SELECT status FROM pending_promotions WHERE pending_id = 'gate-1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("the promotion's row is kept");
+        assert_eq!(status, "expired");
+    }
+
+    /// The backstop behind every door: a group that still holds an op for a
+    /// scope the limit excludes commits nothing.
+    #[tokio::test]
+    async fn write_scopes_identity_commit_group_refuses_an_excluded_scope_op() {
+        let fixture = build_fixture_limited(Vec::new(), Vec::new(), StewardWriteScopes::Identity);
+        seed_active(
+            &fixture.store,
+            "mem-m1",
+            &mob_scope(),
+            "Shared note one",
+            "shared body",
+        )
+        .await;
+        let mut run = DreamRun::default();
+        let created = fixture
+            .engine
+            .commit_group(
+                vec![
+                    StagedOp::Create {
+                        id: None,
+                        scope: identity_scope("identity:worker"),
+                        record: new_record("Worker note", "worker body"),
+                        trust: TrustTier::AgentObserved,
+                        derived_from: Vec::new(),
+                        rationale: None,
+                        created_at_ms: None,
+                        updated_at_ms: None,
+                    },
+                    StagedOp::Create {
+                        id: None,
+                        scope: mob_scope(),
+                        record: new_record("Shared note", "shared body two"),
+                        trust: TrustTier::AgentObserved,
+                        derived_from: Vec::new(),
+                        rationale: None,
+                        created_at_ms: None,
+                        updated_at_ms: None,
+                    },
+                ],
+                StagedBatchKind::FreshWrite,
+                "run-probe",
+                "probe-create",
+                &mut run,
+            )
+            .await;
+        let tombstoned = fixture
+            .engine
+            .commit_group(
+                vec![StagedOp::Tombstone {
+                    id: "mem-m1".to_string(),
+                    rationale: None,
+                }],
+                StagedBatchKind::FreshWrite,
+                "run-probe",
+                "probe-tombstone",
+                &mut run,
+            )
+            .await;
+
+        assert_eq!((created, tombstoned), (0, 0), "{:?}", run.skips);
+        assert_eq!(mob_titles(&fixture).await, vec!["Shared note one"]);
+        assert!(
+            titles_in(&fixture, &identity_scope("identity:worker"))
+                .await
+                .is_empty(),
+            "the group is one unit: nothing of it commits"
+        );
+        assert_eq!(limit_skips(&run), 2, "{:?}", run.skips);
+    }
+
+    /// One dream under `own_identity`: two creates and a supersede that
+    /// leave the scope of their sources, or name none, beside a merge and a
+    /// supersede that stay inside one identity.
+    async fn own_identity_dream() -> (Fixture, DreamRun) {
+        let fixture = build_fixture_limited(
+            vec![
+                empty_gather(),
+                consolidate_with(
+                    serde_json::json!([
+                        {"op": "create", "id": "c1", "kind": "fact",
+                         "scope": {"kind": "identity", "key": "identity:other"},
+                         "title": "Copied to the other", "body": "what the worker knows",
+                         "derived_from": ["mem-a"]},
+                        {"op": "create", "id": "c2", "kind": "fact",
+                         "scope": {"kind": "identity", "key": "identity:worker"},
+                         "title": "Unsourced note", "body": "text with no declared source"},
+                        {"op": "create", "id": "c3", "kind": "fact",
+                         "scope": {"kind": "identity", "key": "identity:worker"},
+                         "title": "Merged worker fact", "body": "a and b in one",
+                         "derived_from": ["mem-a", "mem-b"]},
+                        {"op": "supersede", "id": "s1", "prior": "mem-o", "kind": "fact",
+                         "title": "Other fact, widened", "body": "now with the worker's text",
+                         "derived_from": ["mem-a"]},
+                        {"op": "supersede", "id": "s2", "prior": "mem-b", "kind": "fact",
+                         "title": "Worker fact B, reworded", "body": "b in better words"}
+                    ]),
+                    serde_json::json!([]),
+                    serde_json::json!([]),
+                    serde_json::json!([]),
+                ),
+            ],
+            vec![],
+            StewardWriteScopes::OwnIdentity,
+        );
+        for (id, identity, title) in [
+            ("mem-a", "identity:worker", "Worker fact A"),
+            ("mem-b", "identity:worker", "Worker fact B"),
+            ("mem-o", "identity:other", "Other fact"),
+        ] {
+            seed_active(
+                &fixture.store,
+                id,
+                &identity_scope(identity),
+                title,
+                &format!("body of {title}"),
+            )
+            .await;
+        }
+        let run = completed_dream(&fixture.engine).await;
+        (fixture, run)
+    }
+
+    #[tokio::test]
+    async fn own_identity_drops_a_create_into_another_identitys_scope() {
+        let (fixture, run) = own_identity_dream().await;
+        assert_eq!(
+            titles_in(&fixture, &identity_scope("identity:other")).await,
+            vec!["Other fact"],
+            "neither the create nor the supersede with a source of another identity lands: {:?}",
+            run.skips
+        );
+    }
+
+    #[tokio::test]
+    async fn own_identity_drops_a_create_without_sources() {
+        let (fixture, run) = own_identity_dream().await;
+        assert!(
+            !titles_in(&fixture, &identity_scope("identity:worker"))
+                .await
+                .contains(&"Unsourced note".to_string()),
+            "{:?}",
+            run.skips
+        );
+        assert_eq!(limit_skips(&run), 3, "{:?}", run.skips);
+    }
+
+    #[tokio::test]
+    async fn own_identity_keeps_a_merge_inside_one_identity() {
+        let (fixture, run) = own_identity_dream().await;
+        let mut titles = titles_in(&fixture, &identity_scope("identity:worker")).await;
+        titles.sort();
+        assert_eq!(
+            titles,
+            vec![
+                "Merged worker fact",
+                "Worker fact A",
+                "Worker fact B, reworded"
+            ],
+            "{:?}",
+            run.skips
+        );
+        assert_eq!(run.ops_committed, 2, "{:?}", run.skips);
+    }
+
+    /// With no setting at all: a create into a scope the dream does not
+    /// cover is dropped, and the run's skips record it in the words of a
+    /// create whose scope cannot be used: no key, no kind, no reason.
+    #[tokio::test]
+    async fn dream_drops_a_create_into_a_scope_it_does_not_cover() {
+        let fixture = build_fixture(
+            vec![
+                empty_gather(),
+                consolidate_with(
+                    serde_json::json!([
+                        {"op": "create", "kind": "fact",
+                         "scope": {"kind": "identity", "key": "identity:alice-side"},
+                         "title": "Note for the side chat", "body": "from the shared records"},
+                        {"op": "create", "kind": "fact",
+                         "scope": {"kind": "identity", "key": "identity:worker"},
+                         "title": "Worker note", "body": "for the shared member"}
+                    ]),
+                    serde_json::json!([]),
+                    serde_json::json!([]),
+                    serde_json::json!([]),
+                ),
+            ],
+            vec![],
+        );
+        let engine = engine_over(
+            &fixture,
+            dream_config(),
+            StewardWriteScopes::All,
+            Arc::new(PrivateRosterSource),
+        );
+        let run = completed_dream(&engine).await;
+
+        assert!(
+            titles_in(&fixture, &identity_scope("identity:alice-side"))
+                .await
+                .is_empty(),
+            "{:?}",
+            run.skips
+        );
+        assert_eq!(
+            titles_in(&fixture, &identity_scope("identity:worker")).await,
+            vec!["Worker note"],
+            "{:?}",
+            run.skips
+        );
+        assert_eq!(
+            run.skips
+                .iter()
+                .filter(|skip| skip.as_str() == UNUSABLE_SCOPE_SKIP)
+                .count(),
+            1,
+            "{:?}",
+            run.skips
+        );
+        assert!(
+            !run.skips
+                .iter()
+                .any(|skip| skip.contains("alice-side") || skip.contains("does not cover")),
+            "no skip names a key or the cover: {:?}",
+            run.skips
+        );
+    }
+
+    /// With no setting at all: a per-mob dream's create lands in its own
+    /// mob's scope or one of its members', nowhere else.
+    #[tokio::test]
+    async fn per_mob_dream_drops_a_create_outside_its_partition() {
+        let fixture = build_fixture(Vec::new(), Vec::new());
+        let engine = engine_over(
+            &fixture,
+            StewardConfig {
+                per_mob: true,
+                ..dream_config()
+            },
+            StewardWriteScopes::All,
+            Arc::new(TwoMobSource),
+        );
+        let partitions = engine.dream_partitions();
+        assert_eq!(partitions.len(), 3, "alpha + beta + remainder");
+        let create = |kind: &str, key: &str| {
+            serde_json::json!({
+                "op": "create", "kind": "fact",
+                "scope": {"kind": kind, "key": key},
+                "title": format!("Note in {kind} {key}"), "body": "a body"
+            })
+        };
+        let raw_ops: Vec<RawStewardOp> = serde_json::from_value(serde_json::json!([
+            create("identity", "b1"),
+            create("mob", "beta"),
+            create("identity", "a1"),
+            create("mob", "alpha"),
+        ]))
+        .expect("raw ops");
+        let mut run = DreamRun::default();
+        let (ops, _) = map_consolidate_ops_impl(
+            REALM,
+            raw_ops,
+            &HashSet::<String>::new(),
+            &HashSet::<String>::new(),
+            "run-1",
+            &mut run,
+            false,
+            &ConsolidateWriteLaw {
+                partition: Some(&partitions[0]),
+                write_scopes: StewardWriteScopes::All,
+                record_scopes: &HashMap::new(),
+            },
+        );
+        let targets: Vec<(String, String)> = ops
+            .iter()
+            .filter_map(|op| match op {
+                StagedOp::Create { scope, .. } => {
+                    Some((scope.kind_str().to_string(), scope.key().to_string()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            targets,
+            vec![
+                ("identity".to_string(), "a1".to_string()),
+                ("mob".to_string(), "alpha".to_string())
+            ],
+            "{:?}",
+            run.skips
+        );
+        assert_eq!(
+            run.skips
+                .iter()
+                .filter(|skip| skip.as_str() == UNUSABLE_SCOPE_SKIP)
+                .count(),
+            2,
+            "{:?}",
+            run.skips
+        );
+        assert!(
+            !run.skips
+                .iter()
+                .any(|skip| skip.contains("does not cover") || skip.contains("b1")),
+            "{:?}",
+            run.skips
+        );
+    }
+
     /// No dream covers an identity scope kept under an owner
     /// (`private/<owner>/<member>`) or under any other key that holds a
     /// `/`, also when its set of private members is empty: such a scope is
@@ -10737,3 +12543,13 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+mod render_once_tests;
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+mod stage_guidance_tests;

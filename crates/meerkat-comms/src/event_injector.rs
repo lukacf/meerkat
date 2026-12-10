@@ -24,6 +24,73 @@ pub fn new_subscriber_registry() -> SubscriberRegistry {
     std::sync::Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// How many ids of its own injector's subscriptions a comms runtime
+/// remembers.
+///
+/// An id is read only while the delivery of its subscription is still
+/// queued: the drain takes the subscription's sender for the delivery's
+/// admission and gives it back when that admission fails and the delivery is
+/// kept. A queue holds at most its capacity of deliveries (1024 by default),
+/// its deliveries leave it from the front, a full queue refuses an
+/// injection, and a refused injection records no id, so the ids of the
+/// queued deliveries are among the newest 1024. The figure is four times
+/// that, the same as the bound of the abandoned-stream projection: a margin
+/// that costs two copies of a 16-byte id for each place. Were an id pushed
+/// out while its delivery is still queued, it would lose the give-back and
+/// nothing else: its subscription would read a closed stream when an
+/// admission of the delivery fails.
+pub(crate) const INJECTED_SUBSCRIPTION_IDS_CAPACITY: usize = 4096;
+
+/// The ids of the subscriptions a comms runtime's own event injector made
+/// without a stream reservation. Bounded: the oldest id leaves when a new one
+/// would exceed the capacity, and nothing else ends an id. It is read for
+/// one decision only, whether a subscription's sender that has no stream
+/// entry may go back into the subscriber registry.
+pub(crate) struct InjectedSubscriptionIds {
+    capacity: usize,
+    order: std::collections::VecDeque<uuid::Uuid>,
+    ids: std::collections::HashSet<uuid::Uuid>,
+}
+
+impl InjectedSubscriptionIds {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity,
+            order: std::collections::VecDeque::new(),
+            ids: std::collections::HashSet::new(),
+        }
+    }
+
+    /// Record the id of a subscription whose event is queued. The oldest ids
+    /// leave until the new one fits.
+    pub(crate) fn remember(&mut self, id: uuid::Uuid) {
+        if self.capacity == 0 || !self.ids.insert(id) {
+            return;
+        }
+        self.order.push_back(id);
+        while self.order.len() > self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.ids.remove(&oldest);
+            }
+        }
+    }
+
+    pub(crate) fn contains(&self, id: &uuid::Uuid) -> bool {
+        self.ids.contains(id)
+    }
+}
+
+/// The id set a comms runtime shares with the event injectors it hands out.
+pub(crate) type SharedInjectedSubscriptionIds =
+    std::sync::Arc<parking_lot::Mutex<InjectedSubscriptionIds>>;
+
+/// Create an empty id set of the standing capacity.
+pub(crate) fn new_injected_subscription_ids() -> SharedInjectedSubscriptionIds {
+    std::sync::Arc::new(parking_lot::Mutex::new(
+        InjectedSubscriptionIds::with_capacity(INJECTED_SUBSCRIPTION_IDS_CAPACITY),
+    ))
+}
+
 /// Injects plain events into the comms inbox.
 ///
 /// This is the concrete implementation of `EventInjector` that wraps an
@@ -32,14 +99,39 @@ pub fn new_subscriber_registry() -> SubscriberRegistry {
 pub struct CommsEventInjector {
     sender: InboxSender,
     subscriber_registry: SubscriberRegistry,
+    /// The id set of the comms runtime that handed this injector out. An
+    /// injector built by [`Self::new`] has none: the sender of a subscription
+    /// it makes is not given back when the admission of its delivery fails.
+    injected_subscription_ids: Option<SharedInjectedSubscriptionIds>,
 }
 
 impl CommsEventInjector {
     /// Create a new injector wrapping the given inbox sender and subscriber registry.
+    ///
+    /// An injector built here shares no record of its subscriptions with a
+    /// comms runtime. When the admission of a subscription's delivery fails
+    /// and the delivery is kept for a later attempt, the subscription reads a
+    /// closed stream. The injector a comms runtime hands out keeps such a
+    /// subscription open.
     pub fn new(sender: InboxSender, registry: SubscriberRegistry) -> Self {
         Self {
             sender,
             subscriber_registry: registry,
+            injected_subscription_ids: None,
+        }
+    }
+
+    /// The injector a comms runtime hands out: the ids of the subscriptions
+    /// it makes are recorded in the runtime's id set.
+    pub(crate) fn for_runtime(
+        sender: InboxSender,
+        registry: SubscriberRegistry,
+        injected_subscription_ids: SharedInjectedSubscriptionIds,
+    ) -> Self {
+        Self {
+            sender,
+            subscriber_registry: registry,
+            injected_subscription_ids: Some(injected_subscription_ids),
         }
     }
 
@@ -201,6 +293,16 @@ impl meerkat_core::event_injector::SubscribableInjector for CommsEventInjector {
             ContentInput::Blocks(blocks) => Some(blocks),
         };
 
+        // The runtime's id set is locked from before the sender is
+        // registered until the id is recorded: the give-back of a sender the
+        // drain took reads the set only after that, so it never misses the
+        // id of an event that is queued. A refused injection records no id
+        // and so pushes no standing id out.
+        let mut injected_ids = self
+            .injected_subscription_ids
+            .as_ref()
+            .map(|ids| ids.lock());
+
         // Store subscriber in registry
         self.subscriber_registry.lock().insert(id, tx);
 
@@ -221,6 +323,10 @@ impl meerkat_core::event_injector::SubscribableInjector for CommsEventInjector {
             self.subscriber_registry.lock().remove(&id);
             return Err(drop_reason_to_injector_error(reason));
         }
+        if let Some(ids) = injected_ids.as_mut() {
+            ids.remember(id);
+        }
+        drop(injected_ids);
 
         Ok(meerkat_core::event_injector::InteractionSubscription {
             id: meerkat_core::InteractionId(id),
@@ -433,5 +539,62 @@ mod tests {
 
         assert!(matches!(result, Err(EventInjectorError::Closed)));
         assert!(registry.lock().is_empty(), "registry should be cleaned up");
+    }
+
+    /// The id set of a comms runtime's injector holds the newest ids up to
+    /// its capacity: the oldest leaves when a new one comes, and an id
+    /// recorded twice takes one place.
+    #[test]
+    fn the_injected_id_set_keeps_the_newest_ids_up_to_its_capacity() {
+        let (first, second, third) = (
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+        );
+        let mut ids = InjectedSubscriptionIds::with_capacity(2);
+        ids.remember(first);
+        ids.remember(second);
+        assert!(ids.contains(&first) && ids.contains(&second));
+
+        ids.remember(third);
+        assert!(!ids.contains(&first), "the oldest id leaves");
+        assert!(ids.contains(&second) && ids.contains(&third));
+
+        ids.remember(third);
+        assert!(
+            ids.contains(&second),
+            "an id recorded twice takes one place and pushes none out"
+        );
+    }
+
+    /// A refused injection records no id, so it pushes no standing id out of
+    /// a full set.
+    #[test]
+    fn a_refused_injection_records_no_id_and_pushes_none_out() {
+        use meerkat_core::event_injector::SubscribableInjector;
+
+        let registry = new_subscriber_registry();
+        let (inbox, sender) = Inbox::new_transport_only();
+        drop(inbox); // close receiver
+        let standing = uuid::Uuid::new_v4();
+        let ids: SharedInjectedSubscriptionIds = std::sync::Arc::new(parking_lot::Mutex::new(
+            InjectedSubscriptionIds::with_capacity(1),
+        ));
+        ids.lock().remember(standing);
+
+        let injector = CommsEventInjector::for_runtime(sender, registry.clone(), ids.clone());
+        let result = injector.inject_with_subscription(
+            "closed".to_string().into(),
+            PlainEventSource::Tcp,
+            HandlingMode::Queue,
+            None,
+        );
+
+        assert!(matches!(result, Err(EventInjectorError::Closed)));
+        assert!(registry.lock().is_empty(), "registry should be cleaned up");
+        assert!(
+            ids.lock().contains(&standing),
+            "a refused injection pushes no standing id out of a full set"
+        );
     }
 }

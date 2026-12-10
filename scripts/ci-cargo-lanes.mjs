@@ -21,6 +21,7 @@
 //                      [--workspace-shards N] [--closure-test-rows N]
 //                      [--lib-row-runner LABEL]
 //                      [--event pull_request|push|workflow_dispatch]
+//                      [--candidate-only]
 //                      [--base-lock FILE] [--base-tree DIR]
 //                      [--reuse-release-evidence <commit>:<run id>:<attempt>]
 //                      [--format json|github] [--] [changed-path ...]
@@ -58,6 +59,15 @@
 // Core's members and the products' packages the change reaches) is left to
 // the push the same way: it documents meerkat-mob and every crate built on it.
 //
+// Release candidates. With --candidate-only (ci.yml's change classification
+// passes it) a pull request whose diff is known and holds neither file of
+// RELEASE_CANDIDATE_PATHS is planned as a change of nothing: no lane, the
+// reason says so, and `candidate` is false. The jobs that run on every event
+// still run, so the CI gate reports on every pull request (it is not a
+// required check: the required context is `Builder check`). A candidate's
+// pull request, a pull request whose diff is unknown and every other event
+// are planned as without the flag.
+//
 // A push runs no unit lane of its own: the rows a pull request's unit lane
 // would run (the same shards, so the same `-p` sets, because Cargo unifies
 // features across the packages of one run, and the same feature suites)
@@ -73,7 +83,11 @@
 // bins for a reader in library, binary or build-script code, whose test
 // targets are the push's closure-tests rows', as they are for a pull
 // request's code change; the nested-Cargo canaries run only there too) and
-// a filter on the tests the inventory names. A pull request plans them
+// a filter on the tests the inventory names. A library row of a package
+// whose library test binary compiles in parts (UNIT_SPLIT_PACKAGES) builds
+// the parts that hold its tests, with the split and part features, never
+// the whole binary; a row that cannot be placed keeps it and is named
+// (reader_whole_library). A pull request plans them
 // where no other lane of its plan runs them, except the readers that
 // compile meerkat-mob (left to the push and named) and the readers keyed
 // only by the whole checkout (live audits that every path selects, left
@@ -85,7 +99,13 @@
 // unit lane (no Rust-relevant path) gets reader rows for the lib, bin and
 // example targets. A reader that needs a live-provider feature
 // (LIVE_ONLY_FEATURES) runs in no CI lane: the plan names it
-// (reader_not_run) instead of planning or deferring it. Documentation
+// (reader_not_run) instead of planning or deferring it. So does a reader
+// of a test target whose named tests are all #[ignore]d: nextest skips an
+// ignored test and no lane passes a run-ignored setting for a reader row,
+// so the row would select nothing. The plan names it with the attributes'
+// reasons (reader_ignored) and plans, defers and leaves to the push no row
+// for it. A reader that names no test (its whole target) is not judged.
+// Documentation
 // inside a crate directory is no build input, except documentation the
 // crate compiles in (include_str!/include_bytes! in library, binary or
 // build-script code, which the inventory lists): that selects the crate
@@ -158,9 +178,16 @@
 // path reached 1146 and 1207 s. Runtime's lane therefore runs as two hash
 // partitions (PARTITIONED_UNIT_PACKAGES below). Every partition's row builds
 // the whole crate, so each row models the lane's whole build, and another
-// partition would not lower it. The cap sits above the
-// gate's 18-minute execution budget because it is a model threshold; the
-// gate itself is unchanged.
+// partition would not lower it. A partitioned lane therefore has a model
+// cap of its own (`budgetMinutes` in PARTITIONED_UNIT_PACKAGES, beside the
+// hosted row times it rests on), and PR_UNIT_BUDGET_MINUTES stays the cap
+// of every other row and the packing threshold: with a cap of 21.2 or more
+// a whole-workspace pull request packs Core's rows otherwise, its meerkat+5
+// row then modelling 21.2 (18.9 at 21), and a row of that name took 1144 s
+// on pull request run 45867331773, the execution path (1195 s) the gate
+// failed that run on. The caps sit above
+// the gate's 18-minute execution budget because they are model thresholds;
+// the gate itself is unchanged.
 // The enforced limits are the CI gate's: 1080 s of lane execution and 1200 s
 // push-to-terminal, runner queue excluded (CI_MAX_EXEC_SECONDS and
 // CI_MAX_TERMINAL_SECONDS in ci.yml); ordinary hosted runs supply the
@@ -270,7 +297,8 @@
 // evidence a release projection reuses. It only ever adds lanes.
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -307,6 +335,8 @@ import {
   packagesForFile,
   readMetadata,
   root,
+  selectorCacheDir,
+  testSourcePaths,
   workspacePackages,
 } from "./rust-test-selector.mjs";
 
@@ -339,13 +369,100 @@ export const UNIT_SOLO_PACKAGES = ["xtask"];
 // ARCHIVED_UNIT_LANES archive builds it once, but runs on the push only and
 // would add a second job's setup and an artifact transfer to the path. The
 // lane counts once toward the plan's shard cap.
-export const PARTITIONED_UNIT_PACKAGES = [{ package: "meerkat-runtime", partitions: 2 }];
-// Packages whose unit tests never build in one row: a packed row holding
-// both gives `apart` a row of its own; the other rows stay as packed.
+// `budgetMinutes` is the lane's own model cap, in place of
+// PR_UNIT_BUDGET_MINUTES: its rows are never packed, each models the whole
+// crate's build, and what bounds a row is the gate's 1080 s of execution
+// path (the change classification plus the row). Measured on 24 rows of 12
+// hosted runs of 2026-11-26 and 27 (pull requests 45860474734, 45867331773,
+// 45928707258, 45967270975, 45987314961, 45990870692 and 46058072983;
+// pushes 45999560148, 46006162682, 46041534647, 46069266100 and
+// 46079049849), every one at 544,793 or 544,812 lines, a model of 20.9: on
+// eleven of the runs a row took 404-825 s (build 231-389 s, 176-316 s of it
+// meerkat-runtime's own compile; its share of the tests 126-381 s) after
+// 42-71 s of classification, an execution path of 446-870 s. On
+// 45867331773, whose critical path waited 6122 s for runners, the rows took
+// 694 and 1067 s (build 484 and 647 s), paths of 745 and 1118 s, the second
+// over the gate. One tree's build so varies by a factor of two between runners,
+// while the model's minute (35,000 lines) stands for 11-20 s of the crate's
+// own compile on the eleven: the lines the cap counts are not what moves a
+// row across the gate. 24 holds the crate up to 654,749 lines at its
+// closure of 19 (20% above the measured trees; it grew about 1,500 lines a
+// day from 0.9.11 to 0.9.19). If its own compile scales with its lines, an
+// inference, the slowest of the eleven then takes about 890 s on a path of
+// about 935 s. When the lane models above its cap, measure the rows again
+// before raising it. When the measured path has no room, split the crate's
+// unit-test modules into parts built apart (UNIT_SPLIT_PACKAGES), which
+// lowers each row's build; another hash partition does not.
+export const PARTITIONED_UNIT_PACKAGES = [{ package: "meerkat-runtime", partitions: 2, budgetMinutes: 24 }];
+// Packages whose unit tests never build in one row with a crate that builds
+// `builds`: a packed row holding `keep` gives `builds` itself and every
+// other member whose own unit build compiles `builds` (read from cargo's
+// graph: the member's build closure) a row apart; the other rows stay as
+// packed. `keep`'s own unit build must not compile `builds`, or the rule
+// would guard nothing: the planner refuses that. The rule is on
+// the graph and not on a list of names, because the packing regroups as
+// line counts move: a merge that changed no planner file turned the
+// pull-request row core+5 into core+3 on 2026-11-28.
 // meerkat-comms' tests need meerkat-runtime, which compiled beside
 // meerkat-core's unit test in the core+8 row: 14.4 GiB in two rustc
 // processes; hosted runners (15 GiB) dropped that row on the 0.9.16 tree.
-export const UNIT_ROWS_APART = [{ keep: "meerkat-core", apart: "meerkat-comms" }];
+// meerkat-gemini's tests need it too. Measured on 2026-11-29 with four build
+// jobs, each rustc under /usr/bin/time and the row's compilers summed every
+// five seconds: the row core+3 (core, gemini, jobs, llm-core) held 14,211 MiB
+// at once while meerkat_core's lib test (11,030 MiB) and meerkat_runtime's
+// library (6,818 MiB) compiled together, on a runner of 15,983 MiB that adds
+// no swap for it. Its first hosted run (pull request run 46267426034) was
+// cancelled at the job's time limit, leaving no log; locally it passed in
+// six minutes. With gemini in a row of its own, core's lib test compiles
+// alone: 10,209 MiB in that phase. What stays in both rows is
+// meerkat_machine_schema's library (9,408 to 9,605 MiB), which core's own
+// tests need and which its row built before the regrouping too: 12,760 MiB
+// at once in core's row and 13,266 MiB in gemini's while it compiles beside
+// smaller crates.
+export const UNIT_ROWS_APART = [{ keep: "meerkat-core", builds: "meerkat-runtime" }];
+// Packages whose library test binary compiles in parts. A crate's lib test
+// is one rustc of the whole crate with every unit test, and its memory
+// follows the source it compiles. meerkat-meta (978,000 lines, 53% of them
+// unit tests), measured on 2026-11-29 on the tree of f6a2f92164 with one
+// build job, each rustc under /usr/bin/time: the whole lib test binary held
+// 16.51 GiB (2900 s; 3.8 GiB after expansion, 7.6 after type checking, 12.8
+// after borrow checking, 16.0 after monomorphization collection, code
+// generation under two minutes), and the passed main push 46173421040 had
+// 16.99 GiB in use on its runner of 15.61 GiB (15,983 MiB), 2.85 GiB of it
+// in swap, a minute before that compile ended: a capacity warning for every
+// row that builds it, whatever its features (the feature sets differ in a
+// few dozen places). The test profile has no debug info to drop, one build
+// job is already set, and the repository has no larger runner to name.
+// In three parts each compile held 12.06, 12.14 and 12.08 GiB (2355, 2342
+// and 2652 s): a part leaves out 30% of the crate, the other parts' test
+// modules. What every part still compiles is the floor, about 9.9 GiB: the
+// non-test half (454,000 lines) and the test modules that stay ungated
+// (76,000 lines). A fourth part would save about 0.6 GiB more. The crate
+// grows, and these figures with it: the unit jobs warn when a Meta row's
+// memory in use passes 14 GiB; then raise `parts` here, in the list, in the
+// crate's features and its lib.rs lint attribute and in Meta CI's part legs
+// (meta-ci.yml), and run scripts/unit-test-parts.py apply --rebalance.
+// The crate declares `split` and one `part<N>` feature per part, and a
+// unit-test module of part N carries, under its `#[cfg(test)]`,
+//   #[cfg(any(not(feature = "<split>"), feature = "<part>N"))]
+// so a build without `split` and a build with every feature compile every
+// test. Each unit row of such a package (its own row and each of its feature
+// suites) becomes `parts` rows, `<row> part k of n`, that add
+// `--features <split>,<part>k`: the parts together compile and run every
+// unit test of that feature set, each in a smaller compile. Only the first
+// part keeps the package's bin targets, so only it compiles the package's
+// library a second time (for the bins); the others run `--lib` alone.
+// A test module that stays ungated compiles in every part, so the first part
+// runs every test it compiles and each other part runs the tests under its
+// own modules (`list`, which scripts/unit-test-parts.py writes with the
+// gates and checks against them): each test runs in one part.
+// The features leave test modules out and add no code. The plan fails when
+// one of them is in the package's default set, is forwarded by another of
+// its features, or is requested by a workspace dependency, and the lanes
+// self-test fails when a release workflow names one.
+export const UNIT_SPLIT_PACKAGES = [
+  { package: "meerkat-meta", parts: 3, split: "unit-split", part: "unit-part-", list: "ci/meerkat-meta-unit-parts.json" },
+];
 const HEAVY_ANCHOR = "meerkat-mob";
 
 // Hook-parity rows (see the header). Every row runs on the hook's test-thread
@@ -539,14 +656,36 @@ export const FEATURE_UNIT_SUITES = [
   { package: "meerkat-session", id: "compaction", features: ["session-compaction"] },
   { package: "meerkat-auth-core", id: "cloud", features: ["aws-sigv4", "gcp-auth", "azure-ad"] },
   { package: "meerkat-anthropic", id: "cloud", features: ["bedrock", "vertex", "foundry"] },
+  // The schema tests (emit.rs, a module behind `schema`, and the schema rows
+  // of wire/config.rs, wire/live.rs, wire/mob.rs and wire/result.rs) compile
+  // only under `schema`, which the package's own unit row leaves off. Without
+  // this row they ran only where another member of the same build turned the
+  // feature on (nightly's workspace unit lane), never in the rows of a change
+  // to meerkat-contracts itself.
+  { package: "meerkat-contracts", id: "schema", features: ["schema"] },
+  // Three packages whose unit tests behind a non-default feature no row
+  // built by name: meerkat-schedule's schema test (types.rs, schema_tests),
+  // meerkat-workgraph's (types.rs, the manual work item schema) and
+  // meerkat-store's SQLite stores (sqlite_store.rs and
+  // schedule_sqlite_store.rs, 104 tests on 2026-11-29). Each package's own
+  // unit row leaves the feature off, so these tests ran only where Cargo's
+  // feature unification turned it on for the packed row the package sat in,
+  // through another member of that row: in most plans, not in the package's
+  // own pull request, and for schedule and workgraph not in a
+  // whole-workspace push. A repacking moved them in and out with every plan
+  // key equal (UNIT_ROWS_APART took them out of several single-package
+  // pushes). Each suite builds its package under the feature by name and
+  // runs the whole lib under it, so the package's other lib tests run a
+  // second time there.
+  { package: "meerkat-schedule", id: "schema", features: ["schema"] },
+  { package: "meerkat-workgraph", id: "schema", features: ["schema"] },
+  { package: "meerkat-store", id: "sqlite", features: ["sqlite"] },
   { package: "meerkat-mob", id: "openai-live", features: ["experimental-gpt-live", "schema"] },
   { package: "meerkat-mob-mcp", id: "openai-live", features: ["experimental-gpt-live-gate0-harness"] },
   { package: "meerkat-rpc", id: "openai-live", features: ["experimental-gpt-live"] },
   { package: "xtask", id: "machine-authority", features: ["machine-authority"] },
-  // The generated-kernel tests (runtime.rs) are behind `test-oracle`: their
-  // hand-built MeerkatMachine inputs broke silently when RegisterSession
-  // gained initial_run_start_holds, because no lane enabled the feature.
-  { package: "meerkat-machine-kernels", id: "test-oracle", features: ["test-oracle"] },
+  // Kernels' standalone test metadata enables test-oracle in its ordinary
+  // unit row, so a separate feature suite would repeat the same lib tests.
   // Meta (meta/): the openai-live and extension-state code its default
   // features compile out, which Meta's own CI tested in jobs of their own.
   // Its rows carry Meta's test stack (ci/products.json).
@@ -617,6 +756,21 @@ const MACHINE_AUTHORITY_PACKAGES = [
 // workflow-only edit runs them; twice on 2026-10-01 a change merged that
 // broke one with no PR lane running it. 163 tests, 169 s on 4 cores.
 export const INTEGRATION_SUITES = [
+  // These intentionally bypass the fixture's normal test-feature selection.
+  // Each runs an actual no-op binary, including the otherwise compiled-out
+  // lazy-guard regression, in the consuming crate's requested debug mode.
+  ...["feature-off", "debug-assertions-off"].map((mode) => ({
+    package: "machine-dsl-tests",
+    name: `transition-exclusivity-${mode}`,
+    features: mode === "feature-off" ? [] : ["transition-exclusivity-checks"],
+    tests: ["transition_exclusivity"],
+    triggers: ["meerkat-machine-dsl-core", "meerkat-machine-dsl", "machine-dsl-tests"],
+    // Test-target-only edits do not seed package triggers in affected-tests.
+    // Select this fixture explicitly without selecting generated BUILD.bazel,
+    // which release bumps only re-stamp.
+    paths: ["tests/fixtures/machine-dsl-tests/tests/transition_exclusivity.rs", "scripts/check-transition-exclusivity-mode", ".github/workflows/ci.yml"],
+    transition_exclusivity_mode: mode,
+  })),
   { package: "meerkat-runtime", triggers: [...MACHINE_AUTHORITY_PACKAGES, "meerkat-runtime"] },
   {
     package: "meerkat-machine-codegen",
@@ -627,7 +781,7 @@ export const INTEGRATION_SUITES = [
   { package: "xtask", features: ["machine-authority"], triggers: ["xtask"], paths: [".github/workflows/", "sdks/"] },
   // kernel_typed_round_trip drives the generated kernels with hand-built
   // inputs, so any machine DSL change can break it; it needs `test-oracle`.
-  { package: "meerkat-machine-kernels", features: ["test-oracle"], triggers: MACHINE_AUTHORITY_PACKAGES },
+  { package: "meerkat-machine-kernels", triggers: MACHINE_AUTHORITY_PACKAGES },
   // The facade's store and cold-restart suites, with the Bazel target's
   // features. No other lane ran them before a release tag: the Bazel graph
   // runs only nightly (on main) and at the tag, so a compaction plus
@@ -1129,10 +1283,11 @@ function parseMakeFeatureMatrix(byName) {
   return rows;
 }
 
+const LIBRARY_KINDS = ["lib", "rlib", "cdylib", "dylib", "staticlib", "proc-macro"];
 function targetFlags(pkgs, { tests }) {
   const kinds = new Set(pkgs.flatMap((pkg) => pkg.targets.flatMap((target) => target.kind)));
   const flags = [];
-  if (["lib", "rlib", "cdylib", "dylib", "staticlib", "proc-macro"].some((kind) => kinds.has(kind))) flags.push("--lib");
+  if (LIBRARY_KINDS.some((kind) => kinds.has(kind))) flags.push("--lib");
   if (kinds.has("bin")) flags.push("--bins");
   if (tests) flags.push("--tests");
   return flags;
@@ -1226,6 +1381,7 @@ function parseArgs(argv) {
     releaseEvidence: "",
     workspacePlanRequested: false,
     event: "push",
+    candidateOnly: false,
     baseLock: "",
     baseTree: "",
     rowDurations: "",
@@ -1244,6 +1400,8 @@ function parseArgs(argv) {
         throw new Error("--event must be pull_request, push or workflow_dispatch");
       }
       args.event = event === "pull_request" ? "pull_request" : "push";
+    } else if (arg === "--candidate-only") {
+      args.candidateOnly = true;
     } else if (arg === "--row-durations") {
       args.rowDurations = argv[++i] ?? "";
       if (!args.rowDurations) throw new Error("--row-durations requires a file");
@@ -1294,7 +1452,7 @@ function parseArgs(argv) {
       break;
     } else if (arg === "--help" || arg === "-h") {
       process.stdout.write(
-        "usage: ci-cargo-lanes.mjs [--base <rev> --head <rev>] [--max-shards N] [--workspace-shards N] [--closure-test-rows N] [--lib-row-runner LABEL] [--event pull_request|push|workflow_dispatch] [--base-lock FILE] [--base-tree DIR] [--reuse-release-evidence <commit>:<run id>:<attempt>] [--workspace-plan-requested] [--format json|github] [--paths-from-stdin] [--changed-paths-only] [--] [changed-path ...]\n",
+        "usage: ci-cargo-lanes.mjs [--base <rev> --head <rev>] [--max-shards N] [--workspace-shards N] [--closure-test-rows N] [--lib-row-runner LABEL] [--event pull_request|push|workflow_dispatch] [--candidate-only] [--base-lock FILE] [--base-tree DIR] [--reuse-release-evidence <commit>:<run id>:<attempt>] [--workspace-plan-requested] [--format json|github] [--paths-from-stdin] [--changed-paths-only] [--] [changed-path ...]\n",
       );
       process.exit(0);
     } else if (arg.startsWith("-")) {
@@ -1714,8 +1872,11 @@ function runClassifier(script, paths) {
   );
 }
 
-function rustLineCount(dir) {
-  let lines = 0;
+// The `.rs` files under `dir`, in no particular order: `target`,
+// `node_modules` and dot entries are skipped, and a directory that cannot be
+// listed holds none.
+function rustSourceFiles(dir) {
+  const files = [];
   const stack = [dir];
   while (stack.length) {
     const current = stack.pop();
@@ -1731,16 +1892,105 @@ function rustLineCount(dir) {
       if (entry.isDirectory()) {
         stack.push(full);
       } else if (entry.isFile() && entry.name.endsWith(".rs")) {
-        try {
-          const text = readFileSync(full, "utf8");
-          lines += text.split("\n").length;
-        } catch {
-          // Unreadable sources are reported by rustc, not by the planner.
-        }
+        files.push(full);
       }
     }
   }
-  return lines;
+  return files;
+}
+
+// The lines of one file: one more than its line feeds, counted in its bytes.
+// That is the number of pieces its text splits into at "\n" (a line feed is
+// one byte in UTF-8 and part of no other character), without decoding the
+// file. Null for a file that cannot be read: rustc reports an unreadable
+// source, not the planner.
+function rustFileLines(path) {
+  let bytes;
+  try {
+    bytes = readFileSync(path);
+  } catch {
+    return null;
+  }
+  let count = 1;
+  for (let at = bytes.indexOf(10); at !== -1; at = bytes.indexOf(10, at + 1)) count += 1;
+  return count;
+}
+
+const LINE_COUNT_CACHE_VERSION = 1;
+
+// The file that keeps this checkout's line counts between plans.
+function lineCountCachePath() {
+  return resolve(selectorCacheDir("rust-line-counts"), `${createHash("sha256").update(root).digest("hex")}.json`);
+}
+
+// The Rust lines under each directory of `dirs` (pairs of a name and an
+// absolute directory), by name. A count reads every Rust source under its
+// directory, 252 MB over the combined workspace, and was half of a plan's
+// time when every plan counted afresh. The counts are therefore kept in
+// `cachePath` (the selectors' cache directory, one file per checkout), each
+// under the listing it was taken from: every `.rs` file's path, size and
+// modification and change times. A directory whose listing is unchanged is
+// not read again; any other is counted and stored. Like the metadata cache,
+// an entry is trusted by those file attributes. A count feeds the cost
+// estimate that packs shards, never the selection of a lane. A directory
+// with a file whose attributes or bytes cannot be read is counted every
+// time, and a cache that cannot be read or written costs only the counting.
+export function rustLineCounts(dirs, cachePath = lineCountCachePath()) {
+  let stored = {};
+  try {
+    const cache = JSON.parse(readFileSync(cachePath, "utf8"));
+    if (cache?.version === LINE_COUNT_CACHE_VERSION && cache.directories && typeof cache.directories === "object") {
+      stored = cache.directories;
+    }
+  } catch {
+    // No cache yet, or one that does not parse: every directory is counted.
+  }
+  const counts = new Map();
+  const kept = {};
+  let changed = false;
+  for (const [name, dir] of dirs) {
+    const files = rustSourceFiles(dir).sort();
+    const listing = createHash("sha256");
+    let listed = true;
+    for (const file of files) {
+      let stat;
+      try {
+        stat = statSync(file);
+      } catch {
+        listed = false;
+        break;
+      }
+      listing.update(`${relative(dir, file)}\0${stat.size}\0${stat.mtimeMs}\0${stat.ctimeMs}\n`);
+    }
+    const key = listed ? listing.digest("hex") : null;
+    const entry = Object.hasOwn(stored, dir) ? stored[dir] : undefined;
+    if (key !== null && entry?.listing === key && Number.isInteger(entry.lines)) {
+      counts.set(name, entry.lines);
+      kept[dir] = entry;
+      continue;
+    }
+    let lines = 0;
+    let complete = key !== null;
+    for (const file of files) {
+      const count = rustFileLines(file);
+      if (count === null) complete = false;
+      else lines += count;
+    }
+    counts.set(name, lines);
+    if (complete) kept[dir] = { listing: key, lines };
+    changed = true;
+  }
+  if (changed || Object.keys(kept).length !== Object.keys(stored).length) {
+    try {
+      mkdirSync(resolve(cachePath, ".."), { recursive: true });
+      const tmpPath = `${cachePath}.${process.pid}.tmp`;
+      writeFileSync(tmpPath, JSON.stringify({ version: LINE_COUNT_CACHE_VERSION, directories: kept }));
+      renameSync(tmpPath, cachePath);
+    } catch {
+      // The counts stand without the cache.
+    }
+  }
+  return counts;
 }
 
 function shortName(name) {
@@ -1878,6 +2128,56 @@ export function compiledInDocKeys(entries, ownerOf) {
 // them on demand, no CI lane does.
 export const LIVE_ONLY_FEATURES = ["integration-real-tests", "openai-live-e2e"];
 
+// The tests a reader row of a test target names that are #[ignore]d.
+// `tests` are the names the inventory gives the reader, `texts` the target's
+// sources. Returns { tests, reasons } (the number of named tests and their
+// ignore reasons: the attribute's string, else a comment after it on its
+// line, else "") when every named test is declared there with a test
+// attribute and an ignore attribute of its own right above it, so the row
+// would run nothing; null otherwise. It answers null wherever it cannot
+// tell: a reader that names no test (a test made by a macro, or declared
+// through an attribute this reading does not know, leaves no line it could
+// count, so a whole target is never judged), a named test the sources do not
+// declare, a function of that name without a test attribute right above it
+// (one written over several lines included), an ignore under cfg_attr. A
+// module the source walk does not reach is not read. A row that is not
+// judged is planned as before.
+const READER_TEST_ATTRIBUTE = /^[ \t]*#\[(?:[A-Za-z_][A-Za-z0-9_]*::)*(?:test|rstest|test_case)\b/;
+const READER_IGNORE_ATTRIBUTE = /^[ \t]*#\[ignore(?:\s*=\s*"((?:[^"\\]|\\.)*)")?\s*\][ \t]*(?:\/\/+[ \t]*(.*?))?[ \t]*$/;
+const READER_FN = /^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?(?:async[ \t]+)?(?:unsafe[ \t]+)?fn[ \t]+([A-Za-z_][A-Za-z0-9_]*)/;
+export function readerRowIgnored(tests, texts) {
+  if (!tests?.length) return null;
+  const wanted = new Set(tests.map((test) => test.split("::").pop()));
+  const judged = new Set();
+  const reasons = [];
+  let selected = 0;
+  for (const text of texts) {
+    const lines = text.split("\n");
+    for (let index = 0; index < lines.length; index += 1) {
+      const name = READER_FN.exec(lines[index])?.[1];
+      if (!name || !wanted.has(name)) continue;
+      // The attributes right above the function, with the comments between.
+      let isTest = false;
+      let ignored = null;
+      for (let back = index - 1; back >= 0; back -= 1) {
+        if (/^[ \t]*\/\//.test(lines[back])) continue;
+        if (!/^[ \t]*#\[/.test(lines[back])) break;
+        if (READER_TEST_ATTRIBUTE.test(lines[back])) isTest = true;
+        const ignore = READER_IGNORE_ATTRIBUTE.exec(lines[back]);
+        if (ignore) ignored = ignore[1] ?? ignore[2] ?? "";
+      }
+      // A function of a named test that this reading cannot call a test,
+      // or a named test that runs.
+      if (!isTest || ignored === null) return null;
+      selected += 1;
+      judged.add(name);
+      reasons.push(ignored);
+    }
+  }
+  if ([...wanted].some((name) => !judged.has(name))) return null;
+  return { tests: selected, reasons: [...new Set(reasons)].sort() };
+}
+
 // The reader rows of a plan (see the header): for each reader selection
 // (scripts/ci-non-rust-readers.mjs) the targets no other lane of the plan
 // runs, as one integration-lane row. A pull request leaves the readers that
@@ -1885,7 +2185,9 @@ export const LIVE_ONLY_FEATURES = ["integration-real-tests", "openai-live-e2e"];
 // integration lane waits for ci.yml's stagger job (the rest wave), so a
 // reader row, such as the whole-checkout one every push plans, never takes
 // a runner before the long rows.
-export function readerRows({ selections, result, byName, heavyChain, deferToPush, deferred, compiledInDocs, unified, canary = null }) {
+// `targetTexts(pkg, target)` gives a test target's sources (none when the
+// caller cannot read them: no reader is then judged ignored).
+export function readerRows({ selections, result, byName, heavyChain, deferToPush, deferred, compiledInDocs, unified, canary = null, entries = [], targetTexts = () => [] }) {
   const mainUnit = result.main_unit_shards.length > 0;
   // The unit lane of this plan runs the package's lib and bins (default
   // features): a pull request's unit lane, a push's main unit lane (every
@@ -1910,6 +2212,8 @@ export function readerRows({ selections, result, byName, heavyChain, deferToPush
   // required features are off.
   const closureBuilds = (selection) => selection.features.every((feature) => unified.get(selection.package)?.has(feature));
   const notRun = [];
+  const ignoredReaders = [];
+  const wholeLibrary = [];
   const rows = [];
   for (const selection of selections) {
     // Documentation the package compiles in selects the package like its
@@ -1939,6 +2243,17 @@ export function readerRows({ selections, result, byName, heavyChain, deferToPush
     if (selection.features.some((feature) => LIVE_ONLY_FEATURES.includes(feature))) {
       notRun.push(label);
       continue;
+    }
+    // Every test the reader names is #[ignore]d (readerRowIgnored):
+    // no row here, on the push or in its closure-tests rows runs it, so
+    // the plan names the reader instead of planning or deferring it.
+    if (!whole && kind === "test") {
+      const target = pkg.targets.find((entry) => entry.name === name && entry.kind.includes("test"));
+      const ignored = readerRowIgnored(selection.tests, target ? targetTexts(pkg, target) : []);
+      if (ignored) {
+        ignoredReaders.push(`${label} (ignored: ${ignored.reasons.map((reason) => reason || "no reason given").join("; ")})`);
+        continue;
+      }
     }
     const unitCovered = selection.features.length === 0 && unitRuns(selection.package);
     let targets;
@@ -1989,14 +2304,38 @@ export function readerRows({ selections, result, byName, heavyChain, deferToPush
     }
     if (testsDeferred) deferred.reader_rows.push(`${label} test targets`);
     if (targets.length === 0) continue;
+    const flags = `-p ${selection.package}${selection.features.length ? ` --features ${selection.features.join(",")}` : ""}`;
+    // A row that builds the library test binary of a package whose library
+    // tests compile in parts (UNIT_SPLIT_PACKAGES) builds parts of it, as
+    // that package's unit rows do, never the whole binary: a row with named
+    // tests the parts its inventory entries' sources are placed in, each
+    // with the tests of the entries placed there; a row without (its whole
+    // target) every part, as the unit lane's own part rows. A row that
+    // cannot be placed keeps the whole binary and the plan names it
+    // (reader_whole_library).
+    const mine = entries.filter((entry) => entry.package === selection.package && entry.target === selection.target && selection.reads.includes(entry.path));
+    const planned = readerSplitRows({ packageName: selection.package, pkg, targets, tests, entries: mine });
+    if (planned?.whole) {
+      wholeLibrary.push(`${label} (${planned.whole})`);
+    } else if (planned) {
+      for (const row of planned.rows) {
+        rows.push({
+          name: `reader ${label} part ${row.part} of ${planned.split.parts}`,
+          packages: [selection.package],
+          package_flags: withTestFeatures(withRowFeatures(flags, row.features), byName),
+          test_flags: [...row.targets, ...(row.filter ? ["-E", row.filter] : [])].join(" "),
+          targets: row.targets,
+          filtered: row.filter !== null,
+          reads: selection.paths,
+        });
+      }
+      continue;
+    }
     const filter = tests?.length ? ["-E", `test(/(^|::)(${tests.join("|")})$/)`] : [];
     rows.push({
       name: `reader ${label}`,
       packages: [selection.package],
-      package_flags: withTestFeatures(
-        `-p ${selection.package}${selection.features.length ? ` --features ${selection.features.join(",")}` : ""}`,
-        byName,
-      ),
+      package_flags: withTestFeatures(flags, byName),
       test_flags: [...targets, ...filter].join(" "),
       targets,
       filtered: filter.length > 0,
@@ -2019,6 +2358,8 @@ export function readerRows({ selections, result, byName, heavyChain, deferToPush
     (target.startsWith("--bin ") && wide.has("--bins")) ||
     (target.startsWith("--test ") && wide.has("--tests"));
   result.reader_not_run = [...new Set(notRun)].sort();
+  result.reader_ignored = [...new Set(ignoredReaders)].sort();
+  result.reader_whole_library = [...new Set(wholeLibrary)].sort();
   const unique = [...new Map(rows.map((row) => [`${row.package_flags}\0${row.test_flags}`, row])).values()];
   return unique
     .filter((row) => {
@@ -2076,15 +2417,275 @@ function packShards(pkgs, weights, maxShards, model = null) {
     .sort((a, b) => b.estimated_cost - a.estimated_cost || a.name.localeCompare(b.name));
 }
 
-// The packed unit rows with each UNIT_ROWS_APART pair apart: a row holding
-// both becomes the row without `apart` and a row of `apart` alone.
+// The members of a UNIT_ROWS_APART rule: `builds` itself and every package
+// other than `keep` whose unit lane's build closure holds `builds` (a
+// package's closure does not hold the package).
+function unitRowsApartMembers(rule, names, closures) {
+  return names.filter((name) => name !== rule.keep && (name === rule.builds || closures.get(name)?.has(rule.builds)));
+}
+
+// A UNIT_ROWS_APART rule names two workspace packages, and `keep`'s own unit
+// build does not compile `builds`: if it did, `builds` would compile beside
+// `keep`'s unit test in every row, and keeping the members out of that row
+// would guard nothing while the plan still looked guarded.
+export function checkUnitRowsApart(names, closures) {
+  for (const rule of UNIT_ROWS_APART) {
+    for (const name of [rule.keep, rule.builds]) {
+      if (!names.includes(name)) throw new Error(`UNIT_ROWS_APART names unknown package ${name}`);
+    }
+    if (closures.get(rule.keep)?.has(rule.builds)) {
+      throw new Error(
+        `UNIT_ROWS_APART: ${rule.keep}'s own unit build compiles ${rule.builds}, so keeping other packages out of its row guards nothing`,
+      );
+    }
+  }
+}
+
+// The packed unit rows with each UNIT_ROWS_APART rule applied: a row holding
+// `keep` and members that build `builds` becomes the row without them and
+// the members' own row (one row while it models under the packing cap: they
+// all build `builds`, once together).
 function unitRowsApart(shards, weights, model) {
   return shards.flatMap((shard) => {
-    const rule = UNIT_ROWS_APART.find(({ keep, apart }) => shard.packages.includes(keep) && shard.packages.includes(apart));
-    if (!rule) return [shard];
-    const rest = shard.packages.filter((name) => name !== rule.apart);
-    return [...unitRowsApart(packShards(rest, weights, 1, model), weights, model), ...packShards([rule.apart], weights, 1, model)];
+    for (const rule of UNIT_ROWS_APART) {
+      if (!shard.packages.includes(rule.keep)) continue;
+      const apart = unitRowsApartMembers(rule, shard.packages, model.closures);
+      if (apart.length === 0) continue;
+      const rest = shard.packages.filter((name) => !apart.includes(name));
+      return [
+        ...unitRowsApart(packShards(rest, weights, 1, model), weights, model),
+        ...packWithinBudget(apart, weights, 1, model),
+      ];
+    }
+    return [shard];
   });
+}
+
+// A unit row's package flags with more features of its one package: joined
+// to the row's own `--features` list, or added as one.
+function withRowFeatures(flags, features) {
+  const tokens = flags.split(/\s+/).filter(Boolean);
+  const at = tokens.indexOf("--features");
+  if (at < 0) return [...tokens, "--features", features.join(",")].join(" ");
+  tokens[at + 1] = [...tokens[at + 1].split(",").filter(Boolean), ...features].join(",");
+  return tokens.join(" ");
+}
+
+// The unit rows with each UNIT_SPLIT_PACKAGES package in parts: a packed row
+// holding one becomes the row without it and its part rows; a row of the
+// package alone (its own row, or one of its feature suites) becomes its part
+// rows. A part row is the row with `--features <split>,<part>k` added; its
+// name holds no slash (see partitionRows). `unit_part` is the part's number:
+// the rows after the first leave the package's bin targets to the first.
+function unitRowsSplit(rows, weights, model) {
+  return rows.flatMap((row) => {
+    const split = UNIT_SPLIT_PACKAGES.find((entry) => row.packages.includes(entry.package));
+    if (!split) return [row];
+    if (row.packages.length > 1) {
+      const rest = row.packages.filter((name) => name !== split.package);
+      return [
+        ...unitRowsSplit(packShards(rest, weights, 1, model), weights, model),
+        ...unitRowsSplit(packShards([split.package], weights, 1, model), weights, model),
+      ];
+    }
+    if (row.partition) throw new Error(`unit row ${row.name} is partitioned and split: ${split.package} is in both lists`);
+    return Array.from({ length: split.parts }, (_, index) => {
+      const features = [split.split, `${split.part}${index + 1}`];
+      const own = unitPartFilter(split, index + 1);
+      const filter = own && row.filter ? `(${row.filter}) and (${own})` : own ?? row.filter;
+      return {
+        ...row,
+        name: `${row.name} part ${index + 1} of ${split.parts}`,
+        package_flags: withRowFeatures(row.package_flags, features),
+        ...(row.features ? { features: [...row.features, ...features] } : {}),
+        ...(filter ? { filter } : {}),
+        unit_part: index + 1,
+      };
+    });
+  });
+}
+
+// A split package's part list (its `list` file, written and checked by
+// scripts/unit-test-parts.py): the module paths of the unit-test modules
+// gated to each part. It must describe the split the planner runs.
+const unitPartLists = new Map();
+export function unitPartList(split) {
+  if (!unitPartLists.has(split.package)) {
+    const list = JSON.parse(readFileSync(resolve(root, split.list), "utf8"));
+    const said = [list.package, list.split_feature, list.part_feature_prefix, list.parts];
+    const planned = [split.package, split.split, split.part, split.parts];
+    if (JSON.stringify(said) !== JSON.stringify(planned)) {
+      throw new Error(`${split.list} describes ${JSON.stringify(said)}; the planner splits ${JSON.stringify(planned)}`);
+    }
+    const parts = Array.from({ length: split.parts }, (_, index) => String(index + 1));
+    if (JSON.stringify(Object.keys(list.modules ?? {})) !== JSON.stringify(parts)) {
+      throw new Error(`${split.list} must list modules for exactly the parts ${parts.join(", ")}`);
+    }
+    const seen = new Set();
+    for (const part of parts) {
+      const modules = list.modules[part];
+      if (!Array.isArray(modules) || modules.length === 0) throw new Error(`${split.list} lists no module for part ${part}`);
+      for (const module of modules) {
+        if (typeof module !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*$/.test(module)) {
+          throw new Error(`${split.list} part ${part} holds ${JSON.stringify(module)}, which is not a module path`);
+        }
+        if (seen.has(module)) throw new Error(`${split.list} lists ${module} twice`);
+        seen.add(module);
+      }
+    }
+    unitPartLists.set(split.package, list);
+  }
+  return unitPartLists.get(split.package);
+}
+
+// The tests a part row runs. An ungated test module compiles in every part,
+// so its tests would run once per part: the first part runs every test it
+// compiles (its own modules and everything ungated, no filter), and each
+// other part runs the tests under its own modules only. Together the parts
+// run each unit test once.
+function unitPartFilter(split, part) {
+  if (part === 1) return null;
+  return `test(/^(${unitPartList(split).modules[String(part)].join("|")})::/)`;
+}
+
+// The parts of a split package's library test binary that hold the tests
+// reading through `sources` (repository paths of Rust files: a reader
+// inventory entry's). A source file stands for a module (src/a/b.rs and
+// src/a/b/mod.rs are a::b; the library's root file is the crate): its parts
+// are the parts whose listed modules lie at or under that module, or over it
+// (a listed module over the file gates all of it). Failing those, the parts
+// of a listed module that carries the file's name (a module declared
+// elsewhere with `#[path]`). A source with none of these
+// holds only ungated tests, which every part compiles and the first
+// part's rows run: part 1. The module is read from the file's path and name
+// alone, not from the declarations: the reader guard
+// (scripts/ci-non-rust-readers-guard.mjs), which walks the crate's modules,
+// checks every named test against the parts this returns, and fails a row
+// placed where its tests do not compile.
+// Returns { parts: [k, ...] } in order, or { whole: <reason> } when a source
+// cannot be placed (it lies outside the library's source directory): a row
+// for it keeps the whole binary.
+export function readerLibraryParts(split, pkg, sources) {
+  const lib = pkg.targets.find((target) => LIBRARY_KINDS.some((kind) => target.kind.includes(kind)));
+  if (!lib?.src_path) return { whole: `${split.package} has no library source` };
+  const rootFile = normalizePath(relative(root, lib.src_path));
+  const dir = rootFile.slice(0, rootFile.lastIndexOf("/"));
+  if (sources.length === 0) return { whole: "its inventory entry lists no source" };
+  const listed = Object.entries(unitPartList(split).modules);
+  const parts = new Set();
+  for (const source of sources) {
+    if (!source.startsWith(`${dir}/`) || !source.endsWith(".rs")) return { whole: `${source} is outside ${dir}` };
+    const words = source === rootFile ? [] : source.slice(dir.length + 1, -".rs".length).split("/");
+    if (words.at(-1) === "mod") words.pop();
+    const module = words.join("::");
+    const partsOf = (holds) => listed.filter(([, modules]) => modules.some(holds)).map(([part]) => Number(part));
+    let own = partsOf((name) => module === "" || name === module || name.startsWith(`${module}::`) || module.startsWith(`${name}::`));
+    // A module declared elsewhere with `#[path = "<file>"]` is listed under
+    // the module that declares it, and keeps the file's name (src/x_tests.rs
+    // as a::x_tests): a listed module with a name of its path equal to the
+    // file's.
+    if (own.length === 0 && words.length > 0) own = partsOf((name) => name.split("::").includes(words.at(-1)));
+    for (const part of own.length > 0 ? own : [1]) parts.add(part);
+  }
+  return { parts: [...parts].sort((a, b) => a - b) };
+}
+
+// The parts of a split package's library test binary that hold an inventory
+// entry's named tests: the parts the entry states (`parts`, for a source the
+// path reading below cannot place: the parent of gated modules of several
+// parts, say), else the parts its sources are read into
+// (readerLibraryParts). The reader guard checks either against the gates.
+export function readerEntryParts(split, pkg, entry) {
+  if (!entry.parts?.length) return readerLibraryParts(split, pkg, entry.sources);
+  const beyond = entry.parts.find((part) => part > split.parts);
+  if (beyond !== undefined) {
+    throw new Error(`the non-Rust reader inventory row "${entry.path}" states part ${beyond} of ${split.package}, whose library tests compile in ${split.parts} parts`);
+  }
+  return { parts: [...entry.parts].sort((a, b) => a - b) };
+}
+
+// The part rows of a reader row that builds a split package's library test
+// binary (`targets` hold --lib): Map of part to the test names its row
+// selects, or to null for a row that runs the part's whole share (the unit
+// lane's own filter). `tests` are the row's named tests (null or empty: the
+// whole target), `entries` the inventory entries that selected the row.
+// Returns { parts } or { whole: <reason> } (see readerLibraryParts): a row
+// is never given a part its tests were not placed in.
+function readerPartRows(split, pkg, targets, tests, entries) {
+  if (targets.includes("--tests")) return { whole: "its test targets run in the same row" };
+  if (!tests?.length) return { parts: new Map(Array.from({ length: split.parts }, (_, index) => [index + 1, null])) };
+  const parts = new Map();
+  for (const entry of entries) {
+    if (!entry.tests?.length) continue;
+    const placed = readerEntryParts(split, pkg, entry);
+    if (placed.whole) return placed;
+    for (const part of placed.parts) parts.set(part, [...new Set([...(parts.get(part) ?? []), ...entry.tests])].sort());
+  }
+  const named = new Set([...parts.values()].flat());
+  const unplaced = tests.filter((test) => !named.has(test));
+  if (unplaced.length > 0) return { whole: `no inventory entry names the test ${unplaced.join(", ")}` };
+  return { parts: new Map([...parts].sort(([a], [b]) => a - b)) };
+}
+
+// What a reader row that would build a package's library test binary runs
+// instead when that binary compiles in parts (UNIT_SPLIT_PACKAGES): null for
+// any other row; { whole: <reason> } for one that keeps the whole binary;
+// else { split, rows }, one row per part: its number, the features it adds
+// (the split's and the part's), its targets (only the first part keeps the
+// package's bin targets, see unitRowsSplit) and its nextest filter (the
+// named tests placed in the part, or the part's own share, or none). The
+// planner's reader rows and the local selection (scripts/affected-tests.mjs)
+// both read it, so they run the same builds.
+export function readerSplitRows({ packageName, pkg, targets, tests, entries }) {
+  const split = UNIT_SPLIT_PACKAGES.find((entry) => entry.package === packageName);
+  if (!split || !targets.some((word) => word === "--lib" || word === "--tests")) return null;
+  const placed = readerPartRows(split, pkg, targets, tests, entries);
+  if (placed.whole) return placed;
+  return {
+    split,
+    rows: [...placed.parts].map(([part, names]) => ({
+      part,
+      features: [split.split, `${split.part}${part}`],
+      targets: part === 1 ? targets : ["--lib"],
+      filter: names ? `test(/(^|::)(${names.join("|")})$/)` : unitPartFilter(split, part),
+    })),
+  };
+}
+
+// A split package's features leave test modules out of a test build and must
+// reach no other build: the package declares exactly `split` and `part1` to
+// `part<parts>`, none of them in its default set or forwarded by another
+// feature, and no workspace package requests one through a dependency.
+export function checkUnitSplitPackages(byName, packages) {
+  for (const split of UNIT_SPLIT_PACKAGES) {
+    const pkg = byName.get(split.package);
+    if (!pkg) throw new Error(`unit split names unknown package ${split.package}`);
+    if (!Number.isInteger(split.parts) || split.parts < 2) throw new Error(`unit split of ${split.package} needs at least two parts`);
+    const wanted = [split.split, ...Array.from({ length: split.parts }, (_, index) => `${split.part}${index + 1}`)];
+    const declared = Object.keys(pkg.features).filter((feature) => feature === split.split || feature.startsWith(split.part));
+    if (declared.sort().join(",") !== [...wanted].sort().join(",")) {
+      throw new Error(`unit split of ${split.package} needs exactly the features ${wanted.join(", ")}; the package declares ${declared.join(", ") || "none of them"}`);
+    }
+    const names = new Set(wanted);
+    for (const [feature, enables] of Object.entries(pkg.features)) {
+      if (names.has(feature)) {
+        if (enables.length > 0) throw new Error(`${split.package} feature ${feature} must enable nothing (it only leaves test modules out); it enables ${enables.join(", ")}`);
+        continue;
+      }
+      const forwarded = enables.filter((entry) => names.has(entry));
+      if (forwarded.length > 0) {
+        throw new Error(`${split.package} feature ${feature} enables ${forwarded.join(", ")}: a unit split feature is named by a unit row only${feature === "default" ? ", never by the default set" : ""}`);
+      }
+    }
+    for (const other of packages) {
+      for (const dep of other.dependencies) {
+        const requested = dep.name === split.package ? (dep.features ?? []).filter((feature) => names.has(feature)) : [];
+        if (requested.length > 0) {
+          throw new Error(`${other.name} requests ${split.package}/${requested.join(",")} through a dependency: a unit split feature is named by a unit row only`);
+        }
+      }
+    }
+  }
 }
 
 // The lane script's kind(lib) lane: the one a plan without a lib row leaves
@@ -2472,8 +3073,18 @@ function plan(args) {
     }
   }
 
-  const { paths: rawPaths, removed: rawRemoved = [], reason: pathReason } = collectChangedPaths(args);
-  const changed = rawPaths === null ? null : [...new Set(rawPaths.map(normalizePath))].sort();
+  const { paths: rawPaths, removed: allRemoved = [], reason: pathReason } = collectChangedPaths(args);
+  const diffPaths = rawPaths === null ? null : [...new Set(rawPaths.map(normalizePath))].sort();
+  // Only a release candidate's pull request runs lanes (--candidate-only):
+  // a pull request whose diff is known and holds neither candidate file is
+  // planned as a change of nothing.
+  const ordinaryPullRequest =
+    args.candidateOnly &&
+    args.event === "pull_request" &&
+    diffPaths !== null &&
+    !diffPaths.some((path) => RELEASE_CANDIDATE_PATHS.includes(path));
+  const changed = ordinaryPullRequest ? [] : diffPaths;
+  const rawRemoved = ordinaryPullRequest ? [] : allRemoved;
   const releaseProjection = releaseProjectionPlan(args, changed, pathReason);
   const readerInventory = loadNonRustReaders();
   const compiledInDocs = compiledInDocKeys(readerInventory.entries, (path) => packageForFile(path, dirs)?.name);
@@ -2481,6 +3092,10 @@ function plan(args) {
   const result = {
     schema_version: 1,
     event: args.event,
+    // Under --candidate-only: whether a pull request is a release
+    // candidate's (false: no lane is planned for it); null when no pull
+    // request is judged.
+    candidate: args.candidateOnly && args.event === "pull_request" ? !ordinaryPullRequest : null,
     diff: pathReason,
     changed_paths: changed ?? [],
     rust_changed: false,
@@ -2515,7 +3130,8 @@ function plan(args) {
   let workspaceReason = "";
   const seeds = new Set();
 
-  const requestedBy = !args.explicitPaths && args.base && changed !== null ? workspacePlanRequested(args.head) : null;
+  const requestedBy =
+    !ordinaryPullRequest && !args.explicitPaths && args.base && changed !== null ? workspacePlanRequested(args.head) : null;
   if (requestedBy) {
     workspaceReason = `commit ${requestedBy} requests a workspace plan (CI-Plan: workspace)`;
   }
@@ -2675,7 +3291,7 @@ function plan(args) {
   // Estimated lane cost per package: Rust lines (the lib-test binary
   // compiles every inline test) plus a link term per compiled workspace crate.
   const closures = new Map(packages.map((pkg) => [pkg.name, buildClosure(pkg)]));
-  const lineCounts = new Map(packages.map((pkg) => [pkg.name, rustLineCount(resolve(root, packageDir(pkg)))]));
+  const lineCounts = rustLineCounts(packages.map((pkg) => [pkg.name, resolve(root, packageDir(pkg))]));
   const weights = new Map(
     packages.map((pkg) => [pkg.name, lineCounts.get(pkg.name) + LINK_COST_PER_DEP * closures.get(pkg.name).size]),
   );
@@ -2698,7 +3314,13 @@ function plan(args) {
     }]),
   );
   result.pr_unit_budget_minutes = PR_UNIT_BUDGET_MINUTES;
-  const featureSuites = FEATURE_UNIT_SUITES.map((suite) => {
+  // Each UNIT_ROWS_APART rule with the packages it keeps out of `keep`'s
+  // row, from this workspace's graph.
+  checkUnitRowsApart(allNames, closures);
+  result.unit_rows_apart = UNIT_ROWS_APART.map((rule) => ({ ...rule, apart: unitRowsApartMembers(rule, allNames, closures).sort() }));
+  checkUnitSplitPackages(byName, packages);
+  // A split package's suites are rows of its parts (UNIT_SPLIT_PACKAGES).
+  const featureSuites = unitRowsSplit(FEATURE_UNIT_SUITES.map((suite) => {
     const pkg = byName.get(suite.package);
     if (!pkg) throw new Error(`feature unit suite names unknown package ${suite.package}`);
     for (const feature of suite.features) {
@@ -2726,7 +3348,7 @@ function plan(args) {
     };
     // A suite names its product; a product's suite runs on its test stack.
     return withProduct(row, productOf.get(suite.package) ?? CORE);
-  });
+  }), weights, model);
   // What a pull-request plan leaves to the push (see the header); the push
   // itself runs everything, and a release projection keeps its own plan.
   const deferToPush = args.event === "pull_request" && !releaseProjection;
@@ -2748,6 +3370,8 @@ function plan(args) {
   };
   const downstreamRows = [];
   result.reader_not_run = [];
+  result.reader_ignored = [];
+  result.reader_whole_library = [];
 
   const archivedPackages = new Map(
     ARCHIVED_UNIT_LANES.map((lane) => {
@@ -2768,9 +3392,19 @@ function plan(args) {
       if (!Number.isInteger(lane.partitions) || lane.partitions < 2) {
         throw new Error(`partitioned unit lane ${lane.package} needs at least two partitions`);
       }
+      if (lane.budgetMinutes !== undefined && !(Number.isFinite(lane.budgetMinutes) && lane.budgetMinutes > PR_UNIT_BUDGET_MINUTES)) {
+        throw new Error(`partitioned unit lane ${lane.package}: budgetMinutes must be a number above the ${PR_UNIT_BUDGET_MINUTES} min packing cap`);
+      }
       return [lane.package, lane.partitions];
     }),
   );
+  // A partitioned lane's own model cap; every other row has the packing cap.
+  const unitLaneBudgets = new Map(
+    PARTITIONED_UNIT_PACKAGES.filter((lane) => lane.budgetMinutes !== undefined).map((lane) => [lane.package, lane.budgetMinutes]),
+  );
+  const unitRowBudget = (row) =>
+    (row.partition !== undefined ? unitLaneBudgets.get(row.packages[0]) : undefined) ?? PR_UNIT_BUDGET_MINUTES;
+  result.pr_unit_lane_budget_minutes = Object.fromEntries(unitLaneBudgets);
 
   if (releaseProjection) {
     result.mode = RELEASE_PROJECTION_MODE;
@@ -2807,8 +3441,10 @@ function plan(args) {
     result.closure = [...seen].map((id) => byId.get(id).name).sort();
   } else {
     result.mode = "none";
-    result.reason = "no Rust build-relevant paths changed";
-    result.docs_only = changed !== null && changed.every(
+    result.reason = ordinaryPullRequest
+      ? `not a release candidate: ${diffPaths.length} changed path(s), none of them ${RELEASE_CANDIDATE_PATHS.join(" or ")}; no lane runs`
+      : "no Rust build-relevant paths changed";
+    result.docs_only = !ordinaryPullRequest && changed !== null && changed.every(
       (path) => /^(docs\/|docs\/internal\/|CHANGELOG\.md|README\.md|AGENTS\.md|CLAUDE\.md|.*\.mdx?$)/.test(path),
     );
   }
@@ -2956,16 +3592,17 @@ function plan(args) {
     );
     result.unit_shards = [
       ...byProduct(result.unit_packages.filter((name) => !soloUnits.includes(name))).flatMap(([product, names]) =>
-        unitRowsApart(packWithinBudget(names, weights, Math.max(1, shardCap - soloUnits.length), model), weights, model).map((shard) => withProduct(shard, product)),
+        unitRowsSplit(unitRowsApart(packWithinBudget(names, weights, Math.max(1, shardCap - soloUnits.length), model), weights, model), weights, model).map((shard) => withProduct(shard, product)),
       ),
       ...soloUnits.flatMap((name) =>
         partitionRows(withProduct(packShards([name], weights, 1, model)[0], productOf.get(name)), partitionedUnits.get(name)),
       ),
     ];
     for (const shard of result.unit_shards) {
-      if (shard.estimated_minutes > PR_UNIT_BUDGET_MINUTES) {
+      const budget = unitRowBudget(shard);
+      if (shard.estimated_minutes > budget) {
         throw new Error(
-          `internal error: pull-request unit lane ${shard.name} models ${shard.estimated_minutes} min, over the ${PR_UNIT_BUDGET_MINUTES} min budget`,
+          `internal error: pull-request unit lane ${shard.name} models ${shard.estimated_minutes} min, over the ${budget} min budget`,
         );
       }
     }
@@ -2982,7 +3619,7 @@ function plan(args) {
       ...(unitOnMain ? result.unit_shards : []),
       ...byProduct(mainUnitScope.filter((name) => !archivedPackages.has(name) && !unitOnMainPackages.has(name))).flatMap(
         ([product, names]) =>
-          unitRowsApart(packShards(names, weights, product === CORE ? args.workspaceShards : Math.min(PRODUCT_MAIN_UNIT_SHARDS, names.length), model), weights, model)
+          unitRowsSplit(unitRowsApart(packShards(names, weights, product === CORE ? args.workspaceShards : Math.min(PRODUCT_MAIN_UNIT_SHARDS, names.length), model), weights, model), weights, model)
             .map((shard) => withProduct(shard, product)),
       ),
     ];
@@ -3084,11 +3721,14 @@ function plan(args) {
   ).map((suite) => ({
     name: suite.name ?? shortName(suite.package),
     packages: [suite.package],
-    package_flags: withTestFeatures(
+    package_flags: suite.transition_exclusivity_mode
+      ? `-p ${suite.package} --no-default-features${suite.features?.length ? ` --features ${suite.features.join(",")}` : ""}`
+      : withTestFeatures(
       `-p ${suite.package}${suite.features?.length ? ` --features ${suite.features.join(",")}` : ""}`,
       byName,
     ),
     ...(suite.tests?.length ? { test_flags: suite.tests.map((test) => `--test ${test}`).join(" ") } : {}),
+    ...(suite.transition_exclusivity_mode ? { transition_exclusivity_mode: suite.transition_exclusivity_mode } : {}),
   }));
   result.integration_suites = selectedSuites.filter((suite) => !deferToPush || !heavyChain.has(suite.packages[0]));
   deferred.integration_suites = selectedSuites
@@ -3268,7 +3908,7 @@ function plan(args) {
       throw new Error(`release-projection unit package ${RELEASE_PROJECTION_UNIT_PACKAGE} is not a workspace package`);
     }
     result.unit_packages = [...new Set([...result.reader_packages, RELEASE_PROJECTION_UNIT_PACKAGE])].sort();
-    result.unit_shards = packWithinBudget(result.unit_packages, weights, args.maxShards, model);
+    result.unit_shards = unitRowsSplit(packWithinBudget(result.unit_packages, weights, args.maxShards, model), weights, model);
   }
   result.test_scope = [...new Set([...result.closure, ...result.reader_packages])].sort();
   result.reader_rows = readerRows({
@@ -3281,6 +3921,8 @@ function plan(args) {
     compiledInDocs,
     unified: laneFeatures,
     canary: canaryGroup(nextestText),
+    entries: readerInventory.entries,
+    targetTexts: (pkg, target) => [...testSourcePaths(target, pkg)].map((path) => readFileSync(resolve(root, path), "utf8")),
   });
   // A product's published-floor check runs when its own packages changed
   // (by path, by a scoped lock entry or by its build configuration), or
@@ -3369,10 +4011,12 @@ function plan(args) {
   // Cargo refuses --lib when no package of a run has a library (rkat and
   // surface-build-fixtures are binaries only), so a row names only the
   // kinds its packages have. Its package flags carry its members' test
-  // features (a feature suite's already do).
+  // features (a feature suite's already do). A split package's parts after
+  // the first run its lib tests alone (UNIT_SPLIT_PACKAGES).
   for (const key of ["unit_shards", "unit_feature_shards", "main_unit_shards", "main_feature_unit_shards"]) {
     result[key] = result[key].map((row) => {
-      const flags = targetFlags(row.packages.map((name) => byName.get(name)), { tests: false });
+      const flags = targetFlags(row.packages.map((name) => byName.get(name)), { tests: false })
+        .filter((flag) => !(row.unit_part > 1 && flag === "--bins"));
       if (flags.length === 0) throw new Error(`unit row ${row.name} has no lib or bin target`);
       return { ...row, package_flags: withTestFeatures(row.package_flags, byName), targets: flags.join(" ") };
     });
@@ -3485,6 +4129,14 @@ const RELEASE_PROJECTION_UNIT_PACKAGE = "meerkat-contracts";
 // merged branch head (a parent after the first), as git trailers are
 // written: alone on its line.
 export const WORKSPACE_PLAN_TRAILER = /^CI-Plan:[ \t]*workspace[ \t]*$/im;
+
+// The two files whose change declares a release candidate: the version stamp
+// only the release hook moves, and the one-line declaration a change edits
+// for a head that is to be tagged or to get a whole-workspace run. They are
+// the paths of the push filters of ci.yml and meta-ci.yml and of meta-ci.yml's
+// pull request filter (the xtask row
+// only_a_release_candidate_starts_ci_and_meta_ci pins both lists).
+export const RELEASE_CANDIDATE_PATHS = ["artifacts/schemas/version.json", "ci/release-candidate"];
 function workspacePlanRequested(head) {
   const parents = spawnSync("git", ["rev-list", "--parents", "-n", "1", head], { cwd: root, encoding: "utf8" });
   if (parents.status !== 0) return null;
@@ -3618,6 +4270,7 @@ function matrixOf(shards, { placeholder = true } = {}) {
     packages: shard.package_flags,
     ...(shard.targets ? { targets: shard.targets } : {}),
     ...(shard.test_flags ? { tests: shard.test_flags } : {}),
+    ...(shard.transition_exclusivity_mode ? { transition_exclusivity_mode: shard.transition_exclusivity_mode } : {}),
     ...(shard.rust_min_stack ? { rust_min_stack: String(shard.rust_min_stack) } : {}),
     ...(shard.partition ? { partition: shard.partition } : {}),
     ...(shard.filter ? { filter: shard.filter } : {}),
@@ -3775,6 +4428,9 @@ function githubOutput(result) {
   const integrationRows = [...result.integration_suites, ...result.reader_rows];
   scalar("integration_count", String(integrationRows.length));
   scalar("reader_not_run", result.reader_not_run.join(" "));
+  // The reader rows that keep a split library's whole test binary, each with
+  // its reason: the gate prints them.
+  scalar("reader_whole_library", result.reader_whole_library.join("; "));
   scalar("integration_matrix", matrixOf(integrationRows));
   scalar("test_scope_count", String(result.test_scope.length));
   scalar("hook_binary_count", String(result.hook_coverage.hook_binaries));
@@ -3844,7 +4500,7 @@ function main() {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   }
   process.stderr.write(
-    `ci-cargo-lanes: event=${result.event} mode=${result.mode} release_projection=${result.release_projection !== null} packages=${result.packages.length} closure=${result.closure.length} clippy_shards=${result.shards.length} unit_shards=${result.unit_shards.length} feature_suites=${result.unit_feature_shards.length}/${result.main_feature_unit_shards.length} unit_deferred=${result.unit_deferred.length} unit_rows_on_main=${result.unit_rows_on_main.length} integration=${result.integration_suites.length} reader_rows=${result.reader_rows.length} reader_not_run=${result.reader_not_run.length} feature_check_jobs=${result.feature_check_jobs.length} test_scope=${result.test_scope.length} closure_tests=${result.closure_test_rows.length} first_wave=${Object.values(result.waves).reduce((sum, wave) => sum + wave.first.length, 0)} rest_wave=${Object.values(result.waves).reduce((sum, wave) => sum + wave.rest.length, 0)} hook_binaries=${result.hook_coverage.hook_binaries} hook_retained=${result.hook_coverage.hook_retained} products=[${result.products?.changed.join(",") ?? ""}] floor_checks=[${result.products?.floor_checks.join(",") ?? ""}] downstream=[${result.products?.downstream.map((row) => row.product).join(",") ?? ""}] product_lanes=[${result.products?.lanes.join(",") ?? ""}] deferred_to_push=[${deferredSummary(result.deferred_to_push)}] (${result.reason})\n`,
+    `ci-cargo-lanes: event=${result.event} mode=${result.mode} release_projection=${result.release_projection !== null} packages=${result.packages.length} closure=${result.closure.length} clippy_shards=${result.shards.length} unit_shards=${result.unit_shards.length} feature_suites=${result.unit_feature_shards.length}/${result.main_feature_unit_shards.length} unit_deferred=${result.unit_deferred.length} unit_rows_on_main=${result.unit_rows_on_main.length} integration=${result.integration_suites.length} reader_rows=${result.reader_rows.length} reader_not_run=${result.reader_not_run.length} reader_ignored=[${result.reader_ignored.join("; ")}] reader_whole_library=[${result.reader_whole_library.join("; ")}] feature_check_jobs=${result.feature_check_jobs.length} test_scope=${result.test_scope.length} closure_tests=${result.closure_test_rows.length} first_wave=${Object.values(result.waves).reduce((sum, wave) => sum + wave.first.length, 0)} rest_wave=${Object.values(result.waves).reduce((sum, wave) => sum + wave.rest.length, 0)} hook_binaries=${result.hook_coverage.hook_binaries} hook_retained=${result.hook_coverage.hook_retained} products=[${result.products?.changed.join(",") ?? ""}] floor_checks=[${result.products?.floor_checks.join(",") ?? ""}] downstream=[${result.products?.downstream.map((row) => row.product).join(",") ?? ""}] product_lanes=[${result.products?.lanes.join(",") ?? ""}] deferred_to_push=[${deferredSummary(result.deferred_to_push)}] (${result.reason})\n`,
   );
 }
 

@@ -602,6 +602,14 @@ mod tests {
             self.inner.append_envelopes(session_id, envelopes).await
         }
 
+        fn unreadable_row(
+            &self,
+            session_id: &meerkat::SessionId,
+            envelope: &meerkat_core::event::EventEnvelope<meerkat_core::AgentEvent>,
+        ) -> Option<meerkat_session::event_store::UnreadableEventRow> {
+            self.inner.unreadable_row(session_id, envelope)
+        }
+
         async fn append_transcript_rewrite_receipt_exact(
             &self,
             session_id: &meerkat::SessionId,
@@ -2262,6 +2270,13 @@ mod tests {
             Arc<dyn meerkat_core::lifecycle::core_executor::CoreExecutorTranscriptNoticeHandle>,
         > {
             self.inner.transcript_notice_handle()
+        }
+        fn state_first_dispatch(
+            &mut self,
+            run_id: &meerkat_core::lifecycle::RunId,
+            first_dispatch: meerkat_core::lifecycle::RunFirstDispatch,
+        ) {
+            self.inner.state_first_dispatch(run_id, first_dispatch);
         }
         async fn apply(
             &mut self,

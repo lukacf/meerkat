@@ -104,7 +104,31 @@ pub enum InputAbandonReason {
     /// Resubmitting it is correct only when the host knows the work was not
     /// done elsewhere; a governed input is resubmitted with a fresh
     /// authentication of its caller.
+    ///
+    /// The same reason also records the end of a run left marked resumable
+    /// with no input bound to it: nothing refused that run, there was nothing
+    /// to resume, and no input carries this reason for it.
     ResumeRefused,
+    /// The input was bound to a run that resumed from its committed rounds
+    /// after a restart, and the resumed run then failed in a way an ordinary
+    /// run's failure replays (its dispatch refused before it ran, an
+    /// ordinary apply failure, a request refused with nothing applied).
+    ///
+    /// The reason is about the input, not the run. The run ended as a failed
+    /// run, and the input's receipt is that run's own, with the run's typed
+    /// failure. The run's committed rounds hold the input's content and may
+    /// have carried out calls, so what the run did for the input is not
+    /// known: this reason says neither that the input ran nor that it did
+    /// not. The input ends with the run, in the commit of the run's
+    /// terminal, and is never queued or run again.
+    ///
+    /// Deliberately distinct from [`Self::NeverExecuted`], which says no
+    /// executor carried the input's run out, and from
+    /// [`Self::ResumeRefused`], whose run was settled without being
+    /// dispatched again. Do not redeliver or resubmit such an input
+    /// automatically: only someone who knows whether its work was done can
+    /// decide that.
+    ResumedRunFailed,
 }
 
 /// Terminal outcome for an input.
@@ -572,11 +596,15 @@ pub(crate) struct InputTerminalCompletion {
     /// earlier release, with no step that repairs it. A change that adds
     /// one decides how the row stays readable: left out of the digests,
     /// as the run result's reasoning effort report is (see
-    /// [`InteractionTerminalDigestPayload`]), or not stored in this form.
+    /// [`InteractionTerminalDigestPayload`]), or not stored in this form,
+    /// as a failed turn's typed provider-auth failure is not (the error of
+    /// such a turn is stored as the previous release wrote it).
     /// It also adds a rollback row: a stored row, read the way the
     /// previous release's shape decodes it, still verifies
     /// (`a_finished_level_turns_stored_row_verifies_without_its_report`
-    /// is the model).
+    /// and
+    /// `a_provider_auth_failed_turns_stored_rows_verify_with_the_released_v0_9_19_types`
+    /// are the models).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) outcome: Option<crate::completion::CompletionOutcome>,
     pub(crate) phase: InputTerminalCompletionPhase,
@@ -1657,34 +1685,6 @@ impl StoredInputState {
             || crate::input_authority::governed_row_admitted_under(&self.state, key)
     }
 
-    /// Whether this row carries its run's result payload (a result or
-    /// callback arguments) in its terminal completion or directed outbox.
-    pub(crate) fn carries_result_payload(&self) -> bool {
-        let completion = self.state.terminal_completion.as_ref();
-        completion
-            .and_then(|completion| completion.outcome.as_ref())
-            .is_some_and(crate::completion::CompletionOutcome::carries_result_payload)
-            || completion
-                .and_then(|completion| completion.candidate.as_ref())
-                .is_some_and(InteractionTerminalCandidate::carries_result_payload)
-            || self
-                .state
-                .interaction_terminal_outbox
-                .as_ref()
-                .and_then(|outbox| outbox.released_0831_candidate.as_ref())
-                .is_some_and(InteractionTerminalCandidate::carries_result_payload)
-    }
-
-    /// Whether this row holds anything a reader its destination does not
-    /// permit must not receive: a result payload, or a terminal completion or
-    /// directed outbox whose digests derive from its batch's payload (a peer
-    /// recipient holds the batch's digests but not its payload).
-    pub(crate) fn carries_withholdable_facts(&self) -> bool {
-        self.carries_result_payload()
-            || self.state.terminal_completion.is_some()
-            || self.state.interaction_terminal_outbox.is_some()
-    }
-
     /// Withhold everything of the result payload from a copy released to a
     /// public reader that may not receive it: the result or callback
     /// arguments on the completion and the 0.8.31 outbox carrier, the
@@ -1694,8 +1694,15 @@ impl StoredInputState {
     /// (`result_payload_withheld`), in process only. Every body-free
     /// lifecycle fact stays: phase, terminal, receipt identity (input, owner,
     /// batch, ordinal and recipients, with their digest), history and the
-    /// destination witness. Never applied to a row that is stored or
-    /// compared.
+    /// destination witness. The marks a peer message's sender set on it
+    /// (`message_marks`) stay too: they are what was sent, not a result.
+    /// The urgent operator notice's facts and the acknowledgement time are
+    /// withheld with the payload: such a reader gets nothing that shows
+    /// whether a notice was told or acknowledged.
+    /// A row that holds none of this is marked all the same when its reader
+    /// may not receive the result, so the reader's answer does not change
+    /// when the row later holds a fact.
+    /// Never applied to a row that is stored or compared.
     pub(crate) fn withhold_result_payload(&mut self) {
         if let Some(completion) = self.state.terminal_completion.as_mut() {
             if completion
@@ -1743,6 +1750,8 @@ impl StoredInputState {
                 }
             }
         }
+        self.state.operator_notice = None;
+        self.state.acknowledged_at = None;
         self.state.result_payload_withheld = true;
     }
 
@@ -1754,7 +1763,7 @@ impl StoredInputState {
     pub fn accepted_for_test(input: &Input) -> Result<Self, crate::RuntimeDriverError> {
         let mut stored = Self::new_accepted(input.id().clone());
         stored.state.idempotency_key = input.header().idempotency_key.clone();
-        stored.state.prompt_replay_identity = PromptReplayIdentity::from_input(input)?;
+        stored.state.prompt_replay_identity = PromptReplayIdentity::from_admission(input, None)?;
         stored.state.external_event_replay_identity =
             ExternalEventReplayIdentity::from_input(input)?;
         stored.state.authority_contributors =
@@ -1955,8 +1964,9 @@ pub(crate) fn input_terminal_completion_outcome(
 /// Every other receipt-less terminal is an evidence gap: a migrated 0.8.10
 /// row is repair-blocked, and anything else is corruption, because every
 /// other terminalizing path stages its batch in the same transaction - runs
-/// that consume their inputs, failed and refused runs (`NeverExecuted`), and
-/// runtime termination (`Retired`, `Reset`, `Stopped`, `Destroyed`).
+/// that consume their inputs, failed and refused runs (`NeverExecuted`), a
+/// failed resumed run (`ResumedRunFailed`), and runtime termination
+/// (`Retired`, `Reset`, `Stopped`, `Destroyed`).
 pub(crate) fn receipt_less_terminal(
     target: &StoredInputState,
 ) -> Result<Option<InputTerminalOutcome>, InputTerminalCompletionReadError> {
@@ -1983,7 +1993,8 @@ pub(crate) fn receipt_less_terminal(
             | InputAbandonReason::Reset
             | InputAbandonReason::Stopped
             | InputAbandonReason::Destroyed
-            | InputAbandonReason::NeverExecuted => false,
+            | InputAbandonReason::NeverExecuted
+            | InputAbandonReason::ResumedRunFailed => false,
         },
     };
     if staged_without_receipt {
@@ -2064,6 +2075,15 @@ impl InputStatePersistenceRecord {
         if let Some(input) = bundle.state.persisted_input.as_mut() {
             input.header_mut().ingress_context = None;
             input.header_mut().retained_resume = None;
+        }
+        // A terminal row and a row whose payload retired hold no turn
+        // context, in a store that keeps this record without a serde
+        // boundary too.
+        if !row_holds_admitted_turn_context(
+            bundle.seed.terminal_outcome.as_ref(),
+            bundle.state.persisted_input.is_some(),
+        ) {
+            bundle.state.admitted_turn_context = None;
         }
         Ok(Self {
             bundle,
@@ -2201,7 +2221,17 @@ impl DirectedRunStartedAttribution {
 pub struct PromptReplayIdentity([u8; 32]);
 
 impl PromptReplayIdentity {
-    pub(crate) fn from_input(input: &Input) -> Result<Option<Self>, crate::RuntimeDriverError> {
+    /// The identity of `input` as it is admitted: as an ordinary input, or
+    /// through an urgent operator notice entry with `operator_notice`. The
+    /// mark is no member of the input, and it is part of the exact original
+    /// all the same: a retry that sends the prompt as a notice when the
+    /// first admission did not, or the reverse, is not a replay. `input` is
+    /// the prompt as the host sent it, before the notice's line is stored
+    /// with it ([`crate::operator_notice::stored_notice_input`]).
+    pub(crate) fn from_admission(
+        input: &Input,
+        operator_notice: Option<crate::input::OperatorNoticeMark>,
+    ) -> Result<Option<Self>, crate::RuntimeDriverError> {
         let Input::Prompt(prompt) = input else {
             return Ok(None);
         };
@@ -2229,6 +2259,21 @@ impl PromptReplayIdentity {
             correlation_id,
             requester,
         } = header;
+        // The host-work mark and the runtime's entry that a turn answers an
+        // operator prompt are statements about the prompt, not part of it:
+        // the identity is that of the same prompt without them, so a retry
+        // that differs only in one of them is a replay, and a row admitted
+        // before they existed still matches its retry.
+        let unmarked;
+        let turn_metadata = if crate::runtime_loop::prompt_carries_turn_statement(prompt) {
+            unmarked = turn_metadata.clone().map(|mut metadata| {
+                crate::runtime_loop::take_turn_statements(&mut metadata);
+                metadata
+            });
+            &unmarked
+        } else {
+            turn_metadata
+        };
         let mut bytes = serde_json::to_vec(&(
             authority_association,
             source,
@@ -2257,6 +2302,16 @@ impl PromptReplayIdentity {
                 ))
             })?;
         }
+        // The operator's notice mark is part of the exact original too.
+        // Absent, the identity keeps its bytes.
+        if let Some(operator_notice) = operator_notice {
+            bytes.extend_from_slice(b"\0operator_notice\0");
+            serde_json::to_writer(&mut bytes, &operator_notice).map_err(|error| {
+                crate::RuntimeDriverError::Internal(format!(
+                    "failed to bind prompt replay identity: {error}"
+                ))
+            })?;
+        }
         Ok(Some(Self(Sha256::digest(bytes).into())))
     }
 
@@ -2269,11 +2324,23 @@ impl PromptReplayIdentity {
         input: &Input,
         policy: crate::accept::InputReplayPolicy,
     ) -> Result<(), crate::RuntimeDriverError> {
+        Self::verify_admission_replay(state, input, None, policy)
+    }
+
+    /// [`Self::verify_replay`] for `input` as it is admitted now: as an
+    /// ordinary input, or through an urgent operator notice entry with
+    /// `operator_notice` ([`Self::from_admission`]).
+    pub(crate) fn verify_admission_replay(
+        state: &InputState,
+        input: &Input,
+        operator_notice: Option<crate::input::OperatorNoticeMark>,
+        policy: crate::accept::InputReplayPolicy,
+    ) -> Result<(), crate::RuntimeDriverError> {
         ExternalEventReplayIdentity::verify_replay(state, input)?;
         if policy == crate::accept::InputReplayPolicy::KeyOnly {
             return Ok(());
         }
-        let incoming = Self::from_input(input)?;
+        let incoming = Self::from_admission(input, operator_notice)?;
         if incoming.is_none() || state.prompt_replay_identity != incoming {
             return Err(crate::RuntimeDriverError::InputIdempotencyConflict {
                 existing_id: state.input_id.clone(),
@@ -2372,6 +2439,31 @@ pub fn verify_exact_replay(
     PromptReplayIdentity::verify_replay(
         stored,
         expected,
+        crate::accept::InputReplayPolicy::ExactPrompt,
+    )?;
+    crate::input_authority::verify_retained_replay(stored, expected)
+}
+
+/// [`verify_exact_replay`] for a prompt admitted through an urgent operator
+/// notice entry with `mark`
+/// ([`crate::MeerkatMachine::accept_operator_notice_with_completion`] and
+/// its siblings). `expected` is the prompt as the host sent it. The row is
+/// its exact replay only when it was admitted as a notice with the same
+/// mark for the same prompt: a row admitted as an ordinary input never
+/// matches, and [`verify_exact_replay`] never matches a notice's row.
+///
+/// # Errors
+/// [`crate::RuntimeDriverError::InputIdempotencyConflict`] naming the row
+/// when it is not an exact replay.
+pub fn verify_exact_operator_notice_replay(
+    stored: &InputState,
+    expected: &Input,
+    mark: crate::input::OperatorNoticeMark,
+) -> Result<(), crate::RuntimeDriverError> {
+    PromptReplayIdentity::verify_admission_replay(
+        stored,
+        expected,
+        Some(mark),
         crate::accept::InputReplayPolicy::ExactPrompt,
     )?;
     crate::input_authority::verify_retained_replay(stored, expected)
@@ -2527,6 +2619,15 @@ pub struct InputState {
     /// requester is its retained association's. Read it through
     /// [`InputState::requester()`].
     pub(crate) requester: Option<meerkat_core::PrincipalRef>,
+    /// The delivery marks an authenticated peer put on the message this
+    /// input is ([`meerkat_core::comms::PeerMessageMarks`]): what it
+    /// attaches, with the size the sender's host measured, and its brief.
+    /// The drain takes them from the claim it accepted the message under.
+    /// Every other input has none, and so has a message whose sender's
+    /// authentication was not established. Kept on the row so that the
+    /// typed facts outlive the retired payload and a restart. Read them
+    /// through [`InputState::message_marks()`].
+    pub(crate) message_marks: meerkat_core::comms::PeerMessageMarks,
     /// Runtime-issued exact prompt witness; absent for non-prompt and older
     /// admissions. Absence never authorizes a new prompt's replay claim.
     pub prompt_replay_identity: Option<PromptReplayIdentity>,
@@ -2556,8 +2657,29 @@ pub struct InputState {
     /// after completion/publication obligations close; terminal history is
     /// carried by the seed and receipts above.
     pub persisted_input: Option<Input>,
+    /// Request-only context the admission of this input handed the runtime
+    /// beside it (a scheduled event's wake facts), for the turn that takes
+    /// the input. It is no part of the input: it enters no replay identity
+    /// and no content digest, and a duplicate admission never changes it.
+    /// The row holds it only while it waits with its payload
+    /// ([`Self::persisted_input`]); a terminal row and a row whose payload
+    /// retired hold none.
+    pub(crate) admitted_turn_context:
+        Option<meerkat_core::lifecycle::run_primitive::TurnRequestContext>,
     /// Set when a graceful stop kept this queued input for the next start.
     pub stop_requeue: Option<StopRequeueMark>,
+    /// Set when this input was admitted as an urgent operator notice: when
+    /// its member was told of it. The machine owns the notice's phase; this
+    /// is the clock reading of its step. Additive on the stored row: an
+    /// older reader drops it, which leaves an ordinary input with no notice
+    /// facts.
+    pub operator_notice: Option<crate::operator_notice::OperatorNoticeState>,
+    /// When the member of the session acknowledged this input
+    /// ([`crate::MeerkatMachine::acknowledge_input`]). The machine owns the
+    /// fact (its set of acknowledged input ids); this is its clock reading,
+    /// and the fact itself once the row has left the live machine. Additive
+    /// on the stored row: an older reader drops it.
+    pub acknowledged_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     /// Set only on an in-process copy released to a reader that may not
     /// receive this input's result ([`StoredInputState::withhold_result_payload`]).
@@ -2568,6 +2690,19 @@ pub struct InputState {
 }
 
 impl InputState {
+    /// Whether this is an in-process copy released to a reader that may not
+    /// receive this input's result: its result payload, its notice facts
+    /// ([`Self::operator_notice`]) and its acknowledgement time
+    /// ([`Self::acknowledged_at`]) were withheld, so their absence here says
+    /// nothing about the input. A reader that answers those facts reads
+    /// this first and answers "not known" for such a copy, never "none".
+    /// Every copy released to such a reader is marked, also one that held
+    /// none of them: the mark follows who may read, not what the row
+    /// holds. Never true for a stored or decoded row.
+    pub fn result_payload_withheld(&self) -> bool {
+        self.result_payload_withheld
+    }
+
     /// Create a fresh InputState. Paired DSL state starts in the `Accepted`
     /// phase via [`InputStateSeed::new_accepted`]; callers that need the
     /// bundle use [`StoredInputState::new_accepted`].
@@ -2587,6 +2722,7 @@ impl InputState {
             durability: None,
             idempotency_key: None,
             requester: None,
+            message_marks: meerkat_core::comms::PeerMessageMarks::default(),
             prompt_replay_identity: None,
             external_event_replay_identity: None,
             recovery_count: 0,
@@ -2596,10 +2732,22 @@ impl InputState {
             interaction_terminal_outbox: None,
             scoped_destination: ScopedDestinationWitness::Unrecorded,
             persisted_input: None,
+            admitted_turn_context: None,
             stop_requeue: None,
+            operator_notice: None,
+            acknowledged_at: None,
             created_at: now,
             result_payload_withheld: false,
         }
+    }
+
+    /// The delivery marks of the peer message this input is, as the drain
+    /// took them from the claim it accepted the message under: its
+    /// attachments and its brief. Empty for every other input. They are the
+    /// sender's labels on its own message, never routing or authority, and
+    /// they outlive the input's retired payload and a restart.
+    pub fn message_marks(&self) -> &meerkat_core::comms::PeerMessageMarks {
+        &self.message_marks
     }
 
     /// The original requester of this input, read from the row: a governed
@@ -2646,6 +2794,41 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Read a stored `admitted_turn_context`: a non-empty string is the
+/// context, and any other value (an empty string, a value that is no
+/// string) reads as none. The key is request-only context for one turn, so
+/// a value this build cannot use costs that turn the context and never the
+/// row.
+fn stored_admitted_turn_context<'de, D>(
+    deserializer: D,
+) -> Result<Option<meerkat_core::lifecycle::run_primitive::TurnRequestContext>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Text(String),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Stored::deserialize(deserializer)? {
+        Stored::Text(text) => {
+            meerkat_core::lifecycle::run_primitive::TurnRequestContext::new(text).ok()
+        }
+        Stored::Other(_) => None,
+    })
+}
+
+/// Whether a row with this terminal outcome and payload presence holds the
+/// context its admission carried: only one that still waits for its turn
+/// with its payload.
+fn row_holds_admitted_turn_context(
+    terminal_outcome: Option<&InputTerminalOutcome>,
+    payload_present: bool,
+) -> bool {
+    terminal_outcome.is_none() && payload_present
+}
+
 #[derive(Serialize, Deserialize)]
 struct InputStateSerde {
     #[serde(
@@ -2676,6 +2859,14 @@ struct InputStateSerde {
     /// it, which leaves the row without one: no requester grants nothing).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     requester: Option<meerkat_core::PrincipalRef>,
+    /// The delivery marks of the peer message this input is, omitted when
+    /// it has none (an older reader drops them, which leaves the row without
+    /// marks: it shows no attachment and grants nothing).
+    #[serde(
+        default,
+        skip_serializing_if = "meerkat_core::comms::PeerMessageMarks::is_empty"
+    )]
+    message_marks: meerkat_core::comms::PeerMessageMarks,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prompt_replay_identity: Option<PromptReplayIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2701,8 +2892,25 @@ struct InputStateSerde {
     scoped_destination: ScopedDestinationWitness,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     persisted_input: Option<Input>,
+    /// The request-only context the input's admission carried beside it
+    /// ([`InputState::admitted_turn_context`]): written only for a row that
+    /// waits with its payload, and absent from every row admitted without
+    /// one, which keeps the released row form. Read leniently: a stored
+    /// value that is no turn context is dropped, never a corrupt row. An
+    /// older reader drops the key, which leaves the turn without the
+    /// context and changes nothing else.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "stored_admitted_turn_context"
+    )]
+    admitted_turn_context: Option<meerkat_core::lifecycle::run_primitive::TurnRequestContext>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stop_requeue: Option<StopRequeueMark>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operator_notice: Option<crate::operator_notice::OperatorNoticeState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acknowledged_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_run_id: Option<RunId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2744,6 +2952,7 @@ impl Serialize for StoredInputState {
             durability: self.state.durability,
             idempotency_key: self.state.idempotency_key.clone(),
             requester: self.state.requester.clone(),
+            message_marks: self.state.message_marks.clone(),
             prompt_replay_identity: self.state.prompt_replay_identity.clone(),
             external_event_replay_identity: self.state.external_event_replay_identity.clone(),
             attempt_count: self.seed.attempt_count,
@@ -2755,7 +2964,19 @@ impl Serialize for StoredInputState {
             interaction_terminal_outbox: self.state.interaction_terminal_outbox.clone(),
             scoped_destination: self.state.scoped_destination.clone(),
             persisted_input: self.state.persisted_input.clone(),
+            admitted_turn_context: self
+                .state
+                .admitted_turn_context
+                .clone()
+                .filter(|_| {
+                    row_holds_admitted_turn_context(
+                        self.seed.terminal_outcome.as_ref(),
+                        self.state.persisted_input.is_some(),
+                    )
+                }),
             stop_requeue: self.state.stop_requeue,
+            operator_notice: self.state.operator_notice,
+            acknowledged_at: self.state.acknowledged_at,
             last_run_id: self.seed.last_run_id.clone(),
             last_boundary_sequence: self.seed.last_boundary_sequence,
             admission_sequence: self.seed.admission_sequence,
@@ -2982,6 +3203,13 @@ impl<'de> Deserialize<'de> for StoredInputState {
         let directed_run_started_attribution = helper
             .directed_run_started_attribution
             .or(payload_directed_attribution);
+        let holds_admitted_turn_context = row_holds_admitted_turn_context(
+            helper.terminal_outcome.as_ref(),
+            helper.persisted_input.is_some(),
+        );
+        let admitted_turn_context = helper
+            .admitted_turn_context
+            .filter(|_| holds_admitted_turn_context);
         let state = InputState {
             controller_client: None,
             authorization_audit: helper.authorization_audit,
@@ -2996,6 +3224,7 @@ impl<'de> Deserialize<'de> for StoredInputState {
             durability: helper.durability,
             idempotency_key: helper.idempotency_key,
             requester: helper.requester,
+            message_marks: helper.message_marks,
             prompt_replay_identity: helper.prompt_replay_identity,
             external_event_replay_identity: helper.external_event_replay_identity,
             recovery_count: helper.recovery_count,
@@ -3005,7 +3234,10 @@ impl<'de> Deserialize<'de> for StoredInputState {
             interaction_terminal_outbox: helper.interaction_terminal_outbox,
             scoped_destination: helper.scoped_destination,
             persisted_input: helper.persisted_input,
+            admitted_turn_context,
             stop_requeue: helper.stop_requeue,
+            operator_notice: helper.operator_notice,
+            acknowledged_at: helper.acknowledged_at,
             created_at: helper.created_at,
             result_payload_withheld: false,
         };
@@ -3019,6 +3251,57 @@ impl<'de> Deserialize<'de> for StoredInputState {
             recovery_lane: helper.recovery_lane,
         };
         Ok(StoredInputState { state, seed })
+    }
+}
+
+/// What a released v0.9.19 runtime does with a stored input row, as far as
+/// the row's own keys go. `InputStateSerde` here is the released row form,
+/// byte for byte: lines 2649-2716 of src/input_state.rs at commit
+/// 36533a7c8a5f7d12875c1fe512daf56a5332fe44 (blob
+/// bce082f55be24c2e429b9a2b079f4ceddc9d8960), every member under its released
+/// name with its released serde marks and, as there, no
+/// `deny_unknown_fields`. The members' own types are this build's, so this
+/// stand-in judges which keys of a row the released form reads, drops and
+/// writes again, and nothing of a member's own shape. The released decoder
+/// reads a row into this form and its writer builds this form anew from what
+/// it read (the same blob, lines 2859 and 2727), which [`rewrite`] does in
+/// one step.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod released_v0_9_19_stored_row {
+    use super::*;
+
+    fn is_false(value: &bool) -> bool {
+        !*value
+    }
+
+    include!("../tests/fixtures/v0_9_19_input_state_serde.rs.txt");
+
+    /// SHA-256 of the fixture, which is the released lines byte for byte.
+    pub(crate) const FIXTURE_SHA256: &str =
+        "9f5695d293deee3ed366578dafd7d5d189a0526e34a1bcc679902c18f9cca142";
+
+    pub(crate) fn fixture_sha256() -> String {
+        format!(
+            "{:x}",
+            Sha256::digest(include_bytes!(
+                "../tests/fixtures/v0_9_19_input_state_serde.rs.txt"
+            ))
+        )
+    }
+
+    /// The row as the released form writes it after reading `stored`.
+    pub(crate) fn rewrite(stored: &[u8]) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(&serde_json::from_slice::<InputStateSerde>(stored)?)
+    }
+
+    /// The released exact compare token of one stored row's bytes
+    /// (src/store/sqlite.rs lines 11216-11219 at the same commit, blob
+    /// 2ddedbe66cc6cc8e4fdb4fe4874e9077d53c6053): the SQLite store takes it
+    /// over the stored bytes when it observes a row (line 11328) and again
+    /// over the then current bytes when it compares (lines 11650 and 11796).
+    pub(crate) fn row_version_digest(stored: &[u8]) -> String {
+        format!("sha256:{:x}", Sha256::digest(stored))
     }
 }
 
@@ -3042,7 +3325,7 @@ mod tests {
         prompt.header.idempotency_key = Some(IdempotencyKey::new("stable-human"));
         let input = Input::Prompt(prompt.clone());
         let mut state = InputState::new_accepted(input.id().clone());
-        state.prompt_replay_identity = PromptReplayIdentity::from_input(&input).unwrap();
+        state.prompt_replay_identity = PromptReplayIdentity::from_admission(&input, None).unwrap();
         prompt.header.id = InputId::new();
         prompt.header.timestamp = Utc::now();
         PromptReplayIdentity::verify_replay(
@@ -3079,6 +3362,61 @@ mod tests {
             Err(crate::RuntimeDriverError::InputIdempotencyConflict { .. }),
         ));
         PromptReplayIdentity::verify_replay(&legacy, &input, InputReplayPolicy::KeyOnly).unwrap();
+    }
+
+    /// The host-work mark is no part of a prompt's replay identity: a prompt
+    /// that carries the mark is an exact replay of the same prompt admitted
+    /// without it, and the mark hides no other difference.
+    #[test]
+    fn strict_prompt_replay_does_not_bind_the_host_work_mark() {
+        use crate::accept::InputReplayPolicy;
+        use crate::identifiers::IdempotencyKey;
+        use crate::input::PromptInput;
+        use meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata;
+
+        let mut prompt = PromptInput::new(
+            "a schedule fired",
+            Some(RuntimeTurnMetadata {
+                handling_mode: Some(HandlingMode::Queue),
+                ..Default::default()
+            }),
+        );
+        prompt.header.idempotency_key = Some(IdempotencyKey::new("stable-fire"));
+        let input = Input::Prompt(prompt.clone());
+        let mut state = InputState::new_accepted(input.id().clone());
+        state.prompt_replay_identity = PromptReplayIdentity::from_admission(&input, None).unwrap();
+
+        let mut marked = prompt;
+        marked.turn_metadata.as_mut().unwrap().turn_tool_overlay =
+            Some(meerkat_core::service::TurnToolOverlay {
+                dispatch_context: std::collections::BTreeMap::from([(
+                    meerkat_core::service::OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY.to_string(),
+                    serde_json::Value::Bool(true),
+                )]),
+                ..Default::default()
+            });
+        PromptReplayIdentity::verify_replay(
+            &state,
+            &Input::Prompt(marked.clone()),
+            InputReplayPolicy::ExactPrompt,
+        )
+        .unwrap();
+
+        let mut marked_and_changed = marked;
+        marked_and_changed
+            .turn_metadata
+            .as_mut()
+            .unwrap()
+            .system_prompts
+            .push("platform instruction".into());
+        assert!(matches!(
+            PromptReplayIdentity::verify_replay(
+                &state,
+                &Input::Prompt(marked_and_changed),
+                InputReplayPolicy::ExactPrompt,
+            ),
+            Err(crate::RuntimeDriverError::InputIdempotencyConflict { .. }),
+        ));
     }
 
     #[test]
@@ -4652,6 +4990,692 @@ mod tests {
                 reason: released::InputAbandonReason::Stopped
             }
         );
+    }
+
+    /// What a released reader does with a row that ended `ResumedRunFailed`.
+    /// The row is written at the baseline version, as a row that ended
+    /// `ResumeRefused` is, so no version gate refuses it: the released
+    /// 0.9.4 enums fail on the abandon reason they do not know, a decode
+    /// failure, and so fail closed. The reason says the input may have been
+    /// carried out, so a reader that cannot read it must not conclude
+    /// anything from the row; it cannot. This row pins the decode failure of
+    /// the released enums; what a whole binary without the reason does at
+    /// registration is a separate run (see the CHANGELOG entry of this
+    /// change, which says what two probes of an earlier build showed).
+    #[test]
+    fn a_released_v0_9_4_reader_fails_closed_on_the_resumed_run_failed_reason() {
+        use released_v0_9_4_terminal_outcome as released;
+
+        let mut ended = StoredInputState::new_accepted(InputId::new());
+        ended.seed.phase = InputLifecycleState::Abandoned;
+        ended.seed.terminal_outcome = Some(InputTerminalOutcome::Abandoned {
+            reason: InputAbandonReason::ResumedRunFailed,
+        });
+        let ended = serde_json::to_value(&ended).unwrap();
+        assert_eq!(
+            ended["terminal_outcome"],
+            serde_json::json!({ "outcome_type": "abandoned", "reason": "resumed_run_failed" })
+        );
+        assert_eq!(
+            ended["stored_input_state_version"],
+            meerkat_core::generated::session_persistence_version_authority::stored_input_state_version_for_row(false),
+            "the row is written at the baseline version"
+        );
+        let error = serde_json::from_value::<released::InputTerminalOutcome>(
+            ended["terminal_outcome"].clone(),
+        )
+        .expect_err("0.9.4 does not know the resumed-run-failed reason");
+        assert!(
+            error
+                .to_string()
+                .contains("unknown variant `resumed_run_failed`"),
+            "{error}"
+        );
+    }
+
+    /// A queued scheduled event's row as a store holds it, built by hand:
+    /// the event under its delivery key, with the keyed-event witness, on
+    /// the queue lane; `turn_context` is the context its admission carried.
+    fn queued_event_row(turn_context: Option<&str>) -> StoredInputState {
+        let input = Input::ExternalEvent(crate::input::ExternalEventInput {
+            objective_id: None,
+            header: crate::input::InputHeader {
+                ingress_context: None,
+                retained_resume: None,
+                authority_association: None,
+                id: InputId::new(),
+                timestamp: Utc::now(),
+                source: crate::input::InputOrigin::External {
+                    source_name: "schedule:sched_1".into(),
+                },
+                durability: crate::input::InputDurability::Durable,
+                visibility: crate::input::InputVisibility::default(),
+                idempotency_key: Some(crate::identifiers::IdempotencyKey::new(
+                    "schedule-delivery:sched_1:occ_1",
+                )),
+                supersession_key: None,
+                correlation_id: None,
+                requester: None,
+            },
+            event_type: "schedule.fired".into(),
+            payload: serde_json::json!({ "schedule_id": "sched_1" }),
+            blocks: None,
+            handling_mode: HandlingMode::Queue,
+            render_metadata: None,
+        });
+        let mut row = StoredInputState::new_accepted(input.id().clone());
+        row.seed.phase = InputLifecycleState::Queued;
+        row.seed.admission_sequence = Some(1_000_000_000);
+        row.seed.recovery_lane = Some(HandlingMode::Queue);
+        row.state.durability = Some(crate::input::InputDurability::Durable);
+        row.state.idempotency_key = input.header().idempotency_key.clone();
+        row.state.external_event_replay_identity =
+            ExternalEventReplayIdentity::from_input(&input).unwrap();
+        row.state.scoped_destination = ScopedDestinationWitness::NeverScoped;
+        row.state.persisted_input = Some(input);
+        row.state.admitted_turn_context = turn_context.map(|context| {
+            meerkat_core::lifecycle::run_primitive::TurnRequestContext::new(context).unwrap()
+        });
+        row
+    }
+
+    const WAKE_LINE: &str =
+        "Scheduled wake: {\"schedule_id\":\"sched_1\",\"occurrence_id\":\"occ_1\",\"revision\":2}";
+
+    /// The context an admission carried is one key of the queued row's
+    /// stored form, `admitted_turn_context`, a plain string, and reads back.
+    /// A row admitted without one has no such key. A row that is terminal,
+    /// or whose payload retired, writes none whatever its shell still holds,
+    /// and a stored key on such a row is not read.
+    #[test]
+    fn only_a_waiting_row_with_its_payload_holds_the_turn_context_key() {
+        let with = queued_event_row(Some(WAKE_LINE));
+        let stored = serde_json::to_value(&with).unwrap();
+        assert_eq!(
+            stored["admitted_turn_context"],
+            serde_json::json!(WAKE_LINE)
+        );
+        let reread: StoredInputState = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(
+            reread
+                .state
+                .admitted_turn_context
+                .as_ref()
+                .map(|context| context.as_str()),
+            Some(WAKE_LINE)
+        );
+        assert_eq!(serde_json::to_value(&reread).unwrap(), stored);
+
+        let without = serde_json::to_value(queued_event_row(None)).unwrap();
+        assert!(without.get("admitted_turn_context").is_none(), "{without}");
+
+        let mut terminal = with.clone();
+        terminal.seed.phase = InputLifecycleState::Consumed;
+        terminal.seed.terminal_outcome = Some(InputTerminalOutcome::Consumed);
+        terminal.seed.recovery_lane = None;
+        let mut retired = with.clone();
+        retired.state.persisted_input = None;
+        for (shape, row) in [("terminal", terminal), ("payload-retired", retired)] {
+            let mut stored = serde_json::to_value(&row).unwrap();
+            assert!(
+                stored.get("admitted_turn_context").is_none(),
+                "a {shape} row writes no context: {stored}"
+            );
+            stored
+                .as_object_mut()
+                .unwrap()
+                .insert("admitted_turn_context".into(), serde_json::json!(WAKE_LINE));
+            let reread: StoredInputState = serde_json::from_value(stored).unwrap();
+            assert!(
+                reread.state.admitted_turn_context.is_none(),
+                "a {shape} row reads no context"
+            );
+        }
+
+        // A store record is made from a machine snapshot: a retired payload
+        // takes the context with it there too.
+        let mut retired = with;
+        retired.state.persisted_input = None;
+        let record = InputStatePersistenceRecord::from_machine_snapshot(retired).unwrap();
+        assert!(record.as_stored().state.admitted_turn_context.is_none());
+    }
+
+    /// A stored value that is no turn context (an empty string, or anything
+    /// that is not a string) is dropped: the row reads, holds no context,
+    /// and every other key of it is as stored. The control is the same row
+    /// with a context under the key, which is read.
+    #[test]
+    fn an_invalid_stored_turn_context_is_dropped_and_the_row_still_reads() {
+        let expected = serde_json::to_value(queued_event_row(None)).unwrap();
+        let mut valid = expected.clone();
+        valid
+            .as_object_mut()
+            .unwrap()
+            .insert("admitted_turn_context".into(), serde_json::json!(WAKE_LINE));
+        let control: StoredInputState = serde_json::from_value(valid).unwrap();
+        assert_eq!(
+            control
+                .state
+                .admitted_turn_context
+                .as_ref()
+                .map(|context| context.as_str()),
+            Some(WAKE_LINE),
+            "the key is read when it holds a context"
+        );
+        for invalid in [
+            serde_json::json!(""),
+            serde_json::json!(7),
+            serde_json::json!({ "text": WAKE_LINE }),
+            serde_json::json!([WAKE_LINE]),
+            serde_json::Value::Null,
+        ] {
+            let mut stored = expected.clone();
+            stored
+                .as_object_mut()
+                .unwrap()
+                .insert("admitted_turn_context".into(), invalid.clone());
+            let row: StoredInputState = serde_json::from_value(stored)
+                .unwrap_or_else(|error| panic!("the row with {invalid} is not corrupt: {error}"));
+            assert!(
+                row.state.admitted_turn_context.is_none(),
+                "{invalid} is no turn context"
+            );
+            assert_eq!(serde_json::to_value(&row).unwrap(), expected, "{invalid}");
+        }
+    }
+
+    /// A queued scheduled event's row in the released v0.9.19 stored form,
+    /// which has no `admitted_turn_context` key: the members that form writes
+    /// for such a row (the member list of its `InputStateSerde`, see
+    /// `released_v0_9_19_stored_row`), each in the shape its own type writes.
+    /// Written by hand from that list; no 0.9.19 binary wrote it.
+    const RELEASED_QUEUED_EVENT_ROW: &str = r#"{
+        "stored_input_state_version": 7,
+        "input_id": "01a1e37a-df9a-72d2-b85a-7321e2d4c323",
+        "current_state": "queued",
+        "policy": {
+            "version": 1,
+            "decision": {
+                "apply_mode": "stage_run_start",
+                "wake_mode": "wake_if_idle",
+                "queue_mode": "fifo",
+                "consume_point": "on_run_complete",
+                "drain_policy": "queue_next_turn",
+                "routing_disposition": "queue",
+                "record_transcript": true,
+                "emit_operator_content": true,
+                "policy_version": 1
+            }
+        },
+        "runtime_semantics": {
+            "boundary": "run_start",
+            "execution_handling_mode": null,
+            "execution_kind": "content_turn",
+            "live_interrupt_required": false,
+            "peer_response_terminal_apply_intent": null
+        },
+        "durability": "durable",
+        "idempotency_key": "schedule-delivery:sched_1:occ_1",
+        "external_event_replay_identity": [
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
+        ],
+        "attempt_count": 0,
+        "recovery_count": 0,
+        "history": [
+            {
+                "timestamp": "2026-11-16T08:30:43.100022622Z",
+                "from": "accepted",
+                "to": "queued",
+                "reason": "QueueAccepted"
+            }
+        ],
+        "scoped_destination": { "kind": "never_scoped" },
+        "persisted_input": {
+            "input_type": "external_event",
+            "header": {
+                "id": "01a1e37a-df9a-72d2-b85a-7321e2d4c323",
+                "timestamp": "2026-11-16T08:30:43.098558456Z",
+                "source": { "type": "external", "source_name": "schedule:sched_1" },
+                "durability": "durable",
+                "visibility": { "transcript_eligible": true, "operator_eligible": true },
+                "idempotency_key": "schedule-delivery:sched_1:occ_1",
+                "correlation_id": "01a1e37a-df9a-72d2-b85a-7321e2d4c324"
+            },
+            "event_type": "schedule.fired",
+            "payload": { "schedule_id": "sched_1" },
+            "handling_mode": "queue"
+        },
+        "admission_sequence": 1000000000,
+        "recovery_lane": "queue",
+        "created_at": "2026-11-16T08:30:43.099867590Z",
+        "updated_at": "2026-11-16T08:30:43.100022622Z"
+    }"#;
+
+    /// A row without the key, as 0.9.19 writes a queued scheduled event,
+    /// reads as it did before the key existed: this build reads it, finds no
+    /// context, and writes it again exactly as the released row form does,
+    /// key for key, with no `admitted_turn_context`.
+    ///
+    /// Nothing here was red before a change: the row pins the reading of a
+    /// released literal. It turns red when this build stops reading the
+    /// literal, reads a context out of it, or writes a key the released form
+    /// does not write.
+    #[test]
+    fn a_released_v0_9_19_row_without_the_turn_context_key_reads_and_writes_as_released() {
+        use super::released_v0_9_19_stored_row as released;
+        assert_eq!(released::fixture_sha256(), released::FIXTURE_SHA256);
+
+        let row: StoredInputState = serde_json::from_str(RELEASED_QUEUED_EVENT_ROW)
+            .expect("this build reads the released row");
+        assert!(row.state.admitted_turn_context.is_none());
+        assert_eq!(row.seed.phase, InputLifecycleState::Queued);
+        assert_eq!(row.seed.recovery_lane, Some(HandlingMode::Queue));
+        assert!(
+            matches!(
+                row.state.persisted_input.as_ref(),
+                Some(Input::ExternalEvent(event))
+                    if event.event_type == "schedule.fired"
+                        && event.handling_mode == HandlingMode::Queue
+            ),
+            "the row's payload is the queued event"
+        );
+        let written = serde_json::to_value(&row).unwrap();
+        assert!(written.get("admitted_turn_context").is_none(), "{written}");
+        let as_released: serde_json::Value = serde_json::from_slice(
+            &released::rewrite(RELEASED_QUEUED_EVENT_ROW.as_bytes())
+                .expect("the released form reads its own row"),
+        )
+        .unwrap();
+        assert_eq!(
+            written, as_released,
+            "this build writes the row as the released form writes it"
+        );
+    }
+
+    /// What a released v0.9.19 runtime does with a queued event's row that
+    /// holds the key, after a step back to that release.
+    ///
+    /// It reads past the key: the released row form names no such member and
+    /// refuses no unknown one. Its exact compare of a stored row, which cold
+    /// recovery of every waiting row and a held tail's repair run before they
+    /// write (src/driver/persistent.rs lines 394-422 and src/recovery.rs
+    /// lines 3969 and 4462 at the released commit), is taken over the stored
+    /// bytes at the observation and again at the compare, so a row that
+    /// holds the key matches itself. What it then writes is the released
+    /// form built anew: the same row without the key, every other key equal.
+    /// This release reads that row and finds no context.
+    ///
+    /// What stands in for what: see `released_v0_9_19_stored_row`. No 0.9.19
+    /// binary or store runs here.
+    #[test]
+    fn a_released_v0_9_19_rewrite_drops_the_turn_context_key_and_keeps_every_other_key() {
+        use super::released_v0_9_19_stored_row as released;
+        assert_eq!(
+            released::fixture_sha256(),
+            released::FIXTURE_SHA256,
+            "the fixture is lines 2649-2716 of src/input_state.rs at v0.9.19, byte for byte"
+        );
+
+        let stored = serde_json::to_vec(&queued_event_row(Some(WAKE_LINE))).unwrap();
+        let stored_value: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+        assert_eq!(
+            stored_value["admitted_turn_context"],
+            serde_json::json!(WAKE_LINE),
+            "this build wrote the key into the row"
+        );
+
+        // The released exact compare: the token of the observation and the
+        // token of the compare are both of the stored bytes.
+        let observed = released::row_version_digest(&stored);
+        let current = stored.clone();
+        assert_eq!(released::row_version_digest(&current), observed);
+
+        let rewritten = released::rewrite(&stored).expect("0.9.19 reads past the key");
+        assert_ne!(
+            rewritten, current,
+            "the released writer's row differs from the stored one, so it is written"
+        );
+        let mut expected = stored_value;
+        expected
+            .as_object_mut()
+            .unwrap()
+            .remove("admitted_turn_context");
+        let rewritten_value: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(
+            rewritten_value, expected,
+            "the key is gone and every other key is as it was"
+        );
+
+        let reread: StoredInputState =
+            serde_json::from_slice(&rewritten).expect("this release reads the rewritten row");
+        assert!(reread.state.admitted_turn_context.is_none());
+        assert_eq!(serde_json::to_value(&reread).unwrap(), expected);
+    }
+
+    // Byte-exact released v0.9.19 terminal-outcome enums, commit
+    // 36533a7c8a5f7d12875c1fe512daf56a5332fe44, src/input_state.rs blob
+    // bce082f55be24c2e429b9a2b079f4ceddc9d8960, lines 47-122: what the 0.9.19
+    // reader decodes a row's terminal outcome with.
+    #[allow(dead_code)]
+    mod released_v0_9_19_terminal_outcome {
+        use meerkat_core::lifecycle::InputId;
+        use serde::{Deserialize, Serialize};
+
+        include!("../tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt");
+
+        /// Stands in for the 0.9.19 row decoder (its `InputStateSerde`,
+        /// lines 2649-2716 of the same blob). It names four of that
+        /// decoder's members under their released names: the version stamp,
+        /// the input id and the lifecycle state, all three required there
+        /// as here, and the terminal outcome, optional there as here and
+        /// read with the released enums above. The lifecycle state is
+        /// taken as its stored word. Every other member of a row is left
+        /// unread, so a refusal of this type is a refusal of one of these
+        /// four members.
+        #[derive(Debug, Deserialize)]
+        pub(super) struct StoredRow {
+            pub(super) stored_input_state_version: u32,
+            pub(super) input_id: InputId,
+            pub(super) current_state: String,
+            pub(super) terminal_outcome: Option<InputTerminalOutcome>,
+        }
+
+        /// Stands in for the 0.9.19 body import of a runtime scope by the
+        /// host store adapter's in-memory store (the loop over a scope's
+        /// entries, src/store/memory/journal_image.rs lines 746-759 at the
+        /// same commit): every entry of the group `is` is decoded with the
+        /// row decoder, and the import returns its error, with the released
+        /// error's prefix, at the first it cannot decode. One difference:
+        /// the released loop places each row in its store as it decodes
+        /// it, so a row decoded before the refused one is already placed
+        /// when the error returns; this stand-in returns no rows with an
+        /// error. Entries of the other groups are not read here.
+        pub(super) fn import_body(
+            image: &std::collections::BTreeMap<String, std::sync::Arc<Vec<u8>>>,
+        ) -> Result<Vec<StoredRow>, String> {
+            let mut rows = Vec::new();
+            for (entry, bytes) in image {
+                let group = entry
+                    .split_once('/')
+                    .map_or(entry.as_str(), |(group, _)| group);
+                if group == "is" {
+                    rows.push(
+                        serde_json::from_slice::<StoredRow>(bytes)
+                            .map_err(|error| format!("host store input state: {error}"))?,
+                    );
+                }
+            }
+            Ok(rows)
+        }
+    }
+
+    /// One abandoned input row whose run failed, built by hand in the two
+    /// shapes a store can hold after the failure's commit. Settled: the
+    /// row's completion is finalized with the failed run's receipt.
+    /// Pending: the completion is still pending, so the row is a pending
+    /// terminal owner. The completion carrier is a valid one of a failed
+    /// run (the candidate `pending_terminal_completion_batch_fixture`
+    /// uses); no run wrote these rows.
+    fn abandoned_row_of_a_failed_run(
+        reason: InputAbandonReason,
+        pending: bool,
+    ) -> StoredInputState {
+        let input_id = InputId::new();
+        let error = meerkat_core::TurnErrorMetadata::runtime_apply_failure(
+            "the resumed run failed ahead of the session service",
+        );
+        let candidate = InteractionTerminalCandidate::MachineTerminalFailure {
+            error: error.clone(),
+        };
+        let input_ids = vec![input_id.clone()];
+        let (outcome, phase) = if pending {
+            (None, InputTerminalCompletionPhase::Pending)
+        } else {
+            let outcome = crate::completion::CompletionOutcome::AbandonedWithError {
+                reason: "the resumed run failed".to_string(),
+                error,
+            };
+            let finalization = InputTerminalCompletionFinalizationVerdict::Failed;
+            let receipt_digest =
+                interaction_terminal_payload_digest(&(&outcome, &finalization)).unwrap();
+            (
+                Some(outcome),
+                InputTerminalCompletionPhase::Finalized {
+                    receipt_digest,
+                    finalization,
+                },
+            )
+        };
+        let mut row = StoredInputState::new_accepted(input_id.clone());
+        row.seed.phase = InputLifecycleState::Abandoned;
+        row.seed.terminal_outcome = Some(InputTerminalOutcome::Abandoned { reason });
+        row.state.terminal_completion = Some(InputTerminalCompletion {
+            input_id: input_id.clone(),
+            batch_ordinal: 0,
+            batch_key: InputTerminalCompletionBatchKey::Run {
+                run_id: RunId::new(),
+            },
+            owner_input_id: input_id,
+            candidate_digest: interaction_terminal_payload_digest(&candidate).unwrap(),
+            completion_input_ids_digest: interaction_terminal_payload_digest(&input_ids).unwrap(),
+            requires_session_checkpoint: true,
+            candidate: Some(candidate),
+            completion_input_ids: Some(input_ids),
+            outcome,
+            phase,
+        });
+        row
+    }
+
+    /// What the released 0.9.19 decode does with a stored input row that
+    /// ended `ResumedRunFailed`, in the two shapes a store can hold: a
+    /// settled row, and a pending terminal owner row.
+    ///
+    /// What stands in for what. The rows are this build's own stored form,
+    /// built by hand (`abandoned_row_of_a_failed_run`) and serialized as a
+    /// store writes them. The reader is `released_v0_9_19_terminal_outcome`:
+    /// the 0.9.19 terminal-outcome enums, byte for byte (the fixture's
+    /// digest is asserted first), behind a stand-in
+    /// for the 0.9.19 row decoder that reads four of its members and no
+    /// other (see `StoredRow`). The same rows with a reason 0.9.19 knows
+    /// (`ResumeRefused`) are the control: the stand-in reads them, so the
+    /// refusal is the new reason's and not the shape's or the version
+    /// stamp's, which is the baseline one in every row here.
+    ///
+    /// What this shows: each shape is refused by the released enums with
+    /// `unknown variant`. What it does not show: what a published 0.9.19
+    /// binary does with a session that holds such a row. No 0.9.19 binary,
+    /// store or registration runs here, and the stand-in is not the
+    /// released decoder: a member it does not read is not judged.
+    ///
+    /// Nothing here was red before a change: the row judges copies of
+    /// released types. It turns red when the fixture's `InputAbandonReason`
+    /// is given a `ResumedRunFailed` variant (the digest assert fails; past
+    /// it both refusals would decode, as the row below then shows),
+    /// and when this build stops writing the reason as `resumed_run_failed`.
+    #[test]
+    fn a_released_v0_9_19_decode_refuses_a_settled_and_a_pending_resumed_run_failed_row() {
+        use released_v0_9_19_terminal_outcome as released;
+
+        assert_eq!(
+            format!(
+                "{:x}",
+                Sha256::digest(include_bytes!(
+                    "../tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt"
+                ))
+            ),
+            "04599a626855352a51a461810a0f1fbe338af6d7b2db35eb83537eae29fe928b",
+            "the fixture is lines 47-122 of src/input_state.rs at v0.9.19, byte for byte"
+        );
+
+        let baseline_version =
+            meerkat_core::generated::session_persistence_version_authority::stored_input_state_version_for_row(false);
+        for (shape, pending) in [("settled", false), ("pending terminal owner", true)] {
+            let row = abandoned_row_of_a_failed_run(InputAbandonReason::ResumedRunFailed, pending);
+            assert_eq!(
+                row.state
+                    .terminal_completion
+                    .as_ref()
+                    .map(InputTerminalCompletion::validate_row),
+                Some(Ok(())),
+                "the {shape} row's completion carrier is valid"
+            );
+            assert!(
+                !crate::store::input_state_is_recovery_nonterminal(&row),
+                "the {shape} row is terminal"
+            );
+            assert_eq!(
+                crate::store::input_state_is_pending_terminal_owner(&row.state),
+                pending,
+                "only the pending row is a pending terminal owner"
+            );
+
+            let stored = serde_json::to_vec(&row).unwrap();
+            let reread: StoredInputState = serde_json::from_slice(&stored).unwrap();
+            assert_eq!(
+                reread.seed.terminal_outcome, row.seed.terminal_outcome,
+                "this build reads the {shape} row back"
+            );
+            let stored_value: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+            assert_eq!(
+                (
+                    stored_value["current_state"].clone(),
+                    stored_value["terminal_outcome"].clone(),
+                    stored_value["stored_input_state_version"].clone(),
+                ),
+                (
+                    serde_json::json!("abandoned"),
+                    serde_json::json!({ "outcome_type": "abandoned", "reason": "resumed_run_failed" }),
+                    serde_json::json!(baseline_version),
+                ),
+                "the {shape} row's stored form"
+            );
+
+            let error = serde_json::from_slice::<released::StoredRow>(&stored)
+                .expect_err("0.9.19 does not know the resumed-run-failed reason");
+            assert!(
+                error
+                    .to_string()
+                    .contains("unknown variant `resumed_run_failed`"),
+                "the {shape} row: {error}"
+            );
+
+            let known = abandoned_row_of_a_failed_run(InputAbandonReason::ResumeRefused, pending);
+            assert_eq!(
+                crate::store::input_state_is_pending_terminal_owner(&known.state),
+                pending
+            );
+            let read: released::StoredRow =
+                serde_json::from_slice(&serde_json::to_vec(&known).unwrap())
+                    .expect("0.9.19 reads the same shape with a reason it knows");
+            assert_eq!(
+                (
+                    read.input_id,
+                    read.current_state.as_str(),
+                    read.stored_input_state_version,
+                    read.terminal_outcome,
+                ),
+                (
+                    known.state.input_id.clone(),
+                    "abandoned",
+                    baseline_version,
+                    Some(released::InputTerminalOutcome::Abandoned {
+                        reason: released::InputAbandonReason::ResumeRefused,
+                    }),
+                ),
+                "the {shape} control row"
+            );
+        }
+    }
+
+    /// The third shape: a journal image of one runtime scope that holds a
+    /// `ResumedRunFailed` row beside a row 0.9.19 reads, as the host store
+    /// adapter keeps a session's input rows (one entry `is/<input id>` per
+    /// row). The 0.9.19 body import returns its error at the first input
+    /// entry it cannot decode; rows decoded before it are already placed,
+    /// and what the host store does after the error is not shown here.
+    ///
+    /// What stands in for what. The image is this build's: the two rows are
+    /// imported into this build's journaled in-memory store and the scope
+    /// is exported whole, and the exported input entries are the rows'
+    /// stored bytes. The reader is `import_body` of
+    /// `released_v0_9_19_terminal_outcome`: a stand-in for the released
+    /// import's loop over input entries, over the stand-in row decoder and
+    /// the byte-exact 0.9.19 enums. The control image holds two rows with
+    /// a reason 0.9.19 knows and imports.
+    ///
+    /// What this shows: the decode of such an image is refused with
+    /// `unknown variant`, for a settled row and for a pending terminal
+    /// owner row. What it does not show: what a published 0.9.19 binary
+    /// does with a realm that holds such an image. No 0.9.19 binary, host
+    /// store, realm open or body load runs here, and an entry or a member
+    /// the stand-ins do not read is not judged.
+    ///
+    /// Nothing here was red before a change. It turns red with the row
+    /// above: when the fixture's `InputAbandonReason` is given a
+    /// `ResumedRunFailed` variant, and when this build stops writing the
+    /// reason as `resumed_run_failed`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_released_v0_9_19_body_import_refuses_a_journal_image_that_holds_a_resumed_run_failed_row()
+     {
+        use crate::store::memory::journal::TouchScope;
+        use released_v0_9_19_terminal_outcome as released;
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let entry = |row: &StoredInputState| {
+            (
+                format!("is/{}", row.state.input_id.0),
+                Arc::new(serde_json::to_vec(row).unwrap()),
+            )
+        };
+        let exported_image = |rows: [StoredInputState; 2]| async move {
+            let scope = TouchScope::Runtime("runtime-of-the-session".to_string());
+            let written: BTreeMap<String, Arc<Vec<u8>>> = rows.iter().map(entry).collect();
+            let store = crate::store::InMemoryRuntimeStore::new_journaled();
+            store.journal_import(&scope, &written).await.unwrap();
+            let image = store.journal_export_full(&scope).await.unwrap();
+            for (key, bytes) in &written {
+                assert_eq!(
+                    image.get(key),
+                    Some(bytes),
+                    "this build exports the row it imported under {key}, byte for byte"
+                );
+            }
+            image
+        };
+
+        for (shape, pending) in [("settled", false), ("pending terminal owner", true)] {
+            let image = exported_image([
+                abandoned_row_of_a_failed_run(InputAbandonReason::ResumeRefused, false),
+                abandoned_row_of_a_failed_run(InputAbandonReason::ResumedRunFailed, pending),
+            ])
+            .await;
+            let error = released::import_body(&image)
+                .expect_err("0.9.19 does not know the resumed-run-failed reason");
+            assert!(
+                error.starts_with("host store input state: ")
+                    && error.contains("unknown variant `resumed_run_failed`"),
+                "the image with a {shape} row: {error}"
+            );
+
+            let known = [
+                abandoned_row_of_a_failed_run(InputAbandonReason::ResumeRefused, false),
+                abandoned_row_of_a_failed_run(InputAbandonReason::ResumeRefused, pending),
+            ];
+            let mut known_ids: Vec<InputId> =
+                known.iter().map(|row| row.state.input_id.clone()).collect();
+            known_ids.sort_by_key(|input_id| input_id.0);
+            let mut read_ids: Vec<InputId> = released::import_body(&exported_image(known).await)
+                .expect("0.9.19 imports an image whose rows it knows")
+                .into_iter()
+                .map(|row| row.input_id)
+                .collect();
+            read_ids.sort_by_key(|input_id| input_id.0);
+            assert_eq!(read_ids, known_ids, "the {shape} control image");
+        }
     }
 
     /// A row whose authority association bounds its resource domains by owner

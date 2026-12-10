@@ -210,12 +210,14 @@ test("WASM mob comms: real idle drains, volatile topology and actionable message
           subscriptions.push(await bounded(`subscribe ${member}`, () =>
             wasm.mob_member_subscribe(mob, member)));
         }
-        // Auto-wiring before autonomous kickoff also delivers the two
-        // machine-emitted kickoff notices. They are visible one-way lifecycle
-        // notices (#1608): each wakes the peer once, names its kind, and is
-        // never a request (no request id, no reply owed). They are not
-        // PeerAdded notices, which stay silent.
-        const startupRequests = autoWire && mode !== "turn_driven" ? 4 : 2;
+        // Auto-wiring before the second member's kickoff also delivers its two
+        // machine-emitted kickoff notices to the first member, in either
+        // runtime mode: a turn-driven member's first message is its kickoff,
+        // as an autonomous member's is. They are visible one-way lifecycle
+        // notices (#1608): each wakes the peer once, names its kind and its
+        // sender, and is never a request (no request id, no reply owed). They
+        // are not PeerAdded notices, which stay silent.
+        const startupRequests = autoWire ? 4 : 2;
         if (startupRequests === 4) {
           await idleAfter(mob, "a", 4);
           const prompts = provider.requests.map(request => JSON.stringify(request.messages.at(-1)));
@@ -223,6 +225,7 @@ test("WASM mob comms: real idle drains, volatile topology and actionable message
             const notices = prompts.filter(prompt => prompt.includes(`Kind: mob.kickoff_${phase}`));
             assert.equal(notices.length, 1, `one visible mob.kickoff_${phase} notice`);
             assert.match(notices[0], /Peer lifecycle notice from/);
+            assert.ok(notices[0].includes(`${mob}/worker/b`), "the notice names the member whose kickoff it is");
             assert.match(notices[0], /not a request/);
             assert.doesNotMatch(notices[0], /Request ID/);
           }

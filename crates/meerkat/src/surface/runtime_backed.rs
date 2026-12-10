@@ -400,6 +400,21 @@ pub fn build_runtime_backed_service_with_capacities(
     let detached_job_store = persistence.producer_job_store();
     #[cfg(not(target_arch = "wasm32"))]
     let runtime_delivery_inbox = persistence.runtime_delivery_inbox();
+    // A governed starter's job end is handed to this carrier, which commits
+    // it as a retained completion in the runtime's delivery inbox. The
+    // host's delivery owner admits it; a composition that arms none admits
+    // none, and the end stays a notice. A carrier installed earlier on this
+    // runtime is kept.
+    #[cfg(not(target_arch = "wasm32"))]
+    if runtime_adapter
+        .install_starter_job_end_carrier(Arc::new(crate::StarterJobEndContinuationCarrier::new(
+            runtime_delivery_inbox.clone(),
+            &runtime_adapter,
+        )))
+        .is_err()
+    {
+        tracing::debug!("this runtime already has a starter job end carrier; keeping it");
+    }
     #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
     let event_projection = persistence.event_projection();
     let (store, runtime_store, blob_store) = persistence.into_parts();
@@ -1642,6 +1657,8 @@ pub struct PersistentRuntimeExecutor<B: SessionAgentBuilder> {
     attachment_witness: Option<RuntimeExecutorAttachmentWitness>,
     workgraph_service: Option<WorkGraphService>,
     publication_actor: Option<PersistentRuntimePublicationActor>,
+    /// What the runtime's loop stated of the dispatch it makes next.
+    stated_first_dispatch: super::StatedRunFirstDispatch,
 }
 
 struct PersistentRuntimeBoundaryHandle<B: SessionAgentBuilder> {
@@ -2196,6 +2213,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentRuntimeExecutor<B> {
             attachment_witness: None,
             workgraph_service: None,
             publication_actor: None,
+            stated_first_dispatch: super::StatedRunFirstDispatch::default(),
         }
     }
 
@@ -2212,6 +2230,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentRuntimeExecutor<B> {
             attachment_witness: None,
             workgraph_service: Some(workgraph_service),
             publication_actor: None,
+            stated_first_dispatch: super::StatedRunFirstDispatch::default(),
         }
     }
 
@@ -2238,6 +2257,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentRuntimeExecutor<B> {
                 expected_session_id: session_id,
                 slot: actor_witness_slot,
             }),
+            stated_first_dispatch: super::StatedRunFirstDispatch::default(),
         }
     }
 
@@ -2307,26 +2327,17 @@ impl<B: SessionAgentBuilder + 'static> PersistentRuntimeExecutor<B> {
 
 async fn validate_workgraph_attention_primitive(
     workgraph_service: Option<&WorkGraphService>,
+    first_dispatch: Option<meerkat_core::lifecycle::RunFirstDispatch>,
     primitive: &RunPrimitive,
-) -> Result<(), CoreExecutorError> {
-    let Some(workgraph_service) = workgraph_service else {
-        return Ok(());
-    };
-    let projection = match primitive.turn_metadata() {
-        Some(metadata) => {
-            crate::workgraph_attention_projection_from_overlay(metadata.turn_tool_overlay.as_ref())
-                .map_err(|error| {
-                    CoreExecutorError::apply_failed_primitive_rejected(error.to_string())
-                })?
-        }
-        None => None,
-    };
-    let Some(projection) = projection else {
-        return Ok(());
-    };
-    crate::validate_workgraph_attention_projection_current(workgraph_service, &projection)
-        .await
-        .map_err(|error| CoreExecutorError::apply_failed_primitive_rejected(error.to_string()))
+) -> Result<super::WorkGraphAttentionTurnChecked, CoreExecutorError> {
+    super::validate_workgraph_attention_turn_overlay(
+        workgraph_service,
+        primitive
+            .turn_metadata()
+            .and_then(|metadata| metadata.turn_tool_overlay.as_ref()),
+        super::WorkGraphAttentionTurnDispatch::of(first_dispatch, primitive),
+    )
+    .await
 }
 
 fn start_turn_request_from_primitive(
@@ -2382,6 +2393,14 @@ impl<B: SessionAgentBuilder + 'static> PreDequeueHostRuntimeCheck
 
 #[async_trait::async_trait]
 impl<B: SessionAgentBuilder + 'static> CoreExecutor for PersistentRuntimeExecutor<B> {
+    fn state_first_dispatch(
+        &mut self,
+        run_id: &meerkat_core::lifecycle::RunId,
+        first_dispatch: meerkat_core::lifecycle::RunFirstDispatch,
+    ) {
+        self.stated_first_dispatch.state(run_id, first_dispatch);
+    }
+
     fn supports_work_authorization(&self) -> bool {
         true
     }
@@ -2461,6 +2480,9 @@ impl<B: SessionAgentBuilder + 'static> CoreExecutor for PersistentRuntimeExecuto
         run_id: meerkat_core::lifecycle::RunId,
         primitive: RunPrimitive,
     ) -> Result<CoreApplyOutput, CoreExecutorError> {
+        // What the loop stated of this dispatch is read here, before any
+        // early return, so that no later apply reads it.
+        let first_dispatch = self.stated_first_dispatch.take_for(&run_id);
         // A session whose task ended with the host's runtime cannot run this
         // turn: the session service degrades its registration, so the runtime
         // loop leaves the run to the session's next registration instead of
@@ -2476,7 +2498,12 @@ impl<B: SessionAgentBuilder + 'static> CoreExecutor for PersistentRuntimeExecuto
                 self.session_id
             )));
         }
-        validate_workgraph_attention_primitive(self.workgraph_service.as_ref(), &primitive).await?;
+        let attention_checked = validate_workgraph_attention_primitive(
+            self.workgraph_service.as_ref(),
+            first_dispatch,
+            &primitive,
+        )
+        .await?;
         if let Some(reason) = primitive.peer_response_terminal_apply_intent_violation() {
             return Err(CoreExecutorError::apply_failed_primitive_rejected(
                 reason.to_string(),
@@ -2486,15 +2513,15 @@ impl<B: SessionAgentBuilder + 'static> CoreExecutor for PersistentRuntimeExecuto
         let boundary = primitive.apply_boundary();
         let contributing_input_ids = primitive.contributing_input_ids().to_vec();
         let mut req = start_turn_request_from_primitive(&primitive)?;
-        super::inject_workgraph_attention_turn_overlay(
+        let attention_turn = super::inject_checked_workgraph_attention_turn_overlay(
+            attention_checked,
             self.service.as_ref(),
             self.workgraph_service.as_ref(),
             &self.session_id,
             &mut req,
         )
-        .await
-        .map_err(|error| CoreExecutorError::apply_failed_primitive_rejected(error.to_string()))?;
-        match self
+        .await?;
+        let applied = self
             .service
             .apply_runtime_turn(
                 &self.session_id,
@@ -2503,8 +2530,11 @@ impl<B: SessionAgentBuilder + 'static> CoreExecutor for PersistentRuntimeExecuto
                 boundary,
                 contributing_input_ids,
             )
-            .await
-        {
+            .await;
+        attention_turn
+            .ended(super::WorkGraphAttentionTurnOutcome::of(&applied))
+            .await;
+        match applied {
             Ok(output) => Ok(output),
             Err(error @ SessionError::NotFound { .. }) => {
                 match self
@@ -6020,6 +6050,13 @@ mod tests {
                 &self,
             ) -> Option<Arc<dyn CoreExecutorTranscriptNoticeHandle>> {
                 self.inner.transcript_notice_handle()
+            }
+            fn state_first_dispatch(
+                &mut self,
+                run_id: &meerkat_core::lifecycle::RunId,
+                first_dispatch: meerkat_core::lifecycle::RunFirstDispatch,
+            ) {
+                self.inner.state_first_dispatch(run_id, first_dispatch);
             }
             async fn apply(
                 &mut self,

@@ -116,6 +116,7 @@
           "meta/gating/pending",
           "meta/gating/audit",
           "meta/gating/questions",
+          "meta/gating/alerts",
           "meta/console/attention",
           "meta/console/audit"
         ]
@@ -143,7 +144,7 @@
       "loads_nothing": "A read with mobs=* loads no mob and is no use of a mob: a mob that is not loaded stays not loaded. A periodic read never keeps a mob loaded. A timeline read with mobs=* answers no frame of a mob that is not loaded, and its cursor moves past that mob's stored frames.",
       "judged_per_entry": "Each listed mob, each member row and each frame is judged for the caller in its own mob. A mob the caller may not address contributes no entry, no row, no frame and no count.",
       "vocabulary": "closed: * is the one value. A gateway refuses every other value, so a later value is a breaking change for a client that sends it to a gateway of this contract.",
-      "host_lists": "The lists of the host that name members take mobs=* in params: meta/gating/pending, meta/gating/audit, meta/gating/questions, meta/console/attention and the console audit read meta/console/audit. Without it a list answers, of the entries members made, those of the launch mob's members alone: the bytes of contract v0.5.0 for those entries, so a client that does not ask for every mob is served no entry of another mob's member. A request made with no origin is no member's entry: with mobs=* and without it, meta/gating/pending and meta/gating/audit serve it to the callers who may address the mob it was made for, as a request of the mob that stands under that mob's id. With mobs=* it answers the entries of every mob the caller may address, each entry judged for the caller in its own mob and each entry a member made naming its mob (#/mob_addressing/row_key/host_list_entries). The list stays one list of the host either way: mob_id selects nothing on it. meta/decisions/list is not among them: a decision row names no member and no mob."
+      "host_lists": "The lists of the host that name members take mobs=* in params: meta/gating/pending, meta/gating/audit, meta/gating/questions, meta/gating/alerts, meta/console/attention and the console audit read meta/console/audit. Without it a list answers, of the entries members made, those of the launch mob's members alone: the bytes of contract v0.5.0 for those entries, so a client that does not ask for every mob is served no entry of another mob's member. A request made with no origin is no member's entry: with mobs=* and without it, meta/gating/pending and meta/gating/audit serve it to the callers who may address the mob it was made for, as a request of the mob that stands under that mob's id. With mobs=* it answers the entries of every mob the caller may address, each entry judged for the caller in its own mob and each entry a member made naming its mob (#/mob_addressing/row_key/host_list_entries). The list stays one list of the host either way: mob_id selects nothing on it. meta/decisions/list is not among them: a decision row names no member and no mob."
     },
     "scopes": {
       "note": "Every RPC method and route of this contract names its scope in mob_scope. The words are this document's, not the wire's.",
@@ -154,6 +155,8 @@
         "note": "Methods of the request doors that are not part of this contract's method list and are launch_mob_only.",
         "prefix": "meta/console/voice/",
         "of_this_contract": [
+          "meta/agent_memory/forget_in_scope",
+          "meta/agent_memory/purge",
           "meta/capabilities",
           "meta/console/list_identities",
           "meta/fork_member",
@@ -246,7 +249,7 @@
       "member_rows": "agent_sidebar.live_snapshot.agents[]: identity is the row key. mob_id names the door the row was read on (the launch mob's id on the launch mob's door) and never the member's own mob. member_mob_id names the mob the member sits in and member_name its bare name there: a reader takes a member's own mob and its name from these two, never from the key. The three say the same on every read of the experience, with the selector and without. A topology node (topology.live_snapshot.nodes[]) is read on its own door and names its member as a frame does: identity is the name as that door knows it, mob_id the door, and it carries member_mob_id and member_name as a row does; the read over every mob lists no node of another hosted mob.",
       "door": "The door of a member is the mob its row names in mob_id: the mob at the top of its mob's tree (by parent_mob_id) when that is a hosted mob other than the launch mob (provenance host, default not true), else the launch mob. A request for the member carries mob_id = the door's id, absent for the launch mob's door, and names the member either by member_mob_id and its bare name (#/mob_addressing/member_mob_id) or by the one string that door knows it by: the bare name for a member of the door's own mob, <nested mob id>/<name> for a member of a mob nested under it. A mob id never holds '/'; a member's name may. An identity given as one string splits at its first '/', and its first part names a mob only when that mob is listed under the same door; else the whole string is a name of the door's own mob.",
       "row_names": "Every name a member row carries of its own member is the row key: identity, member_id and agent_id are equal, and a label agent_identity, where the row carries one, equals them: a reader may key a row by any of the three. The member's bare name stands in member_name alone. Names of other members inside a row (wired_to, side_chat_of) are row keys too.",
-      "host_list_entries": "An entry of a list of the host that names a member names it by the pair of a frame (#/mob_addressing/frame): mob_id, absent for the launch mob's door, beside the member's name as that door knows it, in the same object. Pending gating entries, gating audit records and question sets carry the pair in origin (origin.mob_id, origin.identity); attention entries and console audit rows carry mob_id beside the name they already carry. A question set is a launch mob member's alone in this version (a member of another mob is answered that no person can be asked), so its origin carries no mob_id. A reader finds the entry's row with the frame rule and never by the bare name alone. An entry of a member of another mob than the launch mob is served only to a request that asked for every mob (#/mob_addressing/mobs_selector/host_lists). A decision row (meta/decisions/list) names no member and no mob.",
+      "host_list_entries": "An entry of a list of the host that names a member names it by the pair of a frame (#/mob_addressing/frame): mob_id, absent for the launch mob's door, beside the member's name as that door knows it, in the same object. Pending gating entries, gating audit records, question sets and alerts carry the pair in origin (origin.mob_id, origin.identity); attention entries and console audit rows carry mob_id beside the name they already carry. A question set is a launch mob member's alone in this version (a member of another mob is answered that no person can be asked), so its origin carries no mob_id; the same holds for an alert. A reader finds the entry's row with the frame rule and never by the bare name alone. An entry of a member of another mob than the launch mob is served only to a request that asked for every mob (#/mob_addressing/mobs_selector/host_lists). A decision row (meta/decisions/list) names no member and no mob.",
       "launch_mob_by_id": "A pair that names the launch mob by its own id is the launch mob's pair: a request, a frame or an entry of a host list whose mob_id is the launch mob's id is read as one without mob_id. Such a frame and such an entry are served to a request that did not ask for every mob.",
       "row_members": {
         "door": "mob_id",
@@ -304,11 +307,12 @@
       "placement": "A top-level member of the request's params on POST /console/rpc, on the methods that take it. No route takes it.",
       "rule": "A request that carries member_mob_id names the member of exactly that mob by exactly the name its member word carries: the bare name, never parsed. The mob is the request's own mob (the launch mob's id on the launch mob's door) or a mob listed below it. Absent or null: the member word alone names the member, as before.",
       "methods": {
-        "rule": "The gateway's door holds the closed list of the methods that take it: these eight, and no other. Every other method refuses it (member_mob_id_not_accepted).",
+        "rule": "The gateway's door holds the closed list of the methods that take it: these nine, and no other. Every other method refuses it (member_mob_id_not_accepted).",
         "of_this_contract": [
           "meta/console/inspect_identity",
           "meta/console/query_timeline",
           "meta/console/send",
+          "meta/member_inbox",
           "meta/retire"
         ],
         "outside_this_contract": {
@@ -326,6 +330,7 @@
           "meta/console/send": "identity",
           "meta/get_member": "member_id",
           "meta/inspect_identity": "identity",
+          "meta/member_inbox": "identity",
           "meta/member_status": "member_id",
           "meta/retire": "identity",
           "meta/status_identity": "identity"
@@ -1661,6 +1666,51 @@
             "agent_identity"
           ]
         },
+        "meta/member_inbox": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/access_denied"
+          ],
+          "request": {
+            "required_fields": [
+              "identity"
+            ],
+            "note": "identity names a member of the mob the request is served for (the launch mob, or the mob mob_id names) as that mob's roster names it, or, on the launch mob's door, a member of a mob nested under the launch mob: by the one string <nested mob id>/<name>, or by member_mob_id and its bare name (#/mob_addressing/member_mob_id). A nested member is read in its own mob while that mob is loaded. The read loads no mob: a member of a nested mob that is not loaded is answered as a name no member holds. A member of a mob nested under another hosted mob is not part of this contract in this version. What the caller is shown is stated from the access view of the caller the door bound to the request, in the member's mob, and from nothing the request carries. Gated on agent.view for the member (-32030) where access rules are enforced. Offered in meta/capabilities. Console-only: the stdin gateway does not dispatch it."
+          },
+          "success": {
+            "body": "member_inbox",
+            "required_fields": [
+              "mob_id",
+              "agent_identity",
+              "completeness",
+              "queued",
+              "waiting",
+              "running",
+              "delivered",
+              "ended"
+            ],
+            "optional_fields": [
+              "senders"
+            ],
+            "note": "What the member was sent and has not finished, with no content of any message and no total. mob_id names the mob the member sits in (the nested mob's id for a member of a nested mob) and agent_identity its name there. completeness is complete only for a caller no member can be kept from (a named administrator); every other caller reads may_be_incomplete on every read, whether or not anything was left out, and a reader takes any other word as may_be_incomplete. On a console with no named administrator every caller's read therefore says may_be_incomplete and shows no delivered and no ended part. A caller who is not shown every member is shown only what members it may view have sent that is queued, waiting or running now: no input that no peer sent (a person's message from the Console, a flow step, an external event, the system's own), nothing of a peer that is no member of the mob, no peer lifecycle notice and no row whose sender is not known; from is then member in every row it reads. A row or a count of a sender the caller may not view is left out, with no count, name or mark of what was left out. Each of queued, waiting, running, delivered and ended is a part tagged by state: observed with value (its rows, which may be none), not_observed with cause (member_not_built, no_comms_runtime, comms_read_failed, no_runtime_adapter, runtime_read_failed, or not_read; open: a reader shows a cause it does not know as not read), or hidden (not said to this caller: delivered, and ended, the sixteen most recently ended inputs, are hidden from every caller who is not shown every member). A part that was not read is never an empty list. queued rows (items in the member's comms queue its runtime has not taken): from, kind (message, request, response, ack or plain_event), interaction_id and queued_at where known. waiting, running and ended rows (inputs the runtime admitted): input_id, from, phase, admitted_at, updated_at, admission_sequence (only for a caller shown every member) and outcome on an ended input. delivered rows (items the queue handed on and still keeps a row of): from, kind, interaction_id, queued_at, delivered_at, outcome (by runtime with its answer, by control, or by not_known) and input_id where known. from is tagged by kind: member with agent_identity, peer with peer_id and display_name where known, no_peer (a person's message, a flow step, an event or the system's own), or not_known. senders is a plain list of the senders seen in the parts that were read, each with from and four counts, queued, waiting, running and delivered_kept, each a part holding an integer: observed with value, not_observed with cause, or hidden. No count is a bare number: a reader never reads a count that was not read as 0. senders is left out of the answer when none of queued, waiting and running was read; a reader never reads an absent list as an empty one. Clocks are RFC 3339 in UTC with milliseconds."
+          },
+          "errors": [
+            {
+              "codes": [
+                -32001,
+                -32602,
+                -32004,
+                -32000
+              ],
+              "note": "meta/member_inbox answers a name the caller is not shown exactly as a name no member holds: -32001 (unknown identity, no data) for both, value for value apart from the name the request gave, which the answer spells as the request did (the one string, or the bare name beside member_mob_id). A member of a nested mob that is not loaded is answered the same, to every caller. -32602 for a missing identity, for one string that two members spell where the caller is answered for both (member_mob_id_required, #/mob_addressing/member_mob_id/refusals) and for a mob the gateway does not serve to the caller (#/mob_addressing/mob_id/refusal). -32000 when the read fails, and with data.kind stale_identity_runtime_binding for a runtime member id that is no longer its identity's registered one, as meta/member_status, outside this contract, answers it."
+            }
+          ],
+          "mob_scope": "one_mob",
+          "member_params": [
+            "identity"
+          ],
+          "member_mob_id": "#/mob_addressing/member_mob_id",
+          "mob_note": "With mob_id: for a mob whose identity plane is not attached yet the request is answered -32004 with no data, before the member is read; the caller may ask again."
+        },
         "meta/schedule/list": {
           "policy_error_refs": [
             "#/surfaces/rpc/policy_errors/access_denied"
@@ -2036,6 +2086,30 @@
           "mobs_selector": "#/mob_addressing/mobs_selector/host_lists",
           "host_list_entry": "question_sets[].origin: identity alone in this version; a set is a launch mob member's."
         },
+        "meta/gating/alerts": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/access_denied"
+          ],
+          "success": {
+            "required_fields": [
+              "alerts"
+            ],
+            "note": "The open alerts agents raised with the alert_user tool, soonest deadline first, each with pending_id (the id meta/gating/decide takes), origin {identity} (the raising agent), text, created_at_ms, deadline_at_ms and subject_digest. An alert asks nothing: a person who read it acknowledges it through meta/gating/decide. An alert is listed only while it is open and only while the caller may view the raising agent: an alert of a member private to someone else is not listed, and a caller who may view no raising agent reads an empty list, with no count of what is not shown. gating.view is needed while access control is enforced. An alert is not part of meta/gating/pending or of meta/gating/questions. A gateway older than alerts answers -32601."
+          },
+          "errors": [
+            {
+              "codes": [
+                -32004,
+                -32000,
+                -32601
+              ]
+            }
+          ],
+          "mob_scope": "host",
+          "mob_note": "One list of the host for a person: each entry is judged for the caller in the mob its origin was recorded for, and an entry of a mob the caller may not address is left out. A mob_id selects nothing.",
+          "mobs_selector": "#/mob_addressing/mobs_selector/host_lists",
+          "host_list_entry": "alerts[].origin: identity alone in this version; an alert is a launch mob member's."
+        },
         "meta/gating/audit": {
           "policy_error_refs": [
             "#/surfaces/rpc/policy_errors/access_denied"
@@ -2162,11 +2236,11 @@
               "escalate",
               "deny"
             ],
-            "note": "The HTTP console takes the approver from the connection: a verified, current person decides as its access principal, with the approver ids it holds through the access configuration. A request that carries approver_id is invalid params (-32602). deny is an HTTP compatibility alias for reject. SDK/stdin requires approver_id and accepts only approve/reject/escalate, and its decisions record deciding_assurance device_trusted. A pending_id from meta/gating/questions names a question set: approve with presented_digest (the set's subject_digest) and answers (one {question_id, answer} per answered question, answer being {kind: choice, choice_id} or {kind: free_text, text}; at least one; a question left out reaches the agent as unanswered) answers it, reject with presented_digest dismisses it, and escalate is invalid params. An invalid answer set, a missing presented_digest and escalate are invalid params (-32602) without data. A decide the set itself refuses is -32602 with data {kind: decision_refused, decision_refusal: {kind}}, the refusal an object whose kind is not_open, subject_changed, expired or not_eligible. A caller who is not a signed-in person is refused approver_unauthenticated (-32057) and a person without gating.decide access_denied (-32030). A pending_id that names no set listed to the caller is answered as an id that is not pending."
+            "note": "The HTTP console takes the approver from the connection: a verified, current person decides as its access principal, with the approver ids it holds through the access configuration. A request that carries approver_id is invalid params (-32602). deny is an HTTP compatibility alias for reject. SDK/stdin requires approver_id and accepts only approve/reject/escalate, and its decisions record deciding_assurance device_trusted. A pending_id from meta/gating/questions names a question set: approve with presented_digest (the set's subject_digest) and answers (one {question_id, answer} per answered question, answer being {kind: choice, choice_id} or {kind: free_text, text}; at least one; a question left out reaches the agent as unanswered) answers it, reject with presented_digest dismisses it, and escalate is invalid params. A request for an open set that is at fault in one field (an invalid answer, a missing or malformed presented_digest, a missing decision, a word that is no decision, escalate, answers on a dismissal) is invalid params (-32602) with data {kind: decision_field_invalid, field: {name, question_id?}, reason}: field.name is decision, presented_digest, answers, or answer (one entry of answers, with the question_id it answers), and reason is the rule the field breaks (required, malformed, not_accepted, no_answers, unknown_question, repeated_question, unanswered_given, unknown_choice, free_text_not_allowed, empty_free_text, free_text_too_long). Nothing is recorded on the decision for such a request (the console audit log lists it as a refused change), the set stays as it was held, and the same pending_id takes the corrected request. A decide the set itself refuses is -32602 with data {kind: decision_refused, decision_refusal: {kind}}, the refusal an object whose kind is not_open, subject_changed, expired or not_eligible; a set that is no longer open is answered not_open before any field of the request is read. A caller who is not a signed-in person is refused approver_unauthenticated (-32057) and a person without gating.decide access_denied (-32030). A pending_id that names no set listed to the caller is answered as an id that is not pending. A pending_id from meta/gating/alerts names an alert: approve with presented_digest (the alert's subject_digest) and nothing else acknowledges it, as the signed-in person and at the time the gateway takes it; answers, reject and escalate decide nothing and are invalid params (-32602) that name their field with the same data as a question set's request (decision_field_invalid), and the alert takes the corrected request. The raising agent is then told that the alert was acknowledged and when, and never by whom. A pending_id that names no alert listed to the caller is answered as an id that is not pending."
           },
           "success": {
             "body": "gating_decision_result",
-            "note": "A question set answers {pending_id, kind: question_set, outcome: answered or dismissed, decided_at_ms} instead."
+            "note": "A question set answers {pending_id, kind: question_set, outcome: answered or dismissed, decided_at_ms} instead, and an alert {pending_id, kind: alert, outcome: acknowledged, decided_at_ms}."
           },
           "errors": [
             {
@@ -2858,6 +2932,79 @@
             "identity"
           ]
         },
+        "meta/agent_memory/forget_in_scope": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/read_only",
+            "#/surfaces/rpc/policy_errors/access_denied"
+          ],
+          "request": {
+            "required_fields": [
+              "scope",
+              "memory_id"
+            ],
+            "optional_fields": [
+              "realm"
+            ],
+            "note": "scope names a shared memory scope: {kind: \"mob\", key: <mob id>} or {kind: \"realm\"}. An identity's own record is retired with meta/agent_memory/forget. The removal is recorded as made by the signed-in person on the connection. It needs mob.memory.delete for the mob's scope and an unscoped agent.memory.delete grant for the realm's."
+          },
+          "success": {
+            "required_fields": [
+              "memory_id",
+              "deleted"
+            ],
+            "note": "deleted is false for an unknown id, a record of another scope, or a record already tombstoned: the call never confirms an id in a scope the request did not name."
+          },
+          "errors": [
+            {
+              "codes": [
+                -32602,
+                -32603,
+                -32601
+              ],
+              "note": "-32602 for a scope the call does not reach (identity, operator) or a malformed one; -32601 when agent memory is not configured."
+            }
+          ],
+          "mob_scope": "launch_mob_only"
+        },
+        "meta/agent_memory/purge": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/read_only",
+            "#/surfaces/rpc/policy_errors/access_denied"
+          ],
+          "request": {
+            "required_fields": [
+              "memory_id"
+            ],
+            "optional_fields": [
+              "identity",
+              "scope",
+              "realm"
+            ],
+            "note": "Exactly one of identity (an identity's own record, as meta/agent_memory/forget names it) and scope ({kind: \"mob\", key: <mob id>} or {kind: \"realm\"}) is given; both or neither is -32602. It needs agent.memory.admin: on the identity for an identity's record, as an unscoped grant for a record of a shared scope. The purge is recorded as made by the signed-in person on the connection."
+          },
+          "success": {
+            "required_fields": [
+              "memory_id",
+              "purged",
+              "purged_ids"
+            ],
+            "note": "purged is false, and purged_ids empty, for an unknown id, a record of another scope, or a record purged before, and for a request that names an agent the caller may not know of (one private to another person; on a Console that can identify a person, one the Console does not know, for a caller who is not an admin), which is answered as a name no agent holds. purged_ids lists every record whose content was blanked, newest first: the record and the earlier versions it replaced. A purged record's meta/memory/panel/record answer carries purged: true."
+          },
+          "errors": [
+            {
+              "codes": [
+                -32602,
+                -32603,
+                -32601
+              ],
+              "note": "-32602 with data {kind: \"record_not_tombstoned\", memory_id, status} when the record is not tombstoned (forget it first); -32602 with no data when the request is malformed; -32601 when agent memory is not configured."
+            }
+          ],
+          "mob_scope": "launch_mob_only",
+          "member_params": [
+            "identity"
+          ]
+        },
         "meta/workgraph/snapshot": {
           "request": {
             "optional_fields": [
@@ -3252,6 +3399,345 @@
           "member_params": [
             "target.identity"
           ]
+        },
+        "meta/workgraph/orders/get": {
+          "request": {
+            "required_fields": [
+              "order_id"
+            ],
+            "note": "Read an order by id in the selected mob. Parties read their own orders; a host-marked operator may request a single order by id. Naming an exchange does not grant access: a caller allowed to follow the pair may receive its reduced observer view. A missing or unreadable order is reported as order_not_found.",
+            "optional_fields": [
+              "exchange"
+            ]
+          },
+          "success": {
+            "required_fields": [
+              "id",
+              "version",
+              "kind",
+              "offerer",
+              "acceptor",
+              "subject",
+              "state",
+              "created_at",
+              "updated_at",
+              "standing"
+            ],
+            "note": "standing is the host's read of the order, not a new decision. On an outstanding offer to the other side of an exchange, carried may be carried, not_yet or not_known. Its absence is no delivery answer. None of these means the offer was accepted. An observer's optional not_yet_carried is a separate field. A completed closure may carry result, text written by the holder, not evidence or an instruction."
+          },
+          "errors": [
+            {
+              "codes": [
+                -32061,
+                -32030,
+                -32041,
+                -32602,
+                -32000,
+                -32601
+              ],
+              "note": "An order refusal is -32061 with its code in data.kind. Do not recover a cause from the message. An expiry or lapse observed while deciding an input may be recorded even when the requested input is refused."
+            }
+          ],
+          "mob_scope": "one_mob"
+        },
+        "meta/workgraph/orders/list": {
+          "request": {
+            "optional_fields": [
+              "namespace",
+              "mine",
+              "acceptor",
+              "offerer",
+              "item_id",
+              "parent_item_id",
+              "exchange",
+              "counterpart_order",
+              "states",
+              "limit",
+              "cursor",
+              "all"
+            ],
+            "note": "List the caller's orders in the selected mob. mine selects offerer or acceptor. An exchange-only filter can read a reduced page for a pair the caller may follow. A cursor continues a previous visible page. realm_id is not accepted. all: true lists every order of the mob, each as orders/get reads it, to a caller the gateway names the feature work_orders.all.v1 to (an operator of the host); any other caller is refused -32030 runtime.admin at every page. all does not go with exchange (-32602), and with mine the list is the caller's own part."
+          },
+          "success": {
+            "required_fields": [
+              "orders",
+              "next_cursor"
+            ],
+            "note": "next_cursor is null at the end. On a followed pair, not_yet_carried may separately name sending halves on this page whose offers have not been carried."
+          },
+          "errors": [
+            {
+              "codes": [
+                -32061,
+                -32030,
+                -32041,
+                -32602,
+                -32000,
+                -32601
+              ],
+              "note": "An order refusal is -32061 with its code in data.kind. Do not recover a cause from the message. An expiry or lapse observed while deciding an input may be recorded even when the requested input is refused."
+            }
+          ],
+          "mob_scope": "one_mob"
+        },
+        "meta/workgraph/orders/pending": {
+          "request": {
+            "optional_fields": [
+              "role",
+              "namespace",
+              "item_id",
+              "parent_item_id",
+              "exchange",
+              "limit",
+              "cursor"
+            ],
+            "note": "List outstanding offers for the caller's role: offerer by default, acceptor for offers awaiting the caller's answer. This is a party read, not a list of all offers in the mob."
+          },
+          "success": {
+            "required_fields": [
+              "orders",
+              "next_cursor"
+            ]
+          },
+          "errors": [
+            {
+              "codes": [
+                -32061,
+                -32030,
+                -32041,
+                -32602,
+                -32000,
+                -32601
+              ],
+              "note": "An order refusal is -32061 with its code in data.kind. Do not recover a cause from the message. An expiry or lapse observed while deciding an input may be recorded even when the requested input is refused."
+            }
+          ],
+          "mob_scope": "one_mob"
+        },
+        "meta/workgraph/orders/offer": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/read_only",
+            "#/surfaces/rpc/policy_errors/access_denied"
+          ],
+          "request": {
+            "required_fields": [
+              "operation_key",
+              "kind",
+              "acceptor",
+              "subject"
+            ],
+            "optional_fields": [
+              "namespace",
+              "parent",
+              "terms",
+              "supersedes",
+              "protocol"
+            ],
+            "note": "Offer work as the bound caller. The bundled Work orders panel sends no offer; a client of this door names a member as {kind: member, member}, and this door accepts local designations only. subject names proposed work or a specific held item and revision. An authority_not_live refusal gives no reason about the intended acceptor. The operation key identifies this request; retrying the same act uses the same key. The server binds the caller, not a field in the request."
+          },
+          "success": {
+            "required_fields": [
+              "outcome"
+            ],
+            "note": "outcome distinguishes committed, replayed and conflict. A replay returns the earlier receipt; it does not perform the act again."
+          },
+          "errors": [
+            {
+              "codes": [
+                -32061,
+                -32030,
+                -32041,
+                -32602,
+                -32000,
+                -32601
+              ],
+              "note": "An order refusal is -32061 with its code in data.kind. Do not recover a cause from the message. An expiry or lapse observed while deciding an input may be recorded even when the requested input is refused."
+            }
+          ],
+          "mob_scope": "one_mob"
+        },
+        "meta/workgraph/orders/withdraw": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/read_only",
+            "#/surfaces/rpc/policy_errors/access_denied"
+          ],
+          "request": {
+            "required_fields": [
+              "operation_key",
+              "order_id",
+              "expected_version"
+            ],
+            "optional_fields": [
+              "reason"
+            ],
+            "note": "The offerer withdraws a local offer. For an offer to the other side of an exchange this requests that it be taken back; it does not report that the other side has ended the offer. The operation key identifies this request; retrying the same act uses the same key. The server binds the caller, not a field in the request."
+          },
+          "success": {
+            "required_fields": [
+              "outcome"
+            ],
+            "note": "outcome distinguishes committed, replayed and conflict. A replay returns the earlier receipt; it does not perform the act again."
+          },
+          "errors": [
+            {
+              "codes": [
+                -32061,
+                -32030,
+                -32041,
+                -32602,
+                -32000,
+                -32601
+              ],
+              "note": "An order refusal is -32061 with its code in data.kind. Do not recover a cause from the message. An expiry or lapse observed while deciding an input may be recorded even when the requested input is refused."
+            }
+          ],
+          "mob_scope": "one_mob"
+        },
+        "meta/workgraph/orders/accept": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/read_only",
+            "#/surfaces/rpc/policy_errors/access_denied"
+          ],
+          "request": {
+            "required_fields": [
+              "operation_key",
+              "order_id",
+              "expected_version"
+            ],
+            "note": "The intended acceptor accepts an outstanding offer at the version read. The operation key identifies this request; retrying the same act uses the same key. The server binds the caller, not a field in the request."
+          },
+          "success": {
+            "required_fields": [
+              "outcome"
+            ],
+            "note": "outcome distinguishes committed, replayed and conflict. A replay returns the earlier receipt; it does not perform the act again."
+          },
+          "errors": [
+            {
+              "codes": [
+                -32061,
+                -32030,
+                -32041,
+                -32602,
+                -32000,
+                -32601
+              ],
+              "note": "An order refusal is -32061 with its code in data.kind. Do not recover a cause from the message. An expiry or lapse observed while deciding an input may be recorded even when the requested input is refused."
+            }
+          ],
+          "mob_scope": "one_mob"
+        },
+        "meta/workgraph/orders/decline": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/read_only",
+            "#/surfaces/rpc/policy_errors/access_denied"
+          ],
+          "request": {
+            "required_fields": [
+              "operation_key",
+              "order_id",
+              "expected_version",
+              "reason"
+            ],
+            "note": "The intended acceptor declines at the version read, with a reason ({code?, note?}). The operation key identifies this request; retrying the same act uses the same key. The server binds the caller, not a field in the request."
+          },
+          "success": {
+            "required_fields": [
+              "outcome"
+            ],
+            "note": "outcome distinguishes committed, replayed and conflict. A replay returns the earlier receipt; it does not perform the act again."
+          },
+          "errors": [
+            {
+              "codes": [
+                -32061,
+                -32030,
+                -32041,
+                -32602,
+                -32000,
+                -32601
+              ],
+              "note": "An order refusal is -32061 with its code in data.kind. Do not recover a cause from the message. An expiry or lapse observed while deciding an input may be recorded even when the requested input is refused."
+            }
+          ],
+          "mob_scope": "one_mob"
+        },
+        "meta/workgraph/orders/close": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/read_only",
+            "#/surfaces/rpc/policy_errors/access_denied"
+          ],
+          "request": {
+            "required_fields": [
+              "operation_key",
+              "order_id",
+              "expected_version",
+              "outcome"
+            ],
+            "optional_fields": [
+              "evidence",
+              "reason",
+              "result"
+            ],
+            "note": "The holder closes an accepted order as completed, failed or cancelled. A completed close requires evidence on the item and may include result, the holder's text for the other party. That text does not replace evidence. An unsuccessful close takes no result. The operation key identifies this request; retrying the same act uses the same key. The server binds the caller, not a field in the request."
+          },
+          "success": {
+            "required_fields": [
+              "outcome"
+            ],
+            "note": "outcome distinguishes committed, replayed and conflict. A replay returns the earlier receipt; it does not perform the act again."
+          },
+          "errors": [
+            {
+              "codes": [
+                -32061,
+                -32030,
+                -32041,
+                -32602,
+                -32000,
+                -32601
+              ],
+              "note": "An order refusal is -32061 with its code in data.kind. Do not recover a cause from the message. An expiry or lapse observed while deciding an input may be recorded even when the requested input is refused."
+            }
+          ],
+          "mob_scope": "one_mob"
+        },
+        "meta/workgraph/orders/sever": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/read_only",
+            "#/surfaces/rpc/policy_errors/access_denied"
+          ],
+          "request": {
+            "required_fields": [
+              "operation_key",
+              "order_id",
+              "expected_version"
+            ],
+            "optional_fields": [
+              "reason"
+            ],
+            "note": "The offerer or an authorized operator asks the host about the current holder. The decision may record lapse or sever; a refusal by itself does not establish whether the holder is present, absent or still holds the item. The operation key identifies this request; retrying the same act uses the same key. The server binds the caller, not a field in the request."
+          },
+          "success": {
+            "required_fields": [
+              "outcome"
+            ],
+            "note": "outcome distinguishes committed, replayed and conflict. A replay returns the earlier receipt; it does not perform the act again."
+          },
+          "errors": [
+            {
+              "codes": [
+                -32061,
+                -32030,
+                -32041,
+                -32602,
+                -32000,
+                -32601
+              ],
+              "note": "An order refusal is -32061 with its code in data.kind. Do not recover a cause from the message. An expiry or lapse observed while deciding an input may be recorded even when the requested input is refused."
+            }
+          ],
+          "mob_scope": "one_mob"
         },
         "meta/topology/query": {
           "success": {
@@ -3780,6 +4266,41 @@
             }
           ],
           "mob_scope": "one_mob"
+        },
+        "meta/identity/tools": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/access_denied"
+          ],
+          "request": {
+            "optional_fields": [
+              "name",
+              "profile"
+            ],
+            "note": "The tool units of the agent name, or of a profile alone (what a new agent of it would get); with both, the agent as it would stand on profile. One of the two is required. Gated on agent.view of the agent."
+          },
+          "success": {
+            "required_fields": [
+              "profile",
+              "can_change",
+              "access_configured",
+              "removal",
+              "units"
+            ],
+            "note": "units [{kind, id, preset, override?, resolved {state, lock?}, active? {state, source, as_of_ms?}, usable? {state, reason?}, switchable {enable, disable, reason?}, grants?, tools?, entries}]: one per tool family, with what the profile gives (preset), what the agent's record stores (override: inherit, enable or disable), what its next build mounts (resolved), what it has mounted now and where that was read (active: live, recorded or none) and whether it can be called now (usable). A read of a profile alone carries no override, active or usable. entries [{name, title, description?, profile, stored, add {allowed, reason?}, hand_back {allowed, reason?}}]: the family's tools one by one, with whether the profile gives the tool (profile: on or off), whether the agent's record adds it (stored: add or none), and whether the caller may add it and hand it back, each with a reason token beside a false where the gateway names one. hand_back is allowed for every entry of a caller the launch and the surface do not refuse, also for a tool that is not added. access_configured says whether the host's access settings list an administrator: where they list none, nobody can add or hand back there. removal is not_supported: a tool the profile gives cannot be removed for one agent. spec_digest and spec_revision are the agent's row, the digest an update of the agent names; absent on a read of a profile alone. can_change says whether a change of these tools by the caller would be judged on its content; change_refusal {kind, feature?, change?} beside a false names the refusal such a change would get. A stored choice reaches the agent at its next build: it revokes no grant and stops no call in flight."
+          },
+          "errors": [
+            {
+              "codes": [
+                -32058,
+                -32601
+              ],
+              "note": "-32058 is the family's one refusal: message is the refusal's sentence, and data carries kind (a closed vocabulary), field (a path into the request, when the refusal concerns one field), retryable, detail, and the kind's own members. Params that are not what the method takes are that error too, kind invalid_request. The reads are served on every launch that has agents of its own, with or without an identity policy; a change, and a plan, on a launch without an enabled identity policy is refused kind change_denied. -32601 only on a launch without agents of its own, or once its mob stopped."
+            }
+          ],
+          "mob_scope": "one_mob",
+          "member_params": [
+            "name"
+          ]
         },
         "meta/identity/adopt": {
           "policy_error_refs": [

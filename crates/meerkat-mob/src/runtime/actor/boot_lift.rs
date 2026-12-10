@@ -65,6 +65,19 @@
 //! meanwhile reads its durable session in its own wake. A start of a
 //! running mob plans before the actor exists and restores its boot set at
 //! the same bound (`restore_resumed_members`).
+//!
+//! A seat whose session is unborn is reached last: the plan applies nothing
+//! to it while a member with a born session is still queued, being prepared
+//! or open. Its first build creates its session at once, and so could take a
+//! place (a comms key, an address) that a member holds by its record before
+//! that member is restored, so the members with a born session are restored
+//! first, whichever path realizes them. Until then the seat is a member the
+//! plan has not reached: Dormant, with no wake attempt, and a delivery wakes
+//! it at once through a wake of its own. Nothing else is held back: a seat
+//! does not wait for a seat, and a plan without an unborn seat is dispatched
+//! as it always was. A start of a running mob orders its boot set the same
+//! way: its members with a born session are restored and applied before the
+//! restore of a seat starts (`unborn_seats_after_born_members`).
 
 use super::*;
 
@@ -185,6 +198,9 @@ pub(in crate::runtime) enum ExplicitResumeBootMemberUnprepared {
     HostRetry(String),
     /// The host refused to prepare the member's build.
     HostRefused(String),
+    /// The host did not answer the member's build preparation within the
+    /// mob's wake bound: the call was dropped, with nothing built.
+    HostUnanswered(String),
 }
 
 /// Whether the lift realizes `identity`'s planned attempt through the
@@ -199,6 +215,32 @@ fn lift_rebuilds_member(
 ) -> bool {
     !state.member_seat_session_unborn.contains(identity)
         && state.member_peer_endpoints.contains_key(identity)
+}
+
+/// Whether a member with a born session is still in the lift's plan: queued,
+/// or open (a wake of the plan's own, the members being prepared for the
+/// explicit-resume work path among them, or one the plan watches).
+fn lift_plan_holds_born_member(
+    dispatch: &ExplicitResumeBootDispatch,
+    state: &mob_dsl::MobMachineState,
+) -> bool {
+    let born =
+        |identity: &mob_dsl::AgentIdentity| !state.member_seat_session_unborn.contains(identity);
+    dispatch.queue.iter().any(born) || dispatch.open.keys().any(born)
+}
+
+/// Whether the lift holds `identity` back in this dispatch: it is a seat
+/// whose session is unborn, and a member with a born session is still in the
+/// plan (see the module documentation). Such a member is not only one the
+/// lift rebuilds: a born member with no durable endpoint is realized by the
+/// actor's wake path and is waited for too.
+fn lift_holds_unborn_seat(
+    dispatch: &ExplicitResumeBootDispatch,
+    state: &mob_dsl::MobMachineState,
+    identity: &mob_dsl::AgentIdentity,
+) -> bool {
+    state.member_seat_session_unborn.contains(identity)
+        && lift_plan_holds_born_member(dispatch, state)
 }
 
 impl MobActor {
@@ -337,59 +379,87 @@ impl MobActor {
         let mut planned = Vec::new();
         let mut rebuilt = Vec::new();
         let mut watching = Vec::new();
-        while dispatch.open.len() < dispatch.bound {
-            let Some(identity) = dispatch.queue.pop_front() else {
-                break;
-            };
-            let state = self.dsl_authority.state();
-            if !super::super::boot_plan::member_is_dormant(state, &identity) {
-                // A delivery woke the member first. While that wake runs the
-                // plan applies nothing to it, and watches it instead; a member
-                // Live or Broken is left as it is.
-                let waking = matches!(
-                    super::super::boot_plan::member_materialization_phase(state, &identity),
-                    Some(mob_dsl::MemberMaterializationPhase::Waking)
+        loop {
+            // The unborn seats this pass held back, in the queue's order.
+            let mut held = Vec::new();
+            while dispatch.open.len() < dispatch.bound {
+                let Some(identity) = dispatch.queue.pop_front() else {
+                    break;
+                };
+                let state = self.dsl_authority.state();
+                if !super::super::boot_plan::member_is_dormant(state, &identity) {
+                    // A delivery woke the member first. While that wake runs
+                    // the plan applies nothing to it, and watches it instead;
+                    // a member Live or Broken is left as it is.
+                    let waking = matches!(
+                        super::super::boot_plan::member_materialization_phase(state, &identity),
+                        Some(mob_dsl::MemberMaterializationPhase::Waking)
+                    );
+                    if waking
+                        && let Some(attempt) = state.member_wake_attempts.get(&identity).copied()
+                    {
+                        dispatch.open.insert(identity.clone(), attempt);
+                        dispatch.watched.insert(identity.clone());
+                        watching.push((identity, attempt));
+                    }
+                    continue;
+                }
+                if lift_holds_unborn_seat(&dispatch, state, &identity) {
+                    // Nothing is applied to it: it holds no wake attempt, and
+                    // it goes back to its place in the queue below.
+                    held.push(identity);
+                    continue;
+                }
+                let input = super::super::boot_plan::boot_materialization_input(
+                    &identity,
+                    &dispatch.obligations,
+                    &self.member_residency.host_required,
+                    &dispatch.notified,
                 );
-                if waking && let Some(attempt) = state.member_wake_attempts.get(&identity).copied()
-                {
-                    dispatch.open.insert(identity.clone(), attempt);
-                    dispatch.watched.insert(identity.clone());
-                    watching.push((identity, attempt));
-                }
-                continue;
-            }
-            let input = super::super::boot_plan::boot_materialization_input(
-                &identity,
-                &dispatch.obligations,
-                &self.member_residency.host_required,
-                &dispatch.notified,
-            );
-            let transition = self.apply_dsl_input_collect_transition(
-                input,
-                "explicit_resume_plan_boot_materialization",
-            )?;
-            for effect in transition.effects() {
-                match effect {
-                    mob_dsl::MobMachineEffect::MaterializeMember {
-                        agent_identity,
-                        attempt,
-                        ..
-                    } => {
-                        dispatch.open.insert(agent_identity.clone(), *attempt);
-                        if lift_rebuilds_member(self.dsl_authority.state(), agent_identity) {
-                            dispatch.preparing.insert(agent_identity.clone());
-                            rebuilt.push((agent_identity.clone(), *attempt));
-                        } else {
-                            planned.push((agent_identity.clone(), *attempt));
+                let transition = self.apply_dsl_input_collect_transition(
+                    input,
+                    "explicit_resume_plan_boot_materialization",
+                )?;
+                for effect in transition.effects() {
+                    match effect {
+                        mob_dsl::MobMachineEffect::MaterializeMember {
+                            agent_identity,
+                            attempt,
+                            ..
+                        } => {
+                            dispatch.open.insert(agent_identity.clone(), *attempt);
+                            if lift_rebuilds_member(self.dsl_authority.state(), agent_identity) {
+                                dispatch.preparing.insert(agent_identity.clone());
+                                rebuilt.push((agent_identity.clone(), *attempt));
+                            } else {
+                                planned.push((agent_identity.clone(), *attempt));
+                            }
                         }
+                        mob_dsl::MobMachineEffect::VerifyMember { agent_identity } => {
+                            dispatch
+                                .verify
+                                .insert(AgentIdentity::from(agent_identity.0.as_str()));
+                        }
+                        _ => {}
                     }
-                    mob_dsl::MobMachineEffect::VerifyMember { agent_identity } => {
-                        dispatch
-                            .verify
-                            .insert(AgentIdentity::from(agent_identity.0.as_str()));
-                    }
-                    _ => {}
                 }
+            }
+            if held.is_empty() {
+                break;
+            }
+            for identity in held.into_iter().rev() {
+                dispatch.queue.push_front(identity);
+            }
+            // The held seats wait for a later dispatch while a member with a
+            // born session is still in the plan: the close of its wake
+            // dispatches again. When none is left (the pass skipped, or only
+            // verified, the born members it reached) nothing would dispatch
+            // again, so the seats are reached now, in one more pass, which
+            // holds nothing.
+            if dispatch.open.len() >= dispatch.bound
+                || lift_plan_holds_born_member(&dispatch, self.dsl_authority.state())
+            {
+                break;
             }
         }
         if !rebuilt.is_empty() {
@@ -643,10 +713,11 @@ impl MobActor {
         let mut first_error = None;
         for mut member in members {
             if member.authorized {
+                let dsl_identity = mob_dsl::AgentIdentity::from_domain(&member.agent_identity);
                 match self.apply_dsl_input_collect_effects(
                     mob_dsl::MobMachineInput::AuthorizeExplicitResumeMember {
                         attempt: member.resume_attempt.clone(),
-                        agent_identity: mob_dsl::AgentIdentity::from_domain(&member.agent_identity),
+                        agent_identity: dsl_identity.clone(),
                         binding: member.binding.clone(),
                     },
                     "join_explicit_resume_boot_member",
@@ -655,19 +726,20 @@ impl MobActor {
                         first_error.get_or_insert(error);
                         member.authorized = false;
                     }
-                    // A member whose host preparation is owed is never
-                    // joined: the resume does not wait for it.
-                    Ok(effects)
-                        if effects.iter().any(|effect| {
-                            matches!(
-                                effect,
-                                mob_dsl::MobMachineEffect::ExplicitResumeMemberHeld { .. }
-                            )
-                        }) =>
-                    {
-                        member.authorized = false;
+                    // A member whose host preparation is owed, or whose
+                    // operation owner ended, is never joined: the resume
+                    // does not wait for it.
+                    Ok(effects) => {
+                        if let Some(answer) =
+                            Self::explicit_resume_member_not_reserved(&effects, &dsl_identity)
+                        {
+                            self.note_explicit_resume_member_not_reserved(
+                                &member.agent_identity,
+                                answer,
+                            );
+                            member.authorized = false;
+                        }
                     }
-                    Ok(_) => {}
                 }
             }
             self.watch_explicit_resume_boot_member_wake(member);
@@ -701,7 +773,7 @@ impl MobActor {
             &self.definition.id,
             &member.agent_identity,
         );
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("explicit_resume_boot_member_wake_watch", async move {
             let failure = match outcome_rx.await {
                 Ok(Ok(_)) => None,
                 Ok(Err(failure)) => Some(failure.into_mob_error(&member.agent_identity)),
@@ -960,6 +1032,9 @@ impl MobActor {
         #[cfg(not(feature = "runtime-adapter"))]
         let preparer: Option<Arc<dyn super::super::MemberBuildPreparer>> = None;
         let read_handle = self.member_wakes.host_read_handle.clone();
+        // How long the host's answer is awaited: the mob's wake bound, which
+        // ends the member's plan attempt too.
+        let host_build_preparation_bound = self.member_residency.wake_timeout;
         let provisioner = Arc::clone(&self.provisioner);
         let admission = admission.clone();
         let progress = progress.clone();
@@ -969,7 +1044,7 @@ impl MobActor {
         for member in unprepared {
             let resume_attempt = resume_attempt.clone();
             let command_tx = command_tx.clone();
-            self.actor_io_tasks.spawn(async move {
+            self.spawn_work("explicit_resume_boot_member_prepared", async move {
                 let _ = command_tx
                     .send(RoutedMobCommand::internal(
                         MobCommand::ResumeLifecycleBootMembersPrepared {
@@ -1065,6 +1140,7 @@ impl MobActor {
                                     provisioner.as_ref(),
                                     read_handle,
                                     wired_peers,
+                                    host_build_preparation_bound,
                                     rebuild,
                                 )
                                 .await
@@ -1083,7 +1159,7 @@ impl MobActor {
                 .collect::<Vec<_>>();
             let resume_attempt = resume_attempt.clone();
             let command_tx = command_tx.clone();
-            self.actor_io_tasks.spawn(async move {
+            self.spawn_work("explicit_resume_boot_members_rebuild", async move {
                 let prepared = futures::future::join_all(rebuilds).await;
                 let _ = command_tx
                     .send(RoutedMobCommand::internal(
@@ -1176,6 +1252,20 @@ impl MobActor {
                         &identity, attempt, &reason,
                     );
                 }
+                // The wake bound, which is as long and started first, has
+                // normally closed the attempt before this arrives (it is
+                // then dropped above). An attempt still open ends for a
+                // retry, as one whose store could not serve the member now:
+                // the host asked for no retry of its own, so none is
+                // recorded.
+                Err(ExplicitResumeBootMemberUnprepared::HostUnanswered(reason)) => {
+                    self.end_explicit_resume_boot_member_retryable(
+                        &identity,
+                        attempt,
+                        "RestoreUnavailable",
+                        &reason,
+                    );
+                }
                 Err(ExplicitResumeBootMemberUnprepared::HostRefused(reason)) => {
                     let reason =
                         format!("the host refused to prepare the member's build: {reason}");
@@ -1216,21 +1306,31 @@ impl MobActor {
                         .as_ref()
                         .map(|dispatch| dispatch.progress.clone())
                 });
-            let mut failed: BTreeMap<AgentIdentity, MobError> = match progress {
-                Some(progress) => self
-                    .rebuild_explicit_resume_member_sessions(rebuild, &progress)
-                    .await
-                    .into_iter()
-                    .collect(),
-                None => reserving
-                    .iter()
-                    .map(|(identity, _, _)| {
-                        (
-                            identity.clone(),
-                            MobError::Internal("the lift lost its explicit resume".to_string()),
-                        )
-                    })
-                    .collect(),
+            let (mut failed, not_reserved): (
+                BTreeMap<AgentIdentity, MobError>,
+                BTreeMap<AgentIdentity, super::member_wake::ExplicitResumeMemberNotReserved>,
+            ) = match progress {
+                Some(progress) => {
+                    let undone = self
+                        .rebuild_explicit_resume_member_sessions(rebuild, &progress)
+                        .await;
+                    (
+                        undone.failed.into_iter().collect(),
+                        undone.not_reserved.into_iter().collect(),
+                    )
+                }
+                None => (
+                    reserving
+                        .iter()
+                        .map(|(identity, _, _)| {
+                            (
+                                identity.clone(),
+                                MobError::Internal("the lift lost its explicit resume".to_string()),
+                            )
+                        })
+                        .collect(),
+                    BTreeMap::new(),
+                ),
             };
             // A member the explicit resume did not reserve still holds its
             // plan attempt, which nothing would realize, and a run-start hold
@@ -1263,6 +1363,24 @@ impl MobActor {
                         },
                     );
                     served.push((mob_dsl::AgentIdentity::from_domain(&identity), attempt));
+                    continue;
+                }
+                // A member the member authorization answered as one whose
+                // operation owner ended is not rebuilt until its host
+                // releases it: the lift closes the attempt its own plan
+                // opened, so the member is Dormant again and stays marked.
+                // It is no restore failure, and nothing of it is in the
+                // resume's answer.
+                if error.is_none()
+                    && not_reserved.get(&identity)
+                        == Some(&super::member_wake::ExplicitResumeMemberNotReserved::OperationOwnerEnded)
+                {
+                    self.abandon_explicit_resume_boot_member(
+                        &identity,
+                        attempt,
+                        "the member's operation owner ended and its host has not released it"
+                            .to_string(),
+                    );
                     continue;
                 }
                 let error = error.unwrap_or_else(|| {
@@ -1430,6 +1548,49 @@ impl MobActor {
         }
     }
 
+    /// End a planned member's open attempt retryable for `cause`, a cause
+    /// that clears on its own (work in flight on its session, a store that
+    /// cannot serve it now, a host that did not answer its build preparation
+    /// in time): the member is Dormant with its boot obligation owed and its
+    /// retry armed. That is the member's own outcome.
+    ///
+    /// The member is not recorded broken for such a cause, so the line
+    /// written here is where its host reads it: a warning each time, with
+    /// the member, the cause's name (`cause_name`, as a wake and a start
+    /// write it) and the error's text.
+    fn end_explicit_resume_boot_member_retryable(
+        &mut self,
+        identity: &AgentIdentity,
+        attempt: u64,
+        cause_name: &'static str,
+        cause: &dyn std::fmt::Display,
+    ) {
+        match self.apply_dsl_signal_collect_transition(
+            mob_dsl::MobMachineSignal::ResolveMemberRevivalRetryable {
+                agent_identity: mob_dsl::AgentIdentity::from_domain(identity),
+                attempt,
+                kind: mob_dsl::MemberWakeRetryableKind::ResumeGateUnavailable,
+            },
+            "resolve_retryable_explicit_resume_boot_member",
+        ) {
+            Ok(_) => {
+                tracing::warn!(
+                    mob_id = %self.definition.id,
+                    agent_identity = %identity,
+                    cause = cause_name,
+                    error = %cause,
+                    "a planned member's rebuild could not finish now (work in flight, an \
+                     unavailable store or its host): its owed retry is armed and the member \
+                     stays dormant, not broken"
+                );
+                self.schedule_owed_member_wake_retry(identity);
+            }
+            Err(refused) => {
+                self.abandon_explicit_resume_boot_member(identity, attempt, refused.to_string());
+            }
+        }
+    }
+
     /// End a planned member's open attempt that the lift could not rebuild
     /// (its restore failed before its provision), as a wake ends one:
     /// retryable for a cause that clears on its own
@@ -1445,31 +1606,12 @@ impl MobActor {
         error: MobError,
     ) {
         if crate::runtime::builder::restore_error_is_retryable(&error) {
-            match self.apply_dsl_signal_collect_transition(
-                mob_dsl::MobMachineSignal::ResolveMemberRevivalRetryable {
-                    agent_identity: mob_dsl::AgentIdentity::from_domain(identity),
-                    attempt,
-                    kind: mob_dsl::MemberWakeRetryableKind::ResumeGateUnavailable,
-                },
-                "resolve_retryable_explicit_resume_boot_member",
-            ) {
-                Ok(_) => {
-                    tracing::info!(
-                        mob_id = %self.definition.id,
-                        agent_identity = %identity,
-                        %error,
-                        "a planned member's rebuild waits on work in flight or an unavailable store; its owed retry is armed"
-                    );
-                    self.schedule_owed_member_wake_retry(identity);
-                }
-                Err(refused) => {
-                    self.abandon_explicit_resume_boot_member(
-                        identity,
-                        attempt,
-                        refused.to_string(),
-                    );
-                }
-            }
+            self.end_explicit_resume_boot_member_retryable(
+                identity,
+                attempt,
+                crate::runtime::builder::retryable_restore_cause_name(&error),
+                &error,
+            );
             return;
         }
         let registration_refusal = match &error {
@@ -1581,12 +1723,16 @@ impl MobActor {
 /// Ask the host's build preparer about a planned member's rebuild before its
 /// provision: proceed (a requested hold is staged on the member's next
 /// registration first, and the rebuild records it), or the host's retry or
-/// refusal.
+/// refusal. The host's answer is awaited for `bound`, the mob's wake bound,
+/// and no longer: a call it has not answered by then is dropped with nothing
+/// built, so the task that prepares the rebuild ends and no longer counts as
+/// work of the mob.
 async fn prepare_explicit_resume_member_build(
     preparer: &dyn super::super::MemberBuildPreparer,
     provisioner: &dyn MobProvisioner,
     handle: crate::runtime::MobReadHandle,
     wired_peers: BTreeSet<AgentIdentity>,
+    bound: std::time::Duration,
     mut rebuild: ExplicitResumeMemberRebuild,
 ) -> Result<ExplicitResumeMemberRebuild, ExplicitResumeBootMemberUnprepared> {
     let request = super::super::member_build_preparer::MemberBuildPreparation {
@@ -1595,7 +1741,18 @@ async fn prepare_explicit_resume_member_build(
         handle,
         wired_peers,
     };
-    match preparer.prepare_member_build(request).await {
+    let Ok(answer) =
+        crate::tokio::time::timeout(bound, preparer.prepare_member_build(request)).await
+    else {
+        return Err(ExplicitResumeBootMemberUnprepared::HostUnanswered(
+            super::super::member_build_preparer::host_unanswered_reason(
+                &rebuild.entry.agent_identity,
+                "the preparation of its build",
+                bound,
+            ),
+        ));
+    };
+    match answer {
         Ok(super::super::MemberBuildPrepared::Prepared) => Ok(rebuild),
         Ok(super::super::MemberBuildPrepared::HoldUntilReleased) => {
             provisioner

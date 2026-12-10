@@ -4,12 +4,15 @@ description: "Use Node service operations, native application composition and a 
 icon: "js"
 ---
 
-`@rkat/toolkit` version `0.9.16` is an ESM package supporting Node 22.12.0 or newer. The service libraries run without Meerkat, Meta or a model. The browser UI has a separate entrypoint.
+`@rkat/toolkit` is an ESM package. Its 0.9.16 release supports Node 22.12.0 or newer. The service libraries run without Meerkat, Meta or a model. The browser UI has a separate entrypoint.
 
 ## Install
 
+Choose a published tag in [Connect releases](https://github.com/lukacf/meerkat/releases?q=connect-v) and set `CONNECT_VERSION` to its numeric version. Install the package listed on that release:
+
 ```sh
-npm install https://github.com/lukacf/meerkat/releases/download/connect-v0.9.16/rkat-toolkit-0.9.16.tgz
+: "${CONNECT_VERSION:?Set CONNECT_VERSION from the published Connect tag}"
+npm install "https://github.com/lukacf/meerkat/releases/download/connect-v${CONNECT_VERSION}/rkat-toolkit-${CONNECT_VERSION}.tgz"
 ```
 
 ## Build from source

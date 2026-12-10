@@ -251,22 +251,28 @@ export interface ReasoningRoute {
 
 /**
  * A refused `reasoning_effort` level: what was requested, for which model
- * and route, and why. Raised before any provider request is sent.
+ * and route, and why. Raised before any inference request is sent. (Before a
+ * run is refused for a level source that cannot be read, the session's
+ * client may bring that source up to date, which can ask the account's own
+ * endpoints: [`crate::AgentLlmClient::refresh_reasoning_effort_source`].)
  *
  * `route`, `supported` and `facts` are always serialized, as `null` when
  * absent (`facts` is absent exactly when `supported` is). The two
- * `conflicting_*` fields are serialized only when present. The `Display`
- * text is for people and is not a contract; read the fields.
+ * `conflicting_*` fields and the optional `cause` and `not_before` diagnostics
+ * are serialized only when present. The `Display` text is for people and is
+ * not a contract; read the fields.
  *
  * Non-exhaustive: a later release can add a field, so code outside this
  * crate reads the fields and does not build the value with a struct
  * literal (a value is read from its wire form).
  */
 export type ReasoningEffortRefusal = {
+  cause?: string | null;
   conflicting_level?: EffortLevel | null;
   conflicting_param?: string | null;
   facts: ReasoningFactsSource | null;
   model: string;
+  not_before?: string | null;
   provider: Provider;
   reason: ReasoningEffortRefusalReason;
   requested: EffortLevel;

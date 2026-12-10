@@ -10,8 +10,9 @@
  *
  * Writes: `create` (1 to 256 agents, all or nothing), `update`, `archive`,
  * `unarchive`, `remove`, `adopt`, `settlePreparation`, `withdraw` and
- * `changesHold`. Reads: `list`, `get`, `operation`, `directory` and `plan`. A
- * read never wakes an agent.
+ * `changesHold`. Reads: `list`, `get`, `operation`, `directory`, `plan`,
+ * `tools` and `launchPreview` (what the next start of the mob would do with
+ * each agent, {@link LaunchPreview}). A read never wakes an agent.
  *
  * Requests are spelled once, here, as every surface writes them: a create
  * names `agents: [{name, profile, ...}]` ({@link AgentSpec}), a change of
@@ -35,16 +36,20 @@
  *
  * Vocabulary: refusal kinds (`IDENTITY_REFUSAL_KINDS`), the outcome tokens
  * ({@link IDENTITY_OUTCOMES}), an instruction outcome's kinds and reasons
- * ({@link INSTRUCTION_OUTCOME_KINDS}, {@link INSTRUCTION_NEXT_SESSION_REASONS})
- * and a seat ({@link AGENT_SEATS}) are closed: a new value is a breaking
- * change, and each list is checked against the gateway's own. A gateway
- * newer than this SDK may still send one this SDK does not list: it reaches
- * you as its token, never as a throw. Advisory values (an agent's
- * `readiness`, a change's `state`, a provenance's `entered` and consent, a
- * directory verdict, a plan's `outcome` and `change`, an agent's
- * `addressability` and `runtimeModeOverride` as read back, the `effect` on an
- * agent's schedules) are open: a value this SDK does not know is kept as the
- * gateway sent it.
+ * ({@link INSTRUCTION_OUTCOME_KINDS}, {@link INSTRUCTION_NEXT_SESSION_REASONS}),
+ * a seat ({@link AGENT_SEATS}) and the reasons a tool may not be added to an
+ * agent or handed back ({@link AGENT_TOOL_REASONS}) are closed: a new value
+ * is a breaking change, and each list is checked against the gateway's
+ * own. So are a launch preview's words and reasons
+ * ({@link LAUNCH_CHANGE_KINDS}, {@link LAUNCH_CHANGE_REASONS},
+ * {@link LAUNCH_SESSION_STATES}, {@link LAUNCH_SESSION_REASONS}). A gateway
+ * newer than this SDK may still send one this SDK does not
+ * list: it reaches you as its token, never as a throw. Advisory values (an
+ * agent's `readiness`, a change's `state`, a provenance's `entered` and
+ * consent, a directory verdict, a plan's `outcome` and `change`, an agent's
+ * `addressability` and `runtimeModeOverride` as read back, the `effect` on
+ * an agent's schedules) are open: a value this SDK does not know is kept as
+ * the gateway sent it.
  */
 // errors.ts imports nothing, so this runtime import adds no cycle.
 import { ContractMismatchError, parseIdentityRefusal, type IdentityRefusal } from "./errors.js";
@@ -80,6 +85,42 @@ export type InstructionNextSessionReason = (typeof INSTRUCTION_NEXT_SESSION_REAS
 /** Whether the agent a create committed is seated, a closed vocabulary. */
 export const AGENT_SEATS = ["seated", "owed"] as const;
 export type AgentSeat = (typeof AGENT_SEATS)[number];
+/**
+ * Why a tool may not be added to an agent, or handed back by it, a closed
+ * vocabulary ({@link AgentToolChoice}). A save of a single tool is refused
+ * in the same words: most of the tokens name the `feature` of its
+ * `unsupported` refusal, and `access_denied` is a refusal's kind.
+ * `no_access_configuration` and `tool_given_by_profile` are said by the read
+ * alone: a save that names a tool the profile gives is not refused, the
+ * name is left out.
+ *
+ * `access_denied` on an entry has three meanings, and the page says which
+ * (`changeRefusal.kind` of the {@link AgentToolsPage}): the caller's surface
+ * refuses it a change of the agent's tools (`access_denied`, or another
+ * kind of the surface's, such as `approval_unavailable`); the host's
+ * identity policy does not give the change (`change_denied`); the agent is
+ * one its host configures (`owner_read_only`).
+ */
+export const AGENT_TOOL_REASONS = [
+  "tool_choices_not_taken_by_this_build",
+  "access_denied",
+  "no_access_configuration",
+  "tool_grant_required",
+  "tool_family_has_no_table",
+  "tool_given_by_profile",
+  "tool_not_offered_by_host",
+  "tool_held_by_a_member",
+  "tool_overrides_of_a_placed_agent",
+  "tool_overrides_by_an_agent",
+] as const;
+/** One reason of the closed {@link AGENT_TOOL_REASONS} vocabulary. */
+export type AgentToolReason = (typeof AGENT_TOOL_REASONS)[number];
+/** Whether `reason` is one of {@link AGENT_TOOL_REASONS}. */
+export function isAgentToolReason(reason: unknown): reason is AgentToolReason {
+  return (
+    typeof reason === "string" && (AGENT_TOOL_REASONS as readonly string[]).includes(reason)
+  );
+}
 /** Who reaches an agent, as a create and an update set it. */
 export type AgentAddressability = "addressable" | "internal_only";
 /** How an agent runs, as a create and an update set it. */
@@ -484,12 +525,15 @@ function parseSchedulesFollowed(data: Record<string, unknown>): SchedulesFollowe
  * what the outcome says.
  *
  * `kind` is one of {@link INSTRUCTION_OUTCOME_KINDS}: `applies_at_next_run`
- * (a run that starts within moments of the change may still use the earlier
- * instructions); `applies_after_compaction` (the agent's model takes new
- * instructions only at the head of what it reads: the change waits for a
- * compaction at the start of a run, which a short conversation may never
- * reach; a reset of the agent brings it into effect and gives the agent's
- * conversation up); `applies_at_next_session` (the change does not reach the
+ * (the answer on every model that takes a system instruction; a run that
+ * starts within moments of the change may still use the earlier
+ * instructions); `applies_after_compaction` (answered by an earlier
+ * gateway only, for an agent whose model takes new instructions only at
+ * the head of what it reads: there the change waits for a compaction at the
+ * start of a run, which a short conversation may never reach, and a reset
+ * of the agent brings it into effect and gives the agent's conversation up;
+ * the gateway now answers `applies_at_next_run` for such an agent);
+ * `applies_at_next_session` (the change does not reach the
  * agent as it runs now and applies when it next starts afresh, for `reason`,
  * one of {@link INSTRUCTION_NEXT_SESSION_REASONS}); `unchanged`.
  *
@@ -927,8 +971,14 @@ export function parseAgentDirectoryPage(raw: unknown): AgentDirectoryPage {
  *
  * `outcome` is what the host's rules give it (advisory; today `allow` and
  * `require_approval`); a change they deny is refused, not planned. `change`
- * is the change class whose rule decided (advisory). `approverId` is who
- * decides, when the outcome names one. `subjectDigest` is the digest of
+ * is the change class whose rule decided (advisory). `toolsOutcome` is on
+ * the plan of a change of a class that also changes or carries an agent's
+ * tools: what the host's rules for a change of tools gave by themselves
+ * (advisory, the vocabulary of `outcome`); `outcome` is then the stricter
+ * of the two. It is absent on a plan with no tools in it and on the plan of
+ * an update of tools alone, whose `change` is `tools` and whose `outcome`
+ * is that answer. `approverId` is who decides, when the outcome names one.
+ * `subjectDigest` is the digest of
  * `rendering`, the text a decider would be shown, whole: it is what a
  * decision would bind. `schedules` is on the plan of an archive, an
  * unarchive and a removal: the schedules the change would take with it
@@ -948,12 +998,14 @@ export interface IdentityChangePlan {
   readonly rendering: string;
   readonly schedules: SchedulesFollowed | null;
   readonly rosterListingSuperseded?: boolean;
+  readonly toolsOutcome?: string;
 }
 
 /** @internal */
 export function parseIdentityChangePlan(raw: unknown): IdentityChangePlan {
   const what = "a change plan";
   const data = object(raw, what);
+  const toolsOutcome = optionalText(data, "tools_outcome");
   return {
     outcome: text(data, "outcome", what),
     change: text(data, "change", what),
@@ -964,6 +1016,7 @@ export function parseIdentityChangePlan(raw: unknown): IdentityChangePlan {
     rendering: text(data, "rendering", what),
     schedules: parseSchedulesFollowed(data),
     rosterListingSuperseded: data.roster_listing_superseded === true,
+    ...(toolsOutcome === null ? {} : { toolsOutcome }),
   };
 }
 
@@ -995,4 +1048,510 @@ export function parseIdentityChangesHold(raw: unknown): IdentityChangesHold {
     throw new ContractMismatchError("a changes hold has no held");
   }
   return { held: data.held };
+}
+
+// -- An agent's tools (`meta/identity/tools`) --------------------------------
+
+/**
+ * Which tools a `tools` read reads: the agent's (`name`), a profile's alone
+ * (`profile`: what a new agent of it would get), or the agent's as it would
+ * stand on a profile (both). At least one is named.
+ */
+export type AgentToolsOptions =
+  | { name: string; profile?: string }
+  | { profile: string; name?: undefined };
+
+/** @internal The params of `meta/identity/tools`. */
+export function toolsReadParams(options: AgentToolsOptions): Record<string, unknown> {
+  const named = (options ?? {}) as { name?: unknown; profile?: unknown };
+  if (named.name === undefined && named.profile === undefined) {
+    throw new TypeError("name the agent, a profile, or both");
+  }
+  const params: Record<string, unknown> = {};
+  if (named.name !== undefined) params.name = named.name;
+  if (named.profile !== undefined) params.profile = named.profile;
+  return params;
+}
+
+/** On, off, or not known: a preset, a resolved state, an active state. */
+export type AgentToolState = "on" | "off" | "not_known";
+
+/**
+ * Whether one tool may be added to an agent, or handed back by it, by the
+ * caller that read the page.
+ *
+ * `reason` says why not, one of {@link AGENT_TOOL_REASONS}. It is `null`
+ * where `allowed` is `true`, and it may be `null` where `allowed` is `false`
+ * too: a tool the agent's record already holds, or whose family the record
+ * enables, is not added again and reads `allowed` `false` with no reason. A
+ * hand-back speaks for the caller's right at the read: it is allowed on
+ * every entry, also one the record holds nothing for, and the reasons a
+ * tool is not added (`tool_given_by_profile`, `tool_family_has_no_table`,
+ * `tool_grant_required`, `tool_not_offered_by_host`) never sit on it. An
+ * entry is no promise that the host offers its tool: whether an agent has a
+ * tool is said by the entry's `profile` and `stored` and by its unit's
+ * states.
+ *
+ * Where the caller may not change the agent's tools at all, both choices of
+ * every entry read that one reason, in place of any other. `access_denied`
+ * is the reason of every such case that has no token of its own: the
+ * caller's surface refuses it, the host's identity policy does not give it
+ * this change, or the agent is one its host configures. Which of them it
+ * is, and so what a person can do about it, is said by the page
+ * (`changeRefusal.kind` of the {@link AgentToolsPage}), not by the entry.
+ * The cases that have a token read it: `no_access_configuration` (the host
+ * lists no administrator), `tool_choices_not_taken_by_this_build` and
+ * `tool_overrides_of_a_placed_agent`.
+ *
+ * A person adds a tool with the right to assign that tool (the action
+ * `agent.tools.assign:<tool name>` of the host's access rules) and
+ * `agent.tool_grants.manage` on the agent; handing a tool back takes
+ * `agent.tool_grants.manage` alone.
+ *
+ * The vocabulary is closed, and a gateway newer than this SDK may still
+ * send a token this SDK does not list: it is kept as its token, and
+ * {@link isAgentToolReason} is false for it. Treat such an entry as not
+ * allowed for a reason you do not know.
+ */
+export interface AgentToolChoice {
+  readonly allowed: boolean;
+  readonly reason: AgentToolReason | (string & {}) | null;
+}
+
+/**
+ * One tool of a family, as the tools read lists it for an agent.
+ *
+ * `name` is the tool's name, what a stored choice names. `title` is what
+ * to show for it (today the tool's name) and `description` says what it
+ * does where the gateway gives one (today it gives none, so it is `null`).
+ * `profile` says whether the agent's profile gives the tool. `stored` is
+ * `add` where the agent's record adds the tool beyond its profile and
+ * `null` where it stores nothing for it: no record takes a tool away. A
+ * tool the profile gives is never stored: an addition that only restates
+ * the profile is left out of the record, and the tool reads
+ * `tool_given_by_profile`. `add` and `handBack` say whether the caller may
+ * add the tool to the agent and hand it back ({@link AgentToolChoice}).
+ */
+export interface AgentToolEntry {
+  readonly name: string;
+  readonly title: string;
+  readonly description: string | null;
+  readonly profile: AgentToolState | (string & {});
+  readonly stored: "add" | (string & {}) | null;
+  readonly add: AgentToolChoice;
+  readonly handBack: AgentToolChoice;
+}
+
+/**
+ * What the agent's next build mounts of one family, and `lock`, what holds
+ * whatever the switch says (`null` when nothing does).
+ */
+export interface AgentToolResolved {
+  readonly state: AgentToolState | (string & {});
+  readonly lock: string | null;
+}
+
+/**
+ * What the agent's member has mounted of one family now, read from `source`
+ * (`live`, its session; `recorded`, its last recorded build, published at
+ * `asOfMs`; `none`).
+ */
+export interface AgentToolActive {
+  readonly state: AgentToolState | (string & {});
+  readonly source: "live" | "recorded" | "none" | (string & {});
+  readonly asOfMs: number | null;
+}
+
+/** Whether one family can be called now, and why not where a reason is known. */
+export interface AgentToolUsable {
+  readonly state: "yes" | "no" | "not_known" | (string & {});
+  readonly reason: string | null;
+}
+
+/**
+ * Which switches a change by the caller may store for one family as a
+ * whole, and why not where one is `false`.
+ *
+ * `enable` is answered for the caller that read the page. A person the
+ * access rules of a Console give the agent's tools adds single tools alone,
+ * and reads `enable` `false` with the reason `access_denied` on every unit
+ * whose enable the family offers; a unit whose enable was refused already
+ * keeps its own reason. Every other caller reads what the family offers,
+ * and whether that caller may change the agent's tools at all is the page's
+ * `canChange`. `disable` is `false` for every caller: no record takes a
+ * family away.
+ */
+export interface AgentToolSwitchable {
+  readonly enable: boolean;
+  readonly disable: boolean;
+  readonly reason: string | null;
+}
+
+/**
+ * One unit of an agent's tools: a tool family (`kind` `family`, `id` its
+ * name).
+ *
+ * `preset` is the profile's switch for the family. Four states are kept
+ * apart, four facts with four sources: `override` (what the agent's record
+ * stores for the family: `inherit`, `enable`, `disable`; `null` on a read of
+ * a profile alone), `resolved` (what the next build mounts), `active` (what
+ * the member has mounted now) and `usable` (whether it can be called now),
+ * the last two `null` on a read of a profile alone. A family is on for an
+ * agent only where `active.state` is `on` from a `live` source and
+ * `usable.state` is `yes`. `grants` are the grants the family comes with
+ * when it is mounted and `tools` the family's tools the member has mounted;
+ * each is empty when there is none.
+ *
+ * A `resolved` `on` says that the agent's next build mounts the family, not
+ * that it mounts all of it. Where the agent's record adds single tools of a
+ * family its profile has off, that build mounts the family for those tools
+ * alone: the unit reads `preset` `off`, `override` `inherit` and `resolved`
+ * `on`, and its entries say which tools (`stored` `add`). To tell the whole
+ * family from single tools of it, read the entries, or `override`.
+ *
+ * `entries` lists every tool of the family once ({@link AgentToolEntry}):
+ * what the agent's profile gives, what its record adds, and whether the
+ * caller may add the tool or hand it back. The state words and the locks
+ * are advisory: a word this SDK does not know is kept as the gateway sent
+ * it.
+ */
+export interface AgentToolUnit {
+  readonly kind: "family" | (string & {});
+  readonly id: string;
+  readonly preset: AgentToolState | (string & {});
+  readonly override: "inherit" | "enable" | "disable" | (string & {}) | null;
+  readonly resolved: AgentToolResolved;
+  readonly active: AgentToolActive | null;
+  readonly usable: AgentToolUsable | null;
+  readonly switchable: AgentToolSwitchable;
+  readonly grants: readonly string[];
+  readonly tools: readonly string[];
+  readonly entries: readonly AgentToolEntry[];
+}
+
+/**
+ * Why a change of the agent's tools by the caller would be refused,
+ * whatever it stores: the `kind` of the refusal such a change would get,
+ * the `feature` an `unsupported` one names, and the `change` class a
+ * `change_denied` one names.
+ *
+ * `kind` is where a page says why its entries read `access_denied`. It is
+ * one of the gateway's refusal kinds, kept as sent. A refusal by the
+ * caller's surface reads `access_denied` (the caller holds no right to this
+ * change, or the host's rules are not enforced for it: an administrator can
+ * make the change), `approval_unavailable` (the host's rules would hold the
+ * change for a decision, and this caller can ask for none: a person a
+ * Console judges by right) or another kind of the
+ * surface's. `change_denied` says that the host's identity policy does not
+ * give the change, to any caller it judges, and `owner_read_only` that the
+ * agent is one its host configures: it is changed there. Of these only
+ * `access_denied` is ever an entry's reason.
+ */
+export interface AgentToolsChangeRefusal {
+  readonly kind: string;
+  readonly feature: string | null;
+  readonly change: string | null;
+}
+
+/**
+ * The tools of one agent, or of a profile alone: what the tools read
+ * answers.
+ *
+ * `profile` is the profile the units were read on. `specDigest` and
+ * `specRevision` are the agent's record's, the ones `get` answers and an
+ * update names as `expectedSpecDigest`; `null` on a read of a profile
+ * alone. `canChange` says whether a change of the agent's tools by the
+ * caller would be judged on its content; where it is `false`,
+ * `changeRefusal` says how such a change would be refused.
+ * `accessConfigured` is `false` where nobody can add a tool until the host
+ * lists an administrator. `removal` says whether a tool can be taken away
+ * from what the agent's profile gives: `not_supported`, the one value there
+ * is. `units` lists every tool family once ({@link AgentToolUnit}), each
+ * with its tools as `entries`.
+ *
+ * This SDK reads an agent's tools and sends no choice of them: an update
+ * never names the agent's stored tools, so it leaves them as they are.
+ */
+export interface AgentToolsPage {
+  readonly profile: string;
+  readonly specDigest: string | null;
+  readonly specRevision: number | null;
+  readonly canChange: boolean;
+  readonly changeRefusal: AgentToolsChangeRefusal | null;
+  readonly accessConfigured: boolean;
+  readonly removal: "not_supported" | (string & {});
+  readonly units: readonly AgentToolUnit[];
+}
+
+function flag(data: Record<string, unknown>, key: string, what: string): boolean {
+  const value = data[key];
+  if (typeof value !== "boolean") throw new ContractMismatchError(`${what} has no ${key}`);
+  return value;
+}
+
+function parseAgentToolChoice(raw: unknown, what: string): AgentToolChoice {
+  const data = object(raw, what);
+  return { allowed: flag(data, "allowed", what), reason: optionalText(data, "reason") };
+}
+
+function parseAgentToolEntry(raw: unknown): AgentToolEntry {
+  const what = "a tool entry";
+  const data = object(raw, what);
+  return {
+    name: text(data, "name", what),
+    title: text(data, "title", what),
+    description: optionalText(data, "description"),
+    profile: text(data, "profile", what),
+    stored: optionalText(data, "stored"),
+    add: parseAgentToolChoice(data.add, "a tool entry's add"),
+    handBack: parseAgentToolChoice(data.hand_back, "a tool entry's hand_back"),
+  };
+}
+
+function parseAgentToolUnit(raw: unknown): AgentToolUnit {
+  const what = "a tool unit";
+  const data = object(raw, what);
+  if (!Array.isArray(data.entries)) {
+    throw new ContractMismatchError("a tool unit has no entries");
+  }
+  const resolved = object(data.resolved, "a tool unit's resolved");
+  const switchable = object(data.switchable, "a tool unit's switchable");
+  let active: AgentToolActive | null = null;
+  if (data.active !== undefined && data.active !== null) {
+    const mounted = object(data.active, "a tool unit's active");
+    active = {
+      state: text(mounted, "state", "a tool unit's active"),
+      source: text(mounted, "source", "a tool unit's active"),
+      asOfMs: optionalInteger(mounted, "as_of_ms"),
+    };
+  }
+  let usable: AgentToolUsable | null = null;
+  if (data.usable !== undefined && data.usable !== null) {
+    const callable = object(data.usable, "a tool unit's usable");
+    usable = {
+      state: text(callable, "state", "a tool unit's usable"),
+      reason: optionalText(callable, "reason"),
+    };
+  }
+  return {
+    kind: text(data, "kind", what),
+    id: text(data, "id", what),
+    preset: text(data, "preset", what),
+    override: optionalText(data, "override"),
+    resolved: {
+      state: text(resolved, "state", "a tool unit's resolved"),
+      lock: optionalText(resolved, "lock"),
+    },
+    active,
+    usable,
+    switchable: {
+      enable: flag(switchable, "enable", "a tool unit's switchable"),
+      disable: flag(switchable, "disable", "a tool unit's switchable"),
+      reason: optionalText(switchable, "reason"),
+    },
+    grants: strings(data.grants),
+    tools: strings(data.tools),
+    entries: data.entries.map(parseAgentToolEntry),
+  };
+}
+
+/** @internal What `meta/identity/tools` answers. */
+export function parseAgentToolsPage(raw: unknown): AgentToolsPage {
+  const what = "a tools page";
+  const data = object(raw, what);
+  if (!Array.isArray(data.units)) {
+    throw new ContractMismatchError("a tools page has no units");
+  }
+  let changeRefusal: AgentToolsChangeRefusal | null = null;
+  if (data.change_refusal !== undefined && data.change_refusal !== null) {
+    const refusal = object(data.change_refusal, "a tools change refusal");
+    changeRefusal = {
+      kind: text(refusal, "kind", "a tools change refusal"),
+      feature: optionalText(refusal, "feature"),
+      change: optionalText(refusal, "change"),
+    };
+  }
+  return {
+    profile: text(data, "profile", what),
+    specDigest: optionalText(data, "spec_digest"),
+    specRevision: optionalInteger(data, "spec_revision"),
+    canChange: flag(data, "can_change", what),
+    changeRefusal,
+    accessConfigured: flag(data, "access_configured", what),
+    removal: text(data, "removal", what),
+    units: data.units.map(parseAgentToolUnit),
+  };
+}
+
+// -- The preview of the mob's next start (`meta/identity/launch_preview`) ----
+
+/**
+ * What a start would do with an agent, in a word: a closed vocabulary
+ * ({@link LaunchChange}).
+ */
+export const LAUNCH_CHANGE_KINDS = ["create", "keep", "change_role", "refused", "unknown"] as const;
+/** One word of the closed {@link LAUNCH_CHANGE_KINDS} vocabulary. */
+export type LaunchChangeKind = (typeof LAUNCH_CHANGE_KINDS)[number];
+/**
+ * Why a start would do it, a closed vocabulary ({@link LaunchChange}): the
+ * verdict the stored mob gives the agent's declaration, its refusal or note
+ * of it, or the cause that kept it from deciding.
+ */
+export const LAUNCH_CHANGE_REASONS = [
+  "kept",
+  "seat_owed",
+  "hosted_on_first_use",
+  "await_held_creation",
+  "preparation_pending",
+  "runtime_mode_restamp",
+  "role_migrate",
+  "role_rotate",
+  "role_migration_held",
+  "lifecycle_in_flight",
+  "name_held_by_worker",
+  "host_adopted",
+  "record_only",
+  "duplicate_declaration",
+  "name_removed",
+  "name_unreadable",
+  "owned_by_store",
+  "first_boot_row_refused",
+  "reserved_name",
+  "undecided",
+] as const;
+/** One reason of the closed {@link LAUNCH_CHANGE_REASONS} vocabulary. */
+export type LaunchChangeReason = (typeof LAUNCH_CHANGE_REASONS)[number];
+/**
+ * Where an agent's session stands, in a word: a closed vocabulary
+ * ({@link LaunchSession}).
+ */
+export const LAUNCH_SESSION_STATES = [
+  "resumable",
+  "fresh",
+  "unrestorable",
+  "unknown_until_launch",
+] as const;
+/** One word of the closed {@link LAUNCH_SESSION_STATES} vocabulary. */
+export type LaunchSessionState = (typeof LAUNCH_SESSION_STATES)[number];
+/** Why an agent's session stands there, a closed vocabulary ({@link LaunchSession}). */
+export const LAUNCH_SESSION_REASONS = [
+  "durable_copy_held",
+  "session_never_built",
+  "no_stored_session",
+  "first_boot_fresh",
+  "rotation",
+  "durable_copy_missing",
+  "member_broken",
+  "no_local_session",
+  "session_not_read",
+  "not_decided",
+] as const;
+/** One reason of the closed {@link LAUNCH_SESSION_REASONS} vocabulary. */
+export type LaunchSessionReason = (typeof LAUNCH_SESSION_REASONS)[number];
+
+/**
+ * What a start would do with one agent. `kind` is the word
+ * ({@link LAUNCH_CHANGE_KINDS}): `create` (the stored mob holds no life of
+ * the agent to continue), `keep` (it holds the agent under the role the
+ * roster names), `change_role` (it holds the agent under another role),
+ * `refused` (the start would refuse the agent) or `unknown` (it cannot be
+ * told before the start). `reason` says why ({@link LAUNCH_CHANGE_REASONS})
+ * and `detail` says it as a sentence a person can read. A gateway newer
+ * than this SDK may send a word or a reason this SDK does not list: it is
+ * kept as its token.
+ */
+export interface LaunchChange {
+  readonly kind: LaunchChangeKind | (string & {});
+  readonly reason: LaunchChangeReason | (string & {});
+  readonly detail: string;
+}
+
+/**
+ * The role the stored mob holds an agent under (`stored`; `null` where it
+ * records none or the record did not read) and the role the launch's roster
+ * names (`requested`).
+ */
+export interface LaunchRole {
+  readonly stored: string | null;
+  readonly requested: string;
+}
+
+/**
+ * Where an agent's session stands. `state` is the word
+ * ({@link LAUNCH_SESSION_STATES}): `resumable` (a durable copy of the
+ * session the agent would continue on is held), `fresh` (the agent would
+ * start on a session with no history), `unrestorable` (the session the
+ * agent was on cannot be continued) or `unknown_until_launch`. `reason`
+ * says why ({@link LAUNCH_SESSION_REASONS}) and `detail` says it as a
+ * sentence.
+ */
+export interface LaunchSession {
+  readonly state: LaunchSessionState | (string & {});
+  readonly reason: LaunchSessionReason | (string & {});
+  readonly detail: string;
+}
+
+/**
+ * One agent of a launch preview: its `name`, what the start would do with
+ * it (`change`), its roles (`role`) and where its session stands
+ * (`session`).
+ */
+export interface LaunchPreviewAgent {
+  readonly name: string;
+  readonly change: LaunchChange;
+  readonly role: LaunchRole;
+  readonly session: LaunchSession;
+}
+
+/**
+ * What the next start of the mob would do with each agent the launch
+ * registered, read without starting anything.
+ *
+ * A preview promises nothing about a later start: that start decides again
+ * on the state it finds. It names the agents the launch's roster lists (and
+ * the ones served from their own records) and no other: a stored agent the
+ * roster no longer lists is not in it. `identities` is in name order.
+ * `revision` is the revision of the mob's stored definition the preview was
+ * read over; the Console answers it to an administrator only, so it is
+ * `null` for any other Console caller, and for a mob whose store holds no
+ * definition.
+ */
+export interface LaunchPreview {
+  readonly identities: readonly LaunchPreviewAgent[];
+  readonly revision: number | null;
+}
+
+/** @internal What `meta/identity/launch_preview` answers. */
+export function parseLaunchPreview(raw: unknown): LaunchPreview {
+  const data = object(raw, "a launch preview");
+  if (!Array.isArray(data.identities)) {
+    throw new ContractMismatchError("a launch preview has no identities");
+  }
+  return {
+    identities: data.identities.map((entry) => {
+      const what = "a previewed agent";
+      const agent = object(entry, what);
+      const change = object(agent.change, "a previewed change");
+      const role = object(agent.role, "a previewed role");
+      const session = object(agent.session, "a previewed session");
+      return {
+        name: text(agent, "name", what),
+        change: {
+          kind: text(change, "kind", "a previewed change"),
+          reason: text(change, "reason", "a previewed change"),
+          detail: text(change, "detail", "a previewed change"),
+        },
+        role: {
+          stored: optionalText(role, "stored"),
+          requested: text(role, "requested", "a previewed role"),
+        },
+        session: {
+          state: text(session, "state", "a previewed session"),
+          reason: text(session, "reason", "a previewed session"),
+          detail: text(session, "detail", "a previewed session"),
+        },
+      };
+    }),
+    revision: optionalInteger(data, "revision"),
+  };
 }

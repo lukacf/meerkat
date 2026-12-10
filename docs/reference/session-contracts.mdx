@@ -117,6 +117,22 @@ steer of the running turn's own requester waits behind it too rather than
 join the running turn.
 </Warning>
 
+### Changing instructions on an existing conversation
+
+A resumed Meta build keeps the session's persisted prompt state. Returning new `additional_instructions` (`additionalInstructions` in TypeScript) from the builder does not change it. Choose the host operation by what you need to change:
+
+| Goal | Operation | Effect on the existing session |
+| --- | --- | --- |
+| Maintain a standing rule | `session/set_instruction`, `session/revoke_instruction`, `session/instruction_status` for a standalone persistent session; the corresponding `mob/` or `meta/` methods for a member | Set or revoke the same namespace and key at a higher revision. The receipt records the desired state without waking the member. On a supported route it takes effect at the next **fresh** run start, not during a turn or on resumption of an interrupted run. Compaction folds applied entries into a snapshot. |
+| Replace one keyed prompt | `session/update_system_prompt` | A new version supersedes the old version **of that key** in the model's view. It does not replace arbitrary earlier System messages. Compaction retains the current version. |
+| Append context to one member | `mob/append_system_context` | Appends an ordinary ordered System row at an admitted boundary on the addressed member's session. Nothing is superseded: both the old text and the new text survive compaction. |
+| Maintain a legacy activation | `session/activate_instruction` (Meta: `meta/member_activate_instruction`) | Appends an immutable revision to one session at an idle boundary. Compaction can retire superseded bodies but keeps the latest body per key. Prefer standing rules for new integrations. |
+| Remove obsolete ordinary System rows | `meta/prune_member_system_rows` | Read the member's history, then name the rows by index and content digest. The host-only audited rewrite refuses a busy session or a stale row; it does not delete keyed versions, activation rows or operator-instruction entries. |
+
+**Check the owner and the target.** A session write to a mob-owned member returns `owned_by_mob`. Target the owning mob, a profile or a member instead. Mob and profile rules can select members added later; they do not apply to arbitrary sessions outside that mob. A runtime-created Meta identity need not be in the configured roster: to change its own instruction spec use `meta/identity/update`; for a configured identity, change its roster source. Do not assume that a helper or fork inherits an individually targeted rule. See [mob targeting and fork coverage](/guides/mobs#operator-instructions).
+
+**Check what took effect.** Read the slot's status for the intended member. `pending` is not `effective`; a model that cannot take another System row can report `lowering_unavailable`, and an open voice channel keeps the instructions it opened with. An agent-spec edit and an effective change to its current conversation are different outcomes. See [operator instruction receipts](/api/rpc#operator-instructions) and the [Meta roster guide](https://docs.rkat.ai/meta/concepts/roster).
+
 ### Ordered System messages
 
 `system_prompt` on `StartTurnRequest` appends one ordinary, unkeyed `System`
@@ -200,11 +216,21 @@ the ephemeral service refuses `durability_unavailable`. A write changes only
 the recorded target. The pending changes apply at the session's next fresh
 run start as one System entry appended before the run's own input, naming the
 run; a resumed run applies nothing, and a run that never starts takes its
-entry back, so the changes stay pending. A model that lowers System rows only
-in its leading prompt defers them (`leading_prefix_only`) until a compaction
-at a run's first request carries them in its snapshot, and a backend whose
-wire carries only one leading System row keeps them pending
-(`lowering_unavailable`). A compaction folds every entry row into one
+entry back, so the changes stay pending. The entry is appended at the
+transcript tail on every model, and the transcript is never rewritten for
+it. What differs is the model request: a model that lowers System rows only
+in its leading prompt (`leading_prefix_only`) is asked with the session's
+own entries placed at the end of the leading System prefix, in their order,
+so it takes a change at its next fresh run start like any other model
+(earlier releases deferred the change on such a model until a compaction
+at a run's first request carried it in its snapshot). A backend whose
+wire carries only one leading System row keeps the changes pending
+(`lowering_unavailable`). A model change of such a session is judged
+accordingly: a target that lowers System rows only in its leading prompt
+carries the session's own entries, a target whose wire carries one leading
+System row does not, and a per-request model fallback, which hands its
+target the request as it stands, skips a target that cannot carry an entry
+after a conversation row. A compaction folds every entry row into one
 snapshot of the instructions in effect after the leading System prefix, and
 no summary request, host curator window or compactor input carries an
 instruction body. Each applied entry is published as an
@@ -330,6 +356,34 @@ makes replay and later resume fail closed. It does not roll back or fail the
 already-committed turn. Clients that see live
 `stream_truncated` reconcile from `events/list_since`, a current snapshot, or
 ATIF export.
+
+The built-in file event store declines a row that none of its readers reads
+back because it holds an object key the JSON layer reserves (a key that begins
+with `$serde_json::private::`), and the session goes on. The projector leaves
+that one event out of the durable audit log and appends the events that
+follow: no fault is latched and no halt marker is recorded. Each event left
+out logs one warning with the session, the event type and its stream
+sequence, is counted by
+`PersistentSessionService::event_projection_skipped_events`, and, once the
+same process stores a later event of that session, shows as a gap in the
+`stream_seq` of the stored rows. An event whose row cannot be written at all
+is no declined row: its append fails and ends the projection as before.
+
+The event left out can be the last of its run. A failed run whose error detail
+holds such a key leaves no `run_failed` row in the durable log: live
+subscribers still receive the event, and a later reader of the log sees the
+run's start and no end. A process started before the session's next event
+numbers that event from the stored tail, so no gap shows. The warning and the
+count are the only record that the event was left out.
+
+An interaction terminal is the exception. The store's exact append, which the
+terminal's publisher calls, declines no row: such a terminal is refused where
+its value enters, not at the store. The projector's own copy of a terminal is
+declined like any other row, but it is not left out: a terminal that was
+published is then a stored row no reader reads back, so the projector halts
+as it does for any failed append, and its fault and halt marker carry the
+store's reason and nothing of the row. The error text of a read of a log that
+already holds such a row is as before.
 
 Every committed close of one of the session's live channels publishes
 `live_channel_closed` on the session event stream, after the close commits:
@@ -891,6 +945,31 @@ the committed authority is preserved.
   before they requeue, so it starts over from its inputs; a cursor tail left
   behind with requeued inputs is closed as interrupted, and the inputs its
   cursor binds are consumed with it, so they do not run twice.
+  One failure is settled in the process, without a start: a resumed run that
+  fails ahead of the session service in a way the runtime would replay for
+  an ordinary run, or whose request is refused with nothing applied. Its
+  inputs are not queued for another attempt. In the
+  commit of the run's terminal every input its cursor binds ends abandoned
+  with the stored reason `resumed_run_failed` and keeps the failed run's
+  receipt, and then the tail is closed as interrupted. For those inputs this
+  is an exception to the close described here and below: they are ended
+  first, as a stop ends them, and not consumed with the tail. Before this
+  change the failure queued them again and the run's input was dispatched
+  again; now `session/input_status` reads `abandoned`
+  for both the state and the terminal outcome, with the failed run as
+  `last_run_id`, and `session/recall_input` answers `already_terminal` with
+  `abandoned`. The status carries no reason, and its history shows no
+  applied step for the run's own input although the run's rounds took its
+  content, so `abandoned` there does not say that the input did not run, and
+  it is not a reason to send the input again. A caller that may read the
+  session's history (`session/history` on the host that serves the session)
+  finds there what the run committed before it failed. A caller that holds
+  only the status cannot learn the outcome from it: for that caller the
+  outcome is unknown, neither that the input ran nor that it did not.
+  "Not dispatched again" is about the runtime and this input. A caller's
+  own retry is new work: a flow that allows step retries
+  (`max_step_retries` above 0) dispatches a failed step again, as a new
+  input, when the failure is reported to it.
 - A completed tail (single run, `EndTurn` terminal, structurally coherent) is
   committed as a recovered run boundary in one atomic store transaction:
   recovered snapshot, boundary receipt, and input terminalization land
@@ -921,7 +1000,11 @@ the committed authority is preserved.
   its external side effect may already have fired, so recovery never closes
   it with synthetic results. A tail whose last turn stopped for a reason
   other than `EndTurn` or `ToolUse` (for example `MaxTokens` or `PauseTurn`)
-  is held the same way: that turn did not reach a natural end. Since 0.9.5
+  and made no call is held the same way: that turn did not reach a natural
+  end. A turn that made calls is a tool round of its run whatever reason it
+  was stored with, except under `Refusal`, `ContentFilter` and
+  `ContextWindowExceeded`: the agent commits no turn under those three, and a
+  tail that holds one is held. Since 0.9.5
   an operator can resolve a tail held as ambiguous:
   `rkat session resolve-held-tail` commits it as interrupted, keeps every
   row, and answers each call without a result with an `outcome_uncertain`
@@ -1067,7 +1150,12 @@ the run continues from its last committed round at the session's next start
 (see [Durable runs](/guides/durable-runs#graceful-stops-and-deploys)). A
 graceful shutdown that does not choose a disposition, a mob Shutdown
 included, uses this stop with a 15 minute max age for sessions that commit
-every round.
+every round. The runtime's own teardown uses it too in one case: when a
+start resumes a kept run and the run fails with the teardown answer that
+the session is unavailable, the run is kept again under a new stop with
+that default max age instead of ended, and the next start resumes it. A
+queued prompt that such a start runs as a new run still ends as stopped at
+that teardown.
 
 A store fence gap answers the same. When a host store realm's writer stays
 stopped through a run's whole dispatch wait, or through the wait of a round
@@ -1299,7 +1387,9 @@ Config runtime uses generation CAS.
 ## Data governance
 
 <Warning>
-No automatic sensitive-data redaction is applied to session content or tool payloads.
+No automatic sensitive-data redaction is applied to session content or tool payloads,
+except the values a shell launch keeps out of its output (see Named secret slots for
+shell commands).
 Encrypt storage at rest externally if required by your environment.
 </Warning>
 
@@ -1683,6 +1773,103 @@ bound. 0.9.3 and earlier re-read such an input every 25 ms.
 The stop intent lives in machine state and is not recovered after a crash. A
 process that dies mid-stop recovers the run's staged inputs like any other
 interrupted run.
+
+## Urgent operator notice and input acknowledgement
+
+A host can send a member a prompt as an urgent operator notice, and can
+read from the notice's stored input row whether the member was told of it
+and whether the member acknowledged it.
+
+**Who can send one.** Only a host. The mark
+(`meerkat_runtime::OperatorNoticeMark::Urgent`) is an argument of host
+entries and no member of any input, so an input read from a wire, a store or
+a tool cannot make itself a notice, and no agent tool reaches one of these
+entries:
+
+- `MeerkatMachine::accept_operator_notice_with_completion`, and its two
+  siblings with the custody and attachment forms of the ordinary accept
+  entries (`accept_operator_notice_with_completion_and_custody`,
+  `accept_operator_notice_with_completion_for_attachment`);
+- a mob host's human input built with
+  `WorkSpec::with_operator_notice(OperatorNoticeMark::Urgent)`; any other
+  work that carries the mark is refused before admission, and so is a
+  member placed on another host;
+- the host's keyed send,
+  `MobMcpState::mob_member_send_keyed_notice_as_host`, over
+  `ContinuationOwnerService::submit_operator_notice_for_member_incarnation`.
+
+The entry refuses, as a failed validation and before anything is admitted,
+an input that is not a prompt, a prompt whose origin is neither the operator
+nor the system (the origin a keyed host send is delivered with), a prompt
+with `Steer` handling, a prompt with a supersession key, and a prompt that
+is not durable (a restart discards an ephemeral input of a session that has
+a store, and with it a notice its member may have been shown).
+
+**What the member's turn sees.** The member's next turn takes the notice
+before every other queued input; notices among themselves run in the order
+they were sent. The turn first shows two lines the runtime writes:
+
+```
+Urgent notice from the operator. Read it before your other work and acknowledge it.
+Delivery ID: <input id>
+```
+
+and then the notice's own content. The notice keeps its place: when its turn
+fails it is the next turn again, a deferral behind queued work does not move
+it, and a staging refusal counts an attempt and leaves it where it stands.
+
+**Told.** The stored row's `operator_notice` is present only on an input
+admitted as a notice. Its `told_at` is set when the member was first told
+of the notice: the run that shows it applies it, which an ordinary turn does
+when it completes, or the member acknowledges it inside its turn, whichever
+comes first. A turn that is showing the notice and has not completed reads
+no `told_at` until the member acknowledges.
+Told means at least once and never goes back: a notice whose turn then fails
+waits again, still told.
+
+**Acknowledged.** `MeerkatMachine::acknowledge_input(session_id, input_id)`
+is one acknowledgement for any input, not only for a notice. It reads
+nothing else and answers `InputAcknowledgement`:
+
+| Answer | When |
+|--------|------|
+| `Acknowledged { acknowledged_at }` | The first acknowledgement of an input a run of the session took, or of a told notice. The row's `acknowledged_at` is set. |
+| `AlreadyAcknowledged { acknowledged_at }` | Any later one. It names the first time and changes nothing. |
+| `NotTold` | No turn has shown the input: it waits in the queue, or a failed run returned an ordinary input there. Never the answer for a told notice. |
+| `Closed` | A run took the input, nobody acknowledged it, and its record has left the live session (the session is initializing or destroyed, or the input is no longer live work). Nothing is written. |
+| `Ok(None)` | The session holds no such input. An input of another session reads the same. |
+
+An acknowledgement whose durable commit fails is not taken: the caller gets
+the durability refusal, the store holds no acknowledgement, and the session
+needs a reload.
+
+**Replay.** The mark is part of an exact replay although no input carries
+it. Under the exact contract a retry of a notice's key is its replay only
+when it is sent as a notice again, and an ordinary prompt's key sent as a
+notice is a conflict (`verify_exact_operator_notice_replay` verifies a
+notice's row). The keyed host send binds the mark into its key the same way.
+
+**What is stored.** The notice's stored prompt is an ordinary prompt whose
+first injected context is the two lines above; the row gains two optional
+keys, `operator_notice` and `acknowledged_at`. An earlier release reads past
+both keys, runs the input as ordinary work (the member still sees the two
+lines) and drops the keys when it rewrites the row. A keyed host send that
+was committed and not yet delivered keeps its mark on the owner's private
+continuation row; an earlier release started on that store reads past the
+mark and delivers the send as an ordinary continuation.
+
+**Withheld copies.** A row released to a reader that may not receive the
+input's result carries neither the notice facts nor the acknowledgement
+time, and says so: `InputState::result_payload_withheld()`. A reader that
+answers those facts answers "not known" for such a copy. Every copy
+released to such a reader is marked, also while the row holds neither
+fact, so that reader's answer is the same before and after the member
+acknowledges and tells it nothing of whether the member acknowledged. The
+copy still carries the input's own content, including the two lines.
+
+**Limits.** The browser runtime binds no continuation service and refuses
+the keyed notice send. A governed runtime refuses it as it refuses every
+keyed member send.
 
 ## See also
 

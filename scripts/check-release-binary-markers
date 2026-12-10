@@ -29,6 +29,8 @@ MARKERS=(
   "forced mob event store|crates/meerkat-mob/src/store/in_memory.rs|feature test-support"
   "injected delivery input settle cancellation failure|crates/meerkat-mob/src/runtime/delivery_wait.rs|feature test-support"
   "deterministic TestClient replaces the provider client|crates/meerkat/src/factory.rs|debug_assertions"
+  "scripted answers replace the Copilot HTTP transport|crates/meerkat/src/factory.rs|feature __meerkat-test-scripted-copilot"
+  "the script holds no answer for this request|crates/meerkat-copilot/src/runtime.rs|feature test-support"
   "OAuth endpoints redirected to the local test fixture|crates/meerkat-auth-core/src/oauth_flow.rs|debug_assertions"
 )
 

@@ -33,6 +33,10 @@ use std::time::Duration;
 use meerkat_mob::AgentIdentity;
 use meerkat_mob::MobError;
 use meerkat_mob::machines::mob_machine::MobSpawnMemberAdmissionKind;
+// Only the rows that read MobMachine's quiesce entry through the handle's
+// test accessor name this feature; they build with `test-support` only.
+#[cfg(feature = "test-support")]
+use meerkat_mob::runtime::bridge_protocol::HOST_FEATURE_RETIREMENT_QUIESCE;
 use meerkat_mob::runtime::bridge_protocol::{
     BridgeAdoptedFirstTurn, BridgeDeliveryRejectionCause, BridgeProtocolVersion,
     BridgeRejectionCause, HOST_FEATURE_ADOPTED_FIRST_TURN, MaterializeLaunchMode,
@@ -940,6 +944,378 @@ async fn a_refused_initial_message_fails_the_turn_driven_placed_spawn_and_settle
     assert_eq!(member.admitted_delivery_count(), 1);
 
     member.shutdown();
+    scripted.shutdown();
+}
+
+/// A PLACED SPAWN THAT IS UNDONE ASKS THE MEMBER'S HOST TO QUIESCE IT, ONCE.
+/// The undoing of a failed spawn retires the member, cleans its peers' trust
+/// in phases of its own and enters the retirement's stages only at the
+/// ingress detach, with no runtime quiesce before it. For a placed member
+/// it asks the host for the quiesce before those trust phases and not again
+/// at the detach: a host that lists the feature is sent exactly one
+/// `quiesce_member`, before its `release_member`; a host that does not is
+/// sent none and the undoing goes on; and in both cases the member leaves
+/// the roster, is released once, and MobMachine keeps no entry for it.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "test-support")]
+async fn a_placed_spawn_that_is_undone_asks_its_host_for_the_retirement_quiesce() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    for (label, mode, quiesces) in [
+        (
+            "undone-quiesce-served",
+            support::ScriptedV7Mode::Features(vec![HOST_FEATURE_RETIREMENT_QUIESCE.to_string()]),
+            1,
+        ),
+        (
+            "undone-quiesce-unserved",
+            support::ScriptedV7Mode::BeforeV7,
+            0,
+        ),
+    ] {
+        let scripted = spawn_scripted_host_peer(&format!("{label}-host")).await;
+        let member = scripted_member(&scripted, "td-undone", &format!("{label}-member")).await;
+        member.refuse_next_delivery("scripted delivery refusal");
+        let controlling = create_controlling_mob(label).await;
+        let report = controlling.bind_scripted(&scripted).await;
+        scripted.serve_v7(mode);
+        scripted.script_quiesce_outcome(Some("settled"));
+
+        let spec = placed_spawn_spec("worker", "td-undone", &report.host_id)
+            .with_runtime_mode(meerkat_mob::MobRuntimeMode::TurnDriven)
+            .with_initial_message("PLACED_INITIAL_MESSAGE token-tau".to_string());
+        tokio::time::timeout(SETTLE, controlling.handle.spawn_spec(spec))
+            .await
+            .expect("the placed spawn settles")
+            .expect_err("a refused initial message fails the spawn");
+        tokio::time::timeout(SETTLE, async {
+            loop {
+                if scripted.scripted_member_rows().is_empty()
+                    && !scripted.received_release_payloads().is_empty()
+                    && controlling.handle.list_members().await.is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{label}: the failed spawn's compensation settles"));
+
+        let kinds = scripted.received_command_kinds();
+        let asked: Vec<usize> = kinds
+            .iter()
+            .enumerate()
+            .filter(|(_, kind)| *kind == "quiesce_member")
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(
+            asked.len(),
+            quiesces,
+            "{label}: the commands the host received: {kinds:?}"
+        );
+        let released = kinds
+            .iter()
+            .position(|kind| kind == "release_member")
+            .unwrap_or_else(|| panic!("{label}: the host was asked to release: {kinds:?}"));
+        assert!(
+            asked.iter().all(|at| *at < released),
+            "{label}: the quiesce stands before the release: {kinds:?}"
+        );
+        assert_eq!(scripted.received_release_payloads().len(), 1, "{label}");
+        assert_eq!(
+            controlling.handle.placed_retirement_quiesce_for_test(),
+            Vec::new(),
+            "{label}: MobMachine keeps no entry for the undone member"
+        );
+
+        member.shutdown();
+        scripted.shutdown();
+    }
+}
+
+/// AN UNDONE PLACED SPAWN ASKS FOR THE QUIESCE BEFORE IT CLEANS ITS PEERS'
+/// TRUST. The definition wires the spawned member to a placed peer, so the
+/// spawn installs trust between the two before its first turn fails. The
+/// undoing takes that trust away in phases of its own, before it reaches
+/// the retirement's stages, so MobMachine marks the placed member retiring
+/// ahead of them and the host is asked first: it is sent its one
+/// `quiesce_member` after the trust was installed and before the first
+/// `remove_peer_trust` and the `release_member`. The peer stays in the
+/// roster, the member is released once, and MobMachine keeps no entry.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "test-support")]
+async fn an_undone_placed_spawn_asks_for_the_quiesce_before_it_cleans_its_peers_trust() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let scripted = spawn_scripted_host_peer("undone-wired-host").await;
+    let peer = scripted_member(&scripted, "c3", "undone-wired-peer").await;
+    let member = scripted_member(&scripted, "td-wired", "undone-wired-member").await;
+    member.refuse_next_delivery("scripted delivery refusal");
+    let controlling =
+        support::create_controlling_mob_with_definition("undone-wired", |definition| {
+            definition
+                .wiring
+                .role_wiring
+                .push(meerkat_mob::definition::RoleWiringRule {
+                    a: meerkat_mob::ProfileName::from("worker"),
+                    b: meerkat_mob::ProfileName::from("quiet-worker"),
+                });
+        })
+        .await;
+    let report = controlling.bind_scripted(&scripted).await;
+    controlling
+        .spawn_placed("quiet-worker", "c3", &report.host_id)
+        .await
+        .expect("the peer is placed");
+    scripted.serve_v7(support::ScriptedV7Mode::Features(vec![
+        HOST_FEATURE_RETIREMENT_QUIESCE.to_string(),
+    ]));
+    scripted.script_quiesce_outcome(Some("settled"));
+    let before = scripted.received_command_kinds().len();
+
+    let spec = placed_spawn_spec("worker", "td-wired", &report.host_id)
+        .with_runtime_mode(meerkat_mob::MobRuntimeMode::TurnDriven)
+        .with_initial_message("PLACED_INITIAL_MESSAGE token-upsilon".to_string());
+    tokio::time::timeout(SETTLE, controlling.handle.spawn_spec(spec))
+        .await
+        .expect("the placed spawn settles")
+        .expect_err("a refused initial message fails the spawn");
+    tokio::time::timeout(SETTLE, async {
+        loop {
+            let members = controlling.handle.list_members().await;
+            if !scripted.received_release_payloads().is_empty()
+                && members.len() == 1
+                && members[0].agent_identity.as_str() == "c3"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the failed spawn's compensation settles and the peer stays");
+
+    let kinds = scripted.received_command_kinds()[before..].to_vec();
+    let at = |kind: &str| -> Vec<usize> {
+        kinds
+            .iter()
+            .enumerate()
+            .filter(|(_, received)| *received == kind)
+            .map(|(at, _)| at)
+            .collect()
+    };
+    let installed = at("install_peer_trust");
+    let asked = at("quiesce_member");
+    let removed = at("remove_peer_trust");
+    let released = at("release_member");
+    assert_eq!(
+        (asked.len(), released.len()),
+        (1, 1),
+        "one quiesce and one release: {kinds:?}"
+    );
+    assert!(
+        !installed.is_empty() && !removed.is_empty(),
+        "the spawn wired the two members and its undoing unwires them: {kinds:?}"
+    );
+    assert!(
+        installed[0] < asked[0] && asked[0] < removed[0] && asked[0] < released[0],
+        "the quiesce stands after the trust was installed and before the first trust \
+         removal and the release: {kinds:?}"
+    );
+    let releases = scripted.received_release_payloads();
+    assert_eq!(releases.len(), 1);
+    assert_eq!(releases[0].agent_identity, "td-wired");
+    assert_eq!(
+        controlling.handle.placed_retirement_quiesce_for_test(),
+        Vec::new(),
+        "MobMachine keeps no entry for the undone member"
+    );
+
+    member.shutdown();
+    peer.shutdown();
+    scripted.shutdown();
+}
+
+/// AN UNDOING WHOSE HOST DOES NOT ANSWER THE QUIESCE ENDS INCOMPLETE, AND A
+/// RETIRE OF THE MEMBER FINISHES IT. The host lists the feature and never
+/// answers the command. The undoing records no outcome and ends its attempt:
+/// the spawn's error says the rollback stays owned, the host was sent one
+/// `quiesce_member` and neither a `remove_peer_trust` nor a
+/// `release_member`, and MobMachine holds the entry as requested. Once the
+/// host answers, a retire of the member takes the undoing up again: the
+/// host is asked, the peer's trust is removed, the member is released once
+/// and the peer stays.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "test-support")]
+async fn an_undone_placed_spawn_whose_host_does_not_answer_ends_incomplete_and_a_retire_finishes_it()
+ {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let scripted = spawn_scripted_host_peer("undone-silent-host").await;
+    let peer = scripted_member(&scripted, "c3", "undone-silent-peer").await;
+    let member = scripted_member(&scripted, "td-silent", "undone-silent-member").await;
+    member.refuse_next_delivery("scripted delivery refusal");
+    let controlling =
+        support::create_controlling_mob_with_definition("undone-silent", |definition| {
+            definition
+                .wiring
+                .role_wiring
+                .push(meerkat_mob::definition::RoleWiringRule {
+                    a: meerkat_mob::ProfileName::from("worker"),
+                    b: meerkat_mob::ProfileName::from("quiet-worker"),
+                });
+        })
+        .await;
+    let report = controlling.bind_scripted(&scripted).await;
+    controlling
+        .spawn_placed("quiet-worker", "c3", &report.host_id)
+        .await
+        .expect("the peer is placed");
+    scripted.serve_v7(support::ScriptedV7Mode::Features(vec![
+        HOST_FEATURE_RETIREMENT_QUIESCE.to_string(),
+    ]));
+    scripted.script_quiesce_outcome(None);
+    let before = scripted.received_command_kinds().len();
+    let count = |kinds: &[String], kind: &str| kinds.iter().filter(|k| *k == kind).count();
+    let long = Duration::from_mins(1);
+
+    let spec = placed_spawn_spec("worker", "td-silent", &report.host_id)
+        .with_runtime_mode(meerkat_mob::MobRuntimeMode::TurnDriven)
+        .with_initial_message("PLACED_INITIAL_MESSAGE token-phi".to_string());
+    let error = tokio::time::timeout(long, controlling.handle.spawn_spec(spec))
+        .await
+        .expect("the placed spawn settles")
+        .expect_err("a refused initial message fails the spawn");
+    let text = error.to_string();
+    assert!(
+        text.contains("rollback remains owned for retry")
+            && text.contains("did not answer the retirement quiesce"),
+        "the spawn's error says the undoing is incomplete and why: {text}"
+    );
+    let first = scripted.received_command_kinds()[before..].to_vec();
+    assert_eq!(
+        (
+            count(&first, "quiesce_member"),
+            count(&first, "remove_peer_trust"),
+            count(&first, "release_member"),
+        ),
+        (1, 0, 0),
+        "the first attempt asked once and cleaned nothing: {first:?}"
+    );
+    assert_eq!(
+        controlling.handle.placed_retirement_quiesce_for_test(),
+        vec![meerkat_mob::machines::mob_machine::PlacedRetirementQuiesce::Requested],
+        "MobMachine holds no outcome for the member"
+    );
+
+    scripted.script_quiesce_outcome(Some("settled"));
+    let second_from = scripted.received_command_kinds().len();
+    tokio::time::timeout(
+        long,
+        controlling.handle.retire(AgentIdentity::from("td-silent")),
+    )
+    .await
+    .expect("the retire settles")
+    .expect("a retire of the member finishes the undoing");
+    tokio::time::timeout(long, async {
+        loop {
+            let members = controlling.handle.list_members().await;
+            if !scripted.received_release_payloads().is_empty()
+                && members.len() == 1
+                && members[0].agent_identity.as_str() == "c3"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the undoing settles and the peer stays");
+    let second = scripted.received_command_kinds()[second_from..].to_vec();
+    let at = |kind: &str| second.iter().position(|k| k == kind);
+    assert_eq!(count(&second, "quiesce_member"), 1, "{second:?}");
+    assert!(
+        at("quiesce_member") < at("remove_peer_trust")
+            && at("remove_peer_trust").is_some()
+            && at("remove_peer_trust") < at("release_member"),
+        "the second attempt asks, then removes the trust, then releases: {second:?}"
+    );
+    assert_eq!(scripted.received_release_payloads().len(), 1);
+    assert_eq!(
+        controlling.handle.placed_retirement_quiesce_for_test(),
+        Vec::new(),
+        "MobMachine keeps no entry for the undone member"
+    );
+
+    member.shutdown();
+    peer.shutdown();
+    scripted.shutdown();
+}
+
+/// A DESTROY OF A MOB THAT HOLDS A PLACED MEMBER ALREADY RETIRING WITH NO
+/// OUTCOME COMPLETES. The undoing of a failed placed spawn ended incomplete
+/// at a host that did not answer: the member is retiring, still wired to its
+/// peer, and MobMachine holds its quiesce as requested. The host answers
+/// again and the mob is destroyed: the destroy asks the host for each of the
+/// two members, releases both and completes.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "test-support")]
+async fn a_destroy_of_a_mob_with_a_placed_member_retiring_without_an_outcome_completes() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let scripted = spawn_scripted_host_peer("destroy-unresolved-host").await;
+    let peer = scripted_member(&scripted, "c3", "destroy-unresolved-peer").await;
+    let member = scripted_member(&scripted, "td-held", "destroy-unresolved-member").await;
+    member.refuse_next_delivery("scripted delivery refusal");
+    let controlling =
+        support::create_controlling_mob_with_definition("destroy-unresolved", |definition| {
+            definition
+                .wiring
+                .role_wiring
+                .push(meerkat_mob::definition::RoleWiringRule {
+                    a: meerkat_mob::ProfileName::from("worker"),
+                    b: meerkat_mob::ProfileName::from("quiet-worker"),
+                });
+        })
+        .await;
+    let report = controlling.bind_scripted(&scripted).await;
+    controlling
+        .spawn_placed("quiet-worker", "c3", &report.host_id)
+        .await
+        .expect("the peer is placed");
+    scripted.serve_v7(support::ScriptedV7Mode::Features(vec![
+        HOST_FEATURE_RETIREMENT_QUIESCE.to_string(),
+    ]));
+    scripted.script_quiesce_outcome(None);
+    let long = Duration::from_mins(1);
+    let spec = placed_spawn_spec("worker", "td-held", &report.host_id)
+        .with_runtime_mode(meerkat_mob::MobRuntimeMode::TurnDriven)
+        .with_initial_message("PLACED_INITIAL_MESSAGE token-chi".to_string());
+    tokio::time::timeout(long, controlling.handle.spawn_spec(spec))
+        .await
+        .expect("the placed spawn settles")
+        .expect_err("a refused initial message fails the spawn");
+    assert_eq!(
+        controlling.handle.placed_retirement_quiesce_for_test(),
+        vec![meerkat_mob::machines::mob_machine::PlacedRetirementQuiesce::Requested],
+        "the undone member is retiring and its quiesce has no outcome"
+    );
+
+    scripted.script_quiesce_outcome(Some("settled"));
+    let from = scripted.received_command_kinds().len();
+    tokio::time::timeout(long, controlling.handle.destroy())
+        .await
+        .expect("the destroy settles")
+        .expect("the destroy completes");
+    let kinds = scripted.received_command_kinds()[from..].to_vec();
+    assert_eq!(
+        (
+            kinds.iter().filter(|k| *k == "quiesce_member").count(),
+            scripted.received_release_payloads().len(),
+        ),
+        (2, 2),
+        "each member's host is asked once and each member is released: {kinds:?}"
+    );
+
+    member.shutdown();
+    peer.shutdown();
     scripted.shutdown();
 }
 

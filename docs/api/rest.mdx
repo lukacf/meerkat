@@ -145,6 +145,7 @@ This overview follows the generated OpenAPI artifact at
 | `GET` | `/sessions` | List sessions |
 | `GET` | `/sessions/{id}` | Fetch session metadata and usage |
 | `GET` | `/sessions/{id}/status` | Fetch current runtime state for a session |
+| `GET` | `/sessions/{id}/no_action_record` | Read the session's no-action record: the id and the reason of a run that ended by declaring no action (`record` is `null` when nothing is on record; with the query `run_id`, only that run's record is answered) |
 | `GET` | `/sessions/{id}/history` | Fetch committed session transcript messages |
 | `POST` | `/sessions/{id}/system_context` | Append one ordinary durable ordered System message |
 | `POST` | `/sessions/{id}/system_prompt` | Replace one durable versioned system-prompt key |
@@ -204,6 +205,7 @@ This overview follows the generated OpenAPI artifact at
 | `POST` | `/mob/{id}/members/{agent_identity}/cancel` | Force-cancel a member (mob feature) |
 | `POST` | `/mob/{id}/members/{agent_identity}/runs/{run_id}/stop` | Stop one exact run of a member (mob feature) |
 | `POST` | `/mob/{id}/members/{agent_identity}/respawn` | Respawn a member (mob feature) |
+| `POST` | `/mob/{id}/members/{agent_identity}/release` | Release an idle member's live session in this process; its next delivery wakes it on the same session; an optional JSON body `{"expected_session_id": ...}` releases the member only while it is on that session (otherwise `release` is `stale` and nothing is done); a body is sent with `Content-Type: application/json`, and a body without that header is refused with `415` and releases nobody, never ignored; an empty body, with or without the header, is the ordinary release; the answer's `release` says what the call did to the member (`released`, `nothing_to_release`, `stale`), `reporting_members` names the members that reported their work to it, [each refused until it is released too](/guides/mobs#releasing-a-member), `mob_kept` is true when the release recorded that the member's mob stands although the session of the member that created it is archived, and `keep_not_recorded` says why when the call went on to the keep and did not record it (mob feature) |
 | `GET` | `/mob/{id}/members/{agent_identity}/history` | Read a mob member transcript page by identity (mob feature) |
 | `GET` | `/mob/{id}/hosts` | List tracked member hosts with bind phase and capabilities (mob feature) |
 | `GET` | `/mob/{id}/route-installs` | Outstanding cross-host route-install obligations (mob feature) |
@@ -231,6 +233,39 @@ Schedule endpoints return the same flattened public `Schedule` contract as
 JSON-RPC. Planning, labels, and created/updated timestamps are top-level;
 there is no nested `config` and persisted `machine_state` is not public.
 </Note>
+
+A schedule's fire for a session target (`exact_session`, `resumable_session`)
+is delivered into a session the server holds live, and into a session it only
+stores: one an earlier run of the server created, or one whose live session
+has ended. The server makes the stored session live first, as a
+`POST /sessions/{id}/messages` for it would, and then admits the scheduled
+prompt or event. Nothing is added to the session but that input, and the
+session stays live afterwards, as after such a request. A fire that is not
+delivered says why:
+
+- a session that another process serves on the realm (or another runtime of
+  this process) is never made live a second time. The fire fails with the
+  occurrence's failure class `target_materialization_failed` and a detail that
+  says another runtime owner on the realm serves the session; no input is
+  admitted;
+- a session whose durable run is withheld from resume fails the fire the same
+  way, with the hold in its detail;
+- a hosting claim that cannot be taken now, or a runtime of the session that
+  is still being torn down, is "not now", not a failure: the occurrence stays
+  owed and nothing is admitted. An owed occurrence follows the schedule's rule
+  for an occurrence whose dispatch was started and not admitted (see
+  [Executor Lease And Crash Recovery](/guides/scheduling#executor-lease-and-crash-recovery)).
+  It is reclaimed when its claim lease has lapsed. Inside the schedule's
+  misfire window the delivery is then tried again, and is made if the session
+  can be made live by then. Past the misfire deadline the occurrence ends
+  `misfired` and nothing is delivered late. With the default 60 second claim
+  lease and the default `skip` grace of 30 seconds the reclaim falls past the
+  deadline, so a schedule that is to deliver after such a wait sets
+  `catch_up_within` with a window longer than the lease.
+
+The check of the target before a fire reads the stored record only. It answers
+that a stored session is there even when the server then does not make it
+live; the delivery gives the answer above.
 
 WorkGraph goal and attention mutation routes require trusted in-process
 host/session authority and are not part of the public REST catalog.
@@ -278,7 +313,9 @@ authority.
 the page fields of the matching RPC methods: a response that ended early has
 `truncated: true` and a `next_cursor` to pass back as the `cursor` query
 parameter (a malformed or foreign cursor is a 400). `GET /workgraph/events`
-reports `truncated` and `next_after_seq` for `after_seq`.
+reports `truncated` and `next_after_seq` for `after_seq`, and each event with
+the `actor` and the `previous_labels` the store recorded beside it, as the RPC
+method does.
 </Note>
 
 ## Request cancellation
@@ -950,7 +987,7 @@ Correlated terminal peer responses use
 </ParamField>
 
 <ParamField header="X-Webhook-Secret" type="string">
-  Webhook secret for authentication. Required when `RKAT_WEBHOOK_SECRET` env var is set on the server. Compared using constant-time equality (`subtle::ConstantTimeEq`).
+  Webhook secret for authentication. Required when `RKAT_WEBHOOK_SECRET` env var is set on the server. Compared using constant-time equality (`subtle::ConstantTimeEq`). The secret is checked before the request body is read: a `POST` without it is answered `401` whatever its body holds. A request by another method is answered `405`, as on any route that takes `POST` alone.
 </ParamField>
 
 | HTTP Status | When |
@@ -965,7 +1002,8 @@ Correlated terminal peer responses use
 Admit a terminal peer response through the typed runtime ingress. Like
 `external-events`, this route requires `X-Webhook-Secret` when the server has
 `RKAT_WEBHOOK_SECRET` configured; a missing or invalid secret returns HTTP
-`401`. The following example assumes that secret is enabled:
+`401`, before the request body is read. The following example assumes that
+secret is enabled:
 
 ```bash With webhook secret
 curl -X POST http://localhost:8080/sessions/01936f8a-7b2c-7000-8000-000000000001/peer-response-terminal \
@@ -1068,6 +1106,31 @@ audit log is asynchronous derived state, not a guaranteed complete replay.
 Reconnect and reconcile from session history/status, or use the JSON-RPC
 `events/*` methods when that optional replay surface is installed and healthy.
 
+### The `/schedules` routes and a host's own schedules
+
+The two host runnables of WorkGraph
+[waits](/reference/workgraph-reference#the-schedules-a-wait-uses) are kept
+for the host by every server, whether or not it serves waits, and the
+`/schedules` routes treat a caller as the schedule tools do:
+
+- `POST /schedules` on `meerkat.workgraph.wait.v1` or
+  `meerkat.workgraph.wait.carrier.v1`, and a `PATCH /schedules/{id}` that
+  retargets a schedule to one of them, is `400` with `host runnable '<name>'
+  is reserved by the host: a caller cannot create a schedule on it or retarget
+  one to it`;
+- a wait's timer and a wait's carrier are schedules of the host's own. `GET
+  /schedules` leaves them out. The id of one reads as an id that names
+  nothing: `GET`, `PATCH` and `DELETE
+  /schedules/{id}` and the `pause` and `resume` routes answer the `404` and
+  the body they answer for such an id, and change nothing; `GET
+  /schedules/{id}/occurrences` answers the empty list it answers for such an
+  id. What the server logs for such a request names no more than its answer
+  does.
+
+How waits and their wakes stand has no REST route. It is read with the agent
+tool `workgraph_wait_status`, with the JSON-RPC method `workgraph/waits` and
+with `rkat workgraph waits`.
+
 ### GET /skills
 
 List all skills with provenance information. Returns active and shadowed entries.
@@ -1157,7 +1220,7 @@ Return the curated model catalog with provider profiles, capability metadata, an
 
 ```json Response (abbreviated)
 {
-  "contract_version": {"major": 0, "minor": 9, "patch": 18},
+  "contract_version": {"major": 0, "minor": 9, "patch": 22},
   "providers": [
     {
       "provider": "anthropic",
@@ -1191,7 +1254,7 @@ Returns runtime capabilities with status resolved against config.
 
 ```json Response (abbreviated)
 {
-  "contract_version": {"major": 0, "minor": 9, "patch": 18},
+  "contract_version": {"major": 0, "minor": 9, "patch": 22},
   "capabilities": [
     {
       "id": "sessions",
@@ -1234,6 +1297,8 @@ Accepted request forms:
 - Wrapped form with CAS:
   - `{ "config": <Config>, "expected_generation": <u64|null> }`
 
+A config is a JSON object, as the body and as the `config` member of the wrapped form, and a body with a top-level `config` member is read as the wrapped form only. A body that does not type (a member of the wrong type, an `expected_generation` that is not a generation, a JSON array) or whose config holds a top-level member that the config does not hold is refused with `422`, and nothing is written; the error text names the member, or is the type error of a body that is no JSON object. A body that names a member twice in one object is refused the same way (`duplicate field ...`). Only the top level is checked for such members: a misspelled key inside a section is skipped and written as its default. The wrapped form's other top-level members are ignored, so a read envelope sent back is written with no generation check: the check is asked for by `expected_generation`, not by the `generation` member a read answers. One limit stands: a section given as a JSON array inside an otherwise valid config (`{"retry": []}`) is still read by position by the config type, an empty one as the section's defaults.
+
 ### PATCH /config
 
 Applies RFC 7396 merge patch.
@@ -1245,6 +1310,8 @@ Accepted request forms:
   - `{ "patch": <JSON>, "expected_generation": <u64|null> }`
 
 If `expected_generation` is stale, the server returns `400` with a generation-conflict message.
+
+A patch is a JSON object, and a body with a top-level `patch` member is read as the wrapped form only. A patch that is not a JSON object (it would replace the whole document), an `expected_generation` that is not a generation, a patch that names a top-level member the config does not hold, and a body that names a member twice in one object are refused with `422`, and nothing is written; the error text names the member, or is the type error of a patch that is no JSON object. A `null` for a member the config does not hold is still applied: it removes a stale key from the document. A stale key named `patch` is removed by the wrapped form (`{"patch": {"patch": null}}`): a direct `{"patch": null}` has a top-level `patch` member, so it is read as the wrapped form and refused. Only the top level of a patch is checked for such members.
 
 A `PUT` or `PATCH` that would administer a section the host administers in the
 document itself returns `400` with code `CONFIG_WRITE_REFUSED`, and nothing is
@@ -1264,6 +1331,35 @@ for example `removing [realm.global] would change the [governance] section a rea
   "details": { "type": "confinement_administration_required" }
 }
 ```
+
+A `PUT` or `PATCH` after which the document would hold a skill resource
+declaration (`skills.resources`) which is wrong without a look at the file
+system returns `400` with the same code, and nothing is written. The check
+reads the whole document the write would store, so the write need not state
+the declaration: while a document holds one (written by hand, for example),
+every `PUT` and `PATCH` is refused, whatever it changes, until a write takes
+the declaration out or it is taken out of the document by hand. `details`
+names the declaration and the reason, as the `data` of the same refusal does
+on JSON-RPC:
+
+```json
+{
+  "error": "Invalid config: skills.resources.shared_documents[1]: plugin root 'plugins/team' of a shared document is refused: it must be an absolute path (plugin_root_not_absolute)",
+  "code": "CONFIG_WRITE_REFUSED",
+  "details": {
+    "type": "skill_resource_declaration_refused",
+    "key": "skills.resources.shared_documents[1]",
+    "reason": "plugin_root_not_absolute"
+  }
+}
+```
+
+`key` is the configuration key of the first refused declaration; the index
+counts from zero in the list the write would store. `reason` is one of
+`no_skill`, `plugin_root_not_absolute`, `document_path_refused`,
+`listing_name_taken` and `too_many_shared_documents`. More reasons can be
+added: read an unknown one as a refusal of the named key. See
+[Declaring resources in configuration](/guides/skills#declaring-resources-in-configuration).
 
 ### GET /auth/profiles
 
@@ -1757,20 +1853,20 @@ envelope:
 
 | HTTP Status | Code | When |
 |-------------|------|------|
-| 400 | `BAD_REQUEST` | Invalid parameters, session ID mismatch, keep_alive without comms |
+| 400 | `BAD_REQUEST` | Invalid parameters, session ID mismatch, keep_alive without comms. Also a request body in which an object uses a key that begins with `$serde_json::private::`, a namespace the JSON layer keeps for itself, or whose arrays and objects nest more than 96 deep, counted from the body's own root: the request is refused before any route reads its body. A body longer than its route takes is answered by the route as too large, as before, and is read no further; where a host raises the body limit over the router, such a key or such nesting anywhere in a longer body ends the reading of the body with an error, and the request is answered `400` in plain text, its handler not run. On the two webhook routes the secret is asked for first, so a request without it is answered `401` with its body unread |
 | 400 | `CONFIG_WRITE_REFUSED` | A config write would administer `[governance]` or `[confinement]`; `details.type` names the section |
 | 401 | `UNAUTHORIZED` | Missing or invalid webhook secret |
 | 403 | `ORIGIN_NOT_ALLOWED` | The request carries an `Origin` that the realm's `[rest] allowed_origins` does not list, or a browser marks it `Sec-Fetch-Site: cross-site` and it carries no `Origin`. A client that sends no `Origin` header never meets it |
 | 403 | `HOST_NOT_SERVED` | The request's `Host` names a host the server does not answer for: not `localhost`, not an address literal, not listed in `[rest] served_hosts`. `details.host` names the refused host |
 | 404 | `NOT_FOUND` | Resource not found |
-| 409 | `CONFLICT` | Operation conflicts with current state |
+| 409 | `CONFLICT` | Operation conflicts with current state. A write on a `/schedules` route (create excepted: update, pause, resume, delete) that another writer of the same store overtook at every one of the service's four attempts answers it, with the store's text (`concurrency error: ...`); nothing was written and the request can be made again. `POST /schedule/call` answers the same case as the schedule tools do, `500` `INTERNAL_ERROR`. A schedule write the store refuses although no other writer changed the schedule (its rule of one occurrence for one due time, for one) is not this case: it answers `500` `INTERNAL_ERROR` with the store's reason, and a repeat does not cure it. See "Schedule lifecycle" in the [scheduling guide](/guides/scheduling) |
 | 409 | `DUPLICATE_INPUT` | Duplicate runtime input; response also carries top-level `existing_id` |
 | 409 | `DUPLICATE_REQUEST_ID` | Request ID is already in flight |
 | 410 | `GONE` | Resource is no longer available |
 | 499 | `REQUEST_CANCELLED` | Request cancellation won before committed success; may include `details` |
 | 500 | `CONFIGURATION_ERROR` | Server/configuration resolution failure |
-| 500 | `AGENT_ERROR` | LLM provider error, tool dispatch failure, agent loop error |
-| 500 | `INTERNAL_ERROR` | Store initialization failure, unexpected server error |
+| 500 | `AGENT_ERROR` | LLM provider error, tool dispatch failure, agent loop error; a session build that provider authentication prevents (`details.cause` is `provider_auth`) |
+| 500 | `INTERNAL_ERROR` | Store initialization failure, unexpected server error; an attach or rebuild of a stored session that provider authentication prevents (`details.cause` is `provider_auth`) |
 | 503 | `SERVICE_UNAVAILABLE` | Required service or capacity is unavailable |
 
 The adapter's data-bearing bad-request/internal variants use HTTP `400`/`500`
@@ -1796,6 +1892,37 @@ when they have no value; they are never left out. When a refused turn
 belongs to the request that created its session,
 `details` also carries `session_id`, `session_ref`, `session_created: true`
 and `resumable: true`.
+
+A request that has to build a client on an account that needs a new sign-in
+(a GitHub Copilot device sign-in that must be renewed, for one) fails at the
+client's build, before a level is judged. It answers HTTP `500` with
+`details`
+`{"cause": "provider_auth", "kind": "user_reauth_required", "provider": ..., "realm_id": ..., "binding_id": ..., "agent_build_failure_cause": "LlmIdentityUnresolvable"}`,
+the object JSON-RPC carries as `error.data` (`realm_id` and `binding_id`
+when the session names a binding): `POST /sessions` under the code
+`AGENT_ERROR`, and a request that attaches or rebuilds a stored session
+this server does not hold live (a message to it, plain or naming a level or
+a model; a terminal peer response,
+`POST /sessions/{id}/peer-response-terminal`, the one webhook route that
+wakes its session) under the code `INTERNAL_ERROR`.
+Earlier releases carried the failure in the text of these answers only; the
+status, the code and the text are unchanged. Read `details.cause` and
+`details.kind`, never the status, the code or the text. While GitHub
+refuses the Copilot token exchange without naming a reason, a create that
+names a level is answered with the level refusal's `details` and the cause
+`token_exchange_refused`, retryable, and its text ends with what to do
+(try again; if it is refused again, sign in again or check the account's
+access).
+REST builds a
+session's client before the turn, so a turn's own error never carries this
+data. A turn of a session the server holds live that fails at its provider
+request's authorization on such an account is a failed turn: it answers
+`TURN_ABANDONED` with the typed turn error as `details.error`, whose
+`reason.reason_type` is `llm_auth_error` and whose `retryable` is `false`.
+An input that is abandoned before its turn completes (the runtime's other
+abandoned outcome) answers `INTERNAL_ERROR` with the text
+`turn abandoned: <reason>` and no `details`: from that outcome's turn error
+REST hands on a refused level only.
 
 For a session that was durably created but whose first turn failed, the server
 returns `SESSION_CREATED_WITH_TURN_FAILURE` with resumable session identity in

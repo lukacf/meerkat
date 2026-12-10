@@ -314,6 +314,7 @@ pub(crate) fn role_target_members_for_access(params: &Value) -> Vec<String> {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;

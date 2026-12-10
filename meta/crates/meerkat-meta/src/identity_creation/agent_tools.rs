@@ -244,12 +244,7 @@ fn description(name: &str) -> String {
              `peers_add` and `peers_remove` change who it can message.\n\n\
              An instructions change is in the agent's record at once. {INSTRUCTIONS_REACH} \
              The result says what became of it in `agents[0].instructions.kind`: \
-             `applies_at_next_run`; `applies_after_compaction` (the agent's model takes new \
-             instructions only at the head of what it reads, so the change does not reach \
-             it at its next run: it waits for the agent's next compaction, which a short \
-             conversation may never reach, and until then the agent follows its earlier \
-             instructions; only its host can bring the change in sooner, by resetting the \
-             agent, which discards its conversation); `applies_at_next_session` with a \
+             `applies_at_next_run`; `applies_at_next_session` with a \
              `reason` (the change \
              does not reach the agent as it runs now, and applies when it next starts a new \
              conversation); `unchanged`.\n\n\
@@ -266,7 +261,8 @@ fn description(name: &str) -> String {
              agent may be needed later; identity_remove is for good.\n\n\
              An agent that still owns mobs it created is not archived: the result is \
              `refused` with `kind` `owns_mobs` and `count`, how many mobs it owns, and nothing \
-             is changed. An archive would remove those mobs. Ask that agent to destroy its \
+             is changed. An archive would remove those mobs. A mob the host has kept is \
+             not counted, and it stays. Ask that agent to destroy its \
              mobs (its mob_destroy tool) and call identity_archive again, or leave the agent \
              as it is.\n\n\
              The schedules that target the agent follow it: an archive pauses its active \
@@ -301,7 +297,8 @@ fn description(name: &str) -> String {
              when the agent may be needed later.\n\n\
              An agent that still owns mobs it created is not removed: the result is \
              `refused` with `kind` `owns_mobs` and `count`, how many mobs it owns, and nothing \
-             is changed. A removal would remove those mobs. Ask that agent to destroy its \
+             is changed. A removal would remove those mobs. A mob the host has kept is \
+             not counted, and it stays. Ask that agent to destroy its \
              mobs (its mob_destroy tool) and call identity_remove again, or leave the agent \
              as it is.\n\n\
              Every schedule that targets the agent is ended (`effect` is `ended`, `count` is \
@@ -962,7 +959,10 @@ impl IdentityAgentTools {
             .change(
                 &self.mob,
                 &caller.requester(),
-                IdentityChangeCall::new(operation_id, change),
+                // The caller is an agent: this surface judges nothing of a
+                // change of tools itself, and the family refuses an agent
+                // every one, named in the request or carried by it.
+                IdentityChangeCall::from_surface(operation_id, change, super::ToolsBySurface::Left),
             )
             .await;
         IdentityToolAnswer::outcome(&outcome)

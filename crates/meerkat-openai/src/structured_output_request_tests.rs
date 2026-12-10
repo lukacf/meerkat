@@ -307,6 +307,83 @@ fn responses_main_and_extraction_requests_with_explicit_cache_breakpoints() {
 }
 
 #[test]
+fn extraction_preserves_schema_like_literals_and_property_names() {
+    let literal = json!({"type": "object", "properties": {"label": "quote"}});
+    let properties = json!({
+        "properties": {"const": literal, "default": literal, "examples": [literal]}
+    });
+    let schema = OutputSchema::new(json!({
+        "type": "object", "properties": properties, "required": ["properties"]
+    }))
+    .unwrap()
+    .strict();
+    let request = extraction_request(
+        "gpt-5.5",
+        run_transcripts().extraction,
+        OpenAiProviderTag::default(),
+        &schema,
+    );
+    let responses = OpenAiClient::new("test-key".to_string());
+    let responses_body = responses.build_request_body(&request).unwrap();
+    let chat = compatible_client();
+    let chat_body = chat.build_chat_completions_body(&request).unwrap();
+    for (client, slot) in [
+        (
+            &responses as &dyn LlmClient,
+            &responses_body["text"]["format"]["schema"],
+        ),
+        (
+            &chat,
+            &chat_body["response_format"]["json_schema"]["schema"],
+        ),
+    ] {
+        let compiled = client.compile_schema(&schema).unwrap();
+        assert_eq!(compiled.schema["additionalProperties"], false);
+        assert_eq!(compiled.schema["properties"], properties);
+        assert_eq!(slot, &compiled.schema);
+    }
+}
+
+#[test]
+fn non_strict_output_preserves_additional_properties_for_validation() {
+    let application = json!({
+        "type": "object", "required": [],
+        "properties": {
+            "entry": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+            "open": {"type": "object", "properties": {}, "required": [], "additionalProperties": true},
+            "closed": {"type": "object", "properties": {}, "required": [], "additionalProperties": false},
+            "counts": {
+                "type": "object", "properties": {}, "required": [],
+                "additionalProperties": {"type": "integer"}
+            }
+        }
+    });
+    let schema = OutputSchema::new(application.clone()).unwrap();
+    let request = extraction_request(
+        "gpt-5.5",
+        run_transcripts().extraction,
+        OpenAiProviderTag::default(),
+        &schema,
+    );
+    let responses = OpenAiClient::new("test-key".to_string());
+    let responses_body = responses.build_request_body(&request).unwrap();
+    let chat = compatible_client();
+    let chat_body = chat.build_chat_completions_body(&request).unwrap();
+    for (client, format) in [
+        (
+            &responses as &dyn LlmClient,
+            &responses_body["text"]["format"],
+        ),
+        (&chat, &chat_body["response_format"]["json_schema"]),
+    ] {
+        let compiled = client.compile_schema(&schema).unwrap();
+        assert_eq!(compiled.schema, application);
+        assert_eq!(format["strict"], false);
+        assert_eq!(format["schema"], compiled.schema);
+    }
+}
+
+#[test]
 fn responses_strict_schema_is_shown_and_sent_closed() {
     let client = OpenAiClient::new("test-key".to_string());
     let schema = review_schema().strict();

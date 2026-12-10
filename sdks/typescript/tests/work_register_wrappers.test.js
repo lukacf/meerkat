@@ -1,0 +1,581 @@
+/**
+ * The responsibility register's read on the TypeScript SDK:
+ * `workgraph/register/read` sends the exact RPC literal with one snake_case
+ * name and reads the answer checked.
+ *
+ * The read is made for the party the host bound on the server; a server
+ * whose host bound none (a plain `rkat-rpc`) refuses `actor_required`, and a
+ * responsibility the party takes no part in is refused
+ * `responsibility_not_found`. The roles, the states of a responsibility, a
+ * proposal and a ruling, a ruling's verdict, a party's `kind` and a
+ * refusal's `code` are closed: a value this SDK does not know fails the read
+ * (`INVALID_RESPONSE`). The source of a decision grant and where an actor's
+ * party was bound from are kept as the server sent them. The RPC serves no
+ * register input: the client has no method that opens, delegates, proposes,
+ * answers, rules or takes over.
+ */
+
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import {
+  MeerkatClient,
+  MeerkatError,
+  WORK_PARTICIPANT_ROLES,
+  WORK_PROPOSAL_STATES,
+  WORK_REGISTER_REFUSAL_CODES,
+  WORK_REGISTER_ROLES,
+  WORK_RESPONSIBILITY_STATES,
+  WORK_RULING_STATES,
+  WORK_VERDICTS,
+  parseWorkRegisterReadback,
+  parseWorkRegisterRefusal,
+  workRegisterRefusal,
+} from "../dist/index.js";
+
+const INCARNATION = "0190a7c8-1111-4222-8333-444455556666";
+const WORK_ID = "work_01a22f26-03b3-7462-bdbc-90f00ab7efd4";
+const CHILD_WORK_ID = "work_01a22f26-03b5-7b0c-9f3d-2f1c5a7e9b10";
+const RESPONSIBILITY_ID = "resp_01a22f26-03b4-708c-980b-9eb8ff77b8ee";
+const PARENT_RESPONSIBILITY_ID = "resp_01a22f26-03b2-7c1e-8a4d-6b0f3e5d7c92";
+const CHILD_RESPONSIBILITY_ID = "resp_01a22f26-03b5-7b0c-9f3d-2f1c6c8d0e21";
+const FIRST_PROPOSAL_ID = "proposal_01a22f26-03b4-708c-980b-9eb965b9ebee";
+const SECOND_PROPOSAL_ID = "proposal_01a22f26-03b4-708c-980b-9ebb225e7c32";
+const FIRST_RULING_ID = "ruling_01a22f26-03b4-708c-980b-9eba72063ce7";
+const SECOND_RULING_ID = "ruling_01a22f26-03b4-708c-980b-9ebc9348c3c8";
+
+// What the server says with the two refusals the read answers.
+const ACTOR_REQUIRED_TEXT = "a register input needs the actor the host bound";
+const NOT_FOUND_TEXT = "no such responsibility for this caller";
+
+const WIRE_TYPES = JSON.parse(
+  readFileSync(
+    fileURLToPath(new URL("../../../artifacts/schemas/wire-types.json", import.meta.url)),
+    "utf8",
+  ),
+);
+
+function member(name, generation) {
+  return {
+    key: { id: `mob/alpha/agent/${name}`, kind: "agent" },
+    kind: "local",
+    seat: { member_generation: generation, mob_incarnation: INCARNATION },
+  };
+}
+
+function actor(name, generation) {
+  return { party: member(name, generation), source: "mob_member" };
+}
+
+function grant() {
+  return {
+    reference: "grant-release-chair",
+    source: { kind: "host_declaration", reference: "mob-definition/alpha" },
+  };
+}
+
+/**
+ * A readback as the server wrote it for the responsible party (`liaison`):
+ * the chair, the decider the host bound, ruled twice, and its second ruling
+ * replaced the first. Nothing was delegated, and the server leaves out an
+ * empty list, so there is no `delegated`.
+ */
+function readback() {
+  return {
+    operative: [
+      {
+        ruling: {
+          affects: [WORK_ID],
+          decider: actor("chair", 5),
+          exceptions: [{ text: "The notes may follow on Tuesday." }],
+          grant: grant(),
+          id: SECOND_RULING_ID,
+          proposal: SECOND_PROPOSAL_ID,
+          responsibility: RESPONSIBILITY_ID,
+          ruled_at: "2026-12-01T01:09:10.196887837Z",
+          scope: ["release.cut"],
+          state: "operative",
+          statement: "Cut on Monday.",
+          supersedes: FIRST_RULING_ID,
+          verdict: "approved",
+        },
+      },
+    ],
+    proposals: [
+      {
+        affects: [WORK_ID],
+        created_at: "2026-12-01T01:09:10.196706305Z",
+        id: FIRST_PROPOSAL_ID,
+        proposer: actor("liaison", 3),
+        proposer_role: "responsible",
+        question: "Cut on Friday?",
+        responsibility: RESPONSIBILITY_ID,
+        ruling: FIRST_RULING_ID,
+        scope: ["release.cut"],
+        state: "ruled",
+      },
+      {
+        affects: [WORK_ID],
+        created_at: "2026-12-01T01:09:10.196849820Z",
+        id: SECOND_PROPOSAL_ID,
+        proposer: actor("liaison", 3),
+        proposer_role: "responsible",
+        question: "Cut on Monday instead?",
+        responsibility: RESPONSIBILITY_ID,
+        ruling: SECOND_RULING_ID,
+        scope: ["release.cut"],
+        state: "ruled",
+      },
+    ],
+    reader_role: "responsible",
+    responsibility: {
+      created_at: "2026-12-01T01:09:10.196410361Z",
+      decider: {
+        at: "2026-12-01T01:09:10.196643240Z",
+        bound_by: actor("liaison", 3),
+        grant: grant(),
+        party: member("chair", 5),
+        scope: ["release.cut"],
+      },
+      id: RESPONSIBILITY_ID,
+      namespace: "default",
+      participants: [
+        {
+          at: "2026-12-01T01:09:10.196534016Z",
+          named_by: actor("liaison", 3),
+          party: member("reviewer", 1),
+          role: "consulted",
+        },
+      ],
+      realm_id: "realm-a",
+      responsible: member("liaison", 3),
+      state: "held",
+      updated_at: "2026-12-01T01:09:10.196887837Z",
+      version: 7,
+      work: WORK_ID,
+    },
+    superseded: [
+      {
+        ruling: {
+          affects: [WORK_ID],
+          decider: actor("chair", 5),
+          exceptions: [{ text: "Not while the audit is open." }],
+          grant: grant(),
+          id: FIRST_RULING_ID,
+          proposal: FIRST_PROPOSAL_ID,
+          responsibility: RESPONSIBILITY_ID,
+          ruled_at: "2026-12-01T01:09:10.196788178Z",
+          scope: ["release.cut"],
+          state: "superseded",
+          statement: "Cut on Friday.",
+          superseded_by: SECOND_RULING_ID,
+          verdict: "approved",
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * The readback with every part the schema names and the base document has
+ * none of: a delegation, a ruling made on the responsibility above (it
+ * carries `inherited_from` beside `ruling`), an open proposal with an
+ * answer, an exception about one work item, the party that delegated the
+ * responsibility, its parent and an earlier responsible party.
+ */
+function fullerReadback() {
+  const document = readback();
+  document.delegated = [
+    {
+      responsibility: CHILD_RESPONSIBILITY_ID,
+      responsible: member("reviewer", 1),
+      work: CHILD_WORK_ID,
+    },
+  ];
+  const inherited = structuredClone(document.operative[0]);
+  inherited.inherited_from = PARENT_RESPONSIBILITY_ID;
+  inherited.ruling.responsibility = PARENT_RESPONSIBILITY_ID;
+  inherited.ruling.exceptions = [
+    { text: "The child item ships a day later.", work: CHILD_WORK_ID },
+  ];
+  delete inherited.ruling.supersedes;
+  document.operative.push(inherited);
+  document.proposals.push({
+    affects: [WORK_ID],
+    answers: [
+      {
+        at: "2026-12-01T01:10:00Z",
+        by: actor("reviewer", 1),
+        role: "consulted",
+        text: "Tuesday suits the reviewers.",
+      },
+    ],
+    created_at: "2026-12-01T01:09:30Z",
+    id: "proposal_01a22f26-03b6-7d2e-8c11-0a9b8c7d6e5f",
+    proposer: actor("reviewer", 1),
+    proposer_role: "consulted",
+    question: "Move the notes to Tuesday?",
+    responsibility: RESPONSIBILITY_ID,
+    scope: ["release.cut"],
+    state: "open",
+  });
+  document.responsibility.parent = PARENT_RESPONSIBILITY_ID;
+  document.responsibility.delegated_by = actor("director", 2);
+  document.responsibility.predecessors = [
+    { party: member("liaison", 2), until: "2026-11-30T09:00:00Z" },
+  ];
+  return document;
+}
+
+function altered(document, path, value) {
+  let target = document;
+  for (const step of path.slice(0, -1)) target = target[step];
+  target[path.at(-1)] = value;
+  return document;
+}
+
+function fakeClient(results) {
+  const client = new MeerkatClient();
+  const calls = [];
+  client.request = async (method, params) => {
+    calls.push([method, params]);
+    const result = results[method];
+    if (result instanceof Error) throw result;
+    return structuredClone(result);
+  };
+  return { client, calls };
+}
+
+function invalidResponse(error) {
+  assert.ok(error instanceof MeerkatError, String(error));
+  assert.equal(error.code, "INVALID_RESPONSE");
+  return true;
+}
+
+function consts(schema) {
+  return schema.oneOf.map((variant) => variant.const);
+}
+
+describe("the register read", () => {
+  it("sends the one name and reads the readback", async () => {
+    const { client, calls } = fakeClient({ "workgraph/register/read": readback() });
+
+    const byId = await client.readWorkGraphRegister({ responsibilityId: RESPONSIBILITY_ID });
+    const byWork = await client.readWorkGraphRegister({ workId: WORK_ID });
+
+    assert.deepEqual(calls, [
+      ["workgraph/register/read", { responsibility_id: RESPONSIBILITY_ID }],
+      ["workgraph/register/read", { work_id: WORK_ID }],
+    ]);
+    // The readback keeps the wire shape.
+    assert.deepEqual(byId, readback());
+    assert.deepEqual(byWork, readback());
+    assert.equal(byId.reader_role, "responsible");
+    assert.equal(byId.responsibility.state, "held");
+    assert.equal(byId.responsibility.version, 7);
+    assert.deepEqual(byId.responsibility.responsible, member("liaison", 3));
+    assert.deepEqual(byId.responsibility.decider.party, member("chair", 5));
+    assert.equal(byId.responsibility.participants[0].role, "consulted");
+    assert.equal(byId.operative[0].ruling.state, "operative");
+    assert.equal(byId.operative[0].ruling.verdict, "approved");
+    assert.equal(byId.operative[0].ruling.supersedes, FIRST_RULING_ID);
+    assert.deepEqual(byId.operative[0].ruling.exceptions, [
+      { text: "The notes may follow on Tuesday." },
+    ]);
+    assert.equal(byId.superseded[0].ruling.state, "superseded");
+    assert.equal(byId.superseded[0].ruling.superseded_by, SECOND_RULING_ID);
+    assert.deepEqual(
+      byId.proposals.map((proposal) => [proposal.id, proposal.state, proposal.ruling]),
+      [
+        [FIRST_PROPOSAL_ID, "ruled", FIRST_RULING_ID],
+        [SECOND_PROPOSAL_ID, "ruled", SECOND_RULING_ID],
+      ],
+    );
+    // The server left out the empty list.
+    assert.equal(byId.delegated, undefined);
+  });
+
+  it("every part the schema names is read", () => {
+    const read = parseWorkRegisterReadback(fullerReadback());
+
+    assert.deepEqual(read, fullerReadback());
+    assert.equal(read.delegated[0].work, CHILD_WORK_ID);
+    assert.equal(read.operative[0].inherited_from, undefined);
+    assert.equal(read.operative[1].inherited_from, PARENT_RESPONSIBILITY_ID);
+    assert.equal(read.operative[1].ruling.exceptions[0].work, CHILD_WORK_ID);
+    assert.equal(read.proposals[2].state, "open");
+    assert.equal(read.proposals[2].ruling, undefined);
+    assert.equal(read.proposals[2].answers[0].role, "consulted");
+    assert.equal(read.responsibility.parent, PARENT_RESPONSIBILITY_ID);
+    assert.deepEqual(read.responsibility.predecessors[0].party, member("liaison", 2));
+  });
+
+  it("a read that names both or neither is refused and sends nothing", async () => {
+    const { client, calls } = fakeClient({ "workgraph/register/read": readback() });
+
+    for (const target of [
+      {},
+      { responsibilityId: RESPONSIBILITY_ID, workId: WORK_ID },
+      { responsibilityId: undefined },
+      { workId: null },
+      undefined,
+    ]) {
+      await assert.rejects(client.readWorkGraphRegister(target), (error) => {
+        assert.ok(error instanceof MeerkatError, String(error));
+        assert.equal(error.code, "INVALID_ARGS");
+        return true;
+      });
+    }
+    assert.deepEqual(calls, []);
+  });
+
+  it("a refused read carries its typed refusal", async () => {
+    // A plain rkat-rpc binds no party and refuses actor_required; a
+    // responsibility the bound party takes no part in is refused
+    // responsibility_not_found, exactly as one that does not exist.
+    for (const [code, text] of [
+      ["actor_required", ACTOR_REQUIRED_TEXT],
+      ["responsibility_not_found", NOT_FOUND_TEXT],
+    ]) {
+      const refused = new MeerkatError("-32602", text, { work_register_refusal: { code } });
+      const { client, calls } = fakeClient({ "workgraph/register/read": refused });
+
+      await assert.rejects(client.readWorkGraphRegister({ workId: WORK_ID }), (error) => {
+        assert.deepEqual(workRegisterRefusal(error), { code });
+        return true;
+      });
+      assert.deepEqual(calls, [["workgraph/register/read", { work_id: WORK_ID }]]);
+    }
+  });
+});
+
+describe("a readback with an unknown closed value fails the read", () => {
+  // One row for each closed vocabulary, at each place the readback holds it.
+  const rows = [
+    ["reader role", ["reader_role"], "auditor"],
+    ["participant role", ["responsibility", "participants", 0, "role"], "observer"],
+    ["proposer role", ["proposals", 2, "proposer_role"], "auditor"],
+    ["answer role", ["proposals", 2, "answers", 0, "role"], "auditor"],
+    ["responsibility state", ["responsibility", "state"], "released"],
+    ["proposal state", ["proposals", 0, "state"], "shelved"],
+    ["operative ruling state", ["operative", 0, "ruling", "state"], "levitating"],
+    ["superseded ruling state", ["superseded", 0, "ruling", "state"], "levitating"],
+    ["ruling verdict", ["operative", 0, "ruling", "verdict"], "deferred"],
+    ["responsible kind", ["responsibility", "responsible", "kind"], "stranger"],
+    ["decider kind", ["responsibility", "decider", "party", "kind"], "stranger"],
+    [
+      "decider bound_by kind",
+      ["responsibility", "decider", "bound_by", "party", "kind"],
+      "stranger",
+    ],
+    ["participant kind", ["responsibility", "participants", 0, "party", "kind"], "stranger"],
+    [
+      "participant named_by kind",
+      ["responsibility", "participants", 0, "named_by", "party", "kind"],
+      "stranger",
+    ],
+    ["delegated_by kind", ["responsibility", "delegated_by", "party", "kind"], "stranger"],
+    ["predecessor kind", ["responsibility", "predecessors", 0, "party", "kind"], "stranger"],
+    ["ruling decider kind", ["operative", 0, "ruling", "decider", "party", "kind"], "stranger"],
+    ["proposer kind", ["proposals", 0, "proposer", "party", "kind"], "stranger"],
+    ["answer by kind", ["proposals", 2, "answers", 0, "by", "party", "kind"], "stranger"],
+    ["delegated responsible kind", ["delegated", 0, "responsible", "kind"], "stranger"],
+  ];
+  for (const [name, path, value] of rows) {
+    it(name, async () => {
+      const document = altered(fullerReadback(), path, value);
+      const { client } = fakeClient({ "workgraph/register/read": document });
+
+      await assert.rejects(
+        client.readWorkGraphRegister({ responsibilityId: RESPONSIBILITY_ID }),
+        (error) => {
+          invalidResponse(error);
+          // The value was refused as one this SDK does not know, by name.
+          assert.match(error.message, /unsupported/);
+          assert.ok(error.message.includes(JSON.stringify(value)), error.message);
+          return true;
+        },
+      );
+    });
+  }
+});
+
+describe("a ruling is held to the list it is in", () => {
+  // A known state in the wrong list is as wrong as an unknown one: what
+  // stands and what was replaced are never read as each other.
+  const rows = [
+    [
+      "a superseded ruling listed as operative",
+      (document) => (document.operative[0].ruling.state = "superseded"),
+      /listed as operative/,
+    ],
+    [
+      "an operative ruling listed as superseded",
+      (document) => (document.superseded[0].ruling.state = "operative"),
+      /listed as superseded/,
+    ],
+    [
+      "a superseded ruling that names no replacement",
+      (document) => delete document.superseded[0].ruling.superseded_by,
+      /superseded_by/,
+    ],
+    [
+      "a superseded ruling whose replacement is null",
+      (document) => (document.superseded[0].ruling.superseded_by = null),
+      /superseded_by/,
+    ],
+    [
+      "an operative ruling that names a replacement",
+      (document) =>
+        (document.operative[0].ruling.superseded_by =
+          "ruling_01a22f26-03b4-708c-980b-9ebc9348c3c9"),
+      /must not name superseded_by/,
+    ],
+  ];
+  for (const [name, alter, said] of rows) {
+    it(name, () => {
+      const document = readback();
+      alter(document);
+      assert.throws(
+        () => parseWorkRegisterReadback(document),
+        (error) => {
+          invalidResponse(error);
+          assert.match(error.message, said);
+          return true;
+        },
+      );
+    });
+  }
+});
+
+describe("the readback's shape", () => {
+  it("a malformed readback fails the read", () => {
+    const { responsibility: _responsibility, ...withoutResponsibility } = readback();
+    const { reader_role: _role, ...withoutReaderRole } = readback();
+    for (const broken of [
+      null,
+      [],
+      withoutResponsibility,
+      withoutReaderRole,
+      altered(readback(), ["responsibility", "version"], "7"),
+      altered(readback(), ["responsibility", "responsible"], "liaison"),
+      altered(readback(), ["responsibility", "participants"], {}),
+      altered(readback(), ["operative"], {}),
+      altered(readback(), ["operative", 0], { state: "operative" }),
+      altered(readback(), ["operative", 0, "ruling", "scope"], "release.cut"),
+      altered(readback(), ["operative", 0, "ruling", "grant"], "grant-release-chair"),
+      altered(readback(), ["operative", 0, "ruling", "grant", "source"], "host"),
+      altered(readback(), ["operative", 0, "ruling", "exceptions", 0], "none"),
+      altered(readback(), ["proposals", 0, "affects"], [7]),
+      altered(readback(), ["proposals", 0, "proposer"], "liaison"),
+    ]) {
+      assert.throws(() => parseWorkRegisterReadback(broken), invalidResponse);
+    }
+  });
+
+  it("a readback keeps the host's own words this SDK does not know", () => {
+    // The source of a grant and where an actor's party was bound from are
+    // the host's statements, not vocabularies this SDK closes: a kind added
+    // later does not fail the read and is kept as it was sent.
+    const document = readback();
+    document.operative[0].ruling.grant.source = { kind: "a_source_added_later", ticket: "CHG-1" };
+    document.responsibility.decider.grant.source = {
+      kind: "principal",
+      key: { kind: "principal", id: "ops" },
+    };
+    document.operative[0].ruling.decider.source = "a_source_added_later";
+    document.operative[0].ruling.scope = ["release.cut", "a.topic.added.later"];
+
+    const read = parseWorkRegisterReadback(structuredClone(document));
+
+    assert.deepEqual(read, document);
+  });
+});
+
+describe("register refusals", () => {
+  it("a refusal reads typed from the error data", () => {
+    const stale = new MeerkatError("-32602", "stale", {
+      work_register_refusal: { code: "stale_register_version", expected: 6, current: 7 },
+    });
+    assert.deepEqual(workRegisterRefusal(stale), {
+      code: "stale_register_version",
+      expected: 6,
+      current: 7,
+    });
+
+    // An error that carries no register refusal is not one.
+    assert.equal(workRegisterRefusal(new MeerkatError("-32602", "plain")), undefined);
+    assert.equal(workRegisterRefusal(new MeerkatError("-32020", "x", { kind: "y" })), undefined);
+    assert.equal(
+      workRegisterRefusal(
+        new MeerkatError("-32602", "x", { work_order_refusal: { code: "actor_required" } }),
+      ),
+      undefined,
+    );
+    assert.equal(workRegisterRefusal(new MeerkatError("-32603", "the server's fault")), undefined);
+    assert.equal(workRegisterRefusal(new Error("not an rpc error")), undefined);
+    assert.equal(workRegisterRefusal(undefined), undefined);
+  });
+
+  it("a refusal outside the closed vocabulary is an error, never another code", () => {
+    // The refusal vocabulary is closed: a code this SDK does not know is
+    // neither dropped (read as no refusal) nor read as another.
+    for (const refusal of [
+      { code: "invented_code" },
+      { code: "responsibility_not_found_v2" },
+      { code: "order_not_found" },
+      { code: 7 },
+      {},
+      "actor_required",
+      { code: "stale_register_version" },
+      { code: "stale_register_version", expected: 6 },
+      { code: "stale_register_version", expected: "6", current: 7 },
+    ]) {
+      assert.throws(() => parseWorkRegisterRefusal(refusal), invalidResponse);
+      const error = new MeerkatError("-32602", "refused", { work_register_refusal: refusal });
+      assert.throws(() => workRegisterRefusal(error), invalidResponse);
+    }
+  });
+
+  it("the refusal codes are the schema's closed vocabulary", () => {
+    const tags = WIRE_TYPES.WireWorkRegisterRefusal.oneOf.map(
+      (variant) => variant.properties.code.const,
+    );
+    assert.deepEqual([...WORK_REGISTER_REFUSAL_CODES], tags);
+    assert.equal(tags.length, 19);
+    assert.ok(WORK_REGISTER_REFUSAL_CODES.includes("actor_required"));
+    assert.ok(WORK_REGISTER_REFUSAL_CODES.includes("responsibility_not_found"));
+    const fields = { stale_register_version: { expected: 6, current: 7 } };
+    for (const code of WORK_REGISTER_REFUSAL_CODES) {
+      const refusal = { code, ...(fields[code] ?? {}) };
+      assert.deepEqual(parseWorkRegisterRefusal(structuredClone(refusal)), refusal);
+      const error = new MeerkatError("-32602", "refused", { work_register_refusal: refusal });
+      assert.deepEqual(workRegisterRefusal(error), refusal);
+    }
+  });
+
+  it("the closed vocabularies are the schema's", () => {
+    const defs = WIRE_TYPES.WorkRegisterReadback.$defs;
+    assert.deepEqual([...WORK_REGISTER_ROLES], consts(defs.WorkRegisterRole));
+    assert.deepEqual([...WORK_PARTICIPANT_ROLES], consts(defs.WorkParticipantRole));
+    assert.deepEqual([...WORK_RESPONSIBILITY_STATES], consts(defs.WorkResponsibilityState));
+    assert.deepEqual([...WORK_PROPOSAL_STATES], consts(defs.WorkProposalState));
+    assert.deepEqual([...WORK_RULING_STATES], consts(defs.WorkRulingState));
+    assert.deepEqual([...WORK_VERDICTS], consts(defs.WorkVerdict));
+    assert.deepEqual([...WORK_RULING_STATES], ["operative", "superseded"]);
+    for (const role of WORK_REGISTER_ROLES) {
+      const document = altered(readback(), ["reader_role"], role);
+      assert.equal(parseWorkRegisterReadback(document).reader_role, role);
+    }
+  });
+});
+
+describe("the public RPC serves the register's readback and no register input", () => {
+  it("the client names the one read and nothing else of the register", () => {
+    const registerMethods = Object.getOwnPropertyNames(MeerkatClient.prototype)
+      .filter((name) => name.includes("WorkGraphRegister"))
+      .sort();
+    assert.deepEqual(registerMethods, ["readWorkGraphRegister"]);
+  });
+});

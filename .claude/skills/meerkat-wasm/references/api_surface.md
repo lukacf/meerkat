@@ -89,6 +89,7 @@ retry.
 | `mob_events` | mob_id, after_cursor (string), limit (u32) | MobEvent[] JSON | async |
 | `mob_spawn` | mob_id, specs JSON | result JSON | async, batch spawn |
 | `mob_retire` | mob_id, agent_identity | `()` | async |
+| `mob_release_member` | mob_id, agent_identity | `()` | async; releases nothing here (this runtime keeps no durable sessions, so the member stays live): answers once the member is idle, refused retryably (`data.kind` `mob_lifecycle_operation_pending`) while it has work in flight |
 | `mob_respawn` | mob_id, agent_identity, initial_message? (tagged prompt JSON, as for `start_turn`) | MobRespawnResult JSON | async, retire + re-spawn same profile; `status` is `completed` or `topology_restore_failed`, with `receipt` and `failed_peer_ids` |
 | `mob_force_cancel` | mob_id, agent_identity | `()` | async, force-cancel an in-flight turn |
 | `mob_stop_member_run` | mob_id, agent_identity, run_id, reason | `WireRunStopReceipt` JSON | async, run-fenced Stop of one exact member run; a stale run id is `not_current` |
@@ -461,4 +462,4 @@ await runtime.destroy();
 - `Session.stopRun(runId, reason)` and `Mob.stopMemberRun(agentIdentity, runId, reason)` validate and return the `WireRunStopReceipt` union (`stopped`, `not_current`, `not_stoppable`).
 - `Session.recallInput(inputId)` validates and returns the `WireQueuedInputRecall` union (`abandoned`, `not_queued`, `already_terminal`).
 - `Session.pollEvents()` and `Session.subscribe()` drain the same buffer; use one of them.
-- `MeerkatError.fromWasm` wraps rejections from `createSession`, `runtime.destroy`, `Session.turn`/`getState`/`destroy`/`wirePeer`/`stopRun`/`interrupt`, and `Mob.spawn`/`respawn`/`stopMemberRun`/`spawnHelper`/`forkHelper`; other wrappers pass the raw WASM rejection through (normally a `{code, message}` JSON string). `Session.destroy()` treats `not_initialized` and `invalid_session_handle` as already gone.
+- `MeerkatError.fromWasm` wraps rejections from `createSession`, `runtime.destroy`, `Session.turn`/`getState`/`destroy`/`wirePeer`/`stopRun`/`interrupt`, and `Mob.spawn`/`respawn`/`releaseMember`/`stopMemberRun`/`spawnHelper`/`forkHelper`; other wrappers pass the raw WASM rejection through (normally a `{code, message}` JSON string). `Session.destroy()` treats `not_initialized` and `invalid_session_handle` as already gone.

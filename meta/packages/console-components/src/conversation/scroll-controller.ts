@@ -13,6 +13,7 @@ import {
   type ConversationScrollAnchor,
   type ConversationScrollMode,
 } from "./scroll-geometry";
+import { selectionChangeIsInTextField } from "./selection-change";
 
 export type ConversationViewportKey = {
   /** Runtime, realm and principal authority, not a display label. */
@@ -466,7 +467,12 @@ export function useConversationScrollController(options: ConversationScrollContr
       noteGesture(delta);
       if (isConversationScrollTarget(event.target, viewport, delta) && canLeaveLiveEdge(delta)) readHistory();
     };
-    const onSelection = () => {
+    const onSelection = (event?: Event) => {
+      // A caret moving in a text field (every key typed into the composer)
+      // selects nothing in the transcript. Its event is left unread: reading
+      // the selection makes the browser lay out at once when a streamed token
+      // has just changed the page.
+      if (selectionChangeIsInTextField(event)) return;
       const selection = viewport.ownerDocument.getSelection();
       if (selection && !selection.isCollapsed && selection.anchorNode && viewport.contains(selection.anchorNode)) readHistory();
     };

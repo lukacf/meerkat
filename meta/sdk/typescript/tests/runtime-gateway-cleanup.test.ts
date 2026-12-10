@@ -7,7 +7,7 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChildProcess } from "node:child_process";
@@ -24,7 +24,8 @@ import {
 /**
  * A stand-in gateway answering every request with `result`. With
  * `stubborn`, it ignores stdin EOF and SIGTERM, so only SIGKILL ends it;
- * `shutdownError` answers `meta/shutdown` with that error.
+ * `shutdownError` answers `meta/shutdown` with that error. Once its
+ * handlers stand it writes `<name>.ready` beside itself (see `standInUp`).
  */
 function writeGateway(
   dir: string,
@@ -50,6 +51,7 @@ function writeGateway(
       options.stubborn
         ? 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);'
         : 'rl.on("close", () => process.exit(0));',
+      'require("node:fs").writeFileSync(__filename.replace(/\\.cjs$/, ".ready"), "");',
       "",
     ].join("\n"),
   );
@@ -58,6 +60,18 @@ function writeGateway(
     mode: 0o755,
   });
   return gateway;
+}
+
+/**
+ * Wait until the stand-in `gatewayBin` is up. Before it is, it has no
+ * handler for SIGTERM, and a stop's SIGTERM would end a stubborn one.
+ */
+async function standInUp(gatewayBin: string): Promise<void> {
+  const ready = gatewayBin.replace(/\.sh$/, ".ready");
+  for (let waited = 0; !existsSync(ready); waited += 5) {
+    if (waited >= 60_000) throw new Error(`the stand-in gateway ${gatewayBin} did not come up`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
 }
 
 /** A short bounded wait for a child's exit, scaling the stop's waits. */
@@ -75,22 +89,38 @@ async function quickWait(child: ChildProcess): Promise<boolean> {
 /**
  * Its gateway survives bounded cleanup while `allowKill` is false: the
  * transport's kill attempts reach the real process only when allowed.
+ *
+ * The short bound of `quickWait` is for the stops that must not settle.
+ * Once a SIGKILL has reached the real process its exit is certain and only
+ * its time is the host's, so from then on the stop's wait is for the exit
+ * itself.
  */
 class StubbornTransport extends PersistentTransport {
   allowKill = false;
   failStartup: Error | null = null;
+  private killed: ChildProcess | null = null;
 
-  constructor(gatewayBin: string) {
-    super(gatewayBin);
-    (this as unknown as { _waitForExit: typeof quickWait })._waitForExit = quickWait;
+  constructor(private readonly standIn: string) {
+    super(standIn);
+    (this as unknown as { _waitForExit: typeof quickWait })._waitForExit = async (child) => {
+      if (this.killed !== child) return quickWait(child);
+      if (child.exitCode === null && child.signalCode === null) await once(child, "exit");
+      return true;
+    };
   }
 
   override async startAsync(): Promise<void> {
+    rmSync(this.standIn.replace(/\.sh$/, ".ready"), { force: true });
     await super.startAsync();
     const child = (this as unknown as { _process: ChildProcess })._process;
     const kill = child.kill.bind(child);
-    child.kill = ((signal?: NodeJS.Signals | number) =>
-      this.allowKill ? kill(signal) : true) as ChildProcess["kill"];
+    child.kill = ((signal?: NodeJS.Signals | number) => {
+      if (!this.allowKill) return true;
+      const sent = kill(signal);
+      if (sent && signal === "SIGKILL") this.killed = child;
+      return sent;
+    }) as ChildProcess["kill"];
+    await standInUp(this.standIn);
     if (this.failStartup !== null) throw this.failStartup;
   }
 }

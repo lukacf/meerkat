@@ -203,6 +203,10 @@ pub(in crate::runtime) struct RetirementState {
     /// transition clears that record, so the stages after it read this.
     registration_refused: bool,
     retirement_started: bool,
+    /// The members marked at this retirement's start because their
+    /// dispatched work reports to the retiring member's session, each with
+    /// the incarnation its mark was recorded at.
+    operation_owner_marks: Vec<super::operation_owner::MarkedMember>,
     terminal_published: bool,
     disposal: Option<DisposalContext>,
     placed_peers: Vec<AgentIdentity>,
@@ -318,12 +322,28 @@ struct RetirementPlacementFence {
     binding_incarnation: Option<u64>,
 }
 
+/// What the begin of a retirement's first stage hands the stage: the
+/// member-live mutation tasks to drain, or the answer the retirement ends
+/// not started with.
+type RetirementFirstStage = Result<tokio::task::JoinSet<MemberLiveMutationCompletion>, MobError>;
+
 enum RetirementObservation {
     SpawnRollback(SpawnRollbackObservation),
     LiveMutations(Vec<Result<MemberLiveMutationCompletion, tokio::task::JoinError>>),
+    /// The first stage of a retirement that has not started ran nothing:
+    /// its begin refused it, and the retirement ends not started with this
+    /// answer.
+    LiveMutationsNotStarted(MobError),
     LiveClosed(Result<(), MobError>),
+    /// What a failed release left of the member's registration was ended,
+    /// or there was nothing of it to end.
+    #[cfg(feature = "runtime-adapter")]
+    LeftoverRegistrationEnded(Result<(), MobError>),
     BeforeAdmissionQuiesced(Result<Option<Arc<dyn CoreCommsRuntime>>, MobError>),
     RuntimeQuiesced(Result<Option<Arc<dyn CoreCommsRuntime>>, MobError>),
+    RuntimeQuiescedAfterDetach(Result<Option<Arc<dyn CoreCommsRuntime>>, MobError>),
+    /// How the quiesce of a placed member on its host ended.
+    PlacedQuiesced(mob_dsl::PlacedRetirementQuiesce),
     IngressDetached(Result<(), MobError>),
     RouteObserved(Result<RetirementRouteObservation, MobError>),
     Routed {
@@ -453,6 +473,95 @@ async fn refused_member_runtime_released(
             .archive_runtime_residue_present(session)
             .await
             .map_err(|error| MobError::Internal(error.to_string()))?)
+}
+
+/// Which of a retirement's quiesces of the member's runtime a stage is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetirementQuiesce {
+    /// Before the admission of a retirement that is taken up again.
+    BeforeAdmission,
+    /// Before the ingress detach: the detach and the stages before it rest
+    /// on a cancelled turn.
+    BeforeDetach,
+    /// Right after the ingress detach, when nothing more is admitted: it
+    /// ends what the member accepted between the quiesce before the detach
+    /// and the detach, and it holds the retirement's one wait for the sends
+    /// of owed answers.
+    AfterDetach,
+}
+
+/// Send what the retiring member's session still owes for ended peer inputs
+/// and wait, in the quiesce that follows the member's ingress detach,
+/// until no answer the session owes for an ended peer input has
+/// its send in flight, for at most the retirement's named bound for it
+/// (`MEMBER_RETIRE_OWED_ANSWER_SEND_WAIT`, a third of a retire's budget) and
+/// never past `deadline`. Then the retirement goes on.
+///
+/// The runtime sends such an answer in work it owns and goes on once the
+/// bound of a pass has passed, while a claimed answer's send may still be
+/// with its transport; a peer drops a frame from a sender it no longer
+/// trusts. The wait keeps the wire standing until the send has ended. A
+/// response handed to an in-process peer whose queue is full has no bound of
+/// its own, so the wait has one: when it passes, the retirement goes on, and
+/// a send still in flight then may meet a peer that drops it.
+///
+/// Before it waits it has the runtime send what is still owed, through the
+/// member's own comms runtime
+/// (`MeerkatMachine::send_owed_peer_end_answers_before_wire_removal`): the
+/// answer for an input a run had taken, which that run's terminal made
+/// owed when the retirement cancelled the run, and the answer for an input
+/// recalled just before the retirement, are sent by the observer of the
+/// input's own end, which may not have got to them yet. The runtime's pass
+/// claims and sends what the observer has not claimed; the observer's own
+/// send is counted like the pass's, so the wait covers whoever claimed. The
+/// pass and the wait share the one bound. The stage hands the pass the
+/// member's comms runtime: the ingress detach ended the session's drain,
+/// and with it the runtime's own hold of the comms runtime it served.
+///
+/// That call of the runtime first ends the session for the records it
+/// holds marked (an input abandoned with its effect in the session's
+/// history while the session lived on), so that their answers are owed and
+/// sent here and not at the runtime's retire, which the archive runs after
+/// the member is gone from its peers' trust. It is therefore made only for
+/// a retirement that ends the session. Its sends run in work the runtime's
+/// cleanup runtime owns, so the bound here drops the wait and never a
+/// claimed send; where that cleanup runtime cannot be started the call does
+/// nothing, the answers stay owed, and the stage only waits.
+///
+/// It is private to the retirement's stages and has one call, in the quiesce
+/// after the detach, for a retirement that ends the session: the earlier
+/// quiesces do not wait (nothing between them and that one takes the wire
+/// away), a retirement that keeps the session for the member's next
+/// incarnation returns before it, and the path that ends a session,
+/// which shares the quiesce's cancels, never does.
+#[cfg(feature = "runtime-adapter")]
+async fn wait_for_owed_peer_end_answer_sends_before_trust_removal(
+    adapter: Option<&Arc<meerkat_runtime::MeerkatMachine>>,
+    comms: Option<&Arc<dyn CoreCommsRuntime>>,
+    session: &SessionId,
+    deadline: Instant,
+) {
+    let Some(adapter) = adapter else {
+        return;
+    };
+    let bound = super::super::provisioner::MEMBER_RETIRE_OWED_ANSWER_SEND_WAIT
+        .min(deadline.saturating_duration_since(Instant::now()));
+    let sent_and_waited = async {
+        if let Some(comms) = comms {
+            adapter
+                .send_owed_peer_end_answers_before_wire_removal(session, comms)
+                .await;
+        }
+        adapter.wait_owed_peer_end_answer_sends(session).await;
+    };
+    if tokio::time::timeout(bound, sent_and_waited).await.is_err() {
+        #[cfg(test)]
+        retirement_stage_test_hooks::record_owed_answer_send_wait_at_its_bound(session);
+        tracing::warn!(
+            session_id = %session,
+            "the retirement went on while an answer for an ended peer input still had its send in flight; it may meet a peer that no longer trusts the member"
+        );
+    }
 }
 
 struct RetirementArchiveObservationSource {
@@ -1106,6 +1215,13 @@ impl MobActor {
         continuation.pending_slots = slots.into();
         for slot in &continuation.pending_slots {
             if let Some(task) = slot.task.as_ref() {
+                // A retirement over a spawn still in flight: the mob keeps
+                // running, and what the aborted task started is unaccounted
+                // until its session's registration has ended.
+                self.idle_marks.note_aborted_task(
+                    &slot.spawn.agent_identity,
+                    &slot.spawn.admitted_bridge_session_id,
+                );
                 task.abort();
             }
         }
@@ -1639,6 +1755,11 @@ impl MobActor {
         match stored {
             Ok(stored) => {
                 self.roster.write().await.apply_event(&stored);
+                // The edge ended with its member: a wake contact a host
+                // gave for its peer ends with it, while the member's
+                // runtime may still be there to clear.
+                let member = continuation.entry.agent_identity.clone();
+                self.end_wake_contacts_of_ended_edges(&member).await;
                 Box::pin(self.retirement_next_external_edge(continuation)).await;
             }
             Err(error) => {
@@ -1827,6 +1948,7 @@ impl MobActor {
             plans.push((identity, plan));
         }
         let provisioner = self.provisioner.clone();
+        let idle_marks = Arc::clone(&self.idle_marks);
         let bridge = self.supervisor_bridge.clone();
         let expected_name = self.comms_name_for(&continuation.entry);
         let rollback_profile = continuation
@@ -1850,10 +1972,37 @@ impl MobActor {
                     RetirementEndpointPlan::Refused(error) => Err(error),
                     RetirementEndpointPlan::Local { entry, member_ref, comms_name, recorded } => async {
                         if let Some(comms) = provisioner.comms_runtime(&member_ref).await {
+                            // The notices of this retirement, or of this spawn rollback, are
+                            // addressed to this object: marked for the idle scan (see
+                            // `idle_marks`), as the wiring resolvers mark theirs.
+                            if let Some(session_id) = entry.bridge_session_id() {
+                                idle_marks.note_inbox_handover(
+                                    session_id,
+                                    &comms,
+                                    None,
+                                    crate::runtime::idle_marks::HandoverSite::RetirementNotices,
+                                );
+                            }
                             let public_key = comms.public_key().ok_or_else(|| MobError::WiringError(format!(
                                 "retirement endpoint requires public key for '{}'", entry.agent_identity,
                             )))?;
-                            let mut spec = provisioner.trusted_peer_spec(&member_ref, &comms_name, &public_key).await?;
+                            // The surviving end of a retiring member's edge is
+                            // read as an unwire reads it: its spec is projected
+                            // from its comms runtime, with no report to that
+                            // member's operation owner. A survivor whose
+                            // operation owner ended is then observed as the
+                            // live local end it is, and its trust row for the
+                            // retiring member is removed with the others. A
+                            // runtime that projects no spec keeps the
+                            // reporting form.
+                            let projected = crate::runtime::provisioner::trusted_peer_spec_from_runtime(
+                                &comms_name,
+                                comms.as_ref(),
+                            )?;
+                            let mut spec = match projected {
+                                Some(spec) => spec,
+                                None => provisioner.trusted_peer_spec(&member_ref, &comms_name, &public_key).await?,
+                            };
                             if let Some(address) = comms.advertised_address() {
                                 spec.address = PeerAddress::parse(&address)
                                     .map_err(|error| MobError::WiringError(error.to_string()))?;
@@ -3955,6 +4104,74 @@ impl MobActor {
         }
     }
 
+    /// Before a retirement starts: end what a failed release left of the
+    /// member's registration. A release whose close failed after the
+    /// registration's teardown began leaves the member Dormant over that
+    /// same registration, which the runtime keeps, with no runtime loop, as
+    /// the anchor a later unregister retries from. It serves nothing and
+    /// refuses every other change, the retirement's ingress detach among
+    /// them, so the retirement retries its unregister first.
+    ///
+    /// A member MobMachine holds Dormant has no wake in flight, so a
+    /// registration its session holds in this step is no wake's. It is read
+    /// here, on the actor, and ended as that exact registration: a wake
+    /// admitted afterwards replaces it with its own, which the retry leaves
+    /// alone, and the retirement then goes its ordinary way. A retry that
+    /// fails ends the retirement not started, with that failure as its
+    /// cause.
+    async fn retirement_end_leftover_registration(&mut self, continuation: RetirementContinuation) {
+        #[cfg(feature = "runtime-adapter")]
+        {
+            let dormant = matches!(
+                self.dsl_authority.state().member_materialization.get(
+                    &mob_dsl::AgentIdentity::from_domain(&continuation.entry.agent_identity)
+                ),
+                Some(mob_dsl::MemberMaterializationPhase::Dormant)
+            );
+            if dormant
+                && let Some(adapter) = self.runtime_adapter.clone()
+                && let Some(session) = continuation.entry.bridge_session_id().cloned()
+                && let Some(leftover) = adapter.current_session_registration_witness(&session).await
+                && !leftover.has_ended()
+                && !adapter.session_has_live_executor_attachment(&session).await
+            {
+                let member = continuation.entry.agent_identity.clone();
+                // Fence scope: self-only; ends the retiring member's own
+                // leftover registration, the exact one read above.
+                self.dispatch_retirement(
+                    continuation,
+                    "retire-leftover-registration",
+                    RetirementFenceScope::SelfOnly,
+                    async move {
+                        let result = match adapter
+                            .unregister_session_registration_until_terminal_if_quiescent(&leftover)
+                            .await
+                        {
+                            Ok(meerkat_runtime::RuntimeSessionQuiescentClose::Busy) => {
+                                Err(MobError::LifecycleOperationPending {
+                                    intent: format!(
+                                        "retirement of member '{member}': its session has work \
+                                         in flight"
+                                    ),
+                                })
+                            }
+                            // Ended by this call, ending under another
+                            // unregister, or replaced meanwhile.
+                            Ok(_) => Ok(()),
+                            Err(error) => Err(MobError::Internal(format!(
+                                "retirement of member '{member}' could not end the registration \
+                                 its failed release left of session {session}: {error}"
+                            ))),
+                        };
+                        RetirementObservation::LeftoverRegistrationEnded(result)
+                    },
+                );
+                return;
+            }
+        }
+        self.retirement_admit(continuation).await;
+    }
+
     async fn retirement_admit(&mut self, mut continuation: RetirementContinuation) {
         let entry = &continuation.entry;
         let identity = mob_dsl::AgentIdentity::from_domain(&entry.agent_identity);
@@ -3966,6 +4183,10 @@ impl MobActor {
         let live = state.live_runtime_ids.contains(&runtime);
         let retiring =
             state.member_state_markers.get(&runtime) == Some(&mob_dsl::MobMemberState::Retiring);
+        // MobMachine routes no runtime retire to a member whose release is
+        // closing its registration: it refuses the start below, and this
+        // fact names that refusal.
+        let release_closing = state.member_release_closing.contains_key(&identity);
         let releasing = if continuation.preserve_binding {
             None
         } else {
@@ -3980,6 +4201,17 @@ impl MobActor {
             _ => None,
         };
         let result = async {
+            // The retirement ends this member's registration, and with it
+            // the operation owner of every member whose dispatched work
+            // reports to its session: each is marked before the start is
+            // journaled. A retirement driven again after its start marks
+            // nobody: its start did.
+            if !continuation.retirement_started
+                && let Some(owner_session) = entry.member_ref.bridge_session_id().cloned()
+            {
+                continuation.operation_owner_marks =
+                    self.mark_members_reporting_to(&owner_session).await?;
+            }
             let journal = self.retirement_started_journal_kind(
                 entry,
                 releasing.as_ref(),
@@ -4035,17 +4267,40 @@ impl MobActor {
                     phase_changed,
                 })?;
             } else if live && !released {
-                let mut prepared = self.prepare_dsl_input_transition(
-                    mob_dsl::MobMachineInput::Retire {
-                        mob_id: mob_dsl::MobId::from_domain(&self.definition.id),
-                        agent_identity: identity.clone(),
-                        agent_runtime_id: runtime.clone(),
-                        generation: mob_dsl::Generation::from_domain(entry.generation),
-                        releasing,
-                        session_id: session.clone(),
-                    },
-                    "handle_retire_inner_mark_retiring",
-                )?;
+                let mut prepared = self
+                    .prepare_dsl_input_transition(
+                        mob_dsl::MobMachineInput::Retire {
+                            mob_id: mob_dsl::MobId::from_domain(&self.definition.id),
+                            agent_identity: identity.clone(),
+                            agent_runtime_id: runtime.clone(),
+                            generation: mob_dsl::Generation::from_domain(entry.generation),
+                            releasing,
+                            session_id: session.clone(),
+                        },
+                        "handle_retire_inner_mark_retiring",
+                    )
+                    .map_err(|error| {
+                        if release_closing {
+                            // The retirement has started nothing: MobMachine
+                            // is unchanged and the member stays seated and
+                            // Live. A release whose close was running when
+                            // the retirement's first stage started is
+                            // answered there, before any step; this answer
+                            // is left for a close that began after that
+                            // stage started, so here the drain of
+                            // member-live mutations and the close of the
+                            // member's live channel have run. Its caller
+                            // tries it again once the release has ended.
+                            MobError::LifecycleOperationPending {
+                                intent: format!(
+                                    "release of member '{}': its registration is closing",
+                                    entry.agent_identity
+                                ),
+                            }
+                        } else {
+                            error
+                        }
+                    })?;
                 Self::require_member_lifecycle_journal_effect(
                     &prepared.transition,
                     journal,
@@ -4123,9 +4378,29 @@ impl MobActor {
                     self.finish_retirement(continuation, Err(error)).await;
                     return;
                 }
-                self.retirement_runtime_quiesce(continuation, false);
+                self.retirement_runtime_quiesce(continuation, RetirementQuiesce::BeforeDetach);
             }
-            Err(error) => self.finish_retirement(continuation, Err(error)).await,
+            Err(error) => {
+                // A retirement that failed before its durable start ended
+                // nobody's operation owner: the marks recorded for it are
+                // taken back. A start row that is durable is replayed as a
+                // started retirement, so its marks stand; so do they when
+                // the journal cannot be read.
+                let marked = std::mem::take(&mut continuation.operation_owner_marks);
+                if !marked.is_empty()
+                    && matches!(
+                        self.retirement_started_event_exists(
+                            &continuation.entry.agent_identity,
+                            continuation.entry.generation,
+                        )
+                        .await,
+                        Ok(false)
+                    )
+                {
+                    self.take_back_operation_owner_marks(&marked).await;
+                }
+                self.finish_retirement(continuation, Err(error)).await;
+            }
         }
     }
 
@@ -4293,7 +4568,338 @@ impl MobActor {
         continuation
             .routes
             .extend(self.take_retirement_routes(&continuation.entry));
-        self.retirement_observe_route(continuation);
+        // The ingress is detached: quiesce the runtime once more, for what
+        // the member accepted between the first quiesce and the detach, and
+        // wait there for the sends of owed answers before the wire goes.
+        // A spawn that is being undone enters the stages at the detach, with
+        // no quiesce before it: its fresh disposal goes on to the route
+        // observation as it always did, with no cancel and no wait here. A
+        // placed member's host was asked to quiesce it before the rollback's
+        // own trust phases; where MobMachine holds no outcome of that for
+        // the incarnation, the host is asked here.
+        if continuation.rollback.is_some() {
+            if self.spawn_rollback_placed_quiesce_owed(&continuation) {
+                self.retirement_placed_quiesce(continuation).await;
+            } else {
+                self.retirement_observe_route(continuation);
+            }
+            return;
+        }
+        self.retirement_runtime_quiesce(continuation, RetirementQuiesce::AfterDetach);
+    }
+
+    /// Whether the rollback of a spawn still has to ask the member's host
+    /// for the retirement quiesce: the member is placed, and MobMachine
+    /// holds no outcome for the retiring incarnation. The answer is read
+    /// from the machine's own entry, so a rollback asks once however often
+    /// its steps are entered.
+    fn spawn_rollback_placed_quiesce_owed(&self, continuation: &RetirementState) -> bool {
+        let state = self.dsl_authority.state();
+        super::super::member_runtime_is_host_owned(state, &continuation.entry.agent_identity)
+            && matches!(
+                state
+                    .placed_retirement_quiesce
+                    .get(&mob_dsl::AgentRuntimeId::from_domain(
+                        &continuation.entry.agent_runtime_id,
+                    )),
+                None | Some(mob_dsl::PlacedRetirementQuiesce::Requested)
+            )
+    }
+
+    /// Where a retirement goes on after the stage "retire-placed-quiesce":
+    /// to the route observation, or, for the rollback of a spawn that asked
+    /// before its placed trust phase, to the first placed edge.
+    async fn retirement_after_placed_quiesce(&mut self, continuation: RetirementContinuation) {
+        if continuation
+            .rollback
+            .as_ref()
+            .is_some_and(|rollback| matches!(rollback.phase, SpawnRollbackPhase::PlacedTrust))
+        {
+            self.spawn_rollback_next_placed_edge(continuation).await;
+        } else {
+            self.retirement_observe_route(continuation);
+        }
+    }
+
+    /// MobMachine's retire of the member whose spawn is being undone. The
+    /// rollback applies it once. For a host-owned member that is before its
+    /// placed trust phase: the host is then asked to quiesce the member
+    /// while its peers still trust it, and both the quiesce's begin and the
+    /// arms that unwire a retiring placed member's edges read the retiring
+    /// mark. For every other member it is the rollback's Retire step, after
+    /// its own notices and trust cleanups, which need the member as it was.
+    fn spawn_rollback_mark_retiring(
+        &mut self,
+        continuation: &mut RetirementContinuation,
+        context: &'static str,
+    ) -> Result<(), MobError> {
+        let runtime = mob_dsl::AgentRuntimeId::from_domain(&continuation.entry.agent_runtime_id);
+        if self
+            .dsl_authority
+            .state()
+            .member_state_markers
+            .get(&runtime)
+            == Some(&mob_dsl::MobMemberState::Retiring)
+        {
+            return Ok(());
+        }
+        let identity = continuation.entry.agent_identity.clone();
+        let plan = self.spawn_rollback_retire_input(continuation)?;
+        let prepared = self.prepare_dsl_input_transition(plan.input, context)?;
+        Self::require_member_lifecycle_journal_effect(
+            &prepared.transition,
+            plan.journal,
+            &identity,
+            &continuation.entry.agent_runtime_id,
+            None,
+            continuation.entry.generation,
+            plan.session,
+            context,
+        )?;
+        continuation.detach =
+            crate::generated::protocol_mob_destroying_session_ingress::extract_obligations(
+                &prepared.transition,
+            );
+        self.commit_prepared_dsl_transition(prepared)?;
+        Ok(())
+    }
+
+    /// The stage "retire-placed-quiesce": the host of a placed member is
+    /// asked to quiesce it, while the member's peers still trust it. In a
+    /// retirement it stands between the quiesce after the ingress detach and
+    /// the route observation; in the rollback of a spawn, before the
+    /// rollback's placed trust phase.
+    ///
+    /// The controller's own quiesce reaches only a session its own runtime
+    /// holds, and a placed member's session lives on its host: there its
+    /// inputs are ended by the host's release, which stands after every trust
+    /// cleanup. So the host is asked first to end what the session has
+    /// admitted and to send what it then owes its peers. MobMachine holds
+    /// the fact: the incarnation is marked `Requested` in this step, the
+    /// stage's end records the outcome, and the arms that authorize a
+    /// retiring host-owned member's trust cleanups require that outcome.
+    /// Every way the quiesce can end is an outcome (a host that does not
+    /// serve it, or that does not answer, included), so it holds no
+    /// retirement. A member this controller's runtime holds goes straight
+    /// on. A retirement that keeps the member's session never comes here
+    /// for a placed member: the respawn plan refuses a same-session
+    /// successor for one.
+    async fn retirement_placed_quiesce(&mut self, continuation: RetirementContinuation) {
+        if !self.begin_placed_retirement_quiesce(&continuation.entry) {
+            self.retirement_after_placed_quiesce(continuation).await;
+            return;
+        }
+        let Some(prepared) = self
+            .prepare_placed_retirement_quiesce(&continuation.entry)
+            .await
+        else {
+            self.retirement_placed_quiesce_resolved(
+                continuation,
+                mob_dsl::PlacedRetirementQuiesce::HostUnavailable,
+            )
+            .await;
+            return;
+        };
+        let bridge = self.supervisor_bridge.clone();
+        let bound = super::super::provisioner::MEMBER_RETIRE_PLACED_QUIESCE_BOUND.min(
+            continuation
+                .deadline
+                .saturating_duration_since(Instant::now()),
+        );
+        // Fence scope: self-only; quiesces the retiring member's own session on its host.
+        self.dispatch_retirement(
+            continuation,
+            "retire-placed-quiesce",
+            RetirementFenceScope::SelfOnly,
+            async move {
+                RetirementObservation::PlacedQuiesced(
+                    super::super::placed_carrier_cleanup::realize_placed_quiesce(
+                        prepared, bridge, bound,
+                    )
+                    .await,
+                )
+            },
+        );
+    }
+
+    /// The end of the stage "retire-placed-quiesce": MobMachine records the
+    /// outcome for the incarnation it marked, and the retirement goes on to
+    /// the route observation. An outcome MobMachine does not take ends this
+    /// drive of the retirement: the trust cleanups that follow would be
+    /// refused for want of it.
+    ///
+    /// The rollback of a spawn differs in one outcome. A retirement goes on
+    /// when no host answered, so that an unreachable host holds no
+    /// retirement. A rollback is owned until it ends and is taken up again
+    /// by a retire of the member, so where no host answered it records no
+    /// outcome and ends this attempt as incomplete: its peers' trust stays
+    /// until an attempt has reached the host.
+    async fn retirement_placed_quiesce_resolved(
+        &mut self,
+        continuation: RetirementContinuation,
+        outcome: mob_dsl::PlacedRetirementQuiesce,
+    ) {
+        if continuation.rollback.is_some()
+            && outcome == mob_dsl::PlacedRetirementQuiesce::HostUnavailable
+        {
+            let identity = continuation.entry.agent_identity.clone();
+            self.finish_retirement(
+                continuation,
+                Err(MobError::RetirementTopologyIncomplete(format!(
+                    "the host of placed member '{identity}', whose spawn is being undone, did \
+                     not answer the retirement quiesce; the member's wiring is left in place \
+                     for the next attempt"
+                ))),
+            )
+            .await;
+            return;
+        }
+        match self.resolve_placed_retirement_quiesce(&continuation.entry, outcome) {
+            Ok(()) => self.retirement_after_placed_quiesce(continuation).await,
+            Err(error) => self.finish_retirement(continuation, Err(error)).await,
+        }
+    }
+
+    /// The first step of a placed member's retirement quiesce, shared by
+    /// the retirement's stage and the destroy's disposal: MobMachine marks
+    /// the member's retiring incarnation `Requested`. `false` where there is
+    /// nothing to ask: the member's runtime is this controller's own, or
+    /// MobMachine marks none. It marks only the current, retiring
+    /// incarnation of a host-owned member, and where it marks none it
+    /// admits no trust cleanup of a retiring member for that incarnation
+    /// either (the same binding, fence and retiring facts guard those arms),
+    /// so nothing waits for an outcome.
+    fn begin_placed_retirement_quiesce(&mut self, entry: &RosterEntry) -> bool {
+        if !super::super::member_runtime_is_host_owned(
+            self.dsl_authority.state(),
+            &entry.agent_identity,
+        ) {
+            return false;
+        }
+        let begun = self.apply_dsl_input_collect_transition(
+            mob_dsl::MobMachineInput::BeginPlacedMemberRetirementQuiesce {
+                agent_identity: mob_dsl::AgentIdentity::from_domain(&entry.agent_identity),
+                agent_runtime_id: mob_dsl::AgentRuntimeId::from_domain(&entry.agent_runtime_id),
+                fence_token: mob_dsl::FenceToken::from_domain(entry.fence_token),
+            },
+            "begin_placed_member_retirement_quiesce",
+        );
+        match begun {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(
+                    mob_id = %self.definition.id,
+                    agent_identity = %entry.agent_identity,
+                    %error,
+                    "a placed member's retirement quiesce was not begun; no host is asked"
+                );
+                false
+            }
+        }
+    }
+
+    /// The second step: the exact committed carrier of the incarnation and
+    /// the host it names. `None` where there is no host to ask: no carrier
+    /// of this generation and fence in the committed phase, a carrier the
+    /// store could not read, or no bound host for it. The caller records
+    /// `HostUnavailable`; the archive reports what is wrong with the
+    /// carrier.
+    async fn prepare_placed_retirement_quiesce(
+        &self,
+        entry: &RosterEntry,
+    ) -> Option<super::super::placed_carrier_cleanup::PreparedPlacedRelease> {
+        let record = match self
+            .runtime_metadata
+            .load_placed_spawn(&self.definition.id, entry.agent_identity.as_str())
+            .await
+        {
+            Ok(record) => record,
+            Err(error) => {
+                tracing::warn!(
+                    mob_id = %self.definition.id,
+                    agent_identity = %entry.agent_identity,
+                    %error,
+                    "a retiring placed member's carrier could not be read; its host is not asked to quiesce it"
+                );
+                None
+            }
+        };
+        let record = record.filter(|record| {
+            record.generation == entry.generation.get()
+                && record.fence_token == entry.fence_token.get()
+                && matches!(
+                    record.phase,
+                    crate::store::PlacedSpawnCarrierPhase::Committed(_)
+                )
+        })?;
+        super::super::placed_carrier_cleanup::prepare_placed_release(
+            &self.definition.id,
+            &record,
+            &self.dsl_authority,
+        )
+        .ok()
+    }
+
+    /// The last step: MobMachine records what the quiesce came to for the
+    /// incarnation it marked.
+    fn resolve_placed_retirement_quiesce(
+        &mut self,
+        entry: &RosterEntry,
+        outcome: mob_dsl::PlacedRetirementQuiesce,
+    ) -> Result<(), MobError> {
+        self.apply_dsl_input_collect_transition(
+            mob_dsl::MobMachineInput::ResolvePlacedMemberRetirementQuiesce {
+                agent_identity: mob_dsl::AgentIdentity::from_domain(&entry.agent_identity),
+                agent_runtime_id: mob_dsl::AgentRuntimeId::from_domain(&entry.agent_runtime_id),
+                outcome,
+            },
+            "resolve_placed_member_retirement_quiesce",
+        )
+        .map(|_| ())
+        .map_err(|error| {
+            MobError::Internal(format!(
+                "the outcome {outcome:?} of a placed member's retirement quiesce was not recorded: {error}"
+            ))
+        })
+    }
+
+    /// The quiesce of a placed member that a mob's destroy disposes. The
+    /// destroy cleans the member's wiring in its own steps, not in the
+    /// retirement's stages, so it runs the same three steps before the
+    /// first of them and awaits the host's answer in place, under the same
+    /// bound or what the destroy's remote cleanup deadline leaves, whichever
+    /// is shorter. What the member's session owes its peers then leaves its
+    /// host while they still trust it, as in a retirement, and the arms that
+    /// authorize the cleanups find an outcome.
+    pub(super) async fn destroy_placed_quiesce(
+        &mut self,
+        entry: &RosterEntry,
+        cleanup_ends_at: Option<Instant>,
+    ) -> Result<(), MobError> {
+        if !self.begin_placed_retirement_quiesce(entry) {
+            return Ok(());
+        }
+        // A destroy's remote cleanup has one deadline for all its members,
+        // read between members. The wait for this member's host takes no
+        // more of it than is left, so a host that does not answer costs the
+        // members behind it nothing beyond that deadline.
+        let bound = super::super::provisioner::MEMBER_RETIRE_PLACED_QUIESCE_BOUND;
+        let bound = match cleanup_ends_at {
+            Some(ends_at) => bound.min(ends_at.saturating_duration_since(Instant::now())),
+            None => bound,
+        };
+        let outcome = match self.prepare_placed_retirement_quiesce(entry).await {
+            Some(prepared) => {
+                super::super::placed_carrier_cleanup::realize_placed_quiesce(
+                    prepared,
+                    self.supervisor_bridge.clone(),
+                    bound,
+                )
+                .await
+            }
+            None => mob_dsl::PlacedRetirementQuiesce::HostUnavailable,
+        };
+        self.resolve_placed_retirement_quiesce(entry, outcome)
     }
 
     /// One step of `MobHandle::retire_at_scope`. MobMachine classifies the
@@ -4674,6 +5280,7 @@ impl MobActor {
             routes: Vec::new(),
             registration_refused,
             retirement_started: false,
+            operation_owner_marks: Vec::new(),
             terminal_published: false,
             disposal: None,
             placed_peers: Vec::new(),
@@ -5014,37 +5621,89 @@ impl MobActor {
             if let Some(admission) = continuation.admission.take() {
                 admission.send_replace(true);
             }
-            self.retirement_runtime_quiesce(continuation, true);
+            self.retirement_runtime_quiesce(continuation, RetirementQuiesce::BeforeAdmission);
         } else {
-            if let Err(error) = self.schedule_retained_member_live_open_cleanups() {
-                self.finish_retirement(continuation, Err(error)).await;
-                return;
-            }
-            let mut tasks = std::mem::take(&mut self.member_live_mutation_tasks);
+            // The first stage decides, in the step that starts it, whether
+            // the retirement runs at all: its begin reads MobMachine's mark
+            // of a release that is closing the member's registration, and
+            // only an unmarked member's retirement schedules the retained
+            // member-live cleanups and takes the member-live mutation tasks
+            // to drain. A stage that waits in the lane's queue has taken
+            // nothing, and a refused retirement has run none of its steps.
+            let identity = continuation.entry.agent_identity.clone();
+            let first = Arc::new(std::sync::Mutex::new(None::<RetirementFirstStage>));
+            let begun = Arc::clone(&first);
+            let begin: super::member_effect_lane::MemberEffectBegin = Box::new(
+                move |actor: &mut MobActor,
+                      effects: super::member_effect_lane::MemberEffectFuture| {
+                    let first = actor.begin_retirement_first_stage(&identity);
+                    *begun
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(first);
+                    effects
+                },
+            );
             // Fence scope: self-only; drains every member-live mutation task, not only this
             // member's, but grants no new peer authorization: each drained operation keeps its
             // own exact-target currentness and cleanup checks (a stale Open goes to exact-channel
             // cleanup, an ambiguous Control is preserved, cleanup obligations are retained) and
             // the outstanding-cleanup refusal below still applies.
-            self.dispatch_retirement(
+            self.dispatch_retirement_beginning(
                 continuation,
                 "retire-live-mutation-drain",
                 RetirementFenceScope::SelfOnly,
                 async move {
-                    let mut completed = Vec::new();
-                    while let Some(joined) = tasks.join_next().await {
-                        completed.push(joined);
+                    let first = first
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    match first {
+                        Some(Ok(mut tasks)) => {
+                            let mut completed = Vec::new();
+                            while let Some(joined) = tasks.join_next().await {
+                                completed.push(joined);
+                            }
+                            RetirementObservation::LiveMutations(completed)
+                        }
+                        Some(Err(error)) => RetirementObservation::LiveMutationsNotStarted(error),
+                        None => RetirementObservation::LiveMutationsNotStarted(MobError::Internal(
+                            "a retirement's first stage ran without its begin".to_string(),
+                        )),
                     }
-                    RetirementObservation::LiveMutations(completed)
                 },
+                Some(begin),
             );
         }
+    }
+
+    /// The step that starts the first stage of a retirement that has not
+    /// started. While MobMachine holds the member's release as closing its
+    /// registration, the retirement is answered "pending" here, before any
+    /// of its steps: the machine would refuse its start (`retirement_admit`),
+    /// and a retirement that cannot start drains and closes nothing.
+    /// Otherwise the retained member-live cleanups are scheduled and the
+    /// member-live mutation tasks are handed to the stage to drain.
+    fn begin_retirement_first_stage(&mut self, identity: &AgentIdentity) -> RetirementFirstStage {
+        let closing = self
+            .dsl_authority
+            .state()
+            .member_release_closing
+            .contains_key(&mob_dsl::AgentIdentity::from_domain(identity));
+        if closing {
+            return Err(MobError::LifecycleOperationPending {
+                intent: format!("release of member '{identity}': its registration is closing"),
+            });
+        }
+        self.schedule_retained_member_live_open_cleanups()?;
+        #[cfg(test)]
+        retirement_stage_test_hooks::record_live_mutation_drain(identity);
+        Ok(std::mem::take(&mut self.member_live_mutation_tasks))
     }
 
     fn retirement_runtime_quiesce(
         &mut self,
         continuation: RetirementContinuation,
-        before_admission: bool,
+        quiesce: RetirementQuiesce,
     ) {
         let session = continuation.entry.bridge_session_id().cloned();
         let member_ref = continuation.entry.member_ref.clone();
@@ -5064,25 +5723,54 @@ impl MobActor {
         let adapter = self.runtime_adapter.clone();
         #[cfg(feature = "runtime-adapter")]
         let ops = self.session_ops_adapter.clone();
+        // The cancel owners this step detaches hold this actor's work guard.
+        #[cfg(feature = "runtime-adapter")]
+        let work_guards = self.work_guards.clone();
+        let stage = match quiesce {
+            RetirementQuiesce::BeforeAdmission | RetirementQuiesce::BeforeDetach => {
+                "retire-runtime-quiesce"
+            }
+            RetirementQuiesce::AfterDetach => "retire-runtime-quiesce-after-detach",
+        };
         // Fence scope: self-only; quiesces the retiring member's own session turn and member
         // comms.
-        self.dispatch_retirement(continuation, "retire-runtime-quiesce", RetirementFenceScope::SelfOnly, async move {
+        self.dispatch_retirement(continuation, stage, RetirementFenceScope::SelfOnly, async move {
             let result = async {
                 if keeps_session {
-                    provisioner.stop_member_runtime_now(&member_ref, None).await?;
+                    // The kept session's runtime was stopped by the quiesce
+                    // before the detach; nothing of it is ended again.
+                    if quiesce != RetirementQuiesce::AfterDetach {
+                        provisioner.stop_member_runtime_now(&member_ref, None).await?;
+                    }
                     return Ok(None);
                 }
                 #[cfg(feature = "runtime-adapter")]
                 if let Some(session) = session.as_ref() {
                     super::super::provisioner::MemberSessionDisposalArc::cancel_active_runtime_turn_before_retire_with_adapter_until(
-                        adapter.as_ref(), Some(&ops), session, deadline,
+                        adapter.as_ref(), Some(&ops), &work_guards, session, deadline,
                     ).await.map_err(|error| {
                         super::super::provisioner::MemberSessionDisposalArc::map_runtime_retirement_error(session, error)
                     })?;
+                    // The member's ingress is detached: nothing more is
+                    // admitted, and the cancels above ended what the member
+                    // accepted between the earlier quiesce and the detach.
+                    // The detach is of the ingress only: the member's own
+                    // sends still leave. The stages after this one remove
+                    // the member from its peers' trust: have the runtime
+                    // send what the session still owes, through the member's
+                    // comms runtime, and wait, both for the retirement's one
+                    // named bound, until none of those sends is in flight.
+                    // This is the one wait of a drive of a retirement.
+                    if quiesce == RetirementQuiesce::AfterDetach {
+                        let comms = provisioner.comms_runtime(&member_ref).await;
+                        wait_for_owed_peer_end_answer_sends_before_trust_removal(
+                            adapter.as_ref(), comms.as_ref(), session, deadline,
+                        ).await;
+                    }
                 }
                 #[cfg(not(feature = "runtime-adapter"))]
                 let _ = (session, deadline);
-                if placed {
+                if placed || quiesce == RetirementQuiesce::AfterDetach {
                     return Ok(None);
                 }
                 if let Some(comms) = provisioner.comms_runtime(&member_ref).await {
@@ -5093,10 +5781,14 @@ impl MobActor {
                 }
                 Ok(None)
             }.await;
-            if before_admission {
-                RetirementObservation::BeforeAdmissionQuiesced(result)
-            } else {
-                RetirementObservation::RuntimeQuiesced(result)
+            match quiesce {
+                RetirementQuiesce::BeforeAdmission => {
+                    RetirementObservation::BeforeAdmissionQuiesced(result)
+                }
+                RetirementQuiesce::BeforeDetach => RetirementObservation::RuntimeQuiesced(result),
+                RetirementQuiesce::AfterDetach => {
+                    RetirementObservation::RuntimeQuiescedAfterDetach(result)
+                }
             }
         });
     }
@@ -5187,13 +5879,28 @@ impl MobActor {
                     );
                 })
             }
+            RetirementObservation::LiveMutationsNotStarted(error) => {
+                boxed_arm_future(move || async move {
+                    self.finish_retirement(continuation, Err(error)).await;
+                })
+            }
             RetirementObservation::LiveClosed(result) => boxed_arm_future(move || async move {
                 if let Err(error) = result {
                     self.finish_retirement(continuation, Err(error)).await;
                 } else {
-                    self.retirement_admit(continuation).await;
+                    self.retirement_end_leftover_registration(continuation)
+                        .await;
                 }
             }),
+            #[cfg(feature = "runtime-adapter")]
+            RetirementObservation::LeftoverRegistrationEnded(result) => {
+                boxed_arm_future(move || async move {
+                    match result {
+                        Ok(()) => self.retirement_admit(continuation).await,
+                        Err(error) => self.finish_retirement(continuation, Err(error)).await,
+                    }
+                })
+            }
             RetirementObservation::BeforeAdmissionQuiesced(result) => {
                 boxed_arm_future(move || async move {
                     match result {
@@ -5214,6 +5921,22 @@ impl MobActor {
                         }
                         Err(error) => self.finish_retirement(continuation, Err(error)).await,
                     }
+                })
+            }
+            RetirementObservation::RuntimeQuiescedAfterDetach(result) => {
+                boxed_arm_future(move || async move {
+                    match result {
+                        // The comms the first quiesce handed on stand: this
+                        // one hands on none.
+                        Ok(_) => self.retirement_placed_quiesce(continuation).await,
+                        Err(error) => self.finish_retirement(continuation, Err(error)).await,
+                    }
+                })
+            }
+            RetirementObservation::PlacedQuiesced(outcome) => {
+                boxed_arm_future(move || async move {
+                    self.retirement_placed_quiesce_resolved(continuation, outcome)
+                        .await;
                 })
             }
             RetirementObservation::IngressDetached(result) => {
@@ -5532,12 +6255,27 @@ impl MobActor {
 
     fn dispatch_retirement(
         &mut self,
+        continuation: RetirementContinuation,
+        context: &'static str,
+        scope: RetirementFenceScope,
+        effect: impl std::future::Future<Output = RetirementObservation>
+        + super::member_effect_lane::MemberEffectSend
+        + 'static,
+    ) {
+        self.dispatch_retirement_beginning(continuation, context, scope, effect, None);
+    }
+
+    /// [`Self::dispatch_retirement`] whose `begin`, when given, runs on the
+    /// actor in the step that starts the stage's effect.
+    fn dispatch_retirement_beginning(
+        &mut self,
         mut continuation: RetirementContinuation,
         context: &'static str,
         scope: RetirementFenceScope,
         effect: impl std::future::Future<Output = RetirementObservation>
         + super::member_effect_lane::MemberEffectSend
         + 'static,
+        begin: Option<super::member_effect_lane::MemberEffectBegin>,
     ) {
         let identity = continuation.entry.agent_identity.clone();
         let ticket = self.next_retirement_ticket;
@@ -5566,7 +6304,7 @@ impl MobActor {
         let commit_identity = identity.clone();
         #[cfg(test)]
         let held = super::retirement_stage_hold::take(&identity, context);
-        self.dispatch_member_effect_parking(
+        self.dispatch_member_effect_parking_beginning(
             MemberEffectRequest {
                 context,
                 members: commit,
@@ -5607,6 +6345,7 @@ impl MobActor {
                 }),
             },
             parked,
+            begin,
         );
     }
 
@@ -5871,6 +6610,12 @@ impl MobActor {
         result: Result<(), MobError>,
     ) -> ActorCommandFuture<'_, ()> {
         boxed_arm_future(move || async move {
+            // Whatever the retirement answered, the wake contacts of this
+            // member's external edges the machine no longer holds end here:
+            // a retirement that failed after an edge was gone ends that
+            // edge's contact too, and one that put an edge back leaves it.
+            let member = continuation.entry.agent_identity.clone();
+            self.end_wake_contacts_of_ended_edges(&member).await;
             if let Some(rollback) = continuation.rollback.as_mut() {
                 if let Err(error) = result {
                     rollback.failure = Some(error);
@@ -6016,7 +6761,7 @@ impl MobActor {
                     .await;
                     if !self.respawn_topology_reply_withheld {
                         let roster = self.roster.clone();
-                        self.actor_io_tasks.spawn(async move {
+                        self.spawn_work("respawn_reply_after_retirement", async move {
                             if let Some(result) = Self::complete_respawn(
                                 roster,
                                 identity,
@@ -6302,6 +7047,7 @@ impl MobActor {
             // A spawn rollback retires a member it provisioned itself.
             registration_refused: false,
             retirement_started: false,
+            operation_owner_marks: Vec::new(),
             terminal_published: false,
             disposal: None,
             placed_peers: Vec::new(),
@@ -6497,7 +7243,15 @@ impl MobActor {
                         self.retirement_observe_endpoints(continuation, false).await;
                     }
                     Some(SpawnRollbackPhase::PlacedTrust) => {
-                        self.spawn_rollback_next_placed_edge(continuation).await;
+                        // The member is retiring and none of its peers'
+                        // trust is cleaned yet: a placed member's host is
+                        // asked to quiesce it first, and the stage's end
+                        // comes back to the first placed edge.
+                        if self.spawn_rollback_placed_quiesce_owed(&continuation) {
+                            self.retirement_placed_quiesce(continuation).await;
+                        } else {
+                            self.spawn_rollback_next_placed_edge(continuation).await;
+                        }
                     }
                     Some(SpawnRollbackPhase::FreshDisposal) => {
                         continuation.deadline = Instant::now() + Duration::from_secs(30);
@@ -6616,6 +7370,16 @@ impl MobActor {
                     if continuation.placement.is_some() {
                         // A host-owned member has no controller-local sender.
                         // Its exact release owns disposal of the remote runtime.
+                        // MobMachine marks it retiring here, ahead of the
+                        // rollback's trust phases, so that its host is asked
+                        // to quiesce it while its peers still trust it.
+                        self.spawn_rollback_mark_retiring(
+                            continuation,
+                            "rollback_failed_spawn_mark_retiring_before_placed_cleanup",
+                        )?;
+                        let rollback = continuation.rollback.as_mut().ok_or_else(|| {
+                            MobError::Internal("missing rollback after retirement admission".into())
+                        })?;
                         rollback.phase = SpawnRollbackPhase::PlacedTrust;
                         continue;
                     }
@@ -6823,25 +7587,10 @@ impl MobActor {
                             "spawn_rollback_wiring_cleanup",
                         )?;
                     }
-                    let plan = self.spawn_rollback_retire_input(continuation)?;
-                    let prepared = self.prepare_dsl_input_transition(
-                        plan.input,
+                    self.spawn_rollback_mark_retiring(
+                        continuation,
                         "rollback_failed_spawn_mark_retiring_after_cleanup",
                     )?;
-                    Self::require_member_lifecycle_journal_effect(
-                        &prepared.transition,
-                        plan.journal,
-                        &identity,
-                        &continuation.entry.agent_runtime_id,
-                        None,
-                        continuation.entry.generation,
-                        plan.session,
-                        "rollback_failed_spawn_mark_retiring_after_cleanup",
-                    )?;
-                    continuation.detach = crate::generated::protocol_mob_destroying_session_ingress::extract_obligations(
-                        &prepared.transition,
-                    );
-                    self.commit_prepared_dsl_transition(prepared)?;
                     let rollback = continuation.rollback.as_mut().ok_or_else(|| {
                         MobError::Internal("missing rollback after retirement admission".into())
                     })?;
@@ -7361,6 +8110,26 @@ pub(crate) mod retirement_stage_test_hooks {
     }
 
     static DEGRADE_BEFORE_INGRESS_DETACH: Mutex<Vec<SessionId>> = Mutex::new(Vec::new());
+    static OWED_ANSWER_SEND_WAITS_AT_THEIR_BOUND: Mutex<Vec<SessionId>> = Mutex::new(Vec::new());
+
+    #[cfg(feature = "runtime-adapter")]
+    pub(super) fn record_owed_answer_send_wait_at_its_bound(session: &SessionId) {
+        OWED_ANSWER_SEND_WAITS_AT_THEIR_BOUND
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(session.clone());
+    }
+
+    /// How many times retirements of `session` waited their whole named
+    /// bound for an owed answer's send in flight, and went on.
+    pub(crate) fn owed_answer_send_waits_at_their_bound(session: &SessionId) -> usize {
+        OWED_ANSWER_SEND_WAITS_AT_THEIR_BOUND
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|waited| *waited == session)
+            .count()
+    }
     static REFUSED_INGRESS_STAGE_RELOADS: Mutex<Vec<SessionId>> = Mutex::new(Vec::new());
     static INGRESS_STAGE_RELOADS: Mutex<Vec<SessionId>> = Mutex::new(Vec::new());
     static FAILING_KEPT_SESSION_RELEASES: Mutex<Vec<SessionId>> = Mutex::new(Vec::new());
@@ -7434,6 +8203,26 @@ pub(crate) mod retirement_stage_test_hooks {
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter(|reloaded| *reloaded == session)
+            .count()
+    }
+
+    static LIVE_MUTATION_DRAINS: Mutex<Vec<crate::ids::AgentIdentity>> = Mutex::new(Vec::new());
+
+    pub(super) fn record_live_mutation_drain(identity: &crate::ids::AgentIdentity) {
+        LIVE_MUTATION_DRAINS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(identity.clone());
+    }
+
+    /// How many times a retirement of `identity` took the member-live
+    /// mutation tasks to drain: the first of its steps.
+    pub(crate) fn live_mutation_drains(identity: &crate::ids::AgentIdentity) -> usize {
+        LIVE_MUTATION_DRAINS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|drained| *drained == identity)
             .count()
     }
 

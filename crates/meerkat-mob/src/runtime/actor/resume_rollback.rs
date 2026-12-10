@@ -70,7 +70,7 @@ impl MobActor {
         pending.in_flight = true;
         let attempt = pending.attempt.clone();
         let command_tx = self.command_tx.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("explicit_resume_rollback_retry", async move {
             tokio::time::sleep(delay).await;
             if command_tx
                 .send(RoutedMobCommand::internal(
@@ -137,7 +137,7 @@ impl MobActor {
         };
         let context = self.detached_member_readiness_context();
         let command_tx = self.command_tx.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("explicit_resume_rollback_stops", async move {
             // Each member's end of turn is a typed signal; the rollback
             // deadline is only the hang guard over the concurrent join.
             let outcomes = context

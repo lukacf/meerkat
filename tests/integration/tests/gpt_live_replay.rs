@@ -57,9 +57,8 @@ use meerkat::experimental_gpt_live::{
     ExperimentalLiveOpenAuthorityError, ExperimentalLiveOpenAuthorityProvider,
     ExperimentalLivePublicObservation, ExperimentalLivePublicObservationDeliveryError,
     ExperimentalLivePublicObservationPublisher, GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID,
-    GPT_LIVE_PUBLIC_MODEL, LIVE_LATE_SUMMARY_PREFIX, LIVE_RUNTIME_WORK_PREFIX,
-    PublicGptLiveInstructionsPreface, PublicGptLiveOpenAuthorityConfig,
-    PublicGptLivePlaybackPolicy, provider_recording,
+    LIVE_LATE_SUMMARY_PREFIX, LIVE_RUNTIME_WORK_PREFIX, PublicGptLiveInstructionsPreface,
+    PublicGptLiveOpenAuthorityConfig, PublicGptLivePlaybackPolicy, provider_recording,
 };
 use meerkat::session_runtime::live_orchestration::ExperimentalLiveChannelOpenError;
 use meerkat::session_runtime::live_summary::{
@@ -108,6 +107,10 @@ const BINDING: &str = "openai_api_key";
 /// The replay never reaches a real provider: the cassette ignores the key.
 const FIXTURE_SECRET: &str = "replay-fixture-key-not-a-secret";
 const EXECUTOR_MODEL: &str = "gpt-5.6-sol";
+/// The model the fixtures were recorded against. The replayed host pins it
+/// (a released public Live row beside the default `gpt-live-1.1`), so the
+/// tape and the session it is played into name the same model.
+const RECORDED_LIVE_MODEL: &str = "gpt-live-1";
 /// Any non-blank offer: the broker forwards it, the cassette ignores it.
 const OFFER_SDP: &str = "v=0\r\nREPLAY_OFFER_SDP";
 /// Safety bound on host-side convergence waits (custody, delegation
@@ -830,7 +833,7 @@ async fn open_replay_host(
                 principal_id: "replay-operator",
             }),
             execution_identity: meerkat_core::SessionLlmIdentity {
-                model: GPT_LIVE_PUBLIC_MODEL.to_string(),
+                model: RECORDED_LIVE_MODEL.to_string(),
                 provider: meerkat_core::Provider::OpenAI,
                 self_hosted_server_id: None,
                 provider_params: None,

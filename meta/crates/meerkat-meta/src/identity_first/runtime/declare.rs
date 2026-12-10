@@ -114,6 +114,66 @@ pub(super) struct DeclarationInputs {
     rows_settled: bool,
 }
 
+/// What a declaration of an identity does with its pending first-boot row
+/// ([`first_boot_row_carry`]).
+pub(super) enum FirstBootRowCarry {
+    /// The declaration carries this request to Core.
+    Request(meerkat_mob::FirstBootRequest),
+    /// The row is carried out and Core holds the identity seated on no
+    /// session: nothing is carried, and a declaration settles the row.
+    Settled,
+    /// Core's history contradicts the row: the identity is refused before
+    /// Core is asked.
+    Refused(IdentityRuntimeError),
+}
+
+/// What a declaration of `identity` does with its pending first-boot `row`,
+/// by the row's state in Core's member `history`. A read: nothing is settled
+/// here.
+///
+/// A row still to do carries its own request. A row carried out already
+/// carries a resume of the session Core holds the identity on, which ends
+/// Core's first-boot preparation of it and starts nothing; an identity Core
+/// holds seated on no session has its preparation ended by the seat its
+/// declaration owes, and carries nothing.
+pub(super) fn first_boot_row_carry(
+    identity: &AgentIdentity,
+    row: &FirstBootRow,
+    history: &meerkat_mob::MemberBindingHistory,
+) -> FirstBootRowCarry {
+    match row.state_in(history) {
+        FirstBootRowState::ToDo => FirstBootRowCarry::Request(match row {
+            FirstBootRow::Resume { session, .. } => meerkat_mob::FirstBootRequest::Resume {
+                session_id: session.clone(),
+            },
+            FirstBootRow::Fresh { .. } => meerkat_mob::FirstBootRequest::Fresh,
+        }),
+        FirstBootRowState::Done => {
+            let member = crate::member_comms_id::roster_member_id_for_identity(identity.as_str());
+            match history
+                .last_binding(&member)
+                .filter(|binding| binding.is_live())
+                .and_then(|binding| binding.session_id().cloned())
+            {
+                Some(session_id) => {
+                    FirstBootRowCarry::Request(meerkat_mob::FirstBootRequest::Resume { session_id })
+                }
+                None => FirstBootRowCarry::Settled,
+            }
+        }
+        FirstBootRowState::Contradicted {
+            core_session,
+            detail,
+        } => FirstBootRowCarry::Refused(IdentityRuntimeError::FirstBootRowRefused {
+            identity: identity.clone(),
+            kind: row.kind(),
+            manifest_session: row.session().clone(),
+            core_session,
+            detail,
+        }),
+    }
+}
+
 /// How a roster's declaration holds the declared identities' lifecycle locks
 /// ([`IdentityRuntime::declare_roster`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1762,58 +1822,16 @@ impl IdentityRuntime {
                 }
             })?;
             for (identity, row) in listed {
-                match row.state_in(&history) {
-                    FirstBootRowState::ToDo => {
-                        let request = match &row {
-                            FirstBootRow::Resume { session, .. } => {
-                                meerkat_mob::FirstBootRequest::Resume {
-                                    session_id: session.clone(),
-                                }
-                            }
-                            FirstBootRow::Fresh { .. } => meerkat_mob::FirstBootRequest::Fresh,
-                        };
+                match first_boot_row_carry(&identity, &row, &history) {
+                    FirstBootRowCarry::Request(request) => {
                         first_boot.insert(identity, request);
                     }
-                    // Carried out already. A resume of the session Core holds
-                    // the identity on ends Core's first-boot preparation of it
-                    // and starts nothing; an identity Core holds seated on no
-                    // session has its preparation ended by the seat its
-                    // declaration owes.
-                    FirstBootRowState::Done => {
-                        let member = crate::member_comms_id::roster_member_id_for_identity(
-                            identity.as_str(),
-                        );
-                        match history
-                            .last_binding(&member)
-                            .filter(|binding| binding.is_live())
-                            .and_then(|binding| binding.session_id().cloned())
-                        {
-                            Some(session_id) => {
-                                first_boot.insert(
-                                    identity,
-                                    meerkat_mob::FirstBootRequest::Resume { session_id },
-                                );
-                            }
-                            None => {
-                                self.settle_first_boot_row_in_memory(&identity);
-                                rows_settled = true;
-                            }
-                        }
+                    FirstBootRowCarry::Settled => {
+                        self.settle_first_boot_row_in_memory(&identity);
+                        rows_settled = true;
                     }
-                    FirstBootRowState::Contradicted {
-                        core_session,
-                        detail,
-                    } => {
-                        refused.insert(
-                            identity.clone(),
-                            IdentityRuntimeError::FirstBootRowRefused {
-                                identity,
-                                kind: row.kind(),
-                                manifest_session: row.session().clone(),
-                                core_session,
-                                detail,
-                            },
-                        );
+                    FirstBootRowCarry::Refused(error) => {
+                        refused.insert(identity, error);
                     }
                 }
             }
@@ -2397,5 +2415,6 @@ fn role_migration_held(
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[path = "declare_tests.rs"]
 mod tests;

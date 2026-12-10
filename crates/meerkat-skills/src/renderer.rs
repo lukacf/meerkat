@@ -148,6 +148,10 @@ pub fn render_injection_with_limit(key: &SkillKey, body: &str, max_bytes: usize)
             max_bytes,
         );
         let marker = "[truncated]";
+        if max_bytes < marker.len() {
+            // Even the ASCII truncation marker must respect the host's cap.
+            return marker[..max_bytes].to_owned();
+        }
         let target = max_bytes - marker.len();
         // Find a valid char boundary at or before the target position.
         let boundary = floor_char_boundary(&content, target);
@@ -320,6 +324,15 @@ mod tests {
         let output = render_injection(&key, body);
         assert!(output.contains(r"<\/skill>"));
         assert!(!output.contains("</SKILL>"));
+    }
+
+    #[test]
+    fn a_limit_smaller_than_the_truncation_marker_is_respected() {
+        let key = test_key("bounded");
+        for limit in 0..="[truncated]".len() {
+            let output = render_injection_with_limit(&key, "a complete document", limit);
+            assert_eq!(output, &"[truncated]"[..limit]);
+        }
     }
 
     #[test]

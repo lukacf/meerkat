@@ -6,7 +6,10 @@
 //!
 //! - takes its source's role, profile and model overrides and runtime mode,
 //!   and (through the durable fork) its application labels, context and tool
-//!   overlay, so it runs with the source's tools;
+//!   overlay, so it runs with the tools its source's profile gives. A tool
+//!   the source has by its own record's tool choice alone is not among
+//!   them: that choice is the one agent's, and the side chat is built on
+//!   the profile;
 //! - has exactly its source's audience: every agent check on a side chat is
 //!   its source's. A rule that matches the source (by identity, role or
 //!   labels) or the source's own lineage covers its side chats for every
@@ -839,7 +842,9 @@ pub async fn fork_side_chat(
         }
     }
     // The source's role, profile and model overrides and runtime mode, as a
-    // `fork_off` child gets them: the side chat runs with the source's tools.
+    // `fork_off` child gets them: the side chat runs with the tools the
+    // source's profile gives, and with none the source has by its own
+    // record's tool choice alone.
     // It is exempt from the mob definition's wiring rules, so it is seated
     // with no peer edge, and no member seated after it is wired to it.
     let mut spec = SpawnMemberSpec::new(source.role, meerkat_mob::AgentIdentity::from(child_alias))
@@ -1471,6 +1476,7 @@ async fn activate_in_child(
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;

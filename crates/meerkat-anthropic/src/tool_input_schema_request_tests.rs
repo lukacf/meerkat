@@ -260,6 +260,26 @@ fn variants_defining_a_property_differently_emit_a_property_level_any_of() {
 }
 
 #[test]
+fn root_union_tool_parameters_keep_every_target_shape() {
+    let path = json!({"type": "string"});
+    let inline = json!({"type": "object", "properties": {"body": {"type": "string"}}});
+    for keyword in ["oneOf", "anyOf"] {
+        for (first, second) in [(&path, &inline), (&inline, &path)] {
+            let schema = json!({"type": "object", (keyword): [
+                {"type": "object", "properties": {"target": first}, "required": ["target"]},
+                {"type": "object", "properties": {"target": second}, "required": ["target"]}
+            ]});
+            let emitted = emitted_input_schema("lookup", schema);
+            let validator = jsonschema::Validator::new(&emitted).unwrap();
+            assert!(validator.is_valid(&json!({"target": "document.txt"})));
+            assert!(validator.is_valid(&json!({"target": {"body": "document"}})));
+            assert!(!validator.is_valid(&json!({"target": 42})));
+            assert!(!validator.is_valid(&json!({})));
+        }
+    }
+}
+
+#[test]
 fn definitions_that_all_apply_emit_a_property_level_all_of() {
     let all_of_members = json!({
         "allOf": [

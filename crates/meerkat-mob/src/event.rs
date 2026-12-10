@@ -83,6 +83,121 @@ impl NewMobEvent {
     }
 }
 
+/// A host's record in a mob's journal.
+///
+/// A mob's journal holds two kinds of row in one cursor sequence: the mob's
+/// events ([`MobEvent`]) and records a host writes about the mob. A record
+/// is not an event. The event reads (a replay, a poll, an event
+/// subscription) do not answer it; it is read with the journal
+/// ([`crate::store::MobEventStore::replay_journal`]). Its cursor is the
+/// journal's, so the cursors of the events around it are not consecutive.
+///
+/// A release that does not know a record's kind refuses the mob's store as
+/// unreadable and keeps it, as it does for an event kind it does not know.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct MobJournalRecord {
+    /// The record's place in the journal's cursor sequence, assigned by the
+    /// store.
+    pub cursor: u64,
+    /// Timestamp when the record was appended.
+    pub timestamp: DateTime<Utc>,
+    /// Mob the record is about.
+    pub mob_id: MobId,
+    /// What is recorded.
+    pub kind: MobJournalRecordKind,
+}
+
+/// What a [`MobJournalRecord`] records. Non-exhaustive: a later release can
+/// record another fact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum MobJournalRecordKind {
+    /// The host keeps the mob past the archive of its owner session: the
+    /// owner-archive cleanup the binding owes is cleared.
+    ///
+    /// This record is a durable projection of
+    /// `MobMachineEffect::OwnerArchiveCleanupCleared`. Only the host's
+    /// explicit act writes it; nothing writes it at a retire, at a restore
+    /// or at an upgrade. Replay feeds it back through
+    /// `MobMachineSignal::RecoverOwnerArchiveCleanupCleared`, in journal
+    /// order with the mob's events; the restore reads the recovered machine
+    /// state, not this record directly.
+    MobOwnerArchiveCleanupCleared,
+    /// A record of a member's operation owner: the registration of the
+    /// session the member reports its dispatched work to ended, the host
+    /// released the member from that owner, or an end that was recorded
+    /// was not applied ([`MemberOperationOwnerRecord`]).
+    ///
+    /// This record is the durable projection of the MobMachine effects
+    /// `MemberOperationOwnerEndedMarked`, `MemberReleasedFromOperationOwner`
+    /// and `MemberOperationOwnerEndedUnmarked`. Its writer appends it before
+    /// the act it records is answered. Replay feeds it back, in journal
+    /// order with the mob's events, through
+    /// `MobMachineSignal::RecoverMemberOperationOwnerEnded`,
+    /// `RecoverMemberReleasedFromOperationOwner` and
+    /// `RecoverMemberOperationOwnerEndNotApplied`. A release that does not
+    /// know this kind refuses the mob's store as unreadable and keeps it. A
+    /// build that knows the kind and not a record's word holds the member
+    /// the record is about as one whose operation owner ended, or refuses
+    /// the store as unreadable where it cannot hold it (the member holds a
+    /// recorded release).
+    MemberOperationOwnerRecorded(MemberOperationOwnerJournalRecord),
+}
+
+/// The stored type tags of the journal's records: a stored row whose kind
+/// has one of them is a [`MobJournalRecord`], every other row an event.
+#[cfg(not(target_arch = "wasm32"))]
+const MOB_JOURNAL_RECORD_TYPES: [&str; 2] = [
+    "mob_owner_archive_cleanup_cleared",
+    MEMBER_OPERATION_OWNER_RECORD_TYPE,
+];
+
+/// The stored type tag of a record of a member's operation owner.
+#[cfg(not(target_arch = "wasm32"))]
+const MEMBER_OPERATION_OWNER_RECORD_TYPE: &str = "member_operation_owner_recorded";
+
+/// A mob store's journal as one read found it: its events and its records,
+/// each in cursor order. The two share one cursor sequence.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct MobJournal {
+    /// The journal's events, of every mob the store holds.
+    pub events: Vec<MobEvent>,
+    /// The journal's records, of every mob the store holds.
+    pub records: Vec<MobJournalRecord>,
+}
+
+impl MobJournal {
+    pub(crate) fn new(events: Vec<MobEvent>, records: Vec<MobJournalRecord>) -> Self {
+        Self { events, records }
+    }
+}
+
+/// A new record before store assignment (no cursor).
+#[derive(Debug, Clone)]
+pub struct NewMobJournalRecord {
+    /// Mob the record is about.
+    pub(crate) mob_id: MobId,
+    /// Optional timestamp override (primarily for deterministic tests).
+    pub(crate) timestamp: Option<DateTime<Utc>>,
+    /// What is recorded.
+    pub(crate) kind: MobJournalRecordKind,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl NewMobJournalRecord {
+    /// Test support: a record to inject into a mob store's journal.
+    pub fn for_test(mob_id: MobId, kind: MobJournalRecordKind) -> Self {
+        Self {
+            mob_id,
+            timestamp: None,
+            kind,
+        }
+    }
+}
+
 /// Backend-neutral transport reference to a mob member.
 ///
 /// Identity (`AgentIdentity`, machine-owned bindings) and transport
@@ -251,6 +366,11 @@ impl<'de> Deserialize<'de> for MemberRef {
 // predates it ignores it, and reads the member's seat from the row's older
 // members.
 const CURRENT_STORED_MOB_EVENT_SCHEMA_VERSION: u32 = 9;
+
+/// A reader that predates first-turn admission must refuse this membership
+/// row rather than replay the saved prompt as a direct input.
+#[cfg(not(target_arch = "wasm32"))]
+const INITIAL_TURN_MEMBERSHIP_VERSION: u32 = 11;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn stored_mob_event_format_error(message: impl Into<String>) -> serde_json::Error {
@@ -1090,6 +1210,22 @@ pub struct AttributedEvent {
     pub envelope: EventEnvelope<AgentEvent>,
 }
 
+/// How the incarnation admits its recorded first message. Older records
+/// contain a direct input; only a spawned initial turn uses member dispatch.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum RecordedKickoffPrompt {
+    Direct(meerkat_core::types::ContentInput),
+    InitialTurn(meerkat_core::types::ContentInput),
+}
+
+impl RecordedKickoffPrompt {
+    pub(crate) fn content(&self) -> &meerkat_core::types::ContentInput {
+        match self {
+            Self::Direct(prompt) | Self::InitialTurn(prompt) => prompt,
+        }
+    }
+}
+
 /// Public identity-native member spawn payload.
 ///
 /// The bridge/session carrier and exact generation-scoped peer endpoint are
@@ -1207,7 +1343,7 @@ pub struct MemberSpawnedEvent {
     /// internal event codec, like `bridge_member_ref`; journals written
     /// before it decode it as absent.
     #[serde(skip, default)]
-    pub(crate) kickoff_prompt: Option<meerkat_core::types::ContentInput>,
+    pub(crate) kickoff_prompt: Option<RecordedKickoffPrompt>,
     /// Whether this row seats a fresh member whose session does not exist
     /// yet: a dormant seat creates nothing, and the member's first wake
     /// creates its session through the spawn provision path, with the host's
@@ -1499,12 +1635,22 @@ impl MemberSpawnedEvent {
         mut self,
         kickoff_prompt: Option<meerkat_core::types::ContentInput>,
     ) -> Self {
-        self.kickoff_prompt = kickoff_prompt;
+        self.kickoff_prompt = kickoff_prompt.map(RecordedKickoffPrompt::Direct);
         self
     }
 
     pub(crate) fn kickoff_prompt(&self) -> Option<&meerkat_core::types::ContentInput> {
-        self.kickoff_prompt.as_ref()
+        self.kickoff_prompt
+            .as_ref()
+            .map(RecordedKickoffPrompt::content)
+    }
+
+    pub(crate) fn with_initial_turn_prompt(
+        mut self,
+        prompt: meerkat_core::types::ContentInput,
+    ) -> Self {
+        self.kickoff_prompt = Some(RecordedKickoffPrompt::InitialTurn(prompt));
+        self
     }
 
     pub(crate) fn with_bridge_member_ref(mut self, bridge_member_ref: Option<MemberRef>) -> Self {
@@ -1564,6 +1710,97 @@ impl MemberSpawnedEvent {
         self.direct_member_fence.as_ref()
     }
 }
+
+/// What a [`MobJournalRecordKind::MemberOperationOwnerRecorded`] record
+/// says of a member's operation owner. Non-exhaustive: a later release can
+/// record another fact without another record kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum MemberOperationOwnerRecord {
+    /// The registration of the session the member reports its dispatched
+    /// work to ended, or a load could not confirm that session as live: the
+    /// member is refused until its host releases it.
+    OwnerEnded,
+    /// The host released the member from its operation owner: the member
+    /// owns its own work from its next wake on, whenever its former owner
+    /// ends.
+    Released,
+    /// The end an earlier `owner_ended` row recorded was not applied (the
+    /// verb that would have ended the owner answered an error).
+    OwnerEndNotApplied,
+}
+
+/// Public payload of a record of a member's operation owner
+/// ([`MobJournalRecordKind::MemberOperationOwnerRecorded`]).
+///
+/// The session the member sat on when the fact was recorded is kept as
+/// crate-internal replay metadata only; it is stored with the record and is
+/// intentionally not part of the public payload.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MemberOperationOwnerJournalRecord {
+    /// The member the record is about.
+    pub agent_identity: AgentIdentity,
+    /// What is recorded. For a stored record whose word this build does not
+    /// know (a later release's), this reads
+    /// [`MemberOperationOwnerRecord::OwnerEnded`]: the load holds the member
+    /// the record is about, as it does for a recorded end, and refuses the
+    /// journal as unreadable where it cannot hold it (the member holds a
+    /// recorded release). That hold is lifted by a later
+    /// [`MemberOperationOwnerRecord::Released`] about the member and by no
+    /// other word this build knows: a later
+    /// [`MemberOperationOwnerRecord::OwnerEndNotApplied`] leaves the member
+    /// held.
+    ///
+    /// A public reader cannot tell the two apart: this field reads
+    /// `OwnerEnded` for a word this build does not know as it does for a
+    /// recorded end, and the payload's own serialization writes
+    /// `owner_ended`. The store's codec keeps the stored word.
+    pub record: MemberOperationOwnerRecord,
+    /// The session the member sat on when the fact was recorded. Stored
+    /// only by the internal journal codec.
+    #[serde(skip, default)]
+    pub(crate) session_id: Option<SessionId>,
+    /// The stored word, when this build does not know it: kept as it was
+    /// stored and written back as it was stored, also by a store that
+    /// writes again a record it read (a host store's checkpoint does). The
+    /// word is all that is kept: a member of the stored payload that this
+    /// build does not know is not read, and a store that writes the record
+    /// again writes it without that member.
+    #[serde(skip, default)]
+    pub(crate) unknown_word: Option<String>,
+}
+
+impl MemberOperationOwnerJournalRecord {
+    pub(crate) fn new(
+        agent_identity: AgentIdentity,
+        record: MemberOperationOwnerRecord,
+        session_id: SessionId,
+    ) -> Self {
+        Self {
+            agent_identity,
+            record,
+            session_id: Some(session_id),
+            unknown_word: None,
+        }
+    }
+
+    /// The session the member sat on when the fact was recorded; `None` for
+    /// a row whose stored form holds none.
+    pub(crate) fn session_id(&self) -> Option<&SessionId> {
+        self.session_id.as_ref()
+    }
+
+    /// The stored word of a record whose word this build does not know;
+    /// `None` for a record of a word it knows.
+    pub(crate) fn unknown_word(&self) -> Option<&str> {
+        self.unknown_word.as_deref()
+    }
+}
+
+/// The stored key of [`MemberOperationOwnerJournalRecord::session_id`].
+const MEMBER_OPERATION_OWNER_SESSION_KEY: &str = "operation_owner_member_session_id";
 
 /// Public identity-native payload for a recovered session binding.
 ///
@@ -1733,6 +1970,17 @@ pub struct MemberRetiredFacts {
     /// retirement), as the terminal step read it: the replay moves the
     /// identity's life marker again for such a row. Stored only when true.
     pub(crate) identity_ended: bool,
+    /// The background shell jobs of the retired incarnation's session that
+    /// had not ended when its retirement recorded this row, each by its job
+    /// id: jobs that were asked to end at the session's archive and whose
+    /// end was not yet recorded, and jobs that archive did not reach. A job
+    /// named here may have ended since; its own read says. `Some` when the
+    /// retirement's read of the archived session answered: an empty list is
+    /// that read's word that none was left. `None` when nothing is known:
+    /// the retirement archived no session, the session service could not
+    /// say or refused the read, or the row was written before this fact.
+    /// Stored whenever it is `Some`, an empty list included.
+    pub(crate) jobs_not_ended: Option<Vec<String>>,
 }
 
 impl MemberRetiredFacts {
@@ -1749,6 +1997,7 @@ impl MemberRetiredFacts {
             unknown_identity_entry: None,
             rotation,
             identity_ended: false,
+            jobs_not_ended: None,
         }
     }
 
@@ -1757,6 +2006,16 @@ impl MemberRetiredFacts {
     #[must_use]
     pub(crate) fn with_identity_ended(mut self, identity_ended: bool) -> Self {
         self.identity_ended = identity_ended;
+        self
+    }
+
+    /// These facts, recording what the retirement's read of the archived
+    /// session answered about its background shell jobs that had not ended:
+    /// `Some` with the read's list (empty when none was left), `None` when
+    /// no read answered.
+    #[must_use]
+    pub(crate) fn with_jobs_not_ended(mut self, jobs_not_ended: Option<Vec<String>>) -> Self {
+        self.jobs_not_ended = jobs_not_ended;
         self
     }
 }
@@ -1815,6 +2074,14 @@ impl MemberRetiredFacts {
         if self.identity_ended {
             kind.insert("retired_identity_ended".to_string(), Value::Bool(true));
         }
+        // Written whenever the read answered, an empty list included: the
+        // key's presence is "the read was made", its absence "not known".
+        if let Some(jobs_not_ended) = &self.jobs_not_ended {
+            kind.insert(
+                "retired_jobs_not_ended".to_string(),
+                Value::Array(jobs_not_ended.iter().cloned().map(Value::String).collect()),
+            );
+        }
         Ok(())
     }
 
@@ -1847,6 +2114,13 @@ impl MemberRetiredFacts {
             .remove("retired_identity_ended")
             .and_then(|ended| ended.as_bool())
             .unwrap_or(false);
+        // A list this build cannot read whole (not an array, or an element
+        // that is not a string) reads as absent, which is "not known": a
+        // part of it would name some jobs as if they were all, and an empty
+        // list would say none was left.
+        let jobs_not_ended = kind
+            .remove("retired_jobs_not_ended")
+            .and_then(|jobs| serde_json::from_value::<Vec<String>>(jobs).ok());
         Self {
             session_id,
             cause,
@@ -1854,6 +2128,7 @@ impl MemberRetiredFacts {
             unknown_identity_entry,
             rotation,
             identity_ended,
+            jobs_not_ended,
         }
     }
 }
@@ -2206,6 +2481,17 @@ pub(crate) fn encode_stored_mob_event(event: &MobEvent) -> Result<Vec<u8>, serde
             "kickoff_prompt".to_string(),
             serde_json::to_value(kickoff_prompt)?,
         );
+        if matches!(
+            member_spawned.kickoff_prompt,
+            Some(RecordedKickoffPrompt::InitialTurn(_))
+        ) {
+            if member_spawned.runtime_mode != MobRuntimeMode::TurnDriven {
+                return Err(stored_mob_event_format_error(
+                    "an initial-turn kickoff requires a turn-driven member",
+                ));
+            }
+            kind.insert("kickoff_as_initial_turn".to_string(), Value::Bool(true));
+        }
     }
     if let Some(recovered) = event.kind.member_session_binding_recovered()
         && let Some(bridge_session_id) = recovered.bridge_session_id()
@@ -2427,7 +2713,14 @@ pub(crate) fn encode_stored_mob_event(event: &MobEvent) -> Result<Vec<u8>, serde
 /// and every other kind at [`CURRENT_STORED_MOB_EVENT_SCHEMA_VERSION`].
 #[cfg(not(target_arch = "wasm32"))]
 fn stored_mob_event_schema_version(kind: &MobEventKind) -> u32 {
-    if kind.journals_operator_instructions() {
+    if kind.member_spawned().is_some_and(|member| {
+        matches!(
+            member.kickoff_prompt,
+            Some(RecordedKickoffPrompt::InitialTurn(_))
+        )
+    }) {
+        INITIAL_TURN_MEMBERSHIP_VERSION
+    } else if kind.journals_operator_instructions() {
         meerkat_core::OPERATOR_INSTRUCTION_MOB_EVENT_SCHEMA_VERSION
     } else {
         CURRENT_STORED_MOB_EVENT_SCHEMA_VERSION
@@ -2449,10 +2742,121 @@ fn stored_mob_event_schema_version_for_type(kind_type: Option<&str>) -> u32 {
     }
 }
 
-/// Decode a stored mob event, restoring internal replay-only fields that are
-/// not part of the public event contract.
+/// One stored row of a mob's journal: an event, or a host's record.
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone)]
+pub(crate) enum StoredJournalRow {
+    /// An event of the mob.
+    Event(MobEvent),
+    /// A record a host wrote about the mob ([`MobJournalRecord`]).
+    Record(MobJournalRecord),
+}
+
+/// Encode a host's record as a journal row: the envelope and the stored
+/// schema version of an event row, with the record's kind as its kind.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn encode_stored_mob_journal_record(
+    record: &MobJournalRecord,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let mut value = serde_json::to_value(record)?;
+    // The session a record of a member's operation owner names is stored
+    // with the record's kind, under its own key. A word this build does not
+    // know is written back as it was stored.
+    if let MobJournalRecordKind::MemberOperationOwnerRecorded(recorded) = &record.kind
+        && let Some(kind) = value.get_mut("kind").and_then(Value::as_object_mut)
+    {
+        if let Some(session_id) = recorded.session_id() {
+            kind.insert(
+                MEMBER_OPERATION_OWNER_SESSION_KEY.to_string(),
+                serde_json::to_value(session_id)?,
+            );
+        }
+        if let Some(word) = recorded.unknown_word() {
+            kind.insert("record".to_string(), Value::String(word.to_string()));
+        }
+    }
+    serde_json::to_vec(&serde_json::json!({
+        "schema_version": CURRENT_STORED_MOB_EVENT_SCHEMA_VERSION,
+        "event": value,
+    }))
+}
+
+/// Decode the payload of a stored journal row whose kind is a host record's,
+/// restoring the crate-internal fields stored with it.
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_stored_mob_journal_record(
+    mut value: Value,
+) -> Result<MobJournalRecord, serde_json::Error> {
+    let operation_owner_member_session = value
+        .get_mut("kind")
+        .and_then(Value::as_object_mut)
+        .and_then(|kind| {
+            if kind.get("type").and_then(Value::as_str) == Some(MEMBER_OPERATION_OWNER_RECORD_TYPE)
+            {
+                kind.remove(MEMBER_OPERATION_OWNER_SESSION_KEY)
+            } else {
+                None
+            }
+        })
+        .map(serde_json::from_value::<Option<SessionId>>)
+        .transpose()?
+        .flatten();
+    // A record of a member's operation owner whose word this build does not
+    // know (a later release's) still names the member it is about. It
+    // decodes as a record of an ended owner, with the word kept as stored:
+    // the load holds that member, or refuses the journal where it cannot.
+    // A record whose member or word does not parse is refused here, as
+    // before.
+    let unknown_operation_owner_word = value
+        .get_mut("kind")
+        .and_then(Value::as_object_mut)
+        .filter(|kind| {
+            kind.get("type").and_then(Value::as_str) == Some(MEMBER_OPERATION_OWNER_RECORD_TYPE)
+        })
+        .and_then(|kind| {
+            let word = kind.get("record").and_then(Value::as_str)?;
+            if serde_json::from_value::<MemberOperationOwnerRecord>(Value::String(word.to_string()))
+                .is_ok()
+            {
+                return None;
+            }
+            let word = word.to_string();
+            kind.insert(
+                "record".to_string(),
+                serde_json::to_value(MemberOperationOwnerRecord::OwnerEnded).ok()?,
+            );
+            Some(word)
+        });
+    let mut record: MobJournalRecord = serde_json::from_value(value)?;
+    if let MobJournalRecordKind::MemberOperationOwnerRecorded(recorded) = &mut record.kind {
+        recorded.session_id = operation_owner_member_session;
+        recorded.unknown_word = unknown_operation_owner_word;
+    }
+    Ok(record)
+}
+
+/// Decode a stored journal row that must be an event. Test builds only:
+/// every product read decodes the row ([`decode_stored_journal_row`]) and
+/// says what it does with a record.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn decode_stored_mob_event(bytes: &[u8]) -> Result<MobEvent, serde_json::Error> {
+    match decode_stored_journal_row(bytes)? {
+        StoredJournalRow::Event(event) => Ok(event),
+        StoredJournalRow::Record(record) => Err(stored_mob_event_format_error(format!(
+            "stored journal row at cursor {} is a record, not an event",
+            record.cursor
+        ))),
+    }
+}
+
+/// Decode a stored journal row: an event, restoring internal replay-only
+/// fields that are not part of the public event contract, or a host's
+/// record. A row whose kind this build knows as neither is refused by the
+/// event decode, as before.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn decode_stored_journal_row(
+    bytes: &[u8],
+) -> Result<StoredJournalRow, serde_json::Error> {
     let mut encoded: Value = serde_json::from_slice(bytes)?;
     let encoded_object = encoded.as_object_mut().ok_or_else(|| {
         stored_mob_event_format_error("stored mob event envelope must be an object")
@@ -2465,13 +2869,26 @@ pub(crate) fn decode_stored_mob_event(bytes: &[u8]) -> Result<MobEvent, serde_js
                 "stored mob event missing schema_version; pre-0.6 mob event history is unsupported",
             )
         })?;
-    let expected_schema_version = stored_mob_event_schema_version_for_type(
-        encoded_object
-            .get("event")
-            .and_then(|event| event.get("kind"))
-            .and_then(|kind| kind.get("type"))
-            .and_then(Value::as_str),
-    );
+    let kind = encoded_object
+        .get("event")
+        .and_then(|event| event.get("kind"));
+    let tag = kind
+        .and_then(|kind| kind.get("type"))
+        .and_then(Value::as_str);
+    let initial_turn = match kind.and_then(|kind| kind.get("kickoff_as_initial_turn")) {
+        None => false,
+        Some(Value::Bool(true)) if tag == Some("member_spawned") => true,
+        Some(_) => {
+            return Err(stored_mob_event_format_error(
+                "invalid initial-turn membership marker",
+            ));
+        }
+    };
+    let expected_schema_version = if initial_turn {
+        INITIAL_TURN_MEMBERSHIP_VERSION
+    } else {
+        stored_mob_event_schema_version_for_type(tag)
+    };
     if schema_version != u64::from(expected_schema_version) {
         return Err(stored_mob_event_format_error(format!(
             "unsupported stored mob event schema_version={schema_version}; expected {expected_schema_version}",
@@ -2480,6 +2897,16 @@ pub(crate) fn decode_stored_mob_event(bytes: &[u8]) -> Result<MobEvent, serde_js
     let mut value = encoded_object
         .remove("event")
         .ok_or_else(|| stored_mob_event_format_error("stored mob event missing event payload"))?;
+    // A host's record is told from an event by its type tag alone. A tag
+    // that is neither goes on to the event decode, which refuses it.
+    if value
+        .get("kind")
+        .and_then(|kind| kind.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|kind_type| MOB_JOURNAL_RECORD_TYPES.contains(&kind_type))
+    {
+        return decode_stored_mob_journal_record(value).map(StoredJournalRow::Record);
+    }
     let operator_instruction_body = value
         .get_mut("kind")
         .and_then(Value::as_object_mut)
@@ -2540,6 +2967,9 @@ pub(crate) fn decode_stored_mob_event(bytes: &[u8]) -> Result<MobEvent, serde_js
         })
         .map(serde_json::from_value)
         .transpose()?;
+    if let Some(kind) = value.get_mut("kind").and_then(Value::as_object_mut) {
+        kind.remove("kickoff_as_initial_turn");
+    }
     let spawned_kickoff_prompt = value
         .get_mut("kind")
         .and_then(Value::as_object_mut)
@@ -2884,10 +3314,22 @@ pub(crate) fn decode_stored_mob_event(bytes: &[u8]) -> Result<MobEvent, serde_js
     {
         member_spawned.direct_member_fence = Some(direct_member_fence);
     }
-    if let Some(kickoff_prompt) = spawned_kickoff_prompt
-        && let Some(member_spawned) = event.kind.member_spawned_mut()
-    {
-        member_spawned.kickoff_prompt = Some(kickoff_prompt);
+    if let Some(member_spawned) = event.kind.member_spawned_mut() {
+        member_spawned.kickoff_prompt = if initial_turn {
+            if member_spawned.runtime_mode != MobRuntimeMode::TurnDriven {
+                return Err(stored_mob_event_format_error(
+                    "an initial-turn kickoff requires a turn-driven member",
+                ));
+            }
+            let prompt = spawned_kickoff_prompt.ok_or_else(|| {
+                stored_mob_event_format_error(
+                    "initial-turn membership is missing its first message",
+                )
+            })?;
+            Some(RecordedKickoffPrompt::InitialTurn(prompt))
+        } else {
+            spawned_kickoff_prompt.map(RecordedKickoffPrompt::Direct)
+        };
     }
     if let Some(bridge_session_id) = recovered_bridge_session_id
         && let Some(recovered) = event.kind.member_session_binding_recovered_mut()
@@ -2992,7 +3434,7 @@ pub(crate) fn decode_stored_mob_event(bytes: &[u8]) -> Result<MobEvent, serde_js
     {
         *stored = facts;
     }
-    Ok(event)
+    Ok(StoredJournalRow::Event(event))
 }
 
 #[cfg(test)]
@@ -3090,6 +3532,286 @@ mod tests {
                 assert!(implicit_delegation_mob);
             }
             other => panic!("expected MobOwnerBridgeSessionBound, got {other:?}"),
+        }
+    }
+
+    /// The keep's record goes through the journal's row codec and comes back
+    /// as the record; the event decode does not answer it.
+    #[test]
+    fn test_mob_owner_archive_cleanup_cleared_roundtrip() {
+        let record = MobJournalRecord {
+            cursor: 1,
+            timestamp: Utc::now(),
+            mob_id: MobId::from("test-mob"),
+            kind: MobJournalRecordKind::MobOwnerArchiveCleanupCleared,
+        };
+        let encoded = encode_stored_mob_journal_record(&record).unwrap();
+        match decode_stored_journal_row(&encoded).unwrap() {
+            StoredJournalRow::Record(decoded) => assert_eq!(decoded, record),
+            StoredJournalRow::Event(event) => panic!("a record decoded as an event: {event:?}"),
+        }
+        assert!(
+            decode_stored_mob_event(&encoded).is_err(),
+            "a record is not answered as an event"
+        );
+    }
+
+    /// The stored bytes of the record the host's keep of a mob writes: its
+    /// type tag, in the envelope and at the stored version of the events
+    /// beside it. They are the bytes the kind had while it was an event
+    /// kind. A release that reads these bytes without knowing the tag
+    /// refuses them, which the last assertion shows for a tag this release
+    /// does not know either.
+    #[test]
+    fn test_stored_mob_owner_archive_cleanup_cleared_bytes() {
+        let record = MobJournalRecord {
+            cursor: 7,
+            timestamp: chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            mob_id: MobId::from("test-mob"),
+            kind: MobJournalRecordKind::MobOwnerArchiveCleanupCleared,
+        };
+
+        let encoded = encode_stored_mob_journal_record(&record).unwrap();
+        assert_eq!(
+            String::from_utf8(encoded.clone()).unwrap(),
+            r#"{"event":{"cursor":7,"kind":{"type":"mob_owner_archive_cleanup_cleared"},"mob_id":"test-mob","timestamp":"2026-01-02T03:04:05Z"},"schema_version":9}"#,
+            "the stored bytes of the record"
+        );
+        let stored: Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(
+            stored,
+            serde_json::json!({
+                "schema_version": 9,
+                "event": {
+                    "cursor": 7,
+                    "timestamp": "2026-01-02T03:04:05Z",
+                    "mob_id": "test-mob",
+                    "kind": { "type": "mob_owner_archive_cleanup_cleared" }
+                }
+            }),
+            "the stored form of the record"
+        );
+        match decode_stored_journal_row(&encoded).unwrap() {
+            StoredJournalRow::Record(decoded) => {
+                assert_eq!(decoded, record, "the stored bytes decode to the record");
+            }
+            StoredJournalRow::Event(event) => panic!("the row decoded as an event: {event:?}"),
+        }
+        assert_eq!(
+            MOB_JOURNAL_RECORD_TYPES,
+            [
+                stored["event"]["kind"]["type"].as_str().unwrap(),
+                "member_operation_owner_recorded",
+            ],
+            "the tags that tell a record from an event are the records' stored tags: the \
+             keep's, and that of a record of a member's operation owner"
+        );
+
+        let mut unknown = stored;
+        unknown["event"]["kind"]["type"] = Value::String("a_kind_no_release_knows".to_string());
+        let refused = decode_stored_journal_row(&serde_json::to_vec(&unknown).unwrap());
+        assert!(
+            refused.is_err(),
+            "a stored row of an unknown kind is refused, not skipped"
+        );
+    }
+
+    /// The stored bytes of a record of a member's operation owner, as
+    /// literals, for each word it can record and a fixed session: what the
+    /// journal holds on disk for such a row, byte for byte.
+    #[test]
+    fn test_stored_member_operation_owner_record_byte_literals() {
+        let session = SessionId::parse("01a232e4-3e5b-7309-92aa-e1d78035fd7b").unwrap();
+        let member = AgentIdentity::from("worker");
+        for (record, literal) in [
+            (
+                MemberOperationOwnerRecord::OwnerEnded,
+                r#"{"event":{"cursor":7,"kind":{"agent_identity":"worker","operation_owner_member_session_id":"01a232e4-3e5b-7309-92aa-e1d78035fd7b","record":"owner_ended","type":"member_operation_owner_recorded"},"mob_id":"test-mob","timestamp":"2026-01-02T03:04:05Z"},"schema_version":9}"#,
+            ),
+            (
+                MemberOperationOwnerRecord::Released,
+                r#"{"event":{"cursor":7,"kind":{"agent_identity":"worker","operation_owner_member_session_id":"01a232e4-3e5b-7309-92aa-e1d78035fd7b","record":"released","type":"member_operation_owner_recorded"},"mob_id":"test-mob","timestamp":"2026-01-02T03:04:05Z"},"schema_version":9}"#,
+            ),
+            (
+                MemberOperationOwnerRecord::OwnerEndNotApplied,
+                r#"{"event":{"cursor":7,"kind":{"agent_identity":"worker","operation_owner_member_session_id":"01a232e4-3e5b-7309-92aa-e1d78035fd7b","record":"owner_end_not_applied","type":"member_operation_owner_recorded"},"mob_id":"test-mob","timestamp":"2026-01-02T03:04:05Z"},"schema_version":9}"#,
+            ),
+        ] {
+            let record = MobJournalRecord {
+                cursor: 7,
+                timestamp: chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+                mob_id: MobId::from("test-mob"),
+                kind: MobJournalRecordKind::MemberOperationOwnerRecorded(
+                    MemberOperationOwnerJournalRecord::new(member.clone(), record, session.clone()),
+                ),
+            };
+            let encoded = encode_stored_mob_journal_record(&record).unwrap();
+            assert_eq!(
+                String::from_utf8(encoded.clone()).unwrap(),
+                literal,
+                "the stored bytes of the record that says {:?}",
+                record.kind
+            );
+            let StoredJournalRow::Record(decoded) = decode_stored_journal_row(&encoded).unwrap()
+            else {
+                panic!("the stored row is a record, not an event");
+            };
+            assert_eq!(decoded, record, "the stored bytes decode to the record");
+        }
+    }
+
+    /// The stored bytes of a record of a member's operation owner, for each
+    /// word it can record: its type tag, the member, the word, and the
+    /// session the member sat on, which only the stored form holds. The
+    /// public form holds no session. A stored word this build does not know
+    /// decodes with its member and the word kept; a payload that does not
+    /// parse is refused, not skipped.
+    #[test]
+    fn test_stored_member_operation_owner_recorded_bytes() {
+        let session = SessionId::new();
+        let member = AgentIdentity::from("worker");
+        for (record, word) in [
+            (MemberOperationOwnerRecord::OwnerEnded, "owner_ended"),
+            (MemberOperationOwnerRecord::Released, "released"),
+            (
+                MemberOperationOwnerRecord::OwnerEndNotApplied,
+                "owner_end_not_applied",
+            ),
+        ] {
+            let stored_record = MobJournalRecord {
+                cursor: 7,
+                timestamp: chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+                mob_id: MobId::from("test-mob"),
+                kind: MobJournalRecordKind::MemberOperationOwnerRecorded(
+                    MemberOperationOwnerJournalRecord::new(member.clone(), record, session.clone()),
+                ),
+            };
+            let decode_record = |bytes: &[u8]| match decode_stored_journal_row(bytes) {
+                Ok(StoredJournalRow::Record(record)) => Ok(record),
+                Ok(StoredJournalRow::Event(event)) => {
+                    panic!("the stored row is a record, not the event {event:?}")
+                }
+                Err(error) => Err(error),
+            };
+
+            let encoded = encode_stored_mob_journal_record(&stored_record).unwrap();
+            let stored: Value = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(
+                stored,
+                serde_json::json!({
+                    "schema_version": 9,
+                    "event": {
+                        "cursor": 7,
+                        "timestamp": "2026-01-02T03:04:05Z",
+                        "mob_id": "test-mob",
+                        "kind": {
+                            "type": "member_operation_owner_recorded",
+                            "agent_identity": serde_json::to_value(&member).unwrap(),
+                            "record": word,
+                            "operation_owner_member_session_id":
+                                serde_json::to_value(&session).unwrap(),
+                        }
+                    }
+                }),
+                "the stored form of the record that says {word}"
+            );
+            let decoded = decode_record(&encoded).unwrap();
+            assert_eq!(
+                decoded, stored_record,
+                "the stored bytes decode to the record, its session included"
+            );
+            assert_eq!(
+                serde_json::to_value(&stored_record.kind).unwrap(),
+                serde_json::json!({
+                    "type": "member_operation_owner_recorded",
+                    "agent_identity": serde_json::to_value(&member).unwrap(),
+                    "record": word,
+                }),
+                "the public form holds no session"
+            );
+
+            // A stored row that holds no session decodes with none: the
+            // replay reads it closed (an end marks the member's session at
+            // that point of the replay; a release or a not-applied end
+            // removes nothing).
+            let mut without_session = stored.clone();
+            without_session["event"]["kind"]
+                .as_object_mut()
+                .unwrap()
+                .remove("operation_owner_member_session_id");
+            let decoded = decode_record(&serde_json::to_vec(&without_session).unwrap()).unwrap();
+            let MobJournalRecordKind::MemberOperationOwnerRecorded(recorded) = &decoded.kind else {
+                panic!("a row without a session decodes to the same kind");
+            };
+            assert_eq!(
+                (recorded.record, recorded.session_id()),
+                (record, None),
+                "a stored row without a session decodes with none"
+            );
+
+            // A stored word this build does not know (a later release's)
+            // decodes with the member it is about and the word kept as
+            // stored; the public word reads as an ended owner. It is written
+            // back byte for byte.
+            let mut unknown = stored.clone();
+            unknown["event"]["kind"]["record"] =
+                Value::String("a_word_no_release_knows".to_string());
+            let unknown_bytes = serde_json::to_vec(&unknown).unwrap();
+            let decoded = decode_record(&unknown_bytes).unwrap();
+            let MobJournalRecordKind::MemberOperationOwnerRecorded(recorded) = &decoded.kind else {
+                panic!("a row of an unknown word decodes to the same kind");
+            };
+            assert_eq!(
+                (
+                    &recorded.agent_identity,
+                    recorded.record,
+                    recorded.unknown_word(),
+                    recorded.session_id(),
+                ),
+                (
+                    &member,
+                    MemberOperationOwnerRecord::OwnerEnded,
+                    Some("a_word_no_release_knows"),
+                    Some(&session),
+                ),
+                "a stored record of an unknown word decodes with its member, the word kept"
+            );
+            assert_eq!(
+                encode_stored_mob_journal_record(&decoded).unwrap(),
+                unknown_bytes,
+                "and is written back as it was stored"
+            );
+            assert_eq!(
+                serde_json::to_value(&decoded.kind).unwrap(),
+                serde_json::json!({
+                    "type": "member_operation_owner_recorded",
+                    "agent_identity": serde_json::to_value(&member).unwrap(),
+                    "record": "owner_ended",
+                }),
+                "the public form of a record of an unknown word says owner_ended: a public \
+                 reader cannot tell it from a recorded end"
+            );
+
+            // A payload that does not parse is refused, not skipped: a word
+            // that is no string, and a member that is no identity.
+            for (key, value) in [
+                ("record", serde_json::json!({"a": "map"})),
+                ("agent_identity", serde_json::json!(7)),
+            ] {
+                let mut unparsable = stored.clone();
+                unparsable["event"]["kind"][key] = value;
+                let refused = decode_record(&serde_json::to_vec(&unparsable).unwrap());
+                assert!(
+                    refused.is_err(),
+                    "a stored record whose {key} does not parse is refused, not skipped"
+                );
+            }
         }
     }
 
@@ -3436,7 +4158,7 @@ mod tests {
         let sid = SessionId::from_uuid(Uuid::nil());
         let identity = AgentIdentity::from("rotated");
         let prompt = meerkat_core::types::ContentInput::from("start the owed work");
-        let event = MobEvent {
+        let mut event = MobEvent {
             cursor: 1,
             timestamp: Utc::now(),
             mob_id: MobId::from("test-mob"),
@@ -3453,6 +4175,11 @@ mod tests {
             ),
         };
 
+        event
+            .kind
+            .member_spawned_mut()
+            .expect("member row")
+            .runtime_mode = MobRuntimeMode::TurnDriven;
         let public = serde_json::to_value(&event).expect("public event payload");
         assert!(
             public["kind"].get("kickoff_prompt").is_none(),
@@ -3468,6 +4195,63 @@ mod tests {
             }
             other => panic!("expected MemberSpawned, got {other:?}"),
         }
+
+        assert!(
+            stored["event"]["kind"]
+                .get("kickoff_as_initial_turn")
+                .is_none()
+        );
+        let direct = decode_stored_mob_event(&encoded).expect("decode a record without the marker");
+        assert!(
+            matches!(direct.kind.member_spawned().and_then(|member| member.kickoff_prompt.as_ref()),
+            Some(RecordedKickoffPrompt::Direct(content)) if content == &prompt)
+        );
+
+        let mut initial_turn = event.clone();
+        let spawned = initial_turn.kind.member_spawned_mut().expect("member row");
+        spawned.kickoff_prompt = Some(RecordedKickoffPrompt::InitialTurn(prompt.clone()));
+        let hidden = serde_json::to_value(&initial_turn).expect("public event");
+        assert_eq!(
+            hidden, public,
+            "the admission mode is private journal material"
+        );
+        let bytes = encode_stored_mob_event(&initial_turn).expect("encode spawned initial turn");
+        let image: serde_json::Value = serde_json::from_slice(&bytes).expect("stored event");
+        assert_eq!(image["event"]["kind"]["kickoff_as_initial_turn"], true);
+        assert_eq!(
+            image["event"]["kind"]["kickoff_prompt"],
+            stored["event"]["kind"]["kickoff_prompt"]
+        );
+        let decoded = decode_stored_mob_event(&bytes).expect("restore admission mode");
+        assert!(matches!(
+            decoded.kind.member_spawned().and_then(|member| member.kickoff_prompt.as_ref()),
+            Some(RecordedKickoffPrompt::InitialTurn(content)) if content == &prompt
+        ));
+
+        assert_eq!(image["schema_version"], INITIAL_TURN_MEMBERSHIP_VERSION);
+        let invalid = |v: &serde_json::Value| {
+            let bytes = serde_json::to_vec(v).expect("encode fixture");
+            assert!(decode_stored_journal_row(&bytes).is_err());
+        };
+        let mut no_prompt = image.clone();
+        no_prompt["event"]["kind"]
+            .as_object_mut()
+            .unwrap()
+            .remove("kickoff_prompt");
+        invalid(&no_prompt);
+        let mut wrong_mode = image.clone();
+        wrong_mode["event"]["kind"]["runtime_mode"] =
+            serde_json::to_value(MobRuntimeMode::AutonomousHost).unwrap();
+        invalid(&wrong_mode);
+        let mut wrong_version = image.clone();
+        wrong_version["schema_version"] = CURRENT_STORED_MOB_EVENT_SCHEMA_VERSION.into();
+        invalid(&wrong_version);
+        let mut no_marker = image.clone();
+        no_marker["event"]["kind"]
+            .as_object_mut()
+            .unwrap()
+            .remove("kickoff_as_initial_turn");
+        invalid(&no_marker);
 
         // A journal written before the field decodes it as absent.
         let removed = stored
@@ -3870,6 +4654,92 @@ mod tests {
             spawned.seat_build_inputs(),
             None,
             "a row written before the inputs decodes them as absent"
+        );
+    }
+
+    /// A seat's context is a free value from outside (a spawn's context, a
+    /// roster row's). The stored row keeps it four levels deeper than it
+    /// nests alone: the row, the event, its kind and the seat's build
+    /// inputs. A context nested to the bound of `meerkat_core`'s entry
+    /// check, and eight levels more, survives the stored roundtrip; and the
+    /// deepest context that does is pinned, so that a new wrapper around it
+    /// shows here.
+    #[test]
+    fn a_stored_seat_context_nested_to_the_bound_reads_back() {
+        /// The deepest nesting the JSON layer reads.
+        const READ_BY_THE_JSON_LAYER: usize = 127;
+        /// The levels the stored row adds around a seat's context.
+        const LEVELS_AROUND_THE_CONTEXT: usize = 4;
+        /// The room that must stay under what the JSON layer reads.
+        const ROOM: usize = 8;
+
+        // A context whose arrays and objects nest `depth` deep.
+        fn nested(depth: usize) -> serde_json::Value {
+            let mut value = serde_json::json!(1);
+            for _ in 1..depth {
+                value = serde_json::Value::Array(vec![value]);
+            }
+            serde_json::json!({ "rows": value })
+        }
+
+        // Whether a seat whose context nests `depth` deep is stored and
+        // read back as it was.
+        fn reads_back(depth: usize) -> bool {
+            let sid = SessionId::from_uuid(Uuid::nil());
+            let identity = AgentIdentity::from("seated");
+            let inputs = crate::runtime::SeatBuildInputs {
+                context: Some(nested(depth)),
+                ..Default::default()
+            };
+            let seat = MobEvent {
+                cursor: 1,
+                timestamp: Utc::now(),
+                mob_id: MobId::from("test-mob"),
+                kind: MobEventKind::MemberSpawned(
+                    MemberSpawnedEvent::new(
+                        identity.clone(),
+                        Generation::new(1),
+                        FenceToken::new(2),
+                        AgentRuntimeId::new(identity, Generation::new(1)),
+                        ProfileName::from("worker"),
+                    )
+                    .with_bridge_member_ref(Some(MemberRef::from_bridge_session_id(sid)))
+                    .with_seat_session_unborn(true)
+                    .with_seat_build_inputs(Some(inputs.clone())),
+                ),
+            };
+            let Ok(encoded) = encode_stored_mob_event(&seat) else {
+                return false;
+            };
+            match decode_stored_mob_event(&encoded) {
+                Ok(decoded) => matches!(
+                    &decoded.kind,
+                    MobEventKind::MemberSpawned(spawned)
+                        if spawned.seat_build_inputs() == Some(&inputs)
+                ),
+                Err(_) => false,
+            }
+        }
+
+        let bound = meerkat_core::MAX_JSON_NESTING;
+        for depth in [bound, bound + ROOM] {
+            assert!(
+                reads_back(depth),
+                "a seat's context nested {depth} deep is stored and reads back"
+            );
+        }
+        let deepest = (bound..=READ_BY_THE_JSON_LAYER + 1)
+            .rev()
+            .find(|depth| reads_back(*depth))
+            .expect("a depth reads back");
+        assert_eq!(
+            READ_BY_THE_JSON_LAYER - deepest,
+            LEVELS_AROUND_THE_CONTEXT,
+            "the deepest context that reads back nests {deepest} deep"
+        );
+        assert!(
+            bound + LEVELS_AROUND_THE_CONTEXT + ROOM <= READ_BY_THE_JSON_LAYER,
+            "the bound leaves room"
         );
     }
 
@@ -4314,6 +5184,7 @@ mod tests {
                         ProfileName::from("lead"),
                     )),
                     identity_ended: true,
+                    jobs_not_ended: Some(vec!["job-a".to_string(), "job-b".to_string()]),
                 },
             },
         };
@@ -4325,6 +5196,7 @@ mod tests {
             "retired_entry",
             "retired_rotation",
             "retired_identity_ended",
+            "retired_jobs_not_ended",
         ] {
             assert!(
                 public["kind"].get(key).is_none(),
@@ -4349,6 +5221,11 @@ mod tests {
             stored["event"]["kind"]["retired_identity_ended"],
             json!(true),
             "the stored row carries the end of the identity"
+        );
+        assert_eq!(
+            stored["event"]["kind"]["retired_jobs_not_ended"],
+            json!(["job-a", "job-b"]),
+            "the stored row names the jobs that had not ended"
         );
         let decoded = decode_stored_mob_event(&encoded).expect("decode");
         assert_eq!(
@@ -4384,12 +5261,75 @@ mod tests {
                     "retired_entry",
                     "retired_rotation",
                     "retired_identity_ended",
+                    "retired_jobs_not_ended",
                 ] {
                     kind.remove(key);
                 }
             }),
             MemberRetiredFacts::default(),
             "a row written before the facts decodes them as absent"
+        );
+        assert_eq!(
+            decode_variant(&|kind| {
+                kind.insert(
+                    "retired_jobs_not_ended".to_string(),
+                    json!(["job-a", 7, "job-b"]),
+                );
+            })
+            .jobs_not_ended,
+            None,
+            "a list that cannot be read whole is not known: a part of it would read as all"
+        );
+        assert_eq!(
+            decode_variant(&|kind| {
+                kind.insert("retired_jobs_not_ended".to_string(), json!("job-a"));
+            })
+            .jobs_not_ended,
+            None,
+            "a value that is not a list is not known"
+        );
+        assert_eq!(
+            decode_variant(&|kind| {
+                kind.insert("retired_jobs_not_ended".to_string(), json!([]));
+            })
+            .jobs_not_ended,
+            Some(Vec::new()),
+            "an empty list is the read's word that none was left, not an absent fact"
+        );
+        assert_eq!(
+            decode_variant(&|kind| {
+                kind.remove("retired_jobs_not_ended");
+            })
+            .jobs_not_ended,
+            None,
+            "an absent key is not known, never 'none left'"
+        );
+        let none_left = MobEvent {
+            kind: match event.kind.clone() {
+                MobEventKind::MemberRetired {
+                    agent_identity,
+                    generation,
+                    role,
+                    session_archived,
+                    facts,
+                } => MobEventKind::MemberRetired {
+                    agent_identity,
+                    generation,
+                    role,
+                    session_archived,
+                    facts: facts.with_jobs_not_ended(Some(Vec::new())),
+                },
+                other => panic!("a retirement row: {other:?}"),
+            },
+            ..event.clone()
+        };
+        let none_left_stored: serde_json::Value =
+            serde_json::from_slice(&encode_stored_mob_event(&none_left).expect("encode"))
+                .expect("parse");
+        assert_eq!(
+            none_left_stored["event"]["kind"]["retired_jobs_not_ended"],
+            json!([]),
+            "a read that found none left is stored as an empty list"
         );
         let later = decode_variant(&|kind| {
             kind.insert("retired_cause".to_string(), json!("a_later_cause"));

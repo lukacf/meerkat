@@ -1488,8 +1488,14 @@ impl ServicePolicyOwner {
         {
             return Err(HostLifetimeError::InvalidSelection);
         }
+        // The runtime's two catalog controls are its own: a record made on a
+        // runtime that did not compose them for this member is the same
+        // surface as one made on a runtime that does.
         if let Some(prior) = &admission.native_surface
-            && prior != &native_surface
+            && !crate::installed_host::tool_policy::same_apart_from_catalog_controls(
+                prior,
+                &native_surface,
+            )
         {
             #[cfg(test)]
             {

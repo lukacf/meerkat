@@ -11,13 +11,16 @@
 //! unregister saga's incarnation witness, a member residency's registration
 //! and effect lease, a registration witness's weak copy, and any gate a
 //! command captured before it waited. The mutex is private, so whoever holds
-//! a copy takes the gate in one of three named ways:
+//! a copy takes the gate in one of four named ways:
 //!
 //! - [`SessionMutationGate::lock_live`], for work on a live session. Once the
 //!   session degrades while another holder keeps the gate, the wait ends with
 //!   the degradation's cause. The holder may be one that keeps the gate until
 //!   the session is reloaded, such as the post-stop fence an exited runtime
 //!   loop retains after a failed boundary commit.
+//! - [`SessionMutationGate::lock_for_owed_peer_end_answers`], the live wait
+//!   of the pass that sends owed peer end answers, which goes on where the
+//!   session degraded only after a committed end.
 //! - [`SessionMutationGate::lock_settled`], which waits as long as the holder
 //!   keeps the gate. Its caller names why that is right with a
 //!   [`SettledGateWait`].
@@ -165,6 +168,41 @@ impl SessionMutationGate {
             biased;
             guard = &mut lock => Ok(guard),
             required = &mut fired => Err(required),
+        }
+    }
+
+    /// Take the gate for the pass that sends the answers a session owes for
+    /// ended peer inputs.
+    ///
+    /// As [`Self::lock_live`], with one difference. Where the session has
+    /// degraded only after the durable commit of an end
+    /// (`DurabilityHealthState::ReloadRequiredAfterCommittedEnd`), the wait
+    /// goes on for as long as the holder keeps the gate: that state exists so
+    /// that the pass can still send what the committed end made owed, and a
+    /// pass that left would send nothing before the registration is
+    /// discarded at its reload. The holder then is the end itself or work
+    /// that started before it, and the pass's own bound ends a wait that
+    /// lasts longer. In every other degraded state the claim of an answer is
+    /// refused, so the wait ends with the degradation's cause, as a live
+    /// wait does.
+    pub(crate) async fn lock_for_owed_peer_end_answers(
+        &self,
+    ) -> Result<OwnedMutexGuard<()>, DurabilityReloadRequired> {
+        let Some(health) = self.durability_health.as_ref() else {
+            return Ok(Arc::clone(&self.mutex).lock_owned().await);
+        };
+        let degradation = health.subscribe_degradation();
+        let mut lock = std::pin::pin!(Arc::clone(&self.mutex).lock_owned());
+        let mut fired = std::pin::pin!(degradation.fired());
+        let required = crate::tokio::select! {
+            biased;
+            guard = &mut lock => return Ok(guard),
+            required = &mut fired => required,
+        };
+        if health.require_ready_or_committed_end().is_ok() {
+            Ok(lock.await)
+        } else {
+            Err(required)
         }
     }
 

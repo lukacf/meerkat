@@ -4,9 +4,10 @@
 //! terminality, and delivery. This module owns only shell process mechanics,
 //! bounded output capture, and app-facing projections.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -15,18 +16,20 @@ use meerkat_core::completion_feed::{
     CompletionEnrichment, CompletionEnrichmentData, CompletionEnrichmentProvider,
 };
 use meerkat_core::ops_lifecycle::{
-    OperationId, OperationKind, OperationLifecycleSnapshot, OperationResult, OperationSpec,
-    OpsLifecycleError, OpsLifecycleRegistry,
+    DurableJobBehind, EndHostEventClaim, JobEndDeliveryLedger, OperationId, OperationKind,
+    OperationLifecycleSnapshot, OperationResult, OperationSpec, OperationStatus, OpsLifecycleError,
+    OpsLifecycleRegistry, StarterJobEndApplier, StarterJobEndKind,
 };
 use meerkat_core::types::SessionId;
 use meerkat_core::{BlobId, BlobPayload, BlobStore, ExecutionPlacement};
 use meerkat_jobs::{
-    AttemptClaim, AttemptWriteAuthority, CanonicalArgumentsHash, DetachedJobError,
-    DetachedJobService, DetachedJobStore, ExecutionIntentId, InteractionLineageId, JobFailureCode,
-    JobHealthCondition, JobNotification, JobPhase, JobProgress, JobReceipt, JobResultRef, JobSpec,
-    JobSubmissionKey, JobSubscription, JobSubscriptionId, JobTerminalApplication,
-    JobTerminalResult, RestartClass, RunnerHandleRef, RunnerIdentity, RunnerSpecificationRef,
-    ToolIdentity, WorkerId,
+    AttemptClaim, AttemptClaimReceipt, AttemptWriteAuthority, CanonicalArgumentsHash,
+    CapacityAttemptClaim, DetachedJobError, DetachedJobService, DetachedJobStore,
+    ExecutionIntentId, InteractionLineageId, JobCapacityLimit, JobCapacityRequest,
+    JobCapacityScope, JobCapacityWait, JobEndHostEventClaim, JobFailureCode, JobHealthCondition,
+    JobNotification, JobPhase, JobProgress, JobReceipt, JobResultRef, JobSpec, JobSubmissionKey,
+    JobSubscription, JobSubscriptionId, JobTerminalApplication, JobTerminalResult, RestartClass,
+    RunnerHandleRef, RunnerIdentity, RunnerSpecificationRef, ToolIdentity, WorkerId,
 };
 use meerkat_runtime::RuntimeOpsLifecycleRegistry;
 use serde::{Deserialize, Serialize};
@@ -36,14 +39,21 @@ use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, instrument, warn};
 
-use super::config::{ShellConfig, ShellError};
+use super::config::{
+    ShellCapacityRefusal, ShellCapacityRefusalCause, ShellConfig, ShellError, ShellJobLimits,
+};
 use super::monitor_protocol::{
     MonitorAction, MonitorLineOutcome, MonitorOutputProtocol, MonitorProtocolDecoder,
-    MonitorProtocolLimits,
+    MonitorProtocolError, MonitorProtocolLimits,
 };
-use super::output::{CapturedStream, OutputCaps, capture_bytes_for_chars, read_stream_head_tail};
+use super::output::{
+    CapturedStream, OutputCaps, capture_bytes_for_chars, read_stream_head_tail, redact_line,
+    redact_values, redacted_tail, without_trailing_line_ends,
+};
 use super::process_lifecycle::{OwnedProcessGroup, join_output_bounded, join_reader_bounded};
-use super::types::{BackgroundJob, JobId, JobStatus, JobSummary, JobSummaryStatus};
+use super::types::{
+    BackgroundJob, JobId, JobQueueFacts, JobQueueScope, JobStatus, JobSummary, JobSummaryStatus,
+};
 
 const MAX_VISIBLE_ORIGIN_JOBS: usize = 10_000;
 const LEASE_SETTLEMENT_MARGIN: Duration = Duration::from_mins(1);
@@ -60,6 +70,125 @@ const SHELL_RESULT_MEDIA_TYPE: &str = "application/vnd.meerkat.shell-result+json
 const SHELL_RUNNER_NAME: &str = "meerkat.shell";
 /// The runner of a script monitor this manager starts.
 const MONITOR_RUNNER_NAME: &str = "meerkat.monitor_script";
+/// The source label of a shell job's operation in the session's registry.
+const JOB_OPERATION_SOURCE: &str = "durable_shell_job";
+/// The runners whose jobs are shell processes under a mob's or realm's limit.
+const SHELL_PROCESS_RUNNERS: [&str; 2] = [SHELL_RUNNER_NAME, MONITOR_RUNNER_NAME];
+
+/// What the limits said about one background shell job.
+enum Admission {
+    /// Every limit had room: the attempt is claimed and the job's operation
+    /// is registered.
+    Admitted {
+        claim: AttemptClaimReceipt,
+        operation_id: OperationId,
+    },
+    /// The limit of this scope had no room; the job is unchanged.
+    Held(Held),
+}
+
+/// The limit that held a job back, as it stood when the job was judged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Held {
+    scope: JobCapacityWait,
+    limit: u64,
+    running: u64,
+    /// When a mob's or the realm's limit holds the job: the earliest instant
+    /// at which a counted job's attempt lease runs out, in Unix
+    /// milliseconds. Nothing announces a lease running out, so the queue's
+    /// waiter judges again then.
+    recheck_at_ms: Option<u64>,
+}
+
+fn queue_scope(scope: JobCapacityWait) -> Option<JobQueueScope> {
+    match scope {
+        JobCapacityWait::NotWaiting => None,
+        JobCapacityWait::Session => Some(JobQueueScope::Session),
+        JobCapacityWait::Mob => Some(JobQueueScope::Mob),
+        JobCapacityWait::Realm => Some(JobQueueScope::Realm),
+    }
+}
+
+/// What a background shell job may do when a limit holds it back, as judged
+/// before anything of it was stored.
+struct QueueJudgement {
+    /// Whether a job that a limit holds back waits for a slot.
+    may_wait: bool,
+    /// The session's jobs that already wait, oldest first.
+    waiting: Vec<meerkat_jobs::StoredJob>,
+    /// Where nothing may wait: the job's slot under the session's limit,
+    /// taken before the job was stored.
+    slot: Option<SyncSlotGuard>,
+    /// The call's submission was admitted before: it joins its job.
+    replay: bool,
+}
+
+/// What one pass over a session's waiting jobs left.
+#[derive(Debug, Clone, Copy, Default)]
+struct QueuePass {
+    /// Whether a job of the session still waits.
+    still_waiting: bool,
+    /// When the first job still held is worth judging again without any
+    /// other signal: the earliest lease expiry its limit's store named.
+    recheck_at_ms: Option<u64>,
+}
+
+/// The waiter of one session's queue. Dropping it ends it.
+struct QueueWaiter {
+    task: JoinHandle<()>,
+    /// Set by the waiter's own pass, under the admission lock, when it found
+    /// nothing waiting and is about to end. A job held after that arms a new
+    /// waiter; one held before it was seen by that pass.
+    retired: Arc<AtomicBool>,
+}
+
+impl QueueWaiter {
+    fn serves(&self) -> bool {
+        !self.task.is_finished() && !self.retired.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for QueueWaiter {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// A background shell job that a limit on running processes holds back. A
+/// queued job with no recorded scope is not one: it was submitted and never
+/// judged (its call was cut off), and only a replay of that call claims it.
+fn is_waiting_shell_job(job: &meerkat_jobs::StoredJob) -> bool {
+    job.machine_state.lifecycle_phase == JobPhase::Queued
+        && job.machine_state.capacity_wait != JobCapacityWait::NotWaiting
+        && job.spec.runner.name() == SHELL_RUNNER_NAME
+}
+
+/// The part of a member delivery address that names its mob, for the store's
+/// mob limit: every address of that mob begins with it, and it ends with the
+/// separator, so a mob whose id only begins with another's is not counted
+/// with it.
+///
+/// `None` for an origin member id outside the member address namespaces: it
+/// names no mob, and its job is held to no mob limit. An id inside a member
+/// namespace that does not parse names no mob that can be read; it is its
+/// own scope, whole, so a mob limit still holds its jobs and no readable
+/// mob's count includes them.
+fn mob_scope_prefix(member: &meerkat_jobs::OriginMemberId) -> Option<String> {
+    let address = member.as_str();
+    match meerkat_runtime::LogicalRuntimeId::new(address).member_address() {
+        Ok(Some(_)) => {
+            // The canonical spelling ends with `:{identity}:{generation}`,
+            // and a `:` inside a component is escaped.
+            let mut parts = address.rsplitn(3, ':');
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(_generation), Some(_identity), Some(mob)) => Some(format!("{mob}:")),
+                _ => Some(address.to_string()),
+            }
+        }
+        Ok(None) => None,
+        Err(_) => Some(address.to_string()),
+    }
+}
 
 #[async_trait]
 pub trait ShellJobDeliveryProjector: Send + Sync {
@@ -78,15 +207,182 @@ pub trait ShellJobDeliveryProjector: Send + Sync {
     }
 }
 
+/// The failure code of a waiting shell job whose stored specification could
+/// not be read when its turn came.
+const SPECIFICATION_UNREADABLE: &str = "shell_runner_specification_unreadable";
+
+/// The failure code of a waiting shell job that the host process which held
+/// it left behind: a later process ends it and does not start it.
+const LEFT_WAITING_BY_AN_EARLIER_PROCESS: &str = "shell_job_left_waiting_at_host_restart";
+
+/// What the session is told of such a job's end. It claims no restart: the
+/// process that ends the job knows only that it does not hold it, which is
+/// so after a restart and also where the process that held the job still
+/// lives and no longer serves the session.
+const LEFT_WAITING_TOLD: &str = "the host process that held this shell job in its queue no longer \
+                                 serves this session; the job was not started";
+
+/// The background shell jobs this host process holds waiting for a slot.
+///
+/// A job that waits records what it waits for and nothing of who holds it:
+/// no process and no time. This set is what tells a job this process left
+/// waiting (a session's tools that were rebuilt keep it) from one an earlier
+/// process left, which no waiter of this process serves. It decides only
+/// that; a restart forgets it, so every job that waits in the store then is
+/// one an earlier process left.
+#[derive(Debug, Default)]
+struct WaitingHolds(std::sync::Mutex<std::collections::HashSet<String>>);
+
+impl WaitingHolds {
+    /// The one set of this host process.
+    fn of_this_process() -> Arc<Self> {
+        static THIS_PROCESS: std::sync::OnceLock<Arc<WaitingHolds>> = std::sync::OnceLock::new();
+        Arc::clone(THIS_PROCESS.get_or_init(Arc::default))
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// This process holds `job_id` waiting from now on.
+    fn hold(&self, job_id: &meerkat_jobs::JobId) {
+        self.held().insert(job_id.as_str().to_owned());
+    }
+
+    /// Whether this process holds `job_id` waiting.
+    fn holds(&self, job_id: &meerkat_jobs::JobId) -> bool {
+        self.held().contains(job_id.as_str())
+    }
+
+    /// `job_id` waits no more.
+    fn release(&self, job_id: &meerkat_jobs::JobId) {
+        self.held().remove(job_id.as_str());
+    }
+}
+
+/// The manager a session's `shell` calls go through at this moment, for each
+/// session of this host process that has one.
+///
+/// A job's worker outlives the registration that started it: it belongs to
+/// the manager of that registration and applies the job's end to that
+/// registration's operations. Once the session was taken down and built
+/// again, that apply is refused, and the manager of the session's present
+/// registration is the one whose next model-call boundary can tell the end.
+/// This table says which manager that is, so the refused worker can ask it
+/// to read the session's jobs at its next boundary.
+///
+/// It holds no fact of any job: the job's record stays the authority, and
+/// the asked manager reads it. The handles are weak, an entry is replaced
+/// when the session's tool binds a newer manager and taken out when its
+/// manager is dropped, and a restart forgets the table.
+#[derive(Default)]
+struct SessionShellManagers(
+    std::sync::Mutex<HashMap<(String, SessionId), std::sync::Weak<JobManager>>>,
+);
+
+impl SessionShellManagers {
+    /// The one table of this host process.
+    fn of_this_process() -> &'static Self {
+        static THIS_PROCESS: std::sync::OnceLock<SessionShellManagers> = std::sync::OnceLock::new();
+        THIS_PROCESS.get_or_init(Self::default)
+    }
+
+    fn entries(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<(String, SessionId), std::sync::Weak<JobManager>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `manager` is the one the session's `shell` calls go through from now.
+    fn bind(&self, realm_id: &str, session_id: &SessionId, manager: &Arc<JobManager>) {
+        self.entries().insert(
+            (realm_id.to_owned(), session_id.clone()),
+            Arc::downgrade(manager),
+        );
+    }
+
+    /// The entry of the session leaves if it still names `manager`.
+    fn unbind(&self, realm_id: &str, session_id: &SessionId, manager: &JobManager) {
+        let key = (realm_id.to_owned(), session_id.clone());
+        let mut entries = self.entries();
+        if entries
+            .get(&key)
+            .is_some_and(|bound| std::ptr::eq(bound.as_ptr(), manager))
+        {
+            entries.remove(&key);
+        }
+    }
+
+    /// The manager the session's `shell` calls go through, if one lives.
+    fn current(&self, realm_id: &str, session_id: &SessionId) -> Option<Arc<JobManager>> {
+        self.entries()
+            .get(&(realm_id.to_owned(), session_id.clone()))
+            .and_then(std::sync::Weak::upgrade)
+    }
+}
+
+/// Ask the manager of the session's present registration to read the
+/// session's jobs at its next model-call boundary. Called by a job's worker
+/// whose own registration refused the job's end: the asked manager finds the
+/// end in the job's record. Nothing is passed along; where the session has
+/// no manager at this moment, nothing is asked, and the first boundary of
+/// its next build reads the record.
+fn ask_the_sessions_present_manager_to_read(durable: &DurableShellJobRuntime) {
+    if let Some(manager) = SessionShellManagers::of_this_process()
+        .current(&durable.realm_id, &durable.origin_session_id)
+    {
+        manager.owe_boundary_recovery();
+    }
+}
+
+/// What the session's own tool call states of the start of the job it asks
+/// for: the retained work of the run that made the call, if that run holds
+/// any. A call the session's own tool did not make states nothing.
+#[derive(Debug, Clone, Copy)]
+struct CallStarter<'a> {
+    retained_work: Option<&'a meerkat_core::retained_work::RetainedWorkIdentity>,
+}
+
 /// The failure code of a recorded monitor that was not run again because its
 /// session may no longer start one.
 const MONITOR_START_NOT_PERMITTED: &str = "monitor_start_not_permitted";
+/// Why a recorded job was ended without a run: its stored specification
+/// names a secret slot the manager that would run it does not hold, or a
+/// slot that does not resolve. The same word a shell call's slot refusal
+/// carries as its kind.
+const SECRET_SLOT_REFUSED: &str = "shell_secret_slot_refused";
+/// What a waiting job's end says when the session's present grant lacks a
+/// slot the job was stored under.
+const WAITING_JOB_SLOT_NO_LONGER_GRANTED: &str =
+    "a secret slot this job was stored under is no longer granted to its session";
 
 /// The version of the `monitor_start` tool identity a job records when the
 /// session's own tool started the monitor. Every earlier release recorded
 /// `v1` for a monitor whoever started it, and the host's route still does,
 /// so `v1` reads as "the host's, or not known".
 const SESSION_TOOL_MONITOR_VERSION: &str = "v2";
+
+/// Who starts a background shell job.
+///
+/// Only for the session's own `shell` tool call does the shell declare the
+/// job as its operation's starter job
+/// (`OpsLifecycleRegistry::declare_operation_starter_job`), the typed fact
+/// from which the operation registry lets the job's end give that agent a
+/// turn of its own. The host's start, every monitor (its declared delivery
+/// governs it) and every registration made for an existing job (recovery, a
+/// re-attached monitor, a cancellation that found no registration) declare
+/// none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackgroundJobStarter {
+    /// The session's own `shell` tool call, in a run of its agent.
+    SessionTool,
+    /// The host, or any caller that is not the session's own tool call.
+    Host,
+}
 
 /// Who starts a monitor, as its job records it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +443,12 @@ pub struct DurableShellJobRuntime {
     blob_store: Arc<dyn BlobStore>,
     delivery_projector: Arc<dyn ShellJobDeliveryProjector>,
     monitor_rerun_admission: Option<Arc<dyn MonitorRerunAdmission>>,
+    /// The bound of the session's queue and the limits of its mob and of
+    /// the realm, which act only through this runtime's store.
+    job_limits: ShellJobLimits,
+    /// The waiting jobs this host process holds: one set for the process,
+    /// which every runtime of it shares.
+    waiting_holds: Arc<WaitingHolds>,
 }
 
 impl std::fmt::Debug for DurableShellJobRuntime {
@@ -159,6 +461,7 @@ impl std::fmt::Debug for DurableShellJobRuntime {
                 "monitor_rerun_admission",
                 &self.monitor_rerun_admission.is_some(),
             )
+            .field("job_limits", &self.job_limits)
             .finish_non_exhaustive()
     }
 }
@@ -195,7 +498,35 @@ impl DurableShellJobRuntime {
             blob_store,
             delivery_projector,
             monitor_rerun_admission: None,
+            job_limits: ShellJobLimits::default(),
+            waiting_holds: WaitingHolds::of_this_process(),
         })
+    }
+
+    /// Stand for another host process: a runtime that holds none of the jobs
+    /// this process left waiting. For the rows on a host restart, which have
+    /// one process to run in.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn in_a_process_of_its_own(mut self) -> Self {
+        self.waiting_holds = Arc::default();
+        self
+    }
+
+    /// Set the limits this runtime holds for the session's background jobs:
+    /// the bound of its queue, and its mob's and the realm's limit on running
+    /// processes, which the job store judges. A runtime that is given none
+    /// holds the defaults: 100 waiting jobs, no mob limit, no realm limit.
+    /// The session's own limit is `ShellConfig::max_concurrent_processes`.
+    #[must_use]
+    pub fn with_job_limits(mut self, limits: ShellJobLimits) -> Self {
+        self.job_limits = limits;
+        self
+    }
+
+    /// The limits this runtime holds for the session's background jobs.
+    pub fn job_limits(&self) -> &ShellJobLimits {
+        &self.job_limits
     }
 
     /// Bind the session's say on running its recorded monitors again.
@@ -215,6 +546,176 @@ impl DurableShellJobRuntime {
     fn service(&self) -> DetachedJobService {
         DetachedJobService::new(self.job_store.clone())
     }
+
+    fn job_end_delivery_ledger(&self) -> Arc<dyn JobEndDeliveryLedger> {
+        Arc::new(DurableJobEndDeliveryLedger {
+            realm_id: self.realm_id.clone(),
+            origin_session_id: self.origin_session_id.clone(),
+            job_store: self.job_store.clone(),
+        })
+    }
+}
+
+/// The ledger of job end delivery over the durable job store: the two facts
+/// of a job's end that outlive the session registration that told it (its
+/// host event was emitted; a completed run took it) are typed state of the
+/// job record's own machine, written here.
+///
+/// An operation is matched to its job by the operation id every
+/// registration of the session derives from the job id, so the ledger a
+/// rebuilt registration installs answers for the ends an earlier one told.
+struct DurableJobEndDeliveryLedger {
+    realm_id: String,
+    origin_session_id: SessionId,
+    job_store: Arc<dyn DetachedJobStore>,
+}
+
+/// What the ledger reads of the durable job behind an operation.
+#[derive(Clone)]
+struct JobBehindOperation {
+    job_id: meerkat_jobs::JobId,
+    /// Whether the record's machine holds the job in its lost-worker phase.
+    worker_lost: bool,
+}
+
+impl DurableJobEndDeliveryLedger {
+    /// The durable job of this session behind each of `operations`, if any.
+    async fn jobs_behind(
+        &self,
+        operations: &[OperationId],
+    ) -> Result<Vec<Option<JobBehindOperation>>, DetachedJobError> {
+        let jobs = self
+            .job_store
+            .list_for_origin(&self.realm_id, &self.origin_session_id, usize::MAX)
+            .await?;
+        let by_operation: HashMap<OperationId, JobBehindOperation> = jobs
+            .into_iter()
+            .map(|job| {
+                (
+                    operation_id_for_job(&JobId::from_string(job.job_id.as_str())),
+                    JobBehindOperation {
+                        worker_lost: job.machine_state.lifecycle_phase == JobPhase::WorkerLost,
+                        job_id: job.job_id,
+                    },
+                )
+            })
+            .collect();
+        Ok(operations
+            .iter()
+            .map(|operation| by_operation.get(operation).cloned())
+            .collect())
+    }
+}
+
+#[async_trait]
+impl JobEndDeliveryLedger for DurableJobEndDeliveryLedger {
+    async fn durable_jobs_behind(&self, operations: &[OperationId]) -> Vec<DurableJobBehind> {
+        match self.jobs_behind(operations).await {
+            Ok(jobs) => jobs
+                .into_iter()
+                .map(|job| match job {
+                    Some(JobBehindOperation {
+                        job_id,
+                        worker_lost: true,
+                    }) => DurableJobBehind::LostJob(job_id.to_string()),
+                    Some(JobBehindOperation {
+                        job_id,
+                        worker_lost: false,
+                    }) => DurableJobBehind::Job(job_id.to_string()),
+                    None => DurableJobBehind::NoRecord,
+                })
+                .collect(),
+            Err(error) => {
+                warn!(
+                    session_id = %self.origin_session_id,
+                    %error,
+                    "the session's durable jobs could not be read; these job ends are not matched to what the transcript keeps"
+                );
+                vec![DurableJobBehind::Unreadable; operations.len()]
+            }
+        }
+    }
+
+    async fn claim_end_host_events(&self, operations: &[OperationId]) -> Vec<EndHostEventClaim> {
+        let jobs = match self.jobs_behind(operations).await {
+            Ok(jobs) => jobs,
+            Err(error) => {
+                warn!(
+                    session_id = %self.origin_session_id,
+                    %error,
+                    "the session's durable jobs could not be read; no host event is emitted for these job ends"
+                );
+                return vec![EndHostEventClaim::Unknown; operations.len()];
+            }
+        };
+        let service = DetachedJobService::new(self.job_store.clone());
+        let mut claims = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            let claim = match job {
+                None => EndHostEventClaim::NoRecord,
+                Some(JobBehindOperation { job_id, .. }) => match service
+                    .claim_end_host_event(&job_id)
+                    .await
+                {
+                    Ok(JobEndHostEventClaim::RecordedNow) => EndHostEventClaim::RecordedNow,
+                    Ok(JobEndHostEventClaim::RecordedBefore) => EndHostEventClaim::RecordedBefore,
+                    Ok(JobEndHostEventClaim::Untracked) => EndHostEventClaim::Unknown,
+                    // The claim's answers are open to later ones. An answer
+                    // this build does not name says nothing it can act on,
+                    // so no event is emitted for the end on a guess.
+                    Ok(unnamed) => {
+                        warn!(
+                            %job_id,
+                            claim = ?unnamed,
+                            "the claim of the job end's host event answered in a form this build does not name; no event is emitted for it"
+                        );
+                        EndHostEventClaim::Unknown
+                    }
+                    Err(error) => {
+                        warn!(
+                            %job_id,
+                            %error,
+                            "the job's record could not hold its end's host event as emitted; no event is emitted for it"
+                        );
+                        EndHostEventClaim::Unknown
+                    }
+                },
+            };
+            claims.push(claim);
+        }
+        claims
+    }
+
+    async fn record_ends_taken(&self, operations: &[OperationId]) {
+        let jobs = match self.jobs_behind(operations).await {
+            Ok(jobs) => jobs,
+            Err(error) => {
+                warn!(
+                    session_id = %self.origin_session_id,
+                    %error,
+                    "the session's durable jobs could not be read; the ends a completed run took are told again by a later registration"
+                );
+                return;
+            }
+        };
+        let service = DetachedJobService::new(self.job_store.clone());
+        for JobBehindOperation { job_id, .. } in jobs.into_iter().flatten() {
+            if let Err(error) = service.record_end_taken_by_completed_run(&job_id).await {
+                warn!(
+                    %job_id,
+                    %error,
+                    "the job's record could not hold its end as taken; a later registration tells it again"
+                );
+            }
+        }
+    }
+
+    /// The realm this ledger's records are stored under. A host's own job
+    /// route and the session's tools can bind one registry under different
+    /// realms; the registry keeps the ledger of each and asks both.
+    fn record_scope(&self) -> String {
+        self.realm_id.clone()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,8 +724,19 @@ struct ShellRunnerSpecification {
     working_dir: String,
     placement: ExecutionPlacement,
     timeout_secs: u64,
+    /// Text the call gave for the command's standard input. It is part of
+    /// what the job runs, so a replayed call that gives other text is a
+    /// different specification, as a changed command is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stdin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     monitor: Option<MonitorRunnerSpecification>,
+    /// The named secret slots the launch resolved, by name; never a value.
+    /// A manager that re-runs this specification must hold every one of
+    /// them: a re-run without them would start the command from the host's
+    /// whole environment, which the first launch never had.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    secret_slots: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,6 +791,86 @@ pub enum CancelJobDisposition {
     Cancelled,
 }
 
+/// When a model-call boundary next reads a session's jobs to find one its
+/// host lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundaryRecovery {
+    /// The next boundary reads.
+    Owed,
+    /// The first boundary after this time (Unix milliseconds) reads: the
+    /// earliest lease end among the jobs that were running at the last read.
+    AfterLeaseEnd(u64),
+    /// No job was running at the last read: no boundary reads again until
+    /// this manager starts a job, which owes the read again.
+    Nothing,
+}
+
+/// A manager's [`BoundaryRecovery`] and how often a read was marked owed
+/// from outside a boundary's own read. A boundary computes its answer from
+/// lists it read before any mark that arrives while it works, so it writes
+/// that answer only where no mark arrived since it began: a mark stands for
+/// the next boundary.
+#[derive(Debug)]
+struct BoundaryRecoveryState {
+    next: BoundaryRecovery,
+    owed_marks: u64,
+}
+
+/// Marks a model-call boundary's recovery pass for as long as it lives, so
+/// the mark is taken down when the pass ends, fails or is dropped.
+struct BoundaryPassMark<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl<'a> BoundaryPassMark<'a> {
+    fn set(mark: &'a std::sync::atomic::AtomicBool) -> Self {
+        mark.store(true, std::sync::atomic::Ordering::Release);
+        Self(mark)
+    }
+}
+
+impl Drop for BoundaryPassMark<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Whether the recovery pass has anything to do for `job`: it has not ended
+/// and is not running under a lease that still stands at `now`.
+fn owes_recovery(job: &meerkat_jobs::StoredJob, now: u64) -> bool {
+    job.terminal_result.is_none()
+        && !(job.machine_state.lifecycle_phase == JobPhase::Running
+            && job
+                .machine_state
+                .lease_expires_at_ms
+                .is_none_or(|lease_expires_at_ms| now <= lease_expires_at_ms))
+}
+
+/// When the next boundary reads, given the session's `jobs` as just read.
+fn next_boundary_recovery(jobs: &[meerkat_jobs::StoredJob]) -> BoundaryRecovery {
+    jobs.iter()
+        .filter(|job| {
+            job.terminal_result.is_none() && job.machine_state.lifecycle_phase == JobPhase::Running
+        })
+        .filter_map(|job| job.machine_state.lease_expires_at_ms)
+        .min()
+        .map_or(BoundaryRecovery::Nothing, BoundaryRecovery::AfterLeaseEnd)
+}
+
+impl Drop for JobManager {
+    /// A manager that is dropped is no longer the one its session's `shell`
+    /// calls go through: its entry in the process's table leaves with it.
+    fn drop(&mut self) {
+        if let Some(durable) = &self.durable
+            && self.shared_handle.get().is_some()
+        {
+            SessionShellManagers::of_this_process().unbind(
+                &durable.realm_id,
+                &durable.origin_session_id,
+                self,
+            );
+        }
+    }
+}
+
 /// Mechanical shell runner. It never derives lifecycle transitions.
 pub struct JobManager {
     config: ShellConfig,
@@ -292,7 +884,35 @@ pub struct JobManager {
     /// Whether the dispatcher that owns this manager enables `monitor_start`.
     /// A manager nobody told otherwise runs recorded monitors again.
     monitor_tool_enabled: bool,
+    /// The named secret slots every launch of this manager, and of the
+    /// foreground tool that shares it, resolves. The one carrier: a tool
+    /// reads them here, never from a copy of its own.
+    secret_slots: super::config::ShellSecretSlots,
     recovery_lock: Mutex<()>,
+    /// One admission of a background shell job at a time for this session:
+    /// a submit and a pass over the session's waiting jobs never interleave,
+    /// so waiting jobs start in the order they were submitted.
+    admission_lock: Mutex<()>,
+    /// This manager's shared handle, bound by the tool that owns it, so the
+    /// waiter of its queue can reach it when a slot may have become free.
+    shared_handle: std::sync::OnceLock<std::sync::Weak<JobManager>>,
+    /// The waiter that is armed only while this manager holds a waiting job.
+    queue_waiter: std::sync::Mutex<Option<QueueWaiter>>,
+    /// When a model-call boundary next reads this session's jobs. A pure
+    /// cache of what the store said at this manager's last boundary read: it
+    /// decides when a boundary READS, never what is true of a job. A restart
+    /// forgets it: a new manager owes the first read again.
+    boundary_recovery: std::sync::Mutex<BoundaryRecoveryState>,
+    /// Set while a model-call boundary runs the recovery pass, under
+    /// `recovery_lock`. A boundary asks no monitor admission; see
+    /// `monitor_rerun_answer`.
+    boundary_pass: std::sync::atomic::AtomicBool,
+    /// Whether the owning dispatcher has handed this manager out as an
+    /// agent's completion enrichment, which an agent's build does when it
+    /// wires the agent's completion feed. Only that agent's model-call
+    /// boundaries read the feed, so only from then on does a poll recover;
+    /// see `recover_at_model_call_boundary`.
+    serves_an_agent: std::sync::atomic::AtomicBool,
     projections: Arc<Mutex<HashMap<JobId, JobProjection>>>,
     active_attempts: Arc<Mutex<HashMap<JobId, ActiveAttempt>>>,
     canonical_job_ops: Arc<std::sync::Mutex<HashMap<JobId, OperationId>>>,
@@ -302,6 +922,15 @@ pub struct JobManager {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     process_custody: std::sync::OnceLock<Arc<super::custody::ProcessCustody>>,
 }
+
+// `JobManager` is shared between a session's tools and its tasks. A private
+// member that is not `Send + Sync` (a trait object without those bounds, an
+// `Rc`), or one that is not `Unpin` held inline, would take that away from
+// every holder without a word; it stops the build here.
+const _: () = {
+    const fn keeps_its_auto_traits<T: Send + Sync + Unpin>() {}
+    keeps_its_auto_traits::<JobManager>();
+};
 
 impl std::fmt::Debug for JobManager {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -330,7 +959,17 @@ impl JobManager {
             ops_registry_bound: false,
             durable: None,
             monitor_tool_enabled: true,
+            secret_slots: super::config::ShellSecretSlots::default(),
             recovery_lock: Mutex::new(()),
+            admission_lock: Mutex::new(()),
+            shared_handle: std::sync::OnceLock::new(),
+            queue_waiter: std::sync::Mutex::new(None),
+            boundary_recovery: std::sync::Mutex::new(BoundaryRecoveryState {
+                next: BoundaryRecovery::Owed,
+                owed_marks: 0,
+            }),
+            boundary_pass: std::sync::atomic::AtomicBool::new(false),
+            serves_an_agent: std::sync::atomic::AtomicBool::new(false),
             projections: Arc::new(Mutex::new(HashMap::new())),
             active_attempts: Arc::new(Mutex::new(HashMap::new())),
             canonical_job_ops: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -384,6 +1023,22 @@ impl JobManager {
         }
     }
 
+    /// Give this manager's launches named secret slots: every command it
+    /// starts, detached or through the foreground tool that shares it, then
+    /// starts from an empty environment and receives each slot's value from
+    /// the slots' custody at that launch. See
+    /// [`super::config::ShellSecretSlots`].
+    #[must_use]
+    pub fn with_secret_slots(mut self, slots: super::config::ShellSecretSlots) -> Self {
+        self.secret_slots = slots;
+        self
+    }
+
+    /// The named secret slots this manager's launches resolve.
+    pub fn secret_slots(&self) -> &super::config::ShellSecretSlots {
+        &self.secret_slots
+    }
+
     pub(crate) fn with_owner_bridge_session_id(mut self, session_id: SessionId) -> Self {
         self.owner_bridge_session_id = session_id;
         self.owner_session_bound = true;
@@ -393,7 +1048,21 @@ impl JobManager {
     pub(crate) fn with_ops_registry(mut self, registry: Arc<dyn OpsLifecycleRegistry>) -> Self {
         self.ops_registry = registry;
         self.ops_registry_bound = true;
+        self.install_job_end_delivery_ledger();
         self
+    }
+
+    /// The registry this manager projects its jobs into reaches the durable
+    /// job records through the ledger installed here, whichever of the two
+    /// (the registry, the durable runtime) the manager was given last. The
+    /// registry keeps one ledger per realm: this one replaces the ledger an
+    /// earlier manager of the same realm installed and stands beside the
+    /// ledger of a manager of another realm bound to the same registry.
+    fn install_job_end_delivery_ledger(&self) {
+        if let Some(durable) = self.durable.as_ref() {
+            self.ops_registry
+                .install_job_end_delivery_ledger(durable.job_end_delivery_ledger());
+        }
     }
 
     pub fn bind_canonical_async_ops(
@@ -409,6 +1078,7 @@ impl JobManager {
         self.owner_bridge_session_id = durable.origin_session_id.clone();
         self.owner_session_bound = true;
         self.durable = Some(durable);
+        self.install_job_end_delivery_ledger();
         self
     }
 
@@ -424,9 +1094,67 @@ impl JobManager {
         self.owner_session_bound && self.ops_registry_bound && self.durable.is_some()
     }
 
+    /// Give this manager its own shared handle. The tool that owns the
+    /// manager binds it once; the waiter of the session's queue holds it
+    /// weakly, so a manager nobody else holds is not kept alive by its queue.
+    ///
+    /// The binding is also what makes a manager the judge of the session's
+    /// queue ([`Self::judges_session_queue`]): it is bound by the session's
+    /// shell tool and by nothing else.
+    pub(crate) fn bind_shared_handle(self: &Arc<Self>) {
+        // A second binding names the same manager; the first stands.
+        let _ = self.shared_handle.set(Arc::downgrade(self));
+        // The session's `shell` calls go through this manager from now: a
+        // job's worker that an earlier registration of the session left
+        // behind asks it to read the session's jobs.
+        if let Some(durable) = &self.durable {
+            SessionShellManagers::of_this_process().bind(
+                &durable.realm_id,
+                &durable.origin_session_id,
+                self,
+            );
+        }
+    }
+
+    /// Whether this manager is the one the session's `shell` calls go
+    /// through. Only that manager judges the session's queue: it lets a
+    /// background job wait, and it starts the jobs that wait. A manager a
+    /// host builds for another route of the session (its monitors, a cancel)
+    /// may count in a registry of its own and holds none of the session's
+    /// limits, and nobody calls it when a slot is free: it lets nothing wait
+    /// and starts no waiting job. The same manager is the one that holds the
+    /// session's secret slots, so it alone ends a recorded monitor stored
+    /// under a slot it cannot launch with.
+    fn judges_session_queue(&self) -> bool {
+        self.shared_handle.get().is_some()
+    }
+
+    /// The bound of the session's queue as this manager holds it: 0 where
+    /// nothing can wait, which is a manager with no durable job runtime, a
+    /// job store that judges no capacity, and a manager that does not judge
+    /// the session's queue.
+    fn queue_bound(&self) -> usize {
+        match &self.durable {
+            Some(durable) if self.judges_session_queue() && durable.job_store.judges_capacity() => {
+                durable.job_limits.max_queued_jobs
+            }
+            _ => 0,
+        }
+    }
+
     /// Whether the origin session may start a monitor at this moment, which
     /// is what running a recorded one again amounts to.
     async fn monitor_rerun_answer(&self, durable: &DurableShellJobRuntime) -> MonitorRerunAnswer {
+        // A model-call boundary asks nothing. Its poll runs before the
+        // boundary applies a staged tool filter, so an admission read there
+        // could admit a monitor that filter refuses. The recorded monitors
+        // are left as they are for the session's next shell job call.
+        if self
+            .boundary_pass
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return MonitorRerunAnswer::NotKnown;
+        }
         if !self.monitor_tool_enabled {
             return MonitorRerunAnswer::Refused;
         }
@@ -453,6 +1181,213 @@ impl JobManager {
         })
     }
 
+    /// The dispatcher that owns this manager has handed it out as an agent's
+    /// completion enrichment: that agent's model-call boundaries read the
+    /// completion feed, so from now on a poll recovers.
+    pub(crate) fn serve_an_agents_boundaries(&self) {
+        self.serves_an_agent
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The recovery owed at a model-call boundary, where the agent polls the
+    /// session's dispatcher for external updates. With it a session that
+    /// calls no shell job tool still learns of a job its host lost: the pass
+    /// ends the job and puts its end on the completion feed, which the
+    /// boundary reads next.
+    ///
+    /// An agent's build polls the same entry while it waits for its MCP
+    /// servers, before the agent exists. An end found there would sit on the
+    /// feed with no model call to carry it, and the runtime's completion wake
+    /// would act on it. So a poll recovers only once the dispatcher has
+    /// handed this manager out as an agent's completion enrichment
+    /// (`serve_an_agents_boundaries`), which a build does after that wait,
+    /// when it wires the agent's completion feed.
+    ///
+    /// A new manager owes one read of its session's jobs at its first such
+    /// poll. Where one of them has not ended and is not running under a
+    /// lease that still stands, the recovery pass runs as a shell job call
+    /// runs it, with two exceptions. It asks no monitor admission, so it
+    /// runs no recorded monitor again and ends none. And it starts no job
+    /// that a limit holds back: a waiting job this process holds starts at
+    /// the session's next shell job call and at the queue's own triggers,
+    /// and one an earlier host process left waiting is ended here, told, as
+    /// a shell job call ends it. After
+    /// that the next read is owed only at the first poll after the earliest
+    /// lease end among the jobs still running, and with none running no
+    /// poll reads again until this manager starts a job, a waiting one the
+    /// queue starts included. Two things owe the next poll's read all the
+    /// same: a read marked owed while this poll worked (the mark stands; the
+    /// poll's own answer is not written over it), and a job that ended while
+    /// the poll's pass ran and whose end this registry does not hold.
+    ///
+    /// The poll does not wait for a pass another caller is running and does
+    /// not fail by a store error: either leaves the read owed at the next
+    /// poll, with nothing remembered.
+    pub(crate) async fn recover_at_model_call_boundary(&self) {
+        let Some(durable) = &self.durable else {
+            return;
+        };
+        if !self
+            .serves_an_agent
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        let now = unix_time_ms();
+        let (due, marks_seen) = {
+            let state = self
+                .boundary_recovery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let due = match state.next {
+                BoundaryRecovery::Owed => true,
+                BoundaryRecovery::AfterLeaseEnd(lease_end_ms) => now > lease_end_ms,
+                BoundaryRecovery::Nothing => false,
+            };
+            (due, state.owed_marks)
+        };
+        if !due {
+            return;
+        }
+        let Ok(_guard) = self.recovery_lock.try_lock() else {
+            return;
+        };
+        match self.recover_what_a_boundary_owes(durable, now).await {
+            Ok(next) => {
+                let mut state = self
+                    .boundary_recovery
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // A read marked owed since this boundary began stands: the
+                // answer here comes from lists read before that mark (a job
+                // may have ended since, and its worker asked for the read).
+                if state.owed_marks == marks_seen {
+                    state.next = next;
+                }
+            }
+            Err(error) => warn!(
+                session_id = %durable.origin_session_id,
+                %error,
+                "the recovery of the session's shell jobs at a model-call boundary failed; \
+                 the next boundary tries again"
+            ),
+        }
+    }
+
+    /// Starting a job through this manager leaves whatever the last boundary
+    /// read remembered: the next poll reads again, so a job started after a
+    /// read that found none running is looked at like any other. The same
+    /// mark is what a job's worker asks for when its own registration
+    /// refused the job's end. A boundary that is reading while the mark
+    /// arrives does not write its own answer over it.
+    fn owe_boundary_recovery(&self) {
+        let mut state = self
+            .boundary_recovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.next = BoundaryRecovery::Owed;
+        state.owed_marks = state.owed_marks.wrapping_add(1);
+    }
+
+    /// Whether the next model-call boundary reads this session's jobs. For
+    /// the rows on what owes that read.
+    #[cfg(test)]
+    pub(crate) fn boundary_read_owed(&self) -> bool {
+        self.boundary_recovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .next
+            == BoundaryRecovery::Owed
+    }
+
+    /// The admission lock, taken at once as a pass of the session's queue
+    /// holds it while it works through its list, or `None` where it is held.
+    /// For the row on what a cancel may do meanwhile.
+    #[cfg(test)]
+    pub(crate) fn admission_as_a_pass_holds_it(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        self.admission_lock.try_lock().ok()
+    }
+
+    /// Whether this host process holds `job_id` as a job that waits. For the
+    /// same row.
+    #[cfg(test)]
+    pub(crate) fn holds_as_waiting(&self, job_id: &JobId) -> bool {
+        let Some(durable) = self.durable.as_ref() else {
+            return false;
+        };
+        meerkat_jobs::JobId::new(job_id.to_string())
+            .is_ok_and(|domain_id| durable.waiting_holds.holds(&domain_id))
+    }
+
+    /// One boundary's read, the pass where a job owes it, and when the next
+    /// boundary reads. The caller holds `recovery_lock`.
+    async fn recover_what_a_boundary_owes(
+        &self,
+        durable: &DurableShellJobRuntime,
+        now: u64,
+    ) -> Result<BoundaryRecovery, ShellError> {
+        let jobs = durable
+            .job_store
+            .list_for_origin(&durable.realm_id, &durable.origin_session_id, usize::MAX)
+            .await
+            .map_err(shell_job_error)?;
+        if !jobs
+            .iter()
+            .any(|job| owes_recovery(job, now) || self.end_not_applied_here(job))
+        {
+            return Ok(next_boundary_recovery(&jobs));
+        }
+        // The jobs that had ended when this boundary began: the pass below
+        // is given every one of them.
+        let ended_before: Vec<meerkat_jobs::JobId> = jobs
+            .iter()
+            .filter(|job| job.terminal_result.is_some())
+            .map(|job| job.job_id.clone())
+            .collect();
+        {
+            let _no_admission_asked = BoundaryPassMark::set(&self.boundary_pass);
+            self.reconcile_recovered_jobs().await?;
+        }
+        let jobs = durable
+            .job_store
+            .list_for_origin(&durable.realm_id, &durable.origin_session_id, usize::MAX)
+            .await
+            .map_err(shell_job_error)?;
+        // A job that ended while the pass ran, after the pass read the list
+        // its last loop works through, has its end in this list and not in
+        // this registry: the next boundary reads again for it. Only such a
+        // job owes that read. One that had ended when this boundary began
+        // was given to the pass, whatever the registry keeps of it now (it
+        // keeps a bounded number of ended operations), so one end owes no
+        // read without end.
+        if jobs
+            .iter()
+            .any(|job| !ended_before.contains(&job.job_id) && self.end_not_applied_here(job))
+        {
+            return Ok(BoundaryRecovery::Owed);
+        }
+        Ok(next_boundary_recovery(&jobs))
+    }
+
+    /// Whether the pass has `job`'s end to apply here: the job has ended, no
+    /// completed run took its end, and this manager's registry holds no
+    /// operation for it. That is a job whose end the session's present
+    /// registration has not been given: one that ended while the session
+    /// was not loaded, or whose worker belongs to an earlier registration
+    /// that refused the end. The pass registers its operation and applies
+    /// the record's end, which the boundary then tells. A registry that
+    /// cannot be read owes nothing here: the next read asks again.
+    fn end_not_applied_here(&self, job: &meerkat_jobs::StoredJob) -> bool {
+        job.terminal_result.is_some()
+            && !job.machine_state.end_taken_by_completed_run
+            && self
+                .ops_registry
+                .snapshot(&operation_id_for_job(&JobId::from_string(
+                    job.job_id.as_str(),
+                )))
+                .is_ok_and(|operation| operation.is_none())
+    }
+
     async fn ensure_recovered(&self) -> Result<(), ShellError> {
         let _guard = self.recovery_lock.lock().await;
         self.reconcile_recovered_jobs().await
@@ -470,27 +1405,7 @@ impl JobManager {
         let service = durable.service();
         let now = unix_time_ms();
         for job in &jobs {
-            if job.machine_state.lifecycle_phase == JobPhase::Running
-                && job
-                    .machine_state
-                    .lease_expires_at_ms
-                    .is_some_and(|lease_expires_at_ms| now > lease_expires_at_ms)
-            {
-                let attempt_id =
-                    job.machine_state
-                        .current_attempt_id
-                        .as_ref()
-                        .ok_or_else(|| {
-                            shell_io(format!(
-                                "running job {} has no committed attempt",
-                                job.job_id
-                            ))
-                        })?;
-                let write = AttemptWriteAuthority {
-                    attempt_id: meerkat_jobs::AttemptId::new(attempt_id)
-                        .map_err(shell_job_error)?,
-                    fence: meerkat_jobs::FenceToken::new(job.machine_state.current_fence),
-                };
+            if let Some(write) = expired_running_attempt(job, now)? {
                 service
                     .observe_lease_expired(&job.job_id, write, now)
                     .await
@@ -506,18 +1421,26 @@ impl JobManager {
         // about to be run again.
         let mut monitor_rerun_answer: Option<MonitorRerunAnswer> = None;
         for job in &loss_observed {
-            if job.machine_state.lifecycle_phase != JobPhase::LossObserved {
-                continue;
-            }
-            // A cancellation accepted before the worker lease expired remains
-            // the durable lifecycle intent. Let the generated
-            // RequestCancelLossObserved arm terminalize it before considering
-            // replay, checkpoint resume, or worker-loss classification.
-            if job.machine_state.cancel_requested {
+            let lost = job.machine_state.lifecycle_phase == JobPhase::LossObserved;
+            // A cancel request stands until the job ends. A cancellation
+            // accepted before the worker lease expired remains the durable
+            // lifecycle intent: the generated RequestCancelLossObserved arm
+            // terminalizes the lost job before replay, checkpoint resume or
+            // worker-loss classification is considered. A job that waits
+            // for a retry with its request set ends the same way
+            // (RequestCancelRetryScheduled) and is not started again below;
+            // a retry is refused to a job whose cancel was requested, so
+            // only a record written before that refusal existed waits so.
+            if job.machine_state.cancel_requested
+                && (lost || job.machine_state.lifecycle_phase == JobPhase::RetryScheduled)
+            {
                 service
                     .request_cancel(&job.job_id)
                     .await
                     .map_err(shell_job_error)?;
+                continue;
+            }
+            if !lost {
                 continue;
             }
             // A resumable monitor is run again only while its session may
@@ -630,6 +1553,26 @@ impl JobManager {
             self.start_recovered_monitor(durable.clone(), job, runner_spec, monitor)
                 .await?;
         }
+        // The session's shell jobs that a limit holds back start here when a
+        // slot is free: every shell job call of the session runs this pass.
+        // A job an earlier host process left waiting is not started: the
+        // pass ends it, told. A pass that fails leaves the jobs as they are
+        // and does not fail the call. A model-call boundary's pass starts
+        // none (it is there to tell, and its poll runs before the boundary
+        // applies a staged tool filter, as for the recorded monitors above):
+        // it only ends what an earlier process left waiting, which the read
+        // below then delivers like the end of a job the host lost.
+        let queue_pass = if self
+            .boundary_pass
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.end_jobs_an_earlier_process_left_waiting().await
+        } else {
+            self.start_waiting_jobs().await.map(|_still_waiting| ())
+        };
+        if let Err(error) = queue_pass {
+            warn!(%error, "a pass over the session's waiting shell jobs failed");
+        }
         let recovered = durable
             .job_store
             .list_for_origin(&durable.realm_id, &durable.origin_session_id, usize::MAX)
@@ -649,12 +1592,35 @@ impl JobManager {
                         "job delivery recovery failed for {public_job_id}: {error}"
                     ))
                 })?;
-            let operation_id = self.register_operation(&public_job_id)?;
-            if self
-                .ops_registry
-                .snapshot(&operation_id)
+            // A completed run of the agent took this end under an earlier
+            // registration of the session, and the job's record holds that:
+            // it is not registered again, so no run is told it and no host
+            // event is emitted for it. The job stays readable by its id.
+            if job.machine_state.end_taken_by_completed_run {
+                durable
+                    .delivery_projector
+                    .acknowledge_applied(public_job_id.as_ref())
+                    .await
+                    .map_err(|error| {
+                        shell_io(format!(
+                            "runtime delivery acknowledgement failed for {public_job_id}: {error}"
+                        ))
+                    })?;
+                continue;
+            }
+            // An ended job runs nothing: its operation is registered without
+            // a capacity check, under the admission lock like every
+            // registration.
+            let operation_id = {
+                let _admission = self.admission_lock.lock().await;
+                self.register_operation_within(&public_job_id, None)?
+            };
+            // The operation holds a job's end already: a party applied this
+            // end, and only the acknowledgement is left. An operation that
+            // is over for another reason (its registration's teardown ended
+            // it) holds no job's end and is not taken for one.
+            if operation_holds_a_job_end(&*self.ops_registry, &operation_id)
                 .map_err(shell_ops_error)?
-                .is_some_and(|snapshot| snapshot.terminal)
             {
                 durable
                     .delivery_projector
@@ -671,8 +1637,36 @@ impl JobManager {
                 Ok(hydrated) => hydrated.status,
                 Err(error) => terminal_projection_status(terminal_result, error.to_string()),
             };
-            project_legacy_operation(&*self.ops_registry, &operation_id, &status)
-                .map_err(shell_ops_error)?;
+            // The stored end was read into a status with the admission lock
+            // let go, and another party may have applied the same end
+            // meanwhile: the job's own worker, a shell cancel, the queue's
+            // pass, a pass of the session's other manager. The operation is
+            // therefore read again here, after the last thing this pass
+            // awaits for the job, and the end is applied only to an
+            // operation that is not over.
+            let end_is_held = {
+                let _admission = self.admission_lock.lock().await;
+                apply_end_unless_over(
+                    &*self.ops_registry,
+                    &operation_id,
+                    &status,
+                    stored_end_applier(&job),
+                )
+                .map_err(shell_ops_error)?
+                    || operation_holds_a_job_end(&*self.ops_registry, &operation_id)
+                        .map_err(shell_ops_error)?
+            };
+            // Nothing was applied for the job and its operation holds no
+            // job's end: the operation is over for another reason. The end
+            // is not acknowledged as applied, so its delivery stays pending
+            // for a registration that can take it.
+            if !end_is_held {
+                warn!(
+                    job_id = %public_job_id,
+                    "the job's operation is over without the job's end; its delivery stays pending"
+                );
+                continue;
+            }
             durable
                 .delivery_projector
                 .acknowledge_applied(public_job_id.as_ref())
@@ -695,21 +1689,147 @@ impl JobManager {
         Ok(path)
     }
 
-    fn operation_admission_limit(&self) -> Option<usize> {
-        match self.config.max_concurrent_processes {
+    /// The session's limit as the registry judges it: the configured
+    /// number plus this session's registered, not started operations of
+    /// waiting jobs, which the registry counts and the limit does not.
+    fn operation_admission_limit(&self) -> Result<Option<usize>, ShellError> {
+        Ok(match self.config.max_concurrent_processes {
             0 => None,
-            limit => Some(limit),
+            limit => Some(limit.saturating_add(self.waiting_operation_count()?)),
+        })
+    }
+
+    /// This session's shell job operations that are registered and not
+    /// started: the operations of its waiting jobs. Read from the
+    /// session's registry, the one record of them, so every manager of
+    /// the session and a registry recovered after a restart give the same
+    /// number. Every registration of a job's operation is made under the
+    /// admission lock, as every judgement is, so a job that starts at once
+    /// is never counted here between its registration and its start.
+    fn waiting_operation_count(&self) -> Result<usize, ShellError> {
+        Ok(self
+            .ops_registry
+            .list_operations()
+            .map_err(shell_ops_error)?
+            .iter()
+            .filter(|operation| {
+                operation.kind == OperationKind::BackgroundToolOp
+                    && operation.source_label == JOB_OPERATION_SOURCE
+                    && operation.status == OperationStatus::Provisioning
+            })
+            .count())
+    }
+
+    /// The jobs whose operations this manager registered and that are still
+    /// registered and not started: the jobs it holds waiting, by the
+    /// session's registry.
+    fn waiting_operation_jobs(&self) -> Result<Vec<JobId>, ShellError> {
+        let registered: Vec<(JobId, OperationId)> = self
+            .canonical_job_ops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(job_id, operation_id)| (job_id.clone(), operation_id.clone()))
+            .collect();
+        let mut waiting = Vec::new();
+        for (job_id, operation_id) in registered {
+            if self
+                .ops_registry
+                .snapshot(&operation_id)
+                .map_err(shell_ops_error)?
+                .is_some_and(|snapshot| snapshot.status == OperationStatus::Provisioning)
+            {
+                waiting.push(job_id);
+            }
+        }
+        Ok(waiting)
+    }
+
+    /// Register the operation of a job that waits: registered in the
+    /// session's registry, not started, and without a capacity check. It
+    /// exists from the submit on, so whatever is recorded about a job's
+    /// operation is recorded for a waiting job as for a running one, and
+    /// the session reads as holding an operation while its job waits. The
+    /// queue pass starts it under the same id. Registering one that is
+    /// registered changes nothing.
+    fn register_waiting_operation(&self, job_id: &JobId) -> Result<OperationId, ShellError> {
+        let operation_id = operation_id_for_job(job_id);
+        let registered = self
+            .ops_registry
+            .snapshot(&operation_id)
+            .map_err(shell_ops_error)?;
+        match registered {
+            None => {
+                self.ops_registry
+                    .register_operation_with_admission_limit(
+                        self.job_operation_spec(job_id, &operation_id),
+                        None,
+                    )
+                    .map_err(shell_ops_error)?;
+            }
+            // Started or over already: it is not a waiting operation.
+            Some(snapshot) if snapshot.status != OperationStatus::Provisioning => {
+                return Ok(operation_id);
+            }
+            Some(_) => {}
+        }
+        self.canonical_job_ops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(job_id.clone(), operation_id.clone());
+        Ok(operation_id)
+    }
+
+    fn job_operation_spec(&self, job_id: &JobId, operation_id: &OperationId) -> OperationSpec {
+        // A job of the durable job store has a record of its own, and that
+        // record tells the job's end to its session. The operation says so
+        // by its typed source: a background tool operation whose source is
+        // a detached job is one whose end the job's record tells, so the
+        // registry does not hold that end as untold and does not keep the
+        // operation for a later registration.
+        let operation_source = self.durable.as_ref().map(|durable| {
+            meerkat_core::ops_lifecycle::OperationSource::DetachedJob {
+                realm_id: durable.realm_id.clone(),
+                job_id: job_id.to_string(),
+            }
+        });
+        OperationSpec {
+            id: operation_id.clone(),
+            kind: OperationKind::BackgroundToolOp,
+            owner_session_id: self.owner_bridge_session_id.clone(),
+            display_name: format!("shell background job {job_id}"),
+            source_label: JOB_OPERATION_SOURCE.to_string(),
+            operation_source,
+            child_session_id: None,
+            expect_peer_channel: false,
         }
     }
 
     fn register_operation(&self, job_id: &JobId) -> Result<OperationId, ShellError> {
+        self.register_operation_within(job_id, self.operation_admission_limit()?)
+    }
+
+    /// Register the job's operation under `limit` and start it. `None`
+    /// registers it without a capacity check: for a job whose place a
+    /// capacity slot already holds, and for a job that is already over,
+    /// which runs nothing. An operation that was registered while its job
+    /// waited is started here and stops being a waiting operation.
+    fn register_operation_within(
+        &self,
+        job_id: &JobId,
+        limit: Option<usize>,
+    ) -> Result<OperationId, ShellError> {
         let operation_id = operation_id_for_job(job_id);
-        if self
+        if let Some(registered) = self
             .ops_registry
             .snapshot(&operation_id)
             .map_err(shell_ops_error)?
-            .is_some()
         {
+            if registered.status == OperationStatus::Provisioning {
+                self.ops_registry
+                    .provisioning_succeeded(&operation_id)
+                    .map_err(shell_ops_error)?;
+            }
             self.canonical_job_ops
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -718,17 +1838,8 @@ impl JobManager {
         }
         self.ops_registry
             .register_operation_with_admission_limit(
-                OperationSpec {
-                    id: operation_id.clone(),
-                    kind: OperationKind::BackgroundToolOp,
-                    owner_session_id: self.owner_bridge_session_id.clone(),
-                    display_name: format!("shell background job {job_id}"),
-                    source_label: "durable_shell_job".to_string(),
-                    operation_source: None,
-                    child_session_id: None,
-                    expect_peer_channel: false,
-                },
-                self.operation_admission_limit(),
+                self.job_operation_spec(job_id, &operation_id),
+                limit,
             )
             .map_err(shell_ops_error)?;
         self.ops_registry
@@ -765,12 +1876,17 @@ impl JobManager {
         timeout_secs: u64,
         tool_call_id: &str,
     ) -> Result<JobId, ShellError> {
-        self.spawn_job_for_call_in_run(command, working_dir, timeout_secs, tool_call_id, None)
+        self.spawn_job_for_call_in_run(command, working_dir, timeout_secs, tool_call_id, None, None)
             .await
     }
 
     /// Like [`Self::spawn_job_for_call`], recording the run the call belongs
-    /// to in the job's process custody.
+    /// to in the job's process custody. `stdin` is the text the call gave
+    /// for the command's standard input, if any.
+    ///
+    /// This is the route of every caller that is not the session's own tool
+    /// call (the host, a call without a tool call identity): the job's end is
+    /// a notice for the session and starts no turn of its own.
     pub(crate) async fn spawn_job_for_call_in_run(
         &self,
         command: &str,
@@ -778,29 +1894,7 @@ impl JobManager {
         timeout_secs: u64,
         tool_call_id: &str,
         run_id: Option<&meerkat_core::RunId>,
-    ) -> Result<JobId, ShellError> {
-        self.spawn_job_for_call_in_run_entering(
-            command,
-            working_dir,
-            timeout_secs,
-            tool_call_id,
-            run_id,
-            None,
-        )
-        .await
-    }
-
-    /// Like [`Self::spawn_job_for_call_in_run`], running the call's single
-    /// native entry step immediately before the durable job handoff. A
-    /// refusal publishes no job and spawns nothing.
-    pub(crate) async fn spawn_job_for_call_in_run_entering(
-        &self,
-        command: &str,
-        working_dir: Option<&Path>,
-        timeout_secs: u64,
-        tool_call_id: &str,
-        run_id: Option<&meerkat_core::RunId>,
-        entry: super::custody_spawn::EntryHook<'_>,
+        stdin: Option<&str>,
     ) -> Result<JobId, ShellError> {
         self.spawn_runner_for_call(
             command,
@@ -808,8 +1902,46 @@ impl JobManager {
             timeout_secs,
             tool_call_id,
             run_id,
+            stdin,
             None,
             None,
+            Some(BackgroundJobStarter::Host),
+            None,
+            RestartClass::NonResumable,
+            None,
+        )
+        .await
+    }
+
+    /// The session's own `shell` tool call starts a background job, running
+    /// the call's single native entry step immediately before the durable job
+    /// handoff. A refusal publishes no job and spawns nothing. `stdin` is the
+    /// text the call gave for the command's standard input, if any. This is
+    /// the only start whose job, when it ends, gives the session's idle agent
+    /// a turn of its own with the result.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn spawn_job_for_call_in_run_entering(
+        &self,
+        command: &str,
+        working_dir: Option<&Path>,
+        timeout_secs: u64,
+        tool_call_id: &str,
+        run_id: Option<&meerkat_core::RunId>,
+        stdin: Option<&str>,
+        entry: super::custody_spawn::EntryHook<'_>,
+        starter_work: Option<&meerkat_core::retained_work::RetainedWorkIdentity>,
+    ) -> Result<JobId, ShellError> {
+        self.spawn_runner_for_call(
+            command,
+            working_dir,
+            timeout_secs,
+            tool_call_id,
+            run_id,
+            stdin,
+            None,
+            None,
+            Some(BackgroundJobStarter::SessionTool),
+            starter_work,
             RestartClass::NonResumable,
             entry,
         )
@@ -903,12 +2035,16 @@ impl JobManager {
             timeout_secs,
             tool_call_id,
             run_id,
+            // A monitor is given no standard-input text.
+            None,
             Some(MonitorRunnerSpecification {
                 protocol: options.protocol,
                 limits: options.limits,
                 delivery: options.delivery,
             }),
             Some(starter),
+            None,
+            None,
             options.restart_class,
             entry,
         )
@@ -923,8 +2059,11 @@ impl JobManager {
         timeout_secs: u64,
         tool_call_id: &str,
         run_id: Option<&meerkat_core::RunId>,
+        stdin: Option<&str>,
         monitor: Option<MonitorRunnerSpecification>,
         monitor_starter: Option<MonitorStarter>,
+        job_starter: Option<BackgroundJobStarter>,
+        starter_work: Option<&meerkat_core::retained_work::RetainedWorkIdentity>,
         restart_class: RestartClass,
         entry: super::custody_spawn::EntryHook<'_>,
     ) -> Result<JobId, ShellError> {
@@ -947,14 +2086,33 @@ impl JobManager {
             .execution_placement_for_working_dir_async(&resolved_dir)
             .await?;
         let shell_path = self.resolved_shell_path().await?;
-        let redactions = configured_redactions(&self.config);
-        if redactions
-            .iter()
-            .any(|resolved_value| command.contains(resolved_value))
-        {
+        // Judged here on the program this manager launches: the calling tool
+        // judges its own resolved program, and a tool can be paired with a
+        // manager of another configuration. Refused before the specification
+        // is stored.
+        if stdin.is_some() && !super::custody_spawn::takes_stdin(&shell_path) {
+            return Err(shell_io(super::custody_spawn::stdin_not_taken(&shell_path)));
+        }
+        // A declared secret slot with no value refuses the job here, before
+        // its specification is stored or anything is spawned.
+        let mut launch_environment = super::custody_spawn::environment(
+            &self.config,
+            &self.secret_slots,
+            &resolved_dir,
+            &self.confinement,
+        )
+        .await?;
+        let redactions = launch_redactions(&self.config, &launch_environment);
+        // The command and the standard-input text are both written into the
+        // durable specification.
+        if redactions.iter().any(|resolved_value| {
+            command.contains(resolved_value)
+                || stdin.is_some_and(|text| text.contains(resolved_value))
+        }) {
             return Err(shell_io(
-                "detached command contains a resolved environment value; reference the \
-                 environment variable instead of persisting credential material",
+                "detached command or its standard-input text contains a resolved environment \
+                 value; reference the environment variable instead of persisting credential \
+                 material",
             ));
         }
         let submitted_at_unix = unix_time_secs();
@@ -963,7 +2121,14 @@ impl JobManager {
             working_dir: resolved_dir.display().to_string(),
             placement: placement.clone(),
             timeout_secs,
+            stdin: stdin.map(str::to_owned),
             monitor: monitor.clone(),
+            secret_slots: self
+                .secret_slots
+                .declared
+                .iter()
+                .map(|slot| slot.as_str().to_owned())
+                .collect(),
         };
         let encoded_spec = encode_shell_artifact(&runner_spec).map_err(|error| {
             shell_io(format!("cannot encode shell runner specification: {error}"))
@@ -1002,6 +2167,39 @@ impl JobManager {
                 RunnerIdentity::new(SHELL_RUNNER_NAME, "v1").map_err(shell_job_error)?,
             )
         };
+        // One admission of a background job at a time for this session, so
+        // waiting jobs keep the order they were submitted in. What a shell
+        // job may do when a limit holds it back is judged here, before
+        // anything of it is stored: a job the queue has no room for, or one
+        // that may not wait, is refused with nothing written.
+        let _admission = self.admission_lock.lock().await;
+        let queue = if monitor.is_none() {
+            Some(
+                self.judge_queue_before_submit(&durable, &submission_key)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        // A monitor never waits. Its place under the session's limit is
+        // taken here, before anything of it is stored, so a monitor over the
+        // limit is refused with nothing written and no failed job. A replay
+        // of an admitted call is judged where it claims.
+        let mut monitor_slot = None;
+        if monitor.is_some()
+            && !matches!(
+                durable
+                    .job_store
+                    .get_by_submission_key(&durable.realm_id, &submission_key)
+                    .await,
+                Ok(Some(_))
+            )
+        {
+            match self.try_capacity_slot()? {
+                Ok(slot) => monitor_slot = Some(slot),
+                Err(held) => return Err(self.capacity_refusal(held, 0)),
+            }
+        }
         // Reviewed entry boundary for a detached call: before its first
         // externally visible write (the durable runner specification
         // artifact), after pure validation only. A refusal persists no
@@ -1071,61 +2269,119 @@ impl JobManager {
                 .map_err(shell_job_error)?;
         }
 
-        let claimed_at_ms = unix_time_ms();
-        let lease_expires_at_ms = attempt_lease_expiry_ms(claimed_at_ms, timeout_secs);
-        let claim = match service
-            .claim_attempt(
-                &receipt.job_id,
-                AttemptClaim::new(
-                    WorkerId::new(format!("{runner_label}-worker:{}", std::process::id()))
-                        .map_err(shell_job_error)?,
-                    claimed_at_ms,
-                    lease_expires_at_ms,
-                    RunnerHandleRef::new(format!("inproc-{runner_label}:{}", receipt.job_id))
-                        .map_err(shell_job_error)?,
-                ),
-            )
-            .await
-        {
-            Ok(claim) => claim,
-            Err(error) if receipt.deduplicated => {
-                let current = service
-                    .get(&receipt.job_id)
-                    .await
-                    .map_err(shell_job_error)?
-                    .ok_or_else(|| shell_io("deduplicated shell job disappeared"))?;
-                if current.phase != JobPhase::Queued {
-                    return Ok(public_job_id);
+        let (claim, operation_id) = match queue {
+            // A background shell job: the limits decide whether it starts now
+            // or waits.
+            Some(queue) => {
+                // Only the session's own tool call states a starter for the
+                // job it asks for.
+                let call_starter = (job_starter == Some(BackgroundJobStarter::SessionTool))
+                    .then_some(CallStarter {
+                        retained_work: starter_work,
+                    });
+                match self
+                    .admit_submitted_shell_job(
+                        &durable,
+                        &service,
+                        &receipt,
+                        timeout_secs,
+                        queue,
+                        call_starter,
+                    )
+                    .await?
+                {
+                    Some(admitted) => admitted,
+                    // The job waits for a slot, or the call joined a job that
+                    // does: its receipt names the job, and nothing started.
+                    None => return Ok(public_job_id),
                 }
-                return Err(shell_job_error(error));
             }
-            Err(error) => return Err(shell_job_error(error)),
-        };
-        let write = AttemptWriteAuthority::from(&claim);
-        let operation_id = match self.register_operation(&public_job_id) {
-            Ok(operation_id) => operation_id,
-            Err(error) => {
-                terminal_fail(
-                    &service,
-                    &receipt.job_id,
-                    write,
-                    "shell_operation_admission_failed",
-                )
-                .await;
-                if let Err(delivery_error) = durable
-                    .delivery_projector
-                    .project_job(public_job_id.as_ref())
+            // A monitor: under the session's limit only, and it never waits.
+            None => {
+                // A replay of a call whose monitor was stored and never
+                // claimed takes its place here. Over the limit it is refused
+                // and the monitor stays queued for a later replay.
+                let slot = match monitor_slot {
+                    Some(slot) => slot,
+                    None => match self.try_capacity_slot()? {
+                        Ok(slot) => slot,
+                        Err(held) => return Err(self.capacity_refusal(held, 0)),
+                    },
+                };
+                let claimed_at_ms = unix_time_ms();
+                let lease_expires_at_ms = attempt_lease_expiry_ms(claimed_at_ms, timeout_secs);
+                let claim = match service
+                    .claim_attempt(
+                        &receipt.job_id,
+                        AttemptClaim::new(
+                            WorkerId::new(format!("{runner_label}-worker:{}", std::process::id()))
+                                .map_err(shell_job_error)?,
+                            claimed_at_ms,
+                            lease_expires_at_ms,
+                            RunnerHandleRef::new(format!(
+                                "inproc-{runner_label}:{}",
+                                receipt.job_id
+                            ))
+                            .map_err(shell_job_error)?,
+                        ),
+                    )
                     .await
                 {
-                    warn!(
-                        job_id = %public_job_id,
-                        %delivery_error,
-                        "shell admission failure delivery remains pending"
-                    );
-                }
-                return Err(error);
+                    Ok(claim) => claim,
+                    Err(error) if receipt.deduplicated => {
+                        let current = service
+                            .get(&receipt.job_id)
+                            .await
+                            .map_err(shell_job_error)?
+                            .ok_or_else(|| shell_io("deduplicated shell job disappeared"))?;
+                        if current.phase != JobPhase::Queued {
+                            return Ok(public_job_id);
+                        }
+                        return Err(shell_job_error(error));
+                    }
+                    Err(error) => return Err(shell_job_error(error)),
+                };
+                let write = AttemptWriteAuthority::from(&claim);
+                // The slot holds the monitor's place, so its operation is
+                // registered without a second check.
+                let operation_id = match self.register_operation_within(&public_job_id, None) {
+                    Ok(operation_id) => operation_id,
+                    Err(error) => {
+                        terminal_fail(
+                            &service,
+                            &receipt.job_id,
+                            write,
+                            "shell_operation_admission_failed",
+                        )
+                        .await;
+                        if let Err(delivery_error) = durable
+                            .delivery_projector
+                            .project_job(public_job_id.as_ref())
+                            .await
+                        {
+                            warn!(
+                                job_id = %public_job_id,
+                                %delivery_error,
+                                "shell admission failure delivery remains pending"
+                            );
+                        }
+                        return Err(error);
+                    }
+                };
+                drop(slot);
+                (claim, operation_id)
             }
         };
+        let write = AttemptWriteAuthority::from(&claim);
+
+        // The one call that declares the starter fact for a job that starts
+        // at once: a fresh start of a background shell job (never a monitor)
+        // by the session's own tool call, before the job's process exists.
+        // A job the call leaves waiting is declared where it is held
+        // (`admit_submitted_shell_job`).
+        if monitor.is_none() && job_starter == Some(BackgroundJobStarter::SessionTool) {
+            self.declare_starter_job(&operation_id, &public_job_id, starter_work);
+        }
 
         let submission_key = format!("{runner_label}:{}:{stable_call}", durable.origin_session_id);
         let spawner = if monitor.is_some() {
@@ -1137,14 +2393,13 @@ impl JobManager {
                 job_id: public_job_id.to_string(),
             }
         };
-        let mut environment = super::custody_spawn::environment(&self.config, &resolved_dir);
         if monitor.is_some() {
-            environment.insert(
+            launch_environment.variables.insert(
                 "MEERKAT_MONITOR_SUBMISSION_KEY".into(),
                 submission_key.into(),
             );
             if let Some(checkpoint) = &claim.resume_checkpoint {
-                environment.insert(
+                launch_environment.variables.insert(
                     "MEERKAT_MONITOR_CHECKPOINT".into(),
                     checkpoint.as_str().into(),
                 );
@@ -1160,12 +2415,11 @@ impl JobManager {
             &self.confinement,
             super::custody_spawn::ShellLaunch {
                 program: shell_path.as_os_str(),
-                args: &[
-                    std::ffi::OsString::from("-c"),
-                    std::ffi::OsString::from(command),
-                ],
+                args: &super::custody_spawn::shell_arguments(&shell_path, command, stdin.is_some()),
                 directory: &resolved_dir,
-                environment: &environment,
+                environment: &launch_environment.variables,
+                clear_host_environment: launch_environment.clear_host_environment,
+                stdin: stdin.map(str::as_bytes),
             },
             None,
             OwnedProcessGroup::new,
@@ -1175,10 +2429,26 @@ impl JobManager {
             child,
             process_group,
             hold: custody,
+            stdin_feed,
         } = match spawned {
             Ok(spawned) => spawned,
             Err(error) => {
                 let confinement_code = confinement_spawn_failure_code(&error);
+                // The start call itself reports this failure to the agent, in
+                // the turn that made the call. The shell states that fact
+                // (a failed end, applied by the start call); the registry's
+                // machine withdraws the starter fact for it.
+                if let Err(withdraw_error) = self.ops_registry.settle_operation_starter_job(
+                    &operation_id,
+                    StarterJobEndKind::Failed,
+                    StarterJobEndApplier::StartCall,
+                ) {
+                    warn!(
+                        job_id = %public_job_id,
+                        %withdraw_error,
+                        "the starter fact of a job that failed to spawn could not be withdrawn"
+                    );
+                }
                 terminal_fail(
                     &service,
                     &receipt.job_id,
@@ -1260,6 +2530,7 @@ impl JobManager {
             resume_progress_cursor: 0,
             output_caps: OutputCaps::from_max_output_chars(self.config.max_output_chars),
             custody,
+            stdin_feed,
         };
         let task = match monitor {
             Some(monitor) => spawn_monitor_attempt_task(attempt, monitor),
@@ -1272,8 +2543,1166 @@ impl JobManager {
                 _task: task,
             },
         );
+        self.owe_boundary_recovery();
         info!(job_id = %public_job_id, runner = runner_label, "durable attempt started");
         Ok(public_job_id)
+    }
+
+    /// The limits the durable job runtime holds: the queue's bound and the
+    /// mob's and the realm's limit. A manager with no durable runtime starts
+    /// no background job and reads the defaults.
+    fn job_limits(&self) -> ShellJobLimits {
+        self.durable
+            .as_ref()
+            .map(|durable| durable.job_limits.clone())
+            .unwrap_or_default()
+    }
+
+    /// The limit of `scope` on shell processes that run at once.
+    fn limit_of(&self, scope: JobCapacityWait) -> u64 {
+        let limit = match scope {
+            JobCapacityWait::Session | JobCapacityWait::NotWaiting => {
+                self.config.max_concurrent_processes
+            }
+            JobCapacityWait::Mob => self.job_limits().max_concurrent_processes_per_mob,
+            JobCapacityWait::Realm => self.job_limits().max_concurrent_processes_per_realm,
+        };
+        u64::try_from(limit).unwrap_or(u64::MAX)
+    }
+
+    /// The limits above the session's own, which the job store judges with
+    /// the claim: the mob of the member the host recorded on the job, and the
+    /// realm. A job of no mob member is held to no mob limit.
+    fn shared_capacity(&self, stored: &meerkat_jobs::StoredJob) -> JobCapacityRequest {
+        let mut limits = Vec::new();
+        if self.job_limits().max_concurrent_processes_per_mob > 0
+            && let Some(member) = &stored.spec.origin_member_id
+            && let Some(mob) = mob_scope_prefix(member)
+        {
+            limits.push(JobCapacityLimit::new(
+                JobCapacityScope::OriginMemberPrefix(mob),
+                self.limit_of(JobCapacityWait::Mob),
+            ));
+        }
+        if self.job_limits().max_concurrent_processes_per_realm > 0 {
+            limits.push(JobCapacityLimit::new(
+                JobCapacityScope::Store,
+                self.limit_of(JobCapacityWait::Realm),
+            ));
+        }
+        JobCapacityRequest::new(
+            SHELL_PROCESS_RUNNERS
+                .iter()
+                .map(|runner| (*runner).to_string())
+                .collect(),
+            limits,
+        )
+    }
+
+    /// This session's background shell jobs that a limit holds back, in the
+    /// order they were submitted.
+    async fn own_waiting_jobs(
+        &self,
+        durable: &DurableShellJobRuntime,
+    ) -> Result<Vec<meerkat_jobs::StoredJob>, ShellError> {
+        let mut waiting = durable
+            .job_store
+            .list_for_origin(&durable.realm_id, &durable.origin_session_id, usize::MAX)
+            .await
+            .map_err(shell_job_error)?
+            .into_iter()
+            .filter(is_waiting_shell_job)
+            .collect::<Vec<_>>();
+        // Submission order. A job id is `job_` and a version 7 UUID, and
+        // the UUIDs one process generates are ordered by their creation,
+        // also within a millisecond (the uuid crate's shared context). One
+        // session's submits come from one process, one at a time under the
+        // admission lock.
+        waiting.sort_by(|left, right| left.job_id.as_str().cmp(right.job_id.as_str()));
+        Ok(waiting)
+    }
+
+    /// Why and where `stored` waits among `waiting`, this session's waiting
+    /// jobs. `None` for a job no limit holds back.
+    fn queue_facts_among(
+        &self,
+        waiting: &[meerkat_jobs::StoredJob],
+        stored: &meerkat_jobs::StoredJob,
+    ) -> Option<JobQueueFacts> {
+        let scope = queue_scope(stored.machine_state.capacity_wait)?;
+        let ahead = waiting.iter().position(|job| job.job_id == stored.job_id)?;
+        Some(JobQueueFacts {
+            scope,
+            limit: self.limit_of(stored.machine_state.capacity_wait),
+            position: u64::try_from(ahead).unwrap_or(u64::MAX).saturating_add(1),
+        })
+    }
+
+    /// What a background shell job may do when a limit holds it back, judged
+    /// before anything of it is stored.
+    ///
+    /// Where the job store judges capacity and the queue has a bound, a held
+    /// job waits, unless the session's queue is full: then the call is
+    /// refused. Where nothing may wait (a bound of 0, a store that judges no
+    /// capacity, or a manager that does not judge the session's queue: see
+    /// [`Self::queue_bound`]), the session's limit is judged at once, by
+    /// taking the job's slot now, and a call over it is refused. A store that
+    /// judges no capacity cannot hold a mob's or a realm's limit either, so a
+    /// call under such a limit is refused there. A replay of an admitted call
+    /// is never refused here: it joins its job.
+    async fn judge_queue_before_submit(
+        &self,
+        durable: &DurableShellJobRuntime,
+        submission_key: &JobSubmissionKey,
+    ) -> Result<QueueJudgement, ShellError> {
+        let judges_capacity = durable.job_store.judges_capacity();
+        let queue_bound = self.queue_bound();
+        let admitted_before = matches!(
+            durable
+                .job_store
+                .get_by_submission_key(&durable.realm_id, submission_key)
+                .await,
+            Ok(Some(_))
+        );
+        if admitted_before {
+            return Ok(QueueJudgement {
+                may_wait: queue_bound > 0,
+                waiting: Vec::new(),
+                slot: None,
+                replay: true,
+            });
+        }
+        if !judges_capacity
+            && (self.job_limits().max_concurrent_processes_per_mob > 0
+                || self.job_limits().max_concurrent_processes_per_realm > 0)
+        {
+            return Err(self.store_judges_no_limit_refusal());
+        }
+        let may_wait = queue_bound > 0;
+        if !may_wait {
+            return match self.try_capacity_slot()? {
+                Ok(slot) => Ok(QueueJudgement {
+                    may_wait,
+                    waiting: Vec::new(),
+                    slot: Some(slot),
+                    replay: false,
+                }),
+                Err(held) => Err(self.capacity_refusal(held, 0)),
+            };
+        }
+        let waiting = self.own_waiting_jobs(durable).await?;
+        if let Some(head) = waiting.first()
+            && waiting.len() >= queue_bound
+        {
+            let scope = head.machine_state.capacity_wait;
+            let limit = self.limit_of(scope);
+            return Err(self.capacity_refusal(
+                Held {
+                    scope,
+                    limit,
+                    running: limit,
+                    recheck_at_ms: None,
+                },
+                waiting.len(),
+            ));
+        }
+        Ok(QueueJudgement {
+            may_wait,
+            waiting,
+            slot: None,
+            replay: false,
+        })
+    }
+
+    /// Judge the limits for one stored, queued shell job and, where every
+    /// one has room, claim its attempt and register its operation.
+    ///
+    /// The session's own limit is judged first, as a capacity slot in the
+    /// session's machine; then the job store judges the mob's and the realm's
+    /// limit together with the claim, as one atomic step. A limit without
+    /// room gives the slot back and leaves the job queued, so the store never
+    /// admits a claim the session then refuses, and no job ends for want of
+    /// capacity. The job's operation is registered without a second check:
+    /// the slot holds its place until it is.
+    async fn admit(
+        &self,
+        durable: &DurableShellJobRuntime,
+        service: &DetachedJobService,
+        stored: &meerkat_jobs::StoredJob,
+        timeout_secs: u64,
+        slot: Option<SyncSlotGuard>,
+    ) -> Result<Admission, ShellError> {
+        let public_job_id = JobId::from_string(stored.job_id.as_str());
+        let slot = match slot {
+            Some(slot) => slot,
+            None => match self.try_capacity_slot()? {
+                Ok(slot) => slot,
+                Err(held) => return Ok(Admission::Held(held)),
+            },
+        };
+        let claimed_at_ms = unix_time_ms();
+        let claim = AttemptClaim::new(
+            WorkerId::new(format!("shell-worker:{}", std::process::id()))
+                .map_err(shell_job_error)?,
+            claimed_at_ms,
+            attempt_lease_expiry_ms(claimed_at_ms, timeout_secs),
+            RunnerHandleRef::new(format!("inproc-shell:{}", stored.job_id))
+                .map_err(shell_job_error)?,
+        );
+        let capacity = self.shared_capacity(stored);
+        let receipt = if capacity.limits.is_empty() {
+            service
+                .claim_attempt(&stored.job_id, claim)
+                .await
+                .map_err(shell_job_error)?
+        } else {
+            match service
+                .claim_attempt_within_capacity(&stored.job_id, claim, &capacity)
+                .await
+                .map_err(shell_job_error)?
+            {
+                CapacityAttemptClaim::Claimed(receipt) => receipt,
+                CapacityAttemptClaim::Held {
+                    scope,
+                    limit,
+                    running,
+                    next_lease_expiry_ms,
+                } => {
+                    // The slot is dropped here: the session's place is given
+                    // back.
+                    return Ok(Admission::Held(Held {
+                        scope: match scope {
+                            JobCapacityScope::Store => JobCapacityWait::Realm,
+                            _ => JobCapacityWait::Mob,
+                        },
+                        limit,
+                        running,
+                        recheck_at_ms: next_lease_expiry_ms,
+                    }));
+                }
+                _ => {
+                    return Err(shell_io(
+                        "the job store answered a capacity claim in a form this shell does \
+                         not know",
+                    ));
+                }
+            }
+        };
+        let operation_id = match self.register_operation_within(&public_job_id, None) {
+            Ok(operation_id) => operation_id,
+            Err(error) => {
+                terminal_fail(
+                    service,
+                    &stored.job_id,
+                    AttemptWriteAuthority::from(&receipt),
+                    "shell_operation_admission_failed",
+                )
+                .await;
+                if let Err(delivery_error) = durable
+                    .delivery_projector
+                    .project_job(public_job_id.as_ref())
+                    .await
+                {
+                    warn!(
+                        job_id = %public_job_id,
+                        %delivery_error,
+                        "shell admission failure delivery remains pending"
+                    );
+                }
+                return Err(error);
+            }
+        };
+        drop(slot);
+        Ok(Admission::Admitted {
+            claim: receipt,
+            operation_id,
+        })
+    }
+
+    /// Declare `job_id` as the starter job of `operation_id`: the session's
+    /// own tool call asked for the job. A registry that cannot hold the fact
+    /// refuses: the job runs, and its end is a notice only. The shell states
+    /// one more raw fact with it: the retained work of the run that made the
+    /// call, if that run holds any (a governed run), read from the dispatch.
+    /// It decides nothing from that fact.
+    fn declare_starter_job(
+        &self,
+        operation_id: &OperationId,
+        job_id: &JobId,
+        retained_work: Option<&meerkat_core::retained_work::RetainedWorkIdentity>,
+    ) {
+        let declared = match retained_work {
+            Some(retained_work) => self
+                .ops_registry
+                .declare_operation_starter_job_with_retained_work(
+                    operation_id,
+                    job_id.as_ref(),
+                    retained_work.clone(),
+                ),
+            None => self
+                .ops_registry
+                .declare_operation_starter_job(operation_id, job_id.as_ref()),
+        };
+        if let Err(error) = declared {
+            debug!(
+                %job_id,
+                %error,
+                "the operation registry holds no starter fact for this job; its end will be a notice only"
+            );
+        }
+    }
+
+    /// Admit a background shell job that was just submitted, or leave it
+    /// waiting. `Some` is the claim and the operation of a job that starts
+    /// now; `None` means the job waits for a slot (or the call joined a job
+    /// that already does), and nothing started. `starter` is what the call
+    /// states of the job's start when the session's own tool made it: a job
+    /// this call leaves waiting is declared with it here, in this call.
+    async fn admit_submitted_shell_job(
+        &self,
+        durable: &DurableShellJobRuntime,
+        service: &DetachedJobService,
+        receipt: &JobReceipt,
+        timeout_secs: u64,
+        queue: QueueJudgement,
+        starter: Option<CallStarter<'_>>,
+    ) -> Result<Option<(AttemptClaimReceipt, OperationId)>, ShellError> {
+        let stored = durable
+            .job_store
+            .get(&receipt.job_id)
+            .await
+            .map_err(shell_job_error)?
+            .ok_or_else(|| shell_io("submitted shell job disappeared"))?;
+        if stored.machine_state.lifecycle_phase != JobPhase::Queued {
+            // A replay of a call whose job has been claimed joins it.
+            return Ok(None);
+        }
+        if stored.machine_state.capacity_wait != JobCapacityWait::NotWaiting {
+            // A replay of a call whose job waits joins it where it stands.
+            // Only the manager that judges the session's queue holds the
+            // job's operation and a waiter for it.
+            if self.judges_session_queue() {
+                self.register_waiting_operation(&JobId::from_string(receipt.job_id.as_str()))?;
+                self.arm_queue_waiter(durable);
+            }
+            return Ok(None);
+        }
+        let waiting = if queue.replay && queue.may_wait {
+            self.own_waiting_jobs(durable).await?
+        } else {
+            queue.waiting
+        };
+        let admission = match waiting.first() {
+            // Jobs of this session already wait: this one waits behind them,
+            // for what the first of them waits for.
+            Some(head) if queue.may_wait => {
+                let scope = head.machine_state.capacity_wait;
+                let limit = self.limit_of(scope);
+                Admission::Held(Held {
+                    scope,
+                    limit,
+                    running: limit,
+                    recheck_at_ms: None,
+                })
+            }
+            _ => match self
+                .admit(durable, service, &stored, timeout_secs, queue.slot)
+                .await
+            {
+                Ok(admission) => admission,
+                Err(error) if receipt.deduplicated => {
+                    let current = service
+                        .get(&receipt.job_id)
+                        .await
+                        .map_err(shell_job_error)?
+                        .ok_or_else(|| shell_io("deduplicated shell job disappeared"))?;
+                    if current.phase != JobPhase::Queued {
+                        return Ok(None);
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            },
+        };
+        match admission {
+            Admission::Admitted {
+                claim,
+                operation_id,
+            } => Ok(Some((claim, operation_id))),
+            Admission::Held(held) if queue.may_wait => {
+                // This process holds the job from before its record says
+                // that it waits, so no pass of this process takes it for one
+                // an earlier process left.
+                durable.waiting_holds.hold(&receipt.job_id);
+                if let Err(error) = service.hold_for_capacity(&receipt.job_id, held.scope).await {
+                    durable.waiting_holds.release(&receipt.job_id);
+                    return Err(shell_job_error(error));
+                }
+                // The job's operation exists from here on, registered and
+                // not started; the queue pass starts it under the same id.
+                let waiting_job = JobId::from_string(receipt.job_id.as_str());
+                let operation_id = self.register_waiting_operation(&waiting_job)?;
+                // The session's own tool call asked for this job, and this
+                // is still that call: it declares the job as its operation's
+                // starter job now, as the call of a job that starts at once
+                // does. The fact is the registry's from here on. The session
+                // reads as owing the job a turn while the job waits, so the
+                // end of something else does not retire the registration
+                // that waits for it; the job's own end, whenever a pass has
+                // started it, gives the agent its turn; and an end no
+                // attempt observed (a cancel while it waits, a job that
+                // cannot be started from its specification) withdraws the
+                // fact as for any job. A replay that joins a job that
+                // already waits declares nothing: the first call's fact
+                // stands, in the registration that took it.
+                if let Some(starter) = starter {
+                    self.declare_starter_job(&operation_id, &waiting_job, starter.retained_work);
+                }
+                self.arm_queue_waiter(durable);
+                info!(
+                    job_id = %receipt.job_id,
+                    scope = ?held.scope,
+                    "background shell job waits for a slot"
+                );
+                Ok(None)
+            }
+            Admission::Held(held) => {
+                // Nothing may wait here, and the session's own limit was
+                // judged before the job was stored: a mob's or the realm's
+                // limit holds it, which only the store can judge, with the
+                // member the host recorded at the insert. The stored job
+                // never ran; it is ended as cancelled, its end is delivered
+                // as any job's, and the call is refused.
+                match service.request_cancel(&receipt.job_id).await {
+                    Ok(_) => {
+                        if let Err(delivery_error) = durable
+                            .delivery_projector
+                            .project_job(receipt.job_id.as_str())
+                            .await
+                        {
+                            warn!(
+                                job_id = %receipt.job_id,
+                                %delivery_error,
+                                "the delivery of a refused background shell job's end remains pending"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        // The job is stored and was not ended: the answer
+                        // says that, not that it was cancelled. It is
+                        // queued and was never held, so nothing starts it
+                        // but a replay of this call.
+                        return Err(shell_io(format!(
+                            "a limit on shell processes refused background job {}, and the \
+                             job could not be ended: it stays stored as queued ({error})",
+                            receipt.job_id
+                        )));
+                    }
+                }
+                Err(self.capacity_refusal(held, 0))
+            }
+        }
+    }
+
+    /// Start this session's waiting shell jobs for which a slot is free, in
+    /// the order they were submitted, and say whether any still wait.
+    ///
+    /// The first job a limit still holds back stops the pass: the jobs of
+    /// one session start in order. Called when the session's own shell calls
+    /// run their recovery pass and when a foreground call gives its slot
+    /// back; the queue's waiter runs the same pass.
+    pub(crate) async fn start_waiting_jobs(&self) -> Result<bool, ShellError> {
+        Ok(self.waiting_jobs_pass(None).await?.still_waiting)
+    }
+
+    /// One pass over this session's waiting jobs. `waiter` is the retirement
+    /// mark of the queue's waiter when the waiter itself runs the pass: a
+    /// pass that leaves nothing waiting sets it before it lets go of the
+    /// admission lock, so a job held afterwards arms a new waiter.
+    async fn waiting_jobs_pass(
+        &self,
+        waiter: Option<&AtomicBool>,
+    ) -> Result<QueuePass, ShellError> {
+        let Some(durable) = self.durable.clone() else {
+            return Ok(QueuePass::default());
+        };
+        if !durable.job_store.judges_capacity() || !self.judges_session_queue() {
+            return Ok(QueuePass::default());
+        }
+        let _admission = self.admission_lock.lock().await;
+        let service = durable.service();
+        // A job an earlier host process left waiting is not this process's
+        // to start: it ends here, told, before anything is registered or
+        // started.
+        let mut waiting = Vec::new();
+        for stored in self.own_waiting_jobs(&durable).await? {
+            if durable.waiting_holds.holds(&stored.job_id) {
+                waiting.push(stored);
+            } else {
+                self.end_job_an_earlier_process_left_waiting(&durable, &service, &stored)
+                    .await;
+            }
+        }
+        // Every waiting job has its operation registered, not started: also
+        // one the session's rebuilt tools found waiting in this process.
+        for stored in &waiting {
+            self.register_waiting_operation(&JobId::from_string(stored.job_id.as_str()))?;
+        }
+        // A job this manager holds waiting that another door ended in the
+        // store (the host's cancel of a job, the end of an archived
+        // session's jobs) is in no queue any more, and no attempt will ever
+        // observe its end. Its operation is still registered and not
+        // started, and may hold the starter its call declared: it is closed
+        // here, as the session's recovery pass closes an ended job, so the
+        // session does not go on holding an operation, and owing a turn,
+        // for a job that is over. An operation that another manager of the
+        // session started or ended no longer reads as registered and not
+        // started, and is not taken here. The rule for what such a close
+        // wakes is the one for every job: an end applied by anyone but the
+        // job's own worker or its own failed start wakes nobody.
+        for job_id in self.waiting_operation_jobs()? {
+            if waiting
+                .iter()
+                .any(|stored| stored.job_id.as_str() == job_id.as_ref())
+            {
+                continue;
+            }
+            let Ok(domain_id) = meerkat_jobs::JobId::new(job_id.to_string()) else {
+                continue;
+            };
+            let Some(stored) = durable
+                .job_store
+                .get(&domain_id)
+                .await
+                .map_err(shell_job_error)?
+            else {
+                continue;
+            };
+            let Some(terminal_result) = stored.terminal_result.clone() else {
+                continue;
+            };
+            durable.waiting_holds.release(&domain_id);
+            let status = match hydrate_job(&durable, stored).await {
+                Ok(hydrated) => hydrated.status,
+                Err(error) => terminal_projection_status(&terminal_result, error.to_string()),
+            };
+            if let Err(error) = self.close_unstarted_job(&durable, &job_id, &status).await {
+                // The job is over in the store: the session's next shell
+                // job call delivers its end and ends its operation.
+                warn!(
+                    %job_id,
+                    %error,
+                    "the end of a waiting shell job that another door ended was not delivered \
+                     in this pass"
+                );
+            }
+        }
+        let mut still_waiting = waiting.len();
+        let mut recheck_at_ms = None;
+        for stored in waiting {
+            // The session's own slot first: it is judged in memory, and a
+            // session that is full reads nothing more in this pass.
+            let slot = match self.try_capacity_slot()? {
+                Ok(slot) => slot,
+                Err(held) => {
+                    if stored.machine_state.capacity_wait != held.scope {
+                        service
+                            .hold_for_capacity(&stored.job_id, held.scope)
+                            .await
+                            .map_err(shell_job_error)?;
+                    }
+                    break;
+                }
+            };
+            let runner_spec = match load_runner_spec(&durable, &stored).await {
+                Ok(runner_spec) => runner_spec,
+                Err(error) => {
+                    // The job cannot be started from a specification that
+                    // cannot be read. It is not stepped over, which would
+                    // let the jobs behind it overtake a job that still
+                    // waits: it ends, typed, and leaves the queue, and its
+                    // end is delivered and its operation ended here, with
+                    // no shell call.
+                    warn!(
+                        job_id = %stored.job_id,
+                        %error,
+                        "a waiting shell job's specification could not be read; the job ends"
+                    );
+                    let reason =
+                        JobFailureCode::new(SPECIFICATION_UNREADABLE).map_err(shell_job_error)?;
+                    let status = JobStatus::NeedsAttention {
+                        error: reason.to_string(),
+                    };
+                    service
+                        .mark_needs_attention(&stored.job_id, unix_time_ms(), reason)
+                        .await
+                        .map_err(shell_job_error)?;
+                    durable.waiting_holds.release(&stored.job_id);
+                    if let Err(error) = self
+                        .close_unstarted_job(
+                            &durable,
+                            &JobId::from_string(stored.job_id.as_str()),
+                            &status,
+                        )
+                        .await
+                    {
+                        // The job is over in the store: the session's next
+                        // shell job call delivers its end and ends its
+                        // operation, as for any ended job.
+                        warn!(
+                            job_id = %stored.job_id,
+                            %error,
+                            "the end of a waiting shell job that could not be started was not \
+                             delivered in this pass"
+                        );
+                    }
+                    still_waiting = still_waiting.saturating_sub(1);
+                    continue;
+                }
+            };
+            match self
+                .admit(
+                    &durable,
+                    &service,
+                    &stored,
+                    runner_spec.timeout_secs,
+                    Some(slot),
+                )
+                .await?
+            {
+                Admission::Held(held) => {
+                    if stored.machine_state.capacity_wait != held.scope {
+                        service
+                            .hold_for_capacity(&stored.job_id, held.scope)
+                            .await
+                            .map_err(shell_job_error)?;
+                    }
+                    recheck_at_ms = held.recheck_at_ms;
+                    break;
+                }
+                Admission::Admitted {
+                    claim,
+                    operation_id,
+                } => {
+                    still_waiting = still_waiting.saturating_sub(1);
+                    durable.waiting_holds.release(&stored.job_id);
+                    if let Err(error) = self
+                        .start_admitted_shell_job(
+                            durable.clone(),
+                            stored,
+                            runner_spec,
+                            claim,
+                            operation_id,
+                        )
+                        .await
+                    {
+                        // That job ended as failed to start, with its own
+                        // record; the jobs behind it are still judged.
+                        warn!(%error, "a waiting shell job could not be started");
+                    }
+                }
+            }
+        }
+        if still_waiting > 0 {
+            self.arm_queue_waiter(&durable);
+        } else if let Some(retired) = waiter {
+            retired.store(true, Ordering::Release);
+        } else {
+            // Nothing waits any more: the waiter is not kept.
+            drop(
+                self.queue_waiter
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take(),
+            );
+        }
+        Ok(QueuePass {
+            still_waiting: still_waiting > 0,
+            recheck_at_ms,
+        })
+    }
+
+    /// The part of the queue's pass a model-call boundary runs: the jobs of
+    /// this session that an earlier host process left waiting end, told,
+    /// and nothing is registered or started.
+    async fn end_jobs_an_earlier_process_left_waiting(&self) -> Result<(), ShellError> {
+        let Some(durable) = self.durable.clone() else {
+            return Ok(());
+        };
+        if !durable.job_store.judges_capacity() || !self.judges_session_queue() {
+            return Ok(());
+        }
+        let _admission = self.admission_lock.lock().await;
+        let service = durable.service();
+        for stored in self.own_waiting_jobs(&durable).await? {
+            if !durable.waiting_holds.holds(&stored.job_id) {
+                self.end_job_an_earlier_process_left_waiting(&durable, &service, &stored)
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    /// End a job of this session that an earlier host process left waiting.
+    ///
+    /// A waiting job does not outlive the host process that held it, as a
+    /// running one does not: the process that held its place in the queue
+    /// and its waiter is gone, or lives and no longer serves the session,
+    /// and starting it now would run a command long after the call that
+    /// asked for it. It never ran. It ends as needing
+    /// attention with a code that says why, its end is delivered and its
+    /// operation ended, as for a waiting job that cannot be started. Only
+    /// the manager that judges the session's queue does this, for its own
+    /// session: another host process on the same job store cannot tell a
+    /// job a live process holds from one a dead process left. The caller
+    /// holds the admission lock. A failure leaves the job to the next pass.
+    async fn end_job_an_earlier_process_left_waiting(
+        &self,
+        durable: &DurableShellJobRuntime,
+        service: &DetachedJobService,
+        stored: &meerkat_jobs::StoredJob,
+    ) {
+        let ended = async {
+            let reason =
+                JobFailureCode::new(LEFT_WAITING_BY_AN_EARLIER_PROCESS).map_err(shell_job_error)?;
+            // What the session is told: the notice of the job's end carries
+            // this sentence; the stored job carries the code.
+            let status = JobStatus::NeedsAttention {
+                error: LEFT_WAITING_TOLD.to_string(),
+            };
+            service
+                .mark_needs_attention(&stored.job_id, unix_time_ms(), reason)
+                .await
+                .map_err(shell_job_error)?;
+            self.close_unstarted_job(
+                durable,
+                &JobId::from_string(stored.job_id.as_str()),
+                &status,
+            )
+            .await
+        }
+        .await;
+        match ended {
+            Ok(()) => info!(
+                job_id = %stored.job_id,
+                "a shell job an earlier host process left waiting ended without having run"
+            ),
+            Err(error) => warn!(
+                job_id = %stored.job_id,
+                %error,
+                "a shell job an earlier host process left waiting could not be ended, or its \
+                 end could not be delivered, in this pass; the next pass ends a job that still \
+                 waits, and the session's next read of its jobs delivers an end already written"
+            ),
+        }
+    }
+
+    /// Close a waiting job that ended without having run: deliver its end
+    /// and end the operation it held since its submit, registered and never
+    /// started, as the session's recovery pass does for an ended job. The
+    /// caller holds the admission lock.
+    async fn close_unstarted_job(
+        &self,
+        durable: &DurableShellJobRuntime,
+        job_id: &JobId,
+        status: &JobStatus,
+    ) -> Result<(), ShellError> {
+        durable
+            .delivery_projector
+            .project_job(job_id.as_ref())
+            .await
+            .map_err(|error| shell_io(format!("job delivery failed: {error}")))?;
+        let operation_id = self.register_operation_within(job_id, None)?;
+        // No attempt ran this job, so no attempt observed its end: it is
+        // applied as a recovery pass applies an end it finds in the store,
+        // and like that pass only to an operation that is not over (the
+        // session's other manager has a lock of its own and may have
+        // applied the end while this pass delivered it).
+        apply_end_unless_over(
+            &*self.ops_registry,
+            &operation_id,
+            status,
+            StarterJobEndApplier::RecoveryPass,
+        )
+        .map_err(shell_ops_error)?;
+        durable
+            .delivery_projector
+            .acknowledge_applied(job_id.as_ref())
+            .await
+            .map_err(|error| {
+                shell_io(format!(
+                    "runtime delivery acknowledgement failed for {job_id}: {error}"
+                ))
+            })
+    }
+
+    /// Start the process of a waiting shell job whose attempt is claimed,
+    /// from the specification it was stored with. The call that submitted it
+    /// has returned, so the process is recorded with no call and no run, as
+    /// a recovered monitor's is.
+    ///
+    /// A job the session's own tool asked for was declared as its
+    /// operation's starter job by the call that left it waiting
+    /// (`admit_submitted_shell_job`), in the registration that took the
+    /// call: nothing is declared here.
+    async fn start_admitted_shell_job(
+        &self,
+        durable: DurableShellJobRuntime,
+        stored: meerkat_jobs::StoredJob,
+        runner_spec: ShellRunnerSpecification,
+        claim: AttemptClaimReceipt,
+        operation_id: OperationId,
+    ) -> Result<(), ShellError> {
+        let public_job_id = JobId::from_string(stored.job_id.as_str());
+        let service = durable.service();
+        let write = AttemptWriteAuthority::from(&claim);
+        let launch_place = async {
+            let resolved_dir = self
+                .config
+                .validate_working_dir_async(Path::new(&runner_spec.working_dir))
+                .await?;
+            let shell_path = self.resolved_shell_path().await?;
+            Ok::<_, ShellError>((resolved_dir, shell_path))
+        }
+        .await;
+        let (resolved_dir, shell_path) = match launch_place {
+            Ok(place) => place,
+            Err(error) => {
+                self.fail_unstarted_job(
+                    &durable,
+                    &service,
+                    &stored.job_id,
+                    &public_job_id,
+                    AttemptWriteAuthority::from(&claim),
+                    &operation_id,
+                    "shell_spawn_failed",
+                    format!("shell spawn failed: {error}"),
+                )
+                .await;
+                return Err(error);
+            }
+        };
+        // The job waited, so the values of its secret slots are read now:
+        // every launch asks the custody at its own moment. The session's
+        // tools may have been built again while it waited, so the slots the
+        // job was stored under are judged against this manager's grant
+        // first. A job stored under a slot this manager does not hold, or
+        // whose slots do not resolve, is never started from another
+        // environment: it ends as failed to start, with the code that says
+        // why. That includes a custody that cannot answer at this moment: a
+        // waiting job that cannot be started ends and leaves the queue,
+        // where a call made at once is refused and can be made again.
+        //
+        // The check runs one way. A job stored under no slot, or under
+        // fewer than this manager holds now, starts under the present
+        // grant, as a recorded monitor does: a launch takes the environment
+        // of its own moment.
+        let no_longer_granted = runner_spec.secret_slots.iter().any(|recorded| {
+            !self
+                .secret_slots
+                .declared
+                .iter()
+                .any(|held| held.as_str() == recorded.as_str())
+        });
+        // What the job's end says: the refusal's own sentence, which holds
+        // a slot's name at most.
+        let launch_environment = if no_longer_granted {
+            Err((
+                WAITING_JOB_SLOT_NO_LONGER_GRANTED.to_owned(),
+                shell_io(WAITING_JOB_SLOT_NO_LONGER_GRANTED),
+            ))
+        } else {
+            super::custody_spawn::environment(
+                &self.config,
+                &self.secret_slots,
+                &resolved_dir,
+                &self.confinement,
+            )
+            .await
+            .map_err(|refusal| (refusal.to_string(), ShellError::from(refusal)))
+        };
+        let launch_environment = match launch_environment {
+            Ok(launch_environment) => launch_environment,
+            Err((told, error)) => {
+                self.fail_unstarted_job(
+                    &durable,
+                    &service,
+                    &stored.job_id,
+                    &public_job_id,
+                    AttemptWriteAuthority::from(&claim),
+                    &operation_id,
+                    SECRET_SLOT_REFUSED,
+                    format!("the job was not started: {told}"),
+                )
+                .await;
+                return Err(error);
+            }
+        };
+        let redactions = launch_redactions(&self.config, &launch_environment);
+        let spawned = super::custody_spawn::spawn_in_custody(
+            &self.custody_binding(),
+            super::custody_spawn::SpawnIdentity {
+                spawner: super::ToolProcessSpawner::BackgroundJob {
+                    job_id: public_job_id.to_string(),
+                },
+                tool_call_id: None,
+                run_id: None,
+            },
+            &self.confinement,
+            super::custody_spawn::ShellLaunch {
+                program: shell_path.as_os_str(),
+                args: &super::custody_spawn::shell_arguments(
+                    &shell_path,
+                    &runner_spec.command,
+                    runner_spec.stdin.is_some(),
+                ),
+                directory: &resolved_dir,
+                environment: &launch_environment.variables,
+                clear_host_environment: launch_environment.clear_host_environment,
+                stdin: runner_spec.stdin.as_deref().map(str::as_bytes),
+            },
+            None,
+            OwnedProcessGroup::new,
+        )
+        .await;
+        let super::custody_spawn::SpawnedInCustody {
+            child,
+            process_group,
+            hold: custody,
+            stdin_feed,
+        } = match spawned {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                let confinement_code = confinement_spawn_failure_code(&error);
+                self.fail_unstarted_job(
+                    &durable,
+                    &service,
+                    &stored.job_id,
+                    &public_job_id,
+                    AttemptWriteAuthority::from(&claim),
+                    &operation_id,
+                    confinement_code.unwrap_or("shell_spawn_failed"),
+                    confinement_code
+                        .map_or_else(|| format!("shell spawn failed: {error}"), str::to_owned),
+                )
+                .await;
+                return Err(ShellError::Io(error));
+            }
+        };
+        let started_at_unix = unix_time_secs();
+        self.projections.lock().await.insert(
+            public_job_id.clone(),
+            JobProjection {
+                view: BackgroundJob {
+                    id: public_job_id.clone(),
+                    command: runner_spec.command,
+                    working_dir: Some(resolved_dir.display().to_string()),
+                    placement: Some(runner_spec.placement),
+                    timeout_secs: runner_spec.timeout_secs,
+                    started_at_unix,
+                    status: JobStatus::Running { started_at_unix },
+                },
+            },
+        );
+        let cancel = Arc::new(Notify::new());
+        let task = spawn_attempt_task(AttemptTask {
+            job_id: stored.job_id,
+            public_job_id: public_job_id.clone(),
+            write,
+            timeout_secs: runner_spec.timeout_secs,
+            child,
+            process_group,
+            cancel: cancel.clone(),
+            durable,
+            projections: self.projections.clone(),
+            active_attempts: self.active_attempts.clone(),
+            ops_registry: self.ops_registry.clone(),
+            operation_id,
+            redactions,
+            resume_progress_cursor: 0,
+            output_caps: OutputCaps::from_max_output_chars(self.config.max_output_chars),
+            custody,
+            stdin_feed,
+        });
+        self.active_attempts.lock().await.insert(
+            public_job_id.clone(),
+            ActiveAttempt {
+                cancel,
+                _task: task,
+            },
+        );
+        // A job the queue starts is a job this manager starts: the next
+        // model-call boundary reads the session's jobs again, so that one
+        // its host then loses is found like any other.
+        self.owe_boundary_recovery();
+        info!(job_id = %public_job_id, "waiting shell job started");
+        Ok(())
+    }
+
+    /// End a claimed job whose process could not be started, as the submit
+    /// path ends one: the job fails with `code`, its end is delivered, and
+    /// its operation is failed once the delivery is committed.
+    #[allow(clippy::too_many_arguments)]
+    async fn fail_unstarted_job(
+        &self,
+        durable: &DurableShellJobRuntime,
+        service: &DetachedJobService,
+        job_id: &meerkat_jobs::JobId,
+        public_job_id: &JobId,
+        write: AttemptWriteAuthority,
+        operation_id: &OperationId,
+        code: &'static str,
+        detail: String,
+    ) {
+        terminal_fail(service, job_id, write, code).await;
+        match durable
+            .delivery_projector
+            .project_job(public_job_id.as_ref())
+            .await
+        {
+            Ok(()) => {
+                if let Err(projection_error) =
+                    self.ops_registry.fail_operation(operation_id, detail)
+                {
+                    warn!(
+                        job_id = %public_job_id,
+                        %projection_error,
+                        "runtime delivery committed but spawn-failure feed projection remains pending"
+                    );
+                } else if let Err(ack_error) = durable
+                    .delivery_projector
+                    .acknowledge_applied(public_job_id.as_ref())
+                    .await
+                {
+                    warn!(
+                        job_id = %public_job_id,
+                        %ack_error,
+                        "spawn-failure feed committed but runtime delivery acknowledgement remains pending"
+                    );
+                }
+            }
+            Err(delivery_error) => {
+                warn!(
+                    job_id = %public_job_id,
+                    %delivery_error,
+                    "shell spawn failure delivery remains pending; refusing early completion-feed projection"
+                );
+            }
+        }
+    }
+
+    /// Whether the waiter of this session's queue is armed. It is armed only
+    /// while a job of the session waits: a session with no waiting job holds
+    /// no waiter, no subscription to the job store's signal and no wait on
+    /// its completion feed.
+    pub(crate) fn queue_waiter_armed(&self) -> bool {
+        self.queue_waiter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(QueueWaiter::serves)
+    }
+
+    /// Arm the waiter of this session's queue, unless it is armed. Called
+    /// under the admission lock.
+    ///
+    /// The waiter exists only while this manager holds a waiting job. It
+    /// runs one pass over the session's waiting jobs each time a slot may
+    /// have become free in this process: when a job ends (the job store's
+    /// commit signal ticks at every terminal commit, which frees a mob's or
+    /// the realm's slot) and when an operation of this session ends (the
+    /// session's completion feed advances, which frees a slot of the session:
+    /// a shell job's operation ends after its terminal commit, and the
+    /// session's limit counts its other operations too). It ends when no job
+    /// is left waiting. It runs a first pass at once and reads the feed's
+    /// mark before each pass, so an end that falls between a hold and the
+    /// wait is not lost. Where a mob's or the realm's limit holds the first
+    /// job, it also judges again just after the earliest attempt lease the
+    /// store named runs out: a worker that died ends nothing, and its place
+    /// is free once its lease is over. A manager without a shared handle arms
+    /// nothing: its waiting jobs start at the session's next shell call.
+    fn arm_queue_waiter(&self, durable: &DurableShellJobRuntime) {
+        let Some(handle) = self.shared_handle.get().cloned() else {
+            return;
+        };
+        let mut waiter = self
+            .queue_waiter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if waiter.as_ref().is_some_and(QueueWaiter::serves) {
+            return;
+        }
+        let job_signal = durable.job_store.outbox_commit_signal();
+        let mut job_ends = job_signal.subscribe();
+        let mut store_changes = job_signal.subscribe_store_changes();
+        let operation_ends = self.ops_registry.completion_feed();
+        let retired = Arc::new(AtomicBool::new(false));
+        let retiring = retired.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let seen = operation_ends.as_ref().map(|feed| feed.watermark());
+                let recheck_at_ms;
+                {
+                    let Some(manager) = handle.upgrade() else {
+                        return;
+                    };
+                    match manager.waiting_jobs_pass(Some(&retiring)).await {
+                        Ok(pass) if pass.still_waiting => recheck_at_ms = pass.recheck_at_ms,
+                        Ok(_) => return,
+                        Err(error) => {
+                            // The jobs still wait; a store that could not be
+                            // read announces nothing when it can be again.
+                            warn!(%error, "a pass over the session's waiting shell jobs failed");
+                            recheck_at_ms = Some(unix_time_ms().saturating_add(1_000));
+                        }
+                    }
+                }
+                // A lease that runs out announces nothing: where the store
+                // named one, the next pass is due just after it.
+                let lease_ran_out = async {
+                    match recheck_at_ms {
+                        Some(at_ms) => {
+                            let wait_ms = at_ms.saturating_sub(unix_time_ms()).saturating_add(1);
+                            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                let operation_ended = async {
+                    match (&operation_ends, seen) {
+                        (Some(feed), Some(seen)) => {
+                            feed.wait_for_advance(seen).await;
+                        }
+                        _ => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::select! {
+                    changed = job_ends.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    changed = store_changes.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    () = operation_ended => {}
+                    () = lease_ran_out => {}
+                }
+            }
+        });
+        *waiter = Some(QueueWaiter { task, retired });
+    }
+
+    /// A foreground call ended and gave its slot back: start what waits.
+    pub(crate) async fn foreground_slot_released(&self) {
+        if !self.queue_waiter_armed() {
+            return;
+        }
+        if let Err(error) = self.start_waiting_jobs().await {
+            warn!(%error, "a pass over the session's waiting shell jobs failed");
+        }
     }
 
     async fn start_recovered_monitor(
@@ -1292,11 +3721,70 @@ impl JobManager {
         {
             return Ok(());
         }
+        // A recorded monitor whose launch resolved named secret slots is run
+        // again only by a manager that holds every one of them. Any other
+        // manager would start the command from the host's whole environment,
+        // which its first launch never had: it starts nothing. While the
+        // session stands, who then ends the monitor is the session alone: the
+        // manager the session's own shell tool holds
+        // ([`Self::judges_session_queue`]), whose present grant lacks a
+        // recorded name, ends it with the code that says why. A host's own
+        // route (built from the shell configuration alone, it holds no slot
+        // and cannot know the session's grant) leaves the record as it is,
+        // for the session's own tools. A session that is over has no tools
+        // left: its monitors are ended with its other jobs, as at its archive
+        // ([`end_session_shell_jobs`]), which reads no slot and runs nothing.
+        if runner_spec.secret_slots.iter().any(|recorded| {
+            !self
+                .secret_slots
+                .declared
+                .iter()
+                .any(|held| held.as_str() == recorded.as_str())
+        }) {
+            if self.judges_session_queue() {
+                end_monitor_secret_slot_refused(&durable.service(), &stored.job_id, unix_time_ms())
+                    .await?;
+            }
+            return Ok(());
+        }
         let resolved_dir = self
             .config
             .validate_working_dir_async(Path::new(&runner_spec.working_dir))
             .await?;
         let shell_path = self.resolved_shell_path().await?;
+        // The values are read now, before anything is claimed. A slot the
+        // session holds whose name no longer resolves (no value is stored,
+        // or nothing serves its custody) launches nothing: the session's own
+        // manager ends the monitor with the same code, and any other manager
+        // leaves the record as it is. A store that did not answer decides
+        // nothing: the record is left and the next recovery reads again.
+        // Either way this one record's refusal fails no other job.
+        let mut launch_environment = match super::custody_spawn::environment(
+            &self.config,
+            &self.secret_slots,
+            &resolved_dir,
+            &self.confinement,
+        )
+        .await
+        {
+            Ok(environment) => environment,
+            Err(refusal) => {
+                let unresolved = matches!(
+                    refusal,
+                    meerkat_core::auth::ShellSecretSlotRefusal::NotStored { .. }
+                        | meerkat_core::auth::ShellSecretSlotRefusal::NoCustody
+                );
+                if unresolved && self.judges_session_queue() {
+                    end_monitor_secret_slot_refused(
+                        &durable.service(),
+                        &stored.job_id,
+                        unix_time_ms(),
+                    )
+                    .await?;
+                }
+                return Ok(());
+            }
+        };
         let service = durable.service();
         let claimed_at_ms = unix_time_ms();
         let claim = service
@@ -1314,15 +3802,17 @@ impl JobManager {
             .await
             .map_err(shell_job_error)?;
         let write = AttemptWriteAuthority::from(&claim);
-        let operation_id = self.register_operation(&public_job_id)?;
-        let redactions = configured_redactions(&self.config);
-        let mut environment = super::custody_spawn::environment(&self.config, &resolved_dir);
-        environment.insert(
+        let operation_id = {
+            let _admission = self.admission_lock.lock().await;
+            self.register_operation(&public_job_id)?
+        };
+        let redactions = launch_redactions(&self.config, &launch_environment);
+        launch_environment.variables.insert(
             "MEERKAT_MONITOR_SUBMISSION_KEY".into(),
             stored.spec.submission_key.as_str().into(),
         );
         if let Some(checkpoint) = &claim.resume_checkpoint {
-            environment.insert(
+            launch_environment.variables.insert(
                 "MEERKAT_MONITOR_CHECKPOINT".into(),
                 checkpoint.as_str().into(),
             );
@@ -1339,12 +3829,15 @@ impl JobManager {
             &self.confinement,
             super::custody_spawn::ShellLaunch {
                 program: shell_path.as_os_str(),
-                args: &[
-                    std::ffi::OsString::from("-c"),
-                    std::ffi::OsString::from(&runner_spec.command),
-                ],
+                args: &super::custody_spawn::shell_arguments(
+                    &shell_path,
+                    &runner_spec.command,
+                    runner_spec.stdin.is_some(),
+                ),
                 directory: &resolved_dir,
-                environment: &environment,
+                environment: &launch_environment.variables,
+                clear_host_environment: launch_environment.clear_host_environment,
+                stdin: runner_spec.stdin.as_deref().map(str::as_bytes),
             },
             None,
             OwnedProcessGroup::new,
@@ -1354,6 +3847,7 @@ impl JobManager {
             child,
             process_group,
             hold: custody,
+            stdin_feed,
         } = match spawned {
             Ok(spawned) => spawned,
             Err(error) => {
@@ -1406,6 +3900,7 @@ impl JobManager {
                 resume_progress_cursor,
                 output_caps: OutputCaps::from_max_output_chars(self.config.max_output_chars),
                 custody,
+                stdin_feed,
             },
             monitor,
         );
@@ -1416,6 +3911,7 @@ impl JobManager {
                 _task: task,
             },
         );
+        self.owe_boundary_recovery();
         Ok(())
     }
 
@@ -1437,6 +3933,35 @@ impl JobManager {
             return Ok(None);
         };
         Ok(Some(hydrate_job(durable, stored).await?))
+    }
+
+    /// Why and where this session's job `job_id` waits, when a limit on
+    /// running processes holds it back; `None` for a job that does not wait
+    /// and for any id that is not this session's own shell job. Read beside
+    /// [`Self::get_status`]: the job's status then reads queued.
+    pub async fn job_queue(&self, job_id: &JobId) -> Result<Option<JobQueueFacts>, ShellError> {
+        Ok(self
+            .waiting_job_queues()
+            .await?
+            .into_iter()
+            .find_map(|(waiting, facts)| (waiting == *job_id).then_some(facts)))
+    }
+
+    /// This session's waiting jobs with why and where each waits, in the
+    /// order they were submitted. Read beside [`Self::list_jobs`].
+    pub async fn waiting_job_queues(&self) -> Result<Vec<(JobId, JobQueueFacts)>, ShellError> {
+        self.ensure_recovered().await?;
+        let Some(durable) = &self.durable else {
+            return Ok(Vec::new());
+        };
+        let waiting = self.own_waiting_jobs(durable).await?;
+        Ok(waiting
+            .iter()
+            .filter_map(|stored| {
+                self.queue_facts_among(&waiting, stored)
+                    .map(|facts| (JobId::from_string(stored.job_id.as_str()), facts))
+            })
+            .collect())
     }
 
     pub async fn list_jobs(&self) -> Result<Vec<JobSummary>, ShellError> {
@@ -1524,18 +4049,46 @@ impl JobManager {
             .await
             .map_err(shell_job_error)?;
         if requested.terminal_result == Some(JobTerminalResult::Cancelled) {
+            // It waits no more, if it did. The hold is given up under the
+            // admission lock: a pass lists the waiting jobs under that lock,
+            // so one that listed this job before its cancel was written still
+            // finds it held, and one that comes later does not list it. A
+            // pass can therefore never take a job that was just cancelled
+            // for one an earlier host process left waiting.
+            {
+                let _admission = self.admission_lock.lock().await;
+                durable.waiting_holds.release(&domain_id);
+            }
             durable
                 .delivery_projector
                 .project_job(job_id.as_ref())
                 .await
                 .map_err(|error| shell_io(format!("job delivery failed: {error}")))?;
-            let operation_id = self.register_operation(job_id)?;
-            project_legacy_operation(
-                &*self.ops_registry,
-                &operation_id,
-                &JobStatus::Cancelled { duration_secs: 0.0 },
-            )
-            .map_err(shell_ops_error)?;
+            // The job is over and runs nothing: its operation is registered
+            // without a capacity check, so a job that waited because the
+            // session was full can be cancelled.
+            //
+            // Another party may have applied this end already. The write of
+            // this cancel is what wakes the queue's pass, which closes a
+            // waiting job it finds ended in the store (`waiting_jobs_pass`),
+            // and a recovery pass of the session finds the ended job too.
+            // Whoever applies it, the rule is the same (an end no attempt
+            // observed wakes nobody). So the registration, the read of the
+            // operation and the apply are made under the admission lock,
+            // with nothing awaited between them, and an operation that is
+            // over is left as it is: only the delivery is acknowledged, as
+            // the recovery pass does for an operation it finds ended.
+            {
+                let _admission = self.admission_lock.lock().await;
+                let operation_id = self.register_operation_within(job_id, None)?;
+                apply_end_unless_over(
+                    &*self.ops_registry,
+                    &operation_id,
+                    &JobStatus::Cancelled { duration_secs: 0.0 },
+                    StarterJobEndApplier::CancelEntry,
+                )
+                .map_err(shell_ops_error)?;
+            }
             durable
                 .delivery_projector
                 .acknowledge_applied(job_id.as_ref())
@@ -1611,30 +4164,101 @@ impl JobManager {
             .count())
     }
 
-    pub async fn acquire_sync_slot(&self) -> Result<SyncSlotGuard, ShellError> {
+    /// A place under the session's limit on running processes, taken in the
+    /// session's machine. `Ok(Err(held))` when the limit has no room.
+    fn try_capacity_slot(&self) -> Result<Result<SyncSlotGuard, Held>, ShellError> {
         let operation_id = OperationId::new();
-        self.ops_registry
-            .register_operation_with_admission_limit(
-                OperationSpec {
-                    id: operation_id.clone(),
-                    kind: OperationKind::BackgroundToolCapacitySlot,
-                    owner_session_id: self.owner_bridge_session_id.clone(),
-                    display_name: "shell:sync-slot".to_string(),
-                    source_label: "shell_sync_slot".to_string(),
-                    operation_source: None,
-                    child_session_id: None,
-                    expect_peer_channel: false,
-                },
-                self.operation_admission_limit(),
-            )
-            .map_err(shell_ops_error)?;
+        // The registry counts the operations of waiting jobs, which hold
+        // no place: the limit is judged with them added, and what is
+        // reported is the configured limit and what runs.
+        let waiting = self.waiting_operation_count()?;
+        match self.ops_registry.register_operation_with_admission_limit(
+            OperationSpec {
+                id: operation_id.clone(),
+                kind: OperationKind::BackgroundToolCapacitySlot,
+                owner_session_id: self.owner_bridge_session_id.clone(),
+                display_name: "shell:sync-slot".to_string(),
+                source_label: "shell_sync_slot".to_string(),
+                operation_source: None,
+                child_session_id: None,
+                expect_peer_channel: false,
+            },
+            match self.config.max_concurrent_processes {
+                0 => None,
+                limit => Some(limit.saturating_add(waiting)),
+            },
+        ) {
+            Ok(()) => {}
+            Err(OpsLifecycleError::MaxConcurrentExceeded { limit, active }) => {
+                return Ok(Err(Held {
+                    scope: JobCapacityWait::Session,
+                    limit: u64::try_from(limit.saturating_sub(waiting)).unwrap_or(u64::MAX),
+                    running: u64::try_from(active.saturating_sub(waiting)).unwrap_or(u64::MAX),
+                    recheck_at_ms: None,
+                }));
+            }
+            Err(error) => return Err(shell_ops_error(error)),
+        }
         self.ops_registry
             .provisioning_succeeded(&operation_id)
             .map_err(shell_ops_error)?;
-        Ok(SyncSlotGuard {
+        Ok(Ok(SyncSlotGuard {
             ops_registry: self.ops_registry.clone(),
             operation_id,
-        })
+        }))
+    }
+
+    /// The typed refusal of a call that `held` holds back and that cannot
+    /// wait, with the session's `queued` waiting jobs.
+    fn capacity_refusal(&self, held: Held, queued: usize) -> ShellError {
+        let queued = u64::try_from(queued).unwrap_or(u64::MAX);
+        let queue_bound = u64::try_from(self.queue_bound()).unwrap_or(u64::MAX);
+        ShellCapacityRefusal {
+            cause: if queue_bound > 0 && queued >= queue_bound {
+                ShellCapacityRefusalCause::QueueFull
+            } else {
+                ShellCapacityRefusalCause::NoRoom
+            },
+            scope: queue_scope(held.scope).unwrap_or(JobQueueScope::Session),
+            limit: held.limit,
+            running: held.running,
+            queued,
+            queue_bound,
+        }
+        .into_error()
+    }
+
+    /// The typed refusal of a background command on a host whose job store
+    /// judges no capacity while a mob's or the realm's limit is configured:
+    /// that store can hold no job to such a limit.
+    fn store_judges_no_limit_refusal(&self) -> ShellError {
+        let scope = if self.job_limits().max_concurrent_processes_per_mob > 0 {
+            JobCapacityWait::Mob
+        } else {
+            JobCapacityWait::Realm
+        };
+        ShellCapacityRefusal {
+            cause: ShellCapacityRefusalCause::StoreJudgesNoLimit,
+            scope: queue_scope(scope).unwrap_or(JobQueueScope::Realm),
+            limit: self.limit_of(scope),
+            running: 0,
+            queued: 0,
+            queue_bound: 0,
+        }
+        .into_error()
+    }
+
+    /// The slot of a foreground call. A foreground call holds its turn, so it
+    /// never waits: over the session's limit it is refused, typed
+    /// ([`ShellCapacityRefusal`]).
+    pub async fn acquire_sync_slot(&self) -> Result<SyncSlotGuard, ShellError> {
+        // Judged under the queue's lock: the number of waiting operations
+        // the limit is judged with does not move under it.
+        let _admission = self.admission_lock.lock().await;
+        match self.try_capacity_slot()? {
+            Ok(slot) => Ok(slot),
+            Err(held) => Err(self.capacity_refusal(held, 0)),
+        }
     }
 
     /// Test/support projection that does not launch a subprocess.
@@ -1650,7 +4274,10 @@ impl JobManager {
             ));
         }
         let job_id = JobId::new();
-        self.register_operation(&job_id)?;
+        {
+            let _admission = self.admission_lock.lock().await;
+            self.register_operation(&job_id)?;
+        }
         self.projections.lock().await.insert(
             job_id.clone(),
             JobProjection {
@@ -1704,6 +4331,9 @@ struct AttemptTask {
     /// Durable custody of the attempt's process group; settled once
     /// group exit is observed.
     custody: super::custody_spawn::CustodyHold,
+    /// The write of the call's standard-input text, kept while the attempt
+    /// waits for its process.
+    stdin_feed: super::custody_spawn::StdinFeed,
 }
 
 enum MonitorStreamItem {
@@ -1734,6 +4364,7 @@ fn spawn_monitor_attempt_task(
             resume_progress_cursor,
             output_caps: _,
             custody,
+            stdin_feed,
         } = task;
         let started = Instant::now();
         let (stdout_tx, mut stdout_rx) = tokio::sync::mpsc::channel(64);
@@ -1801,8 +4432,18 @@ fn spawn_monitor_attempt_task(
                         };
                         match item {
                             MonitorStreamItem::Line(line) => {
-                                let line = redact_sensitive(&line, &redactions);
-                                match decoder.decode_stdout_line_at(&line, unix_time_ms()) {
+                                // The stream was split at its line ends, so
+                                // a value that holds one is replaced line by
+                                // line, where the split left it. A frame's
+                                // text is stored as it reads after decoding:
+                                // it is replaced again there, and so is what
+                                // a refused frame's error says of it.
+                                let line = redact_line(&line, &redactions);
+                                let decoded = decoder
+                                    .decode_stdout_line_at(&line, unix_time_ms())
+                                    .map(|outcome| redact_decoded(outcome, &redactions))
+                                    .map_err(|error| redact_frame_error(&error, &redactions));
+                                match decoded {
                                     Ok(MonitorLineOutcome::Action(MonitorAction::Notify {
                                         key,
                                         title,
@@ -2090,6 +4731,7 @@ fn spawn_monitor_attempt_task(
         // before containment so a producer cannot remain pipe-blocked behind
         // post-completion output while the process group is asked to exit.
         drop(stdout_rx);
+        drop(stdin_feed);
         // Containment is the first await after the control loop. No store or
         // delivery work may delay revoking the process group's ability to
         // execute.
@@ -2141,6 +4783,10 @@ fn spawn_monitor_attempt_task(
                 }
             }
         }
+        // A script that exited can have left a process that still held the
+        // error stream: containment then signalled a group with a member
+        // left, and that member did not end its writing itself.
+        let containment_ended_a_member = process_group.signalled_live_group();
         let mut cancellation_was_requested = matches!(&wait_outcome, MonitorWaitOutcome::Cancelled);
         // Containment is the cancellation acknowledgement boundary. Commit it
         // before bounded reader drains, diagnostic processing, or any other
@@ -2253,10 +4899,6 @@ fn spawn_monitor_attempt_task(
             )
             .await;
         }
-        let stderr = redact_sensitive(
-            &truncate_output_tail(&stderr, monitor.limits.max_retained_diagnostic_bytes),
-            &redactions,
-        );
         let duration_secs = started.elapsed().as_secs_f64();
         let completed_at_ms = unix_time_ms();
         let wait_outcome = if cancellation_was_requested {
@@ -2264,6 +4906,23 @@ fn spawn_monitor_attempt_task(
         } else {
             wait_outcome
         };
+        // Replaced on everything the reader kept, then cut to the limit.
+        // The reader keeps the whole stream while it is shorter than the
+        // limit and drops down to exactly the limit when it overflows
+        // (`read_stream_with_limit`), so kept bytes shorter than the limit
+        // are the stream from its start, and anything else may have lost it.
+        // Only a process that exited by itself ended the stream itself: any
+        // other outcome (the frame that completes the monitor among them)
+        // had the launch stop it, and so did containment that ended a
+        // process the script left.
+        let stderr_limit = monitor.limits.max_retained_diagnostic_bytes;
+        let stderr = redacted_tail(
+            &stderr,
+            stderr.len() >= stderr_limit,
+            containment_ended_a_member || !matches!(wait_outcome, MonitorWaitOutcome::Exited(_)),
+            stderr_limit,
+            &redactions,
+        );
         let (view_status, terminal) = match wait_outcome {
             MonitorWaitOutcome::Exited(Some(0)) | MonitorWaitOutcome::ExplicitComplete => {
                 let result = ShellResultRecord {
@@ -2420,24 +5079,89 @@ fn monitor_notification_id(job_id: &meerkat_jobs::JobId, key: &str) -> String {
     )
 }
 
+/// The configured values a launch keeps out of its output, longest first,
+/// and each that ends with line ends once more without them.
 fn configured_redactions(config: &ShellConfig) -> Vec<String> {
-    let mut values = config
-        .env_vars
-        .values()
-        .filter(|value| !value.is_empty())
-        .cloned()
-        .collect::<Vec<_>>();
+    let mut values = Vec::new();
+    for value in config.env_vars.values().filter(|value| !value.is_empty()) {
+        values.push(value.clone());
+        if let Some(kept) = without_trailing_line_ends(value) {
+            values.push(kept.to_owned());
+        }
+    }
     values.sort_by_key(|value| std::cmp::Reverse(value.len()));
     values.dedup();
     values
 }
 
+/// What one launch keeps out of its output and records: the configured
+/// values and the secret slot values this launch injected, longest first.
+fn launch_redactions(
+    config: &ShellConfig,
+    environment: &super::custody_spawn::LaunchEnvironment,
+) -> Vec<String> {
+    let mut values = configured_redactions(config);
+    values.extend(environment.slot_values.iter().cloned());
+    values.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+    values.dedup();
+    values
+}
+
+/// `input`, a whole line or text that was not cut, with every value the
+/// launch keeps out replaced: the one replacement rule of the shell tools.
 fn redact_sensitive(input: &str, redactions: &[String]) -> String {
-    redactions
+    redact_values(input, redactions, false, false)
+}
+
+/// A decoded monitor line with every value the launch keeps out replaced in
+/// the text it carries. A frame's text is stored as it reads after decoding,
+/// which need not be the text of the raw line.
+fn redact_decoded(outcome: MonitorLineOutcome, redactions: &[String]) -> MonitorLineOutcome {
+    let MonitorLineOutcome::Action(action) = outcome else {
+        return outcome;
+    };
+    MonitorLineOutcome::Action(match action {
+        MonitorAction::Notify {
+            key,
+            title,
+            message,
+        } => MonitorAction::Notify {
+            key: redact_sensitive(&key, redactions),
+            title: redact_sensitive(&title, redactions),
+            message: redact_sensitive(&message, redactions),
+        },
+        MonitorAction::Checkpoint { value } => MonitorAction::Checkpoint {
+            value: redact_sensitive(&value, redactions),
+        },
+        MonitorAction::Progress { cursor, message } => MonitorAction::Progress {
+            cursor,
+            message: redact_sensitive(&message, redactions),
+        },
+        MonitorAction::Complete => MonitorAction::Complete,
+    })
+}
+
+/// What a monitor protocol error says, with every value the launch keeps out
+/// replaced. The error of a refused frame can quote a string of the frame:
+/// as it reads after decoding, or in the `Debug` form of that, which is how
+/// the decoder quotes a string of the wrong type.
+fn redact_frame_error(error: &MonitorProtocolError, redactions: &[String]) -> String {
+    let mut quoted: Vec<String> = redactions
         .iter()
-        .fold(input.to_string(), |redacted, value| {
-            redacted.replace(value, "[REDACTED]")
+        .flat_map(|value| {
+            let debug_form = format!("{value:?}");
+            // The `Debug` form without the quote it opens and closes with.
+            let inner = debug_form
+                .strip_prefix('"')
+                .and_then(|rest| rest.strip_suffix('"'))
+                .unwrap_or(&debug_form)
+                .to_owned();
+            [value.clone(), inner]
         })
+        .collect();
+    quoted.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+    quoted.dedup();
+    redact_values(&error.to_string(), &quoted, false, false)
 }
 
 async fn read_monitor_lines<R>(
@@ -2534,14 +5258,26 @@ async fn finalize_attempt_projection(
                 .await
             {
                 Ok(()) => {
+                    // A recovery pass may have applied this job's end
+                    // already, which is no failure of this worker and
+                    // nothing to warn of: see
+                    // `apply_end_its_worker_observed`. The delivery is
+                    // acknowledged whichever party applied the end.
                     if let Err(error) =
-                        project_legacy_operation(ops_registry, operation_id, &view_status)
+                        apply_end_its_worker_observed(ops_registry, operation_id, &view_status)
                     {
                         warn!(
                             job_id = %public_job_id,
                             %error,
                             "runtime delivery committed but completion projection remains pending"
                         );
+                        // The registration this worker belongs to refused
+                        // the end (it was taken down while the job ran).
+                        // The session's present manager, if it has one, is
+                        // asked to read the session's jobs at its next
+                        // model-call boundary: it finds this end in the
+                        // job's record.
+                        ask_the_sessions_present_manager_to_read(durable);
                     } else if let Err(error) = durable
                         .delivery_projector
                         .acknowledge_applied(public_job_id.as_ref())
@@ -2638,6 +5374,7 @@ fn spawn_attempt_task(task: AttemptTask) -> JoinHandle<()> {
             resume_progress_cursor: _,
             output_caps,
             custody,
+            stdin_feed,
         } = task;
         let started = Instant::now();
         let stdout = child.take_stdout();
@@ -2718,6 +5455,9 @@ fn spawn_attempt_task(task: AttemptTask) -> JoinHandle<()> {
                 }
             }
         };
+        // The wait is over: nothing reads the call's standard-input text any
+        // more, so a write still under way stops here.
+        drop(stdin_feed);
         let settled_at_ms = unix_time_ms();
         let mut containment_failures = 0usize;
         loop {
@@ -2771,8 +5511,16 @@ fn spawn_attempt_task(task: AttemptTask) -> JoinHandle<()> {
             join_output_bounded(stdout_task, "durable shell stdout"),
             join_output_bounded(stderr_task, "durable shell stderr")
         );
-        let stdout = redact_sensitive(&stdout.bounded_text(output_caps.stdout_chars), &redactions);
-        let stderr = redact_sensitive(&stderr.bounded_text(output_caps.stderr_chars), &redactions);
+        // Only a command that ran to its exit, with every process it started,
+        // ended its streams itself: a command that did not complete was
+        // stopped by the launch, and containment that signalled a group with
+        // a member left ended a process the command's shell left behind.
+        let ended_by_launch = process_group.signalled_live_group()
+            || !matches!(wait_outcome, WaitOutcome::Completed(_));
+        let stdout =
+            stdout.bounded_text_redacted(output_caps.stdout_chars, &redactions, ended_by_launch);
+        let stderr =
+            stderr.bounded_text_redacted(output_caps.stderr_chars, &redactions, ended_by_launch);
         let duration_secs = started.elapsed().as_secs_f64();
         let (view_status, terminal) = match wait_outcome {
             WaitOutcome::Completed(exit_code) => {
@@ -2887,7 +5635,21 @@ fn project_legacy_operation(
     registry: &dyn OpsLifecycleRegistry,
     operation_id: &OperationId,
     status: &JobStatus,
+    applied_by: StarterJobEndApplier,
 ) -> Result<(), OpsLifecycleError> {
+    // The shell states the end it read and who applies it; which end keeps
+    // the starter fact is decided by the registry's machine.
+    let end_kind = match status {
+        JobStatus::Completed { .. } => Some(StarterJobEndKind::Completed),
+        JobStatus::Failed { .. } => Some(StarterJobEndKind::Failed),
+        JobStatus::Cancelled { .. } => Some(StarterJobEndKind::Cancelled),
+        JobStatus::WorkerLost { .. } => Some(StarterJobEndKind::WorkerLost),
+        JobStatus::NeedsAttention { .. } => Some(StarterJobEndKind::NeedsAttention),
+        JobStatus::Queued | JobStatus::Running { .. } => None,
+    };
+    if let Some(end_kind) = end_kind {
+        registry.settle_operation_starter_job(operation_id, end_kind, applied_by)?;
+    }
     match status {
         JobStatus::Completed {
             stdout,
@@ -2917,6 +5679,144 @@ fn project_legacy_operation(
             registry.cancel_operation(operation_id, Some("cancelled by caller".into()))
         }
         JobStatus::Queued | JobStatus::Running { .. } => Ok(()),
+    }
+}
+
+/// Whether the registry holds `operation_id` as over.
+fn operation_is_over(
+    registry: &dyn OpsLifecycleRegistry,
+    operation_id: &OperationId,
+) -> Result<bool, OpsLifecycleError> {
+    Ok(registry
+        .snapshot(operation_id)?
+        .is_some_and(|snapshot| snapshot.terminal))
+}
+
+/// Apply a job's end to its operation unless the operation is over, and say
+/// whether this call applied it.
+///
+/// One stored end can be found by several parties: the job's own worker, a
+/// shell cancel of a job that never ran, the queue's pass, and a recovery
+/// pass of each manager of the session. The registry takes one end for an
+/// operation and refuses a second. So the operation is read first, and an
+/// operation that is over is left as it is. The parties do not all share a
+/// lock (the worker holds none, and each manager of a session has its own),
+/// so one of them can still end the operation between that read and the
+/// apply: see [`over_after_refusal`].
+fn apply_end_unless_over(
+    registry: &dyn OpsLifecycleRegistry,
+    operation_id: &OperationId,
+    status: &JobStatus,
+    applied_by: StarterJobEndApplier,
+) -> Result<bool, OpsLifecycleError> {
+    if operation_is_over(registry, operation_id)? {
+        return Ok(false);
+    }
+    match project_legacy_operation(registry, operation_id, status, applied_by) {
+        Ok(()) => Ok(true),
+        Err(refusal) => over_after_refusal(registry, operation_id, refusal).map(|()| false),
+    }
+}
+
+/// What a refused apply of a job's end means. The operation is read again:
+/// one that then holds a job's end was ended by another party after this
+/// one read it, which is the state this party was about to make, and is no
+/// error. One that does not was refused for another reason, and the refusal
+/// stands: an operation that its registration's teardown ended is over and
+/// holds no job's end, so nothing was applied for the job. The registry's
+/// typed state decides; the refusal's text is not read.
+fn over_after_refusal(
+    registry: &dyn OpsLifecycleRegistry,
+    operation_id: &OperationId,
+    refusal: OpsLifecycleError,
+) -> Result<(), OpsLifecycleError> {
+    if operation_holds_a_job_end(registry, operation_id)? {
+        Ok(())
+    } else {
+        Err(refusal)
+    }
+}
+
+/// Whether the registry holds `operation_id` as ended by a job's end:
+/// completed, failed or cancelled, the three ends a party applies for a
+/// job. An operation that its registration's teardown ended (terminated,
+/// retired, aborted) is over too, and holds no job's end.
+fn operation_holds_a_job_end(
+    registry: &dyn OpsLifecycleRegistry,
+    operation_id: &OperationId,
+) -> Result<bool, OpsLifecycleError> {
+    Ok(registry.snapshot(operation_id)?.is_some_and(|snapshot| {
+        matches!(
+            snapshot.status,
+            OperationStatus::Completed | OperationStatus::Failed | OperationStatus::Cancelled
+        )
+    }))
+}
+
+/// Apply the end a job's own worker observed, unless a party has applied
+/// the job's end already.
+///
+/// A recovery pass finds the ended job in the store as soon as the attempt
+/// has settled it, and may apply and acknowledge the end before the worker
+/// comes to it. The operation then holds the job's end: the worker applies
+/// nothing and has nothing to report. An operation that is over for another
+/// reason (the registration that started the job was torn down while the
+/// job ran) holds no job's end: the worker's apply is refused, as before,
+/// and the caller reports it and acknowledges nothing, so the delivery
+/// stays pending for the session's next build.
+fn apply_end_its_worker_observed(
+    registry: &dyn OpsLifecycleRegistry,
+    operation_id: &OperationId,
+    status: &JobStatus,
+) -> Result<(), OpsLifecycleError> {
+    if operation_holds_a_job_end(registry, operation_id)? {
+        return Ok(());
+    }
+    project_legacy_operation(
+        registry,
+        operation_id,
+        status,
+        StarterJobEndApplier::LiveAttempt,
+    )
+    .or_else(|refusal| over_after_refusal(registry, operation_id, refusal))
+}
+
+/// Whether a stored cancelled end is the write of the job's own attempt.
+///
+/// The detached job machine ends a job as cancelled in two ways. An attempt
+/// acknowledges a requested cancel, from running or from waiting on an
+/// external party, and only while it is claimed and its lease is not
+/// recorded as run out. Or the request itself ends a job that no attempt
+/// runs: a queued job, which no attempt ever claimed (its count of attempts
+/// is zero), or a job whose worker was lost (loss observed, or a retry
+/// scheduled), whose lease the machine recorded as run out when the loss
+/// was observed. Only a claim clears that record, and a claim leaves the job
+/// running. So these two stored members tell the two ways apart.
+///
+/// Nothing here reads a clock: a cancellation its attempt acknowledged
+/// inside its lease reads as the attempt's own however long after that
+/// lease's time it is read.
+fn cancelled_by_its_attempt(job: &meerkat_jobs::StoredJob) -> bool {
+    job.terminal_result == Some(JobTerminalResult::Cancelled)
+        && job.machine_state.attempt_count > 0
+        && !job.machine_state.lease_expired
+}
+
+/// Who a pass states as the applier of a stored end it applies.
+///
+/// A cancelled end that the job's own attempt wrote is that attempt's
+/// settlement, as every completed and failed end is, and the pass applies
+/// it as the attempt does ([`StarterJobEndApplier::LiveAttempt`] is what the
+/// registry is told for an end the job's own attempt observed). The job
+/// then keeps the agent that started it whichever of the attempt and a pass
+/// applies the end first, and whichever manager of the session the pass
+/// belongs to. Every other end a pass finds is applied as a recovery
+/// pass's.
+fn stored_end_applier(job: &meerkat_jobs::StoredJob) -> StarterJobEndApplier {
+    if cancelled_by_its_attempt(job) {
+        StarterJobEndApplier::LiveAttempt
+    } else {
+        StarterJobEndApplier::RecoveryPass
     }
 }
 
@@ -2987,6 +5887,201 @@ async fn own_stored_job(
                     SHELL_RUNNER_NAME | MONITOR_RUNNER_NAME
                 )
         }))
+}
+
+/// The write authority of the attempt that runs `job`, when its lease has
+/// expired at `now_ms`: the worker that claimed the job stopped renewing it,
+/// so no attempt is left to settle the job or to read a request for it.
+/// `None` for a job that is not running or whose lease still holds.
+///
+/// # Errors
+///
+/// The job is running without a committed attempt.
+fn expired_running_attempt(
+    job: &meerkat_jobs::StoredJob,
+    now_ms: u64,
+) -> Result<Option<AttemptWriteAuthority>, ShellError> {
+    let lease_expired = job.machine_state.lifecycle_phase == JobPhase::Running
+        && job
+            .machine_state
+            .lease_expires_at_ms
+            .is_some_and(|lease_expires_at_ms| now_ms > lease_expires_at_ms);
+    if !lease_expired {
+        return Ok(None);
+    }
+    let attempt_id = job
+        .machine_state
+        .current_attempt_id
+        .as_ref()
+        .ok_or_else(|| {
+            shell_io(format!(
+                "running job {} has no committed attempt",
+                job.job_id
+            ))
+        })?;
+    Ok(Some(AttemptWriteAuthority {
+        attempt_id: meerkat_jobs::AttemptId::new(attempt_id).map_err(shell_job_error)?,
+        fence: meerkat_jobs::FenceToken::new(job.machine_state.current_fence),
+    }))
+}
+
+/// What became of the shell jobs of a session that is over, when their end
+/// was requested ([`end_session_shell_jobs`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SessionShellJobsEnd {
+    /// Jobs no attempt was running (never claimed, waiting for a retry, or
+    /// claimed by a worker whose lease expired): each is cancelled now.
+    pub cancelled: Vec<meerkat_jobs::JobId>,
+    /// Jobs an attempt is running: each now holds a durable cancel request.
+    /// The attempt reads it on its next lease heartbeat, ends the job's
+    /// process group and commits the cancellation. Until that commit the job
+    /// is not ended: a job that keeps a cancel request without a terminal
+    /// result has an attempt that did not stop it.
+    pub cancel_requested: Vec<meerkat_jobs::JobId>,
+    /// Jobs whose request the store refused, each with the store's error.
+    /// Nothing was requested for these.
+    pub unanswered: Vec<(meerkat_jobs::JobId, String)>,
+    /// Jobs that were not asked because the caller's deadline had passed
+    /// before their turn came. They are untouched.
+    pub not_reached: Vec<meerkat_jobs::JobId>,
+}
+
+/// Request the end of every shell job and monitor whose origin is the
+/// session `origin_session_id` under the realm tag `realm_id` and that is
+/// not ended yet.
+///
+/// For a session that is over (archived): nothing of it reads a job's
+/// result any more, so a job it left running is ended instead of running on
+/// without an owner. The jobs are found as `own_stored_job` finds one: the
+/// same realm tag, the same origin session, a runner this module starts. A
+/// monitor an operator started for the session through the host's route is
+/// one of them: its notices have nowhere to go. A job of another session,
+/// realm tag or kind is not touched.
+///
+/// The request is the durable one a `shell_job_cancel` call makes, so it
+/// reaches an attempt whichever process runs it, and it records its cause on
+/// the job's record (`JobCancelCause::OriginSessionArchived`), which tells
+/// a job ended this way from one a caller cancelled. A job whose cancel was
+/// already requested keeps what that request recorded. A job whose worker's lease
+/// expired is first observed as lost, as a recovery of the session's jobs
+/// observes it, and the request then ends it at once: the session will not
+/// be built again, so no later recovery would. One job's refused request
+/// does not stop the others: it is listed and the rest are still asked.
+///
+/// `ask_until` is the caller's deadline (an archive's own). It is read before
+/// each job's request: once it has passed no further job is asked, and the
+/// jobs left are listed as not reached and untouched. A request in flight
+/// ends first, bounded by the store's own waits, and the listing is made
+/// whatever the deadline. A job store's calls may never yield (the SQLite
+/// store runs its statements where it is called), so a timeout around this
+/// future could not stop it between jobs; the deadline is checked here.
+///
+/// # Errors
+///
+/// The store could not list the session's jobs. Nothing was requested.
+pub async fn end_session_shell_jobs(
+    job_store: Arc<dyn DetachedJobStore>,
+    realm_id: &str,
+    origin_session_id: &SessionId,
+    ask_until: Option<Instant>,
+) -> Result<SessionShellJobsEnd, ShellError> {
+    let jobs = job_store
+        .list_for_origin(realm_id, origin_session_id, usize::MAX)
+        .await
+        .map_err(shell_job_error)?;
+    let service = DetachedJobService::new(job_store);
+    let now = unix_time_ms();
+    let mut end = SessionShellJobsEnd::default();
+    for job in jobs {
+        if job.terminal_result.is_some()
+            || !matches!(
+                job.spec.runner.name(),
+                SHELL_RUNNER_NAME | MONITOR_RUNNER_NAME
+            )
+        {
+            continue;
+        }
+        if ask_until.is_some_and(|deadline| Instant::now() >= deadline) {
+            end.not_reached.push(job.job_id);
+            continue;
+        }
+        // A job whose worker stopped renewing its lease has no attempt to
+        // read a request. As a recovery of the session's jobs does, the loss
+        // is observed first, so that the request ends the job at once. An
+        // observation that is refused (the worker renewed after all) leaves
+        // the plain request, which a live attempt reads.
+        match expired_running_attempt(&job, now) {
+            Ok(Some(write)) => {
+                if let Err(error) = service.observe_lease_expired(&job.job_id, write, now).await {
+                    debug!(
+                        job_id = %job.job_id,
+                        %error,
+                        "the expired lease of an ended session's job was not observed"
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                debug!(
+                    job_id = %job.job_id,
+                    %error,
+                    "the attempt of an ended session's job could not be read"
+                );
+            }
+        }
+        match service
+            .request_cancel_for_archived_origin(&job.job_id)
+            .await
+        {
+            Ok(snapshot) => match snapshot.terminal_result {
+                Some(JobTerminalResult::Cancelled) => end.cancelled.push(job.job_id),
+                // The job ended by itself between the listing and the request.
+                Some(_) => {}
+                None => end.cancel_requested.push(job.job_id),
+            },
+            Err(error) => end.unanswered.push((job.job_id, error.to_string())),
+        }
+    }
+    Ok(end)
+}
+
+/// The shell jobs and monitors whose origin is the session
+/// `origin_session_id` under the realm tag `realm_id` and that have not
+/// ended: no terminal result is recorded for them.
+///
+/// It reads and changes nothing. The jobs are found as
+/// [`end_session_shell_jobs`] finds them (the same realm tag, the same origin
+/// session, a runner this module starts), so after that call for an archived
+/// session this names the jobs that were asked and have not ended yet, and
+/// the jobs it did not reach or whose request the store refused. A job named
+/// here may end a moment later: a running job is ended by its attempt on its
+/// next lease heartbeat. Whether a named job has ended since is read from the
+/// job itself.
+///
+/// # Errors
+///
+/// The store could not list the session's jobs.
+pub async fn session_shell_jobs_not_ended(
+    job_store: Arc<dyn DetachedJobStore>,
+    realm_id: &str,
+    origin_session_id: &SessionId,
+) -> Result<Vec<meerkat_jobs::JobId>, ShellError> {
+    let jobs = job_store
+        .list_for_origin(realm_id, origin_session_id, usize::MAX)
+        .await
+        .map_err(shell_job_error)?;
+    Ok(jobs
+        .into_iter()
+        .filter(|job| {
+            job.terminal_result.is_none()
+                && matches!(
+                    job.spec.runner.name(),
+                    SHELL_RUNNER_NAME | MONITOR_RUNNER_NAME
+                )
+        })
+        .map(|job| job.job_id)
+        .collect())
 }
 
 async fn hydrate_job(
@@ -3083,6 +6178,26 @@ async fn end_monitor_not_permitted(
             job_id,
             now,
             JobFailureCode::new(MONITOR_START_NOT_PERMITTED).map_err(shell_job_error)?,
+        )
+        .await
+        .map_err(shell_job_error)?;
+    Ok(())
+}
+
+/// End a recorded monitor that this manager may not run again because its
+/// stored specification names a secret slot the manager does not hold: it
+/// needs attention, with a reason that says so, and nothing of it is
+/// launched.
+async fn end_monitor_secret_slot_refused(
+    service: &DetachedJobService,
+    job_id: &meerkat_jobs::JobId,
+    now: u64,
+) -> Result<(), ShellError> {
+    service
+        .mark_needs_attention(
+            job_id,
+            now,
+            JobFailureCode::new(SECRET_SLOT_REFUSED).map_err(shell_job_error)?,
         )
         .await
         .map_err(shell_job_error)?;
@@ -3274,11 +6389,6 @@ fn operation_id_for_job(job_id: &JobId) -> OperationId {
         &uuid::Uuid::NAMESPACE_OID,
         format!("meerkat-durable-shell:{}", job_id.as_ref()).as_bytes(),
     ))
-}
-
-fn truncate_output_tail(data: &[u8], max_bytes: usize) -> String {
-    let start = data.len().saturating_sub(max_bytes);
-    String::from_utf8_lossy(&data[start..]).to_string()
 }
 
 fn unix_time_secs() -> u64 {
@@ -3552,6 +6662,7 @@ impl CompletionEnrichmentProvider for JobManager {
 #[allow(clippy::panic)]
 mod durable_tests {
     use super::*;
+    use meerkat_core::AgentToolDispatcher as _;
     use meerkat_core::{BlobRef, BlobStoreError};
     use meerkat_jobs::{
         DetachedJobService, InsertJobOutcome, JobOutboxEntry, SqliteDetachedJobStore, StoredJob,
@@ -3635,6 +6746,16 @@ mod durable_tests {
         non_cancel_terminal_paused_once: AtomicBool,
         cancel_request_pause_armed: AtomicBool,
         cancel_request_paused_once: AtomicBool,
+        /// How many times a session's own jobs were listed.
+        origin_list_reads: AtomicUsize,
+        /// The next listing of a session's own jobs fails.
+        fail_next_origin_list: AtomicBool,
+        /// The listing of a session's own jobs with this number waits, after
+        /// it has read, until it is released: its caller then goes on with
+        /// what the store held before the wait. Zero waits at none.
+        origin_list_pause_at: AtomicUsize,
+        origin_list_paused: Notify,
+        origin_list_release: Notify,
         heartbeat_entered: Notify,
         heartbeat_release: Notify,
         non_cancel_terminal_entered: Notify,
@@ -3660,6 +6781,11 @@ mod durable_tests {
                 non_cancel_terminal_paused_once: AtomicBool::new(false),
                 cancel_request_pause_armed: AtomicBool::new(false),
                 cancel_request_paused_once: AtomicBool::new(false),
+                origin_list_reads: AtomicUsize::new(0),
+                fail_next_origin_list: AtomicBool::new(false),
+                origin_list_pause_at: AtomicUsize::new(0),
+                origin_list_paused: Notify::new(),
+                origin_list_release: Notify::new(),
                 heartbeat_entered: Notify::new(),
                 heartbeat_release: Notify::new(),
                 non_cancel_terminal_entered: Notify::new(),
@@ -3695,6 +6821,15 @@ mod durable_tests {
         fn arm_cancel_request_pause(&self) {
             self.cancel_request_pause_armed
                 .store(true, Ordering::SeqCst);
+        }
+
+        /// The `nth` listing of a session's own jobs from now waits, after
+        /// it has read, until `origin_list_release` is notified.
+        fn pause_after_origin_list(&self, nth: usize) {
+            self.origin_list_pause_at.store(
+                self.origin_list_reads.load(Ordering::SeqCst) + nth,
+                Ordering::SeqCst,
+            );
         }
     }
 
@@ -3832,9 +6967,21 @@ mod durable_tests {
             origin_session_id: &SessionId,
             limit: usize,
         ) -> Result<Vec<StoredJob>, DetachedJobError> {
-            self.inner
+            let read = self.origin_list_reads.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.fail_next_origin_list.swap(false, Ordering::SeqCst) {
+                return Err(DetachedJobError::Store(
+                    "the listing was made to fail".to_string(),
+                ));
+            }
+            let listed = self
+                .inner
                 .list_for_origin(realm_id, origin_session_id, limit)
-                .await
+                .await;
+            if read == self.origin_list_pause_at.load(Ordering::SeqCst) {
+                self.origin_list_paused.notify_one();
+                self.origin_list_release.notified().await;
+            }
+            listed
         }
 
         async fn list_all(&self, limit: usize) -> Result<Vec<StoredJob>, DetachedJobError> {
@@ -4043,7 +7190,9 @@ mod durable_tests {
             working_dir: resolved_dir.display().to_string(),
             placement,
             timeout_secs: 5,
+            stdin: None,
             monitor: None,
+            secret_slots: BTreeSet::new(),
         }
     }
 
@@ -4086,6 +7235,48 @@ mod durable_tests {
             .decode(payload.data.as_bytes())
             .expect("shell artifacts are written as base64");
         String::from_utf8(bytes).expect("shell artifact JSON is UTF-8")
+    }
+
+    /// What a monitor's stderr cut rests on: the limited reader keeps the
+    /// whole stream while it is shorter than the limit, and never fewer
+    /// bytes than the limit once it has dropped any.
+    #[tokio::test]
+    async fn the_limited_reader_keeps_a_whole_stream_shorter_than_its_limit() {
+        let stream: Vec<u8> = (0..40_000u32)
+            .map(|index| u8::try_from(index % 251).expect("under 251"))
+            .collect();
+        for (length, limit) in [
+            (0, 64),
+            (63, 64),
+            (64, 64),
+            (128, 64),
+            (129, 64),
+            (300, 64),
+            (20_000, 6_000),
+            (40_000, 6_000),
+            (40_000, 8_192),
+        ] {
+            let kept = read_stream_with_limit(&stream[..length], limit)
+                .await
+                .expect("an in-memory stream reads");
+            assert!(
+                stream[..length].ends_with(&kept),
+                "{length} bytes under limit {limit}: the kept bytes are the stream's end"
+            );
+            if kept.len() < limit {
+                assert_eq!(
+                    kept.len(),
+                    length,
+                    "{length} bytes under limit {limit}: fewer kept bytes than the limit are the whole stream"
+                );
+            }
+            if kept.len() < length {
+                assert!(
+                    kept.len() >= limit,
+                    "{length} bytes under limit {limit}: a reader that dropped bytes kept at least the limit"
+                );
+            }
+        }
     }
 
     fn sample_result() -> ShellResultRecord {
@@ -4603,11 +7794,13 @@ mod durable_tests {
             )
             .expect("placement"),
             timeout_secs: 5,
+            stdin: None,
             monitor: Some(MonitorRunnerSpecification {
                 protocol: MonitorOutputProtocol::FramedJsonl,
                 limits: MonitorProtocolLimits::default(),
                 delivery: meerkat_jobs::JobDeliveryKind::Record,
             }),
+            secret_slots: BTreeSet::new(),
         }
     }
 
@@ -4738,6 +7931,1274 @@ mod durable_tests {
         assert_eq!(recovered.current_fence, claimed.fence);
     }
 
+    /// The dispatcher a session's tools are served by, over this durable
+    /// shell. The agent loop calls its `poll_external_updates` before every
+    /// model call of a run; the rows below call nothing else on it, so no
+    /// shell job tool runs.
+    fn session_dispatcher(
+        temp: &TempDir,
+        session_id: &SessionId,
+        registry: Arc<RuntimeOpsLifecycleRegistry>,
+        runtime: DurableShellJobRuntime,
+        config: ShellConfig,
+    ) -> crate::builtin::CompositeDispatcher {
+        session_dispatcher_with(
+            temp,
+            session_id,
+            registry,
+            runtime,
+            config,
+            &crate::builtin::BuiltinToolConfig::default(),
+        )
+    }
+
+    /// [`session_dispatcher`] under the tool policy `tools`.
+    fn session_dispatcher_with(
+        temp: &TempDir,
+        session_id: &SessionId,
+        registry: Arc<RuntimeOpsLifecycleRegistry>,
+        runtime: DurableShellJobRuntime,
+        config: ShellConfig,
+        tools: &crate::builtin::BuiltinToolConfig,
+    ) -> crate::builtin::CompositeDispatcher {
+        let dispatcher =
+            dispatcher_no_agent_took_yet(temp, session_id, registry, runtime, config, tools);
+        // An agent's build takes the dispatcher's completion enrichment when
+        // it wires the agent's completion feed; from then on the agent's
+        // boundaries poll it.
+        let _ = dispatcher.completion_enrichment();
+        dispatcher
+    }
+
+    /// The dispatcher as an agent's build holds it before it wires the
+    /// agent's completion feed: bound to the session and its registry, with
+    /// its completion enrichment not yet taken.
+    fn dispatcher_no_agent_took_yet(
+        temp: &TempDir,
+        session_id: &SessionId,
+        registry: Arc<RuntimeOpsLifecycleRegistry>,
+        runtime: DurableShellJobRuntime,
+        mut config: ShellConfig,
+        tools: &crate::builtin::BuiltinToolConfig,
+    ) -> crate::builtin::CompositeDispatcher {
+        config.enabled = true;
+        crate::builtin::CompositeDispatcher::new_with_ops_lifecycle_and_durable_shell(
+            Arc::new(crate::builtin::MemoryTaskStore::new()),
+            tools,
+            Some(temp.path().to_path_buf()),
+            Some(config),
+            None,
+            Some(session_id.to_string()),
+            Some(registry),
+            Some(runtime),
+        )
+        .expect("composite dispatcher")
+    }
+
+    /// A shell job of the session that a worker of an earlier host claimed
+    /// under a lease ending at `lease_expires_at_ms`. Nothing runs it.
+    async fn job_an_earlier_host_left_running(
+        service: &DetachedJobService,
+        session_id: SessionId,
+        claimed_at_ms: u64,
+        lease_expires_at_ms: u64,
+    ) -> meerkat_jobs::JobId {
+        let receipt = service
+            .submit(test_job_spec(session_id))
+            .await
+            .expect("submit");
+        service
+            .claim_attempt(
+                &receipt.job_id,
+                AttemptClaim::new(
+                    WorkerId::new("worker-of-an-earlier-host").expect("worker"),
+                    claimed_at_ms,
+                    lease_expires_at_ms,
+                    RunnerHandleRef::new("pid-of-an-earlier-host").expect("handle"),
+                ),
+            )
+            .await
+            .expect("claim");
+        receipt.job_id
+    }
+
+    async fn phase_of(service: &DetachedJobService, job_id: &meerkat_jobs::JobId) -> JobPhase {
+        service.get(job_id).await.expect("read").expect("job").phase
+    }
+
+    /// A session whose host died while its shell job ran, resumed on a new
+    /// host, running a turn that calls no shell job tool: the first model
+    /// call of that run finds the job lost and its end is in the session's
+    /// completion feed, where the ordinary notice is made from. Once: later
+    /// model calls, and a later host with the session's registry, add
+    /// nothing.
+    #[tokio::test]
+    async fn a_model_call_boundary_tells_the_job_an_earlier_host_left_running() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, job_store, config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(job_store);
+        let job_id =
+            job_an_earlier_host_left_running(&service, session_id.clone(), 10, 10_000).await;
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let feed = registry.completion_feed_handle();
+        let dispatcher = session_dispatcher(
+            &temp,
+            &session_id,
+            registry.clone(),
+            runtime.clone(),
+            config.clone(),
+        );
+
+        dispatcher.poll_external_updates().await;
+
+        assert_eq!(
+            phase_of(&service, &job_id).await,
+            JobPhase::WorkerLost,
+            "the model call of a run that calls no shell job tool finds the lost job"
+        );
+        let told = feed.list_since(0).entries;
+        assert_eq!(told.len(), 1, "the job's end is in the feed once: {told:?}");
+        assert_eq!(
+            told[0].operation_id,
+            operation_id_for_job(&JobId::from_string(job_id.as_str()))
+        );
+
+        // Later model calls of this run and of later runs.
+        dispatcher.poll_external_updates().await;
+        dispatcher.poll_external_updates().await;
+        // A later host that serves the session again, with its registry.
+        let later_host = session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+        later_host.poll_external_updates().await;
+        later_host.poll_external_updates().await;
+
+        assert_eq!(feed.list_since(0).entries.len(), 1, "the end is told once");
+        assert_eq!(phase_of(&service, &job_id).await, JobPhase::WorkerLost);
+    }
+
+    /// A shell job of the session that ran and ended, under its own
+    /// submission key. No registry was told of it.
+    async fn job_that_ended(
+        service: &DetachedJobService,
+        session_id: SessionId,
+        submission_key: &str,
+    ) -> meerkat_jobs::JobId {
+        let mut spec = test_job_spec(session_id);
+        spec.submission_key = JobSubmissionKey::new(submission_key).expect("submission");
+        let receipt = service.submit(spec).await.expect("submit");
+        let claim = service
+            .claim_attempt(
+                &receipt.job_id,
+                AttemptClaim::new(
+                    WorkerId::new("worker-that-ended-the-job").expect("worker"),
+                    1,
+                    60_000,
+                    RunnerHandleRef::new("pid-that-ended-the-job").expect("handle"),
+                ),
+            )
+            .await
+            .expect("claim");
+        service
+            .complete_attempt(
+                &receipt.job_id,
+                AttemptWriteAuthority::from(&claim),
+                2,
+                None,
+            )
+            .await
+            .expect("the job ends");
+        receipt.job_id
+    }
+
+    /// The told-again rule where a model call starts the shell's recovery
+    /// pass. The session's store holds three shell jobs: one whose end a
+    /// completed run of the agent took (the job's record holds that), one
+    /// that ended and that no run took, and one an earlier host left
+    /// running. The registration's registry holds none of them. A model
+    /// call of a run that calls no shell job tool finds the lost job, and
+    /// the pass it starts reads all the session's jobs. The lost job's end
+    /// and the end no run took are in the completion feed, once each. The
+    /// end a completed run took is not registered: the registry holds no
+    /// operation for it and the feed no entry, at this model call and at
+    /// later ones.
+    #[tokio::test]
+    async fn a_model_call_boundary_registers_no_end_a_completed_run_took() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, job_store, config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(job_store);
+        let taken = job_that_ended(&service, session_id.clone(), "taken-by-a-completed-run").await;
+        service
+            .record_end_taken_by_completed_run(&taken)
+            .await
+            .expect("the take is written to the job's record");
+        let untaken = job_that_ended(&service, session_id.clone(), "taken-by-no-run").await;
+        let lost = job_an_earlier_host_left_running(&service, session_id.clone(), 10, 10_000).await;
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let feed = registry.completion_feed_handle();
+        let dispatcher = session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+        let operation_of = |job_id: &meerkat_jobs::JobId| {
+            operation_id_for_job(&JobId::from_string(job_id.as_str()))
+        };
+        let registered = |job_id: &meerkat_jobs::JobId| {
+            OpsLifecycleRegistry::snapshot(registry.as_ref(), &operation_of(job_id))
+                .expect("the registry answers")
+                .is_some()
+        };
+        assert!(
+            !registered(&taken) && !registered(&untaken) && !registered(&lost),
+            "staging: the registry holds none of the session's jobs"
+        );
+
+        dispatcher.poll_external_updates().await;
+        dispatcher.poll_external_updates().await;
+
+        assert_eq!(
+            phase_of(&service, &lost).await,
+            JobPhase::WorkerLost,
+            "the model call finds the lost job"
+        );
+        let told: Vec<OperationId> = feed
+            .list_since(0)
+            .entries
+            .iter()
+            .map(|entry| entry.operation_id.clone())
+            .collect();
+        println!(
+            "OBS the feed after two model calls: {told:?}; taken {:?} registered {}; untaken {:?} registered {}; lost {:?} registered {}",
+            operation_of(&taken),
+            registered(&taken),
+            operation_of(&untaken),
+            registered(&untaken),
+            operation_of(&lost),
+            registered(&lost)
+        );
+        assert_eq!(
+            told.iter()
+                .filter(|operation| **operation == operation_of(&lost))
+                .count(),
+            1,
+            "the lost job's end is in the feed once: {told:?}"
+        );
+        assert_eq!(
+            told.iter()
+                .filter(|operation| **operation == operation_of(&untaken))
+                .count(),
+            1,
+            "the contrast: an end no run took is read into the registry and is in the feed once: {told:?}"
+        );
+        assert!(
+            !told.contains(&operation_of(&taken)),
+            "the pass a model call started put an end a completed run took into the feed again: {told:?}"
+        );
+        assert!(
+            !registered(&taken),
+            "the pass a model call started registered an end a completed run took"
+        );
+        assert_eq!(told.len(), 2, "nothing else is in the feed: {told:?}");
+    }
+
+    /// What the shell's ledger of job end delivery answers the agent's
+    /// boundary for the session's ends. A job an earlier host left running
+    /// is found lost at a model call: its record stands in the lost-worker
+    /// phase of its machine, and the ledger answers its end typed as that
+    /// end, under the job's id. A job that ran and ended is answered by its
+    /// id alone, and an operation of no job has no record. The typed answer
+    /// is the phase of the record's machine: no word of an end is read.
+    #[tokio::test]
+    async fn the_ledger_answers_a_lost_worker_end_typed_and_another_end_by_its_job_alone() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, job_store, config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(job_store);
+        let ended = job_that_ended(&service, session_id.clone(), "ran-and-ended").await;
+        let lost = job_an_earlier_host_left_running(&service, session_id.clone(), 10, 10_000).await;
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let dispatcher = session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+        dispatcher.poll_external_updates().await;
+        assert_eq!(
+            phase_of(&service, &lost).await,
+            JobPhase::WorkerLost,
+            "staging: the model call finds the lost job"
+        );
+        let ledger = OpsLifecycleRegistry::job_end_delivery_ledger(registry.as_ref())
+            .expect("the shell installed its ledger at the registry");
+        let operation_of = |job_id: &meerkat_jobs::JobId| {
+            operation_id_for_job(&JobId::from_string(job_id.as_str()))
+        };
+        let answers = ledger
+            .durable_jobs_behind(&[
+                operation_of(&lost),
+                operation_of(&ended),
+                OperationId::new(),
+            ])
+            .await;
+        assert_eq!(
+            answers,
+            vec![
+                DurableJobBehind::LostJob(lost.to_string()),
+                DurableJobBehind::Job(ended.to_string()),
+                DurableJobBehind::NoRecord,
+            ],
+            "the lost job's end is answered typed as the lost-worker end, the ended job by its id alone, the operation of no job by no record"
+        );
+    }
+
+    /// The ledger where two managers of one session bind one registry under
+    /// different realms, as on a host whose own job route (the host's
+    /// realm) binds the registry of a mob member's session (the mob's
+    /// realm). The session's job ran and ended under the session's realm,
+    /// and the route's manager is built after the session's tools, so its
+    /// ledger is installed later. The registry's ledger still finds the
+    /// session's record: the end is answered by the job's id, its host
+    /// event is claimed once, and the take of a completed run is written to
+    /// the job's record. A registration of the session built later then
+    /// registers no operation for the end and puts nothing of it into the
+    /// completion feed.
+    #[tokio::test]
+    async fn a_route_manager_of_another_realm_on_the_sessions_registry_leaves_the_sessions_ends_their_records()
+     {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        // The session's tools, under the fixture's realm.
+        let (runtime, job_store, config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(job_store.clone());
+        let ended = job_that_ended(
+            &service,
+            session_id.clone(),
+            "ended-under-the-session-realm",
+        )
+        .await;
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let _session_tools = session_dispatcher(
+            &temp,
+            &session_id,
+            registry.clone(),
+            runtime.clone(),
+            config.clone(),
+        );
+        // The host's own job route for the session: the host's realm, the
+        // same stores, the session's registry, built after the session's
+        // tools.
+        let route_runtime = DurableShellJobRuntime::new(
+            "host-realm",
+            session_id.clone(),
+            job_store.clone(),
+            Arc::new(FsBlobStore::new(temp.path().join("blobs"))),
+            Arc::new(NoopDeliveryProjector),
+        )
+        .expect("the route's durable shell runtime");
+        let _route = JobManager::new(config.clone())
+            .bind_canonical_async_ops(session_id.clone(), registry.clone())
+            .with_durable_job_runtime(route_runtime);
+
+        let ledger = OpsLifecycleRegistry::job_end_delivery_ledger(registry.as_ref())
+            .expect("the shell installed its ledgers at the registry");
+        let operation = operation_id_for_job(&JobId::from_string(ended.as_str()));
+        assert_eq!(
+            ledger
+                .durable_jobs_behind(std::slice::from_ref(&operation))
+                .await,
+            vec![DurableJobBehind::Job(ended.to_string())],
+            "the session's end is answered by its job's id with the route's ledger installed after the session's"
+        );
+        assert_eq!(
+            ledger
+                .claim_end_host_events(std::slice::from_ref(&operation))
+                .await,
+            vec![EndHostEventClaim::RecordedNow],
+            "the end's host event is claimed at the job's record"
+        );
+        assert_eq!(
+            ledger
+                .claim_end_host_events(std::slice::from_ref(&operation))
+                .await,
+            vec![EndHostEventClaim::RecordedBefore],
+            "a second claim finds the event recorded before"
+        );
+        ledger
+            .record_ends_taken(std::slice::from_ref(&operation))
+            .await;
+        let record = job_store
+            .get(&ended)
+            .await
+            .expect("read the job's record")
+            .expect("the store holds the job");
+        assert!(
+            record.machine_state.end_taken_by_completed_run,
+            "the take of a completed run was not written to the job's record"
+        );
+
+        // A registration of the session built later, with a job an earlier
+        // host left running so that its first model call starts the shell's
+        // recovery pass over all the session's jobs.
+        let lost = job_an_earlier_host_left_running(&service, session_id.clone(), 10, 10_000).await;
+        let later_registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let later_feed = later_registry.completion_feed_handle();
+        let later = session_dispatcher(&temp, &session_id, later_registry.clone(), runtime, config);
+        later.poll_external_updates().await;
+        later.poll_external_updates().await;
+        assert_eq!(
+            phase_of(&service, &lost).await,
+            JobPhase::WorkerLost,
+            "staging: the model call found the lost job and started the recovery pass"
+        );
+        let told: Vec<OperationId> = later_feed
+            .list_since(0)
+            .entries
+            .iter()
+            .map(|entry| entry.operation_id.clone())
+            .collect();
+        assert!(
+            !told.contains(&operation),
+            "the recovery pass put the taken end into the feed again: {told:?}"
+        );
+        assert!(
+            OpsLifecycleRegistry::snapshot(later_registry.as_ref(), &operation)
+                .expect("the registry answers")
+                .is_none(),
+            "the recovery pass registered an end a completed run took"
+        );
+    }
+
+    /// A run that starts before the job's lease has run out leaves the job
+    /// running and is told nothing; the first model call after the lease's
+    /// end, here of the same dispatcher, tells it.
+    #[tokio::test]
+    async fn a_model_call_before_the_lease_end_leaves_the_job_running_and_a_later_one_tells_it() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, job_store, config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(job_store);
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let feed = registry.completion_feed_handle();
+        let dispatcher = session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+        let claimed_at_ms = unix_time_ms();
+        let lease_expires_at_ms = claimed_at_ms + 2_000;
+        let job_id = job_an_earlier_host_left_running(
+            &service,
+            session_id,
+            claimed_at_ms,
+            lease_expires_at_ms,
+        )
+        .await;
+
+        dispatcher.poll_external_updates().await;
+        dispatcher.poll_external_updates().await;
+
+        assert!(
+            unix_time_ms() < lease_expires_at_ms,
+            "the row's two early model calls came before the lease's end"
+        );
+        assert_eq!(phase_of(&service, &job_id).await, JobPhase::Running);
+        assert!(
+            feed.list_since(0).entries.is_empty(),
+            "nothing is told while the lease holds"
+        );
+
+        // A runner that is alive after all renews the lease after the
+        // dispatcher remembered its end: the job is read again late and
+        // judged by the store, never marked on the remembered time.
+        let claimed = service.get(&job_id).await.expect("read").expect("job");
+        let renewed_until_ms = lease_expires_at_ms + 1_500;
+        service
+            .renew_lease(
+                &job_id,
+                AttemptWriteAuthority {
+                    attempt_id: claimed.current_attempt_id.clone().expect("attempt"),
+                    fence: claimed.current_fence,
+                },
+                unix_time_ms(),
+                renewed_until_ms,
+            )
+            .await
+            .expect("renew the lease");
+        tokio::time::sleep(Duration::from_millis(
+            lease_expires_at_ms
+                .saturating_sub(unix_time_ms())
+                .saturating_add(25),
+        ))
+        .await;
+        dispatcher.poll_external_updates().await;
+        assert!(
+            unix_time_ms() < renewed_until_ms,
+            "the row's model call after the remembered end came before the renewed one"
+        );
+        assert_eq!(phase_of(&service, &job_id).await, JobPhase::Running);
+        assert!(feed.list_since(0).entries.is_empty());
+
+        tokio::time::sleep(Duration::from_millis(
+            renewed_until_ms
+                .saturating_sub(unix_time_ms())
+                .saturating_add(25),
+        ))
+        .await;
+        dispatcher.poll_external_updates().await;
+
+        assert_eq!(phase_of(&service, &job_id).await, JobPhase::WorkerLost);
+        assert_eq!(feed.list_since(0).entries.len(), 1);
+    }
+
+    /// A store that cannot be read at a model call: the boundary returns
+    /// (the model call goes out), nothing is marked, and the next model
+    /// call finds the lost job.
+    #[tokio::test]
+    async fn a_model_call_whose_list_read_fails_marks_nothing_and_the_next_one_tells_the_job() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let store = Arc::new(PausingHeartbeatStore::open(temp.path().join("jobs.db")));
+        let (runtime, job_store, config) = durable_fixture_with_store_and_projector(
+            &temp,
+            session_id.clone(),
+            store.clone(),
+            Arc::new(NoopDeliveryProjector),
+        );
+        let service = DetachedJobService::new(job_store);
+        let job_id =
+            job_an_earlier_host_left_running(&service, session_id.clone(), 10, 10_000).await;
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let feed = registry.completion_feed_handle();
+        let dispatcher = session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+
+        store.fail_next_origin_list.store(true, Ordering::SeqCst);
+        dispatcher.poll_external_updates().await;
+
+        assert!(
+            !store.fail_next_origin_list.load(Ordering::SeqCst),
+            "the boundary made the read that failed"
+        );
+        assert_eq!(phase_of(&service, &job_id).await, JobPhase::Running);
+        assert!(feed.list_since(0).entries.is_empty());
+
+        dispatcher.poll_external_updates().await;
+
+        assert_eq!(phase_of(&service, &job_id).await, JobPhase::WorkerLost);
+        assert_eq!(feed.list_since(0).entries.len(), 1);
+    }
+
+    /// At a model call no recorded monitor is run again and none is ended:
+    /// whether the session may still start a monitor is not asked there. A
+    /// lost shell job beside the monitor is told all the same. The monitor
+    /// waits, as before, for the session's next shell job call, which asks
+    /// and then runs it again or ends it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_model_call_boundary_runs_no_recorded_monitor_again_and_ends_none() {
+        for (lost, may_start) in [(true, true), (false, true), (true, false), (false, false)] {
+            let temp = TempDir::new().expect("tempdir");
+            let session = SessionId::new();
+            let (runtime, store, config) = strict_durable_fixture(&temp, session.clone());
+            let service = DetachedJobService::new(store);
+            let monitor =
+                plant_replayable_monitor(&temp, &service, session.clone(), lost, true).await;
+            let mut shell_spec = test_job_spec(session.clone());
+            shell_spec.submission_key =
+                JobSubmissionKey::new("lost-shell-job-beside-the-monitor").expect("submission");
+            let shell_job = service.submit(shell_spec).await.expect("submit").job_id;
+            service
+                .claim_attempt(
+                    &shell_job,
+                    AttemptClaim::new(
+                        WorkerId::new("worker-of-an-earlier-host").expect("worker"),
+                        10,
+                        10_000,
+                        RunnerHandleRef::new("pid-of-an-earlier-host").expect("handle"),
+                    ),
+                )
+                .await
+                .expect("claim");
+            let attempts_before = service
+                .get(&monitor)
+                .await
+                .expect("read")
+                .expect("job")
+                .attempt_count;
+            // The session may start a monitor where its dispatcher enables
+            // the tool and its admission admits; otherwise it may not.
+            let tools = crate::builtin::BuiltinToolConfig {
+                policy: if may_start {
+                    crate::builtin::ToolPolicyLayer::new().enable_tool("monitor_start")
+                } else {
+                    crate::builtin::ToolPolicyLayer::new()
+                },
+                ..Default::default()
+            };
+            let dispatcher = session_dispatcher_with(
+                &temp,
+                &session,
+                Arc::new(RuntimeOpsLifecycleRegistry::new()),
+                runtime.with_monitor_rerun_admission(Arc::new(FixedMonitorAdmission(
+                    if may_start {
+                        MonitorRerunAnswer::Admitted
+                    } else {
+                        MonitorRerunAnswer::Refused
+                    },
+                ))),
+                config,
+                &tools,
+            );
+
+            dispatcher.poll_external_updates().await;
+            dispatcher.poll_external_updates().await;
+
+            let case = format!("lost {lost}, may start {may_start}");
+            assert_eq!(
+                phase_of(&service, &shell_job).await,
+                JobPhase::WorkerLost,
+                "{case}: the lost shell job is found"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let after = service.get(&monitor).await.expect("read").expect("job");
+            assert!(
+                after.terminal_result.is_none(),
+                "{case}: the monitor is not ended at a model call: {:?}",
+                after.terminal_result
+            );
+            assert_eq!(
+                after.attempt_count, attempts_before,
+                "{case}: the monitor is not claimed again at a model call"
+            );
+            assert!(
+                !temp.path().join("monitor-ran").exists(),
+                "{case}: the monitor's script did not run"
+            );
+
+            // The session's next shell job call asks and decides: this is
+            // the recovery every such call runs first.
+            dispatcher
+                .shell_job_manager()
+                .expect("the dispatcher's job manager")
+                .ensure_recovered()
+                .await
+                .expect("the shell job call's recovery");
+            let terminal = terminal_of(&service, &monitor, Duration::from_secs(15)).await;
+            if may_start {
+                assert!(
+                    matches!(terminal, Some(JobTerminalResult::Succeeded { .. })),
+                    "{case}: {terminal:?}"
+                );
+                assert!(temp.path().join("monitor-ran").exists(), "{case}");
+            } else {
+                assert!(is_not_permitted(terminal.as_ref()), "{case}: {terminal:?}");
+            }
+        }
+    }
+
+    /// What the boundary costs a session that has no running job and no end
+    /// to tell: one read of its own jobs at the first model call a
+    /// dispatcher serves, and no read at any later one. The session here
+    /// has one job, long ended, whose end a completed run took.
+    #[tokio::test]
+    async fn a_session_without_a_running_job_costs_one_list_read_and_then_none() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let store = Arc::new(PausingHeartbeatStore::open(temp.path().join("jobs.db")));
+        let (runtime, job_store, config) = durable_fixture_with_store_and_projector(
+            &temp,
+            session_id.clone(),
+            store.clone(),
+            Arc::new(NoopDeliveryProjector),
+        );
+        let service = DetachedJobService::new(job_store);
+        let ended =
+            job_an_earlier_host_left_running(&service, session_id.clone(), 10, 10_000).await;
+        let claimed = service.get(&ended).await.expect("read").expect("job");
+        service
+            .observe_lease_expired(
+                &ended,
+                AttemptWriteAuthority {
+                    attempt_id: claimed.current_attempt_id.clone().expect("attempt"),
+                    fence: claimed.current_fence,
+                },
+                20_000,
+            )
+            .await
+            .expect("observe lease loss");
+        service
+            .classify_worker_loss(&ended, 20_001)
+            .await
+            .expect("classify loss");
+        service
+            .record_end_taken_by_completed_run(&ended)
+            .await
+            .expect("a completed run took the end");
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let dispatcher = session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+        let reads_before = store.origin_list_reads.load(Ordering::SeqCst);
+
+        dispatcher.poll_external_updates().await;
+        assert_eq!(
+            store.origin_list_reads.load(Ordering::SeqCst) - reads_before,
+            1,
+            "the first model call reads the session's jobs once"
+        );
+        for _ in 0..3 {
+            dispatcher.poll_external_updates().await;
+        }
+        assert_eq!(
+            store.origin_list_reads.load(Ordering::SeqCst) - reads_before,
+            1,
+            "later model calls read nothing"
+        );
+        assert!(
+            registry
+                .completion_feed_handle()
+                .list_since(0)
+                .entries
+                .is_empty(),
+            "an end a completed run took is not told by the boundary"
+        );
+    }
+
+    /// An ended job whose end no completed run took, in a registry that
+    /// holds no operation for it: the session's present registration was
+    /// not given that end (the job ended while the session was not loaded,
+    /// or its worker belongs to an earlier registration). The first model
+    /// call a dispatcher serves runs the pass, which puts the record's end
+    /// on the feed once; no later model call reads again or tells it again.
+    #[tokio::test]
+    async fn the_first_model_call_tells_an_ended_job_no_completed_run_took() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let store = Arc::new(PausingHeartbeatStore::open(temp.path().join("jobs.db")));
+        let (runtime, job_store, config) = durable_fixture_with_store_and_projector(
+            &temp,
+            session_id.clone(),
+            store.clone(),
+            Arc::new(NoopDeliveryProjector),
+        );
+        let service = DetachedJobService::new(job_store);
+        let ended =
+            job_an_earlier_host_left_running(&service, session_id.clone(), 10, 10_000).await;
+        let claimed = service.get(&ended).await.expect("read").expect("job");
+        service
+            .observe_lease_expired(
+                &ended,
+                AttemptWriteAuthority {
+                    attempt_id: claimed.current_attempt_id.clone().expect("attempt"),
+                    fence: claimed.current_fence,
+                },
+                20_000,
+            )
+            .await
+            .expect("observe lease loss");
+        service
+            .classify_worker_loss(&ended, 20_001)
+            .await
+            .expect("classify loss");
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let dispatcher = session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+        let reads_before = store.origin_list_reads.load(Ordering::SeqCst);
+
+        dispatcher.poll_external_updates().await;
+        let told = registry.completion_feed_handle().list_since(0).entries;
+        assert_eq!(
+            told.len(),
+            1,
+            "the first model call puts the ended job's end on the feed: {told:?}"
+        );
+        let reads_after_first = store.origin_list_reads.load(Ordering::SeqCst);
+        // What that one call costs: the read that finds the end owed, the
+        // reads of the pass it then runs, and the read that says when the
+        // next boundary reads. It is paid once.
+        assert_eq!(
+            reads_after_first - reads_before,
+            6,
+            "the first model call that tells an end reads the session's jobs six times"
+        );
+        for _ in 0..3 {
+            dispatcher.poll_external_updates().await;
+        }
+        assert_eq!(
+            store.origin_list_reads.load(Ordering::SeqCst),
+            reads_after_first,
+            "later model calls read nothing"
+        );
+        assert_eq!(
+            registry
+                .completion_feed_handle()
+                .list_since(0)
+                .entries
+                .len(),
+            1,
+            "the end is told once"
+        );
+    }
+
+    /// A second job of the session, left running by an earlier registration
+    /// under its own submission key.
+    async fn second_job_left_running(
+        service: &DetachedJobService,
+        session_id: SessionId,
+        claimed_at_ms: u64,
+        lease_expires_at_ms: u64,
+    ) -> meerkat_jobs::JobId {
+        let mut spec = test_job_spec(session_id);
+        spec.submission_key =
+            JobSubmissionKey::new("job-running-under-a-standing-lease").expect("submission");
+        let job_id = service.submit(spec).await.expect("submit").job_id;
+        service
+            .claim_attempt(
+                &job_id,
+                AttemptClaim::new(
+                    WorkerId::new("worker-of-an-earlier-registration").expect("worker"),
+                    claimed_at_ms,
+                    lease_expires_at_ms,
+                    RunnerHandleRef::new("pid-of-an-earlier-registration").expect("handle"),
+                ),
+            )
+            .await
+            .expect("claim");
+        job_id
+    }
+
+    /// Ends `job` in its record: the loss of its worker, observed at `now`.
+    async fn end_by_worker_loss(service: &DetachedJobService, job: &meerkat_jobs::JobId, now: u64) {
+        let claimed = service.get(job).await.expect("read").expect("job");
+        service
+            .observe_lease_expired(
+                job,
+                AttemptWriteAuthority {
+                    attempt_id: claimed.current_attempt_id.clone().expect("attempt"),
+                    fence: claimed.current_fence,
+                },
+                now,
+            )
+            .await
+            .expect("observe lease loss");
+        service
+            .classify_worker_loss(job, now + 1)
+            .await
+            .expect("classify loss");
+    }
+
+    /// A read marked owed while a model call's boundary is reading stands.
+    /// The boundary lists the session's jobs and finds one running under a
+    /// lease that stands. Before it writes down when the next boundary
+    /// reads, the job ends and the read is marked owed, as the job's worker
+    /// asks of the session's present manager when its own registration
+    /// refused the end. The boundary's answer comes from the list it read
+    /// before that mark and is not written over it: the next model call
+    /// reads again and tells the end.
+    #[tokio::test]
+    async fn a_read_marked_owed_while_a_boundary_reads_stands_for_the_next_boundary() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let store = Arc::new(PausingHeartbeatStore::open(temp.path().join("jobs.db")));
+        let (runtime, job_store, config) = durable_fixture_with_store_and_projector(
+            &temp,
+            session_id.clone(),
+            store.clone(),
+            Arc::new(NoopDeliveryProjector),
+        );
+        let service = DetachedJobService::new(job_store);
+        let now = unix_time_ms();
+        let running =
+            job_an_earlier_host_left_running(&service, session_id.clone(), now, now + 600_000)
+                .await;
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let feed = registry.completion_feed_handle();
+        let dispatcher = session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+        let manager = dispatcher
+            .shell_job_manager()
+            .expect("the dispatcher's job manager");
+
+        store.pause_after_origin_list(1);
+        tokio::join!(dispatcher.poll_external_updates(), async {
+            store.origin_list_paused.notified().await;
+            end_by_worker_loss(&service, &running, now + 600_001).await;
+            manager.owe_boundary_recovery();
+            store.origin_list_release.notify_one();
+        });
+        assert!(
+            feed.list_since(0).entries.is_empty(),
+            "the boundary that listed the job as running tells nothing"
+        );
+
+        dispatcher.poll_external_updates().await;
+        assert_eq!(
+            feed.list_since(0).entries.len(),
+            1,
+            "the next model call reads again and tells the end"
+        );
+    }
+
+    /// An end that arrives while a boundary's recovery pass runs is read at
+    /// the next boundary. The session has one ended job no completed run
+    /// took and one job running under a lease that stands. The first model
+    /// call runs the pass for the ended one; after the pass has read the
+    /// list its last loop works through, the running job ends. The pass
+    /// tells the first job only. The boundary's own last list holds the
+    /// second job as ended with its end not applied here, so the next
+    /// model call reads again and tells it, whether or not anything marked
+    /// the read owed meanwhile.
+    #[tokio::test]
+    async fn an_end_that_arrives_while_a_boundary_pass_runs_is_read_at_the_next_boundary() {
+        for marked in [true, false] {
+            let case = format!("the read marked owed meanwhile: {marked}");
+            let temp = TempDir::new().expect("tempdir");
+            let session_id = SessionId::new();
+            let store = Arc::new(PausingHeartbeatStore::open(temp.path().join("jobs.db")));
+            let (runtime, job_store, config) = durable_fixture_with_store_and_projector(
+                &temp,
+                session_id.clone(),
+                store.clone(),
+                Arc::new(NoopDeliveryProjector),
+            );
+            let service = DetachedJobService::new(job_store);
+            let ended =
+                job_an_earlier_host_left_running(&service, session_id.clone(), 10, 10_000).await;
+            end_by_worker_loss(&service, &ended, 20_000).await;
+            let now = unix_time_ms();
+            let running =
+                second_job_left_running(&service, session_id.clone(), now, now + 600_000).await;
+            let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+            let feed = registry.completion_feed_handle();
+            let dispatcher =
+                session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+            let manager = dispatcher
+                .shell_job_manager()
+                .expect("the dispatcher's job manager");
+
+            // The boundary's fifth listing is the one the pass's last loop
+            // works through: the boundary's own read, then the pass's four.
+            store.pause_after_origin_list(5);
+            tokio::join!(dispatcher.poll_external_updates(), async {
+                store.origin_list_paused.notified().await;
+                end_by_worker_loss(&service, &running, now + 600_001).await;
+                if marked {
+                    manager.owe_boundary_recovery();
+                }
+                store.origin_list_release.notify_one();
+            });
+            assert_eq!(
+                feed.list_since(0).entries.len(),
+                1,
+                "{case}: the pass tells the job that had ended and not the one that ended \
+                 after its last list"
+            );
+
+            dispatcher.poll_external_updates().await;
+            assert_eq!(
+                feed.list_since(0).entries.len(),
+                2,
+                "{case}: the next model call reads again and tells the second end"
+            );
+        }
+    }
+
+    /// A job the pass was given owes no further read, whatever its registry
+    /// keeps of it afterwards. The session has two ended jobs no completed
+    /// run took, and its registry keeps one ended operation. The first
+    /// model call's pass registers both operations and applies both ends;
+    /// the registry drops the first operation as the second ends. Both jobs
+    /// had ended before the boundary began and the pass had both: later
+    /// model calls read nothing, so nothing is registered and told a second
+    /// time. (The read a boundary owes for its last list is for a job that
+    /// ended while the pass ran, the row above.)
+    #[tokio::test]
+    async fn a_job_the_pass_was_given_owes_no_further_read_when_its_operation_is_dropped() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let store = Arc::new(PausingHeartbeatStore::open(temp.path().join("jobs.db")));
+        let (runtime, job_store, config) = durable_fixture_with_store_and_projector(
+            &temp,
+            session_id.clone(),
+            store.clone(),
+            Arc::new(NoopDeliveryProjector),
+        );
+        let service = DetachedJobService::new(job_store);
+        let first =
+            job_an_earlier_host_left_running(&service, session_id.clone(), 10, 10_000).await;
+        end_by_worker_loss(&service, &first, 20_000).await;
+        let second = second_job_left_running(&service, session_id.clone(), 10, 10_000).await;
+        end_by_worker_loss(&service, &second, 20_000).await;
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::with_config(
+            meerkat_runtime::OpsLifecycleConfig {
+                max_completed: 1,
+                max_concurrent: None,
+            },
+        ));
+        let dispatcher = session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+
+        dispatcher.poll_external_updates().await;
+        let manager = dispatcher
+            .shell_job_manager()
+            .expect("the dispatcher's job manager");
+        let kept = [&first, &second]
+            .into_iter()
+            .filter(|job| {
+                manager
+                    .ops_registry
+                    .snapshot(&operation_id_for_job(&JobId::from_string(job.as_str())))
+                    .is_ok_and(|operation| operation.is_some())
+            })
+            .count();
+        assert_eq!(
+            kept, 1,
+            "the registry kept one of the two ended operations and dropped the other"
+        );
+        let reads_after_first = store.origin_list_reads.load(Ordering::SeqCst);
+
+        for _ in 0..3 {
+            dispatcher.poll_external_updates().await;
+        }
+        assert_eq!(
+            store.origin_list_reads.load(Ordering::SeqCst),
+            reads_after_first,
+            "later model calls read nothing: the pass was given both jobs"
+        );
+    }
+
+    /// A dispatcher is polled before any agent can be told: an agent's build
+    /// polls it while it waits for its MCP servers. Such a poll reads nothing
+    /// and leaves the lost job as it is; an end found there would be on the
+    /// completion feed with no model call to carry it. The recovery is owed
+    /// from the moment the dispatcher hands its job manager out as an
+    /// agent's completion enrichment, which a build does when it wires the
+    /// agent's completion feed: the next poll, a model call's, tells the job.
+    #[tokio::test]
+    async fn a_poll_before_an_agent_takes_the_completion_feed_reads_nothing_and_a_later_one_tells_the_job()
+     {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let store = Arc::new(PausingHeartbeatStore::open(temp.path().join("jobs.db")));
+        let (runtime, job_store, config) = durable_fixture_with_store_and_projector(
+            &temp,
+            session_id.clone(),
+            store.clone(),
+            Arc::new(NoopDeliveryProjector),
+        );
+        let service = DetachedJobService::new(job_store);
+        let job_id =
+            job_an_earlier_host_left_running(&service, session_id.clone(), 10, 10_000).await;
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let dispatcher = dispatcher_no_agent_took_yet(
+            &temp,
+            &session_id,
+            registry.clone(),
+            runtime,
+            config,
+            &crate::builtin::BuiltinToolConfig::default(),
+        );
+        let reads_before = store.origin_list_reads.load(Ordering::SeqCst);
+
+        // The build's polls.
+        dispatcher.poll_external_updates().await;
+        dispatcher.poll_external_updates().await;
+        assert_eq!(
+            store.origin_list_reads.load(Ordering::SeqCst) - reads_before,
+            0,
+            "a poll before an agent takes the completion feed reads nothing"
+        );
+        assert_eq!(phase_of(&service, &job_id).await, JobPhase::Running);
+        assert!(
+            registry
+                .completion_feed_handle()
+                .list_since(0)
+                .entries
+                .is_empty()
+        );
+
+        // The build wires the agent's completion feed; the agent's first
+        // model call polls.
+        let _ = dispatcher.completion_enrichment();
+        dispatcher.poll_external_updates().await;
+        assert_eq!(phase_of(&service, &job_id).await, JobPhase::WorkerLost);
+        assert_eq!(
+            registry
+                .completion_feed_handle()
+                .list_since(0)
+                .entries
+                .len(),
+            1,
+            "the model call tells the job"
+        );
+    }
+
+    /// A read that found no job running does not stand for a job the same
+    /// manager starts afterwards. Here the session's first model call finds
+    /// none; then its manager starts a background job, and that job's worker
+    /// is lost while the process lives: its runner's task ends without
+    /// settling the job, so its lease is renewed no more and runs out. The
+    /// first model call after the lease end finds the job and tells it,
+    /// once; one before it leaves the job running.
+    ///
+    /// The row takes a minute: the shortest lease a started job holds is its
+    /// one-second timeout plus the minute's margin, the store refuses to
+    /// move a lease back, and the recovery reads the real clock.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_job_started_after_a_boundary_found_none_running_is_told_when_its_worker_is_lost() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, job_store, config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(job_store.clone());
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let dispatcher = session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+
+        // The first model call: the session has no job.
+        dispatcher.poll_external_updates().await;
+
+        let manager = dispatcher
+            .shell_job_manager()
+            .expect("the dispatcher's job manager");
+        let started = manager
+            .spawn_job_for_call("sleep 90", None, 1, "call-after-the-first-boundary")
+            .await
+            .expect("start a background job");
+        let job_id = meerkat_jobs::JobId::new(started.to_string()).expect("domain job id");
+
+        // The worker is lost while the process lives: its task ends, and
+        // with it the renewals of the job's lease.
+        let attempt = manager
+            .active_attempts
+            .lock()
+            .await
+            .remove(&started)
+            .expect("the manager runs the attempt");
+        attempt._task.abort();
+        let _ = attempt._task.await;
+        let lease_expires_at_ms = job_store
+            .get(&job_id)
+            .await
+            .expect("read")
+            .expect("job")
+            .machine_state
+            .lease_expires_at_ms
+            .expect("the started job holds a lease");
+
+        // A model call while the lease stands leaves the job running.
+        dispatcher.poll_external_updates().await;
+        assert_eq!(phase_of(&service, &job_id).await, JobPhase::Running);
+
+        tokio::time::sleep(Duration::from_millis(
+            lease_expires_at_ms
+                .saturating_sub(unix_time_ms())
+                .saturating_add(50),
+        ))
+        .await;
+        dispatcher.poll_external_updates().await;
+        assert_eq!(
+            phase_of(&service, &job_id).await,
+            JobPhase::WorkerLost,
+            "the first model call after the lease end finds the job this manager started"
+        );
+        let operation_id = operation_id_for_job(&started);
+        let told = |registry: &RuntimeOpsLifecycleRegistry| {
+            registry
+                .completion_feed_handle()
+                .list_since(0)
+                .entries
+                .iter()
+                .filter(|entry| entry.operation_id == operation_id)
+                .count()
+        };
+        assert_eq!(told(&registry), 1, "the lost job is told");
+        dispatcher.poll_external_updates().await;
+        dispatcher.poll_external_updates().await;
+        assert_eq!(told(&registry), 1, "and told once");
+    }
+
+    /// Where the job-end wake meets the model call's recovery. A job the
+    /// session's own tool call started holds the starter fact: an end that
+    /// its own attempt observes gives the idle agent a turn of its own. Here
+    /// the job's worker is lost while the process lives, and the first model
+    /// call after the lease end finds it. The recovery states the end as one
+    /// the attempt did not observe, which withdraws the fact before the end
+    /// is applied: the end is told once on the completion feed, for the
+    /// notice of that model call, and it is owed no turn of its own.
+    ///
+    /// The row takes a minute, for the reason of the row above.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lost_job_the_agent_started_is_told_by_the_model_call_and_owes_no_turn_of_its_own() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, job_store, config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(job_store.clone());
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let dispatcher = session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+        dispatcher.poll_external_updates().await;
+
+        let manager = dispatcher
+            .shell_job_manager()
+            .expect("the dispatcher's job manager");
+        let started = manager
+            .spawn_job_for_call_in_run_entering(
+                "sleep 90",
+                None,
+                1,
+                "the-agents-own-call",
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("the session tool's own start");
+        let job_id = meerkat_jobs::JobId::new(started.to_string()).expect("domain job id");
+        let operation_id = operation_id_for_job(&started);
+        assert!(
+            registry
+                .starter_job_outstanding()
+                .expect("the registry answers"),
+            "staging: the agent's own start holds the starter fact, and its end is owed a turn"
+        );
+
+        // The worker is lost while the process lives.
+        let attempt = manager
+            .active_attempts
+            .lock()
+            .await
+            .remove(&started)
+            .expect("the manager runs the attempt");
+        attempt._task.abort();
+        let _ = attempt._task.await;
+        let lease_expires_at_ms = job_store
+            .get(&job_id)
+            .await
+            .expect("read")
+            .expect("job")
+            .machine_state
+            .lease_expires_at_ms
+            .expect("the started job holds a lease");
+        tokio::time::sleep(Duration::from_millis(
+            lease_expires_at_ms
+                .saturating_sub(unix_time_ms())
+                .saturating_add(50),
+        ))
+        .await;
+
+        dispatcher.poll_external_updates().await;
+        assert_eq!(
+            phase_of(&service, &job_id).await,
+            JobPhase::WorkerLost,
+            "the first model call after the lease end finds the job the agent started"
+        );
+        let told = registry
+            .completion_feed_handle()
+            .list_since(0)
+            .entries
+            .iter()
+            .filter(|entry| entry.operation_id == operation_id)
+            .count();
+        assert_eq!(told, 1, "the lost job is told once on the completion feed");
+        assert_eq!(
+            registry
+                .classify_operation_starter_continuation(&operation_id)
+                .expect("classify"),
+            None,
+            "an end the attempt did not observe continues no starter"
+        );
+        assert!(
+            !registry
+                .starter_job_outstanding()
+                .expect("the registry answers"),
+            "the lost job is owed no turn of its own: its fact was withdrawn before the end"
+        );
+    }
+
     #[tokio::test]
     async fn recovery_terminalizes_persisted_cancel_before_checkpoint_resume() {
         let temp = TempDir::new().expect("tempdir");
@@ -4863,6 +9324,95 @@ mod durable_tests {
             .expect("read stored job")
             .expect("stored job");
         assert_eq!(stored.machine_state.retry_due_at_ms, Some(retry_due_at_ms));
+    }
+
+    /// A cancel request stands until the job ends. A monitor that waits for
+    /// a retry, already due, with its cancel request set is ended cancelled
+    /// by the recovery and is not started again. A retry is refused to a
+    /// job whose cancel was requested, so only a record written before that
+    /// refusal existed has this form: it is written here through the store.
+    #[tokio::test]
+    async fn recovery_ends_a_due_retry_whose_cancel_request_stands_without_starting_it() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, job_store, config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(job_store.clone());
+        let receipt = service
+            .submit(
+                test_monitor_job_spec(&runtime, session_id, "due-retry-with-standing-cancel").await,
+            )
+            .await
+            .expect("submit");
+        let first = service
+            .claim_attempt(
+                &receipt.job_id,
+                AttemptClaim::new(
+                    WorkerId::new("worker-before-cancelled-retry").expect("worker"),
+                    1,
+                    2,
+                    RunnerHandleRef::new("monitor-before-cancelled-retry").expect("handle"),
+                ),
+            )
+            .await
+            .expect("claim");
+        service
+            .record_checkpoint(
+                &receipt.job_id,
+                (&first).into(),
+                meerkat_jobs::CheckpointRef::new("checkpoint:v1").expect("checkpoint"),
+                2,
+            )
+            .await
+            .expect("checkpoint");
+        service
+            .observe_lease_expired(&receipt.job_id, (&first).into(), 3)
+            .await
+            .expect("observe loss");
+        service
+            .schedule_retry(&receipt.job_id, 4)
+            .await
+            .expect("schedule a retry that is due");
+        let mut stored = job_store
+            .get(&receipt.job_id)
+            .await
+            .expect("read stored job")
+            .expect("stored job");
+        stored.machine_state.cancel_requested = true;
+        let revision = stored.revision;
+        job_store
+            .compare_and_swap(revision, stored)
+            .await
+            .expect("write the record with its cancel request set");
+        let waiting = service
+            .get(&receipt.job_id)
+            .await
+            .expect("read")
+            .expect("job");
+        assert_eq!(waiting.phase, JobPhase::RetryScheduled);
+        assert!(waiting.cancel_requested);
+
+        let manager = JobManager::new(config).with_durable_job_runtime(runtime);
+        manager
+            .ensure_recovered()
+            .await
+            .expect("the standing cancel request ends the job");
+
+        let recovered = service
+            .get(&receipt.job_id)
+            .await
+            .expect("read")
+            .expect("job");
+        assert_eq!(
+            (
+                recovered.phase,
+                recovered.terminal_result.clone(),
+                recovered.attempt_count
+            ),
+            (JobPhase::Cancelled, Some(JobTerminalResult::Cancelled), 1),
+            "a job that waits for a retry with its cancel request standing is ended \
+             cancelled, on the attempt it had"
+        );
+        assert_eq!(recovered.current_fence, first.fence);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -5059,7 +9609,7 @@ mod durable_tests {
         let command = format!("sleep 60; : {marker}");
 
         let job_id = owner
-            .spawn_job_for_call_in_run(&command, None, 60, call_id, Some(&run_id))
+            .spawn_job_for_call_in_run(&command, None, 60, call_id, Some(&run_id), None)
             .await
             .expect("the run starts the job");
         #[cfg(target_os = "linux")]
@@ -5087,7 +9637,7 @@ mod durable_tests {
             .bind_process_custody(reopened)
             .expect("bind custody");
         let redispatched = resumed
-            .spawn_job_for_call_in_run(&command, None, 60, call_id, Some(&run_id))
+            .spawn_job_for_call_in_run(&command, None, 60, call_id, Some(&run_id), None)
             .await
             .expect("the re-dispatch joins the job");
 
@@ -5193,7 +9743,9 @@ mod durable_tests {
                 5,
                 "refused-shell",
                 None,
+                None,
                 Some(refuse),
+                None,
             )
             .await
             .expect_err("refused shell entry");
@@ -5238,7 +9790,9 @@ mod durable_tests {
                 5,
                 "allowed-shell",
                 None,
+                None,
                 Some(allow),
+                None,
             )
             .await
             .expect("allowed entry publishes the job");
@@ -5338,6 +9892,382 @@ mod durable_tests {
         assert!(
             snapshot.cancel_requested || snapshot.terminal_result.is_some(),
             "the allowed entry requested the cancel"
+        );
+    }
+
+    /// Only the session tool's own fresh start of a background shell job
+    /// declares the job as its operation's starter job, the fact from which
+    /// the registry lets the job's end give its agent a turn; and only an end
+    /// the job's own attempt observed keeps it. The host's start and the
+    /// session tool's own monitor declare none. A recovery pass that finds
+    /// the worker of the agent's own job lost, in the registration that
+    /// started it, withdraws the fact before it applies the failure; so does
+    /// a pass that cancels a lost worker's job, and a cancel entry that ends
+    /// a job no attempt was running. A pass that applies a job's own
+    /// successful settlement before the attempt's projection keeps the fact.
+    /// The registration a second manager's recovery pass makes for the same
+    /// ended job on another registry declares none.
+    #[tokio::test]
+    async fn only_the_session_tools_own_background_start_declares_the_starter_job() {
+        use meerkat_core::ops_lifecycle::{OperationStarterJob, OperationStatus};
+
+        async fn ended(
+            registry: &RuntimeOpsLifecycleRegistry,
+            job_id: &JobId,
+        ) -> OperationLifecycleSnapshot {
+            let operation_id = operation_id_for_job(job_id);
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    if let Some(snapshot) = registry.snapshot(&operation_id).expect("snapshot")
+                        && snapshot.terminal
+                    {
+                        return snapshot;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the job's operation ends")
+        }
+        let starter = |registry: &RuntimeOpsLifecycleRegistry, job_id: &JobId| {
+            registry
+                .classify_operation_starter_continuation(&operation_id_for_job(job_id))
+                .expect("classify")
+        };
+        // A background shell job of this session as the job store records
+        // one, under its own submission key.
+        let shell_job = |session_id: &SessionId, key: &str| {
+            JobSpec::new(
+                "test-realm",
+                session_id.clone(),
+                ExecutionIntentId::from_string(format!("intent:{key}")).expect("intent"),
+                InteractionLineageId::from_string(format!("lineage:{key}")).expect("lineage"),
+                ToolIdentity::new("shell", "v1").expect("tool"),
+                RunnerIdentity::new("meerkat.shell", "v1").expect("runner"),
+                RestartClass::NonResumable,
+                CanonicalArgumentsHash::new("sha256:test").expect("hash"),
+                JobSubmissionKey::new(key).expect("submission"),
+            )
+            .with_runner_specification_ref(
+                RunnerSpecificationRef::new("sha256:runner").expect("runner ref"),
+            )
+        };
+
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, job_store, config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(job_store);
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let manager = JobManager::new(config.clone())
+            .bind_canonical_async_ops(session_id.clone(), registry.clone())
+            .with_durable_job_runtime(runtime.clone());
+
+        // The session tool's own start, ended by its live attempt.
+        let own = manager
+            .spawn_job_for_call_in_run_entering(
+                "printf own",
+                None,
+                5,
+                "own-call",
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("the session tool's own start");
+        let own_end = ended(&registry, &own).await;
+        assert_eq!(own_end.status, OperationStatus::Completed);
+        assert_eq!(
+            own_end.operation_source,
+            Some(meerkat_core::ops_lifecycle::OperationSource::detached_job(
+                "test-realm",
+                own.to_string(),
+            )),
+            "the operation's source names the job of the durable store and nothing of its starter"
+        );
+        assert_eq!(
+            starter(&registry, &own),
+            Some(OperationStarterJob {
+                job_id: own.to_string(),
+            })
+        );
+
+        // The host's start of a background job on the same registry.
+        let hosts = manager
+            .spawn_job_for_call("printf host", None, 5, "host-call")
+            .await
+            .expect("the host's start");
+        let hosts_end = ended(&registry, &hosts).await;
+        assert_eq!(hosts_end.status, OperationStatus::Completed);
+        assert_eq!(starter(&registry, &hosts), None);
+
+        // The session tool's own monitor: its declared delivery governs it.
+        let monitor = manager
+            .spawn_monitor_for_call_in_run_entering(
+                "printf '%s\\n' '{\"type\":\"complete\"}'",
+                None,
+                5,
+                "monitor-call",
+                None,
+                MonitorStartOptions::default(),
+                None,
+            )
+            .await
+            .expect("the session tool's own monitor");
+        ended(&registry, &monitor).await;
+        assert_eq!(starter(&registry, &monitor), None);
+
+        // The agent's own job whose worker is lost while the registration
+        // that started it lives: the job as the store holds it after a claim
+        // whose lease ran out, its operation held with the starter fact as
+        // the agent's start left it. The pass withdraws, then fails it.
+        let lost = service
+            .submit(shell_job(&session_id, "lost-worker"))
+            .await
+            .expect("submit");
+        service
+            .claim_attempt(
+                &lost.job_id,
+                AttemptClaim::new(
+                    WorkerId::new("worker-before-loss").expect("worker"),
+                    10,
+                    10_000,
+                    RunnerHandleRef::new("pid-before-loss").expect("handle"),
+                ),
+            )
+            .await
+            .expect("claim");
+        let lost_id = JobId::from_string(lost.job_id.as_str());
+        let lost_operation = manager.register_operation(&lost_id).expect("register");
+        registry
+            .declare_operation_starter_job(&lost_operation, lost_id.as_ref())
+            .expect("declare");
+        manager.ensure_recovered().await.expect("recovery pass");
+        assert_eq!(
+            service
+                .get(&lost.job_id)
+                .await
+                .expect("read")
+                .expect("job")
+                .phase,
+            JobPhase::WorkerLost
+        );
+        let lost_end = ended(&registry, &lost_id).await;
+        assert_eq!(lost_end.status, OperationStatus::Failed);
+        assert_eq!(
+            starter(&registry, &lost_id),
+            None,
+            "a lost worker in the registration that started the job continues nothing"
+        );
+
+        // The agent's own job that no attempt is running (still queued),
+        // ended by the cancel entry itself: withdrawn, then cancelled.
+        let queued = service
+            .submit(shell_job(&session_id, "queued-then-cancelled"))
+            .await
+            .expect("submit");
+        let queued_id = JobId::from_string(queued.job_id.as_str());
+        let queued_operation = manager.register_operation(&queued_id).expect("register");
+        registry
+            .declare_operation_starter_job(&queued_operation, queued_id.as_ref())
+            .expect("declare");
+        manager
+            .cancel_job_entering(&queued_id, None)
+            .await
+            .expect("the cancel entry ends the queued job");
+        let queued_end = ended(&registry, &queued_id).await;
+        assert_eq!(queued_end.status, OperationStatus::Cancelled);
+        assert_eq!(
+            starter(&registry, &queued_id),
+            None,
+            "an end applied by the cancel entry continues nothing"
+        );
+
+        // The agent's own job whose worker is lost after a cancel was
+        // requested: the pass cancels it in the store and applies that
+        // cancellation. No attempt observed it: withdrawn, then cancelled.
+        let lost_cancelled = service
+            .submit(shell_job(&session_id, "lost-worker-cancel-requested"))
+            .await
+            .expect("submit");
+        service
+            .claim_attempt(
+                &lost_cancelled.job_id,
+                AttemptClaim::new(
+                    WorkerId::new("worker-before-loss-2").expect("worker"),
+                    10,
+                    10_000,
+                    RunnerHandleRef::new("pid-before-loss-2").expect("handle"),
+                ),
+            )
+            .await
+            .expect("claim");
+        let lost_cancelled_id = JobId::from_string(lost_cancelled.job_id.as_str());
+        let lost_cancelled_operation = manager
+            .register_operation(&lost_cancelled_id)
+            .expect("register");
+        registry
+            .declare_operation_starter_job(&lost_cancelled_operation, lost_cancelled_id.as_ref())
+            .expect("declare");
+        service
+            .request_cancel(&lost_cancelled.job_id)
+            .await
+            .expect("request the cancel");
+        manager.ensure_recovered().await.expect("recovery pass");
+        let lost_cancelled_end = ended(&registry, &lost_cancelled_id).await;
+        assert_eq!(lost_cancelled_end.status, OperationStatus::Cancelled);
+        assert_eq!(
+            starter(&registry, &lost_cancelled_id),
+            None,
+            "a cancellation no attempt observed continues nothing"
+        );
+
+        // The window between a live attempt's durable settlement and its own
+        // projection: the agent's own job is durably succeeded, as its
+        // attempt settled it, while its operation, held with the starter
+        // fact, has not been ended yet. A recovery pass that runs in that
+        // window applies the attempt's own end: only the attempt that holds
+        // the job's fence can settle it as succeeded, so the fact stays and
+        // the agent keeps its turn, whichever of the two applies the end.
+        let raced = service
+            .submit(shell_job(&session_id, "settled-not-yet-projected"))
+            .await
+            .expect("submit");
+        let claimed_at_ms = unix_time_ms();
+        let claim = service
+            .claim_attempt(
+                &raced.job_id,
+                AttemptClaim::new(
+                    WorkerId::new("live-attempt").expect("worker"),
+                    claimed_at_ms,
+                    claimed_at_ms + 60_000,
+                    RunnerHandleRef::new("pid-live-attempt").expect("handle"),
+                ),
+            )
+            .await
+            .expect("claim");
+        let raced_id = JobId::from_string(raced.job_id.as_str());
+        let raced_operation = manager.register_operation(&raced_id).expect("register");
+        registry
+            .declare_operation_starter_job(&raced_operation, raced_id.as_ref())
+            .expect("declare");
+        service
+            .complete_attempt(
+                &raced.job_id,
+                AttemptWriteAuthority::from(&claim),
+                unix_time_ms(),
+                None,
+            )
+            .await
+            .expect("the live attempt settles the job durably");
+        manager.ensure_recovered().await.expect("recovery pass");
+        let raced_end = ended(&registry, &raced_id).await;
+        assert_eq!(raced_end.status, OperationStatus::Completed);
+        assert_eq!(
+            starter(&registry, &raced_id),
+            Some(OperationStarterJob {
+                job_id: raced_id.to_string(),
+            }),
+            "a pass that applied the attempt's own settlement first keeps the agent's turn"
+        );
+
+        // A replaced registration: another registry, another manager on the
+        // same durable jobs. Its recovery pass registers what it finds ended
+        // and declares nothing.
+        let replaced_registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let replaced = JobManager::new(config)
+            .bind_canonical_async_ops(session_id, replaced_registry.clone())
+            .with_durable_job_runtime(runtime);
+        replaced.ensure_recovered().await.expect("recovery pass");
+        let own_again = ended(&replaced_registry, &own).await;
+        assert_eq!(own_again.status, OperationStatus::Completed);
+        assert_eq!(
+            starter(&replaced_registry, &own),
+            None,
+            "the recovery pass registered the agent's own ended job without the starter fact"
+        );
+        assert_eq!(starter(&replaced_registry, &lost_id), None);
+    }
+
+    /// The shell tool chooses the start by the call it is given. A call with
+    /// a provider call id is the session tool's own start and declares the
+    /// starter job; a direct call without one takes the host's route under a
+    /// key of its own and declares none. Both run the text given on `stdin`.
+    #[tokio::test]
+    async fn a_direct_shell_call_without_a_call_id_runs_its_text_as_the_hosts_start() {
+        use meerkat_core::ops_lifecycle::OperationStarterJob;
+
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, _job_store, config) = durable_fixture(&temp, session_id.clone());
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let manager = Arc::new(
+            JobManager::new(config.clone())
+                .bind_canonical_async_ops(session_id, registry.clone())
+                .with_durable_job_runtime(runtime),
+        );
+        let tool = crate::builtin::shell::ShellTool::with_job_manager(config, manager.clone());
+        let background =
+            |text: &str| serde_json::json!({ "command": "cat", "stdin": text, "background": true });
+        let job_of = |output: crate::builtin::ToolOutput| {
+            let receipt = output.into_json().expect("a background call answers JSON");
+            JobId::from_string(
+                receipt["job_id"]
+                    .as_str()
+                    .expect("the receipt names the job"),
+            )
+        };
+
+        let direct = job_of(
+            tool.call_with_tool_call_id(background("direct text\n"), None, None)
+                .await
+                .expect("a direct call without a call id starts its job"),
+        );
+        let own = job_of(
+            tool.call_with_tool_call_id(background("own text\n"), Some("own-call"), None)
+                .await
+                .expect("the session tool's own call starts its job"),
+        );
+
+        for (job_id, text) in [(&direct, "direct text\n"), (&own, "own text\n")] {
+            let completed = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let status = manager
+                        .get_status(job_id)
+                        .await
+                        .expect("status")
+                        .expect("job");
+                    if matches!(status.status, JobStatus::Completed { .. }) {
+                        break status;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the job completes");
+            let JobStatus::Completed { stdout, .. } = &completed.status else {
+                panic!("the job must complete: {completed:?}");
+            };
+            assert_eq!(stdout, text, "the job ran the text its call gave");
+        }
+
+        let starter = |job_id: &JobId| {
+            registry
+                .classify_operation_starter_continuation(&operation_id_for_job(job_id))
+                .expect("classify")
+        };
+        assert_eq!(
+            starter(&direct),
+            None,
+            "a direct call without a call id is the host's start: its job's end wakes nobody"
+        );
+        assert_eq!(
+            starter(&own),
+            Some(OperationStarterJob {
+                job_id: own.to_string(),
+            }),
+            "the call with a provider call id is the session tool's own start"
         );
     }
 
@@ -5838,6 +10768,23 @@ mod durable_tests {
         ));
     }
 
+    #[test]
+    fn a_configured_value_that_ends_with_line_ends_is_kept_out_without_them_too() {
+        let temp = TempDir::new().expect("tempdir");
+        let mut config = ShellConfig::with_project_root(temp.path().to_path_buf());
+        config
+            .env_vars
+            .insert("ROW_TOKEN".into(), "row-canary-51ac\r\n".into());
+        config
+            .env_vars
+            .insert("ROW_PLAIN".into(), "row-plain-88d".into());
+        assert_eq!(
+            configured_redactions(&config),
+            ["row-canary-51ac\r\n", "row-canary-51ac", "row-plain-88d"],
+            "longest first: the value, the value without its line ends, the value that has none"
+        );
+    }
+
     #[tokio::test]
     async fn resolved_monitor_credentials_are_redacted_without_entering_durable_spec_or_output() {
         let temp = TempDir::new().expect("tempdir");
@@ -6098,11 +11045,13 @@ mod durable_tests {
             working_dir: resolved_dir.display().to_string(),
             placement,
             timeout_secs: 5,
+            stdin: None,
             monitor: Some(MonitorRunnerSpecification {
                 protocol: MonitorOutputProtocol::FramedJsonl,
                 limits: MonitorProtocolLimits::default(),
                 delivery: meerkat_jobs::JobDeliveryKind::Record,
             }),
+            secret_slots: BTreeSet::new(),
         };
         let blob =
             plant_shell_artifact(&temp, SHELL_RUNNER_MEDIA_TYPE, &runner_spec, encoding).await;
@@ -6685,11 +11634,13 @@ mod durable_tests {
             working_dir: resolved_dir.display().to_string(),
             placement,
             timeout_secs: 30,
+            stdin: None,
             monitor: Some(MonitorRunnerSpecification {
                 protocol: MonitorOutputProtocol::FramedJsonl,
                 limits: MonitorProtocolLimits::default(),
                 delivery: meerkat_jobs::JobDeliveryKind::Record,
             }),
+            secret_slots: BTreeSet::new(),
         };
         let encoded = serde_json::to_string(&runner_spec).expect("encode");
         let blob = runtime
@@ -7608,5 +12559,940 @@ mod durable_tests {
                 assert!(ran.exists(), "the host's route started the script");
             }
         }
+    }
+
+    /// Plants a recorded, never claimed monitor of `session` whose stored
+    /// specification names the secret slots `slots`: what the session's
+    /// tool stores when the session's shell commands receive them. Its
+    /// script writes down whether it sees the host's `HOME` and how long the
+    /// value of `ROW_SLOT` is.
+    async fn plant_monitor_recorded_under(
+        temp: &TempDir,
+        service: &DetachedJobService,
+        session: SessionId,
+        slots: &[&str],
+    ) -> meerkat_jobs::JobId {
+        let mut runner = test_monitor_runner_spec(
+            "printf 'home:%s slot:%s' \"${HOME+set}\" \"${#ROW_SLOT}\" > monitor-ran; \
+             printf '%s\\n' '{\"type\":\"complete\"}'",
+        );
+        runner.secret_slots = slots.iter().map(|slot| (*slot).to_owned()).collect();
+        let spec_blob = plant_shell_artifact(
+            temp,
+            SHELL_RUNNER_MEDIA_TYPE,
+            &runner,
+            PlantedEncoding::Base64,
+        )
+        .await;
+        let mut spec = test_monitor_job_spec_for_blob(session, "recorded-under-a-slot", &spec_blob);
+        spec.restart_class = RestartClass::Replayable;
+        spec.tool = ToolIdentity::new("monitor_start", SESSION_TOOL_MONITOR_VERSION).expect("tool");
+        service.submit(spec).await.expect("submit").job_id
+    }
+
+    /// A custody for the recorded-monitor rows: one value for every slot it
+    /// is asked for, or, without a value, none for any.
+    struct RowSlotCustody {
+        holds_a_value: bool,
+    }
+
+    #[async_trait]
+    impl meerkat_core::auth::ShellSecretSlotCustody for RowSlotCustody {
+        async fn resolve(
+            &self,
+            slots: &BTreeSet<meerkat_core::auth::ShellSecretSlotName>,
+        ) -> Result<
+            meerkat_core::auth::ShellSecretSlotValues,
+            meerkat_core::auth::ShellSecretSlotRefusal,
+        > {
+            let mut values = meerkat_core::auth::ShellSecretSlotValues::new();
+            for slot in slots {
+                if !self.holds_a_value {
+                    return Err(meerkat_core::auth::ShellSecretSlotRefusal::NotStored {
+                        slot: slot.clone(),
+                    });
+                }
+                values.insert(slot, "recorded-monitor-canary".to_owned());
+            }
+            Ok(values)
+        }
+    }
+
+    /// The grant of a manager that holds `ROW_SLOT`, over a custody that
+    /// holds a value for it or none.
+    fn row_slot_grant(holds_a_value: bool) -> crate::builtin::shell::ShellSecretSlots {
+        crate::builtin::shell::ShellSecretSlots {
+            declared: BTreeSet::from([
+                meerkat_core::auth::ShellSecretSlotName::parse("ROW_SLOT").expect("slot name")
+            ]),
+            custody: Some(Arc::new(RowSlotCustody { holds_a_value })),
+            ..Default::default()
+        }
+    }
+
+    /// The manager of the session's own tools: the one the session's shell
+    /// tool holds, which judges the session's queue.
+    fn of_the_sessions_tools(manager: JobManager) -> Arc<JobManager> {
+        let manager = Arc::new(manager);
+        manager.bind_shared_handle();
+        manager
+    }
+
+    /// What the rows read of a monitor's record: its terminal result, its
+    /// attempts and its fence.
+    async fn record_of(
+        service: &DetachedJobService,
+        job_id: &meerkat_jobs::JobId,
+    ) -> (Option<JobTerminalResult>, u64, meerkat_jobs::FenceToken) {
+        let job = service.get(job_id).await.expect("read").expect("job");
+        (job.terminal_result, job.attempt_count, job.current_fence)
+    }
+
+    /// A monitor recorded under a named secret slot is never run again by a
+    /// manager that does not hold the slot, and a host's route does not end
+    /// it.
+    ///
+    /// The host's own route builds its manager from the shell configuration
+    /// alone: it holds no slot and cannot know what the session is granted.
+    /// Its recovery starts nothing and leaves the record as it is, so the
+    /// session's own tools, which hold the slot, still run it again, from an
+    /// empty environment with the slot's value from custody. A manager that
+    /// is not the session's own and holds the slot runs it the same way.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_monitor_recorded_under_a_slot_is_run_again_only_by_a_manager_that_holds_it() {
+        // The host's route first, then the session's own tools.
+        {
+            let temp = TempDir::new().expect("tempdir");
+            let session = SessionId::new();
+            let (runtime, store, config) = strict_durable_fixture(&temp, session.clone());
+            let service = DetachedJobService::new(store);
+            let job_id =
+                plant_monitor_recorded_under(&temp, &service, session.clone(), &["ROW_SLOT"]).await;
+            let before = record_of(&service, &job_id).await;
+
+            let host = JobManager::new(config.clone())
+                .bind_canonical_async_ops(
+                    session.clone(),
+                    Arc::new(RuntimeOpsLifecycleRegistry::new()),
+                )
+                .with_durable_job_runtime(runtime.clone());
+            host.ensure_recovered().await.expect("the host's recovery");
+            host.ensure_recovered()
+                .await
+                .expect("the host's recovery again");
+            assert!(
+                host.active_attempts.lock().await.is_empty(),
+                "a manager without the slot started the recorded monitor: {:?}",
+                std::fs::read_to_string(temp.path().join("monitor-ran"))
+            );
+            assert_eq!(
+                record_of(&service, &job_id).await,
+                before,
+                "the host's route leaves the record as it is"
+            );
+            assert!(!temp.path().join("monitor-ran").exists());
+
+            let member = of_the_sessions_tools(
+                JobManager::new(config)
+                    .with_secret_slots(row_slot_grant(true))
+                    .bind_canonical_async_ops(session, Arc::new(RuntimeOpsLifecycleRegistry::new()))
+                    .with_durable_job_runtime(runtime),
+            );
+            member.ensure_recovered().await.expect("recover");
+            let terminal = terminal_of(&service, &job_id, Duration::from_secs(15)).await;
+            assert!(
+                matches!(terminal, Some(JobTerminalResult::Succeeded { .. })),
+                "the session's own tools, which hold the slot, run the monitor again: \
+                 {terminal:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(temp.path().join("monitor-ran")).expect("the script ran"),
+                format!("home: slot:{}", "recorded-monitor-canary".len()),
+                "it ran from an empty environment with the slot's value"
+            );
+        }
+
+        // A manager that is not the session's own and holds the slot (a host
+        // that gives its own manager the grant) runs the record.
+        {
+            let temp = TempDir::new().expect("tempdir");
+            let session = SessionId::new();
+            let (runtime, store, config) = strict_durable_fixture(&temp, session.clone());
+            let service = DetachedJobService::new(store);
+            let job_id =
+                plant_monitor_recorded_under(&temp, &service, session.clone(), &["ROW_SLOT"]).await;
+
+            let holder = JobManager::new(config)
+                .with_secret_slots(row_slot_grant(true))
+                .bind_canonical_async_ops(session, Arc::new(RuntimeOpsLifecycleRegistry::new()))
+                .with_durable_job_runtime(runtime);
+            holder.ensure_recovered().await.expect("recover");
+            let terminal = terminal_of(&service, &job_id, Duration::from_secs(15)).await;
+            assert!(
+                matches!(terminal, Some(JobTerminalResult::Succeeded { .. })),
+                "a manager that holds the slot runs the monitor again: {terminal:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(temp.path().join("monitor-ran")).expect("the script ran"),
+                format!("home: slot:{}", "recorded-monitor-canary".len()),
+                "it ran from an empty environment with the slot's value"
+            );
+        }
+    }
+
+    /// The manager of the session's own tools ends a monitor recorded under
+    /// a slot it cannot launch with: one its present grant lacks, and one it
+    /// holds for which no value is stored. Nothing starts, the monitor ends
+    /// with the code that says why, and the refusal of this one record does
+    /// not fail the recovery of the session's other jobs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_sessions_own_tools_end_a_monitor_recorded_under_a_slot_they_cannot_launch_with() {
+        for (grant, case) in [
+            (
+                crate::builtin::shell::ShellSecretSlots::default(),
+                "a grant without the slot",
+            ),
+            (row_slot_grant(false), "a slot with no stored value"),
+        ] {
+            let temp = TempDir::new().expect("tempdir");
+            let session = SessionId::new();
+            let (runtime, store, config) = strict_durable_fixture(&temp, session.clone());
+            let service = DetachedJobService::new(store);
+            let job_id =
+                plant_monitor_recorded_under(&temp, &service, session.clone(), &["ROW_SLOT"]).await;
+
+            let member = of_the_sessions_tools(
+                JobManager::new(config)
+                    .with_secret_slots(grant)
+                    .bind_canonical_async_ops(session, Arc::new(RuntimeOpsLifecycleRegistry::new()))
+                    .with_durable_job_runtime(runtime),
+            );
+            let recovered = member.ensure_recovered().await;
+            assert!(
+                recovered.is_ok(),
+                "{case}: the recovery answers: {recovered:?}"
+            );
+            let terminal = terminal_of(&service, &job_id, Duration::from_secs(15)).await;
+            assert!(
+                !temp.path().join("monitor-ran").exists(),
+                "{case}: the recorded monitor was started: {:?}",
+                std::fs::read_to_string(temp.path().join("monitor-ran"))
+            );
+            assert!(
+                matches!(
+                    &terminal,
+                    Some(JobTerminalResult::NeedsAttention { reason })
+                        if reason.as_str() == "shell_secret_slot_refused"
+                ),
+                "{case}: the monitor ends with the refusal's code: {terminal:?}"
+            );
+            assert!(member.active_attempts.lock().await.is_empty());
+        }
+    }
+
+    /// A monitor recorded under a slot whose worker was lost, met by the
+    /// host's route. The route observes the loss and schedules the retry, as
+    /// it does for every replayable monitor, and then neither starts nor
+    /// ends it, however often it recovers. The session's own tools, which
+    /// hold the slot, start it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hosts_route_neither_starts_nor_ends_a_lost_monitor_recorded_under_a_slot() {
+        let temp = TempDir::new().expect("tempdir");
+        let session = SessionId::new();
+        let (runtime, store, config) = strict_durable_fixture(&temp, session.clone());
+        let service = DetachedJobService::new(store);
+        let job_id =
+            plant_monitor_recorded_under(&temp, &service, session.clone(), &["ROW_SLOT"]).await;
+        // Claimed by a worker whose lease expired long ago.
+        service
+            .claim_attempt(
+                &job_id,
+                AttemptClaim::new(
+                    WorkerId::new("before-loss").expect("worker"),
+                    1,
+                    2,
+                    RunnerHandleRef::new("lost-monitor").expect("handle"),
+                ),
+            )
+            .await
+            .expect("first claim");
+        let claimed = service.get(&job_id).await.expect("read").expect("job");
+
+        let host = JobManager::new(config.clone())
+            .bind_canonical_async_ops(
+                session.clone(),
+                Arc::new(RuntimeOpsLifecycleRegistry::new()),
+            )
+            .with_durable_job_runtime(runtime.clone());
+        for pass in ["first", "second"] {
+            host.ensure_recovered().await.expect("the host's recovery");
+            let job = service.get(&job_id).await.expect("read").expect("job");
+            assert!(
+                host.active_attempts.lock().await.is_empty()
+                    && job.attempt_count == claimed.attempt_count
+                    && !temp.path().join("monitor-ran").exists(),
+                "{pass} recovery: the host's route started the lost monitor: attempts {}",
+                job.attempt_count
+            );
+            assert_eq!(
+                (job.phase, job.terminal_result),
+                (JobPhase::RetryScheduled, None),
+                "{pass} recovery: the loss is observed, the retry scheduled, nothing ended"
+            );
+        }
+
+        let member = of_the_sessions_tools(
+            JobManager::new(config)
+                .with_secret_slots(row_slot_grant(true))
+                .bind_canonical_async_ops(session, Arc::new(RuntimeOpsLifecycleRegistry::new()))
+                .with_durable_job_runtime(runtime),
+        );
+        member.ensure_recovered().await.expect("recover");
+        let terminal = terminal_of(&service, &job_id, Duration::from_secs(15)).await;
+        assert!(
+            matches!(terminal, Some(JobTerminalResult::Succeeded { .. })),
+            "the session's own tools start the lost monitor: {terminal:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("monitor-ran")).expect("the script ran"),
+            format!("home: slot:{}", "recorded-monitor-canary".len()),
+            "it ran from an empty environment with the slot's value"
+        );
+    }
+
+    /// The manager that runs a recorded monitor again decides its
+    /// environment, by its grant at that moment. A record that names no slot
+    /// (recorded before the session received any, or started through the
+    /// host's route) run again by a manager that holds a slot launches as
+    /// every launch of that manager does: from an empty environment with the
+    /// slot's value, not from the host's whole environment its first launch
+    /// had.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_monitor_recorded_under_no_slot_is_run_again_under_the_recovering_managers_grant() {
+        let temp = TempDir::new().expect("tempdir");
+        let session = SessionId::new();
+        let (runtime, store, config) = strict_durable_fixture(&temp, session.clone());
+        let service = DetachedJobService::new(store);
+        let job_id = plant_monitor_recorded_under(&temp, &service, session.clone(), &[]).await;
+
+        let member = of_the_sessions_tools(
+            JobManager::new(config)
+                .with_secret_slots(row_slot_grant(true))
+                .bind_canonical_async_ops(session, Arc::new(RuntimeOpsLifecycleRegistry::new()))
+                .with_durable_job_runtime(runtime),
+        );
+        member.ensure_recovered().await.expect("recover");
+        let terminal = terminal_of(&service, &job_id, Duration::from_secs(15)).await;
+        assert!(
+            matches!(terminal, Some(JobTerminalResult::Succeeded { .. })),
+            "the monitor is run again: {terminal:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("monitor-ran")).expect("the script ran"),
+            format!("home: slot:{}", "recorded-monitor-canary".len()),
+            "it ran from an empty environment with the recovering manager's slot"
+        );
+    }
+
+    /// The mob a job is counted under is read from the member address the
+    /// host recorded. An id outside the member namespaces names no mob, so
+    /// its job is held to no mob limit; a member address that does not parse
+    /// is a scope of its own.
+    #[test]
+    fn the_mob_scope_of_a_job_is_read_from_a_member_address_only() {
+        let scope = |id: &str| {
+            mob_scope_prefix(&meerkat_jobs::OriginMemberId::new(id).expect("origin member id"))
+        };
+        assert_eq!(
+            scope("rt:mob-member:ops:018f6a3e-0000-7000-8000-000000000001:anna:1").as_deref(),
+            Some("rt:mob-member:ops:018f6a3e-0000-7000-8000-000000000001:"),
+            "every member of the mob's incarnation begins with it"
+        );
+        assert_eq!(
+            scope("rt:member:ops:anna:1").as_deref(),
+            Some("rt:member:ops:")
+        );
+        assert_eq!(
+            scope("host-session-41"),
+            None,
+            "an id that is no member address names no mob"
+        );
+        assert_eq!(
+            scope("rt:mob-member:ops:anna").as_deref(),
+            Some("rt:mob-member:ops:anna"),
+            "a member address that does not parse is its own scope, whole"
+        );
+    }
+
+    /// The end of a session's shell jobs reads its caller's deadline before
+    /// each job's request and asks no further job once it has passed. The
+    /// SQLite job store runs its statements where it is called, so a timeout
+    /// around the step could not stop it between jobs: without the check a
+    /// step whose deadline had passed still asked every job. With a deadline
+    /// that has passed no job is asked and each is listed as not reached;
+    /// with one that holds every job is asked; a step without a deadline
+    /// then finds nothing left to ask.
+    #[tokio::test]
+    async fn the_end_of_a_sessions_jobs_asks_no_job_once_its_deadline_has_passed() {
+        let temp = TempDir::new().expect("tempdir");
+        let store: Arc<dyn DetachedJobStore> = Arc::new(
+            SqliteDetachedJobStore::open(temp.path().join("jobs.db"))
+                .expect("open detached job store"),
+        );
+        let service = DetachedJobService::new(store.clone());
+        let session = SessionId::new();
+        let mut job_ids = Vec::new();
+        for index in 0..3 {
+            let mut spec = test_job_spec(session.clone());
+            spec.execution_intent_id =
+                ExecutionIntentId::from_string(format!("deadline-intent-{index}")).expect("intent");
+            spec.submission_key =
+                JobSubmissionKey::new(format!("deadline-submission-{index}")).expect("submission");
+            job_ids.push(service.submit(spec).await.expect("submit").job_id);
+        }
+
+        let passed = Instant::now();
+        let end = end_session_shell_jobs(store.clone(), "test-realm", &session, Some(passed))
+            .await
+            .expect("the step answers");
+        let mut not_reached = end.not_reached.clone();
+        not_reached.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        let mut expected = job_ids.clone();
+        expected.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        assert_eq!(
+            (
+                end.cancelled.len(),
+                end.cancel_requested.len(),
+                end.unanswered.len(),
+                not_reached
+            ),
+            (0, 0, 0, expected),
+            "a step whose deadline has passed asks no job and lists each as not reached"
+        );
+        for job_id in &job_ids {
+            let job = service.get(job_id).await.expect("read").expect("job");
+            assert!(
+                job.terminal_result.is_none() && !job.cancel_requested,
+                "a job that was not reached is untouched: terminal {:?}, cancel requested: {}",
+                job.terminal_result,
+                job.cancel_requested
+            );
+        }
+
+        let holds = Instant::now() + Duration::from_mins(1);
+        let end = end_session_shell_jobs(store.clone(), "test-realm", &session, Some(holds))
+            .await
+            .expect("end the session's jobs");
+        assert_eq!(
+            (
+                end.cancelled.len(),
+                end.cancel_requested.len(),
+                end.unanswered.len(),
+                end.not_reached.len()
+            ),
+            (3, 0, 0, 0),
+            "under a deadline that holds every unclaimed job of the session is cancelled: {end:?}"
+        );
+
+        let again = end_session_shell_jobs(store, "test-realm", &session, None)
+            .await
+            .expect("ask again");
+        assert_eq!(
+            again,
+            SessionShellJobsEnd::default(),
+            "a second step finds nothing left to ask"
+        );
+    }
+
+    /// A job ended with its session holds the cause on its own record,
+    /// read back through the SQLite store, and a job its caller cancelled
+    /// holds none: the two are told apart by a typed fact of the record.
+    #[tokio::test]
+    async fn a_job_ended_with_its_session_holds_the_cause_and_a_callers_cancel_holds_none() {
+        let temp = TempDir::new().expect("tempdir");
+        let store: Arc<dyn DetachedJobStore> = Arc::new(
+            SqliteDetachedJobStore::open(temp.path().join("jobs.db"))
+                .expect("open detached job store"),
+        );
+        let service = DetachedJobService::new(store.clone());
+        let session = SessionId::new();
+        let mut job_ids = Vec::new();
+        for name in ["by-caller", "with-session"] {
+            let mut spec = test_job_spec(session.clone());
+            spec.execution_intent_id =
+                ExecutionIntentId::from_string(format!("cause-intent-{name}")).expect("intent");
+            spec.submission_key =
+                JobSubmissionKey::new(format!("cause-submission-{name}")).expect("submission");
+            job_ids.push(service.submit(spec).await.expect("submit").job_id);
+        }
+        let (by_caller, with_session) = (job_ids[0].clone(), job_ids[1].clone());
+
+        let cancelled = service
+            .request_cancel(&by_caller)
+            .await
+            .expect("the caller's cancel");
+        assert_eq!(
+            cancelled.terminal_result,
+            Some(JobTerminalResult::Cancelled)
+        );
+
+        let end = end_session_shell_jobs(store.clone(), "test-realm", &session, None)
+            .await
+            .expect("end the session's jobs");
+        assert_eq!(
+            (
+                end.cancelled.clone(),
+                end.cancel_requested.len(),
+                end.unanswered.len(),
+                end.not_reached.len()
+            ),
+            (vec![with_session.clone()], 0, 0, 0),
+            "the session's one open job is cancelled: {end:?}"
+        );
+
+        let reopened = DetachedJobService::new(store);
+        assert_eq!(
+            reopened.cancel_cause(&with_session).await.expect("read"),
+            Some(meerkat_jobs::JobCancelCause::OriginSessionArchived),
+            "a job ended with its session holds no cause"
+        );
+        assert_eq!(
+            reopened.cancel_cause(&by_caller).await.expect("read"),
+            None,
+            "a caller's cancel was given a cause"
+        );
+    }
+
+    /// The read of a session's shell jobs that have not ended names exactly
+    /// those: a job of the session with no terminal result. A job of the
+    /// session that has ended, a job of another session, a job of the session
+    /// that another runner runs and any job under another realm tag are not
+    /// named. Once the named job has ended, none is named.
+    #[tokio::test]
+    async fn the_jobs_of_a_session_that_have_not_ended_are_named_and_no_other() {
+        let temp = TempDir::new().expect("tempdir");
+        let store: Arc<dyn DetachedJobStore> = Arc::new(
+            SqliteDetachedJobStore::open(temp.path().join("jobs.db"))
+                .expect("open detached job store"),
+        );
+        let service = DetachedJobService::new(store.clone());
+        let session = SessionId::new();
+        let other_session = SessionId::new();
+        let a_spec = |origin: &SessionId, tag: &str| {
+            let mut spec = test_job_spec(origin.clone());
+            spec.execution_intent_id =
+                ExecutionIntentId::from_string(format!("not-ended-intent-{tag}")).expect("intent");
+            spec.submission_key =
+                JobSubmissionKey::new(format!("not-ended-submission-{tag}")).expect("submission");
+            spec
+        };
+        let open = service
+            .submit(a_spec(&session, "open"))
+            .await
+            .expect("submit")
+            .job_id;
+        let ended = service
+            .submit(a_spec(&session, "ended"))
+            .await
+            .expect("submit")
+            .job_id;
+        let cancelled = service.request_cancel(&ended).await.expect("cancel");
+        assert_eq!(
+            cancelled.terminal_result,
+            Some(JobTerminalResult::Cancelled),
+            "staging: an unclaimed job is cancelled at once"
+        );
+        service
+            .submit(a_spec(&other_session, "other-session"))
+            .await
+            .expect("submit");
+        let mut other_kind = a_spec(&session, "other-kind");
+        other_kind.runner =
+            meerkat_jobs::RunnerIdentity::new("host.callback", "v1").expect("runner");
+        service.submit(other_kind).await.expect("submit");
+
+        assert_eq!(
+            session_shell_jobs_not_ended(store.clone(), "test-realm", &session)
+                .await
+                .expect("read the session's jobs"),
+            vec![open.clone()],
+            "only the session's own shell job without a terminal result is named"
+        );
+        assert!(
+            session_shell_jobs_not_ended(store.clone(), "another-realm", &session)
+                .await
+                .expect("read under another realm tag")
+                .is_empty(),
+            "no job is named under another realm tag"
+        );
+
+        service.request_cancel(&open).await.expect("cancel");
+        assert!(
+            session_shell_jobs_not_ended(store, "test-realm", &session)
+                .await
+                .expect("read again")
+                .is_empty(),
+            "once its end is recorded the job is named no more"
+        );
+    }
+
+    /// A job's end that the registry refuses, for an operation that then
+    /// holds a job's end, is no error: another party applied that end after
+    /// this one read the operation. A refusal for an operation that holds no
+    /// job's end stands, whether the registry does not hold the operation or
+    /// its registration's teardown ended it. And a party that reads the
+    /// operation first applies nothing to one that is over.
+    #[test]
+    fn a_refused_end_of_an_operation_that_holds_a_job_end_is_no_error() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let ended = OperationId::new();
+        registry
+            .register_operation_with_admission_limit(
+                OperationSpec {
+                    id: ended.clone(),
+                    kind: OperationKind::BackgroundToolOp,
+                    owner_session_id: SessionId::new(),
+                    display_name: "shell background job of this row".to_string(),
+                    source_label: JOB_OPERATION_SOURCE.to_string(),
+                    operation_source: None,
+                    child_session_id: None,
+                    expect_peer_channel: false,
+                },
+                None,
+            )
+            .expect("register the operation");
+        registry
+            .provisioning_succeeded(&ended)
+            .expect("start the operation");
+        let cancelled = JobStatus::Cancelled { duration_secs: 0.0 };
+
+        // The first party applies the end.
+        assert!(
+            apply_end_unless_over(
+                &registry,
+                &ended,
+                &cancelled,
+                StarterJobEndApplier::CancelEntry
+            )
+            .expect("the first apply"),
+            "the first party applied the end"
+        );
+        // A party that read the operation before that end applies it too:
+        // the registry takes one end for an operation.
+        let refusal = project_legacy_operation(
+            &registry,
+            &ended,
+            &cancelled,
+            StarterJobEndApplier::RecoveryPass,
+        )
+        .expect_err("the registry refuses a second end");
+        over_after_refusal(&registry, &ended, refusal)
+            .expect("the operation reads over, so the refusal is no error");
+        // A party that reads first applies nothing.
+        assert!(
+            !apply_end_unless_over(
+                &registry,
+                &ended,
+                &cancelled,
+                StarterJobEndApplier::RecoveryPass
+            )
+            .expect("the later apply"),
+            "nothing is applied to an operation that is over"
+        );
+
+        // A refusal for an operation that is not over stands.
+        let unknown = OperationId::new();
+        let refusal = project_legacy_operation(
+            &registry,
+            &unknown,
+            &cancelled,
+            StarterJobEndApplier::RecoveryPass,
+        )
+        .expect_err("an operation the registry does not hold is refused");
+        assert!(
+            over_after_refusal(&registry, &unknown, refusal).is_err(),
+            "a refusal for an operation that does not read over stands"
+        );
+
+        // An operation that its registration's teardown ended is over and
+        // holds no job's end: nothing was applied for the job, so the
+        // refusal stands there too, and the worker applies to it as before.
+        let torn_down = RuntimeOpsLifecycleRegistry::new();
+        let live = OperationId::new();
+        torn_down
+            .register_operation_with_admission_limit(
+                OperationSpec {
+                    id: live.clone(),
+                    kind: OperationKind::BackgroundToolOp,
+                    owner_session_id: SessionId::new(),
+                    display_name: "shell background job of a torn down registration".to_string(),
+                    source_label: JOB_OPERATION_SOURCE.to_string(),
+                    operation_source: None,
+                    child_session_id: None,
+                    expect_peer_channel: false,
+                },
+                None,
+            )
+            .expect("register the operation");
+        torn_down
+            .provisioning_succeeded(&live)
+            .expect("start the operation");
+        torn_down
+            .terminate_owner("the registration is torn down".to_string())
+            .expect("tear the registration down");
+        assert!(operation_is_over(&torn_down, &live).expect("read the operation"));
+        assert!(
+            !operation_holds_a_job_end(&torn_down, &live).expect("read the operation"),
+            "a teardown is not a job's end"
+        );
+        let refusal = project_legacy_operation(
+            &torn_down,
+            &live,
+            &cancelled,
+            StarterJobEndApplier::RecoveryPass,
+        )
+        .expect_err("an operation the teardown ended takes no end");
+        assert!(
+            over_after_refusal(&torn_down, &live, refusal).is_err(),
+            "a refusal for an operation the teardown ended stands"
+        );
+        assert!(
+            apply_end_its_worker_observed(&torn_down, &live, &cancelled).is_err(),
+            "the worker's apply to an operation the teardown ended is refused"
+        );
+        // And the worker leaves an operation alone that holds a job's end.
+        apply_end_its_worker_observed(&registry, &ended, &cancelled)
+            .expect("the worker applies nothing to an operation that holds a job's end");
+    }
+
+    /// The store and service of the rows that pin which stored cancelled
+    /// end is its attempt's own write.
+    fn cancel_fact_store(temp: &TempDir) -> (Arc<dyn DetachedJobStore>, DetachedJobService) {
+        let store: Arc<dyn DetachedJobStore> = Arc::new(
+            SqliteDetachedJobStore::open(temp.path().join("cancel-fact.db"))
+                .expect("open detached job store"),
+        );
+        (store.clone(), DetachedJobService::new(store))
+    }
+
+    /// A claim whose lease runs from `claimed_at_ms` to `lease_expires_at_ms`.
+    fn claim_between(worker: &str, claimed_at_ms: u64, lease_expires_at_ms: u64) -> AttemptClaim {
+        AttemptClaim::new(
+            WorkerId::new(worker).expect("worker"),
+            claimed_at_ms,
+            lease_expires_at_ms,
+            RunnerHandleRef::new(format!("handle-of-{worker}")).expect("handle"),
+        )
+    }
+
+    async fn stored_cancelled(
+        store: &Arc<dyn DetachedJobStore>,
+        job_id: &meerkat_jobs::JobId,
+    ) -> StoredJob {
+        let stored = store
+            .get(job_id)
+            .await
+            .expect("read the stored job")
+            .expect("the stored job");
+        assert_eq!(
+            stored.terminal_result,
+            Some(JobTerminalResult::Cancelled),
+            "staging: the job is cancelled"
+        );
+        stored
+    }
+
+    /// A job cancelled while it was queued: no attempt was ever claimed, so
+    /// the end is not an attempt's write, and a pass applies it as a
+    /// recovery pass's.
+    #[tokio::test]
+    async fn a_job_cancelled_while_queued_is_not_cancelled_by_its_attempt() {
+        let temp = TempDir::new().expect("tempdir");
+        let (store, service) = cancel_fact_store(&temp);
+        let job = service
+            .submit(test_job_spec(SessionId::new()))
+            .await
+            .expect("submit")
+            .job_id;
+        service.request_cancel(&job).await.expect("cancel");
+
+        let stored = stored_cancelled(&store, &job).await;
+        assert_eq!(stored.machine_state.attempt_count, 0);
+        assert!(!cancelled_by_its_attempt(&stored));
+        assert_eq!(
+            stored_end_applier(&stored),
+            StarterJobEndApplier::RecoveryPass
+        );
+    }
+
+    /// A job cancelled after its worker's lease ran out and the loss was
+    /// observed: the request ended it, no attempt did.
+    #[tokio::test]
+    async fn a_job_cancelled_after_its_lease_ran_out_is_not_cancelled_by_its_attempt() {
+        let temp = TempDir::new().expect("tempdir");
+        let (store, service) = cancel_fact_store(&temp);
+        let job = service
+            .submit(test_job_spec(SessionId::new()))
+            .await
+            .expect("submit")
+            .job_id;
+        let claimed = service
+            .claim_attempt(&job, claim_between("worker-that-is-lost", 1, 2))
+            .await
+            .expect("claim");
+        service
+            .observe_lease_expired(&job, (&claimed).into(), 3)
+            .await
+            .expect("observe the loss");
+        service.request_cancel(&job).await.expect("cancel");
+
+        let stored = stored_cancelled(&store, &job).await;
+        assert_eq!(stored.machine_state.attempt_count, 1);
+        assert!(
+            stored.machine_state.lease_expired,
+            "the machine recorded the lease as run out"
+        );
+        assert!(!cancelled_by_its_attempt(&stored));
+        assert_eq!(
+            stored_end_applier(&stored),
+            StarterJobEndApplier::RecoveryPass
+        );
+    }
+
+    /// A job cancelled while a retry was scheduled after its worker was
+    /// lost: scheduling the retry does not clear the record that the lease
+    /// ran out, and the request ended the job.
+    #[tokio::test]
+    async fn a_job_cancelled_with_a_retry_scheduled_is_not_cancelled_by_its_attempt() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, store, _config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(store.clone());
+        let job = service
+            .submit(test_monitor_job_spec(&runtime, session_id, "cancel-fact-retry").await)
+            .await
+            .expect("submit")
+            .job_id;
+        let claimed = service
+            .claim_attempt(&job, claim_between("worker-before-the-retry", 1, 2))
+            .await
+            .expect("claim");
+        service
+            .record_checkpoint(
+                &job,
+                (&claimed).into(),
+                meerkat_jobs::CheckpointRef::new("checkpoint:v1").expect("checkpoint"),
+                2,
+            )
+            .await
+            .expect("checkpoint");
+        service
+            .observe_lease_expired(&job, (&claimed).into(), 3)
+            .await
+            .expect("observe the loss");
+        service
+            .schedule_retry(&job, unix_time_ms().saturating_add(60_000))
+            .await
+            .expect("schedule the retry");
+        service.request_cancel(&job).await.expect("cancel");
+
+        let stored = stored_cancelled(&store, &job).await;
+        assert_eq!(stored.machine_state.attempt_count, 1);
+        assert!(stored.machine_state.lease_expired);
+        assert!(!cancelled_by_its_attempt(&stored));
+        assert_eq!(
+            stored_end_applier(&stored),
+            StarterJobEndApplier::RecoveryPass
+        );
+    }
+
+    /// A running job whose attempt acknowledged the requested cancel inside
+    /// its lease: the end is the attempt's own write, and a pass applies it
+    /// as the attempt does.
+    #[tokio::test]
+    async fn a_cancel_its_attempt_acknowledged_is_cancelled_by_its_attempt() {
+        let temp = TempDir::new().expect("tempdir");
+        let (store, service) = cancel_fact_store(&temp);
+        let job = service
+            .submit(test_job_spec(SessionId::new()))
+            .await
+            .expect("submit")
+            .job_id;
+        let now = unix_time_ms();
+        let claimed = service
+            .claim_attempt(
+                &job,
+                claim_between("worker-that-acknowledges", now, now.saturating_add(60_000)),
+            )
+            .await
+            .expect("claim");
+        let requested = service.request_cancel(&job).await.expect("request");
+        assert_eq!(
+            requested.terminal_result, None,
+            "staging: a running job's cancel is only requested"
+        );
+        service
+            .acknowledge_cancel(&job, (&claimed).into(), now)
+            .await
+            .expect("the attempt acknowledges the cancel");
+
+        let stored = stored_cancelled(&store, &job).await;
+        assert!(cancelled_by_its_attempt(&stored));
+        assert_eq!(
+            stored_end_applier(&stored),
+            StarterJobEndApplier::LiveAttempt
+        );
+    }
+
+    /// The same end read long after the lease's time, and after a recovery
+    /// pass of the session's manager has run over the job: it still reads as
+    /// the attempt's own. The fact is the stored members as the machine left
+    /// them; no clock is compared with the lease when it is read.
+    #[tokio::test]
+    async fn a_cancel_its_attempt_acknowledged_reads_the_same_after_the_leases_time() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, store, config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(store.clone());
+        let job = service
+            .submit(test_job_spec(session_id))
+            .await
+            .expect("submit")
+            .job_id;
+        // A lease that ran from 1 ms to 2 ms of the epoch: its time is long
+        // past whenever this row runs.
+        let claimed = service
+            .claim_attempt(&job, claim_between("worker-of-a-short-lease", 1, 2))
+            .await
+            .expect("claim");
+        service.request_cancel(&job).await.expect("request");
+        service
+            .acknowledge_cancel(&job, (&claimed).into(), 2)
+            .await
+            .expect("the attempt acknowledges the cancel inside its lease");
+        assert!(unix_time_ms() > 2, "staging: the lease's time has passed");
+
+        let stored = stored_cancelled(&store, &job).await;
+        assert!(cancelled_by_its_attempt(&stored));
+
+        let manager = JobManager::new(config).with_durable_job_runtime(runtime);
+        manager
+            .ensure_recovered()
+            .await
+            .expect("the recovery pass runs over the ended job");
+        let stored = stored_cancelled(&store, &job).await;
+        assert!(
+            !stored.machine_state.lease_expired,
+            "a pass records no lease expiry for a job that has ended"
+        );
+        assert!(cancelled_by_its_attempt(&stored));
+        assert_eq!(
+            stored_end_applier(&stored),
+            StarterJobEndApplier::LiveAttempt
+        );
     }
 }

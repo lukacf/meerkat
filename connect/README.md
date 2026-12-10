@@ -10,24 +10,31 @@ Connect 0.9.16 is released for Linux x86_64 with glibc 2.39: its two programs
 need glibc 2.39 symbols (read from the released binaries). Both answered
 `--version` on a glibc 2.39 host; no other host was run. No macOS arm64
 products are part of this release.
-Install [Meerkat Core 0.9.16](https://github.com/lukacf/meerkat/releases/tag/v0.9.16),
-the Core release Connect 0.9.16 was built and released with,
-for the ordinary `rkat` agent. Connect supplies its own Python, Node/npm,
-integration library and setup resources.
+Choose a published `connect-vX.Y.Z` tag from [Connect releases](https://github.com/lukacf/meerkat/releases?q=connect-v).
+At that tag, read `workspace.package.version` in the root `Cargo.toml` to find
+which Core release to install for `rkat`; do not default to the newest Core.
+For application hosting, use the Meta version
+required by the selected wheel's `native-host` extra and the gateway from the
+same Connect release. Connect 0.9.16, for example, shipped with Core and Meta
+0.9.16 from one commit. Connect supplies its own Python, Node/npm, integration
+library and setup resources.
 
-Connect 0.9.16 was built and released with Core 0.9.16 and Meta 0.9.16, all
-three from one source commit. The `native-host` extra of its `meerkat-toolkit`
-wheel requires `meerkat-meta==0.9.16`.
-
-Download the complete Connect CLI archive and verify its checksum:
+Set `CONNECT_VERSION` to the numeric part of the published tag you chose.
+Check that its assets include the CLI archive and checksum for your platform:
 
 ```sh
-platform=linux-x86_64 # 0.9.16 has no macos-arm64 archive.
-archive="meerkat-connect-0.9.16-$platform.tar.gz"
-release=https://github.com/lukacf/meerkat/releases/download/connect-v0.9.16
+: "${CONNECT_VERSION:?Set CONNECT_VERSION from the published Connect tag}"
+platform=linux-x86_64
+archive="meerkat-connect-${CONNECT_VERSION}-$platform.tar.gz"
+release="https://github.com/lukacf/meerkat/releases/download/connect-v${CONNECT_VERSION}"
 curl -fLO "$release/$archive"
 curl -fLO "$release/$archive.sha256"
 sha256sum -c "$archive.sha256"
+```
+
+Only after the checksum passes, extract the archive and use its binaries:
+
+```sh
 tar -xpf "$archive"
 export PATH="$PWD/meerkat-connect-$platform/bin:$PATH"
 ```
@@ -64,8 +71,7 @@ the original task in the same conversation. The application supplies login and
 a persistent host. The gateway archive and Rust, JSON-RPC, Python and TypeScript
 interfaces support this composition; the gateway alone does not install an app.
 
-The [0.9.16 release](https://github.com/lukacf/meerkat/releases/tag/connect-v0.9.16)
-carries the complete CLI archive and the gateway archive, for ordinary CLI and
+Connect 0.9.16 ships the complete CLI archive and the gateway archive, for ordinary CLI and
 Console setup. Connect 0.9.16 does not support
 in-place updates that change an application's tool policy, definition,
 instructions or runtime; Forge's Stage refuses them, so keep the existing
@@ -100,7 +106,7 @@ qualify the published release or a deployed provider flow.
 - REST and an outer MCP Connect entry point are deferred. MCP servers used as
   integrations are included.
 
-See [release notes](https://github.com/lukacf/meerkat/releases/tag/connect-v0.9.16) for platform assets and compatibility,
+See [Connect release notes](https://github.com/lukacf/meerkat/releases?q=connect-v) for platform assets and compatibility,
 [BUILDING.md](BUILDING.md) to build from source, and
 [source provenance](SOURCE-PROVENANCE.md) for upstream attribution and catalog
 identity. The [documentation source](docs/site) contains the full contracts.

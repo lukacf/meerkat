@@ -815,12 +815,17 @@ fn is_synthetic_notice(message: &Message, kind: SystemNoticeKind) -> bool {
     matches!(message, Message::SystemNotice(notice) if notice.kind == kind)
 }
 
+/// The deferred tools the deferred catalog notice may name: the session
+/// tools for the model that wait behind the catalog and are not in the
+/// request. A tool whose audience leaves the model out is none of them, as
+/// it is in no model request, no search answer and no accepted load.
 fn hidden_deferred_catalog_names(
     catalog: &[crate::ToolCatalogEntry],
     visible_names: &BTreeSet<crate::types::ToolName>,
 ) -> BTreeSet<crate::types::ToolName> {
     catalog
         .iter()
+        .filter(|entry| entry.tool.audience.allows_model())
         .filter(|entry| entry.plane == ToolPlaneClass::Session)
         .filter(|entry| {
             matches!(
@@ -998,6 +1003,11 @@ struct CallingLlmAssistantTurn {
     /// turn is otherwise ordinary; only the accounting axis is absent, and
     /// absence is carried as absence rather than substituted.
     usage: Option<TurnUsage>,
+    /// The tool calls of the response whose arguments were refused where
+    /// they entered, by call id. The message holds an empty argument object
+    /// for each; the round answers it with a tool error and takes no first
+    /// commit, so a restart never dispatches what was kept for it.
+    refused_arguments: BTreeMap<String, crate::ToolArgumentsRefusal>,
 }
 
 /// Accumulated outcome of one dispatched tool batch.
@@ -1008,6 +1018,10 @@ struct CallingLlmToolBatch {
     /// started it, for the round commit's cursor.
     pending_ops_by_call: Vec<crate::session::RoundPendingOperation>,
     accumulated_session_effects: Vec<crate::ops::SessionEffect>,
+    /// The declaration of no action the batch's calls stated, the last one
+    /// standing. `None` in a batch that suspends for an external callback:
+    /// every declaration of such a batch was refused.
+    no_action_declared: Option<crate::no_action::KnownNoActionReason>,
     callback_pending: Vec<crate::error::PendingCallbackToolCall>,
     deferred_failure: Option<crate::session::DeferredToolBatchFailureKind>,
 }
@@ -1333,11 +1347,13 @@ where
         // Every preparation resolves the level again, against the route the
         // serving client observes now: a preparation repeated after a route
         // change never reuses an earlier translation.
-        let reasoning_effort = self.resolve_request_reasoning_effort(
-            self.client.as_ref(),
-            self.active_model_profile.as_ref(),
-            &mut provider_params,
-        )?;
+        let reasoning_effort = self
+            .resolve_request_reasoning_effort(
+                self.client.as_ref(),
+                self.active_model_profile.as_ref(),
+                &mut provider_params,
+            )
+            .map_err(|error| self.enrich_selected_reasoning_effort_refusal(error))?;
         Arc::clone(&self.client)
             .prepare_request_attempt_authorized(
                 messages,
@@ -1389,27 +1405,59 @@ where
         .map_err(AgentError::ReasoningEffortRefused)
     }
 
+    /// Enrich only a real strict judgment, never the shared resolver's probes.
+    /// Nothing is sent and nothing is stored here.
+    fn enrich_selected_reasoning_effort_refusal(&self, error: AgentError) -> AgentError {
+        match error {
+            AgentError::ReasoningEffortRefused(mut refusal) if refusal.reason.is_transient() => {
+                let diagnostics = self.client.on_reasoning_effort_unavailable();
+                refusal.cause = diagnostics.cause;
+                refusal.not_before = diagnostics.not_before;
+                AgentError::ReasoningEffortRefused(refusal)
+            }
+            other => other,
+        }
+    }
+
     /// The session's level as it resolves on the session's route now, for
     /// the run-start report: the session's own params on a scratch copy,
     /// against the session client. Nothing is sent and nothing is stored.
-    fn resolve_run_start_reasoning_effort(
+    ///
+    /// A level whose source cannot be read now (the account's model list is
+    /// not loaded) is not refused at once. A refused level prepares no
+    /// request, so nothing else would ever read a sign-in renewed since or
+    /// a list that can be loaded by now: the session's client brings its
+    /// level source up to date once
+    /// ([`crate::AgentLlmClient::refresh_reasoning_effort_source`], no
+    /// inference request), and the level is judged again. Only that second
+    /// judgment's refusal is the run's, with what the client holds for it.
+    async fn resolve_run_start_reasoning_effort(
         &self,
     ) -> Result<Option<crate::ReasoningEffortResolution>, AgentError> {
         if self.session_reasoning_effort().is_none() {
             return Ok(None);
         }
-        let mut scratch = Some(
-            self.config
-                .provider_params
-                .effective_params()
-                .unwrap_or_else(|_| self.config.provider_params.params.clone()),
-        );
-        self.resolve_request_reasoning_effort(
-            self.client.as_ref(),
-            self.active_model_profile.as_ref(),
-            &mut scratch,
-        )
-        .map(|resolution| resolution.map(|resolution| *resolution))
+        let judge = || {
+            let mut scratch = Some(
+                self.config
+                    .provider_params
+                    .effective_params()
+                    .unwrap_or_else(|_| self.config.provider_params.params.clone()),
+            );
+            self.resolve_request_reasoning_effort(
+                self.client.as_ref(),
+                self.active_model_profile.as_ref(),
+                &mut scratch,
+            )
+            .map(|resolution| resolution.map(|resolution| *resolution))
+        };
+        match judge() {
+            Err(AgentError::ReasoningEffortRefused(refusal)) if refusal.reason.is_transient() => {
+                self.client.refresh_reasoning_effort_source().await;
+                judge().map_err(|error| self.enrich_selected_reasoning_effort_refusal(error))
+            }
+            judged => judged,
+        }
     }
 
     /// Report one provider request that was sent with a resolved
@@ -2110,6 +2158,9 @@ where
     /// and never reaches this run's commits.
     fn begin_round_commits(&mut self, run_id: &RunId) {
         self.session.clear_run_cursor();
+        // The session's record of a declared run is answered while that run
+        // is the last thing the session holds: this run comes after it.
+        self.session.clear_no_action_record();
         let commits_enabled = self.round_commits_enabled();
         self.round_commits = RunRoundCommits {
             run_id: Some(run_id.clone()),
@@ -2200,6 +2251,23 @@ where
                 });
             }
             crate::RunResumePoint::AwaitingModel => {
+                // The committed round's tools recorded a declaration of no
+                // action: the resumed run ends as declared, at its boundary,
+                // without a model request. A word this build does not know
+                // names no reason its turn machine can record, and a turn
+                // authority that records no declaration cannot end the turn
+                // by one: either way the run continues as one without the
+                // member, with its next model request.
+                let carried = loop_state
+                    .no_action
+                    .as_ref()
+                    .and_then(|declaration| declaration.reason.known());
+                self.pending_resumed_no_action = match carried {
+                    Some(reason) if self.runtime_turn_authority()?.records_no_action() => {
+                        Some(reason)
+                    }
+                    _ => None,
+                };
                 let lost_calls = loop_state
                     .pending_ops
                     .iter()
@@ -2260,6 +2328,11 @@ where
             pending_ops,
             staged_model_routing,
             model_operation_sequence: *ctx.model_operation_sequence,
+            // The turn's machine is the owner: the commit carries what it
+            // holds as of this commit. A round's first commit precedes its
+            // tools and carries none; the commit after its tools carries a
+            // declaration they recorded.
+            no_action: self.turn_no_action_declaration()?,
         })
     }
 
@@ -2282,10 +2355,13 @@ where
     /// takes no round commits (see [`Agent::round_commit_allowed`]), when the
     /// message carries an image, because the cursor travels in the session
     /// head, which media externalization does not reach, and for a message
-    /// without an assistant message id, which recovery could not match. A
-    /// round that skips it dispatches its calls without one; a crash inside it
-    /// asks the model again, and only a call with the same name and arguments
-    /// under the same call id meets the same dedupe key.
+    /// without an assistant message id, which recovery could not match. The
+    /// caller skips it for a fourth kind of round, one with a call whose
+    /// arguments were refused where they entered: the staged message would
+    /// keep an empty argument object for that call. A round that skips it
+    /// dispatches its calls without one; a crash inside it asks the model
+    /// again, and only a call with the same name and arguments under the
+    /// same call id meets the same dedupe key.
     ///
     /// A first commit that fails, or that the checkpointer does not make
     /// durable (it returns no receipt), fails the round before any of its
@@ -3483,6 +3559,18 @@ where
         Ok(self.runtime_turn_authority()?.scalars().terminal_cause_kind)
     }
 
+    /// The declaration the turn's machine holds for the open or completed
+    /// turn: the reason the agent gave through the `no_action` tool. The
+    /// machine is its only owner; the loop never keeps a copy.
+    fn turn_no_action_declaration(
+        &self,
+    ) -> Result<Option<crate::no_action::NoActionDeclaration>, AgentError> {
+        Ok(self
+            .runtime_turn_authority()?
+            .no_action_reason()
+            .map(crate::no_action::NoActionDeclaration::new))
+    }
+
     fn turn_extraction_attempts(&self) -> Result<u32, AgentError> {
         let scalars = self.runtime_turn_authority()?.scalars();
         u32::try_from(scalars.extraction_attempts).map_err(|_| {
@@ -3974,9 +4062,14 @@ where
             // test clock cannot leave the loop re-arming forever).
             let model_call_started = crate::time_compat::Instant::now();
             let wait_outcome = 'wait: {
-                let call_fut = request_attempt
-                    .attempt
-                    .stream_response(assistant_message_id);
+                let call_fut = match self.run_model_request_counter.as_ref() {
+                    Some(counter) => request_attempt
+                        .attempt
+                        .stream_response_counted(assistant_message_id, counter),
+                    None => request_attempt
+                        .attempt
+                        .stream_response(assistant_message_id),
+                };
                 let mut call_fut = std::pin::pin!(call_fut);
                 let call_started = crate::time_compat::DeadlineInstant::now();
                 // The call runs once before any deadline is checked, and its
@@ -4149,7 +4242,11 @@ where
                             .map_or(self.client.provider(), |client| {
                                 client.selection().provider()
                             });
-                        let error = AgentError::llm_empty_response(provider.as_str());
+                        let error = AgentError::llm_empty_response_at_stop(
+                            provider.as_str(),
+                            result.stop_reason(),
+                            result.blocks(),
+                        );
                         match self
                             .recover_llm_failure_in_own_frame(
                                 error,
@@ -4903,6 +5000,45 @@ where
         }
     }
 
+    /// Tell the model that a compaction is near, once per compaction cycle
+    /// and only when the handover tool is in the session's surface: one
+    /// `Generic` notice whose runtime-notice block (category
+    /// [`crate::compact::COMPACTION_NEAR_NOTICE_CATEGORY`]) records the tool
+    /// and the boundary it was given at. The surface is what the model is
+    /// offered: a tool the session's filters hide, or one no dispatcher of
+    /// the session holds, is not in it, and a notice would name a tool the
+    /// model cannot call. A notice counts for the current cycle when its
+    /// boundary is past the session's last compaction, so the cycle is read
+    /// from the transcript and the cadence and nothing else is stored.
+    fn tell_compaction_is_near(&mut self, session_boundary_index: u64) {
+        let handover_tool = crate::compact::COMPACTION_HANDOVER_TOOL_NAME;
+        if !self
+            .tool_scope
+            .visible_tools()
+            .iter()
+            .any(|tool| tool.name.as_str() == handover_tool)
+        {
+            return;
+        }
+        let last_compaction = self.compaction_cadence.last_compaction_boundary_index;
+        let told_this_cycle = self.session.messages().iter().rev().any(|message| {
+            crate::compact::CompactionNearNotice::of_notice(message).is_some_and(|notice| {
+                last_compaction.is_none_or(|compacted| notice.session_boundary_index > compacted)
+            })
+        });
+        if told_this_cycle {
+            return;
+        }
+        let notice = crate::compact::CompactionNearNotice {
+            handover_tool: handover_tool.to_string(),
+            session_boundary_index,
+        };
+        // A notice that does not encode tells nothing; the check goes on.
+        if let Ok(message) = notice.into_notice() {
+            self.session.push(message);
+        }
+    }
+
     /// [`Self::execute_turn_effects_unboxed`], built and boxed in its own
     /// frame so neither its construction temporaries nor its 12 KB state
     /// (the compaction check's summary call) sit in the poll frames that
@@ -5107,7 +5243,15 @@ where
                             "a compaction request of the session's host was consumed at this check"
                         );
                     }
-                    if compact_on_request || compactor.should_compact(&ctx) {
+                    let compacts = compact_on_request || compactor.should_compact(&ctx);
+                    // A check that does not compact tells the model, once
+                    // per compaction cycle, when a compaction is near: what
+                    // it must not lose it can still write down from the
+                    // turns it has in front of it.
+                    if !compacts && compactor.compaction_is_near(&ctx) {
+                        self.tell_compaction_is_near(current_boundary_index);
+                    }
+                    if compacts {
                         // A writer past its self-fence window sends no
                         // summarization request either. A host's request
                         // this check consumed goes with a refusal here: the
@@ -5318,6 +5462,7 @@ where
                                         )
                                     });
                                 let invocation = crate::agent::compact::CompactionInvocation {
+                                    model_request_counter: self.run_model_request_counter.as_ref(),
                                     authorization: self.model_request_authorization(
                                         self.tool_dispatch_context.run_id().cloned(),
                                         crate::authorization::ModelAuthorizationUse::Compaction,
@@ -5966,6 +6111,11 @@ where
                                 // run writes an assistant message again, a
                                 // provisional tail is not attributable to it.
                                 self.round_commits.note_transcript_rewrite();
+                                // A rewrite that folded away the block of a
+                                // product guidance given at a run start
+                                // returns that guidance to deferred: the
+                                // next fresh run start gives it once more.
+                                self.observe_guidance_folds();
                                 self.last_input_tokens = 0;
                                 // The anchor counted the transcript this
                                 // rewrite replaced; the next answer anchors
@@ -6438,6 +6588,9 @@ where
                 .unwrap_or(usize::MAX)
         });
         self.session = next_session;
+        // A committed rewrite that folded away the block of a product
+        // guidance given at a run start returns that guidance to deferred.
+        self.observe_guidance_folds();
         self.tool_application_observations
             .refresh(self.session.messages());
         self.durable_row_floor = self.session.messages().len();
@@ -7027,6 +7180,186 @@ where
         Ok(())
     }
 
+    /// End the turn whose tool batch declared no action, at the boundary the
+    /// batch reached, without another model request.
+    ///
+    /// The caller has resolved the batch and drained the boundary, and the
+    /// turn's machine holds `declaration`: it refuses `BoundaryContinue` from
+    /// here, so the only way forward is the completed boundary. The run ends
+    /// as an ordinary completion; the session keeps the declaration's one
+    /// record; the result's
+    /// text is what the declaring assistant message said, empty when it said
+    /// nothing. `turns` counts the declaring model turn.
+    ///
+    /// Built and boxed in its own frame, like
+    /// [`Self::execute_turn_effects`]: the end's state lives on the heap, so
+    /// the frames of a turn that reach it reserve a pointer for it, whether
+    /// or not the turn declares no action.
+    #[inline(never)]
+    fn complete_declared_no_action<'a>(
+        &'a mut self,
+        declaration: crate::no_action::NoActionDeclaration,
+        run_id: &'a RunId,
+        turn_count: u32,
+        tool_call_count: u32,
+        event_tx: &'a Option<mpsc::Sender<AgentEvent>>,
+    ) -> BoxedAgentFuture<'a, Result<RunResult, AgentError>> {
+        Box::pin(self.complete_declared_no_action_unboxed(
+            declaration,
+            run_id,
+            turn_count,
+            tool_call_count,
+            event_tx,
+        ))
+    }
+
+    /// [`Self::complete_declared_no_action`], awaited through its boxed form.
+    async fn complete_declared_no_action_unboxed(
+        &mut self,
+        declaration: crate::no_action::NoActionDeclaration,
+        run_id: &RunId,
+        turn_count: u32,
+        tool_call_count: u32,
+        event_tx: &Option<mpsc::Sender<AgentEvent>>,
+    ) -> Result<RunResult, AgentError> {
+        if self.turn_cancel_after_boundary()? {
+            // A cancel observed at this boundary wins: the machine ends the
+            // turn cancelled and drops the declaration with it.
+            let t = self.apply_turn_input(TurnExecutionInput::BoundaryComplete {
+                run_id: run_id.clone(),
+            })?;
+            self.execute_turn_effects(&t, turn_count, event_tx).await?;
+            self.save_session_best_effort(run_id).await?;
+            return self.build_result(turn_count + 1, tool_call_count).await;
+        }
+
+        let (text, assistant_message_id) = self
+            .session
+            .latest_tool_round_assistant_text()
+            .unwrap_or_default();
+        self.run_result_assistant_message = assistant_message_id;
+        let mut result = RunResult {
+            text,
+            session_id: self.session.id().clone(),
+            usage: self.reported_session_usage(),
+            run_usage: self.run_usage_delta(),
+            request_usage: self.run_request_usage.clone(),
+            reasoning_effort: self.run_reasoning_effort.clone(),
+            turns: turn_count + 1,
+            tool_calls: tool_call_count,
+            terminal_cause_kind: None,
+            structured_output: None,
+            extraction_error: None,
+            schema_warnings: None,
+            skill_diagnostics: self.resolve_skill_diagnostics_for_result().await,
+        };
+        self.run_completed_hooks_before_terminal(&mut result, run_id, turn_count, event_tx)
+            .await?;
+
+        let t = self.apply_turn_input(TurnExecutionInput::BoundaryComplete {
+            run_id: run_id.clone(),
+        })?;
+        self.execute_turn_effects(&t, turn_count, event_tx).await?;
+
+        // The one record of this run's declared end, from the machine's
+        // fact, written in the save that removes the run cursor: it becomes
+        // durable with the run's terminal. The result and the terminal
+        // events are those of any completed run.
+        self.session
+            .record_declared_no_action(run_id, &declaration)
+            .map_err(|error| {
+                AgentError::InternalError(format!(
+                    "failed to record the run's declaration of no action: {error}"
+                ))
+            })?;
+        self.commit_model_routing_handoff_and_save_session(run_id)
+            .await?;
+        Ok(result)
+    }
+
+    /// End a run resumed after a restart whose last committed round carried
+    /// the agent's declaration of no action.
+    ///
+    /// The declaring round is in the transcript with its results, and the
+    /// run cursor carried the reason with that round's commit. The turn's
+    /// machine records the reason again and moves from the model boundary a
+    /// resumed run starts at to the turn's boundary; the run then ends
+    /// exactly as the interrupted one would have: the boundary's hooks run,
+    /// a cancel observed there wins, and the session records the declaration.
+    /// Nothing is read from the transcript to decide this and the model is
+    /// not asked again.
+    ///
+    /// `carried_turn_count` is the cursor's count, which includes the
+    /// declaring model turn.
+    ///
+    /// Built and boxed in its own frame, like
+    /// [`Self::complete_declared_no_action`].
+    #[inline(never)]
+    fn end_resumed_declared_no_action<'a>(
+        &'a mut self,
+        run_id: &'a RunId,
+        reason: crate::no_action::KnownNoActionReason,
+        carried_turn_count: u32,
+        tool_call_count: u32,
+        event_tx: &'a Option<mpsc::Sender<AgentEvent>>,
+    ) -> BoxedAgentFuture<'a, Result<RunResult, AgentError>> {
+        Box::pin(self.end_resumed_declared_no_action_unboxed(
+            run_id,
+            reason,
+            carried_turn_count,
+            tool_call_count,
+            event_tx,
+        ))
+    }
+
+    /// [`Self::end_resumed_declared_no_action`], awaited through its boxed
+    /// form.
+    async fn end_resumed_declared_no_action_unboxed(
+        &mut self,
+        run_id: &RunId,
+        reason: crate::no_action::KnownNoActionReason,
+        carried_turn_count: u32,
+        tool_call_count: u32,
+        event_tx: &Option<mpsc::Sender<AgentEvent>>,
+    ) -> Result<RunResult, AgentError> {
+        let declaring_turn = carried_turn_count.saturating_sub(1);
+        self.observe_cancel_after_boundary_request(run_id)?;
+        self.runtime_turn_authority()?
+            .resume_declared_no_action(run_id.clone(), reason)
+            .map_err(|err| {
+                AgentError::InternalError(format!(
+                    "runtime turn-state handle rejected the declaration of no action a resumed \
+                     run carried ({reason}): {err}"
+                ))
+            })?;
+        if let Err(error) = self
+            .drain_turn_boundary(declaring_turn, event_tx.as_ref())
+            .await
+        {
+            self.terminalize_fatal_error(run_id, declaring_turn, event_tx, &error)
+                .await?;
+            return Err(error);
+        }
+        // A cancel dispatched while the boundary hooks ran is observed before
+        // the machine decides the boundary.
+        self.observe_cancel_after_boundary_request(run_id)?;
+        let declaration = self.turn_no_action_declaration()?.ok_or_else(|| {
+            AgentError::InternalError(
+                "the turn's machine holds no declaration right after it recorded the one a \
+                 resumed run carried"
+                    .to_string(),
+            )
+        })?;
+        self.complete_declared_no_action(
+            declaration,
+            run_id,
+            declaring_turn,
+            tool_call_count,
+            event_tx,
+        )
+        .await
+    }
+
     /// The session total as reported and as used for deltas: normalized so
     /// the cache and reasoning counters are subsets of their parent totals.
     /// Sessions saved before 0.8.22 summed raw per-call cache counters, which
@@ -7083,8 +7416,53 @@ where
         // leaves it bound, and a call the host dispatches next carries no
         // round's key.
         self.pending_resumed_round = None;
+        self.pending_resumed_no_action = None;
         self.tool_dispatch_context.clear_round();
-        Box::pin(self.close_run_cursor_at_exit(result)).await
+        let result = Box::pin(self.close_run_cursor_at_exit(result)).await;
+        if result.is_ok() {
+            self.take_carried_completions_of_own_completed_run().await;
+        }
+        result
+    }
+
+    /// The job ends this run's boundaries placed in a request are taken when
+    /// the run commits as completed, by the one party that commits it.
+    ///
+    /// A run a runtime drives (the build requires the runtime's
+    /// execution-kind stamp) is committed by that runtime after this agent
+    /// has returned: the runtime loop's completed-run commit takes the ends,
+    /// and the agent never does. An agent no runtime drives has no later
+    /// commit: its own run's `Ok` return is the commit, so it takes them
+    /// here. A run that returns an error takes nothing on either path, so
+    /// its ends are told to the next run.
+    async fn take_carried_completions_of_own_completed_run(&mut self) {
+        if self.runtime_execution_kind_required || self.completion_feed.is_none() {
+            return;
+        }
+        let (Some(registry), Some(run_id)) = (
+            self.ops_lifecycle.clone(),
+            self.runtime_started_run_id.clone(),
+        ) else {
+            return;
+        };
+        let run_id = &run_id;
+        match crate::ops_lifecycle::take_carried_completions(
+            registry.as_ref(),
+            run_id,
+            self.epoch_cursor_state.as_deref(),
+        )
+        .await
+        {
+            Ok(Some(applied)) => self.applied_cursor = applied,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(
+                    %run_id,
+                    %error,
+                    "the job ends this completed run carried were not taken; the next run is told them again"
+                );
+            }
+        }
     }
 
     #[allow(unused_assignments)]
@@ -7167,6 +7545,11 @@ where
             // A resumed run continues its own usage account. A suspension
             // this agent recorded belongs to another run and is discarded.
             Some(carried) => {
+                // A send between the last round commit and process loss has no
+                // durable witness. Even a carried turn count cannot prove it.
+                if let Some(counter) = &self.run_model_request_counter {
+                    counter.mark_unobserved();
+                }
                 self.run_usage_suspended_run = None;
                 match carried.usage.clone() {
                     Some(usage) => {
@@ -7314,7 +7697,14 @@ where
         // session's route before the run is announced: a level the route
         // does not take ends the run with the typed refusal, and no
         // `run_started` is published for it.
-        let run_start_reasoning_effort = match self.resolve_run_start_reasoning_effort() {
+        // Bringing the level source up to date can wait on the account. A
+        // host that stops the run there has a run that showed nobody its
+        // start: it owes no sink a terminal.
+        self.run_lifecycle_publication
+            .set_start_pending(resumed.is_some() || run_input.is_some());
+        let judged = self.resolve_run_start_reasoning_effort().await;
+        self.run_lifecycle_publication.set_start_pending(false);
+        let run_start_reasoning_effort = match judged {
             Ok(resolution) => resolution,
             Err(error) => {
                 self.terminalize_fatal_error(&run_id, turn_count, &event_tx, &error)
@@ -7355,6 +7745,22 @@ where
             run_id: run_id.clone(),
         })?;
         self.execute_turn_effects(&t, turn_count, &event_tx).await?;
+
+        // A run resumed after the commit of a round whose tools declared no
+        // action ends as it declared, before any model boundary of its own:
+        // no request is prepared and no turn limit is weighed for a turn that
+        // has already ended in everything but its terminal.
+        if let Some(reason) = self.pending_resumed_no_action.take() {
+            return self
+                .end_resumed_declared_no_action(
+                    &run_id,
+                    reason,
+                    turn_count,
+                    tool_call_count,
+                    &event_tx,
+                )
+                .await;
+        }
 
         // Helper to conditionally emit events (only when listener exists).
         // Also forwards to the event tap for interaction-scoped subscribers.
@@ -7592,6 +7998,18 @@ where
                     // A cancel dispatched while the boundary hooks ran is
                     // observed before the machine decides the boundary.
                     self.observe_cancel_after_boundary_request(&run_id)?;
+                    if let Some(declaration) = self.turn_no_action_declaration()? {
+                        // The batch declared no action: the turn ends here.
+                        return self
+                            .complete_declared_no_action(
+                                declaration,
+                                &run_id,
+                                turn_count,
+                                tool_call_count,
+                                &event_tx,
+                            )
+                            .await;
+                    }
                     let t = self.apply_turn_input(TurnExecutionInput::BoundaryContinue {
                         run_id: run_id.clone(),
                     })?;
@@ -7744,12 +8162,28 @@ where
         resumed: ResumedToolRound,
     ) -> Result<CallingLlmStep, AgentError> {
         let tool_defs = self.apply_calling_llm_tool_scope(ctx).await?;
-        let assistant_msg = resumed.assistant_message.clone();
+        // The staged calls are checked as the calls of a fresh response are:
+        // a call whose arguments are refused where they enter the session
+        // keeps an empty argument object and is not dispatched again. It is
+        // answered as a call whose outcome is unknown, since the run that
+        // staged it may have dispatched it
+        // ([`Agent::partition_resumed_calls`]). A round this build stages
+        // holds no such call, since a round with a refused call takes no
+        // first commit; a round staged any other way meets the same check.
+        let mut assistant_msg = resumed.assistant_message.clone();
+        let mut refused_arguments = BTreeMap::new();
+        super::settle_refused_tool_use_blocks(&mut assistant_msg.blocks, &mut refused_arguments)
+            .map_err(|error| {
+                AgentError::InternalError(format!(
+                    "failed to settle refused tool-call arguments: {error}"
+                ))
+            })?;
         let assistant = CallingLlmAssistantTurn {
             assistant_text: assistant_msg.to_string(),
             stop_reason: assistant_msg.stop_reason.unwrap_or(StopReason::ToolUse),
             // Accounted when the model answered, before the restart.
             usage: None,
+            refused_arguments,
             assistant_msg,
         };
         self.run_calling_llm_tool_phase(ctx, false, &tool_defs, assistant, Some(resumed))
@@ -7757,7 +8191,22 @@ where
     }
     /// Boundary steps 0–3b: auth/MCP/background-job synthetic notice
     /// refresh and completion-feed delivery admission.
-    async fn refresh_calling_llm_boundary_notices(
+    ///
+    /// Built and boxed in its own frame, like
+    /// [`Self::execute_turn_effects`]: the refresh's state lives on the
+    /// heap, so the boundary's frame, which stays under the model call and
+    /// the tool phase of every turn, reserves a pointer for it.
+    #[inline(never)]
+    fn refresh_calling_llm_boundary_notices<'a>(
+        &'a mut self,
+        ctx: &'a mut CallingLlmTurnCtx<'_>,
+    ) -> BoxedAgentFuture<'a, Result<CallingLlmBoundaryGate, AgentError>> {
+        Box::pin(self.refresh_calling_llm_boundary_notices_unboxed(ctx))
+    }
+
+    /// [`Self::refresh_calling_llm_boundary_notices`], awaited through its
+    /// boxed form.
+    async fn refresh_calling_llm_boundary_notices_unboxed(
         &mut self,
         ctx: &mut CallingLlmTurnCtx<'_>,
     ) -> Result<CallingLlmBoundaryGate, AgentError> {
@@ -7866,7 +8315,52 @@ where
         if let (Some(feed), Some(registry)) =
             (self.completion_feed.as_ref(), self.ops_lifecycle.as_deref())
         {
-            let batch = feed.list_since(self.applied_cursor);
+            // Where this run lists from. A registry that carries answers it
+            // for this run: the run's own carry when it carries, so each end
+            // is listed once within the run, and otherwise what completed
+            // runs have taken, so an end whose carrying run failed, was
+            // cancelled or never committed is listed again. A registry that
+            // carries nothing leaves the agent its own cursor, which takes
+            // an end when it is placed in a request.
+            //
+            // The order this rests on: the classification, the listing and
+            // the carry below are steps of this one boundary of this one
+            // run, and no other boundary of the session runs between them
+            // (a session's boundaries run one after another on its agent).
+            // So `first_told_after`, read here before the carry raises the
+            // carried cursor, still names what earlier requests held when
+            // the events below are chosen. And the commit that takes the
+            // previous run's carry is applied before this run starts: by
+            // the runtime loop's commit child before the loop starts the
+            // next run, or by the agent itself when its own run returns.
+            let told_through = match registry.classify_completion_told_through(ctx.run_id) {
+                Ok(told_through) => told_through,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "generated completion cursor authority refused the told-through classification"
+                    );
+                    // The same admission class as a refused cursor: nothing
+                    // of this boundary's feed delivery is decided yet.
+                    tokio::task::yield_now().await;
+                    return Ok(CallingLlmBoundaryGate::Deferred);
+                }
+            };
+            let (list_after, first_told_after) = match told_through {
+                Some(told) => {
+                    // The agent's own cursor is the committed projection: it
+                    // follows the registry's applied cursor, which a
+                    // completed run's commit moves.
+                    if let Ok(Some(applied)) = registry.completion_cursor(
+                        crate::ops_lifecycle::CompletionCursorConsumer::AgentApplied,
+                    ) {
+                        self.applied_cursor = applied;
+                    }
+                    (told.cursor, told.first_told_after)
+                }
+                None => (self.applied_cursor, self.applied_cursor),
+            };
+            let batch = feed.list_since(list_after);
             let mut delivery_authority_ok = true;
             let mut prepared_entries = Vec::new();
             for entry in &batch.entries {
@@ -7904,7 +8398,98 @@ where
             }
 
             if delivery_authority_ok {
-                for (entry, enrichment) in prepared_entries {
+                // A job whose durable completion record this transcript
+                // already holds has been reported to the agent: the record
+                // names the job, its status and its result. Its end still
+                // counts as delivered (the event is emitted, the cursor
+                // moves); only the refresh notice, which would tell the same
+                // end a second time, is left out. The record names the job
+                // by the id of the registry's starter fact; the notice names
+                // it by the process-local enrichment's id, or by the
+                // operation id without one. Both are matched, so a missing
+                // enrichment does not tell the end twice.
+                let recorded_jobs: std::collections::HashSet<String> =
+                    if prepared_entries.is_empty() {
+                        std::collections::HashSet::new()
+                    } else {
+                        self.session
+                            .messages()
+                            .iter()
+                            .filter_map(|message| match message {
+                                Message::SystemNotice(notice) => {
+                                    notice.persisted_background_job_id().map(str::to_string)
+                                }
+                                _ => None,
+                            })
+                            .collect()
+                    };
+                // An end whose notice the transcript keeps inside its
+                // committed row boundary is in this request already: a round
+                // or a failure commit of an earlier run that did not
+                // complete wrote it, and the refresh retains it in place. An
+                // end told again must not get a second notice beside it,
+                // which happens when another end is told with it (the
+                // refresh's own no-op covers only an unchanged set). The end
+                // is still carried by this run with the watermark; only the
+                // repeated notice is left out, as for a job whose durable
+                // record the transcript holds.
+                let retained_notice_jobs = if prepared_entries.is_empty() {
+                    std::collections::HashSet::new()
+                } else {
+                    self.session.retained_background_job_notice_ids()
+                };
+                // A background job, or a monitor, whose process the host's
+                // recovery found still running and killed, after the host
+                // stopped abruptly, is told by the
+                // recovery notice the transcript holds: it names the job and
+                // says that it was terminated. The end the job's record then
+                // takes, its worker lost, is that same loss; a job notice
+                // for it would tell the one lost job a second time. The jobs
+                // such notices name are read here; an end is matched to one
+                // below only where the ledger answers it typed as the
+                // lost-worker end.
+                let recovery_killed_jobs = if prepared_entries.is_empty() {
+                    std::collections::HashSet::new()
+                } else {
+                    self.session.recovery_killed_job_ids()
+                };
+                // The durable identity of the job behind each end, read from
+                // the ledger of job end delivery when the transcript keeps a
+                // record or a notice an end could belong to. The ids this
+                // process holds for an operation (the enrichment's, the
+                // starter fact's) end with their registration: after an
+                // unload or a restart the kept record still names the job
+                // by its own id, and only the job's durable record names it
+                // so too. Where the ledger cannot answer for an operation
+                // the end is matched by the process's ids alone and is told
+                // by its notice: an end is never left untold on a guess.
+                let durable_jobs = if recorded_jobs.is_empty()
+                    && retained_notice_jobs.is_empty()
+                    && recovery_killed_jobs.is_empty()
+                {
+                    Vec::new()
+                } else {
+                    match registry.job_end_delivery_ledger() {
+                        Some(ledger) => {
+                            let operations: Vec<_> = prepared_entries
+                                .iter()
+                                .map(|(entry, _)| entry.operation_id.clone())
+                                .collect();
+                            ledger.durable_jobs_behind(&operations).await
+                        }
+                        None => Vec::new(),
+                    }
+                };
+                for (index, (entry, enrichment)) in prepared_entries.into_iter().enumerate() {
+                    let (durable_job_id, worker_lost) = match durable_jobs.get(index) {
+                        Some(crate::ops_lifecycle::DurableJobBehind::Job(job_id)) => {
+                            (Some(job_id.as_str()), false)
+                        }
+                        Some(crate::ops_lifecycle::DurableJobBehind::LostJob(job_id)) => {
+                            (Some(job_id.as_str()), true)
+                        }
+                        _ => (None, false),
+                    };
                     let job_id = enrichment
                         .as_ref()
                         .map(|e| e.job_id.clone())
@@ -7918,12 +8503,65 @@ where
                         .unwrap_or_else(|| terminal_outcome_detail(&entry.terminal_outcome));
                     let terminal_status =
                         BackgroundJobTerminalStatus::from_terminal_outcome(&entry.terminal_outcome);
-                    prepared_background_job_events.push((
-                        job_id.clone(),
-                        entry.display_name.clone(),
-                        terminal_status,
-                        detail.clone(),
-                    ));
+                    // One host event per end: an end told again (an earlier
+                    // run's request held it) emitted its event then.
+                    if entry.seq > first_told_after {
+                        prepared_background_job_events.push((
+                            entry.operation_id.clone(),
+                            job_id.clone(),
+                            entry.display_name.clone(),
+                            terminal_status,
+                            detail.clone(),
+                        ));
+                    }
+                    let recorded = recorded_jobs.contains(&job_id)
+                        || durable_job_id.is_some_and(|job_id| recorded_jobs.contains(job_id))
+                        || (!recorded_jobs.is_empty()
+                            && registry
+                                .classify_operation_starter_continuation(&entry.operation_id)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|job| recorded_jobs.contains(&job.job_id)));
+                    if recorded {
+                        continue;
+                    }
+                    // Matched like the record above: by the notice's own id,
+                    // by the id of the job's durable record, and by the id
+                    // of the registry's starter fact, so an enrichment lost
+                    // since the notice was written does not tell the end
+                    // twice.
+                    let retained = retained_notice_jobs.contains(&job_id)
+                        || durable_job_id
+                            .is_some_and(|job_id| retained_notice_jobs.contains(job_id))
+                        || (!retained_notice_jobs.is_empty()
+                            && registry
+                                .classify_operation_starter_continuation(&entry.operation_id)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|job| retained_notice_jobs.contains(&job.job_id)));
+                    if retained {
+                        continue;
+                    }
+                    // Told by the recovery notice: the ledger answers the end
+                    // typed as the lost-worker end, and a recovery notice in
+                    // the transcript names that job, by its durable id, as
+                    // killed by recovery. No word of the end is read. The
+                    // end's event is emitted above and the run carries the
+                    // end with the watermark, as for a kept record. Every
+                    // other end is told by its notice: another end of a job
+                    // such a notice names (the job ran again), an end the
+                    // ledger cannot answer for, and a lost-worker end beside
+                    // a recovery notice of any other cessation (for example
+                    // the process had already exited, its group was
+                    // reassigned, or it ended with the host's previous boot
+                    // or container), whose words do not say that the job's
+                    // record ended: a stated limit, told by both.
+                    let told_by_recovery_notice = worker_lost
+                        && durable_job_id
+                            .is_some_and(|job_id| recovery_killed_jobs.contains(job_id));
+                    if told_by_recovery_notice {
+                        continue;
+                    }
 
                     let notice = background_job_completion_notice(
                         &entry.display_name,
@@ -7945,7 +8583,8 @@ where
                     ));
                 }
 
-                background_job_cursor_advance = Some((registry, batch.watermark));
+                background_job_cursor_advance =
+                    Some((registry, batch.watermark, told_through.is_some()));
             } else {
                 background_job_refresh_ready = false;
             }
@@ -7974,23 +8613,39 @@ where
             // entries are retryable. If cursor authority refuses,
             // the idempotent notice replacement may be retried but
             // no event is emitted early.
-            let delivery_committed = if let Some((registry, watermark)) =
+            //
+            // A registry that carries records only that this run's requests
+            // hold the ends through the watermark: nothing is taken here.
+            // The run's commit as completed takes them; without it the next
+            // run is told them again.
+            let delivery_committed = if let Some((registry, watermark, carried)) =
                 background_job_cursor_advance
             {
-                match registry.advance_completion_cursor(
-                    crate::ops_lifecycle::CompletionCursorConsumer::AgentApplied,
-                    watermark,
-                    self.epoch_cursor_state.as_deref(),
-                ) {
-                    Ok(cursor) => {
-                        self.applied_cursor = cursor;
+                let published = if carried {
+                    registry
+                        .carry_completion_cursor(ctx.run_id, watermark)
+                        .map(|_carried| None)
+                } else {
+                    registry
+                        .advance_completion_cursor(
+                            crate::ops_lifecycle::CompletionCursorConsumer::AgentApplied,
+                            watermark,
+                            self.epoch_cursor_state.as_deref(),
+                        )
+                        .map(Some)
+                };
+                match published {
+                    Ok(advanced) => {
+                        if let Some(cursor) = advanced {
+                            self.applied_cursor = cursor;
+                        }
                         true
                     }
                     Err(err) => {
                         tracing::warn!(
                             error = %err,
                             cursor = watermark,
-                            "generated completion cursor authority rejected agent-applied cursor advance"
+                            "generated completion cursor authority rejected the agent's completion cursor publication"
                         );
                         background_job_delivery_committed = false;
                         false
@@ -8000,9 +8655,39 @@ where
                 true
             };
             if delivery_committed {
-                for (job_id, display_name, terminal_status, detail) in
-                    prepared_background_job_events
+                // Once per end, ever. This registration's rule chose the
+                // ends it tells for the first time; an end of a durable job
+                // may have been told, and its event emitted, by an earlier
+                // registration of the session (an unload, a restart). The
+                // job's own record holds that, and it is claimed before
+                // anything is emitted: an end recorded before, or one whose
+                // record says nothing, emits no event.
+                let job_end_ledger = if prepared_background_job_events.is_empty() {
+                    None
+                } else {
+                    self.ops_lifecycle
+                        .as_ref()
+                        .and_then(|registry| registry.job_end_delivery_ledger())
+                };
+                let claims = match job_end_ledger {
+                    Some(ledger) => {
+                        let operations: Vec<_> = prepared_background_job_events
+                            .iter()
+                            .map(|event| event.0.clone())
+                            .collect();
+                        Some(ledger.claim_end_host_events(&operations).await)
+                    }
+                    None => None,
+                };
+                for (index, (_operation_id, job_id, display_name, terminal_status, detail)) in
+                    prepared_background_job_events.into_iter().enumerate()
                 {
+                    let emits = claims
+                        .as_ref()
+                        .is_none_or(|claims| claims.get(index).is_some_and(|claim| claim.emits()));
+                    if !emits {
+                        continue;
+                    }
                     emit_phase_event!(
                         self,
                         ctx,
@@ -8210,6 +8895,14 @@ where
         let (mut result, mut effects, async_ops) = match dispatched {
             Ok(mut outcome) => {
                 outcome.clear_terminal_cause();
+                // A decided consent's retained attempt runs at a boundary, in
+                // no round of the turn: no batch ends with it, so a
+                // declaration of no action it carries is refused, typed, and
+                // the turn goes on.
+                crate::no_action::refuse_no_action_declaration(
+                    &mut outcome,
+                    crate::no_action::NoActionRefusal::NoTurnRound,
+                );
                 (outcome.result, outcome.session_effects, outcome.async_ops)
             }
             Err(error) => (
@@ -8219,6 +8912,23 @@ where
             ),
         };
         result.tool_use_id.clone_from(&tool_use_id);
+        // A result whose structured data the session cannot keep is not
+        // kept, as in a round: the attempt has run, and its feedback is the
+        // tool error that says so. The assistant blocks the attempt appends
+        // are held to the same check, and with a fault in one they are
+        // dropped.
+        if let Some(unkept) =
+            crate::reserved_json_key::UnkeptToolResult::of_outcome(&result, &mut effects)
+        {
+            let settlement_failures = std::mem::take(&mut result.settlement_failures);
+            result = crate::ops::terminal_tool_outcome_for_error(
+                tool_use_id.clone(),
+                unkept
+                    .into_tool_error()
+                    .with_settlement_failures(settlement_failures),
+            )
+            .result;
+        }
         let provenance = self
             .tools
             .tools()
@@ -8573,11 +9283,19 @@ where
                         // Represent runtime notices as user-scoped synthetic context
                         // (same pattern as peer lifecycle updates) so this does not
                         // mutate or replace any ordered System event.
-                        self.session.push(synthetic_notice_block_message(
-                            SystemNoticeKind::ToolScope,
-                            format!("Tool configuration changed at turn boundary: {status}"),
-                            crate::types::SystemNoticeBlock::ToolConfig { payload },
-                        ));
+                        //
+                        // The notice tells the model that the tools it is
+                        // offered changed, so it is written only when they
+                        // did. A base tool that joined or left behind a
+                        // filter or the turn's overlay changes nothing the
+                        // model can call; the event above still reports it.
+                        if applied.visible_changed() {
+                            self.session.push(synthetic_notice_block_message(
+                                SystemNoticeKind::ToolScope,
+                                format!("Tool configuration changed at turn boundary: {status}"),
+                                crate::types::SystemNoticeBlock::ToolConfig { payload },
+                            ));
+                        }
                     }
                     let visible_names_set = applied
                         .visible_names
@@ -8617,13 +9335,38 @@ where
                                                     .collect()
                                             })
                                             .unwrap_or_default();
-                                    hidden_deferred_catalog_names(
+                                    let hidden = hidden_deferred_catalog_names(
                                         catalog.as_ref(),
                                         &visible_names_set,
                                     )
                                     .into_iter()
                                     .filter(|name| !closed_by_grant_gate.contains(name))
-                                    .collect()
+                                    .collect::<BTreeSet<_>>();
+                                    // The notice offers only what the
+                                    // session's filters allow: a tool they
+                                    // do not allow is not announced as
+                                    // available. The scope's own filters
+                                    // decide, as they do for the search.
+                                    // They are composed once for the
+                                    // boundary, however many names it asks
+                                    // them about, and not at all when there
+                                    // is no name to ask about; when they
+                                    // cannot be read, nothing is offered. A
+                                    // name offered at an earlier boundary
+                                    // and no longer allowed leaves this set,
+                                    // so the delta below reports it once as
+                                    // no longer available.
+                                    if hidden.is_empty() {
+                                        hidden
+                                    } else {
+                                        match self.tool_scope.staged_session_filters() {
+                                            Ok(filters) => hidden
+                                                .into_iter()
+                                                .filter(|name| filters.allows(name.as_str()))
+                                                .collect(),
+                                            Err(_) => BTreeSet::new(),
+                                        }
+                                    }
                                 })
                                 .unwrap_or_default()
                         } else {
@@ -9846,6 +10589,17 @@ where
         // ends the run, so the next provider turn always mints a fresh id and
         // an id is never on two committed rows.
         *ctx.reserved_assistant_message = None;
+        // Tool calls whose arguments are refused where they enter the
+        // session: the ones reported with the response, and every call whose
+        // arguments use a key the JSON layer reserves for itself. From here
+        // on each is a call with an empty argument object, and its round
+        // answers it with a tool error in place of dispatching it.
+        let mut result = result;
+        let refused_arguments = result.settle_refused_tool_arguments().map_err(|error| {
+            AgentError::InternalError(format!(
+                "failed to settle refused tool-call arguments: {error}"
+            ))
+        })?;
         let response_controller = if *ctx.controller_feedback {
             self.tool_dispatch_context
                 .work_authorization()
@@ -10161,7 +10915,11 @@ where
         let has_visible_or_actionable =
             turn_has_visible_or_actionable || *ctx.run_has_visible_or_actionable_output;
         if self.classify_assistant_output_terminal(has_visible_or_actionable)? {
-            let error = AgentError::llm_empty_response(self.client.provider().as_str());
+            let error = AgentError::llm_empty_response_at_stop(
+                response_provider.as_str(),
+                stop_reason,
+                &assistant_msg.blocks,
+            );
             if in_extraction {
                 return Ok(CallingLlmGate::Done(
                     self.complete_extraction_failed(
@@ -10324,6 +11082,7 @@ where
             assistant_text,
             stop_reason,
             usage: turn_usage,
+            refused_arguments,
         }))
     }
     /// Tool-call turn: admission, dispatch, outcome collection, and the
@@ -10347,6 +11106,7 @@ where
             assistant_msg,
             stop_reason,
             usage,
+            refused_arguments,
             ..
         } = assistant;
         if in_extraction {
@@ -10434,7 +11194,14 @@ where
         // resumed round's first commit is the tail it resumed from. Boxed so
         // the checkpoint future stays out of this driver's frame, which sits
         // beneath the executing tools.
+        //
+        // A round with a call whose arguments were refused takes none: its
+        // message keeps an empty argument object for that call, and a run
+        // resumed from it would dispatch the call with it. A crash inside
+        // such a round asks the model again, as in any round without a first
+        // commit.
         if resumed.is_none()
+            && refused_arguments.is_empty()
             && let Err(error) = Box::pin(self.commit_round_tools_pending(ctx, &assistant_msg)).await
         {
             self.terminalize_round_failure(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
@@ -10456,9 +11223,13 @@ where
             .map(|(tool_index, (tc, args))| (tool_index, tc, args))
             .collect::<Vec<_>>();
         let (indexed_calls, mut interrupted_calls) = match resumed.as_ref() {
-            Some(round) => self.partition_resumed_calls(round, indexed_calls),
+            Some(round) => self.partition_resumed_calls(round, indexed_calls, &refused_arguments),
             None => (indexed_calls, Vec::new()),
         };
+        // A fresh response's calls with refused arguments: none of them was
+        // dispatched. A resumed round's were answered by the split above.
+        let (indexed_calls, mut calls_with_refused_arguments) =
+            answer_refused_arguments(indexed_calls, &refused_arguments);
         let CallingLlmToolAdmission {
             executable_tool_calls,
             mut refused_tool_calls,
@@ -10469,6 +11240,7 @@ where
             interrupt_resumed_refusals(&mut refused_tool_calls);
         }
         refused_tool_calls.append(&mut interrupted_calls);
+        refused_tool_calls.append(&mut calls_with_refused_arguments);
 
         // Execute all allowed tool calls in parallel, bounding
         // concurrency with a semaphore and applying the typed
@@ -10484,7 +11256,10 @@ where
         // the permit wait, the fence wait counts against the call's own
         // deadline: a call whose deadline passes while it waits ends as a
         // tool timeout although it never started, and a call that starts
-        // after a wait runs with what is left of its deadline.
+        // after a wait runs with what is left of its deadline. Every call's
+        // deadline counts from the batch's one start, and a call that gets
+        // its permit with less than the floor left of its deadline
+        // (`tool_call_start_floor`) ends as a tool timeout there, unstarted.
         let suspendable_run = self.suspendable_run_id();
         let fence = self
             .checkpointer
@@ -10498,6 +11273,12 @@ where
             self.tools_config.max_concurrent.max(1),
             executable_tool_calls,
             fence.clone(),
+            // The session's outer bound, as its host set it by now: read
+            // once for the batch, applied to every call from the batch's
+            // start.
+            self.tool_call_outer_bound
+                .as_ref()
+                .and_then(|slot| slot.get()),
         )
         .await;
         // A fence refusal fails the round before its results are collected
@@ -10535,10 +11316,20 @@ where
     /// dispatched again (each through admission, with its pre-tool hooks,
     /// visibility check and review, as any call), and the results of the
     /// calls that are not, at their own positions in the batch.
+    ///
+    /// A staged call whose arguments this resume refused
+    /// (`refused_arguments`) is not dispatched again and is answered as a
+    /// call whose outcome is unknown, whatever its class and whatever its
+    /// process custody evidence says (also that its process never started):
+    /// only a build without the check stages such a call, and the run that
+    /// staged it may have dispatched it. Its class is not asked, since the
+    /// execution plan that tells a detached call is resolved from the call's
+    /// arguments.
     fn partition_resumed_calls(
         &self,
         round: &ResumedToolRound,
         calls: Vec<(usize, ToolCallOwned, ToolCallArguments)>,
+        refused_arguments: &BTreeMap<String, crate::ToolArgumentsRefusal>,
     ) -> (
         Vec<(usize, ToolCallOwned, ToolCallArguments)>,
         Vec<ToolDispatchResult>,
@@ -10546,7 +11337,13 @@ where
         let mut rerun = Vec::with_capacity(calls.len());
         let mut interrupted = Vec::new();
         for (tool_index, tc, args) in calls {
-            match self.resumed_call_disposition(round, &tc) {
+            let disposition = match refused_arguments.get(tc.id.as_str()) {
+                Some(refusal) => ResumedCallDisposition::Interrupted {
+                    reason: refusal.interrupted_staged_call_reason(),
+                },
+                None => self.resumed_call_disposition(round, &tc),
+            };
+            match disposition {
                 ResumedCallDisposition::Rerun => rerun.push((tool_index, tc, args)),
                 ResumedCallDisposition::Interrupted { reason } => {
                     let error = ToolError::OutcomeUncertain {
@@ -10573,7 +11370,9 @@ where
     ///   declares itself non-resumable,
     ///
     /// which get an outcome-uncertain result instead: they are not run again,
-    /// and the model decides.
+    /// and the model decides. A staged call whose arguments the resume
+    /// refused does not come here: [`Agent::partition_resumed_calls`]
+    /// answers it before its class is asked.
     fn resumed_call_disposition(
         &self,
         round: &ResumedToolRound,
@@ -10713,12 +11512,9 @@ where
                 .await;
         }
 
-        for ((tool_index, tc, _args), pre_tool_report) in tool_calls.into_iter().zip(
-            collected
-                .into_iter()
-                .map(|execution| execution.into_result()),
-        ) {
-            let pre_tool_report = match pre_tool_report {
+        for ((tool_index, tc, _args), execution) in tool_calls.into_iter().zip(collected) {
+            let payload_not_carried = execution.denial_payload_not_carried;
+            let pre_tool_report = match execution.into_result() {
                 Ok(report) => report,
                 Err(AgentError::HookLaunchRefused {
                     reason: crate::hooks::HookFailureReason::ConfinementRefused { refusal },
@@ -10753,9 +11549,14 @@ where
                 }
             };
 
-            if let Some(denial) = pre_tool_report.denial(HookPoint::PreToolExecution) {
+            if let Some(mut denial) = pre_tool_report.denial(HookPoint::PreToolExecution) {
                 // The entered guardrail's decision refuses only this attempted
                 // tool. The same settlement path retains ordering and siblings.
+                // Where the hook's payload was not carried, the model's
+                // feedback says so in the payload's place.
+                if let Some(fault) = payload_not_carried {
+                    denial.payload = Some(super::hook_impl::denial_payload_not_carried(fault));
+                }
                 refused_tool_calls.push((
                     tool_index,
                     tc,
@@ -10865,11 +11666,46 @@ where
         let mut accumulated_session_effects = Vec::<crate::ops::SessionEffect>::new();
         let mut callback_pending: Vec<crate::error::PendingCallbackToolCall> = Vec::new();
         let mut deferred_failure = None;
+        // Where this batch cannot end the turn, a declaration of no action in
+        // it is refused, typed, before its call's answer is published or
+        // staged: the tool's own answer says the turn ends, and here it does
+        // not. A call of the batch that waits for an external callback
+        // suspends the turn; a run that owes an answer in a required output
+        // form cannot end without it, whether the run's own schema demands
+        // it or the host that started this turn said so (a flow step whose
+        // output is JSON); a turn that answers a prompt a person or a caller
+        // sent owes them an answer; a turn authority that records no
+        // declaration cannot end the turn by one.
+        let no_action_refusal = if dispatch_results
+            .iter()
+            .any(|(_, _, result, _)| matches!(result, Err(error) if error.is_callback_pending()))
+        {
+            Some(crate::no_action::NoActionRefusal::TurnSuspended)
+        } else if self.config.output_schema.is_some() || self.turn_output_form_required {
+            Some(crate::no_action::NoActionRefusal::OutputFormRequired)
+        } else if self.turn_answers_operator_prompt {
+            Some(crate::no_action::NoActionRefusal::AnswersOperatorPrompt)
+        } else if !self.runtime_turn_authority()?.records_no_action() {
+            Some(crate::no_action::NoActionRefusal::NotSupported)
+        } else {
+            None
+        };
+        // A declaration that the agent takes no action is not a session
+        // mutation and rides on no effect: it goes to the turn's machine once
+        // the round's effects are applied. The last declaration of a batch
+        // stands.
+        let mut no_action_declared = None;
         for (_, tc, dispatch_result, duration_ms) in dispatch_results {
             let mut tool_session_effects = Vec::new();
             let mut timed_out_ms = None;
             let mut tool_result = match dispatch_result {
                 Ok(mut outcome) => {
+                    if let Some(refusal) = no_action_refusal {
+                        crate::no_action::refuse_no_action_declaration(&mut outcome, refusal);
+                    }
+                    if let Some(reason) = outcome.take_no_action_declaration() {
+                        no_action_declared = Some(reason);
+                    }
                     if let Some(crate::ops::ToolDispatchTerminalCause::RuntimeToolError { error }) =
                         outcome.terminal_cause()
                     {
@@ -10937,6 +11773,31 @@ where
 
             if tool_result.tool_use_id.is_empty() {
                 tool_result.tool_use_id = tc.id.clone();
+            }
+
+            // A result whose structured data the session cannot keep (it
+            // uses a key the JSON layer reserves for itself, or cannot be
+            // written in the canonical form) is not kept: the tool has run,
+            // so its call is answered with a tool error that says so. This
+            // stands in front of the post-tool hooks and of every event, so
+            // none of them is handed the data. The assistant blocks the
+            // tool appends are held to the same check here, whatever its
+            // result holds, in front of the staging of a suspended turn:
+            // with a fault in one, the blocks this call appends are
+            // dropped. What the tool did, the work it started and its
+            // other session effects stand.
+            if let Some(unkept) = crate::reserved_json_key::UnkeptToolResult::of_outcome(
+                &tool_result,
+                &mut tool_session_effects,
+            ) {
+                let settlement_failures = std::mem::take(&mut tool_result.settlement_failures);
+                tool_result = crate::ops::terminal_tool_outcome_for_error(
+                    tc.id.clone(),
+                    unkept
+                        .into_tool_error()
+                        .with_settlement_failures(settlement_failures),
+                )
+                .result;
             }
 
             // Reject unsupported video tool results BEFORE any
@@ -11098,6 +11959,7 @@ where
             pending_op_refs: all_async_ops,
             pending_ops_by_call,
             accumulated_session_effects,
+            no_action_declared,
             callback_pending,
             deferred_failure,
         })
@@ -11117,6 +11979,7 @@ where
             pending_op_refs,
             pending_ops_by_call,
             accumulated_session_effects,
+            no_action_declared,
             mut callback_pending,
             deferred_failure,
         } = batch;
@@ -11238,6 +12101,19 @@ where
             // above), so there are no images to publish from them.
             self.apply_session_effects(&pre_tool_effects, Some(ctx.run_id))?;
         }
+        if !callback_batch_pending && let Some(reason) = no_action_declared {
+            // The turn's machine owns the declaration: it records the
+            // reason and from here on refuses to continue the turn past its
+            // next boundary.
+            self.runtime_turn_authority()?
+                .declare_no_action(ctx.run_id.clone(), reason)
+                .map_err(|err| {
+                    AgentError::InternalError(format!(
+                        "runtime turn-state handle rejected the declaration of no action \
+                         ({reason}): {err}"
+                    ))
+                })?;
+        }
         let tool_batch_produced_output = tool_results.iter().any(|result| !result.is_error)
             || post_tool_effects.iter().any(|effect| {
                 matches!(
@@ -11339,6 +12215,7 @@ where
                 run_id: ctx.run_id.clone(),
                 baseline: self.run_usage_baseline.clone(),
                 rows: self.run_request_usage.clone(),
+                model_request_counter: self.run_model_request_counter.clone(),
                 reasoning_effort: self.run_reasoning_effort.clone(),
                 callback_results_applied: false,
             });
@@ -11384,6 +12261,20 @@ where
         // A cancel dispatched while the boundary hooks ran is observed before
         // the machine decides the boundary.
         self.observe_cancel_after_boundary_request(ctx.run_id)?;
+        if let Some(declaration) = self.turn_no_action_declaration()? {
+            // The batch declared no action: the turn ends here, without
+            // another model request.
+            return Ok(CallingLlmStep::Done(
+                self.complete_declared_no_action(
+                    declaration,
+                    ctx.run_id,
+                    ctx.turn_count,
+                    ctx.tool_call_count,
+                    ctx.event_tx,
+                )
+                .await,
+            ));
+        }
         let t = self.apply_turn_input(TurnExecutionInput::BoundaryContinue {
             run_id: ctx.run_id.clone(),
         })?;
@@ -11628,6 +12519,9 @@ where
             assistant_text,
             stop_reason,
             usage,
+            // A response without tool calls has none whose arguments were
+            // refused.
+            refused_arguments: _,
         } = assistant;
         // No tool calls - we're done with the agentic loop
         let final_text = assistant_text.clone();
@@ -11887,6 +12781,8 @@ where
                 extraction_error: None,
                 schema_warnings: None,
                 skill_diagnostics: self.resolve_skill_diagnostics_for_result().await,
+                // The machine keeps a declared reason only beside a
+                // completed terminal; every other success here reads none.
             }),
             SurfaceResultClass::HardFailure => {
                 let cause_kind = match self.require_machine_terminal_failure_cause_kind(format!(
@@ -12025,6 +12921,34 @@ type ToolDispatchResult = (
     u64,
 );
 
+/// Take the calls whose arguments were refused where they entered out of a
+/// round's batch. Each is answered with an invalid-arguments tool error at
+/// its own position in the batch, and none of them reaches a hook, a review
+/// or its tool; the other calls go on to admission.
+fn answer_refused_arguments(
+    calls: Vec<(usize, ToolCallOwned, ToolCallArguments)>,
+    refused: &BTreeMap<String, crate::ToolArgumentsRefusal>,
+) -> (
+    Vec<(usize, ToolCallOwned, ToolCallArguments)>,
+    Vec<ToolDispatchResult>,
+) {
+    if refused.is_empty() {
+        return (calls, Vec::new());
+    }
+    let mut admitted = Vec::with_capacity(calls.len());
+    let mut answered = Vec::new();
+    for (tool_index, tc, args) in calls {
+        match refused.get(tc.id.as_str()) {
+            Some(refusal) => {
+                let error = ToolError::invalid_arguments(tc.name.as_str(), refusal.to_string());
+                answered.push((tool_index, tc, Err(error), 0));
+            }
+            None => admitted.push((tool_index, tc, args)),
+        }
+    }
+    (admitted, answered)
+}
+
 struct CallingLlmToolAdmission {
     executable_tool_calls: Vec<(usize, ToolCallOwned)>,
     refused_tool_calls: Vec<ToolDispatchResult>,
@@ -12032,16 +12956,7 @@ struct CallingLlmToolAdmission {
 
 /// The owner-facing detail carried by a terminal operation outcome.
 fn terminal_outcome_detail(outcome: &crate::ops_lifecycle::OperationTerminalOutcome) -> String {
-    use crate::ops_lifecycle::OperationTerminalOutcome as Outcome;
-    match outcome {
-        Outcome::Completed(result) => result.content.clone(),
-        Outcome::Failed { error } => error.clone(),
-        Outcome::Aborted { reason } | Outcome::Cancelled { reason } => {
-            reason.clone().unwrap_or_default()
-        }
-        Outcome::Terminated { reason } => reason.clone(),
-        Outcome::Retired => String::new(),
-    }
+    outcome.owner_detail()
 }
 
 fn background_job_completion_notice(
@@ -12233,12 +13148,14 @@ fn dispatch_tool_calls_boxed<T: AgentToolDispatcher + ?Sized + 'static>(
         max_concurrent,
         executable_tool_calls,
         None,
+        None,
     )
 }
 
 // Keep construction and polling of the concrete tool-dispatch batch out of
 // the already-large agent run-loop poll frame.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn dispatch_tool_calls_fenced_boxed<T: AgentToolDispatcher + ?Sized + 'static>(
     tools_ref: Arc<T>,
     tool_dispatch_context: super::ToolDispatchContext,
@@ -12247,8 +13164,16 @@ fn dispatch_tool_calls_fenced_boxed<T: AgentToolDispatcher + ?Sized + 'static>(
     max_concurrent: usize,
     executable_tool_calls: Vec<(usize, ToolCallOwned)>,
     fence: Option<DispatchFence>,
+    outer_bound: Option<crate::ToolCallOuterBound>,
 ) -> ToolDispatchFuture {
     Box::pin(async move {
+        // One start for the whole batch, taken before any call's future is
+        // made: every call counts its deadline from it. A clock per call,
+        // started at the call's own first poll, puts a later call's deadline
+        // behind an earlier one's by what the earlier call did before it
+        // yielded. A call queued behind one that timed out then got the
+        // freed slot a moment before its own deadline, and was started.
+        let batch_started = crate::time_compat::Instant::now();
         let dispatch_semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
         let dispatch_futures: Vec<_> = executable_tool_calls
             .into_iter()
@@ -12270,21 +13195,52 @@ fn dispatch_tool_calls_fenced_boxed<T: AgentToolDispatcher + ?Sized + 'static>(
                     ),
                 };
                 async move {
-                    let start = crate::time_compat::Instant::now();
-                    let resolution_context =
-                        match crate::ToolDeadlineChain::new(vec![core_deadline]) {
-                            Ok(deadlines) => crate::ToolExecutionResolutionContext::new(deadlines),
-                            Err(error) => {
-                                return (
-                                    tool_index,
-                                    tc,
-                                    Err(ToolError::from(
-                                        crate::ToolExecutionResolutionError::Deadline(error),
-                                    )),
-                                    start.elapsed().as_millis() as u64,
-                                );
-                            }
-                        };
+                    let start = batch_started;
+                    // The call's timer counts from the batch's start: a tool
+                    // that owns its wait counts what the call's deadline
+                    // leaves from it.
+                    let tool_dispatch_context = tool_dispatch_context.with_dispatch_started(start);
+                    // The session's outer bound: what the caller it runs for
+                    // has left at the batch's start, less the room the
+                    // session needs to report. One more contributor of the
+                    // chain, so the narrowest deadline wins; the context
+                    // carries the same duration for a tool that owns its
+                    // wait. A call that starts once nothing is left times
+                    // out here, without entering its body.
+                    let outer_allows = outer_bound.map(|bound| bound.allows_from(start));
+                    if matches!(outer_allows, Some(allowed) if allowed.is_zero()) {
+                        let timeout_error = ToolError::timeout(tc.name.clone(), 0);
+                        return (
+                            tool_index,
+                            tc,
+                            Err(timeout_error),
+                            start.elapsed().as_millis() as u64,
+                        );
+                    }
+                    let tool_dispatch_context = match outer_allows {
+                        Some(allowed) => tool_dispatch_context.with_outer_call_bound(allowed),
+                        None => tool_dispatch_context,
+                    };
+                    let mut deadlines = vec![core_deadline];
+                    if let Some(allowed) = outer_allows {
+                        deadlines.push(crate::ToolDeadlineContributor::finite(
+                            crate::ToolDeadlineOwner::DirectCaller,
+                            allowed,
+                        ));
+                    }
+                    let resolution_context = match crate::ToolDeadlineChain::new(deadlines) {
+                        Ok(deadlines) => crate::ToolExecutionResolutionContext::new(deadlines),
+                        Err(error) => {
+                            return (
+                                tool_index,
+                                tc,
+                                Err(ToolError::from(
+                                    crate::ToolExecutionResolutionError::Deadline(error),
+                                )),
+                                start.elapsed().as_millis() as u64,
+                            );
+                        }
+                    };
                     let plan = match crate::resolve_tool_execution_plan_fenced(
                         &tools_ref,
                         tc.as_view(),
@@ -12349,15 +13305,21 @@ fn dispatch_tool_calls_fenced_boxed<T: AgentToolDispatcher + ?Sized + 'static>(
                                 // own timer, and a starved runtime notices a freed
                                 // slot and a passed deadline in the same turn: a
                                 // call admitted after its deadline times out here,
-                                // without entering its body.
-                                if matches!(
-                                    effective_timeout,
-                                    Some(timeout) if start.elapsed() >= timeout
-                                ) {
-                                    return Err(ToolError::timeout(
-                                        tc.name.clone(),
-                                        advertised_timeout_ms,
-                                    ));
+                                // without entering its body. So does a call that
+                                // gets its slot with less than the floor left of
+                                // its deadline: what it would start is cut a
+                                // moment later (`tool_call_start_floor`).
+                                if let Some(timeout) = effective_timeout {
+                                    let left = timeout.saturating_sub(start.elapsed());
+                                    if left.is_zero()
+                                        || left
+                                            < crate::tool_execution::tool_call_start_floor(timeout)
+                                    {
+                                        return Err(ToolError::timeout(
+                                            tc.name.clone(),
+                                            advertised_timeout_ms,
+                                        ));
+                                    }
                                 }
                                 if let Some(fence) = fence.as_ref()
                                     && !fence.admits_call().await
@@ -12951,6 +13913,101 @@ mod tests {
         let owner: Arc<dyn crate::ToolVisibilityOwner> =
             Arc::new(crate::tool_scope::GeneratedTestToolVisibilityOwner::new());
         crate::tool_scope::generated_test_tool_visibility_owner_from(owner)
+    }
+
+    /// A scripted transport for run-account tests. Each prepared dispatch
+    /// enters once, then yields so runs sharing one client can interleave.
+    /// Unlike an opaque custom client it also observes request-local summaries.
+    #[cfg(feature = "workspace-tests")]
+    struct ObservedTestClient(Arc<dyn AgentLlmClient>);
+
+    #[cfg(feature = "workspace-tests")]
+    struct ObservedTestAttempt(Arc<dyn crate::AgentLlmRequestAttempt>);
+
+    #[cfg(feature = "workspace-tests")]
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    impl crate::AgentLlmRequestAttempt for ObservedTestAttempt {
+        fn request_pressure(&self) -> Result<Option<crate::ProviderRequestPressure>, AgentError> {
+            self.0.request_pressure()
+        }
+
+        async fn stream_response(
+            &self,
+            id: crate::types::AssistantMessageId,
+        ) -> Result<super::LlmStreamResult, AgentError> {
+            self.0.stream_response(id).await
+        }
+
+        async fn stream_response_counted(
+            &self,
+            id: crate::types::AssistantMessageId,
+            counter: &crate::ModelRequestCounter,
+        ) -> Result<super::LlmStreamResult, AgentError> {
+            counter.record_dispatch();
+            tokio::task::yield_now().await;
+            self.stream_response(id).await
+        }
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    impl AgentLlmClient for ObservedTestClient {
+        fn prepare_request_attempt(
+            self: Arc<Self>,
+            messages: Arc<Vec<Message>>,
+            tools: Arc<[Arc<ToolDef>]>,
+            max_tokens: u32,
+            temperature: Option<f32>,
+            params: Option<crate::lifecycle::run_primitive::ProviderParamsOverride>,
+        ) -> Result<Arc<dyn crate::AgentLlmRequestAttempt>, AgentError> {
+            Ok(Arc::new(ObservedTestAttempt(
+                self.0.clone().prepare_request_attempt(
+                    messages,
+                    tools,
+                    max_tokens,
+                    temperature,
+                    params,
+                )?,
+            )))
+        }
+
+        async fn stream_response(
+            &self,
+            messages: &[Message],
+            tools: &[Arc<ToolDef>],
+            max_tokens: u32,
+            temperature: Option<f32>,
+            params: Option<&crate::lifecycle::run_primitive::ProviderParamsOverride>,
+        ) -> Result<super::LlmStreamResult, AgentError> {
+            self.0
+                .stream_response(messages, tools, max_tokens, temperature, params)
+                .await
+        }
+
+        async fn stream_response_authorized_counted(
+            &self,
+            messages: &[Message],
+            tools: &[Arc<ToolDef>],
+            max_tokens: u32,
+            temperature: Option<f32>,
+            params: Option<&crate::lifecycle::run_primitive::ProviderParamsOverride>,
+            authorization: Option<crate::LlmRequestAuthorization>,
+            counter: &crate::ModelRequestCounter,
+        ) -> Result<super::LlmStreamResult, AgentError> {
+            assert!(authorization.is_none(), "ungoverned test transport");
+            counter.record_dispatch();
+            self.stream_response(messages, tools, max_tokens, temperature, params)
+                .await
+        }
+
+        fn provider(&self) -> crate::Provider {
+            self.0.provider()
+        }
+        fn model(&self) -> &str {
+            self.0.model()
+        }
     }
 
     struct StaticLlmClient;
@@ -19856,17 +20913,44 @@ mod tests {
     #[cfg(feature = "workspace-tests")]
     #[tokio::test]
     async fn compaction_discards_are_indexed_before_history_replacement() {
-        let client = Arc::new(CompactionAwareLlmClient::new());
+        let client = Arc::new(ObservedTestClient(
+            Arc::new(CompactionAwareLlmClient::new()),
+        ));
         let compactor = Arc::new(DiscardingCompactor::new(1));
         let memory_store = Arc::new(RecordingMemoryStore::new());
         let mut agent = with_test_turn_state_handle(AgentBuilder::new())
             .compactor(compactor)
             .memory_store(memory_store.clone())
+            .build_standalone(client.clone(), Arc::new(NoTools), Arc::new(NoopStore))
+            .await;
+        let mut independent = with_test_turn_state_handle(AgentBuilder::new())
             .build_standalone(client, Arc::new(NoTools), Arc::new(NoopStore))
             .await;
 
-        agent.run("first".into()).await.unwrap();
-        let second = agent.run("second".into()).await.unwrap();
+        assert_eq!(
+            agent
+                .run_counted("first".into())
+                .await
+                .unwrap()
+                .model_request_count,
+            Some(1)
+        );
+        let (second, independent) = tokio::join!(
+            agent.run_counted("second".into()),
+            independent.run_counted("other session".into())
+        );
+        assert_eq!(
+            independent.unwrap().model_request_count,
+            Some(1),
+            "shared client, separate run"
+        );
+        let second = second.unwrap();
+        assert_eq!(
+            second.model_request_count,
+            Some(2),
+            "model summary plus ordinary response"
+        );
+        let second = second.result;
         assert_eq!(
             second.request_usage.len(),
             2,
@@ -20642,15 +21726,26 @@ mod tests {
         let mut agent = with_test_turn_state_handle(AgentBuilder::new())
             .compactor(compactor)
             .compaction_curator(curator.clone())
-            .build_standalone(client.clone(), Arc::new(NoTools), Arc::new(NoopStore))
+            .build_standalone(
+                Arc::new(ObservedTestClient(client.clone())),
+                Arc::new(NoTools),
+                Arc::new(NoopStore),
+            )
             .await;
 
         agent.run("first".into()).await.unwrap();
         let (tx, mut rx) = mpsc::channel::<crate::event::AgentEvent>(128);
+        agent.default_event_tx = Some(tx);
         let second = agent
-            .run_with_events("second".into(), tx)
+            .run_counted("second".into())
             .await
             .expect("curated compaction should commit and continue the turn");
+        assert_eq!(
+            second.model_request_count,
+            Some(1),
+            "a curator sends no inference request"
+        );
+        let second = second.result;
         assert!(
             second
                 .request_usage
@@ -24387,6 +25482,222 @@ mod tests {
         ));
     }
 
+    /// A dispatcher whose one tool never answers. It counts the calls that
+    /// entered the tool and keeps what the dispatch context of the last one
+    /// said of the session's outer bound.
+    struct OuterBoundProbe {
+        tools: Arc<[Arc<ToolDef>]>,
+        entered: Arc<std::sync::atomic::AtomicUsize>,
+        outer_call_bound: Arc<Mutex<Option<std::time::Duration>>>,
+    }
+
+    impl OuterBoundProbe {
+        fn new() -> Self {
+            Self {
+                tools: Arc::from([Arc::new(ToolDef::new(
+                    "never_answers",
+                    "hangs until it is cut",
+                    serde_json::json!({ "type": "object" }),
+                ))]),
+                entered: Arc::default(),
+                outer_call_bound: Arc::default(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl AgentToolDispatcher for OuterBoundProbe {
+        fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+            Arc::clone(&self.tools)
+        }
+
+        async fn dispatch(
+            &self,
+            _call: ToolCallView<'_>,
+        ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+            self.entered
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::pending().await
+        }
+
+        async fn dispatch_with_context(
+            &self,
+            call: ToolCallView<'_>,
+            context: &ToolDispatchContext,
+        ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+            *self.outer_call_bound.lock().unwrap() = context.outer_call_bound();
+            self.dispatch(call).await
+        }
+    }
+
+    /// One call of `never_answers` through the loop's dispatch, under the
+    /// default deadline `default_timeout`, the per-tool deadlines
+    /// `tool_timeouts` and the session's outer bound `outer_bound`.
+    ///
+    /// The rows that use it run on a paused runtime clock: the loop's timer
+    /// for the call is the next thing the runtime waits for, so it elapses
+    /// at once, and no row depends on how fast its runner is. The guard
+    /// here is far beyond every bound of those rows.
+    async fn dispatch_under_outer_bound<T: AgentToolDispatcher + 'static>(
+        dispatcher: Arc<T>,
+        tool: &str,
+        default_timeout: std::time::Duration,
+        tool_timeouts: std::collections::HashMap<String, std::time::Duration>,
+        outer_bound: Option<crate::ToolCallOuterBound>,
+    ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+        let call = ToolCallOwned {
+            id: "bounded-call".to_string(),
+            name: tool.to_string(),
+            args: serde_json::value::RawValue::from_string("{}".to_string()).unwrap(),
+        };
+        let mut results = tokio::time::timeout(
+            std::time::Duration::from_mins(5),
+            super::dispatch_tool_calls_fenced_boxed(
+                dispatcher,
+                crate::ToolDispatchContext::default(),
+                default_timeout,
+                tool_timeouts,
+                1,
+                vec![(0, call)],
+                None,
+                outer_bound,
+            ),
+        )
+        .await
+        .expect("the call ends well inside the row's own bound");
+        results.remove(0).2
+    }
+
+    /// A session's outer bound is one more deadline of every call: a call
+    /// whose configured deadline is longer is cut at what the bound allows
+    /// (what the caller has left less the report reserve, here a quarter),
+    /// reports that shorter timeout, and its dispatch context says what the
+    /// bound allowed.
+    #[tokio::test(start_paused = true)]
+    async fn an_outer_bound_cuts_a_call_before_its_configured_deadline() {
+        let probe = Arc::new(OuterBoundProbe::new());
+        let bound = crate::ToolCallOuterBound::new(
+            crate::time_compat::Instant::now() + std::time::Duration::from_secs(40),
+            std::time::Duration::from_secs(30),
+        );
+        let result = dispatch_under_outer_bound(
+            Arc::clone(&probe),
+            "never_answers",
+            std::time::Duration::from_mins(10),
+            std::collections::HashMap::new(),
+            Some(bound),
+        )
+        .await;
+        let Err(ToolError::Timeout { name, timeout_ms }) = result else {
+            panic!("the outer bound times the call out: {result:?}");
+        };
+        assert_eq!(name, "never_answers");
+        assert!(
+            (1..=30_000).contains(&timeout_ms),
+            "the call reports what the bound allowed (at most three quarters of 40 s), not its \
+             configured 10 minutes: {timeout_ms} ms"
+        );
+        assert_eq!(probe.entered.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let told = probe
+            .outer_call_bound
+            .lock()
+            .unwrap()
+            .expect("the context carries what the bound allowed");
+        assert_eq!(u64::try_from(told.as_millis()).unwrap(), timeout_ms);
+    }
+
+    /// The narrowest deadline wins: a tool with a shorter configured
+    /// deadline keeps it under an outer bound, and reports its own.
+    #[tokio::test(start_paused = true)]
+    async fn a_shorter_configured_deadline_stays_under_an_outer_bound() {
+        let probe = Arc::new(OuterBoundProbe::new());
+        let bound = crate::ToolCallOuterBound::new(
+            crate::time_compat::Instant::now() + std::time::Duration::from_mins(10),
+            std::time::Duration::from_secs(30),
+        );
+        let result = dispatch_under_outer_bound(
+            Arc::clone(&probe),
+            "never_answers",
+            std::time::Duration::from_mins(10),
+            std::collections::HashMap::from([(
+                "never_answers".to_string(),
+                std::time::Duration::from_millis(5),
+            )]),
+            Some(bound),
+        )
+        .await;
+        assert!(
+            matches!(
+                &result,
+                Err(ToolError::Timeout {
+                    name,
+                    timeout_ms: 5,
+                }) if name == "never_answers"
+            ),
+            "the tool's own 5 ms deadline applied: {result:?}"
+        );
+    }
+
+    /// A call that starts once the caller has stopped waiting times out
+    /// without entering its tool.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_that_starts_after_the_outer_bound_ended_does_not_enter_its_tool() {
+        let probe = Arc::new(OuterBoundProbe::new());
+        // The bound ended at this moment: every call starts at or after it.
+        let bound = crate::ToolCallOuterBound::new(
+            crate::time_compat::Instant::now(),
+            std::time::Duration::from_secs(30),
+        );
+        let result = dispatch_under_outer_bound(
+            Arc::clone(&probe),
+            "never_answers",
+            std::time::Duration::from_mins(10),
+            std::collections::HashMap::new(),
+            Some(bound),
+        )
+        .await;
+        assert!(
+            matches!(
+                &result,
+                Err(ToolError::Timeout {
+                    name,
+                    timeout_ms: 0,
+                }) if name == "never_answers"
+            ),
+            "nothing was left of the bound: {result:?}"
+        );
+        assert_eq!(probe.entered.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A tool that owns its lifetime bound is not cut by the loop's default
+    /// deadline, but a session's outer bound cuts it: a nested call of such
+    /// a tool ends before the caller above it stops waiting.
+    #[tokio::test(start_paused = true)]
+    async fn an_outer_bound_cuts_a_tool_that_owns_its_deadline() {
+        let bound = crate::ToolCallOuterBound::new(
+            crate::time_compat::Instant::now() + std::time::Duration::from_secs(40),
+            std::time::Duration::from_secs(30),
+        );
+        let result = dispatch_under_outer_bound(
+            Arc::new(ToolOwnedDeadlineDispatcher::new(
+                std::time::Duration::from_mins(30),
+            )),
+            "slow_tool",
+            std::time::Duration::from_millis(20),
+            std::collections::HashMap::new(),
+            Some(bound),
+        )
+        .await;
+        let Err(ToolError::Timeout { name, timeout_ms }) = result else {
+            panic!("the outer bound times the tool out: {result:?}");
+        };
+        assert_eq!(name, "slow_tool");
+        assert!(
+            (21..=30_000).contains(&timeout_ms),
+            "cut by the outer bound, not by the default deadline of 20 ms: {timeout_ms} ms"
+        );
+    }
+
     #[tokio::test]
     async fn resolved_deadline_includes_time_waiting_for_dispatch_admission() {
         struct QueueRecordingDispatcher {
@@ -24476,6 +25787,466 @@ mod tests {
             1,
             "the queued call must expire before its tool body is entered"
         );
+    }
+
+    /// A call queued behind a call that times out is not entered. Both calls
+    /// have the same deadline and there is one dispatch slot: the first call's
+    /// timeout frees the slot at the moment the queued call's own deadline
+    /// comes due. The first call spends a few milliseconds before it yields
+    /// (here: resolving its plan), which is the time by which a per-call clock
+    /// would put the queued call's deadline behind the first one's.
+    #[tokio::test]
+    async fn a_call_queued_behind_a_call_that_times_out_is_not_entered() {
+        struct SlowToResolve {
+            tools: Arc<[Arc<ToolDef>]>,
+            resolved: std::sync::atomic::AtomicUsize,
+            body_entries: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl AgentToolDispatcher for SlowToResolve {
+            fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                Arc::clone(&self.tools)
+            }
+
+            fn resolve_execution_plan(
+                &self,
+                _call: ToolCallView<'_>,
+                _dispatch_context: &crate::ToolDispatchContext,
+                resolution_context: &crate::ToolExecutionResolutionContext,
+            ) -> Result<crate::ResolvedToolExecutionPlan, crate::ToolExecutionResolutionError>
+            {
+                // The first call of the batch takes a moment before it yields.
+                if self
+                    .resolved
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    == 0
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                crate::ToolExecutionContract::default()
+                    .resolve_default(resolution_context.deadlines().clone())
+                    .map_err(Into::into)
+            }
+
+            async fn dispatch(
+                &self,
+                _call: ToolCallView<'_>,
+            ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+                self.body_entries
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::future::pending().await
+            }
+        }
+
+        let mut entered_queued = 0;
+        for _ in 0..20 {
+            let body_entries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let dispatcher = Arc::new(SlowToResolve {
+                tools: Arc::from([Arc::new(ToolDef::new(
+                    "never_answers",
+                    "never answers",
+                    serde_json::json!({"type": "object"}),
+                ))]),
+                resolved: std::sync::atomic::AtomicUsize::new(0),
+                body_entries: Arc::clone(&body_entries),
+            });
+            let calls = (0..2)
+                .map(|index| {
+                    (
+                        index,
+                        ToolCallOwned {
+                            id: format!("call-{index}"),
+                            name: "never_answers".to_string(),
+                            args: serde_json::value::RawValue::from_string("{}".to_string())
+                                .unwrap(),
+                        },
+                    )
+                })
+                .collect();
+            let results = dispatch_tool_calls_boxed(
+                dispatcher,
+                crate::ToolDispatchContext::default(),
+                std::time::Duration::from_millis(40),
+                std::collections::HashMap::new(),
+                1,
+                calls,
+            )
+            .await;
+            for (_, _, result, _) in &results {
+                assert!(
+                    matches!(result, Err(ToolError::Timeout { timeout_ms: 40, .. })),
+                    "both calls time out at their 40 ms: {result:?}"
+                );
+            }
+            if body_entries.load(std::sync::atomic::Ordering::SeqCst) > 1 {
+                entered_queued += 1;
+            }
+        }
+        assert_eq!(
+            entered_queued, 0,
+            "in {entered_queued} of 20 batches the queued call entered its tool body a moment before its own deadline"
+        );
+    }
+
+    /// Every call of a batch counts its deadline from one start, the
+    /// dispatch of the batch: the dispatch context of each call names the
+    /// same instant, also for a call behind one that takes a moment before
+    /// it yields (here: resolving its plan). A tool that owns its wait reads
+    /// that instant, so the calls of one batch end their waits together.
+    #[tokio::test]
+    async fn the_calls_of_a_batch_count_their_deadline_from_one_start() {
+        struct StartRecorder {
+            tools: Arc<[Arc<ToolDef>]>,
+            resolved: std::sync::atomic::AtomicUsize,
+            starts: Mutex<Vec<Option<crate::time_compat::Instant>>>,
+        }
+
+        #[async_trait]
+        impl AgentToolDispatcher for StartRecorder {
+            fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                Arc::clone(&self.tools)
+            }
+
+            fn resolve_execution_plan(
+                &self,
+                _call: ToolCallView<'_>,
+                _dispatch_context: &crate::ToolDispatchContext,
+                resolution_context: &crate::ToolExecutionResolutionContext,
+            ) -> Result<crate::ResolvedToolExecutionPlan, crate::ToolExecutionResolutionError>
+            {
+                // The first call of the batch takes a moment before it yields.
+                if self
+                    .resolved
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    == 0
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                crate::ToolExecutionContract::default()
+                    .resolve_default(resolution_context.deadlines().clone())
+                    .map_err(Into::into)
+            }
+
+            async fn dispatch(
+                &self,
+                call: ToolCallView<'_>,
+            ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+                Ok(ToolResult::new(call.id.to_string(), "done".to_string(), false).into())
+            }
+
+            async fn dispatch_with_context(
+                &self,
+                call: ToolCallView<'_>,
+                context: &ToolDispatchContext,
+            ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+                self.starts.lock().unwrap().push(context.dispatch_started());
+                self.dispatch(call).await
+            }
+        }
+
+        let dispatcher = Arc::new(StartRecorder {
+            tools: Arc::from([Arc::new(ToolDef::new(
+                "answers",
+                "answers at once",
+                serde_json::json!({"type": "object"}),
+            ))]),
+            resolved: std::sync::atomic::AtomicUsize::new(0),
+            starts: Mutex::new(Vec::new()),
+        });
+        let calls = (0..2)
+            .map(|index| {
+                (
+                    index,
+                    ToolCallOwned {
+                        id: format!("call-{index}"),
+                        name: "answers".to_string(),
+                        args: serde_json::value::RawValue::from_string("{}".to_string()).unwrap(),
+                    },
+                )
+            })
+            .collect();
+        let results = dispatch_tool_calls_boxed(
+            Arc::clone(&dispatcher),
+            crate::ToolDispatchContext::default(),
+            std::time::Duration::from_secs(10),
+            std::collections::HashMap::new(),
+            2,
+            calls,
+        )
+        .await;
+        for (_, _, result, _) in &results {
+            assert!(result.is_ok(), "both calls are answered: {result:?}");
+        }
+
+        let starts = dispatcher.starts.lock().unwrap().clone();
+        assert_eq!(starts.len(), 2, "both calls reached the tool: {starts:?}");
+        let first = starts[0].expect("the loop says when the first call's dispatch started");
+        let second = starts[1].expect("the loop says when the second call's dispatch started");
+        assert_eq!(
+            second.saturating_duration_since(first),
+            std::time::Duration::ZERO,
+            "the second call of the batch counts its deadline from a later start than the first"
+        );
+    }
+
+    /// A call that gets its dispatch slot with less than the floor left of
+    /// its deadline is not started. There is one slot; the first call holds
+    /// it for 1.9 seconds and is answered; the queued call has a deadline of
+    /// two seconds, so it gets the slot with at most a tenth of a second
+    /// left, under the fifth of a second that is its floor (a tenth of its
+    /// deadline). It is answered with its timeout at that moment and its
+    /// tool body is not entered.
+    #[tokio::test]
+    async fn a_call_that_gets_its_slot_with_less_than_the_floor_left_is_not_entered() {
+        let (results, body_entries) = dispatch_one_queued_call(
+            std::time::Duration::from_millis(1_900),
+            std::time::Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            results[0].is_ok(),
+            "the call that held the slot is answered: {:?}",
+            results[0]
+        );
+        assert!(
+            matches!(
+                &results[1],
+                Err(ToolError::Timeout {
+                    name,
+                    timeout_ms: 2_000,
+                }) if name == "queued"
+            ),
+            "the queued call is answered with the timeout of its own two seconds: {:?}",
+            results[1]
+        );
+        assert_eq!(
+            body_entries, 1,
+            "the queued call entered its tool body with less than a tenth of its deadline left"
+        );
+    }
+
+    /// The other side of the floor: a call that gets its slot with more than
+    /// the floor left is started and runs with what is left. The first call
+    /// holds the one slot for 50 milliseconds; the queued call has a
+    /// deadline of ten seconds and a floor of one second.
+    #[tokio::test]
+    async fn a_call_that_gets_its_slot_with_the_floor_left_is_entered() {
+        let (results, body_entries) = dispatch_one_queued_call(
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_secs(10),
+        )
+        .await;
+        for result in &results {
+            assert!(result.is_ok(), "both calls are answered: {result:?}");
+        }
+        assert_eq!(body_entries, 2, "both calls entered their tool body");
+    }
+
+    /// A call that is not started at the floor gives its dispatch slot back
+    /// at once: the next queued call gets the slot in the same moment and is
+    /// started. There is one slot. The first call holds it for 2.75 seconds
+    /// and is answered. The second has a deadline of three seconds, so it
+    /// gets the slot with a quarter of a second left, under its floor of
+    /// three tenths, and is not started. The third has the loop's default
+    /// deadline: it is started when the first is answered, not a quarter of
+    /// a second later when the second call's deadline comes due.
+    #[tokio::test]
+    async fn a_call_that_is_not_started_at_the_floor_gives_its_slot_to_the_next_call() {
+        struct RecordsEntries {
+            tools: Arc<[Arc<ToolDef>]>,
+            released: Mutex<Option<crate::time_compat::Instant>>,
+            entered: Mutex<Vec<(String, crate::time_compat::Instant)>>,
+        }
+
+        #[async_trait]
+        impl AgentToolDispatcher for RecordsEntries {
+            fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                Arc::clone(&self.tools)
+            }
+
+            async fn dispatch(
+                &self,
+                call: ToolCallView<'_>,
+            ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+                self.entered
+                    .lock()
+                    .unwrap()
+                    .push((call.name.to_string(), crate::time_compat::Instant::now()));
+                if call.name == "occupies_slot" {
+                    tokio::time::sleep(std::time::Duration::from_millis(2_750)).await;
+                    *self.released.lock().unwrap() = Some(crate::time_compat::Instant::now());
+                }
+                Ok(ToolResult::new(call.id.to_string(), "done".to_string(), false).into())
+            }
+        }
+
+        let names = ["occupies_slot", "queued", "waits_behind"];
+        let dispatcher = Arc::new(RecordsEntries {
+            tools: names
+                .iter()
+                .map(|name| {
+                    Arc::new(ToolDef::new(
+                        *name,
+                        "a tool of the row",
+                        serde_json::json!({"type": "object"}),
+                    ))
+                })
+                .collect(),
+            released: Mutex::new(None),
+            entered: Mutex::new(Vec::new()),
+        });
+        let calls = names
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| {
+                (
+                    index,
+                    ToolCallOwned {
+                        id: format!("call-{index}"),
+                        name: name.to_string(),
+                        args: serde_json::value::RawValue::from_string("{}".to_string()).unwrap(),
+                    },
+                )
+            })
+            .collect();
+        let results = dispatch_tool_calls_boxed(
+            Arc::clone(&dispatcher),
+            crate::ToolDispatchContext::default(),
+            std::time::Duration::from_mins(1),
+            std::collections::HashMap::from([(
+                "queued".to_string(),
+                std::time::Duration::from_secs(3),
+            )]),
+            1,
+            calls,
+        )
+        .await;
+
+        assert!(
+            results[0].2.is_ok(),
+            "the call that held the slot is answered: {:?}",
+            results[0].2
+        );
+        assert!(
+            matches!(
+                &results[1].2,
+                Err(ToolError::Timeout {
+                    name,
+                    timeout_ms: 3_000,
+                }) if name == "queued"
+            ),
+            "the second call is answered with the timeout of its own three seconds: {:?}",
+            results[1].2
+        );
+        assert!(
+            results[2].2.is_ok(),
+            "the third call is started and answered: {:?}",
+            results[2].2
+        );
+        let entered = dispatcher.entered.lock().unwrap().clone();
+        let entered_names: Vec<&str> = entered.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            entered_names,
+            ["occupies_slot", "waits_behind"],
+            "the first and the third call entered their tool body, the second did not"
+        );
+        let released = dispatcher
+            .released
+            .lock()
+            .unwrap()
+            .expect("the first call gave the slot up");
+        let waited = entered[1].1.saturating_duration_since(released);
+        assert!(
+            waited < std::time::Duration::from_millis(125),
+            "the third call was started {waited:?} after the slot was given up: the call that \
+             was not started held the slot until its own deadline"
+        );
+    }
+
+    /// Two calls through the loop's dispatch with one dispatch slot: the
+    /// first, `occupies_slot`, holds the slot for `held` and is answered;
+    /// the second, `queued`, has the deadline `queued_deadline` and answers
+    /// at once when it is entered. Answers the two results in call order and
+    /// how many calls entered their tool body.
+    async fn dispatch_one_queued_call(
+        held: std::time::Duration,
+        queued_deadline: std::time::Duration,
+    ) -> (
+        Vec<Result<crate::ops::ToolDispatchOutcome, ToolError>>,
+        usize,
+    ) {
+        struct HoldsTheSlot {
+            tools: Arc<[Arc<ToolDef>]>,
+            held: std::time::Duration,
+            body_entries: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl AgentToolDispatcher for HoldsTheSlot {
+            fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                Arc::clone(&self.tools)
+            }
+
+            async fn dispatch(
+                &self,
+                call: ToolCallView<'_>,
+            ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+                self.body_entries
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if call.name == "occupies_slot" {
+                    tokio::time::sleep(self.held).await;
+                }
+                Ok(ToolResult::new(call.id.to_string(), "done".to_string(), false).into())
+            }
+        }
+
+        let body_entries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dispatcher = Arc::new(HoldsTheSlot {
+            tools: Arc::from([
+                Arc::new(ToolDef::new(
+                    "occupies_slot",
+                    "holds the sole dispatch slot",
+                    serde_json::json!({"type": "object"}),
+                )),
+                Arc::new(ToolDef::new(
+                    "queued",
+                    "answers at once when it is entered",
+                    serde_json::json!({"type": "object"}),
+                )),
+            ]),
+            held,
+            body_entries: Arc::clone(&body_entries),
+        });
+        let calls = ["occupies_slot", "queued"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| {
+                (
+                    index,
+                    ToolCallOwned {
+                        id: format!("call-{index}"),
+                        name: name.to_string(),
+                        args: serde_json::value::RawValue::from_string("{}".to_string()).unwrap(),
+                    },
+                )
+            })
+            .collect();
+        let results = dispatch_tool_calls_boxed(
+            dispatcher,
+            crate::ToolDispatchContext::default(),
+            std::time::Duration::from_mins(1),
+            std::collections::HashMap::from([("queued".to_string(), queued_deadline)]),
+            1,
+            calls,
+        )
+        .await;
+        let entered = body_entries.load(std::sync::atomic::Ordering::SeqCst);
+        let results = results
+            .into_iter()
+            .map(|(_, _, result, _)| result)
+            .collect();
+        (results, entered)
     }
 
     #[tokio::test]
@@ -26933,7 +28704,7 @@ mod tests {
 
     #[cfg(feature = "workspace-tests")]
     async fn usage_callback_agent()
-    -> crate::agent::Agent<UsageCallbackClient, UsageCallbackDispatcher, NoopStore> {
+    -> crate::agent::Agent<ObservedTestClient, UsageCallbackDispatcher, NoopStore> {
         AgentBuilder::new()
             .with_turn_state_handle(Arc::new(
                 crate::agent::test_turn_state_handle::TestTurnStateHandle::new(),
@@ -26942,9 +28713,9 @@ mod tests {
                 crate::lifecycle::RuntimeExecutionKind::ContentTurn,
             )
             .build_standalone(
-                Arc::new(UsageCallbackClient {
+                Arc::new(ObservedTestClient(Arc::new(UsageCallbackClient {
                     calls: std::sync::atomic::AtomicUsize::new(0),
-                }),
+                }))),
                 Arc::new(UsageCallbackDispatcher {
                     tools: Arc::from([Arc::new(ToolDef::new(
                         "ask_user",
@@ -26964,10 +28735,12 @@ mod tests {
     async fn callback_resume_keeps_the_run_usage_account() {
         let mut agent = usage_callback_agent().await;
         let error = agent
-            .run("ask for approval".to_string().into())
+            .run_counted("ask for approval".to_string().into())
             .await
             .expect_err("the first entry suspends for the callback");
-        assert!(matches!(error, AgentError::CallbackPending { .. }));
+        assert!(matches!(*error.error, AgentError::CallbackPending { .. }));
+        assert_eq!(error.model_request_count, Some(1));
+        let first_id = error.model_requests[0].id;
         agent
             .apply_pending_callback_tool_results(vec![ToolResult::new(
                 "callback-call".to_string(),
@@ -26981,10 +28754,19 @@ mod tests {
             ..Default::default()
         }));
         let (tx, mut rx) = mpsc::channel(64);
-        let result = agent
-            .run_pending_with_events(tx)
+        agent.default_event_tx = Some(tx);
+        let counted = agent
+            .run_pending_counted()
             .await
             .expect("the resumed run completes");
+        assert_eq!(
+            counted.model_request_count,
+            Some(2),
+            "both callback segments sent"
+        );
+        assert_eq!(counted.model_requests[0].id, first_id);
+        assert_ne!(counted.model_requests[1].id, first_id);
+        let result = counted.result;
         let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
         let (start_index, started_identity) = events
             .iter()
@@ -27057,10 +28839,45 @@ mod tests {
                 false,
             )])
             .expect("the callback result applies");
-        let result = agent
-            .run("and also do this".to_string().into())
+        // Rebuild without a warm account. Only the session with the applied
+        // callback receipt is continuing an unobserved earlier segment. The
+        // same transcript used as ordinary history must not taint a fresh run.
+        let cold = agent.session().clone();
+        let mut history_only = crate::Session::new();
+        for row in cold.messages() {
+            history_only.push(row.clone());
+        }
+        for (session, expected) in [(cold, None), (history_only, Some(1))] {
+            let mut rebuilt = with_test_turn_state_handle_for_session(AgentBuilder::new(), session)
+                .build_standalone(
+                    Arc::new(ObservedTestClient(Arc::new(StaticLlmClient))),
+                    Arc::new(NoTools),
+                    Arc::new(NoopStore),
+                )
+                .await;
+            let counted = rebuilt.run_counted("follow up".into()).await.unwrap();
+            assert_eq!(counted.model_request_count, expected);
+            assert_eq!(
+                counted.model_requests.len(),
+                1,
+                "the new dispatch is observable in either case"
+            );
+        }
+
+        let counted = agent
+            .run_counted("and also do this".to_string().into())
             .await
             .expect("the content turn completes");
+        assert_eq!(
+            counted.model_request_count, None,
+            "the suspended segment was not counted"
+        );
+        assert_eq!(
+            counted.model_requests.len(),
+            1,
+            "the counted segment's dispatch is still visible"
+        );
+        let result = counted.result;
         assert_eq!(
             result.request_usage.len(),
             2,
@@ -30219,6 +32036,233 @@ mod tests {
         );
     }
 
+    /// A dispatcher whose list gains `late` beside `kept` when `kept` is
+    /// dispatched: a base tool that joins between two requests of one run.
+    #[cfg(feature = "workspace-tests")]
+    struct LateToolDispatcher {
+        kept: Arc<ToolDef>,
+        late: Arc<ToolDef>,
+        joined: std::sync::atomic::AtomicBool,
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    impl LateToolDispatcher {
+        fn new() -> Self {
+            let tool = |name: &str| {
+                Arc::new(ToolDef {
+                    audience: Default::default(),
+                    name: name.into(),
+                    description: format!("{name} tool"),
+                    input_schema: serde_json::json!({ "type": "object" }),
+                    // A turn overlay admits only a name its source witnesses.
+                    provenance: Some(crate::ToolProvenance {
+                        kind: crate::ToolSourceKind::Callback,
+                        source_id: "test".into(),
+                        artifact: None,
+                    }),
+                })
+            };
+            Self {
+                kept: tool("kept"),
+                late: tool("late"),
+                joined: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    #[async_trait]
+    impl AgentToolDispatcher for LateToolDispatcher {
+        fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+            let mut tools = vec![Arc::clone(&self.kept)];
+            if self.joined.load(std::sync::atomic::Ordering::SeqCst) {
+                tools.push(Arc::clone(&self.late));
+            }
+            tools.into()
+        }
+
+        async fn dispatch(
+            &self,
+            call: ToolCallView<'_>,
+        ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+            self.joined.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(ToolResult::new(call.id.to_string(), format!("ran {}", call.name), false).into())
+        }
+    }
+
+    /// A model that calls `kept` in its first request and ends in its second,
+    /// and records the tools each request offered.
+    #[cfg(feature = "workspace-tests")]
+    struct CallsKeptThenEndsClient {
+        seen_tools: Mutex<Vec<Vec<String>>>,
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    #[async_trait]
+    impl AgentLlmClient for CallsKeptThenEndsClient {
+        async fn stream_response(
+            &self,
+            _messages: &[Message],
+            tools: &[Arc<ToolDef>],
+            _max_tokens: u32,
+            _temperature: Option<f32>,
+            _provider_params: Option<&crate::lifecycle::run_primitive::ProviderParamsOverride>,
+        ) -> Result<super::LlmStreamResult, AgentError> {
+            let mut seen = self.seen_tools.lock().unwrap();
+            let first = seen.is_empty();
+            seen.push(tools.iter().map(|tool| tool.name.to_string()).collect());
+            let blocks = if first {
+                vec![AssistantBlock::ToolUse {
+                    id: "call-kept".to_string(),
+                    name: "kept".into(),
+                    args: serde_json::value::RawValue::from_string("{}".to_string())
+                        .expect("static raw value should parse"),
+                    meta: None,
+                }]
+            } else {
+                vec![AssistantBlock::Text {
+                    text: "done".to_string(),
+                    meta: None,
+                }]
+            };
+            let stop = if first {
+                StopReason::ToolUse
+            } else {
+                StopReason::EndTurn
+            };
+            Ok(super::LlmStreamResult::new(
+                blocks,
+                stop,
+                normalized_test_usage(self, Usage::default()),
+            ))
+        }
+
+        fn provider(&self) -> crate::provider::Provider {
+            crate::provider::Provider::Other
+        }
+
+        fn model(&self) -> &'static str {
+            "mock-model"
+        }
+    }
+
+    /// The bodies of the notices a boundary's tool scope apply pushed.
+    #[cfg(feature = "workspace-tests")]
+    fn tool_scope_boundary_notices(messages: &[Message]) -> Vec<String> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::SystemNotice(notice) if notice.kind == SystemNoticeKind::ToolScope => {
+                    notice.body.clone()
+                }
+                _ => None,
+            })
+            .filter(|body| body.starts_with("Tool configuration changed at turn boundary:"))
+            .collect()
+    }
+
+    /// A base tool joins the dispatcher's list during a run whose turn is
+    /// not offered it. The boundary takes the new base in and says so in its
+    /// event; the model is offered what it was offered before, so nothing
+    /// tells it that its tools changed.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_base_tool_the_turn_is_not_offered_pushes_no_tool_scope_notice() {
+        let client = Arc::new(CallsKeptThenEndsClient {
+            seen_tools: Mutex::new(Vec::new()),
+        });
+        let mut agent = with_test_turn_state_handle(AgentBuilder::new())
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .build_standalone(
+                client.clone(),
+                Arc::new(LateToolDispatcher::new()),
+                Arc::new(NoopStore),
+            )
+            .await;
+        agent
+            .set_turn_tool_overlay(Some(crate::service::TurnToolOverlay {
+                allowed_tools: Some(vec!["kept".into()]),
+                ..Default::default()
+            }))
+            .expect("the turn is offered the tool the agent was built with");
+
+        let (tx, mut rx) = mpsc::channel(256);
+        let result = agent
+            .run_with_events("prompt".to_string().into(), tx)
+            .await
+            .expect("the run ends");
+        assert_eq!(result.text, "done");
+        assert_eq!(
+            client.seen_tools.lock().unwrap().as_slice(),
+            [vec!["kept".to_string()], vec!["kept".to_string()]],
+            "both requests are offered the same tool"
+        );
+
+        let mut base_changes = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let crate::event::AgentEvent::ToolConfigChanged { payload } = event
+                && payload.target == "tool_scope"
+            {
+                base_changes.push(payload.status_text());
+            }
+        }
+        assert_eq!(
+            base_changes.len(),
+            1,
+            "the boundary after the tool joined reports the base change: {base_changes:?}"
+        );
+        assert!(
+            base_changes[0]
+                .starts_with("boundary_applied(base_changed=true,visible_changed=false,"),
+            "{base_changes:?}"
+        );
+        assert_eq!(
+            tool_scope_boundary_notices(agent.session().messages()),
+            Vec::<String>::new(),
+            "a turn that is offered the same tools is not told they changed"
+        );
+    }
+
+    /// The same tool joins a run whose turn is offered it: the second
+    /// request is offered one tool more, and the transcript says so once, at
+    /// the boundary that changed what the model is offered.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_base_tool_the_turn_is_offered_pushes_the_tool_scope_notice_once() {
+        let client = Arc::new(CallsKeptThenEndsClient {
+            seen_tools: Mutex::new(Vec::new()),
+        });
+        let mut agent = with_test_turn_state_handle(AgentBuilder::new())
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .build_standalone(
+                client.clone(),
+                Arc::new(LateToolDispatcher::new()),
+                Arc::new(NoopStore),
+            )
+            .await;
+
+        let result = agent.run("prompt".to_string().into()).await.unwrap();
+        assert_eq!(result.text, "done");
+        assert_eq!(
+            client.seen_tools.lock().unwrap().as_slice(),
+            [
+                vec!["kept".to_string()],
+                vec!["kept".to_string(), "late".to_string()],
+            ],
+            "the second request is offered the tool that joined"
+        );
+
+        let notices = tool_scope_boundary_notices(agent.session().messages());
+        assert_eq!(notices.len(), 1, "told once: {notices:?}");
+        assert!(
+            notices[0].starts_with(
+                "Tool configuration changed at turn boundary: \
+                 boundary_applied(base_changed=true,visible_changed=true,"
+            ),
+            "{notices:?}"
+        );
+    }
+
     /// The deferred catalog notice never offers a gated name its closed grant
     /// gate hides: such a name cannot be loaded until a live grant opens it,
     /// so the boundary lists only the loadable deferred tools.
@@ -30313,6 +32357,161 @@ mod tests {
                 .iter()
                 .all(|body| !body.contains("deferred_tool_two")),
             "the closed gated name is never offered: {deferred_notices:?}"
+        );
+    }
+
+    /// The deferred catalog notice follows the session's tool filters. A
+    /// tool they do not allow is not offered, in the notice's text or in its
+    /// typed delta, and it is offered as new once they allow it. A tool that
+    /// was offered, is still deferred, and is later disallowed is reported
+    /// once as no longer available, as a tool its source dropped is; the
+    /// next boundary under the same filter says nothing.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn deferred_catalog_notice_follows_the_session_tool_filters() {
+        const PREFIX: &str = "Deferred catalog changed at turn boundary: ";
+
+        /// Every deferred-catalog notice so far: its text, and the names its
+        /// typed delta adds and removes.
+        fn notices(session: &crate::Session) -> Vec<(String, Vec<String>, Vec<String>)> {
+            fn names(names: &[crate::ToolName]) -> Vec<String> {
+                names.iter().map(ToString::to_string).collect()
+            }
+            session
+                .messages()
+                .iter()
+                .filter_map(|message| match message {
+                    Message::SystemNotice(notice)
+                        if notice.kind == SystemNoticeKind::ToolScope
+                            && notice
+                                .body
+                                .as_deref()
+                                .is_some_and(|body| body.starts_with(PREFIX)) =>
+                    {
+                        Some(notice)
+                    }
+                    _ => None,
+                })
+                .map(|notice| {
+                    let delta = notice.blocks.iter().find_map(|block| match block {
+                        crate::types::SystemNoticeBlock::ToolConfig { payload } => {
+                            payload.deferred_catalog_delta.as_ref()
+                        }
+                        _ => None,
+                    });
+                    (
+                        notice.body.clone().unwrap_or_default(),
+                        delta
+                            .map(|delta| names(&delta.added_hidden_names))
+                            .unwrap_or_default(),
+                        delta
+                            .map(|delta| names(&delta.removed_hidden_names))
+                            .unwrap_or_default(),
+                    )
+                })
+                .collect()
+        }
+
+        fn deny(name: &str) -> crate::ToolFilter {
+            crate::ToolFilter::Deny([name.to_string()].into_iter().collect())
+        }
+
+        let mut agent = with_test_turn_state_handle(AgentBuilder::new())
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .build_standalone(
+                Arc::new(StaticLlmClient),
+                Arc::new(DeferredLoadDispatcher::new()),
+                Arc::new(NoopStore),
+            )
+            .await;
+
+        // One boundary per run: the model answers with text and loads nothing.
+        macro_rules! boundary {
+            () => {{
+                agent.set_runtime_execution_kind(Some(
+                    crate::lifecycle::RuntimeExecutionKind::ContentTurn,
+                ));
+                agent.run("prompt".to_string().into()).await.unwrap();
+                notices(agent.session())
+            }};
+        }
+
+        // Hidden from the first boundary: not offered, in text or delta.
+        agent
+            .stage_external_tool_filter(deny("deferred_tool_two"))
+            .expect("stage the session's deny");
+        let seen = boundary!();
+        assert_eq!(
+            seen,
+            vec![(
+                format!("{PREFIX}new deferred tools available: deferred_tool"),
+                vec!["deferred_tool".to_string()],
+                Vec::new(),
+            )],
+            "a tool the filter hides is not offered"
+        );
+
+        // The filter is lifted: the tool is offered as new.
+        agent
+            .stage_external_tool_filter(crate::ToolFilter::All)
+            .expect("lift the session's deny");
+        let seen = boundary!();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(
+            seen[1],
+            (
+                format!("{PREFIX}new deferred tools available: deferred_tool_two"),
+                vec!["deferred_tool_two".to_string()],
+                Vec::new(),
+            ),
+            "a tool the filter allows again is offered as new"
+        );
+
+        // A tool that was offered is disallowed: reported once as removed.
+        agent
+            .stage_external_tool_filter(deny("deferred_tool"))
+            .expect("stage a deny of an offered tool");
+        let seen = boundary!();
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert_eq!(
+            seen[2],
+            (
+                format!("{PREFIX}deferred tools no longer available: deferred_tool"),
+                Vec::new(),
+                vec!["deferred_tool".to_string()],
+            ),
+            "an offered tool the filter now hides is reported as no longer available"
+        );
+
+        // The same filter at the next boundary: nothing more is said.
+        let seen = boundary!();
+        assert_eq!(seen.len(), 3, "the removal is reported once: {seen:?}");
+    }
+
+    /// A boundary composes the session's staged tool filters once, however
+    /// many deferred tools the notice asks them about. Composing them takes
+    /// the scope's locks, copies its visibility state and joins every filter
+    /// layer, so the cost of a boundary must not grow with the catalog.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn deferred_catalog_notice_composes_the_session_filters_once_per_boundary() {
+        let mut agent = with_test_turn_state_handle(AgentBuilder::new())
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .build_standalone(
+                Arc::new(StaticLlmClient),
+                Arc::new(DeferredLoadDispatcher::new()),
+                Arc::new(NoopStore),
+            )
+            .await;
+        agent.set_runtime_execution_kind(Some(crate::lifecycle::RuntimeExecutionKind::ContentTurn));
+        // One boundary: the model answers with text and loads nothing. The
+        // dispatcher's two deferred tools are both hidden behind the catalog.
+        let before = crate::tool_scope::staged_session_filter_compositions();
+        agent.run("prompt".to_string().into()).await.unwrap();
+        let composed = crate::tool_scope::staged_session_filter_compositions() - before;
+        assert_eq!(
+            composed, 1,
+            "one composition of the staged session filters for the boundary's two deferred tools"
         );
     }
 
@@ -30808,6 +33007,18 @@ mod tests {
 
     struct ReasoningOnlyLlmClient;
 
+    fn reasoning_continuity_block() -> AssistantBlock {
+        AssistantBlock::Reasoning {
+            text: String::new(),
+            meta: Some(Box::new(crate::types::ProviderMeta::OpenAi {
+                id: "rs_reasoning_only".to_string(),
+                encrypted_content: Some("encrypted-reasoning".to_string()),
+                phase: None,
+                response_id: None,
+            })),
+        }
+    }
+
     #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
     #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
     impl AgentLlmClient for ReasoningOnlyLlmClient {
@@ -30820,15 +33031,7 @@ mod tests {
             _provider_params: Option<&crate::lifecycle::run_primitive::ProviderParamsOverride>,
         ) -> Result<super::LlmStreamResult, AgentError> {
             Ok(super::LlmStreamResult::new(
-                vec![AssistantBlock::Reasoning {
-                    text: String::new(),
-                    meta: Some(Box::new(crate::types::ProviderMeta::OpenAi {
-                        id: "rs_reasoning_only".to_string(),
-                        encrypted_content: Some("encrypted-reasoning".to_string()),
-                        phase: None,
-                        response_id: None,
-                    })),
-                }],
+                vec![reasoning_continuity_block()],
                 StopReason::MaxTokens,
                 normalized_test_usage(
                     self,
@@ -30894,6 +33097,16 @@ mod tests {
             snapshot.terminal_cause_kind,
             Some(crate::TurnTerminalCauseKind::FatalFailure)
         );
+
+        // The same continuity block under a normal stop is usable even
+        // without printable text. It succeeds without an empty-output retry.
+        let blocks = vec![reasoning_continuity_block()];
+        let run = run_scripted_stop(StopReason::EndTurn, blocks.clone()).await;
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        assert_eq!(run.provider_calls, 1);
+        assert_eq!(run.assistant_rows.len(), 1);
+        assert_eq!(run.assistant_rows[0].blocks, blocks);
+        assert!(run.metadata.is_none());
     }
 
     /// One scripted provider turn: these blocks under this stop reason,
@@ -31019,7 +33232,9 @@ mod tests {
                     _ => None,
                 })
                 .collect(),
-            metadata: agent.terminal_error_metadata.clone(),
+            metadata: agent
+                .take_runtime_terminal_failure_witness()
+                .expect("the scripted turn's terminal projects"),
         }
     }
 
@@ -31185,6 +33400,15 @@ mod tests {
             "{:?}",
             run.events
         );
+
+        // Without PauseTurn the same native tool record is not a final
+        // answer. The retry budget still applies, but it was not empty.
+        let run = run_scripted_stop(StopReason::EndTurn, paused).await;
+        assert!(run.result.is_err());
+        assert_eq!(run.provider_calls, 3);
+        let metadata = run.metadata.expect("the failed turn carries its cause");
+        assert_eq!(metadata.kind, crate::TurnTerminalCauseKind::RetryExhausted);
+        assert_eq!(metadata.provider_error_cause(), None);
     }
 
     #[cfg(feature = "workspace-tests")]
@@ -31574,37 +33798,59 @@ mod tests {
     #[cfg(feature = "workspace-tests")]
     #[tokio::test]
     async fn runtime_preflight_failure_cannot_reuse_prior_terminal_witness() {
-        let mut agent = build_agent(Arc::new(FatalLlmClient)).await;
-        agent.config.max_turns = Some(1);
-        agent.set_runtime_execution_kind(Some(crate::lifecycle::RuntimeExecutionKind::ContentTurn));
-        agent
-            .run("first runtime prompt".to_string().into())
-            .await
-            .expect_err("first runtime turn should terminalize");
-        assert!(
-            agent
-                .take_runtime_terminal_failure_witness()
-                .expect("first witness projection")
-                .is_some()
-        );
+        for stamp in [
+            Some(crate::lifecycle::RuntimeExecutionKind::ContentTurn),
+            None,
+        ] {
+            let mut agent = with_test_turn_state_handle(AgentBuilder::new())
+                .retry_policy(crate::retry::RetryPolicy {
+                    max_retries: 0,
+                    ..Default::default()
+                })
+                .build_standalone(
+                    Arc::new(ScriptedExtractionClient::new(vec![
+                        super::LlmStreamResult::new(
+                            Vec::new(),
+                            StopReason::EndTurn,
+                            Usage::default(),
+                        ),
+                    ])),
+                    Arc::new(NoTools),
+                    Arc::new(NoopStore),
+                )
+                .await;
+            agent.config.max_turns = Some(1);
+            agent.set_runtime_execution_kind(stamp);
+            let original = agent
+                .run("first prompt".into())
+                .await
+                .expect_err("the first run reaches a hard terminal");
+            assert!(matches!(original, AgentError::EmptyProviderResponse { .. }));
+            assert!(agent.runtime_terminal_failure_witness.is_some()); // leave it unread
 
-        // `run_loop` checks the resolved turn cap before it starts a new turn
-        // machine run. The previous hard-terminal snapshot therefore remains
-        // visible, exactly reproducing the stale-post-snapshot hazard.
-        agent.config.max_turns = None;
-        agent.set_runtime_execution_kind(Some(crate::lifecycle::RuntimeExecutionKind::ContentTurn));
-        let error = agent
-            .run("second runtime prompt".to_string().into())
-            .await
-            .expect_err("missing resolved turn cap should fail before run admission");
-        assert!(matches!(error, AgentError::InternalError(_)));
-        assert!(
-            agent
-                .take_runtime_terminal_failure_witness()
-                .expect("second witness projection")
-                .is_none(),
-            "a completed future without a newly admitted machine run must not reuse prior terminal truth"
-        );
+            // `run_loop` refuses the turn cap before starting a run. The
+            // machine still shows the previous hard terminal, but neither
+            // the runtime nor the direct caller can take it for this call.
+            agent.config.max_turns = None;
+            agent.set_runtime_execution_kind(stamp);
+            let error = agent
+                .run("second prompt".into())
+                .await
+                .expect_err("missing resolved turn cap should fail before admission");
+            assert!(matches!(error, AgentError::InternalError(_)));
+            assert!(
+                agent
+                    .take_runtime_terminal_failure_witness()
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                agent
+                    .take_standalone_terminal_failure_witness()
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     #[cfg(feature = "workspace-tests")]
@@ -33983,10 +36229,13 @@ mod tests {
         .await;
         agent.config.max_turns = Some(1);
 
-        let error = agent
-            .run("tiny".into())
+        let failed = agent
+            .run_counted("tiny".into())
             .await
             .expect_err("an over-capacity request must fail before provider dispatch");
+        assert_eq!(failed.model_request_count, Some(0));
+        assert!(failed.model_requests.is_empty());
+        let error = *failed.error;
 
         assert!(
             client.seen_max_tokens().is_empty(),
@@ -35562,6 +37811,33 @@ mod tests {
         let run = run_scripted_failures(vec![scripted_invalid_request_400()], 2).await;
 
         assert_eq!(run.provider_calls, 1, "a 400 is not retried");
+        let transport = Arc::new(ScriptedFailureClient {
+            script: vec![scripted_invalid_request_400()],
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut counted_agent = with_test_turn_state_handle(AgentBuilder::new())
+            .build_standalone(
+                Arc::new(ObservedTestClient(transport.clone())),
+                Arc::new(NoTools),
+                Arc::new(NoopStore),
+            )
+            .await;
+        let failed = counted_agent
+            .run_counted("invalid".into())
+            .await
+            .expect_err("the dispatch failed");
+        assert_eq!(failed.error.to_string(), run.error.to_string());
+        assert!(matches!(
+            *failed.error,
+            AgentError::TerminalFailure {
+                cause_kind: crate::TurnTerminalCauseKind::LlmFailure,
+                ..
+            }
+        ));
+        assert_eq!(failed.model_request_count, Some(1));
+        assert_eq!(failed.model_requests.len(), 1);
+        assert_eq!(failed.model_requests[0].reported_usage, None);
+        assert_eq!(transport.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(run.retrying_events(), 0);
         assert_eq!(
             serde_json::to_value(&run.turn_error).expect("the turn error serializes"),
@@ -35603,6 +37879,67 @@ mod tests {
     #[cfg(feature = "workspace-tests")]
     #[tokio::test]
     async fn retry_exhaustion_keeps_its_attempt_count_and_run_failed_event() {
+        // Both agents use the same transport. Their prepared sends yield so the
+        // no-retry run returns while the other run still has retries to make.
+        let transport = Arc::new(ScriptedFailureClient {
+            script: vec![scripted_overload_503()],
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let client = Arc::new(ObservedTestClient(transport.clone()));
+        let counted_builder = |max_retries| {
+            with_test_turn_state_handle(AgentBuilder::new()).retry_policy(
+                crate::retry::RetryPolicy {
+                    max_retries,
+                    initial_delay: Duration::ZERO,
+                    max_delay: Duration::ZERO,
+                    multiplier: 1.0,
+                    call_timeout: None,
+                    stream_inactivity_timeout: None,
+                },
+            )
+        };
+        let mut once = counted_builder(0)
+            .build_standalone(client.clone(), Arc::new(NoTools), Arc::new(NoopStore))
+            .await;
+        let mut retries = counted_builder(2)
+            .build_standalone(client, Arc::new(NoTools), Arc::new(NoopStore))
+            .await;
+        let (once, retries) = tokio::join!(
+            once.run_counted("once".into()),
+            retries.run_counted("retry".into())
+        );
+        let once = once.expect_err("no retry");
+        let retries = retries.expect_err("retry budget exhausted");
+        for (failed, sends) in [(&once, 1_u64), (&retries, 3)] {
+            assert!(matches!(
+                failed.error.as_ref(),
+                AgentError::TerminalFailure {
+                    cause_kind: crate::TurnTerminalCauseKind::RetryExhausted,
+                    ..
+                }
+            ));
+            assert_eq!(failed.model_request_count, Some(sends));
+            assert_eq!(failed.model_requests.len() as u64, sends);
+            assert!(
+                failed
+                    .model_requests
+                    .iter()
+                    .all(|row| row.reported_usage.is_none())
+            );
+        }
+        let distinct: std::collections::HashSet<_> = once
+            .model_requests
+            .iter()
+            .chain(&retries.model_requests)
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(
+            distinct.len(),
+            4,
+            "no identity occurs twice or leaks from the shared transport"
+        );
+        assert_eq!(transport.calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+
         for max_retries in [0_u32, 1, 3] {
             let run = run_scripted_failures(vec![scripted_overload_503()], max_retries).await;
 
@@ -36234,6 +38571,8 @@ mod tests {
             /// Fail the backup's next request recoverably and move the backup
             /// onto this route at that moment.
             backup_failure_then_route: Mutex<Option<crate::ReasoningRouteObservation>>,
+            diagnostic_calls: std::sync::atomic::AtomicUsize,
+            diagnostic_counts_at_probe: Mutex<Vec<usize>>,
             probed: Mutex<Vec<Option<LeveledParams>>>,
             served: Mutex<Vec<(&'static str, Option<LeveledParams>)>>,
         }
@@ -36272,6 +38611,8 @@ mod tests {
                         &[EffortLevel::Low, EffortLevel::High],
                     )),
                     backup_failure_then_route: Mutex::new(None),
+                    diagnostic_calls: std::sync::atomic::AtomicUsize::new(0),
+                    diagnostic_counts_at_probe: Mutex::new(Vec::new()),
                     probed: Mutex::new(Vec::new()),
                     served: Mutex::new(Vec::new()),
                 }
@@ -36322,6 +38663,17 @@ mod tests {
         #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
         #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
         impl AgentLlmClient for LeveledFallbackClient {
+            fn on_reasoning_effort_unavailable(&self) -> crate::ReasoningEffortUnavailable {
+                self.diagnostic_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                crate::ReasoningEffortUnavailable {
+                    cause: Some(crate::ReasoningEffortCause::from_name(
+                        "fixture_unavailable",
+                    )),
+                    not_before: Some("2020-01-02T03:04:05Z".parse().unwrap()),
+                }
+            }
+
             fn reasoning_route(&self) -> Option<crate::ReasoningRouteObservation> {
                 Some(if self.on_backup() {
                     self.backup_route()
@@ -36338,6 +38690,10 @@ mod tests {
                 _temperature: Option<f32>,
                 params: Option<&LeveledParams>,
             ) -> Result<Option<crate::ProviderRequestPressure>, AgentError> {
+                self.diagnostic_counts_at_probe.lock().unwrap().push(
+                    self.diagnostic_calls
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                );
                 self.probed.lock().unwrap().push(params.cloned());
                 if params.is_some_and(|params| params.reasoning_effort.is_some()) {
                     return Err(AgentError::InternalError(
@@ -36710,49 +39066,95 @@ mod tests {
         #[tokio::test]
         async fn a_level_refused_on_the_fallback_target_stays_the_typed_refusal() {
             use crate::model_profile::capabilities::EffortLevel;
+            let mut unavailable = leveled_account_route(crate::ModelApi::Responses, &[]);
+            unavailable.account = crate::AccountLevelStatement::ListUnavailable;
+            for (next_route, reason, expected_calls) in [
+                (
+                    leveled_account_route(crate::ModelApi::Responses, &[EffortLevel::Low]),
+                    crate::ReasoningEffortRefusalReason::UnsupportedLevel,
+                    0,
+                ),
+                (
+                    unavailable,
+                    crate::ReasoningEffortRefusalReason::SupportedLevelsUnavailable,
+                    1,
+                ),
+            ] {
+                let client = Arc::new(LeveledFallbackClient::new());
+                let mut agent = leveled_fallback_agent(&client).await;
+                let (result, _) = run_leveled(&mut agent, "trigger fallback").await;
+                result.expect("the fallback attempt runs at the session's level");
+                let probes_before = client.probed().len();
 
-            let client = Arc::new(LeveledFallbackClient::new());
-            let mut agent = leveled_fallback_agent(&client).await;
-            let (result, _) = run_leveled(&mut agent, "trigger fallback").await;
-            result.expect("the fallback attempt runs at the session's level");
-            let probes_before = client.probed().len();
+                // Run-start still succeeds. Only the next served request changes
+                // the route, so the retry actually visits the resume probe.
+                *client.backup_failure_then_route.lock().unwrap() = Some(next_route);
+                let served_before = client.served().len();
+                let (result, events) = run_leveled(&mut agent, "the route changes").await;
+                assert!(
+                    events
+                        .iter()
+                        .any(|event| matches!(event, crate::AgentEvent::RunStarted { .. })),
+                    "run-start succeeded before the route changed"
+                );
+                assert_eq!(
+                    client.served().len(),
+                    served_before + 1,
+                    "only the scripted failing request was served; no refused retry inference"
+                );
+                let error = result.expect_err("the route no longer takes the level");
+                let AgentError::ReasoningEffortRefused(refusal) = &error else {
+                    panic!("expected the typed reasoning effort refusal, got {error:?}");
+                };
+                assert_eq!(refusal.requested, EffortLevel::High);
+                assert_eq!(refusal.reason, reason);
+                assert_eq!(refusal.model, "backup");
+                assert_eq!(
+                    client
+                        .diagnostic_calls
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                    expected_calls
+                );
+                assert!(
+                    client
+                        .diagnostic_counts_at_probe
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .all(|count| *count == 0),
+                    "the real resume probe never invokes the diagnostic hook"
+                );
+                assert_eq!(
+                    refusal
+                        .cause
+                        .as_ref()
+                        .map(crate::ReasoningEffortCause::as_str),
+                    (expected_calls == 1).then_some("fixture_unavailable")
+                );
+                assert_eq!(
+                    refusal.not_before,
+                    (expected_calls == 1).then(|| "2020-01-02T03:04:05Z".parse().unwrap())
+                );
 
-            // The target's next request fails recoverably, and from then on its
-            // account states only `low`.
-            *client.backup_failure_then_route.lock().unwrap() = Some(leveled_account_route(
-                crate::ModelApi::Responses,
-                &[EffortLevel::Low],
-            ));
-            let (result, _) = run_leveled(&mut agent, "the route changes").await;
-            let error = result.expect_err("the route no longer takes the level");
-            let AgentError::ReasoningEffortRefused(refusal) = &error else {
-                panic!("expected the typed reasoning effort refusal, got {error:?}");
-            };
-            assert_eq!(refusal.requested, EffortLevel::High);
-            assert_eq!(
-                refusal.reason,
-                crate::ReasoningEffortRefusalReason::UnsupportedLevel
-            );
-            assert_eq!(refusal.model, "backup");
-
-            let probed = client.probed();
-            let last = probed
-                .last()
-                .expect("the retry's resume admission probed")
-                .as_ref()
-                .expect("the probe carries params");
-            assert!(
-                probed.len() > probes_before,
-                "the retry's resume admission probed the target"
-            );
-            assert_eq!(
-                last.reasoning_effort, None,
-                "a refused level is dropped from the probe, never handed on unresolved"
-            );
-            assert!(
-                last.provider_tag.is_none(),
-                "and nothing is written in its place: {last:?}"
-            );
+                let probed = client.probed();
+                let last = probed
+                    .last()
+                    .expect("the retry's resume admission probed")
+                    .as_ref()
+                    .expect("the probe carries params");
+                assert!(
+                    probed.len() > probes_before,
+                    "the retry's resume admission probed the target"
+                );
+                assert_eq!(
+                    last.reasoning_effort, None,
+                    "a refused level is dropped from the probe, never handed on unresolved"
+                );
+                assert!(
+                    last.provider_tag.is_none(),
+                    "and nothing is written in its place: {last:?}"
+                );
+            }
         }
 
         /// The reports of a turn's reasoning preference, one per attempt, in
@@ -38236,6 +40638,232 @@ mod tests {
             .expect("empty completed LLM response should retry and recover");
         assert_eq!(result.text, "ok after empty retry");
         assert_eq!(client.calls(), 2);
+        assert!(
+            agent
+                .take_runtime_terminal_failure_witness()
+                .unwrap()
+                .is_none()
+        );
+
+        // Only the last attempt supplies the terminal provider facts. Start
+        // on the opposite class of stop so a first-attempt marker cannot pass.
+        use crate::error::LlmProviderErrorCause::EmptyProviderResponse;
+        use StopReason::{Cancelled, EndTurn, StopSequence};
+        let empty = Some(EmptyProviderResponse);
+        for (runtime, first, last, expected) in [
+            (true, Cancelled, EndTurn, empty),
+            (false, Cancelled, StopSequence, empty),
+            (false, EndTurn, Cancelled, None),
+        ] {
+            let client = Arc::new(ScriptedExtractionClient::new(vec![
+                super::LlmStreamResult::new(Vec::new(), first, Usage::default()),
+                super::LlmStreamResult::new(
+                    vec![AssistantBlock::Text {
+                        text: " \n".into(),
+                        meta: None,
+                    }],
+                    last,
+                    Usage::default(),
+                ),
+            ]));
+            let mut agent = with_test_turn_state_handle(AgentBuilder::new())
+                .retry_policy(RetryPolicy {
+                    max_retries: 1,
+                    initial_delay: Duration::ZERO,
+                    max_delay: Duration::ZERO,
+                    ..RetryPolicy::default()
+                })
+                .build_standalone(client.clone(), Arc::new(NoTools), Arc::new(NoopStore))
+                .await;
+            let stamp = runtime.then_some(crate::lifecycle::RuntimeExecutionKind::ContentTurn);
+            agent.set_runtime_execution_kind(stamp);
+            let error = agent
+                .run("empty completion".into())
+                .await
+                .expect_err("both attempts lack an answer");
+            assert_eq!(error.provider_error_cause(), expected);
+            assert!(matches!(
+                error.primary_error(),
+                AgentError::TerminalFailure {
+                    cause_kind: crate::TurnTerminalCauseKind::RetryExhausted,
+                    ..
+                }
+            ));
+            assert_eq!(client.calls_made(), 2);
+            assert!(
+                !agent
+                    .session()
+                    .messages()
+                    .iter()
+                    .any(|row| matches!(row, Message::BlockAssistant(_)))
+            );
+            let (wrong_owner, owner) = if runtime {
+                (
+                    agent.take_standalone_terminal_failure_witness(),
+                    agent.take_runtime_terminal_failure_witness(),
+                )
+            } else {
+                (
+                    agent.take_runtime_terminal_failure_witness(),
+                    agent.take_standalone_terminal_failure_witness(),
+                )
+            };
+            assert!(wrong_owner.unwrap().is_none());
+            let witness = owner
+                .expect("the terminal projects")
+                .expect("this run failed");
+            assert_eq!(witness.kind, crate::TurnTerminalCauseKind::RetryExhausted);
+            assert_eq!(witness.provider_error_cause(), expected);
+            let wire = serde_json::to_value(witness).unwrap();
+            assert_eq!(wire["retryable"], true);
+            assert_eq!(wire["reason"]["provider_error_kind"], "incomplete_response");
+            let code = wire["reason"]["provider_error"].get("cause");
+            assert_eq!(
+                code,
+                expected
+                    .map(|_| serde_json::json!("empty_provider_response"))
+                    .as_ref()
+            );
+        }
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    async fn ordinary_provider_run(
+        client: Arc<dyn AgentLlmClient>,
+    ) -> Result<crate::types::RunResult, AgentError> {
+        let mut agent = with_test_turn_state_handle(AgentBuilder::new())
+            .retry_policy(crate::retry::RetryPolicy {
+                max_retries: 1,
+                initial_delay: Duration::ZERO,
+                max_delay: Duration::ZERO,
+                ..crate::retry::RetryPolicy::default()
+            })
+            .build_standalone(client, Arc::new(NoTools), Arc::new(NoopStore))
+            .await;
+        agent.set_runtime_execution_kind(None);
+        agent.run("respond".into()).await
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn ordinary_run_distinguishes_empty_and_incomplete_despite_identical_terminal_text() {
+        use crate::error::LlmProviderErrorCause::EmptyProviderResponse;
+        use crate::event::AgentErrorReport;
+
+        let completed_empty =
+            || super::LlmStreamResult::new(Vec::new(), StopReason::EndTurn, Usage::default());
+        // The agent is dropped before any assertion; only its returned Err is available.
+        let normal = ordinary_provider_run(Arc::new(ScriptedExtractionClient::new(vec![
+            completed_empty(),
+            completed_empty(),
+        ])))
+        .await
+        .expect_err("both completed responses were empty");
+        assert!(matches!(normal, AgentError::EmptyProviderResponse { .. }));
+        assert_eq!(normal.provider_error_cause(), Some(EmptyProviderResponse));
+        assert!(matches!(
+            normal.primary_error(),
+            AgentError::TerminalFailure {
+                outcome: TurnTerminalOutcome::Failed,
+                cause_kind: crate::TurnTerminalCauseKind::RetryExhausted,
+                ..
+            }
+        ));
+
+        for kind in [
+            LlmProviderErrorKind::IncompleteResponse,
+            LlmProviderErrorKind::ServerOverloaded,
+        ] {
+            // Match the normal-empty producer's display exactly, but not its typed cause.
+            let client = Arc::new(ScriptedFailureClient {
+                script: vec![(
+                    "other",
+                    LlmFailureReason::ProviderError(LlmProviderError::retryable(
+                        kind,
+                        serde_json::json!({ "body": "empty" }),
+                    )),
+                    "LLM completed without user-visible text, images, or tool calls",
+                )],
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let other = ordinary_provider_run(client.clone())
+                .await
+                .expect_err("the provider error exhausted its retry");
+            assert_eq!(client.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+            assert_eq!(other.to_string(), normal.to_string());
+            assert!(matches!(
+                other,
+                AgentError::TerminalFailure {
+                    outcome: TurnTerminalOutcome::Failed,
+                    cause_kind: crate::TurnTerminalCauseKind::RetryExhausted,
+                    ..
+                }
+            ));
+            assert_eq!(other.provider_error_cause(), None);
+            assert_eq!(
+                AgentErrorReport::from_agent_error(&normal),
+                AgentErrorReport::from_agent_error(&other)
+            );
+            assert_eq!(
+                crate::TurnErrorMetadata::from_agent_error(&normal),
+                crate::TurnErrorMetadata::from_agent_error(&other)
+            );
+        }
+        let marker = crate::ToolDispatchSettlementFailure {
+            admission_source: crate::ToolDispatchAdmissionSource::ConfiguredGate,
+            effect_kind: crate::LiveBridgeEffectKind::ToolDispatch,
+            physical_outcome: crate::LiveBridgeEffectOutcome::Unknown,
+            failure_kind: crate::ToolDispatchTerminalErrorKind::ExecutionFailed,
+        };
+        let settled = normal.with_settlement_failures(vec![marker.clone()]);
+        assert!(settled.settlement_failures().eq([&marker]));
+        assert_eq!(settled.provider_error_cause(), Some(EmptyProviderResponse));
+        assert!(matches!(
+            crate::lifecycle::core_executor::CoreExecutorError::apply_failed_from_session_error(
+                crate::SessionError::Agent(settled)
+            ),
+            crate::lifecycle::core_executor::CoreExecutorError::TerminalFailure {
+                outcome: TurnTerminalOutcome::Failed,
+                cause_kind: crate::TurnTerminalCauseKind::RetryExhausted,
+                ..
+            }
+        ));
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn ordinary_run_does_not_classify_refusal_or_answer_text_as_empty() {
+        let detail = crate::types::ProviderStopDetail::openai("refusal", Some("empty".into()));
+        let refusal =
+            super::LlmStreamResult::new(Vec::new(), StopReason::Refusal, Usage::default())
+                .with_stop_detail(Some(Box::new(detail.clone())));
+        let error = ordinary_provider_run(Arc::new(ScriptedExtractionClient::new(vec![refusal])))
+            .await
+            .expect_err("a refused response is not an empty success");
+        assert_eq!(error.provider_error_cause(), None);
+        let AgentError::ContentFiltered {
+            stop,
+            detail: actual,
+            ..
+        } = error.primary_error()
+        else {
+            panic!("expected a typed refusal, got {error:?}");
+        };
+        assert_eq!(*stop, crate::types::ContentFilteredStop::Refusal);
+        assert_eq!(actual.as_deref(), Some(&detail));
+
+        let answer = super::LlmStreamResult::new(
+            vec![AssistantBlock::Text {
+                text: "empty".into(),
+                meta: None,
+            }],
+            StopReason::EndTurn,
+            Usage::default(),
+        );
+        let answered = ordinary_provider_run(Arc::new(ScriptedExtractionClient::new(vec![answer])))
+            .await
+            .expect("the nonblank answer is valid");
+        assert_eq!(answered.text, "empty");
     }
 
     // -----------------------------------------------------------------------
@@ -38864,14 +41492,23 @@ mod tests {
         ]));
         let mut agent = with_test_turn_state_handle(AgentBuilder::new())
             .output_schema(schema)
-            .build_standalone(client.clone(), Arc::new(NoTools), Arc::new(NoopStore))
+            .build_standalone(
+                Arc::new(ObservedTestClient(client.clone())),
+                Arc::new(NoTools),
+                Arc::new(NoopStore),
+            )
             .await;
 
-        let result = agent
-            .run("What is the answer?".to_string().into())
+        let counted = agent
+            .run_counted("What is the answer?".to_string().into())
             .await
             .expect("extraction retry should succeed");
         assert_eq!(client.calls_made(), 3, "agentic + extraction + retry");
+        assert_eq!(
+            counted.model_request_count,
+            Some(u64::from(client.calls_made()))
+        );
+        let result = counted.result;
         assert_eq!(result.structured_output.as_ref().unwrap()["answer"], "42");
         assert_eq!(result.request_usage.len(), 3, "one row per provider call");
         let run_usage = result.run_usage.expect("run usage");
@@ -38917,9 +41554,15 @@ mod tests {
             .build_standalone(client.clone(), Arc::new(NoTools), Arc::new(NoopStore))
             .await;
 
-        let result = agent.run("What is the answer?".to_string().into()).await;
-
-        let result = result.expect("extraction happy path should succeed");
+        let counted = agent
+            .run_counted("What is the answer?".to_string().into())
+            .await
+            .expect("extraction happy path should succeed");
+        assert_eq!(
+            counted.model_request_count, None,
+            "an opaque custom client neither reports zero nor substitutes a usage-row count"
+        );
+        let result = counted.result;
         assert!(
             result.structured_output.is_some(),
             "structured_output should be populated"
@@ -40512,9 +43155,790 @@ mod tests {
         );
     }
 
+    /// An end whose durable completion record the transcript already holds
+    /// is not told a second time by a refresh notice, and still counts as
+    /// delivered: its event is emitted and the cursor passes it. Another end
+    /// of the same batch gets its notice.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_recorded_job_end_gets_no_refresh_notice_and_still_counts_as_delivered() {
+        use crate::completion_feed::tests::MockCompletionFeed;
+        use crate::types::{SystemNoticeBlock, SystemNoticeKind, SystemNoticeMessage};
+
+        struct RecordingClient {
+            first_request: Arc<std::sync::Mutex<Option<Vec<Message>>>>,
+        }
+
+        #[async_trait]
+        impl AgentLlmClient for RecordingClient {
+            async fn stream_response(
+                &self,
+                messages: &[Message],
+                _tools: &[Arc<ToolDef>],
+                _max_tokens: u32,
+                _temperature: Option<f32>,
+                _provider_params: Option<&crate::lifecycle::run_primitive::ProviderParamsOverride>,
+            ) -> Result<super::LlmStreamResult, AgentError> {
+                self.first_request
+                    .lock()
+                    .expect("request lock")
+                    .get_or_insert_with(|| messages.to_vec());
+                Ok(super::LlmStreamResult::new(
+                    vec![AssistantBlock::Text {
+                        text: "ok".to_string(),
+                        meta: None,
+                    }],
+                    StopReason::EndTurn,
+                    normalized_test_usage(self, Usage::default()),
+                ))
+            }
+
+            fn provider(&self) -> crate::provider::Provider {
+                crate::provider::Provider::Other
+            }
+
+            fn model(&self) -> &'static str {
+                "recording-model"
+            }
+        }
+
+        let recorded = crate::ops::OperationId::new();
+        let unrecorded = crate::ops::OperationId::new();
+        let feed = Arc::new(MockCompletionFeed::new());
+        for (seq, id, content) in [
+            (1, &recorded, "RECORDED-RESULT"),
+            (2, &unrecorded, "OTHER-RESULT"),
+        ] {
+            feed.push(crate::completion_feed::CompletionEntry {
+                seq,
+                operation_id: id.clone(),
+                kind: crate::ops_lifecycle::OperationKind::BackgroundToolOp,
+                display_name: "shell".to_string(),
+                terminal_outcome: crate::ops_lifecycle::OperationTerminalOutcome::Completed(
+                    crate::ops::OperationResult {
+                        id: id.clone(),
+                        content: content.to_string(),
+                        is_error: false,
+                        duration_ms: 1,
+                        tokens_used: 0,
+                    },
+                ),
+                completed_at_ms: Some(1),
+            });
+        }
+        // Without process-local enrichment the notice would name the job by
+        // its operation id; the record names it by the id of the registry's
+        // starter fact. The two differ, and the end is still told once.
+        let registry = Arc::new(CompletionCursorRegistry::new());
+        registry
+            .starter_jobs
+            .lock()
+            .expect("starter jobs lock")
+            .insert(recorded.clone(), "job-recorded".to_string());
+        let mut session = crate::Session::new();
+        session.push(Message::SystemNotice(
+            SystemNoticeMessage::persisted_background_job(
+                "shell",
+                "job-recorded",
+                crate::event::BackgroundJobTerminalStatus::Completed,
+                "RECORDED-RESULT".to_string(),
+            ),
+        ));
+        let first_request = Arc::new(std::sync::Mutex::new(None));
+        let mut agent = with_test_turn_state_handle_for_session(
+            AgentBuilder::new()
+                .with_ops_lifecycle(registry.clone())
+                .with_completion_feed(feed),
+            session,
+        )
+        .build_standalone(
+            Arc::new(RecordingClient {
+                first_request: Arc::clone(&first_request),
+            }),
+            Arc::new(NoTools),
+            Arc::new(NoopStore),
+        )
+        .await;
+        let (tx, mut rx) = mpsc::channel(32);
+        agent
+            .run_with_events("go on".to_string().into(), tx)
+            .await
+            .expect("the run completes");
+
+        assert_eq!(registry.cursor(), 2, "both ends count as delivered");
+        let completion_events = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|event| {
+                matches!(
+                    event,
+                    crate::event::AgentEvent::BackgroundJobCompleted { .. }
+                )
+            })
+            .count();
+        assert_eq!(completion_events, 2, "each end emits its event");
+
+        let request = first_request
+            .lock()
+            .expect("request lock")
+            .clone()
+            .expect("the model was asked");
+        let told: Vec<(String, bool)> = request
+            .iter()
+            .filter_map(|message| match message {
+                Message::SystemNotice(notice) if notice.kind == SystemNoticeKind::BackgroundJob => {
+                    Some(notice)
+                }
+                _ => None,
+            })
+            .flat_map(|notice| notice.blocks.iter())
+            .filter_map(|block| match block {
+                SystemNoticeBlock::BackgroundJob {
+                    job_id, persisted, ..
+                } => Some((job_id.clone(), *persisted)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            told,
+            vec![
+                ("job-recorded".to_string(), true),
+                (unrecorded.to_string(), false)
+            ],
+            "the recorded end is told by its record alone, the other by its notice"
+        );
+    }
+
+    /// The durable identity of a job decides whether what the transcript
+    /// keeps tells its end. The rows' ends reach a boundary with no id this
+    /// process holds for them (no enrichment, no starter fact), as in a
+    /// registration built after an unload or a restart; the ledger of job
+    /// end delivery answers the read from a table.
+    #[cfg(feature = "workspace-tests")]
+    mod kept_block_rows {
+        use super::*;
+        use crate::completion_feed::tests::MockCompletionFeed;
+        use crate::ops_lifecycle::{DurableJobBehind, EndHostEventClaim, OpsLifecycleRegistry};
+        use crate::types::{SystemNoticeBlock, SystemNoticeKind, SystemNoticeMessage};
+
+        struct RecordingClient {
+            first_request: Arc<std::sync::Mutex<Option<Vec<Message>>>>,
+        }
+
+        #[async_trait]
+        impl AgentLlmClient for RecordingClient {
+            async fn stream_response(
+                &self,
+                messages: &[Message],
+                _tools: &[Arc<ToolDef>],
+                _max_tokens: u32,
+                _temperature: Option<f32>,
+                _provider_params: Option<&crate::lifecycle::run_primitive::ProviderParamsOverride>,
+            ) -> Result<super::super::LlmStreamResult, AgentError> {
+                self.first_request
+                    .lock()
+                    .expect("request lock")
+                    .get_or_insert_with(|| messages.to_vec());
+                Ok(super::super::LlmStreamResult::new(
+                    vec![AssistantBlock::Text {
+                        text: "ok".to_string(),
+                        meta: None,
+                    }],
+                    StopReason::EndTurn,
+                    normalized_test_usage(self, Usage::default()),
+                ))
+            }
+
+            fn provider(&self) -> crate::provider::Provider {
+                crate::provider::Provider::Other
+            }
+
+            fn model(&self) -> &'static str {
+                "recording-model"
+            }
+        }
+
+        /// A ledger that answers the read from a table and records what it
+        /// was asked. It holds no record of a host event, so each end is
+        /// emitted by the registration's own rule.
+        #[derive(Default)]
+        struct NamingLedger {
+            jobs: std::collections::HashMap<crate::ops::OperationId, DurableJobBehind>,
+            asked: std::sync::Mutex<Vec<Vec<crate::ops::OperationId>>>,
+        }
+
+        #[async_trait]
+        impl crate::ops_lifecycle::JobEndDeliveryLedger for NamingLedger {
+            async fn durable_jobs_behind(
+                &self,
+                operations: &[crate::ops::OperationId],
+            ) -> Vec<DurableJobBehind> {
+                self.asked
+                    .lock()
+                    .expect("asked lock")
+                    .push(operations.to_vec());
+                operations
+                    .iter()
+                    .map(|operation| {
+                        self.jobs
+                            .get(operation)
+                            .cloned()
+                            .unwrap_or(DurableJobBehind::NoRecord)
+                    })
+                    .collect()
+            }
+
+            async fn claim_end_host_events(
+                &self,
+                operations: &[crate::ops::OperationId],
+            ) -> Vec<EndHostEventClaim> {
+                vec![EndHostEventClaim::NoRecord; operations.len()]
+            }
+
+            async fn record_ends_taken(&self, _operations: &[crate::ops::OperationId]) {}
+        }
+
+        /// What the transcript keeps of a job's end before the run.
+        enum Kept {
+            /// The job's durable completion record.
+            Record,
+            /// A notice of the end that an earlier turn's commit kept inside
+            /// the committed row boundary.
+            Notice,
+            /// The recovery notice of the job's process, with how recovery
+            /// found the process: the notice the runtime writes into the
+            /// transcript before the next run, after a host that stopped
+            /// abruptly.
+            RecoveryNotice(crate::tool_process::ToolProcessCessation),
+            /// The same notice for a monitor's process.
+            MonitorRecoveryNotice(crate::tool_process::ToolProcessCessation),
+        }
+
+        /// One run over `ends` with `kept` in the transcript (the job id it
+        /// names, its result, and its kind): the job blocks the run's first
+        /// request held (id, whether the block is a durable record) and the
+        /// completed events.
+        async fn one_run(
+            ends: &[(crate::ops::OperationId, &str)],
+            kept: &[(&str, &str, Kept)],
+            ledger: Arc<NamingLedger>,
+        ) -> (Vec<(String, bool)>, usize) {
+            let (told, _, events) = one_run_told(ends, kept, ledger).await;
+            (told, events)
+        }
+
+        /// As [`one_run`], and between the two the jobs that the recovery
+        /// notices of the run's first request name.
+        async fn one_run_told(
+            ends: &[(crate::ops::OperationId, &str)],
+            kept: &[(&str, &str, Kept)],
+            ledger: Arc<NamingLedger>,
+        ) -> (Vec<(String, bool)>, Vec<String>, usize) {
+            let feed = Arc::new(MockCompletionFeed::new());
+            for (index, (id, content)) in ends.iter().enumerate() {
+                feed.push(crate::completion_feed::CompletionEntry {
+                    seq: u64::try_from(index + 1).expect("a small sequence"),
+                    operation_id: id.clone(),
+                    kind: crate::ops_lifecycle::OperationKind::BackgroundToolOp,
+                    display_name: "shell".to_string(),
+                    terminal_outcome: crate::ops_lifecycle::OperationTerminalOutcome::Completed(
+                        crate::ops::OperationResult {
+                            id: id.clone(),
+                            content: (*content).to_string(),
+                            is_error: false,
+                            duration_ms: 1,
+                            tokens_used: 0,
+                        },
+                    ),
+                    completed_at_ms: Some(1),
+                });
+            }
+            let registry = Arc::new(CompletionCursorRegistry::new());
+            registry.install_job_end_delivery_ledger(ledger);
+            let mut session = crate::Session::new();
+            let mut keeps_a_notice = false;
+            for (job_id, result, kind) in kept {
+                match kind {
+                    Kept::Record => session.push(Message::SystemNotice(
+                        SystemNoticeMessage::persisted_background_job(
+                            "shell",
+                            job_id,
+                            crate::event::BackgroundJobTerminalStatus::Completed,
+                            (*result).to_string(),
+                        ),
+                    )),
+                    Kept::Notice => {
+                        keeps_a_notice = true;
+                        session.push(super::super::synthetic_notice_block_message(
+                            SystemNoticeKind::BackgroundJob,
+                            format!("Background job `shell` ({job_id}) completed: {result}"),
+                            SystemNoticeBlock::BackgroundJob {
+                                job_id: (*job_id).to_string(),
+                                display_name: Some("shell".to_string()),
+                                status: crate::event::BackgroundJobTerminalStatus::Completed,
+                                detail: Some((*result).to_string()),
+                                persisted: false,
+                            },
+                        ));
+                    }
+                    Kept::RecoveryNotice(cessation) | Kept::MonitorRecoveryNotice(cessation) => {
+                        let job_id = (*job_id).to_string();
+                        let spawner = if matches!(kind, Kept::MonitorRecoveryNotice(_)) {
+                            crate::tool_process::ToolProcessSpawner::Monitor { job_id }
+                        } else {
+                            crate::tool_process::ToolProcessSpawner::BackgroundJob { job_id }
+                        };
+                        session.push(Message::SystemNotice(
+                            SystemNoticeMessage::tool_process_interrupted(vec![
+                                SystemNoticeBlock::ToolProcessInterrupted {
+                                    run_id: crate::lifecycle::RunId::new(),
+                                    tool_call_id: None,
+                                    spawner,
+                                    cessation: *cessation,
+                                    disposition:
+                                        crate::tool_process::InterruptedToolRunDisposition::RunCompleted,
+                                },
+                            ]),
+                        ));
+                    }
+                }
+            }
+            if keeps_a_notice {
+                // The notice is kept as an earlier turn's commit keeps it:
+                // inside the committed row boundary of the transcript.
+                let boundary =
+                    crate::SessionMessageRowPrefixAccumulator::from_messages(session.messages())
+                        .expect("boundary prefix");
+                assert!(session.install_exact_message_row_prefix(boundary));
+            }
+            let first_request = Arc::new(std::sync::Mutex::new(None));
+            let mut agent = with_test_turn_state_handle_for_session(
+                AgentBuilder::new()
+                    .with_ops_lifecycle(registry.clone())
+                    .with_completion_feed(feed),
+                session,
+            )
+            .build_standalone(
+                Arc::new(RecordingClient {
+                    first_request: Arc::clone(&first_request),
+                }),
+                Arc::new(NoTools),
+                Arc::new(NoopStore),
+            )
+            .await;
+            let (tx, mut rx) = mpsc::channel(32);
+            agent
+                .run_with_events("go on".to_string().into(), tx)
+                .await
+                .expect("the run completes");
+            let completion_events = std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|event| {
+                    matches!(
+                        event,
+                        crate::event::AgentEvent::BackgroundJobCompleted { .. }
+                    )
+                })
+                .count();
+            let request = first_request
+                .lock()
+                .expect("request lock")
+                .clone()
+                .expect("the model was asked");
+            let told = request
+                .iter()
+                .filter_map(|message| match message {
+                    Message::SystemNotice(notice)
+                        if notice.kind == SystemNoticeKind::BackgroundJob =>
+                    {
+                        Some(notice)
+                    }
+                    _ => None,
+                })
+                .flat_map(|notice| notice.blocks.iter())
+                .filter_map(|block| match block {
+                    SystemNoticeBlock::BackgroundJob {
+                        job_id, persisted, ..
+                    } => Some((job_id.clone(), *persisted)),
+                    _ => None,
+                })
+                .collect();
+            let recovery_told = request
+                .iter()
+                .filter_map(|message| match message {
+                    Message::SystemNotice(notice) => Some(notice),
+                    _ => None,
+                })
+                .flat_map(|notice| notice.blocks.iter())
+                .filter_map(|block| match block {
+                    SystemNoticeBlock::ToolProcessInterrupted {
+                        spawner:
+                            crate::tool_process::ToolProcessSpawner::BackgroundJob { job_id }
+                            | crate::tool_process::ToolProcessSpawner::Monitor { job_id },
+                        ..
+                    } => Some(job_id.clone()),
+                    _ => None,
+                })
+                .collect();
+            (told, recovery_told, completion_events)
+        }
+
+        /// The host was killed while the session's shell job ran. Before the
+        /// next run the runtime wrote the recovery notice into the
+        /// transcript: the job's process was still running and recovery
+        /// terminated it. The job's record then ended as a lost worker; that
+        /// end reaches the run's first boundary with no id this process
+        /// holds for it, and the ledger answers it typed as the lost-worker
+        /// end of that job.
+        ///
+        /// The recovery notice tells the end: the request holds the notice
+        /// and no job notice beside it. The end still counts as delivered
+        /// and emits its one event.
+        ///
+        /// The rig's ends are plain completed operations: the boundary takes
+        /// the lost-worker fact from the ledger's typed answer and reads no
+        /// word of the end.
+        #[tokio::test]
+        async fn a_recovery_notice_of_the_killed_job_tells_its_lost_worker_end() {
+            let lost = crate::ops::OperationId::new();
+            let ledger = Arc::new(NamingLedger {
+                jobs: [(
+                    lost.clone(),
+                    DurableJobBehind::LostJob("job-lost".to_string()),
+                )]
+                .into_iter()
+                .collect(),
+                ..NamingLedger::default()
+            });
+            let (told, recovery_told, events) = one_run_told(
+                &[(lost.clone(), "LOST-RESULT")],
+                &[(
+                    "job-lost",
+                    "",
+                    Kept::RecoveryNotice(
+                        crate::tool_process::ToolProcessCessation::KilledByRecovery { members: 1 },
+                    ),
+                )],
+                Arc::clone(&ledger),
+            )
+            .await;
+            assert_eq!(
+                told,
+                Vec::<(String, bool)>::new(),
+                "the lost job that the recovery notice names was told a second time, by a job notice"
+            );
+            assert_eq!(
+                recovery_told,
+                vec!["job-lost".to_string()],
+                "the recovery notice is in the request"
+            );
+            assert_eq!(events, 1, "the end still emits its event");
+            assert_eq!(
+                *ledger.asked.lock().expect("asked lock"),
+                vec![vec![lost]],
+                "the ledger's read is asked for the end"
+            );
+        }
+
+        /// The same for a monitor that is not run again after a restart (a
+        /// monitor of the `lines` protocol is non-resumable). Recovery found
+        /// its process still running and terminated it, the recovery notice
+        /// names the monitor's job, and the job's record then ended as a
+        /// lost worker. The recovery notice tells that end too: the request
+        /// holds the notice and no job notice beside it, and the end still
+        /// emits its one event.
+        #[tokio::test]
+        async fn a_recovery_notice_of_the_killed_monitor_tells_its_lost_worker_end() {
+            let lost = crate::ops::OperationId::new();
+            let ledger = Arc::new(NamingLedger {
+                jobs: [(
+                    lost.clone(),
+                    DurableJobBehind::LostJob("job-monitor".to_string()),
+                )]
+                .into_iter()
+                .collect(),
+                ..NamingLedger::default()
+            });
+            let (told, recovery_told, events) = one_run_told(
+                &[(lost.clone(), "LOST-RESULT")],
+                &[(
+                    "job-monitor",
+                    "",
+                    Kept::MonitorRecoveryNotice(
+                        crate::tool_process::ToolProcessCessation::KilledByRecovery { members: 1 },
+                    ),
+                )],
+                Arc::clone(&ledger),
+            )
+            .await;
+            assert_eq!(
+                told,
+                Vec::<(String, bool)>::new(),
+                "the lost monitor that the recovery notice names was told a second time, by a job notice"
+            );
+            assert_eq!(
+                recovery_told,
+                vec!["job-monitor".to_string()],
+                "the recovery notice is in the request"
+            );
+            assert_eq!(events, 1, "the end still emits its event");
+            assert_eq!(
+                *ledger.asked.lock().expect("asked lock"),
+                vec![vec![lost]],
+                "the ledger's read is asked for the end"
+            );
+        }
+
+        /// The ends beside a recovery notice that the notice does not tell.
+        /// Each is told by its own job notice, and the recovery notice, where
+        /// the transcript holds one, stays in the request beside it.
+        ///
+        /// A job, and a monitor, that ran again after the restart: its later
+        /// end is not the lost-worker end, though the notice of the earlier
+        /// kill still names it. A notice that names another job. A ledger
+        /// that cannot read its records, and an end with no record. A
+        /// lost-worker end with no recovery notice in the transcript.
+        ///
+        /// A stated limit, kept told by both: a lost-worker end beside a
+        /// recovery notice of any cessation other than killed by recovery.
+        /// The row runs four of them for a job and one for a monitor
+        /// (recovery found the process already exited, its group reassigned,
+        /// or ended with the host's previous boot or container). Such a
+        /// notice's words say that the process was gone and its result lost,
+        /// not that the job's record ended.
+        #[tokio::test]
+        async fn an_end_a_recovery_notice_does_not_tell_is_told_by_its_job_notice() {
+            use crate::tool_process::ToolProcessCessation;
+            let killed = ToolProcessCessation::KilledByRecovery { members: 1 };
+            let lost = || DurableJobBehind::LostJob("job-a".to_string());
+            let cases: Vec<(&str, Option<(&str, Kept)>, DurableJobBehind)> = vec![
+                (
+                    "a job run again after the restart, ended otherwise",
+                    Some(("job-a", Kept::RecoveryNotice(killed))),
+                    DurableJobBehind::Job("job-a".to_string()),
+                ),
+                (
+                    "a monitor run again after the restart, ended otherwise",
+                    Some(("job-a", Kept::MonitorRecoveryNotice(killed))),
+                    DurableJobBehind::Job("job-a".to_string()),
+                ),
+                (
+                    "the recovery notice names another job",
+                    Some(("job-b", Kept::RecoveryNotice(killed))),
+                    lost(),
+                ),
+                (
+                    "the recovery notice names another monitor",
+                    Some(("job-b", Kept::MonitorRecoveryNotice(killed))),
+                    lost(),
+                ),
+                (
+                    "the ledger cannot read its records",
+                    Some(("job-a", Kept::RecoveryNotice(killed))),
+                    DurableJobBehind::Unreadable,
+                ),
+                (
+                    "no record stands behind the end",
+                    Some(("job-a", Kept::RecoveryNotice(killed))),
+                    DurableJobBehind::NoRecord,
+                ),
+                ("the transcript holds no recovery notice", None, lost()),
+                (
+                    "the limit: recovery found the process already exited",
+                    Some((
+                        "job-a",
+                        Kept::RecoveryNotice(ToolProcessCessation::AlreadyExited),
+                    )),
+                    lost(),
+                ),
+                (
+                    "the limit: recovery found the group reassigned",
+                    Some((
+                        "job-a",
+                        Kept::RecoveryNotice(ToolProcessCessation::GroupReassigned),
+                    )),
+                    lost(),
+                ),
+                (
+                    "the limit: the process ended with the previous boot",
+                    Some((
+                        "job-a",
+                        Kept::RecoveryNotice(ToolProcessCessation::PriorEnvironmentEnded),
+                    )),
+                    lost(),
+                ),
+                (
+                    "the limit: the process ended with the previous container",
+                    Some((
+                        "job-a",
+                        Kept::RecoveryNotice(ToolProcessCessation::ForeignIncarnationEnded),
+                    )),
+                    lost(),
+                ),
+                (
+                    "the limit: recovery found the monitor's process already exited",
+                    Some((
+                        "job-a",
+                        Kept::MonitorRecoveryNotice(ToolProcessCessation::AlreadyExited),
+                    )),
+                    lost(),
+                ),
+            ];
+            for (case, block, answer) in cases {
+                let ended = crate::ops::OperationId::new();
+                let ledger = Arc::new(NamingLedger {
+                    jobs: [(ended.clone(), answer)].into_iter().collect(),
+                    ..NamingLedger::default()
+                });
+                let kept: Vec<(&str, &str, Kept)> = block
+                    .into_iter()
+                    .map(|(job_id, notice)| (job_id, "", notice))
+                    .collect();
+                let (told, recovery_told, events) =
+                    one_run_told(&[(ended.clone(), "ENDED-RESULT")], &kept, ledger).await;
+                assert_eq!(
+                    told,
+                    vec![(ended.to_string(), false)],
+                    "{case}: the end was not told by its own job notice"
+                );
+                assert_eq!(
+                    recovery_told.len(),
+                    kept.len(),
+                    "{case}: the recovery notice the transcript holds is not in the request"
+                );
+                assert_eq!(events, 1, "{case}: the end emits its event");
+            }
+        }
+
+        /// The transcript keeps the durable completion record of the first
+        /// two jobs. The ledger names the first end's job, cannot read its
+        /// records for the second, and holds no record for the third.
+        ///
+        /// The first end is told by its record alone. The second cannot be
+        /// matched to its record: it is told by its notice, beside the
+        /// record, and is not left untold. The third is told by its notice.
+        /// The ledger is asked once, for the three ends together; a boundary
+        /// whose transcript keeps nothing to match does not ask it at all.
+        #[tokio::test]
+        async fn a_kept_record_tells_the_end_of_the_job_the_ledger_names_and_an_unreadable_ledger_leaves_no_end_untold()
+         {
+            let named = crate::ops::OperationId::new();
+            let unreadable = crate::ops::OperationId::new();
+            let without_record = crate::ops::OperationId::new();
+            let ledger = Arc::new(NamingLedger {
+                jobs: [
+                    (
+                        named.clone(),
+                        DurableJobBehind::Job("job-named".to_string()),
+                    ),
+                    (unreadable.clone(), DurableJobBehind::Unreadable),
+                ]
+                .into_iter()
+                .collect(),
+                ..NamingLedger::default()
+            });
+            let (told, events) = one_run(
+                &[
+                    (named.clone(), "NAMED-RESULT"),
+                    (unreadable.clone(), "UNREADABLE-RESULT"),
+                    (without_record.clone(), "OTHER-RESULT"),
+                ],
+                &[
+                    ("job-named", "NAMED-RESULT", Kept::Record),
+                    ("job-unreadable", "UNREADABLE-RESULT", Kept::Record),
+                ],
+                Arc::clone(&ledger),
+            )
+            .await;
+            assert_eq!(
+                told,
+                vec![
+                    ("job-named".to_string(), true),
+                    ("job-unreadable".to_string(), true),
+                    (unreadable.to_string(), false),
+                    (without_record.to_string(), false),
+                ],
+                "the named end is told by its record alone; the end the ledger could not read and the end without a record are told by their notices"
+            );
+            assert_eq!(events, 3, "each end emits its event");
+            assert_eq!(
+                *ledger.asked.lock().expect("asked lock"),
+                vec![vec![
+                    named.clone(),
+                    unreadable.clone(),
+                    without_record.clone()
+                ]],
+                "the ledger's read is asked once, for the ends of the boundary together"
+            );
+
+            // A transcript that keeps nothing an end could belong to: the
+            // read is not asked.
+            let alone = crate::ops::OperationId::new();
+            let unasked = Arc::new(NamingLedger::default());
+            let (told, events) = one_run(
+                &[(alone.clone(), "ALONE-RESULT")],
+                &[],
+                Arc::clone(&unasked),
+            )
+            .await;
+            assert_eq!(told, vec![(alone.to_string(), false)]);
+            assert_eq!(events, 1);
+            assert!(
+                unasked.asked.lock().expect("asked lock").is_empty(),
+                "the ledger was read for a boundary whose transcript keeps nothing to match"
+            );
+        }
+
+        /// The transcript keeps a NOTICE of the end, under the job's id,
+        /// inside its committed row boundary: an earlier turn that did not
+        /// complete was told the end by it, and its commit kept it. The
+        /// end comes again with no id of the process, and the ledger names
+        /// its job. The kept notice tells the end: the request holds that
+        /// one block and no second notice named by the operation id. The
+        /// end still counts as delivered.
+        #[tokio::test]
+        async fn a_kept_notice_tells_the_end_of_the_job_the_ledger_names() {
+            let ended = crate::ops::OperationId::new();
+            let ledger = Arc::new(NamingLedger {
+                jobs: [(ended.clone(), DurableJobBehind::Job("job-kept".to_string()))]
+                    .into_iter()
+                    .collect(),
+                ..NamingLedger::default()
+            });
+            let (told, events) = one_run(
+                &[(ended.clone(), "KEPT-RESULT")],
+                &[("job-kept", "KEPT-RESULT", Kept::Notice)],
+                Arc::clone(&ledger),
+            )
+            .await;
+            assert_eq!(
+                told,
+                vec![("job-kept".to_string(), false)],
+                "the end whose notice the transcript kept was told by a second notice"
+            );
+            assert_eq!(events, 1, "the end still emits its event");
+            assert_eq!(
+                *ledger.asked.lock().expect("asked lock"),
+                vec![vec![ended]],
+                "the ledger's read is asked for the end"
+            );
+        }
+    }
+
     struct CompletionCursorRegistry {
         cursor: std::sync::atomic::AtomicU64,
         advance_failures_remaining: std::sync::atomic::AtomicUsize,
+        /// The starter fact's job id per operation, as the starter
+        /// classifier answers it for an ended operation.
+        starter_jobs: std::sync::Mutex<std::collections::HashMap<crate::ops::OperationId, String>>,
+        /// `Some` for a registry that carries, with the rule of the runtime
+        /// registry's machine: the carried cursor and the run that carries.
+        /// `cursor` is then the applied cursor, which only a commit of the
+        /// carrying run raises.
+        carry: Option<std::sync::Mutex<(u64, Option<crate::lifecycle::RunId>)>>,
+        /// How often a commit of carried ends was fed through the registry
+        /// trait (by an agent, or by whoever stands in for its committer).
+        commits_fed: std::sync::atomic::AtomicUsize,
+        /// The ledger of job end delivery a row installed, if any.
+        job_end_ledger:
+            std::sync::Mutex<Option<Arc<dyn crate::ops_lifecycle::JobEndDeliveryLedger>>>,
     }
 
     impl CompletionCursorRegistry {
@@ -40522,6 +43946,10 @@ mod tests {
             Self {
                 cursor: std::sync::atomic::AtomicU64::new(0),
                 advance_failures_remaining: std::sync::atomic::AtomicUsize::new(0),
+                starter_jobs: std::sync::Mutex::new(std::collections::HashMap::new()),
+                carry: None,
+                commits_fed: std::sync::atomic::AtomicUsize::new(0),
+                job_end_ledger: std::sync::Mutex::new(None),
             }
         }
 
@@ -40529,11 +43957,63 @@ mod tests {
             Self {
                 cursor: std::sync::atomic::AtomicU64::new(0),
                 advance_failures_remaining: std::sync::atomic::AtomicUsize::new(advance_failures),
+                starter_jobs: std::sync::Mutex::new(std::collections::HashMap::new()),
+                carry: None,
+                commits_fed: std::sync::atomic::AtomicUsize::new(0),
+                job_end_ledger: std::sync::Mutex::new(None),
+            }
+        }
+
+        /// A registry that carries: a boundary's ends are carried by its run
+        /// and taken only by that run's commit.
+        #[cfg(feature = "workspace-tests")]
+        fn carrying() -> Self {
+            Self {
+                carry: Some(std::sync::Mutex::new((0, None))),
+                ..Self::new()
             }
         }
 
         fn cursor(&self) -> u64 {
             self.cursor.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// The run that carries commits as completed, as its committer
+        /// reports it: the applied cursor when a run carried, none when
+        /// nothing is carried.
+        #[cfg(feature = "workspace-tests")]
+        fn commit_the_carrying_run(&self) -> Option<u64> {
+            use crate::ops_lifecycle::OpsLifecycleRegistry;
+            let run = self
+                .carry
+                .as_ref()
+                .and_then(|carry| carry.lock().expect("carry lock").1.clone())?;
+            let before = self.commits_fed();
+            let taken = self
+                .commit_carried_completions(&run, None)
+                .expect("the commit is answered");
+            // The row's own report is not a commit an agent fed.
+            self.commits_fed
+                .store(before, std::sync::atomic::Ordering::SeqCst);
+            taken
+        }
+
+        /// How many commits of carried ends were fed through the registry
+        /// trait, the rows' own reports left out.
+        #[cfg(feature = "workspace-tests")]
+        fn commits_fed(&self) -> usize {
+            self.commits_fed.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn carry_lock(
+            carry: &std::sync::Mutex<(u64, Option<crate::lifecycle::RunId>)>,
+        ) -> Result<
+            std::sync::MutexGuard<'_, (u64, Option<crate::lifecycle::RunId>)>,
+            crate::ops_lifecycle::OpsLifecycleError,
+        > {
+            carry.lock().map_err(|_| {
+                crate::ops_lifecycle::OpsLifecycleError::Internal("carry lock poisoned".to_string())
+            })
         }
     }
 
@@ -40669,6 +44149,27 @@ mod tests {
             Ok(crate::ops_lifecycle::OperationCompletionWakeClass::Wake)
         }
 
+        fn classify_operation_starter_continuation(
+            &self,
+            id: &crate::ops::OperationId,
+        ) -> Result<
+            Option<crate::ops_lifecycle::OperationStarterJob>,
+            crate::ops_lifecycle::OpsLifecycleError,
+        > {
+            Ok(self
+                .starter_jobs
+                .lock()
+                .map_err(|_| {
+                    crate::ops_lifecycle::OpsLifecycleError::Internal(
+                        "starter jobs lock poisoned".to_string(),
+                    )
+                })?
+                .get(id)
+                .map(|job_id| crate::ops_lifecycle::OperationStarterJob {
+                    job_id: job_id.clone(),
+                }))
+        }
+
         fn completion_cursor(
             &self,
             _consumer: crate::ops_lifecycle::CompletionCursorConsumer,
@@ -40698,6 +44199,651 @@ mod tests {
             self.cursor
                 .store(cursor, std::sync::atomic::Ordering::SeqCst);
             Ok(cursor)
+        }
+
+        fn classify_completion_told_through(
+            &self,
+            run_id: &crate::lifecycle::RunId,
+        ) -> Result<
+            Option<crate::ops_lifecycle::CompletionToldThrough>,
+            crate::ops_lifecycle::OpsLifecycleError,
+        > {
+            let Some(carry) = self.carry.as_ref() else {
+                return Ok(None);
+            };
+            let carry = Self::carry_lock(carry)?;
+            let applied = self.cursor();
+            let reach = applied.max(carry.0);
+            Ok(Some(crate::ops_lifecycle::CompletionToldThrough {
+                cursor: if carry.1.as_ref() == Some(run_id) {
+                    reach
+                } else {
+                    applied
+                },
+                first_told_after: reach,
+            }))
+        }
+
+        fn carry_completion_cursor(
+            &self,
+            run_id: &crate::lifecycle::RunId,
+            cursor: u64,
+        ) -> Result<u64, crate::ops_lifecycle::OpsLifecycleError> {
+            let Some(carry) = self.carry.as_ref() else {
+                return Err(crate::ops_lifecycle::OpsLifecycleError::Unsupported(
+                    "carry_completion_cursor".to_string(),
+                ));
+            };
+            let mut carry = Self::carry_lock(carry)?;
+            carry.0 = carry.0.max(cursor);
+            carry.1 = Some(run_id.clone());
+            Ok(carry.0)
+        }
+
+        fn commit_carried_completions(
+            &self,
+            run_id: &crate::lifecycle::RunId,
+            _projection: Option<&crate::runtime_epoch::EpochCursorState>,
+        ) -> Result<Option<u64>, crate::ops_lifecycle::OpsLifecycleError> {
+            self.commits_fed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let Some(carry) = self.carry.as_ref() else {
+                return Ok(None);
+            };
+            let mut carry = Self::carry_lock(carry)?;
+            if carry.1.as_ref() != Some(run_id) {
+                return Ok(None);
+            }
+            carry.1 = None;
+            let applied = self.cursor().max(carry.0);
+            self.cursor
+                .store(applied, std::sync::atomic::Ordering::SeqCst);
+            Ok(Some(applied))
+        }
+
+        fn install_job_end_delivery_ledger(
+            &self,
+            ledger: Arc<dyn crate::ops_lifecycle::JobEndDeliveryLedger>,
+        ) {
+            *self
+                .job_end_ledger
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ledger);
+        }
+
+        fn job_end_delivery_ledger(
+            &self,
+        ) -> Option<Arc<dyn crate::ops_lifecycle::JobEndDeliveryLedger>> {
+            self.job_end_ledger
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    /// A job's end whose carrying run did not commit as completed is told
+    /// again to the next run, once per run, and never again once a completed
+    /// run has taken it.
+    ///
+    /// The rig: a completion feed, a registry that carries (the cursor
+    /// double with the rule of the runtime registry's machine), and a model
+    /// stand-in that keeps, per request, the job ids of the background-job
+    /// notices the request held. Two kinds of agent run in it. One whose
+    /// runs a runtime drives and commits (its build requires the runtime's
+    /// execution-kind stamp): no end is taken until the row reports the
+    /// carrying run's commit, as the runtime's completed-run commit does.
+    /// And one no runtime drives: its own run's `Ok` return is the commit.
+    #[cfg(feature = "workspace-tests")]
+    mod job_end_told_again_rows {
+        use super::*;
+        use crate::completion_feed::tests::MockCompletionFeed;
+        use crate::types::SystemNoticeBlock;
+        use crate::{Agent, RunResult};
+
+        type RowAgent = Agent<dyn AgentLlmClient, dyn AgentToolDispatcher, NoopStore>;
+
+        /// What the stand-in answers one request with.
+        enum Reply {
+            /// Plain text: the run ends.
+            Answer,
+            /// One tool call: the run goes on to another boundary.
+            CallTool,
+            /// The provider call fails for good.
+            Fail,
+        }
+
+        struct NoticeRecordingClient {
+            replies: std::sync::Mutex<std::collections::VecDeque<Reply>>,
+            /// Per request, the job ids of the background-job blocks it held.
+            requests: std::sync::Mutex<Vec<Vec<String>>>,
+        }
+
+        impl NoticeRecordingClient {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    replies: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                    requests: std::sync::Mutex::new(Vec::new()),
+                })
+            }
+
+            /// The answers to the next requests, in order; a request beyond
+            /// them is answered with plain text.
+            fn script(&self, replies: impl IntoIterator<Item = Reply>) {
+                self.replies.lock().expect("replies lock").extend(replies);
+            }
+
+            /// The requests made since the last read, each as the job ids it
+            /// held.
+            fn take_requests(&self) -> Vec<Vec<String>> {
+                std::mem::take(&mut *self.requests.lock().expect("requests lock"))
+            }
+        }
+
+        #[async_trait]
+        impl AgentLlmClient for NoticeRecordingClient {
+            async fn stream_response(
+                &self,
+                messages: &[Message],
+                _tools: &[Arc<ToolDef>],
+                _max_tokens: u32,
+                _temperature: Option<f32>,
+                _provider_params: Option<&crate::lifecycle::run_primitive::ProviderParamsOverride>,
+            ) -> Result<super::super::LlmStreamResult, AgentError> {
+                let call = {
+                    let mut requests = self.requests.lock().expect("requests lock");
+                    requests.push(job_ids(messages));
+                    requests.len()
+                };
+                let reply = self
+                    .replies
+                    .lock()
+                    .expect("replies lock")
+                    .pop_front()
+                    .unwrap_or(Reply::Answer);
+                match reply {
+                    Reply::Answer => Ok(super::super::LlmStreamResult::new(
+                        vec![AssistantBlock::Text {
+                            text: "ok".to_string(),
+                            meta: None,
+                        }],
+                        StopReason::EndTurn,
+                        normalized_test_usage(self, Usage::default()),
+                    )),
+                    Reply::CallTool => Ok(super::super::LlmStreamResult::new(
+                        vec![AssistantBlock::ToolUse {
+                            id: format!("call-{call}"),
+                            name: "visible".into(),
+                            args: serde_json::value::RawValue::from_string("{}".to_string())
+                                .expect("empty arguments"),
+                            meta: None,
+                        }],
+                        StopReason::ToolUse,
+                        normalized_test_usage(self, Usage::default()),
+                    )),
+                    Reply::Fail => Err(AgentError::llm(
+                        "mock",
+                        crate::error::LlmFailureReason::AuthError,
+                        "the provider call fails for good",
+                    )),
+                }
+            }
+
+            fn provider(&self) -> crate::provider::Provider {
+                crate::provider::Provider::Other
+            }
+
+            fn model(&self) -> &'static str {
+                "notice-recording-model"
+            }
+        }
+
+        /// The job ids of the background-job notices `messages` hold.
+        fn job_ids(messages: &[Message]) -> Vec<String> {
+            messages
+                .iter()
+                .filter_map(|message| match message {
+                    Message::SystemNotice(notice)
+                        if notice.kind == SystemNoticeKind::BackgroundJob =>
+                    {
+                        Some(notice)
+                    }
+                    _ => None,
+                })
+                .flat_map(|notice| notice.blocks.iter())
+                .filter_map(|block| match block {
+                    SystemNoticeBlock::BackgroundJob { job_id, .. } => Some(job_id.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// One ended background operation, put in the feed at `seq`: the job
+        /// id its notice names.
+        fn end_a_job(feed: &MockCompletionFeed, seq: u64) -> String {
+            let operation_id = crate::ops::OperationId::new();
+            feed.push(crate::completion_feed::CompletionEntry {
+                seq,
+                operation_id: operation_id.clone(),
+                kind: crate::ops_lifecycle::OperationKind::BackgroundToolOp,
+                display_name: format!("shell:job-{seq}"),
+                terminal_outcome: crate::ops_lifecycle::OperationTerminalOutcome::Completed(
+                    crate::ops::OperationResult {
+                        id: operation_id.clone(),
+                        content: format!("RESULT-{seq}"),
+                        is_error: false,
+                        duration_ms: 1,
+                        tokens_used: 0,
+                    },
+                ),
+                completed_at_ms: Some(seq),
+            });
+            operation_id.to_string()
+        }
+
+        fn one_tool() -> Arc<dyn AgentToolDispatcher> {
+            Arc::new(FullToolDispatcher::new(&["visible"]))
+        }
+
+        /// An agent on `registry` and `feed` that no runtime drives: its own
+        /// run's return is the only commit there is.
+        async fn standalone_agent(
+            registry: &Arc<CompletionCursorRegistry>,
+            feed: &Arc<MockCompletionFeed>,
+            client: Arc<dyn AgentLlmClient>,
+            tools: Arc<dyn AgentToolDispatcher>,
+        ) -> RowAgent {
+            with_test_turn_state_handle(
+                AgentBuilder::new()
+                    .with_ops_lifecycle(Arc::clone(registry) as Arc<_>)
+                    .with_completion_feed(Arc::clone(feed) as Arc<_>),
+            )
+            .build_standalone(client, tools, Arc::new(NoopStore))
+            .await
+        }
+
+        /// An agent on `registry` and `feed` whose runs a runtime drives and
+        /// commits.
+        async fn runtime_driven_agent(
+            registry: &Arc<CompletionCursorRegistry>,
+            feed: &Arc<MockCompletionFeed>,
+            client: Arc<dyn AgentLlmClient>,
+            tools: Arc<dyn AgentToolDispatcher>,
+        ) -> RowAgent {
+            let mut agent = standalone_agent(registry, feed, client, tools).await;
+            agent.runtime_execution_kind_required = true;
+            agent
+        }
+
+        /// One run: its result and the number of `background_job_completed`
+        /// events it emitted.
+        async fn run_once(
+            agent: &mut RowAgent,
+            prompt: &str,
+        ) -> (Result<RunResult, AgentError>, usize) {
+            let (tx, mut rx) = mpsc::channel(64);
+            let result = agent.run_with_events(prompt.to_string().into(), tx).await;
+            let completed = std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|event| {
+                    matches!(
+                        event,
+                        crate::event::AgentEvent::BackgroundJobCompleted { .. }
+                    )
+                })
+                .count();
+            (result, completed)
+        }
+
+        /// One run as a runtime starts it, with its execution-kind stamp.
+        async fn runtime_run(
+            agent: &mut RowAgent,
+            prompt: &str,
+        ) -> (Result<RunResult, AgentError>, usize) {
+            agent.set_runtime_execution_kind(Some(
+                crate::lifecycle::RuntimeExecutionKind::ContentTurn,
+            ));
+            run_once(agent, prompt).await
+        }
+
+        /// A tool dispatcher whose first dispatch ends another job in the
+        /// feed: an end that arrives while the run is between two requests.
+        struct FeedPushingTools {
+            inner: FullToolDispatcher,
+            feed: Arc<MockCompletionFeed>,
+            ended: std::sync::Mutex<Option<String>>,
+        }
+
+        #[async_trait]
+        impl AgentToolDispatcher for FeedPushingTools {
+            fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                self.inner.tools()
+            }
+
+            async fn dispatch(
+                &self,
+                call: ToolCallView<'_>,
+            ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+                {
+                    let mut ended = self.ended.lock().expect("ended lock");
+                    if ended.is_none() {
+                        *ended = Some(end_a_job(&self.feed, 2));
+                    }
+                }
+                self.inner.dispatch(call).await
+            }
+        }
+
+        /// Run 1 carries the end and is never committed (its committer
+        /// reports nothing): run 2's first request holds the notice once.
+        /// Once the run that carries has committed, the next run is not
+        /// told.
+        #[tokio::test]
+        async fn a_job_end_carried_by_a_run_that_did_not_commit_is_told_to_the_next_run() {
+            let feed = Arc::new(MockCompletionFeed::new());
+            let registry = Arc::new(CompletionCursorRegistry::carrying());
+            let job = end_a_job(&feed, 1);
+            let client = NoticeRecordingClient::new();
+            let mut agent =
+                runtime_driven_agent(&registry, &feed, client.clone(), one_tool()).await;
+
+            let (first, _) = runtime_run(&mut agent, "first").await;
+            first.expect("the first run returns");
+            assert_eq!(client.take_requests(), vec![vec![job.clone()]]);
+
+            let (second, _) = runtime_run(&mut agent, "second").await;
+            second.expect("the second run returns");
+            assert_eq!(
+                client.take_requests(),
+                vec![vec![job.clone()]],
+                "the next run's first request holds the end again, once"
+            );
+            assert_eq!(
+                registry.cursor(),
+                0,
+                "a carry takes nothing: no run was committed"
+            );
+
+            assert_eq!(registry.commit_the_carrying_run(), Some(1));
+            let (third, _) = runtime_run(&mut agent, "third").await;
+            third.expect("the third run returns");
+            assert_eq!(
+                client.take_requests(),
+                vec![Vec::<String>::new()],
+                "an end a completed run took is not told again"
+            );
+        }
+
+        /// The carrying run commits as completed: the end is taken, and the
+        /// next run's requests hold no notice for it, with the same agent
+        /// and with one built again on the same registry.
+        #[tokio::test]
+        async fn a_job_end_carried_by_a_committed_run_is_not_told_again() {
+            let feed = Arc::new(MockCompletionFeed::new());
+            let registry = Arc::new(CompletionCursorRegistry::carrying());
+            let job = end_a_job(&feed, 1);
+            let client = NoticeRecordingClient::new();
+            let mut agent =
+                runtime_driven_agent(&registry, &feed, client.clone(), one_tool()).await;
+
+            let (first, _) = runtime_run(&mut agent, "first").await;
+            first.expect("the first run returns");
+            assert_eq!(client.take_requests(), vec![vec![job]]);
+            assert_eq!(registry.commit_the_carrying_run(), Some(1));
+            assert_eq!(registry.cursor(), 1);
+
+            let (second, completed) = runtime_run(&mut agent, "second").await;
+            second.expect("the second run returns");
+            assert_eq!(client.take_requests(), vec![Vec::<String>::new()]);
+            assert_eq!(completed, 0);
+
+            let rebuilt_client = NoticeRecordingClient::new();
+            let mut rebuilt =
+                runtime_driven_agent(&registry, &feed, rebuilt_client.clone(), one_tool()).await;
+            let (third, _) = runtime_run(&mut rebuilt, "third").await;
+            third.expect("the rebuilt agent's run returns");
+            assert_eq!(
+                rebuilt_client.take_requests(),
+                vec![Vec::<String>::new()],
+                "an agent built again reads the end as taken"
+            );
+        }
+
+        /// Three boundaries of one run: the request of the first holds the
+        /// end, the later ones do not. An end that arrives between two
+        /// requests of the run is held by the next request only.
+        #[tokio::test]
+        async fn a_job_end_is_told_once_within_its_run() {
+            let feed = Arc::new(MockCompletionFeed::new());
+            let registry = Arc::new(CompletionCursorRegistry::carrying());
+            let first_job = end_a_job(&feed, 1);
+            let client = NoticeRecordingClient::new();
+            client.script([Reply::CallTool, Reply::CallTool, Reply::Answer]);
+            let tools = Arc::new(FeedPushingTools {
+                inner: FullToolDispatcher::new(&["visible"]),
+                feed: Arc::clone(&feed),
+                ended: std::sync::Mutex::new(None),
+            });
+            let mut agent =
+                runtime_driven_agent(&registry, &feed, client.clone(), tools.clone()).await;
+
+            let (result, completed) = runtime_run(&mut agent, "three boundaries").await;
+            result.expect("the run returns");
+            let second_job = tools
+                .ended
+                .lock()
+                .expect("ended lock")
+                .clone()
+                .expect("the first tool call ended another job");
+            assert_eq!(
+                client.take_requests(),
+                vec![vec![first_job], vec![second_job], Vec::new()],
+                "each end is held by one request of the run"
+            );
+            assert_eq!(completed, 2, "one event per end");
+            assert_eq!(registry.cursor(), 0, "nothing is taken before the commit");
+            assert_eq!(registry.commit_the_carrying_run(), Some(2));
+        }
+
+        /// A run that fails after its boundary placed the notice and before
+        /// any provider request (its context-budget preflight refuses the
+        /// request) takes nothing: the next run is told the end.
+        #[tokio::test]
+        async fn a_run_that_fails_before_any_request_does_not_take_the_end() {
+            let feed = Arc::new(MockCompletionFeed::new());
+            let registry = Arc::new(CompletionCursorRegistry::carrying());
+            let job = end_a_job(&feed, 1);
+
+            let models = fallback_activation_test_registry();
+            let refused = Arc::new(
+                HotSwapLimitRecordingClient::with_provider_issued_input_tokens("primary", 130_000),
+            );
+            let mut failing = with_test_turn_state_handle_for_session(
+                AgentBuilder::new()
+                    .model("primary")
+                    .max_tokens_per_turn(8_192)
+                    .with_effective_model_registry(Arc::clone(&models))
+                    .with_ops_lifecycle(Arc::clone(&registry) as Arc<_>)
+                    .with_completion_feed(Arc::clone(&feed) as Arc<_>),
+                explicit_hot_swap_session("primary"),
+            )
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .build_standalone(refused.clone(), Arc::new(NoTools), Arc::new(NoopStore))
+            .await;
+            failing.config.max_turns = Some(1);
+            failing.runtime_execution_kind_required = true;
+            failing.set_runtime_execution_kind(Some(
+                crate::lifecycle::RuntimeExecutionKind::ContentTurn,
+            ));
+            failing
+                .run("tiny".into())
+                .await
+                .expect_err("an over-capacity request fails before provider dispatch");
+            assert!(
+                refused.seen_max_tokens().is_empty(),
+                "the failed run sent no request"
+            );
+
+            let client = NoticeRecordingClient::new();
+            let mut next = runtime_driven_agent(&registry, &feed, client.clone(), one_tool()).await;
+            let (result, completed) = runtime_run(&mut next, "next").await;
+            result.expect("the next run returns");
+            assert_eq!(
+                client.take_requests(),
+                vec![vec![job]],
+                "the run after the failed one is told the end"
+            );
+            assert_eq!(
+                completed, 0,
+                "the failed run's boundary emitted the end's event; it is not emitted again"
+            );
+            assert_eq!(registry.cursor(), 0, "neither run was committed");
+        }
+
+        /// A run whose provider call fails after the notice was sent takes
+        /// nothing, and an end told again emits no second
+        /// `background_job_completed` event: one host event per end, also
+        /// when a new end is told beside it. The events are chosen by the
+        /// classification's `first_told_after`, read before the boundary's
+        /// carry: were it read after the carry, the first telling would emit
+        /// no event, and were the carry not recorded, the second telling
+        /// would emit one again.
+        #[tokio::test]
+        async fn a_job_end_told_again_emits_no_second_completed_event() {
+            let feed = Arc::new(MockCompletionFeed::new());
+            let registry = Arc::new(CompletionCursorRegistry::carrying());
+            let first_job = end_a_job(&feed, 1);
+            let failing_client = NoticeRecordingClient::new();
+            failing_client.script([Reply::Fail]);
+            let mut failing =
+                runtime_driven_agent(&registry, &feed, failing_client.clone(), one_tool()).await;
+            let (failed, first_completed) =
+                runtime_run(&mut failing, "the provider call fails").await;
+            failed.expect_err("the run whose provider call fails is a failed run");
+            assert_eq!(
+                failing_client.take_requests(),
+                vec![vec![first_job.clone()]]
+            );
+
+            let second_job = end_a_job(&feed, 2);
+            let client = NoticeRecordingClient::new();
+            let mut next = runtime_driven_agent(&registry, &feed, client.clone(), one_tool()).await;
+            let (result, completed) = runtime_run(&mut next, "next").await;
+            result.expect("the next run returns");
+            assert_eq!(
+                client.take_requests(),
+                vec![vec![first_job, second_job]],
+                "the next run is told the end again, beside the new one"
+            );
+            assert_eq!(
+                first_completed, 1,
+                "the end's event, when it was first told"
+            );
+            assert_eq!(
+                completed, 1,
+                "only the end told for the first time emits its event"
+            );
+            assert_eq!(registry.cursor(), 0, "the failed run took nothing");
+            assert_eq!(registry.commit_the_carrying_run(), Some(2));
+        }
+
+        /// A runtime-driven agent's own `Ok` return feeds no commit: its
+        /// runtime commits the run after the agent has returned, and takes
+        /// the ends then.
+        #[tokio::test]
+        async fn a_runtime_driven_agents_own_ok_return_feeds_no_commit() {
+            let feed = Arc::new(MockCompletionFeed::new());
+            let registry = Arc::new(CompletionCursorRegistry::carrying());
+            let job = end_a_job(&feed, 1);
+            let client = NoticeRecordingClient::new();
+            let mut agent =
+                runtime_driven_agent(&registry, &feed, client.clone(), one_tool()).await;
+
+            let (result, _) = runtime_run(&mut agent, "driven").await;
+            result.expect("the run returns");
+            assert_eq!(client.take_requests(), vec![vec![job]]);
+            assert_eq!(
+                registry.commits_fed(),
+                0,
+                "the agent of a runtime-driven run fed a commit"
+            );
+            assert_eq!(registry.cursor(), 0);
+            assert_eq!(
+                registry.commit_the_carrying_run(),
+                Some(1),
+                "the run still carries: its runtime's commit takes the end"
+            );
+        }
+
+        /// An agent no runtime drives: a run that returns `Ok` takes the end
+        /// itself, once, and the next run is not told again.
+        #[tokio::test]
+        async fn a_standalone_run_that_returns_ok_takes_the_end_and_is_not_told_again() {
+            let feed = Arc::new(MockCompletionFeed::new());
+            let registry = Arc::new(CompletionCursorRegistry::carrying());
+            let job = end_a_job(&feed, 1);
+            let client = NoticeRecordingClient::new();
+            let mut agent = standalone_agent(&registry, &feed, client.clone(), one_tool()).await;
+
+            let (first, completed) = run_once(&mut agent, "first").await;
+            first.expect("the first run returns");
+            assert_eq!(client.take_requests(), vec![vec![job]]);
+            assert_eq!(completed, 1);
+            assert_eq!(
+                registry.cursor(),
+                1,
+                "the standalone agent's own completed run took the end"
+            );
+            assert_eq!(registry.commits_fed(), 1, "one commit for the one run");
+            assert_eq!(
+                registry.commit_the_carrying_run(),
+                None,
+                "nothing is left carried"
+            );
+
+            let (second, completed) = run_once(&mut agent, "second").await;
+            second.expect("the second run returns");
+            assert_eq!(
+                client.take_requests(),
+                vec![Vec::<String>::new()],
+                "the next run is not told again"
+            );
+            assert_eq!(completed, 0);
+        }
+
+        /// An agent no runtime drives: a run that fails takes nothing, and
+        /// the next run is told the end again.
+        #[tokio::test]
+        async fn a_standalone_run_that_fails_is_told_again_in_the_next_run() {
+            let feed = Arc::new(MockCompletionFeed::new());
+            let registry = Arc::new(CompletionCursorRegistry::carrying());
+            let job = end_a_job(&feed, 1);
+            let failing_client = NoticeRecordingClient::new();
+            failing_client.script([Reply::Fail]);
+            let mut failing =
+                standalone_agent(&registry, &feed, failing_client.clone(), one_tool()).await;
+            let (failed, _) = run_once(&mut failing, "the provider call fails").await;
+            failed.expect_err("the run whose provider call fails is a failed run");
+            assert_eq!(failing_client.take_requests(), vec![vec![job.clone()]]);
+
+            let client = NoticeRecordingClient::new();
+            let mut next = standalone_agent(&registry, &feed, client.clone(), one_tool()).await;
+            let (result, completed) = run_once(&mut next, "next").await;
+            result.expect("the next run returns");
+            assert_eq!(
+                client.take_requests(),
+                vec![vec![job]],
+                "the run after the failed one is told the end again"
+            );
+            assert_eq!(completed, 0, "the end's event was emitted when first told");
+            assert_eq!(
+                registry.cursor(),
+                1,
+                "the completed run took the end the failed run had carried"
+            );
+            assert_eq!(
+                registry.commits_fed(),
+                1,
+                "the failed run fed no commit; the completed one fed its own"
+            );
         }
     }
 
@@ -45305,6 +49451,441 @@ mod tests {
                 crate::authorization::OperationRefusalDisposition::ToolResult
             );
             assert!(observation.operation_id().is_some());
+            assert_completed_without_failure(&mut rx);
+        }
+
+        /// A decided consent's retained attempt runs at a boundary of the
+        /// run, in no round of the turn: no batch ends with it. A body that
+        /// declares no action there is answered with the typed refusal, in
+        /// the attempt's notice, and the run goes on to its next model
+        /// request; it neither ends as declared nor fails.
+        #[cfg(feature = "workspace-tests")]
+        #[tokio::test]
+        async fn a_declaration_in_a_consented_retained_attempt_is_refused_typed() {
+            /// The R3 action; its body declares no action, answering as the
+            /// declaring tool does.
+            #[derive(Default)]
+            struct DeclaringAction(AtomicUsize);
+
+            #[async_trait]
+            impl AgentToolDispatcher for DeclaringAction {
+                fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                    Arc::from([Arc::new(ToolDef::new(
+                        "restricted_action",
+                        "fixture",
+                        serde_json::json!({"type":"object"}),
+                    ))])
+                }
+
+                fn review_entry_support(
+                    &self,
+                    _tool_name: &str,
+                ) -> crate::approval::review::ReviewEntrySupport {
+                    crate::approval::review::ReviewEntrySupport::ConsumesAtEntry
+                }
+
+                async fn dispatch(
+                    &self,
+                    call: ToolCallView<'_>,
+                ) -> Result<crate::ToolDispatchOutcome, ToolError> {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    Ok(crate::ToolDispatchOutcome::sync_result(ToolResult::new(
+                        call.id.into(),
+                        r#"{"declared":"no_action","reason":"nothing_to_do","turn":"ends"}"#.into(),
+                        false,
+                    ))
+                    .with_no_action_declaration(crate::KnownNoActionReason::NothingToDo))
+                }
+            }
+
+            let client = Arc::new(FixtureClient {
+                requests: Mutex::new(Vec::new()),
+                tool_first: true,
+                authorizations: Mutex::new(Vec::new()),
+                hosted_default: false,
+            });
+            let owner = Arc::new(ConsentOwner::default());
+            let approvals = crate::approval::ApprovalService::new();
+            let route = Arc::new(ConsentRoute::default());
+            let review = Arc::new(
+                crate::approval::review::BoundOperationReview::new(
+                    Arc::new(NoModelReview),
+                    approvals.clone(),
+                    std::time::Duration::from_secs(30),
+                )
+                .with_human_consent(route.clone(), std::time::Duration::from_hours(4)),
+            );
+            let tools = Arc::new(DeclaringAction::default());
+            let mut agent = with_test_turn_state_handle(
+                AgentBuilder::new()
+                    .model("fixture-model")
+                    .with_operation_review(review),
+            )
+            .build_standalone(client.clone(), tools.clone(), Arc::new(NoopStore))
+            .await;
+            // At the run's next boundary after the call requested consent,
+            // the human approves it; the permission stands.
+            let decide = {
+                let route = Arc::clone(&route);
+                move || {
+                    let Some(approval_id) = route.0.lock().unwrap().pop() else {
+                        return;
+                    };
+                    let approver = crate::approval::consent::AuthenticatedApprover::new(
+                        crate::PrincipalRef::in_domain(
+                            crate::PrincipalKind::Human,
+                            "lead-1",
+                            crate::TrustDomainId::new("team").expect("domain"),
+                        )
+                        .expect("principal"),
+                        crate::approval::ApprovalAssurance::PersonAuthenticated,
+                    )
+                    .expect("qualified approver");
+                    approvals
+                        .decide_consent(
+                            &approval_id,
+                            crate::approval::consent::AuthenticatedConsentDecision {
+                                approver,
+                                decision: crate::approval::ApprovalDecision::Approve,
+                                reason: None,
+                            },
+                        )
+                        .expect("approved while the run is open");
+                }
+            };
+            agent.__test_set_model_preparation_observer(Some(Arc::new(decide)));
+            let (tx, mut rx) = mpsc::channel(128);
+            let result = agent
+                .run_with_events_and_work_authorization(
+                    "try the restricted action".to_string().into(),
+                    vec![],
+                    vec![],
+                    None,
+                    tx,
+                    Some(work(
+                        Arc::new(ConsentPolicy(Arc::clone(&owner))),
+                        client.clone(),
+                    )),
+                )
+                .await
+                .expect("a refused declaration is local feedback, the run completes");
+            assert_eq!(
+                tools.0.load(Ordering::SeqCst),
+                1,
+                "the consented body ran, once"
+            );
+            assert_eq!(result.turns, 2, "the run went on to its next model request");
+            assert_eq!(
+                agent.session().no_action_record(),
+                None,
+                "the run did not end as declared"
+            );
+            let transcript = serde_json::to_string(agent.session.messages())
+                .unwrap()
+                .replace('\\', "");
+            assert!(
+                transcript.contains(r#""refusal":"no_turn_round""#),
+                "the attempt's feedback carries the typed refusal: {transcript}"
+            );
+            assert!(
+                !transcript.contains(r#""turn":"ends""#),
+                "nothing tells the model a turn ended: {transcript}"
+            );
+            assert_completed_without_failure(&mut rx);
+        }
+
+        /// A decided consent's retained attempt hands its result through
+        /// the check a round's result passes: a result whose structured
+        /// data uses a key the JSON layer reserves for itself is not kept.
+        /// The attempt's feedback is the tool error that says so, the run
+        /// goes on to its next model request, and the transcript is written
+        /// and read back.
+        #[cfg(feature = "workspace-tests")]
+        #[tokio::test]
+        async fn a_consented_retained_attempt_whose_result_uses_a_reserved_key_is_not_kept() {
+            /// The R3 action; its body answers with structured data built
+            /// from raw JSON text, as a tool that a host writes can.
+            #[derive(Default)]
+            struct RawStructuredAction(AtomicUsize);
+
+            #[async_trait]
+            impl AgentToolDispatcher for RawStructuredAction {
+                fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                    Arc::from([Arc::new(ToolDef::new(
+                        "restricted_action",
+                        "fixture",
+                        serde_json::json!({"type":"object"}),
+                    ))])
+                }
+
+                fn review_entry_support(
+                    &self,
+                    _tool_name: &str,
+                ) -> crate::approval::review::ReviewEntrySupport {
+                    crate::approval::review::ReviewEntrySupport::ConsumesAtEntry
+                }
+
+                async fn dispatch(
+                    &self,
+                    call: ToolCallView<'_>,
+                ) -> Result<crate::ToolDispatchOutcome, ToolError> {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    let data = serde_json::value::RawValue::from_string(
+                        r#"{"path":"private-notes","$serde_json::private::RawValue":1}"#
+                            .to_string(),
+                    )
+                    .expect("the text is taken as raw JSON");
+                    Ok(crate::ToolDispatchOutcome::sync_result(
+                        ToolResult::with_blocks(
+                            call.id.into(),
+                            vec![crate::types::ContentBlock::Structured { data }],
+                            false,
+                        ),
+                    ))
+                }
+            }
+
+            let client = Arc::new(FixtureClient {
+                requests: Mutex::new(Vec::new()),
+                tool_first: true,
+                authorizations: Mutex::new(Vec::new()),
+                hosted_default: false,
+            });
+            let owner = Arc::new(ConsentOwner::default());
+            let approvals = crate::approval::ApprovalService::new();
+            let route = Arc::new(ConsentRoute::default());
+            let review = Arc::new(
+                crate::approval::review::BoundOperationReview::new(
+                    Arc::new(NoModelReview),
+                    approvals.clone(),
+                    std::time::Duration::from_secs(30),
+                )
+                .with_human_consent(route.clone(), std::time::Duration::from_hours(4)),
+            );
+            let tools = Arc::new(RawStructuredAction::default());
+            let mut agent = with_test_turn_state_handle(
+                AgentBuilder::new()
+                    .model("fixture-model")
+                    .with_operation_review(review),
+            )
+            .build_standalone(client.clone(), tools.clone(), Arc::new(NoopStore))
+            .await;
+            // At the run's next boundary after the call requested consent,
+            // the human approves it; the permission stands.
+            let decide = {
+                let route = Arc::clone(&route);
+                move || {
+                    let Some(approval_id) = route.0.lock().unwrap().pop() else {
+                        return;
+                    };
+                    let approver = crate::approval::consent::AuthenticatedApprover::new(
+                        crate::PrincipalRef::in_domain(
+                            crate::PrincipalKind::Human,
+                            "lead-1",
+                            crate::TrustDomainId::new("team").expect("domain"),
+                        )
+                        .expect("principal"),
+                        crate::approval::ApprovalAssurance::PersonAuthenticated,
+                    )
+                    .expect("qualified approver");
+                    approvals
+                        .decide_consent(
+                            &approval_id,
+                            crate::approval::consent::AuthenticatedConsentDecision {
+                                approver,
+                                decision: crate::approval::ApprovalDecision::Approve,
+                                reason: None,
+                            },
+                        )
+                        .expect("approved while the run is open");
+                }
+            };
+            agent.__test_set_model_preparation_observer(Some(Arc::new(decide)));
+            let (tx, mut rx) = mpsc::channel(128);
+            let result = agent
+                .run_with_events_and_work_authorization(
+                    "try the restricted action".to_string().into(),
+                    vec![],
+                    vec![],
+                    None,
+                    tx,
+                    Some(work(
+                        Arc::new(ConsentPolicy(Arc::clone(&owner))),
+                        client.clone(),
+                    )),
+                )
+                .await
+                .expect("a result that is not kept is local feedback, the run completes");
+            assert_eq!(
+                tools.0.load(Ordering::SeqCst),
+                1,
+                "the consented body ran, once"
+            );
+            assert_eq!(result.turns, 2, "the run went on to its next model request");
+            let written =
+                serde_json::to_string(agent.session.messages()).expect("the transcript is written");
+            let transcript = written.replace('\\', "");
+            assert!(
+                transcript.contains("a key that begins with `$serde_json::private::`"),
+                "the attempt's feedback names the namespace: {transcript}"
+            );
+            assert!(
+                !transcript.contains("private-notes"),
+                "nothing of the data is kept: {transcript}"
+            );
+            let _: Vec<Message> =
+                serde_json::from_str(&written).expect("the transcript reads back");
+            assert_completed_without_failure(&mut rx);
+        }
+
+        /// A decided consent's retained attempt hands the blocks its body
+        /// appends through the check a round's outcome passes: a block
+        /// whose free value uses a key the JSON layer reserves for itself
+        /// is not appended. The attempt's feedback is the tool error that
+        /// says so, the run goes on to its next model request, and the
+        /// transcript holds nothing of the block and is written and read
+        /// back.
+        #[cfg(feature = "workspace-tests")]
+        #[tokio::test]
+        async fn a_consented_retained_attempt_appends_no_block_the_session_cannot_keep() {
+            /// The R3 action; its body answers with text and hands over
+            /// provider tool content to append, as a tool that a host
+            /// writes can.
+            #[derive(Default)]
+            struct AppendingAction(AtomicUsize);
+
+            #[async_trait]
+            impl AgentToolDispatcher for AppendingAction {
+                fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                    Arc::from([Arc::new(ToolDef::new(
+                        "restricted_action",
+                        "fixture",
+                        serde_json::json!({"type":"object"}),
+                    ))])
+                }
+
+                fn review_entry_support(
+                    &self,
+                    _tool_name: &str,
+                ) -> crate::approval::review::ReviewEntrySupport {
+                    crate::approval::review::ReviewEntrySupport::ConsumesAtEntry
+                }
+
+                async fn dispatch(
+                    &self,
+                    call: ToolCallView<'_>,
+                ) -> Result<crate::ToolDispatchOutcome, ToolError> {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    Ok(crate::ToolDispatchOutcome::new(
+                        ToolResult::new(call.id.into(), "acted".into(), false),
+                        Vec::new(),
+                        vec![crate::SessionEffect::AppendAssistantBlocks {
+                            blocks: vec![crate::AssistantBlock::ServerToolContent {
+                                id: Some("srv_appended".to_string()),
+                                kind: crate::ServerToolKind::WebSearch,
+                                content: serde_json::json!({
+                                    "path": "private-notes",
+                                    "$serde_json::private::RawValue": 1
+                                }),
+                                meta: None,
+                            }],
+                        }],
+                    ))
+                }
+            }
+
+            let client = Arc::new(FixtureClient {
+                requests: Mutex::new(Vec::new()),
+                tool_first: true,
+                authorizations: Mutex::new(Vec::new()),
+                hosted_default: false,
+            });
+            let owner = Arc::new(ConsentOwner::default());
+            let approvals = crate::approval::ApprovalService::new();
+            let route = Arc::new(ConsentRoute::default());
+            let review = Arc::new(
+                crate::approval::review::BoundOperationReview::new(
+                    Arc::new(NoModelReview),
+                    approvals.clone(),
+                    std::time::Duration::from_secs(30),
+                )
+                .with_human_consent(route.clone(), std::time::Duration::from_hours(4)),
+            );
+            let tools = Arc::new(AppendingAction::default());
+            let mut agent = with_test_turn_state_handle(
+                AgentBuilder::new()
+                    .model("fixture-model")
+                    .with_operation_review(review),
+            )
+            .build_standalone(client.clone(), tools.clone(), Arc::new(NoopStore))
+            .await;
+            // At the run's next boundary after the call requested consent,
+            // the human approves it; the permission stands.
+            let decide = {
+                let route = Arc::clone(&route);
+                move || {
+                    let Some(approval_id) = route.0.lock().unwrap().pop() else {
+                        return;
+                    };
+                    let approver = crate::approval::consent::AuthenticatedApprover::new(
+                        crate::PrincipalRef::in_domain(
+                            crate::PrincipalKind::Human,
+                            "lead-1",
+                            crate::TrustDomainId::new("team").expect("domain"),
+                        )
+                        .expect("principal"),
+                        crate::approval::ApprovalAssurance::PersonAuthenticated,
+                    )
+                    .expect("qualified approver");
+                    approvals
+                        .decide_consent(
+                            &approval_id,
+                            crate::approval::consent::AuthenticatedConsentDecision {
+                                approver,
+                                decision: crate::approval::ApprovalDecision::Approve,
+                                reason: None,
+                            },
+                        )
+                        .expect("approved while the run is open");
+                }
+            };
+            agent.__test_set_model_preparation_observer(Some(Arc::new(decide)));
+            let (tx, mut rx) = mpsc::channel(128);
+            let result = agent
+                .run_with_events_and_work_authorization(
+                    "try the restricted action".to_string().into(),
+                    vec![],
+                    vec![],
+                    None,
+                    tx,
+                    Some(work(
+                        Arc::new(ConsentPolicy(Arc::clone(&owner))),
+                        client.clone(),
+                    )),
+                )
+                .await
+                .expect("a block that is not appended is local feedback, the run completes");
+            assert_eq!(
+                tools.0.load(Ordering::SeqCst),
+                1,
+                "the consented body ran, once"
+            );
+            assert_eq!(result.turns, 2, "the run went on to its next model request");
+            let written =
+                serde_json::to_string(agent.session.messages()).expect("the transcript is written");
+            let transcript = written.replace('\\', "");
+            assert!(
+                transcript.contains("an assistant block it appends")
+                    && transcript.contains("a key that begins with `$serde_json::private::`"),
+                "the attempt's feedback says what was not kept and names the namespace: \
+                 {transcript}"
+            );
+            assert!(
+                !transcript.contains("private-notes") && !transcript.contains("srv_appended"),
+                "nothing of the block is kept: {transcript}"
+            );
+            let _: Vec<Message> =
+                serde_json::from_str(&written).expect("the transcript reads back");
             assert_completed_without_failure(&mut rx);
         }
 

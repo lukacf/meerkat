@@ -44,7 +44,7 @@ use super::{
 };
 use super::{
     MobCreationOrigin, MobCreationRecord, creation_finalized_at_ms, encode_mob_provenance,
-    refuse_raw_creation_over_record, validate_creation_event,
+    refuse_raw_creation_over_record, validate_creation_event, validate_creation_owner_binding,
 };
 #[cfg(feature = "runtime-adapter")]
 use super::{
@@ -56,7 +56,9 @@ use crate::definition::MobDefinition;
 use crate::error::IncarnationInconsistency;
 use crate::error::MobError;
 use crate::event::{
-    MobEvent, MobEventKind, NewMobEvent, decode_stored_mob_event, encode_stored_mob_event,
+    MobEvent, MobEventKind, MobJournal, MobJournalRecord, NewMobEvent, NewMobJournalRecord,
+    StoredJournalRow, decode_stored_journal_row, encode_stored_mob_event,
+    encode_stored_mob_journal_record,
 };
 use crate::forked_participant::{
     ForkedParticipantCapabilityId, ForkedParticipantRef, ForkedParticipantRequestId,
@@ -505,6 +507,306 @@ CREATE TABLE IF NOT EXISTS realm_profiles (
 
 fn se(error: impl std::fmt::Display) -> MobStoreError {
     MobStoreError::Internal(error.to_string())
+}
+
+/// Whether a failure of the shared SQLite mechanics passes by itself, read
+/// from its type and the engine's typed result code, never from its text:
+/// the engine answered that the database is busy or locked (also as the
+/// cause of a WAL conversion that stayed contended, or of a migration that
+/// could not run), or the maintenance fence refused the operation while
+/// another holder has it. Nothing is known to be wrong with what is stored,
+/// and the same operation may pass once the other party is done.
+fn passes_by_itself(error: &meerkat_sqlite::SqliteStoreError) -> bool {
+    use meerkat_sqlite::SqliteStoreError as Sqlite;
+    match error {
+        Sqlite::MaintenanceFenceHeld { .. } => true,
+        Sqlite::Sqlite(source)
+        | Sqlite::WalConversionContended { source, .. }
+        | Sqlite::MigrationFailed { source, .. } => meerkat_sqlite::is_busy_or_locked(source),
+        _ => false,
+    }
+}
+
+/// The store's answer when one of its doors could not open the database:
+/// [`MobStoreError::Unavailable`] for a failure that passes by itself
+/// ([`passes_by_itself`]), and for every other failure the answer it has
+/// always had. The doors: [`open_connection`], [`open_existing_connection`],
+/// [`open_existing_read_connection`], [`read_mob_store_file`], the identity
+/// store's read and write doors, and the fence claims of a definition
+/// update and of a verified resume.
+fn door_error(error: meerkat_sqlite::SqliteStoreError) -> MobStoreError {
+    if passes_by_itself(&error) {
+        MobStoreError::Unavailable(error.to_string())
+    } else {
+        se(error)
+    }
+}
+
+/// The store's answer for an engine failure of a statement a door runs, or
+/// of a read through the read-only door: [`MobStoreError::Unavailable`]
+/// when the engine's result code says the database is busy or locked, and
+/// for every other failure the answer it has always had. The statements of
+/// an operation that writes keep [`se`]: a write that fails after its open
+/// answers as before.
+fn engine_error(error: rusqlite::Error) -> MobStoreError {
+    if meerkat_sqlite::is_busy_or_locked(&error) {
+        MobStoreError::Unavailable(error.to_string())
+    } else {
+        se(error)
+    }
+}
+
+/// The options a door of the store at `path` opens with: `options` as
+/// given, except for the busy wait when the caller of the store's work
+/// chose one ([`with_busy_wait`]): that wait then takes the place of the
+/// profile's own. A door opened for any other caller gets `options`
+/// unchanged. In this crate's own test builds, and nowhere else, a row may
+/// have shortened the busy wait for the database at `path`
+/// ([`door_busy_wait`]); that wait then comes first.
+fn door_options(path: &Path, options: meerkat_sqlite::OpenOptions) -> meerkat_sqlite::OpenOptions {
+    let options = match caller_busy_wait::in_force() {
+        Some(wait) => meerkat_sqlite::OpenOptions {
+            busy_timeout: options.busy_timeout.or(Some(wait)),
+            ..options
+        },
+        None => options,
+    };
+    #[cfg(test)]
+    let options = meerkat_sqlite::OpenOptions {
+        busy_timeout: door_busy_wait::of(path).or(options.busy_timeout),
+        ..options
+    };
+    #[cfg(not(test))]
+    let _ = path;
+    options
+}
+
+/// How long a fence claim of the store (a definition update, a verified
+/// resume) waits for the maintenance fence before it answers.
+const FENCE_CLAIM_WAIT: Duration = Duration::from_secs(30);
+
+/// The wait of a fence claim of the store at `path`: [`FENCE_CLAIM_WAIT`].
+/// In this crate's own test builds, and nowhere else, a row may have
+/// shortened the waits of the database at `path` ([`door_busy_wait`]); the
+/// claim then waits that long.
+fn fence_claim_wait(path: &Path) -> Duration {
+    #[cfg(test)]
+    if let Some(wait) = door_busy_wait::of(path) {
+        return wait;
+    }
+    #[cfg(not(test))]
+    let _ = path;
+    FENCE_CLAIM_WAIT
+}
+
+/// Test seam: the busy wait the store's doors hand the engine for one
+/// database, in place of the profile's own (a minute). A row that holds its
+/// own database locked reads the doors' answers without waiting the minute
+/// out. Keyed by the database's path: a row shortens the wait of its own
+/// store only, on whatever thread the store's work runs.
+#[cfg(test)]
+mod door_busy_wait {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+    use std::time::Duration;
+
+    fn waits() -> MutexGuard<'static, HashMap<PathBuf, Duration>> {
+        static WAITS: OnceLock<Mutex<HashMap<PathBuf, Duration>>> = OnceLock::new();
+        WAITS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn key(path: &Path) -> PathBuf {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+
+    /// The wait set for the database at `path`, if any.
+    pub(super) fn of(path: &Path) -> Option<Duration> {
+        waits().get(&key(path)).copied()
+    }
+
+    /// While this lives, the doors of its database wait as it was told.
+    pub(super) struct Shortened(PathBuf);
+
+    pub(super) fn shorten(path: &Path, wait: Duration) -> Shortened {
+        let key = key(path);
+        waits().insert(key.clone(), wait);
+        Shortened(key)
+    }
+
+    impl Drop for Shortened {
+        fn drop(&mut self) {
+            waits().remove(&self.0);
+        }
+    }
+}
+
+/// Run `work` with a busy wait of the caller's choosing for the bundled
+/// SQLite mob store.
+///
+/// While `work` runs, every door the store opens for the store work that
+/// `work` itself awaits hands the engine `wait` as its busy wait, in place
+/// of the connection profile's own (a minute): the open of a store's
+/// bundle ([`SqliteMobStores::open`], `MobStorage::persistent`), the
+/// operations of its stores, and the reads of a store file that need no
+/// store. A database that is busy or locked then answers the typed
+/// [`MobStoreError::Unavailable`] after at most `wait` at each door.
+///
+/// Nothing else changes, and nothing changes for any other caller: a door
+/// opened for work that `work` does not await (another task's, the store's
+/// own change watch) gets the profile's wait as before, and so does every
+/// door once `work` has returned. A claim of the maintenance fence keeps
+/// its own wait. Work that `work` spawns onto another task is that task's:
+/// it is not covered. The stores that keep no SQLite database have no busy
+/// wait to choose.
+///
+/// For a caller that would rather be told "not now" soon than wait a
+/// minute for a database another holder keeps: a background read that
+/// asks again later, never a write that must land.
+pub async fn with_busy_wait<F: Future>(wait: Duration, work: F) -> F::Output {
+    caller_busy_wait::scope(wait, work).await
+}
+
+/// The busy wait a caller of the store chose for the work it awaits
+/// ([`with_busy_wait`]): held by the caller's task, and carried onto each
+/// blocking thread that runs store work for that task
+/// ([`spawn_store_work`]).
+mod caller_busy_wait {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    tokio::task_local! {
+        /// The wait of the task that awaits the store's work.
+        static OF_THE_TASK: Duration;
+    }
+
+    thread_local! {
+        /// The wait of the task whose store work this blocking thread runs.
+        static ON_THIS_THREAD: Cell<Option<Duration>> = const { Cell::new(None) };
+    }
+
+    pub(super) async fn scope<F: Future>(wait: Duration, work: F) -> F::Output {
+        OF_THE_TASK.scope(wait, work).await
+    }
+
+    /// The wait in force where this is called, if a caller chose one: on a
+    /// blocking thread the wait carried onto it, on the caller's own task
+    /// the task's.
+    pub(super) fn in_force() -> Option<Duration> {
+        ON_THIS_THREAD
+            .with(Cell::get)
+            .or_else(|| OF_THE_TASK.try_with(|wait| *wait).ok())
+    }
+
+    /// While this lives, the doors opened on this thread wait as the task
+    /// that handed it its work chose.
+    pub(super) struct Carried {
+        before: Option<Duration>,
+    }
+
+    pub(super) fn carry(wait: Option<Duration>) -> Carried {
+        Carried {
+            before: ON_THIS_THREAD.with(|held| held.replace(wait)),
+        }
+    }
+
+    impl Drop for Carried {
+        fn drop(&mut self) {
+            ON_THIS_THREAD.with(|held| held.set(self.before));
+        }
+    }
+}
+
+// The owner that counts the blocking store work of the tasks that run
+// under it, and the scope a task chooses it with, are meerkat-core's: the
+// SQLite runtime store and the SQLite session store count for the same
+// owner through their own runner.
+pub use meerkat_core::store_work::{StoreWorkOwner, with_store_work_owner};
+
+/// Run plain file work for a store's host on a blocking thread, as the
+/// store's own operations run: counted by the calling task's
+/// [`StoreWorkOwner`] ([`with_store_work_owner`]), if it has one, until the
+/// work has returned.
+pub async fn run_store_file_work<T>(
+    work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T>
+where
+    T: Send + 'static,
+{
+    spawn_store_work(work)
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+/// Hand `work` of the store to a blocking thread, with the busy wait the
+/// calling task chose for its store work, if it chose one
+/// ([`with_busy_wait`]), and counted by the owner the calling task chose
+/// for its store work, if it chose one ([`with_store_work_owner`]).
+fn spawn_store_work<T>(work: impl FnOnce() -> T + Send + 'static) -> tokio::task::JoinHandle<T>
+where
+    T: Send + 'static,
+{
+    let wait = caller_busy_wait::in_force();
+    // Counted here, on the calling task: work that still waits for a
+    // blocking thread is already work its owner must wait for.
+    let in_flight = meerkat_core::store_work::begin_store_work();
+    tokio::task::spawn_blocking(move || {
+        let _carried = caller_busy_wait::carry(wait);
+        let result = work();
+        // The work has returned and closed what it opened: only now does
+        // its owner stop counting it. Its answer is not counted: work whose
+        // answer holds something open goes through `spawn_store_hold`.
+        drop(in_flight);
+        result
+    })
+}
+
+/// The answer of store work that holds something open (a fence, an
+/// operation guard), with the count of that work behind it.
+///
+/// The fields drop in this order: the hold first, the count after. Where
+/// the task that awaited the work was aborted, nobody takes this answer:
+/// the runtime drops it on the blocking thread, or, where the work had
+/// already returned, whoever drops the join handle does. On either thread
+/// the hold is released before the work's owner stops counting it. A
+/// caller that is still there takes the
+/// hold ([`Self::take`]) and the count falls then: the hold is the
+/// caller's from there on.
+struct HeldAnswer<T> {
+    hold: T,
+    _in_flight: Option<meerkat_core::store_work::StoreWorkInFlight>,
+}
+
+impl<T> HeldAnswer<T> {
+    /// The hold, for the caller that awaited the work.
+    fn take(self) -> T {
+        self.hold
+    }
+}
+
+/// [`spawn_store_work`] for work whose answer holds something open: the
+/// count stays with the answer ([`HeldAnswer`]) until the hold is taken or
+/// dropped, so an owner that reads zero knows that the hold of an aborted
+/// task's work is released too.
+fn spawn_store_hold<T>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<HeldAnswer<T>>
+where
+    T: Send + 'static,
+{
+    let wait = caller_busy_wait::in_force();
+    // Counted here, on the calling task, as in `spawn_store_work`.
+    let in_flight = meerkat_core::store_work::begin_store_work();
+    tokio::task::spawn_blocking(move || {
+        let _carried = caller_busy_wait::carry(wait);
+        HeldAnswer {
+            hold: work(),
+            _in_flight: in_flight,
+        }
+    })
 }
 
 fn encode_json<T: Serialize>(value: &T) -> Result<Vec<u8>, MobStoreError> {
@@ -997,6 +1299,8 @@ fn migration_0002_event_route(tx: &Transaction<'_>) -> Result<(), rusqlite::Erro
 /// unreadable stay NULL and remain conservatively visible to every identity
 /// observation.
 fn heal_unrouted_events(conn: &Connection) -> Result<(), MobStoreError> {
+    // The door runs this at every open: its statements answer as the door
+    // does ([`engine_error`]).
     let unrouted = {
         let mut statement = conn
             .prepare(
@@ -1005,14 +1309,14 @@ fn heal_unrouted_events(conn: &Connection) -> Result<(), MobStoreError> {
                  WHERE mob_id IS NULL
                  ORDER BY cursor",
             )
-            .map_err(se)?;
+            .map_err(engine_error)?;
         statement
             .query_map([], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
             })
-            .map_err(se)?
+            .map_err(engine_error)?
             .collect::<Result<Vec<_>, _>>()
-            .map_err(se)?
+            .map_err(engine_error)?
     };
     for (cursor, bytes) in unrouted {
         if let Some(mob_id) = stored_event_envelope_mob_id(&bytes) {
@@ -1020,7 +1324,7 @@ fn heal_unrouted_events(conn: &Connection) -> Result<(), MobStoreError> {
                 "UPDATE mob_events SET mob_id = ?2 WHERE cursor = ?1 AND mob_id IS NULL",
                 params![cursor, mob_id],
             )
-            .map_err(se)?;
+            .map_err(engine_error)?;
         }
     }
     Ok(())
@@ -2653,20 +2957,71 @@ impl std::ops::DerefMut for MobConn {
     }
 }
 
+/// The store's door for an operation that may write: the operation guard
+/// of the maintenance fence, a create-capable connection, the schema's
+/// migrations and the data reconciliation every open runs.
+///
+/// A door that could not open the database for a reason that passes by
+/// itself answers [`MobStoreError::Unavailable`] ([`door_error`],
+/// [`engine_error`]): another holder has the maintenance fence, or the
+/// engine answered busy or locked after its own wait. Nothing was read for
+/// the operation and nothing written, whether it meant to read or to write.
+/// Every other failure of the door answers as it always has.
 fn open_connection(path: &Path) -> Result<MobConn, MobStoreError> {
-    let guard = meerkat_sqlite::OperationGuard::for_database(path).map_err(se)?;
+    open_connection_as(path, meerkat_sqlite::ConnectionProfile::PRIMARY)
+}
+
+/// [`open_connection`] for an operation of a store whose own `open` already
+/// created the database: the same door, except that it never creates. An
+/// operation's blocking work can reach its door after its caller was
+/// cancelled ([`run_sqlite_task`]), and so after the store's directory was
+/// removed: through this door it then answers the door's error, and creates
+/// neither the database nor a directory for it, nor the fence lock file
+/// beside a database that is gone from a directory that still stands.
+fn open_existing_connection(path: &Path) -> Result<MobConn, MobStoreError> {
+    open_connection_as(
+        path,
+        meerkat_sqlite::ConnectionProfile::Primary { create: false },
+    )
+}
+
+/// The door of [`open_connection`] and [`open_existing_connection`], under
+/// `profile`.
+fn open_connection_as(
+    path: &Path,
+    profile: meerkat_sqlite::ConnectionProfile,
+) -> Result<MobConn, MobStoreError> {
+    #[cfg(any(test, feature = "test-support"))]
+    store_open_hold::hold_if_armed(path);
+    if profile != meerkat_sqlite::ConnectionProfile::PRIMARY && !path.exists() {
+        // The database is gone and this door does not make it. The
+        // operation guard would plant the fence lock file beside it where
+        // the directory still stands: answer without it. Another holder of
+        // the maintenance fence is honoured as the guard honours it.
+        meerkat_sqlite::OperationGuard::admit_missing_database(path).map_err(door_error)?;
+        return Err(door_error(meerkat_sqlite::SqliteStoreError::Io(
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("the database '{}' is gone", path.display()),
+            ),
+        )));
+    }
+    let guard = meerkat_sqlite::OperationGuard::for_database(path).map_err(door_error)?;
     let mut conn = meerkat_sqlite::open_with(
         path,
-        meerkat_sqlite::ConnectionProfile::PRIMARY,
-        meerkat_sqlite::OpenOptions {
-            // Schema-eligibility refusal precedes the Primary profile's WAL
-            // conversion.
-            schema_preflight: &[&MOB_DOMAIN],
-            ..meerkat_sqlite::OpenOptions::default()
-        },
+        profile,
+        door_options(
+            path,
+            meerkat_sqlite::OpenOptions {
+                // Schema-eligibility refusal precedes the Primary profile's
+                // WAL conversion.
+                schema_preflight: &[&MOB_DOMAIN],
+                ..meerkat_sqlite::OpenOptions::default()
+            },
+        ),
     )
-    .map_err(se)?;
-    meerkat_sqlite::apply_domain_migrations(&mut conn, &MOB_DOMAIN).map_err(se)?;
+    .map_err(door_error)?;
+    meerkat_sqlite::apply_domain_migrations(&mut conn, &MOB_DOMAIN).map_err(door_error)?;
     // Data reconciliation (not schema): reconcile the durable cursor
     // allocator with MAX(cursor) and heal NULL event routes on every open.
     repair_next_event_cursor(&conn)?;
@@ -2687,8 +3042,16 @@ fn open_existing_read_connection(path: &Path) -> Result<Connection, MobStoreErro
     // maintenance fence; reader quiescence during maintenance happens at the
     // SQLite layer. No schema preflight either: a read-only open never
     // mutates the file, and refusal belongs to the write-capable openers.
-    let conn =
-        meerkat_sqlite::open(path, meerkat_sqlite::ConnectionProfile::ReadOnly).map_err(se)?;
+    // A read-only open reads nothing yet: a database that is busy or locked
+    // answers so at the read's first statement, which every read through
+    // this door maps with [`engine_error`] (the identity store's reads at
+    // their first statement, the store's instance marker).
+    let conn = meerkat_sqlite::open_with(
+        path,
+        meerkat_sqlite::ConnectionProfile::ReadOnly,
+        door_options(path, meerkat_sqlite::OpenOptions::default()),
+    )
+    .map_err(door_error)?;
     #[cfg(any(test, feature = "test-support"))]
     store_read_park::park_if_armed(path);
     Ok(conn)
@@ -2891,6 +3254,262 @@ pub fn seed_identity_census_rows_for_test(path: &Path) -> Result<(), MobError> {
     Ok(())
 }
 
+/// Mob used by the test-only identity tool-choice census sample.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub const IDENTITY_TOOL_CHOICE_TEST_MOB: &str = "choice-mob";
+
+/// Row shapes shared by the store and its two storage-doctor consumers.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityToolChoiceTestRow {
+    NoChoice,
+    Choice,
+    IndividualChoice,
+    ArchivedChoice,
+    Tombstone,
+    Unreadable,
+}
+
+/// Seed a disposable store with sealed identity rows, including an unknown
+/// version of a choice if requested. Production builds do not export this.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn seed_identity_tool_choice_rows_for_test(
+    path: &Path,
+    rows: &[IdentityToolChoiceTestRow],
+) -> Result<(), MobError> {
+    use crate::identity::{
+        CreatedIdentityPresence, CreatedIdentityProvenance, CreatedIdentityRecord,
+        CreatedIdentitySpec, IdentityChangeConsent, IdentityChangeRequester, IdentityEntered,
+        IdentityPolicyOutcome, IdentityRemovalRecord, IdentityToolFamily, IdentityToolOverrides,
+        IdentityToolSwitch,
+    };
+    use IdentityToolChoiceTestRow as Row;
+
+    const AT_MS: u64 = 1_762_200_000_000;
+    let mob = MobId::from(IDENTITY_TOOL_CHOICE_TEST_MOB);
+    let sample_error =
+        |detail: String| MobStoreError::Internal(format!("tool choice fixture: {detail}"));
+    let mut conn = open_connection(path)?;
+    let tx = conn.transaction().map_err(se)?;
+    for (index, row) in rows.iter().enumerate() {
+        let name = format!("row-{index}");
+        let record = match row {
+            Row::Tombstone => {
+                let requester = IdentityChangeRequester::Host {
+                    surface: "host".into(),
+                };
+                let consent = IdentityChangeConsent::Policy {
+                    outcome: IdentityPolicyOutcome::Allow,
+                };
+                let operation = format!("remove-{name}");
+                CreatedIdentityRecord::sealed(
+                    mob.clone(),
+                    AgentIdentity::from(name.as_str()),
+                    1,
+                    CreatedIdentityPresence::Removed,
+                    CreatedIdentityProvenance::entered(
+                        IdentityEntered::RosterRemoval,
+                        operation.clone(),
+                        AT_MS,
+                        requester.clone(),
+                        consent.clone(),
+                    ),
+                )
+                .and_then(|record| {
+                    record.with_removal(IdentityRemovalRecord::new(
+                        operation, AT_MS, requester, consent,
+                    ))
+                })
+            }
+            Row::NoChoice
+            | Row::Choice
+            | Row::IndividualChoice
+            | Row::ArchivedChoice
+            | Row::Unreadable => {
+                let choice = match row {
+                    Row::IndividualChoice => {
+                        IdentityToolOverrides::default().with_tools(["datetime"])
+                    }
+                    Row::Choice | Row::Unreadable => IdentityToolOverrides::from_families([(
+                        IdentityToolFamily::Shell,
+                        IdentityToolSwitch::Enable,
+                    )]),
+                    Row::ArchivedChoice => IdentityToolOverrides::from_families([(
+                        IdentityToolFamily::Memory,
+                        IdentityToolSwitch::Enable,
+                    )])
+                    .with_tools(["datetime"]),
+                    _ => IdentityToolOverrides::default(),
+                };
+                let presence = if *row == Row::ArchivedChoice {
+                    CreatedIdentityPresence::Archived {
+                        archived_session: Some(SessionId::new()),
+                    }
+                } else {
+                    CreatedIdentityPresence::Present
+                };
+                CreatedIdentityRecord::with_spec(
+                    mob.clone(),
+                    CreatedIdentitySpec::new(name.as_str(), "worker").with_tool_overrides(choice),
+                    1,
+                    presence,
+                    CreatedIdentityProvenance::new(format!("create-{name}"), AT_MS),
+                )
+            }
+        }
+        .map_err(|error| sample_error(error.to_string()))?;
+        let mut stored = serde_json::to_value(record).map_err(|e| sample_error(e.to_string()))?;
+        if *row == Row::Unreadable {
+            stored["spec"]["tool_overrides"]["families"]["shell"] =
+                serde_json::json!("unknown_switch");
+        }
+        tx.execute(
+            "INSERT INTO mob_identity_intents (mob_id, agent_identity, declaration_scope, session_id, lineage_id, record_json) VALUES (?1, ?2, NULL, NULL, NULL, ?3)",
+            params![mob.as_str(), name, serde_json::to_vec(&stored).map_err(|e| sample_error(e.to_string()))?],
+        ).map_err(se)?;
+    }
+    tx.commit().map_err(se)?;
+    Ok(())
+}
+
+/// Test control: make a stored identity's tool choice unreadable by this build.
+/// Refuse to create a row or a spec where neither existed.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn leave_identity_row_unreadable_for_test(
+    path: &Path,
+    mob_id: &str,
+    identity: &str,
+) -> Result<(), MobError> {
+    fn row_error(error: impl std::fmt::Display) -> MobError {
+        MobError::from(MobStoreError::Internal(format!(
+            "unreadable identity fixture: {error}"
+        )))
+    }
+    let mut conn = open_connection(path)?;
+    let tx = conn.transaction().map_err(se)?;
+    let bytes: Vec<u8> = tx.query_row(
+        "SELECT record_json FROM mob_identity_intents WHERE mob_id = ?1 AND agent_identity = ?2",
+        params![mob_id, identity], |row| row.get(0),
+    ).map_err(se)?;
+    let mut row: serde_json::Value = serde_json::from_slice(&bytes).map_err(row_error)?;
+    let spec = row
+        .get_mut("spec")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| row_error("no spec"))?;
+    spec.insert(
+        "tool_overrides".into(),
+        serde_json::json!({"families": {"shell": "disable"}}),
+    );
+    tx.execute(
+        "UPDATE mob_identity_intents SET record_json = ?3 WHERE mob_id = ?1 AND agent_identity = ?2",
+        params![mob_id, identity, serde_json::to_vec(&row).map_err(row_error)?],
+    ).map_err(se)?;
+    tx.commit().map_err(se)?;
+    Ok(())
+}
+
+/// How [`fail_next_owner_archive_cleanup_cleared_append_for_test`] fails the
+/// append.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepAppendFaultForTest {
+    /// The append fails and writes nothing.
+    BeforeWrite,
+    /// The append commits its record, and its acknowledgement is lost: the
+    /// caller is answered an error.
+    AfterWrite,
+    /// [`Self::BeforeWrite`], and the next whole read of that store's
+    /// journal (`replay_journal`) fails too.
+    BeforeWriteReadBackFails,
+    /// [`Self::AfterWrite`], and the next whole read of that store's
+    /// journal (`replay_journal`) fails too.
+    AfterWriteReadBackFails,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl KeepAppendFaultForTest {
+    /// Whether the append writes nothing.
+    fn before_write(self) -> bool {
+        matches!(self, Self::BeforeWrite | Self::BeforeWriteReadBackFails)
+    }
+
+    /// Whether the next whole replay of the journal fails too.
+    fn read_back_fails(self) -> bool {
+        matches!(
+            self,
+            Self::BeforeWriteReadBackFails | Self::AfterWriteReadBackFails
+        )
+    }
+}
+
+/// Test-support seam: the next append of the keep's record
+/// (`MobJournalRecordKind::MobOwnerArchiveCleanupCleared`)
+/// for `mob_id` to a SQLite mob event store of this process fails as
+/// `fault` says. The seam fires once, for that mob only.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn fail_next_owner_archive_cleanup_cleared_append_for_test(
+    mob_id: &crate::ids::MobId,
+    fault: KeepAppendFaultForTest,
+) {
+    keep_append_fault::arm(mob_id, fault);
+}
+
+/// The seam behind
+/// [`fail_next_owner_archive_cleanup_cleared_append_for_test`].
+#[cfg(any(test, feature = "test-support"))]
+mod keep_append_fault {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+
+    use super::KeepAppendFaultForTest;
+    use crate::ids::MobId;
+
+    /// The store files whose next whole replay fails.
+    fn failing_read_backs() -> MutexGuard<'static, BTreeSet<PathBuf>> {
+        static ARMED: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
+        ARMED
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Fail the next whole replay of the journal in the store at `path`.
+    pub(super) fn arm_read_back_failure(path: &Path) {
+        failing_read_backs().insert(path.to_path_buf());
+    }
+
+    /// Whether the next whole replay of the store at `path` fails,
+    /// disarming it.
+    pub(super) fn take_read_back_failure(path: &Path) -> bool {
+        failing_read_backs().remove(path)
+    }
+
+    fn armed() -> MutexGuard<'static, BTreeMap<MobId, KeepAppendFaultForTest>> {
+        static ARMED: OnceLock<Mutex<BTreeMap<MobId, KeepAppendFaultForTest>>> = OnceLock::new();
+        ARMED
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn arm(mob_id: &MobId, fault: KeepAppendFaultForTest) {
+        armed().insert(mob_id.clone(), fault);
+    }
+
+    /// The fault armed for this mob, disarming it.
+    pub(super) fn take(mob_id: &MobId) -> Option<KeepAppendFaultForTest> {
+        armed().remove(mob_id)
+    }
+}
+
 /// Test-support seam: the next store operation that opens the mob database
 /// at `path` read-only parks right after its connection opened, before its
 /// first statement, until the returned park is released or dropped. Only a
@@ -3054,73 +3673,221 @@ mod store_read_park {
     }
 }
 
+/// Test-support seam: the next write door of the store that opens the
+/// database at `path` ([`open_connection`], [`open_existing_connection`])
+/// waits BEFORE its open until the returned hold is released or dropped. A
+/// row holds a store operation's blocking work there, to change what the
+/// door will find or to watch who waits for that work. The seam fires
+/// once.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn hold_next_store_open_for_test(path: &Path) -> HeldStoreOpenForTest {
+    store_open_hold::arm(path)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use store_open_hold::HeldStoreOpen as HeldStoreOpenForTest;
+
+/// The seam behind [`hold_next_store_open_for_test`].
+#[cfg(any(test, feature = "test-support"))]
+mod store_open_hold {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
+
+    /// One armed hold.
+    struct Armed {
+        reached: tokio::sync::oneshot::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+
+    fn armed() -> MutexGuard<'static, HashMap<PathBuf, Armed>> {
+        static ARMED: OnceLock<Mutex<HashMap<PathBuf, Armed>>> = OnceLock::new();
+        ARMED
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A hold armed by `hold_next_store_open_for_test`. Dropping it lets the
+    /// held door go on, and disarms the seam when no door reached it.
+    #[derive(Debug)]
+    pub struct HeldStoreOpen {
+        key: PathBuf,
+        reached: Option<tokio::sync::oneshot::Receiver<()>>,
+        release: mpsc::Sender<()>,
+    }
+
+    impl HeldStoreOpen {
+        /// Resolves once a door reached the hold: `true` then, `false` when
+        /// this was awaited before.
+        pub async fn reached(&mut self) -> bool {
+            match self.reached.take() {
+                Some(reached) => reached.await.is_ok(),
+                None => false,
+            }
+        }
+
+        /// Let the held door go on. Releasing again does nothing.
+        pub fn release(&self) {
+            let _ = self.release.send(());
+        }
+    }
+
+    impl Drop for HeldStoreOpen {
+        fn drop(&mut self) {
+            self.release();
+            armed().remove(&self.key);
+        }
+    }
+
+    /// Arm the hold for the database at `path`, which stands: the stores
+    /// open their database under its canonical path.
+    pub(super) fn arm(path: &Path) -> HeldStoreOpen {
+        let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        armed().insert(
+            key.clone(),
+            Armed {
+                reached: reached_tx,
+                release: release_rx,
+            },
+        );
+        HeldStoreOpen {
+            key,
+            reached: Some(reached_rx),
+            release: release_tx,
+        }
+    }
+
+    /// Hold a write door of the armed database `path` before its open,
+    /// until the hold is released or dropped.
+    pub(super) fn hold_if_armed(path: &Path) {
+        let Some(hold) = armed().remove(path) else {
+            return;
+        };
+        let _ = hold.reached.send(());
+        let _ = hold.release.recv();
+    }
+}
+
+/// The store's own instance marker, written once and read at every open of
+/// the store ([`SqliteMobStores::open`]). Its statements are the door's: a
+/// database another connection holds for writing answers busy here, and
+/// that answer is typed ([`engine_error`]).
 fn initialize_identity_store_instance(conn: &Connection) -> Result<String, MobStoreError> {
     let candidate = uuid::Uuid::new_v4().to_string();
     conn.execute(
         "INSERT OR IGNORE INTO mob_identity_store_meta (key, value) VALUES (?1, ?2)",
         params![IDENTITY_STORE_INSTANCE_KEY, candidate],
     )
-    .map_err(se)?;
+    .map_err(engine_error)?;
     conn.query_row(
         "SELECT value FROM mob_identity_store_meta WHERE key = ?1",
         params![IDENTITY_STORE_INSTANCE_KEY],
         |row| row.get(0),
     )
-    .map_err(se)
+    .map_err(engine_error)
+}
+
+/// The store's instance marker as `conn` reads it.
+fn read_identity_store_instance(conn: &Connection) -> Result<String, rusqlite::Error> {
+    conn.query_row(
+        "SELECT value FROM mob_identity_store_meta WHERE key = ?1",
+        params![IDENTITY_STORE_INSTANCE_KEY],
+        |row| row.get(0),
+    )
+}
+
+/// The marker read failed for a reason that lasts, or inside a write.
+fn identity_instance_marker_unreadable(error: &rusqlite::Error) -> MobStoreError {
+    MobStoreError::ReadFailed(format!(
+        "identity store instance marker is unavailable: {error}"
+    ))
+}
+
+fn identity_store_replaced() -> MobStoreError {
+    identity_authority_blocked(
+        None,
+        "identity store database was replaced while this store handle was live",
+    )
 }
 
 fn verify_identity_store_instance(
     conn: &Connection,
     expected_store_instance_id: &str,
 ) -> Result<(), MobStoreError> {
-    let actual: String = conn
-        .query_row(
-            "SELECT value FROM mob_identity_store_meta WHERE key = ?1",
-            params![IDENTITY_STORE_INSTANCE_KEY],
-            |row| row.get(0),
-        )
-        .map_err(|error| {
-            MobStoreError::ReadFailed(format!(
-                "identity store instance marker is unavailable: {error}"
-            ))
-        })?;
+    let actual = read_identity_store_instance(conn)
+        .map_err(|error| identity_instance_marker_unreadable(&error))?;
     if actual != expected_store_instance_id {
-        return Err(identity_authority_blocked(
-            None,
-            "identity store database was replaced while this store handle was live",
-        ));
+        return Err(identity_store_replaced());
     }
     Ok(())
 }
 
+/// The identity store's door for a read: the read-only door, then the
+/// store's instance marker, which is the read's first statement.
+///
+/// A door that could not be opened, or a marker that could not be read,
+/// because the database is busy or locked answers the typed
+/// [`MobStoreError::Unavailable`], as the store's other doors do. Every
+/// other failure keeps the identity store's own answer.
 fn open_existing_identity_read_connection(
     path: &Path,
     expected_store_instance_id: &str,
 ) -> Result<Connection, MobStoreError> {
-    let conn = open_existing_read_connection(path).map_err(|error| {
-        MobStoreError::ReadFailed(format!("identity store database is unavailable: {error}"))
+    let conn = open_existing_read_connection(path).map_err(|error| match error {
+        unavailable @ MobStoreError::Unavailable(_) => unavailable,
+        error => {
+            MobStoreError::ReadFailed(format!("identity store database is unavailable: {error}"))
+        }
     })?;
-    verify_identity_store_instance(&conn, expected_store_instance_id)?;
+    let actual = read_identity_store_instance(&conn).map_err(|error| {
+        if meerkat_sqlite::is_busy_or_locked(&error) {
+            engine_error(error)
+        } else {
+            identity_instance_marker_unreadable(&error)
+        }
+    })?;
+    if actual != expected_store_instance_id {
+        return Err(identity_store_replaced());
+    }
     Ok(conn)
 }
 
+/// The identity store's door for a write: the operation guard of the
+/// maintenance fence and a connection that never creates the database.
+///
+/// A door that could not be opened for a reason that passes by itself
+/// answers the typed [`MobStoreError::Unavailable`] ([`door_error`]):
+/// nothing was written. Every other failure of the door keeps its answer,
+/// and a write that fails after its open answers as before.
 fn open_existing_identity_write_connection(
     path: &Path,
     _expected_store_instance_id: &str,
 ) -> Result<MobConn, MobStoreError> {
-    let guard = meerkat_sqlite::OperationGuard::for_database(path).map_err(se)?;
+    let guard = meerkat_sqlite::OperationGuard::for_database(path).map_err(door_error)?;
     let conn = meerkat_sqlite::open_with(
         path,
         meerkat_sqlite::ConnectionProfile::Primary { create: false },
-        meerkat_sqlite::OpenOptions {
-            // Identity authority lives in the mob database: a future file
-            // is refused before the profile's WAL conversion.
-            schema_preflight: &[&MOB_DOMAIN],
-            ..meerkat_sqlite::OpenOptions::default()
-        },
+        door_options(
+            path,
+            meerkat_sqlite::OpenOptions {
+                // Identity authority lives in the mob database: a future
+                // file is refused before the profile's WAL conversion.
+                schema_preflight: &[&MOB_DOMAIN],
+                ..meerkat_sqlite::OpenOptions::default()
+            },
+        ),
     )
     .map_err(|error| {
-        MobStoreError::WriteFailed(format!("identity store database is unavailable: {error}"))
+        if passes_by_itself(&error) {
+            door_error(error)
+        } else {
+            MobStoreError::WriteFailed(format!("identity store database is unavailable: {error}"))
+        }
     })?;
     Ok(MobConn {
         conn,
@@ -3162,7 +3929,7 @@ fn latest_event_cursor_from_connection(conn: &Connection) -> Result<u64, MobStor
     let cursor: Option<i64> = conn
         .query_row("SELECT MAX(cursor) FROM mob_events", [], |row| row.get(0))
         .optional()
-        .map_err(se)?
+        .map_err(engine_error)?
         .flatten();
     Ok(cursor.map_or(0, i64_to_cursor))
 }
@@ -3176,30 +3943,108 @@ fn poll_events_sync(
     poll_events_from_connection(&conn, after_cursor, limit)
 }
 
+/// The whole journal in one pass: its events and its records, each in
+/// cursor order. Every row must decode; the error of one that does not
+/// names its cursor.
+fn replay_journal_sync(path: &Path) -> Result<MobJournal, MobStoreError> {
+    let conn = open_existing_read_connection(path)?;
+    let mut stmt = conn
+        .prepare("SELECT cursor, event_json FROM mob_events ORDER BY cursor")
+        .map_err(engine_error)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .map_err(engine_error)?;
+    let mut events = Vec::new();
+    let mut records = Vec::new();
+    for row in rows {
+        let (cursor, bytes) = row.map_err(engine_error)?;
+        match decode_journal_row_at(cursor, &bytes)? {
+            StoredJournalRow::Event(event) => events.push(event),
+            StoredJournalRow::Record(record) => records.push(record),
+        }
+    }
+    Ok(MobJournal::new(events, records))
+}
+
+/// Decode one stored journal row, with a store read's error.
+fn decode_journal_row(bytes: &[u8]) -> Result<StoredJournalRow, MobStoreError> {
+    decode_stored_journal_row(bytes)
+        .map_err(|error| MobStoreError::Serialization(error.to_string()))
+}
+
+/// Decode the stored journal row at `cursor`, with a store read's error
+/// that names the row: the decode's own text first, as
+/// [`decode_journal_row`] answers it, and then the row's cursor. A read of
+/// the whole journal that one row stops says which row it was, so a start
+/// that fails on a journal, or keeps a mob aside for it, carries the row in
+/// its cause.
+fn decode_journal_row_at(cursor: i64, bytes: &[u8]) -> Result<StoredJournalRow, MobStoreError> {
+    decode_stored_journal_row(bytes).map_err(|error| {
+        MobStoreError::Serialization(format!("{error} (journal row at cursor {cursor})"))
+    })
+}
+
+/// Decode one stored journal row for a read that answers events: `None`
+/// for a host's record, which is in the journal and is not an event. A row
+/// that does not decode fails the read, as before.
+fn decode_event_row(bytes: &[u8]) -> Result<Option<MobEvent>, MobStoreError> {
+    Ok(match decode_journal_row(bytes)? {
+        StoredJournalRow::Event(event) => Some(event),
+        StoredJournalRow::Record(_) => None,
+    })
+}
+
+/// [`decode_event_row`] for the row at `cursor`: a row that does not decode
+/// fails the read with an error that names its cursor
+/// ([`decode_journal_row_at`]).
+fn decode_event_row_at(cursor: i64, bytes: &[u8]) -> Result<Option<MobEvent>, MobStoreError> {
+    Ok(match decode_journal_row_at(cursor, bytes)? {
+        StoredJournalRow::Event(event) => Some(event),
+        StoredJournalRow::Record(_) => None,
+    })
+}
+
+/// The events after `after_cursor`, up to `limit` of them. The limit counts
+/// events: a host's record in the range is passed over and the read goes on
+/// until it has `limit` events or the journal ends, so a page shorter than
+/// the limit means no further event.
 fn poll_events_from_connection(
     conn: &Connection,
     after_cursor: u64,
     limit: usize,
 ) -> Result<Vec<MobEvent>, MobStoreError> {
     let mut stmt = conn
-        .prepare("SELECT event_json FROM mob_events WHERE cursor > ?1 ORDER BY cursor LIMIT ?2")
-        .map_err(se)?;
-    let rows = stmt
-        .query_map(
-            params![
-                cursor_to_i64(after_cursor)?,
-                i64::try_from(limit).map_err(|_| se("limit exceeds i64::MAX"))?
-            ],
-            |row| row.get::<_, Vec<u8>>(0),
+        .prepare(
+            "SELECT cursor, event_json FROM mob_events WHERE cursor > ?1 ORDER BY cursor LIMIT ?2",
         )
-        .map_err(se)?;
+        .map_err(engine_error)?;
     let mut result = Vec::new();
-    for row in rows {
-        let bytes = row.map_err(se)?;
-        result.push(
-            decode_stored_mob_event(&bytes)
-                .map_err(|e| MobStoreError::Serialization(e.to_string()))?,
-        );
+    let mut after = cursor_to_i64(after_cursor)?;
+    while result.len() < limit {
+        let wanted = limit - result.len();
+        let rows = stmt
+            .query_map(
+                params![
+                    after,
+                    i64::try_from(wanted).map_err(|_| se("limit exceeds i64::MAX"))?
+                ],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+            .map_err(engine_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(engine_error)?;
+        let read = rows.len();
+        for (cursor, bytes) in rows {
+            after = cursor;
+            if let Some(event) = decode_event_row_at(cursor, &bytes)? {
+                result.push(event);
+            }
+        }
+        if read < wanted {
+            break;
+        }
     }
     Ok(result)
 }
@@ -3222,6 +4067,25 @@ fn write_run_json(tx: &Transaction<'_>, key: &str, run: &MobRun) -> Result<(), M
     )
     .map_err(se)?;
     Ok(())
+}
+
+/// Which mob the stored run record under `run_key` belongs to, read without
+/// decoding the record: every other member of the document is skipped, not
+/// built. A record that does not say fails the read and is named. No run
+/// list can tell whose run it is then, and leaving it out could lose a run.
+fn stored_run_owner(run_key: &str, bytes: &[u8]) -> Result<MobId, MobStoreError> {
+    #[derive(serde::Deserialize)]
+    struct StoredRunOwner {
+        mob_id: MobId,
+    }
+    serde_json::from_slice::<StoredRunOwner>(bytes)
+        .map(|owner| owner.mob_id)
+        .map_err(|error| {
+            MobStoreError::Serialization(format!(
+                "run record '{run_key}' cannot be read, and neither can the mob it belongs \
+                 to: {error}"
+            ))
+        })
 }
 
 fn append_loop_iteration_ledger_if_absent(run: &mut MobRun, entry: LoopIterationLedgerEntry) {
@@ -3253,7 +4117,7 @@ async fn run_sqlite_task<T>(
 where
     T: Send + 'static,
 {
-    tokio::task::spawn_blocking(move || {
+    spawn_store_work(move || {
         #[cfg(any(test, feature = "test-support"))]
         let _store_operation = store_read_park::StoreOperation::enter();
         let result = task();
@@ -4895,7 +5759,7 @@ pub(crate) struct MemberBindingStoreRead {
 pub(crate) async fn read_member_binding_store_at(
     path: PathBuf,
 ) -> Result<MemberBindingStoreRead, crate::runtime::MemberBindingHistoryReadError> {
-    tokio::task::spawn_blocking(move || read_member_binding_store_at_sync(&path))
+    spawn_store_work(move || read_member_binding_store_at_sync(&path))
         .await
         .map_err(|error| MobStoreError::Internal(format!("sqlite task join failed: {error}")))?
 }
@@ -4935,23 +5799,19 @@ fn read_member_binding_store_at_sync(
 /// row is read by the created identity scan's own page read and counted by
 /// the census's rule ([`crate::runtime::IdentityRecordRows`]). The answer
 /// holds each mob with at least one such row.
-pub(crate) async fn read_identity_record_rows_at(
+pub(crate) async fn read_identity_record_rows_at<T: Send + 'static>(
     path: PathBuf,
-) -> Result<
-    BTreeMap<MobId, crate::runtime::IdentityRecordRows>,
-    crate::runtime::IdentityRecordRowsReadError,
-> {
-    tokio::task::spawn_blocking(move || read_identity_record_rows_at_sync(&path))
+    project: fn(crate::IdentityStoreRowCensus) -> T,
+) -> Result<BTreeMap<MobId, T>, crate::runtime::IdentityRecordRowsReadError> {
+    spawn_store_work(move || read_identity_record_rows_at_sync(&path, project))
         .await
         .map_err(|error| MobStoreError::Internal(format!("sqlite task join failed: {error}")))?
 }
 
-fn read_identity_record_rows_at_sync(
+fn read_identity_record_rows_at_sync<T>(
     path: &Path,
-) -> Result<
-    BTreeMap<MobId, crate::runtime::IdentityRecordRows>,
-    crate::runtime::IdentityRecordRowsReadError,
-> {
+    project: fn(crate::IdentityStoreRowCensus) -> T,
+) -> Result<BTreeMap<MobId, T>, crate::runtime::IdentityRecordRowsReadError> {
     Ok(read_mob_store_file(path, |snapshot| {
         // The census scans one mob by its text id (`WHERE mob_id = ?1`): a
         // row whose mob id is not text is in no mob's census.
@@ -4971,9 +5831,9 @@ fn read_identity_record_rows_at_sync(
         };
         let mut counted = BTreeMap::new();
         for mob_id in mob_ids {
-            let rows = count_identity_record_rows(snapshot, &mob_id)?;
-            if rows.created_rows > 0 {
-                counted.insert(mob_id, rows);
+            let census = count_identity_record_rows(snapshot, &mob_id)?;
+            if census.rows.created_rows > 0 {
+                counted.insert(mob_id, project(census));
             }
         }
         Ok(counted)
@@ -5017,8 +5877,8 @@ fn query_all_created_rows(
 fn count_identity_record_rows(
     conn: &Connection,
     mob_id: &MobId,
-) -> Result<crate::runtime::IdentityRecordRows, MobStoreError> {
-    let mut rows = crate::runtime::IdentityRecordRows::default();
+) -> Result<crate::IdentityStoreRowCensus, MobStoreError> {
+    let mut census = crate::IdentityStoreRowCensus::default();
     let mut after: Option<super::IdentityIntentScanCursor> = None;
     loop {
         let page = query_created_identities_page(
@@ -5028,10 +5888,18 @@ fn count_identity_record_rows(
             super::IDENTITY_INTENT_SCAN_PAGE_MAX,
         )?;
         for observation in page.observations.values() {
-            rows.count_row(observation);
+            census.rows.count_row(observation);
+            if let crate::identity::CreatedIdentityObservation::Created(record) = observation
+                && record
+                    .spec
+                    .as_ref()
+                    .is_some_and(|spec| !spec.tool_overrides.is_inherit())
+            {
+                census.tool_choices += 1;
+            }
         }
         match page.next {
-            None => return Ok(rows),
+            None => return Ok(census),
             Some(next) if after.as_ref().is_none_or(|current| &next > current) => {
                 after = Some(next);
             }
@@ -5198,7 +6066,7 @@ fn query_created_identities_page(
 pub(crate) async fn read_definition_journal_at(
     path: PathBuf,
 ) -> Result<Vec<MobEvent>, crate::MobDefinitionSnapshotReadError> {
-    tokio::task::spawn_blocking(move || read_definition_journal_at_sync(&path))
+    spawn_store_work(move || read_definition_journal_at_sync(&path))
         .await
         .map_err(|error| MobStoreError::Internal(format!("sqlite task join failed: {error}")))?
 }
@@ -5207,6 +6075,25 @@ fn read_definition_journal_at_sync(
     path: &Path,
 ) -> Result<Vec<MobEvent>, crate::MobDefinitionSnapshotReadError> {
     Ok(read_mob_store_file(path, query_member_binding_events)?)
+}
+
+/// Read the whole journal of the persistent mob store at `path`, its events
+/// and its host records, each in cursor order, with no running mob, for
+/// [`crate::MobStorage::read_stored_owner_bridge_binding`]: opened and read
+/// as [`read_definition_journal_at`] reads the events, in one read
+/// transaction.
+pub(crate) async fn read_stored_journal_at(
+    path: PathBuf,
+) -> Result<MobJournal, crate::MobDefinitionSnapshotReadError> {
+    spawn_store_work(move || read_stored_journal_at_sync(&path))
+        .await
+        .map_err(|error| MobStoreError::Internal(format!("sqlite task join failed: {error}")))?
+}
+
+fn read_stored_journal_at_sync(
+    path: &Path,
+) -> Result<MobJournal, crate::MobDefinitionSnapshotReadError> {
+    Ok(read_mob_store_file(path, query_journal)?)
 }
 
 /// Read one page of the journal of the persistent mob store at `path`, with
@@ -5219,7 +6106,7 @@ pub(crate) async fn read_stored_events_at(
     after_cursor: u64,
     limit: usize,
 ) -> Result<(Option<MobId>, Vec<MobEvent>, u64), crate::MobStoredEventsReadError> {
-    tokio::task::spawn_blocking(move || read_stored_events_at_sync(&path, after_cursor, limit))
+    spawn_store_work(move || read_stored_events_at_sync(&path, after_cursor, limit))
         .await
         .map_err(|error| MobStoreError::Internal(format!("sqlite task join failed: {error}")))?
 }
@@ -5259,9 +6146,10 @@ fn journal_mob_from_connection(conn: &Connection) -> Result<Option<MobId>, MobSt
         .map_err(se)?;
     first
         .map(|bytes| {
-            decode_stored_mob_event(&bytes)
-                .map(|event| event.mob_id)
-                .map_err(|error| MobStoreError::Serialization(error.to_string()))
+            decode_journal_row(&bytes).map(|row| match row {
+                StoredJournalRow::Event(event) => event.mob_id,
+                StoredJournalRow::Record(record) => record.mob_id,
+            })
         })
         .transpose()
 }
@@ -5275,7 +6163,7 @@ fn journal_mob_from_connection(conn: &Connection) -> Result<Option<MobId>, MobSt
 pub(crate) async fn read_stored_creation_at(
     path: PathBuf,
 ) -> Result<StoredCreationRecord, crate::MobStoredCreationReadError> {
-    tokio::task::spawn_blocking(move || read_stored_creation_at_sync(&path))
+    spawn_store_work(move || read_stored_creation_at_sync(&path))
         .await
         .map_err(|error| MobStoreError::Internal(format!("sqlite task join failed: {error}")))?
 }
@@ -5417,9 +6305,13 @@ fn read_mob_store_file<T>(
             )));
         }
     }
-    let conn = meerkat_sqlite::open(path, meerkat_sqlite::ConnectionProfile::ReadOnly)
-        .map_err(|error| mob_store_file_refusal(path, error))?;
-    let snapshot = conn.unchecked_transaction().map_err(se)?;
+    let conn = meerkat_sqlite::open_with(
+        path,
+        meerkat_sqlite::ConnectionProfile::ReadOnly,
+        door_options(path, meerkat_sqlite::OpenOptions::default()),
+    )
+    .map_err(|error| mob_store_file_refusal(path, error))?;
+    let snapshot = conn.unchecked_transaction().map_err(engine_error)?;
     // The schema check runs inside the read transaction, so the reads below
     // see the schema it verified. It refuses and never migrates.
     match meerkat_sqlite::preflight_domain_version(&snapshot, &MOB_DOMAIN) {
@@ -5433,12 +6325,14 @@ fn read_mob_store_file<T>(
         Err(error) => return Err(mob_store_file_refusal(path, error)),
     }
     let value = read(&snapshot)?;
-    snapshot.commit().map_err(se)?;
+    snapshot.commit().map_err(engine_error)?;
     Ok(value)
 }
 
-/// A store this build does not read is a typed refusal; any other failure is
-/// a read failure.
+/// A store this build does not read is a typed refusal; a store that could
+/// not be read for a reason that passes by itself answers
+/// [`MobStoreError::Unavailable`] ([`passes_by_itself`]); any other failure
+/// is a read failure.
 fn mob_store_file_refusal(
     path: &Path,
     error: meerkat_sqlite::SqliteStoreError,
@@ -5463,6 +6357,12 @@ fn mob_store_file_refusal(
                 detail: "the file is not a SQLite database".to_string(),
             }
         }
+        other if passes_by_itself(&other) => {
+            MobStoreFileReadFault::Read(MobStoreError::Unavailable(format!(
+                "mob store {} could not be read now: {other}",
+                path.display()
+            )))
+        }
         other => MobStoreFileReadFault::Read(MobStoreError::ReadFailed(format!(
             "mob store {} could not be read: {other}",
             path.display()
@@ -5475,8 +6375,32 @@ fn query_member_binding_events(conn: &Connection) -> Result<Vec<MobEvent>, MobSt
     query_member_binding_events_from(conn, 0)
 }
 
+/// Every journal row, in cursor order: the events and the host records.
+/// Every row must decode; the error of one that does not names its cursor.
+fn query_journal(conn: &Connection) -> Result<MobJournal, MobStoreError> {
+    let mut statement = conn
+        .prepare("SELECT cursor, event_json FROM mob_events ORDER BY cursor")
+        .map_err(se)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .map_err(se)?;
+    let mut events = Vec::new();
+    let mut records = Vec::new();
+    for row in rows {
+        let (cursor, bytes) = row.map_err(se)?;
+        match decode_journal_row_at(cursor, &bytes)? {
+            StoredJournalRow::Event(event) => events.push(event),
+            StoredJournalRow::Record(record) => records.push(record),
+        }
+    }
+    Ok(MobJournal::new(events, records))
+}
+
 /// The journal events whose cursor is at least `from_cursor`, in cursor
-/// order, read through the cursor key; every row must decode.
+/// order, read through the cursor key; every row must decode, and the error
+/// of one that does not names its cursor.
 fn query_member_binding_events_from(
     conn: &Connection,
     from_cursor: u64,
@@ -5484,18 +6408,20 @@ fn query_member_binding_events_from(
     // A cursor past the SQLite key domain selects no row.
     let from_cursor = i64::try_from(from_cursor).unwrap_or(i64::MAX);
     let mut statement = conn
-        .prepare("SELECT event_json FROM mob_events WHERE cursor >= ?1 ORDER BY cursor")
+        .prepare("SELECT cursor, event_json FROM mob_events WHERE cursor >= ?1 ORDER BY cursor")
         .map_err(se)?;
     let rows = statement
-        .query_map(params![from_cursor], |row| row.get::<_, Vec<u8>>(0))
+        .query_map(params![from_cursor], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
         .map_err(se)?;
     let mut events = Vec::new();
     for row in rows {
-        let bytes = row.map_err(se)?;
-        events.push(
-            decode_stored_mob_event(&bytes)
-                .map_err(|error| MobStoreError::Serialization(error.to_string()))?,
-        );
+        let (cursor, bytes) = row.map_err(se)?;
+        // A host's record is no member binding event.
+        if let Some(event) = decode_event_row_at(cursor, &bytes)? {
+            events.push(event);
+        }
     }
     Ok(events)
 }
@@ -5680,7 +6606,7 @@ fn query_identity_structural_event_log(
             });
             continue;
         }
-        let decoded = match decode_stored_mob_event(&raw_bytes) {
+        let decoded = match decode_stored_journal_row(&raw_bytes) {
             Ok(decoded) => decoded,
             Err(error) => {
                 resettable_malformed.get_or_insert_with(|| {
@@ -5692,32 +6618,39 @@ fn query_identity_structural_event_log(
                 continue;
             }
         };
-        if decoded.mob_id != *mob_id {
+        let (decoded_mob_id, decoded_cursor) = match &decoded {
+            StoredJournalRow::Event(event) => (&event.mob_id, event.cursor),
+            StoredJournalRow::Record(record) => (&record.mob_id, record.cursor),
+        };
+        if decoded_mob_id != mob_id {
             if physical_route.is_some() {
                 resettable_malformed.get_or_insert_with(|| {
                     (
                         evidence_digest,
                         format!(
-                            "mob event physical mob route '{}' differs from payload mob '{}'",
-                            mob_id, decoded.mob_id
+                            "mob event physical mob route '{mob_id}' differs from payload mob '{decoded_mob_id}'",
                         ),
                     )
                 });
             }
             continue;
         }
-        if decoded.cursor != cursor {
+        if decoded_cursor != cursor {
             resettable_malformed.get_or_insert_with(|| {
                 (
                     evidence_digest,
                     format!(
-                        "mob event row cursor mismatch: physical={cursor} payload={}",
-                        decoded.cursor
+                        "mob event row cursor mismatch: physical={cursor} payload={decoded_cursor}",
                     ),
                 )
             });
             continue;
         }
+        // A host's record is a well-formed journal row and no structural
+        // event: it is neither evidence of a malformed log nor part of it.
+        let StoredJournalRow::Event(decoded) = decoded else {
+            continue;
+        };
         if matches!(&decoded.kind, MobEventKind::MobReset) {
             // A valid, physically ordered reset is a content epoch boundary.
             // Earlier target-routed or unattributable structural garbage can
@@ -8893,7 +9826,7 @@ impl MobRuntimeMetadataStore for SqliteMobRuntimeMetadataStore {
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(se)?;
+                .map_err(engine_error)?;
             let record: Option<MobPlacedSpawnCarrierRecord> =
                 row.map(|bytes| decode_json(&bytes)).transpose()?;
             if let Some(record) = &record {
@@ -8917,15 +9850,15 @@ impl MobRuntimeMetadataStore for SqliteMobRuntimeMetadataStore {
                     "SELECT agent_identity, record_json FROM mob_runtime_placed_spawns
                      WHERE mob_id = ?1 ORDER BY agent_identity",
                 )
-                .map_err(se)?;
+                .map_err(engine_error)?;
             let rows = stmt
                 .query_map(params![mob_id.as_str()], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
                 })
-                .map_err(se)?;
+                .map_err(engine_error)?;
             let mut records = Vec::new();
             for row in rows {
-                let (agent_identity, bytes) = row.map_err(se)?;
+                let (agent_identity, bytes) = row.map_err(engine_error)?;
                 let record: MobPlacedSpawnCarrierRecord = decode_json(&bytes)?;
                 record.validate_for_store_key(&mob_id, &agent_identity)?;
                 records.push(record);
@@ -9983,8 +10916,12 @@ impl private::MobEventStoreSealed for SqliteMobEventStore {
     ) -> Result<MobDefinitionUpdateClaim, MobStoreError> {
         let process = self.definition_resume_gate().write_owned().await;
         let path = self.path.clone();
-        let fence = tokio::task::spawn_blocking(move || {
-            meerkat_sqlite::ExclusiveFence::acquire(&path, Duration::from_secs(30))
+        // Through the store's runner for an answer that is a hold: the
+        // wait is counted for the calling task's owner like a store
+        // operation's work, and the fence it answers stays counted until
+        // this caller has taken it or, with the caller gone, it is released.
+        let fence = spawn_store_hold(move || {
+            meerkat_sqlite::ExclusiveFence::acquire(&path, fence_claim_wait(&path))
         })
         .await
         .map_err(|error| {
@@ -9992,7 +10929,11 @@ impl private::MobEventStoreSealed for SqliteMobEventStore {
                 "definition update fence task failed before acquisition: {error}"
             ))
         })?
-        .map_err(|error| MobStoreError::Internal(error.to_string()))?;
+        .take()
+        // A fence that could not be taken within its bound (operations in
+        // flight, or another holder) has written nothing and passes by
+        // itself: the typed answer ([`door_error`]).
+        .map_err(door_error)?;
         Ok(MobDefinitionUpdateClaim::Sqlite {
             _process: process,
             _fence: fence,
@@ -10004,13 +10945,16 @@ impl private::MobEventStoreSealed for SqliteMobEventStore {
     ) -> Result<MobDefinitionResumeClaim, MobStoreError> {
         let process = self.definition_resume_gate().read_owned().await;
         let path = self.path.clone();
-        let guard = tokio::task::spawn_blocking(move || {
+        // Through the store's runner for an answer that is a hold, as the
+        // definition update's claim.
+        let guard = spawn_store_hold(move || {
             let started = std::time::Instant::now();
+            let wait = fence_claim_wait(&path);
             loop {
                 match meerkat_sqlite::OperationGuard::for_database(&path) {
                     Ok(guard) => return Ok(guard),
                     Err(meerkat_sqlite::SqliteStoreError::MaintenanceFenceHeld { .. })
-                        if started.elapsed() < Duration::from_secs(30) =>
+                        if started.elapsed() < wait =>
                     {
                         std::thread::sleep(Duration::from_millis(25));
                     }
@@ -10024,7 +10968,11 @@ impl private::MobEventStoreSealed for SqliteMobEventStore {
                 "verified resume fence task failed before acquisition: {error}"
             ))
         })?
-        .map_err(|error| MobStoreError::Internal(error.to_string()))?;
+        .take()
+        // The fence another holder still has after the wait above refuses
+        // this resume for now: the typed answer ([`door_error`]), so a
+        // restore that meets it here is classed as it is at the open.
+        .map_err(door_error)?;
         Ok(MobDefinitionResumeClaim::Sqlite {
             _process: process,
             _guard: guard,
@@ -10053,10 +11001,12 @@ impl private::MobEventStoreSealed for SqliteMobEventStore {
             let mut events = Vec::new();
             for row in rows {
                 let bytes = row.map_err(se)?;
-                events.push(
-                    decode_stored_mob_event(&bytes)
-                        .map_err(|error| MobStoreError::Serialization(error.to_string()))?,
-                );
+                // The mob's event head is its last event: a host's record
+                // after it does not move the head, here or where the
+                // authority's expected head is read.
+                if let Some(existing) = decode_event_row(&bytes)? {
+                    events.push(existing);
+                }
             }
             drop(stmt);
 
@@ -10251,19 +11201,25 @@ impl private::MobEventStoreSealed for SqliteMobEventStore {
     async fn append_creation(
         &self,
         event: NewMobEvent,
+        owner_binding: Option<NewMobEvent>,
         incarnation: MobIncarnationId,
         provenance: &MobProvenance,
     ) -> Result<MobEvent, MobStoreError> {
         validate_mob_event_write_authority(&event.kind)?;
+        let mob_id = validate_creation_event(&event)?.clone();
+        if let Some(owner_binding) = owner_binding.as_ref() {
+            validate_mob_event_write_authority(&owner_binding.kind)?;
+            validate_creation_owner_binding(&mob_id, owner_binding)?;
+        }
         let record = MobCreationRecord {
-            mob_id: validate_creation_event(&event)?.clone(),
+            mob_id,
             incarnation,
             origin: MobCreationOrigin::Created,
             provenance: encode_mob_provenance(provenance)?,
             finalized_at_ms: None,
         };
         let path = self.path.clone();
-        let stored = run_sqlite_task(self.observer_owner(), move || {
+        let (stored, bound) = run_sqlite_task(self.observer_owner(), move || {
             let mut conn = open_connection(&path)?;
             let tx = begin_immediate(&mut conn)?;
             validate_initial_mob_created_sqlite(&tx, std::slice::from_ref(&event))?;
@@ -10303,11 +11259,37 @@ impl private::MobEventStoreSealed for SqliteMobEventStore {
             .map_err(se)?;
             insert_creation_record(&tx, &record)?;
             set_next_cursor(&tx, checked_event_cursor_successor(cursor)?)?;
+            // The owner binding is the log's next event, written in this
+            // transaction: the creation is committed with it or not at all.
+            let bound = match owner_binding {
+                Some(owner_binding) => {
+                    let cursor = next_event_cursor(&tx)?;
+                    let bound = MobEvent {
+                        cursor,
+                        timestamp: owner_binding.timestamp.unwrap_or_else(Utc::now),
+                        mob_id: owner_binding.mob_id,
+                        kind: owner_binding.kind,
+                    };
+                    let encoded = encode_stored_mob_event(&bound)
+                        .map_err(|e| MobStoreError::Serialization(e.to_string()))?;
+                    tx.execute(
+                        "INSERT INTO mob_events (cursor, mob_id, event_json) VALUES (?1, ?2, ?3)",
+                        params![cursor_to_i64(cursor)?, bound.mob_id.as_str(), encoded],
+                    )
+                    .map_err(se)?;
+                    set_next_cursor(&tx, checked_event_cursor_successor(cursor)?)?;
+                    Some(bound)
+                }
+                None => None,
+            };
             tx.commit().map_err(se)?;
-            Ok(stored)
+            Ok((stored, bound))
         })
         .await?;
         self.event_bus.publish_committed(stored.clone());
+        if let Some(bound) = bound {
+            self.event_bus.publish_committed(bound);
+        }
         Ok(stored)
     }
 
@@ -11045,8 +12027,10 @@ impl MobEventStore for SqliteMobEventStore {
                 .map_err(se)?;
             for row in rows {
                 let bytes = row.map_err(se)?;
-                let existing = decode_stored_mob_event(&bytes)
-                    .map_err(|e| MobStoreError::Serialization(e.to_string()))?;
+                // A host's record is none of the events this scan looks for.
+                let Some(existing) = decode_event_row(&bytes)? else {
+                    continue;
+                };
                 if existing.mob_id == mob_id
                     && terminal_event_identity(&existing.kind).is_some_and(
                         |(existing_run_id, existing_flow_id)| {
@@ -11111,8 +12095,10 @@ impl MobEventStore for SqliteMobEventStore {
             let mut exact_replay = false;
             for row in rows {
                 let bytes = row.map_err(se)?;
-                let existing = decode_stored_mob_event(&bytes)
-                    .map_err(|e| MobStoreError::Serialization(e.to_string()))?;
+                // A host's record is none of the events this scan looks for.
+                let Some(existing) = decode_event_row(&bytes)? else {
+                    continue;
+                };
                 if existing.mob_id != mob_id {
                     continue;
                 }
@@ -11181,8 +12167,10 @@ impl MobEventStore for SqliteMobEventStore {
             let mut scan = super::ForkJobTerminalScan::new(&event)?;
             for row in rows {
                 let bytes = row.map_err(se)?;
-                let existing = decode_stored_mob_event(&bytes)
-                    .map_err(|e| MobStoreError::Serialization(e.to_string()))?;
+                // A host's record is none of the events this scan looks for.
+                let Some(existing) = decode_event_row(&bytes)? else {
+                    continue;
+                };
                 scan.observe(&existing);
             }
             drop(stmt);
@@ -11264,24 +12252,79 @@ impl MobEventStore for SqliteMobEventStore {
     async fn replay_all(&self) -> Result<Vec<MobEvent>, MobStoreError> {
         let path = self.path.clone();
         run_sqlite_task(self.observer_owner(), move || {
-            let conn = open_existing_read_connection(&path)?;
-            let mut stmt = conn
-                .prepare("SELECT event_json FROM mob_events ORDER BY cursor")
-                .map_err(se)?;
-            let rows = stmt
-                .query_map([], |row| row.get::<_, Vec<u8>>(0))
-                .map_err(se)?;
-            let mut result = Vec::new();
-            for row in rows {
-                let bytes = row.map_err(se)?;
-                result.push(
-                    decode_stored_mob_event(&bytes)
-                        .map_err(|e| MobStoreError::Serialization(e.to_string()))?,
-                );
-            }
-            Ok(result)
+            replay_journal_sync(&path).map(|journal| journal.events)
         })
         .await
+    }
+
+    async fn append_record(
+        &self,
+        record: NewMobJournalRecord,
+    ) -> Result<MobJournalRecord, MobStoreError> {
+        #[cfg(any(test, feature = "test-support"))]
+        let keep_fault = match record.kind {
+            crate::event::MobJournalRecordKind::MobOwnerArchiveCleanupCleared => {
+                keep_append_fault::take(&record.mob_id)
+            }
+            // The fault is the keep's: a record of another kind takes none.
+            crate::event::MobJournalRecordKind::MemberOperationOwnerRecorded(_) => None,
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        if keep_fault.is_some_and(KeepAppendFaultForTest::read_back_fails) {
+            keep_append_fault::arm_read_back_failure(&self.path);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if keep_fault.is_some_and(KeepAppendFaultForTest::before_write) {
+            return Err(MobStoreError::Internal(
+                "forced mob event store owner-archive cleanup clearing failure before append"
+                    .to_string(),
+            ));
+        }
+
+        let path = self.path.clone();
+        let stored = run_sqlite_task(self.observer_owner(), move || {
+            let mut conn = open_connection(&path)?;
+            let tx = begin_immediate(&mut conn)?;
+            // A record takes the journal's next cursor, as an event does.
+            let cursor = next_event_cursor(&tx)?;
+            let stored = MobJournalRecord {
+                cursor,
+                timestamp: record.timestamp.unwrap_or_else(Utc::now),
+                mob_id: record.mob_id,
+                kind: record.kind,
+            };
+            let encoded = encode_stored_mob_journal_record(&stored)
+                .map_err(|e| MobStoreError::Serialization(e.to_string()))?;
+            tx.execute(
+                "INSERT INTO mob_events (cursor, mob_id, event_json) VALUES (?1, ?2, ?3)",
+                params![cursor_to_i64(cursor)?, stored.mob_id.as_str(), encoded],
+            )
+            .map_err(se)?;
+            set_next_cursor(&tx, checked_event_cursor_successor(cursor)?)?;
+            tx.commit().map_err(se)?;
+            Ok(stored)
+        })
+        .await?;
+        // A record is not an event: nothing is sent to event subscribers.
+        #[cfg(any(test, feature = "test-support"))]
+        if keep_fault.is_some_and(|fault| !fault.before_write()) {
+            return Err(MobStoreError::Internal(
+                "forced mob event store owner-archive cleanup clearing lost append acknowledgement"
+                    .to_string(),
+            ));
+        }
+        Ok(stored)
+    }
+
+    async fn replay_journal(&self) -> Result<MobJournal, MobStoreError> {
+        #[cfg(any(test, feature = "test-support"))]
+        if keep_append_fault::take_read_back_failure(&self.path) {
+            return Err(MobStoreError::Internal(
+                "forced mob event store journal replay failure".to_string(),
+            ));
+        }
+        let path = self.path.clone();
+        run_sqlite_task(self.observer_owner(), move || replay_journal_sync(&path)).await
     }
 
     async fn latest_cursor(&self) -> Result<u64, MobStoreError> {
@@ -11341,8 +12384,11 @@ impl MobEventStore for SqliteMobEventStore {
 
             let mut removed = 0u64;
             for (cursor_val, bytes) in rows {
-                let event: MobEvent = decode_stored_mob_event(&bytes)
-                    .map_err(|e| MobStoreError::Serialization(e.to_string()))?;
+                // A host's record is never pruned: it is replayed into the
+                // mob's machine state at every start.
+                let Some(event) = decode_event_row(&bytes)? else {
+                    continue;
+                };
                 if event.timestamp < older_than
                     && !identity_structural_projection_is_anchor(&event.kind)
                 {
@@ -11370,9 +12416,13 @@ fn get_next_cursor(conn: &Connection) -> Result<u64, MobStoreError> {
 /// primary-key conflict. A valid metadata value above MAX(cursor) is retained
 /// so pruning never reuses a previously issued cursor.
 fn repair_next_event_cursor(conn: &Connection) -> Result<u64, MobStoreError> {
+    // The door runs this at every open, and an append runs it inside its
+    // write transaction. Its statements answer as the door does
+    // ([`engine_error`]); inside a write transaction the database is
+    // already this connection's, so nothing changes for an append.
     let physical_max: Option<i64> = conn
         .query_row("SELECT MAX(cursor) FROM mob_events", [], |row| row.get(0))
-        .map_err(se)?;
+        .map_err(engine_error)?;
     let physical_floor = match physical_max {
         Some(max) if max > 0 => {
             let cursor = u64::try_from(max).map_err(se)?;
@@ -11391,7 +12441,7 @@ fn repair_next_event_cursor(conn: &Connection) -> Result<u64, MobStoreError> {
             |row| row.get(0),
         )
         .optional()
-        .map_err(se)?;
+        .map_err(engine_error)?;
     let stored_next = match &stored {
         Some(rusqlite::types::Value::Integer(value)) if *value > 0 => u64::try_from(*value).ok(),
         _ => None,
@@ -11425,7 +12475,7 @@ fn set_next_cursor(conn: &Connection, value: u64) -> Result<(), MobStoreError> {
         "INSERT OR REPLACE INTO mob_event_meta (key, value) VALUES (?1, ?2)",
         params![EVENT_CURSOR_KEY, cursor_to_i64(value)?],
     )
-    .map_err(se)?;
+    .map_err(engine_error)?;
     Ok(())
 }
 
@@ -11555,7 +12605,7 @@ impl MobRunStore for SqliteMobRunStore {
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(se)?;
+                .map_err(engine_error)?;
             match bytes {
                 Some(b) => Ok(Some(decode_json(&b)?)),
                 None => Ok(None),
@@ -11574,15 +12624,38 @@ impl MobRunStore for SqliteMobRunStore {
         let flow_id = flow_id.cloned();
         run_sqlite_task(self.observer_owner(), move || {
             let conn = open_existing_read_connection(&path)?;
-            let mut stmt = conn.prepare("SELECT run_json FROM mob_runs").map_err(se)?;
+            // The run table has no mob column, so the list reads every row.
+            // It decodes only the records of the mob that asks: another
+            // mob's record, readable or not, is not this list's to read.
+            let mut stmt = conn
+                .prepare("SELECT run_id, run_json FROM mob_runs")
+                .map_err(engine_error)?;
             let rows = stmt
-                .query_map([], |row| row.get::<_, Vec<u8>>(0))
-                .map_err(se)?;
+                .query_map([], |row| {
+                    let run_key = match row.get_ref(0)? {
+                        rusqlite::types::ValueRef::Text(text) => {
+                            String::from_utf8_lossy(text).into_owned()
+                        }
+                        // The store writes a text key. Any other value is
+                        // named as SQLite holds it, so that reading the key
+                        // fails no list.
+                        other => format!("{other:?}"),
+                    };
+                    Ok((run_key, row.get::<_, Vec<u8>>(1)?))
+                })
+                .map_err(engine_error)?;
             let mut runs = Vec::new();
             for row in rows {
-                let bytes = row.map_err(se)?;
-                let run: MobRun = decode_json(&bytes)?;
-                if run.mob_id == mob_id && flow_id.as_ref().is_none_or(|fid| run.flow_id == *fid) {
+                let (run_key, bytes) = row.map_err(engine_error)?;
+                if stored_run_owner(&run_key, &bytes)? != mob_id {
+                    continue;
+                }
+                let run: MobRun = serde_json::from_slice(&bytes).map_err(|error| {
+                    MobStoreError::Serialization(format!(
+                        "run record '{run_key}' of mob '{mob_id}' cannot be read: {error}"
+                    ))
+                })?;
+                if flow_id.as_ref().is_none_or(|fid| run.flow_id == *fid) {
                     runs.push(run);
                 }
             }
@@ -11692,13 +12765,13 @@ impl MobRunStore for SqliteMobRunStore {
                     "SELECT intent_json FROM mob_run_remote_turn_intents \
                      WHERE run_id = ?1 ORDER BY dispatch_sequence ASC",
                 )
-                .map_err(se)?;
+                .map_err(engine_error)?;
             let rows = stmt
                 .query_map(params![run_key], |row| row.get::<_, Vec<u8>>(0))
-                .map_err(se)?;
+                .map_err(engine_error)?;
             let mut intents = Vec::new();
             for row in rows {
-                intents.push(decode_json(&row.map_err(se)?)?);
+                intents.push(decode_json(&row.map_err(engine_error)?)?);
             }
             Ok(intents)
         })
@@ -11802,13 +12875,13 @@ impl MobRunStore for SqliteMobRunStore {
                     "SELECT receipt_json FROM mob_run_remote_turn_receipts \
                      WHERE run_id = ?1 ORDER BY dispatch_sequence ASC",
                 )
-                .map_err(se)?;
+                .map_err(engine_error)?;
             let rows = stmt
                 .query_map(params![run_key], |row| row.get::<_, Vec<u8>>(0))
-                .map_err(se)?;
+                .map_err(engine_error)?;
             let mut receipts = Vec::new();
             for row in rows {
-                receipts.push(decode_json(&row.map_err(se)?)?);
+                receipts.push(decode_json(&row.map_err(engine_error)?)?);
             }
             Ok(receipts)
         })
@@ -12673,6 +13746,11 @@ impl MobSpecStore for SqliteMobSpecStore {
 /// (schema preflight + ledger migrations already applied there), and writes run
 /// inside one immediate transaction. No DDL runs at operation time and no
 /// connection is retained.
+///
+/// An operation never creates the database: the store's `open`, or the
+/// bundle that handed the store out, did. One that reaches a store whose
+/// file or directory was removed since answers an error and makes neither
+/// again.
 pub struct SqliteForkedParticipantStore {
     path: PathBuf,
     /// Owns the database's observer while this handle lives, so an observer
@@ -12733,7 +13811,7 @@ impl ForkedParticipantStore for SqliteForkedParticipantStore {
         let mut stored = record.clone();
         stored.revision = 1;
         run_sqlite_task(self.observer_owner(), move || {
-            let mut conn = open_connection(&path)?;
+            let mut conn = open_existing_connection(&path)?;
             let tx = begin_immediate(&mut conn)?;
             let capability_id = stored.capability_id.expose_bearer_token().to_string();
             let request_id = stored.request_id.as_str().to_string();
@@ -12772,7 +13850,7 @@ impl ForkedParticipantStore for SqliteForkedParticipantStore {
         let path = self.path.clone();
         let key = capability_id.expose_bearer_token().to_string();
         run_sqlite_task(self.observer_owner(), move || {
-            let conn = open_connection(&path)?;
+            let conn = open_existing_connection(&path)?;
             let row: Option<(Vec<u8>, i64)> = conn
                 .query_row(
                     "SELECT record_json, revision FROM mob_forked_participants \
@@ -12795,7 +13873,7 @@ impl ForkedParticipantStore for SqliteForkedParticipantStore {
         let path = self.path.clone();
         let key = request_id.as_str().to_string();
         run_sqlite_task(self.observer_owner(), move || {
-            let conn = open_connection(&path)?;
+            let conn = open_existing_connection(&path)?;
             let row: Option<(Vec<u8>, i64)> = conn
                 .query_row(
                     "SELECT record_json, revision FROM mob_forked_participants \
@@ -12818,7 +13896,7 @@ impl ForkedParticipantStore for SqliteForkedParticipantStore {
         let path = self.path.clone();
         let key = fork_session_id.to_string();
         run_sqlite_task(self.observer_owner(), move || {
-            let conn = open_connection(&path)?;
+            let conn = open_existing_connection(&path)?;
             let row: Option<(Vec<u8>, i64)> = conn
                 .query_row(
                     // Match the PLANNED child id: it is present from insert and
@@ -12875,7 +13953,7 @@ impl ForkedParticipantStore for SqliteForkedParticipantStore {
         next.revision = next_revision;
         next.updated_at = Utc::now();
         run_sqlite_task(self.observer_owner(), move || {
-            let mut conn = open_connection(&path)?;
+            let mut conn = open_existing_connection(&path)?;
             let tx = begin_immediate(&mut conn)?;
             let capability_id = next.capability_id.expose_bearer_token().to_string();
             let current: Option<i64> = tx
@@ -12942,7 +14020,7 @@ impl ForkedParticipantStore for SqliteForkedParticipantStore {
     async fn list_all(&self) -> Result<Vec<ForkedParticipantRecord>, MobStoreError> {
         let path = self.path.clone();
         run_sqlite_task(self.observer_owner(), move || {
-            let conn = open_connection(&path)?;
+            let conn = open_existing_connection(&path)?;
             let mut stmt = conn
                 .prepare(
                     "SELECT record_json, revision FROM mob_forked_participants \
@@ -12997,6 +14075,11 @@ impl SqliteTemporaryCouncilStore {
     /// Follows [`SqliteMobStores::open`] for schema ledger validation and
     /// migrations, without constructing a mob event-bus watcher for a database
     /// that is not itself a mob event log.
+    ///
+    /// Of this store's own functions only this creates the database. Its
+    /// operations open it without creating: one that reaches a store whose
+    /// file or directory was removed since answers an error and makes
+    /// neither again.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, MobError> {
         let path = path.as_ref().to_path_buf();
         let _conn = open_connection(&path)?;
@@ -13032,7 +14115,7 @@ impl TemporaryCouncilStore for SqliteTemporaryCouncilStore {
         let mut stored = record.clone();
         stored.revision = 1;
         run_sqlite_task(self.observer_owner(), move || {
-            let mut conn = open_connection(&path)?;
+            let mut conn = open_existing_connection(&path)?;
             let tx = begin_immediate(&mut conn)?;
             let council_id = stored.council_id.as_str().to_string();
             let temporary_mob_id = stored.temporary_mob_id.to_string();
@@ -13071,7 +14154,7 @@ impl TemporaryCouncilStore for SqliteTemporaryCouncilStore {
         let path = self.path.clone();
         let key = council_id.as_str().to_string();
         run_sqlite_task(self.observer_owner(), move || {
-            let conn = open_connection(&path)?;
+            let conn = open_existing_connection(&path)?;
             let row: Option<(Vec<u8>, i64)> = conn
                 .query_row(
                     "SELECT record_json, revision FROM mob_temporary_councils \
@@ -13103,7 +14186,7 @@ impl TemporaryCouncilStore for SqliteTemporaryCouncilStore {
         next.revision = next_revision;
         next.updated_at = Utc::now();
         run_sqlite_task(self.observer_owner(), move || {
-            let mut conn = open_connection(&path)?;
+            let mut conn = open_existing_connection(&path)?;
             let tx = begin_immediate(&mut conn)?;
             let council_id = next.council_id.as_str().to_string();
             let current: Option<i64> = tx
@@ -13163,7 +14246,7 @@ impl TemporaryCouncilStore for SqliteTemporaryCouncilStore {
     async fn list_all(&self) -> Result<Vec<TemporaryCouncilRecord>, MobStoreError> {
         let path = self.path.clone();
         run_sqlite_task(self.observer_owner(), move || {
-            let conn = open_connection(&path)?;
+            let conn = open_existing_connection(&path)?;
             let mut stmt = conn
                 .prepare(
                     "SELECT record_json, revision FROM mob_temporary_councils \
@@ -14660,6 +15743,40 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn the_identity_row_reader_counts_the_rows_that_hold_a_tool_choice() {
+        use IdentityToolChoiceTestRow as Row;
+        let (_dir, path) = temp_db_path();
+        seed_identity_tool_choice_rows_for_test(
+            &path,
+            &[
+                Row::NoChoice,
+                Row::Choice,
+                Row::IndividualChoice,
+                Row::ArchivedChoice,
+                Row::Tombstone,
+                Row::Unreadable,
+            ],
+        )
+        .unwrap();
+        let before = file_facts(&path);
+        let by_mob = crate::MobStorage::read_identity_store_row_census(&path)
+            .await
+            .unwrap();
+        let mob = MobId::from(IDENTITY_TOOL_CHOICE_TEST_MOB);
+        assert_eq!(by_mob.len(), 1);
+        let census = by_mob[&mob];
+        assert_eq!(census.rows, record_rows(6, 1, 1, 1));
+        assert_eq!(census.tool_choices, 3);
+        assert_eq!(
+            crate::MobStorage::read_identity_record_rows(&path)
+                .await
+                .unwrap()[&mob],
+            census.rows
+        );
+        assert_eq!(file_facts(&path), before);
+    }
+
     /// Row: the identity census's sample, counted with no running mob. The
     /// path reader counts each mob's rows of schema version 2 and later in
     /// one read snapshot: 9 rows of the first mob (1 archived, 2 tombstones,
@@ -14969,6 +16086,322 @@ mod tests {
         storage
     }
 
+    /// Every read of the journal's table in this store that decodes its
+    /// rows, run over a journal that holds a host's record between events.
+    /// None fails, and each answers the events it answers without the
+    /// record. The compiler names none of these reads: each decodes a row
+    /// and says what it does with a record, and this row runs each. Every
+    /// answer is printed before any is judged. (The definition epoch append
+    /// has a row of its own beside the storage that drives it.)
+    #[tokio::test]
+    async fn every_scan_of_the_journal_reads_a_journal_that_holds_a_host_record() {
+        let (_dir, path) = temp_db_path();
+        let mob_id = MobId::from("journal-with-a-host-record");
+        let old = Utc::now() - chrono::Duration::hours(1);
+        let events = SqliteMobStores::open(&path)
+            .expect("open the mob store")
+            .event_store();
+        let event_of = |kind: MobEventKind, timestamp: Option<DateTime<Utc>>| NewMobEvent {
+            mob_id: mob_id.clone(),
+            timestamp,
+            kind,
+        };
+        events
+            .append(event_of(MobEventKind::MobCompleted, Some(old)))
+            .await
+            .expect("append the first event");
+        let record = events
+            .append_record(NewMobJournalRecord {
+                mob_id: mob_id.clone(),
+                timestamp: Some(old),
+                kind: crate::event::MobJournalRecordKind::MobOwnerArchiveCleanupCleared,
+            })
+            .await
+            .expect("append the record");
+        events
+            .append(event_of(MobEventKind::MobStopped, Some(old)))
+            .await
+            .expect("append the second event");
+        assert_eq!(record.cursor, 2, "the record sits between the two events");
+
+        // A second journal whose first row is a record.
+        let (_other_dir, record_first) = temp_db_path();
+        SqliteMobStores::open(&record_first)
+            .expect("open the second store")
+            .event_store()
+            .append_record(NewMobJournalRecord {
+                mob_id: mob_id.clone(),
+                timestamp: None,
+                kind: crate::event::MobJournalRecordKind::MobOwnerArchiveCleanupCleared,
+            })
+            .await
+            .expect("append the record");
+
+        let shown = |error: &dyn std::fmt::Display| {
+            error
+                .to_string()
+                .split(", expected one of")
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        };
+        let mut answers: Vec<(&'static str, Result<String, String>)> = Vec::new();
+
+        answers.push((
+            "poll",
+            events
+                .poll(0, 10)
+                .await
+                .map(|page| format!("events at cursors {:?}", cursors_of(&page)))
+                .map_err(|error| shown(&error)),
+        ));
+        answers.push((
+            "replay_all",
+            events
+                .replay_all()
+                .await
+                .map(|all| format!("events at cursors {:?}", cursors_of(&all)))
+                .map_err(|error| shown(&error)),
+        ));
+        answers.push((
+            "replay_journal",
+            events
+                .replay_journal()
+                .await
+                .map(|journal| {
+                    format!(
+                        "events at cursors {:?}, records at cursors {:?}",
+                        cursors_of(&journal.events),
+                        journal
+                            .records
+                            .iter()
+                            .map(|record| record.cursor)
+                            .collect::<Vec<_>>()
+                    )
+                })
+                .map_err(|error| shown(&error)),
+        ));
+        answers.push((
+            "stored events page (the journal's mob from its first row, an event)",
+            read_stored_events_at(path.clone(), 0, 10)
+                .await
+                .map(|(mob, page, latest)| {
+                    format!(
+                        "mob {:?}, events at cursors {:?}, latest cursor {latest}",
+                        mob.map(|mob| mob.to_string()),
+                        cursors_of(&page)
+                    )
+                })
+                .map_err(|error| shown(&error)),
+        ));
+        answers.push((
+            "stored events page (the journal's mob from its first row, a record)",
+            read_stored_events_at(record_first.clone(), 0, 10)
+                .await
+                .map(|(mob, page, latest)| {
+                    format!(
+                        "mob {:?}, events at cursors {:?}, latest cursor {latest}",
+                        mob.map(|mob| mob.to_string()),
+                        cursors_of(&page)
+                    )
+                })
+                .map_err(|error| shown(&error)),
+        ));
+        answers.push((
+            "member binding journal",
+            open_existing_read_connection(&path)
+                .and_then(|conn| query_member_binding_events(&conn))
+                .map(|binding| format!("events at cursors {:?}", cursors_of(&binding)))
+                .map_err(|error| shown(&error)),
+        ));
+        answers.push((
+            "identity structural log",
+            open_existing_read_connection(&path)
+                .and_then(|conn| query_identity_structural_event_log(&conn, &mob_id))
+                .map_err(|error| shown(&error))
+                .and_then(|log| match log {
+                    IdentityStructuralEventLog::Valid(log) => {
+                        Ok(format!("valid, events at cursors {:?}", cursors_of(&log)))
+                    }
+                    IdentityStructuralEventLog::Malformed { detail, .. } => {
+                        Err(format!("malformed: {}", shown(&detail)))
+                    }
+                }),
+        ));
+
+        // The three appends that first scan the journal for an event of
+        // their own kind: each appends once and finds its event the second
+        // time.
+        let run_id = RunId::new();
+        let twice = |first: Result<Option<MobEvent>, MobStoreError>,
+                     second: Result<Option<MobEvent>, MobStoreError>| {
+            match (first, second) {
+                (Ok(Some(appended)), Ok(None)) => Ok(format!(
+                    "appended at cursor {}, then found present",
+                    appended.cursor
+                )),
+                (first, second) => Err(format!(
+                    "first: {}; second: {}",
+                    first
+                        .map(|event| format!("{:?}", event.map(|event| event.cursor)))
+                        .unwrap_or_else(|error| shown(&error)),
+                    second
+                        .map(|event| format!("{:?}", event.map(|event| event.cursor)))
+                        .unwrap_or_else(|error| shown(&error)),
+                )),
+            }
+        };
+        let terminal = || {
+            event_of(
+                MobEventKind::FlowCompleted {
+                    run_id: run_id.clone(),
+                    flow_id: FlowId::from("flow-a"),
+                    structured_output: None,
+                },
+                None,
+            )
+        };
+        answers.push((
+            "terminal event if absent",
+            twice(
+                events.append_terminal_event_if_absent(terminal()).await,
+                events.append_terminal_event_if_absent(terminal()).await,
+            ),
+        ));
+        let step_failed = || {
+            event_of(
+                MobEventKind::StepFailed {
+                    run_id: run_id.clone(),
+                    step_id: StepId::from("step-1"),
+                    reason: "failed".to_string(),
+                },
+                None,
+            )
+        };
+        answers.push((
+            "step failed event if absent",
+            twice(
+                events
+                    .append_step_failed_event_if_absent(step_failed())
+                    .await,
+                events
+                    .append_step_failed_event_if_absent(step_failed())
+                    .await,
+            ),
+        ));
+        let outcome = serde_json::json!({ "done": true });
+        let owner_session_id = meerkat_core::SessionId::new();
+        let fork_terminal = || {
+            event_of(
+                MobEventKind::ForkJobTerminal(crate::event::ForkJobTerminalEvent {
+                    job_id: "job-1".to_string(),
+                    child: AgentIdentity::from("fork-child"),
+                    owner_session_id: owner_session_id.clone(),
+                    retained_work: None,
+                    status: meerkat_core::event::BackgroundJobTerminalStatus::Completed,
+                    outcome: outcome.clone(),
+                    result_digest: crate::event::detached_outcome_digest(&outcome),
+                }),
+                None,
+            )
+        };
+        answers.push((
+            "fork job terminal if absent",
+            twice(
+                events
+                    .append_fork_job_terminal_if_absent(fork_terminal())
+                    .await,
+                events
+                    .append_fork_job_terminal_if_absent(fork_terminal())
+                    .await,
+            ),
+        ));
+
+        // The prune removes the two old events and keeps the record, which
+        // is as old.
+        let pruned = events
+            .prune(Utc::now() - chrono::Duration::minutes(1))
+            .await;
+        let after_prune = events.replay_journal().await;
+        answers.push((
+            "prune",
+            match (pruned, after_prune) {
+                (Ok(removed), Ok(journal)) => Ok(format!(
+                    "removed {removed} events; left events at cursors {:?}, records at cursors {:?}",
+                    cursors_of(&journal.events),
+                    journal
+                        .records
+                        .iter()
+                        .map(|record| record.cursor)
+                        .collect::<Vec<_>>()
+                )),
+                (pruned, journal) => Err(format!(
+                    "prune: {}; journal after it: {}",
+                    pruned
+                        .map(|removed| removed.to_string())
+                        .unwrap_or_else(|error| shown(&error)),
+                    journal
+                        .map(|_| "read".to_string())
+                        .unwrap_or_else(|error| shown(&error)),
+                )),
+            },
+        ));
+
+        for (scan, answer) in &answers {
+            match answer {
+                Ok(answer) => println!("scan over a journal with a record: {scan}: {answer}"),
+                Err(error) => {
+                    println!("scan over a journal with a record: {scan}: FAILED: {error}");
+                }
+            }
+        }
+        let expected = [
+            ("poll", "events at cursors [1, 3]"),
+            ("replay_all", "events at cursors [1, 3]"),
+            (
+                "replay_journal",
+                "events at cursors [1, 3], records at cursors [2]",
+            ),
+            (
+                "stored events page (the journal's mob from its first row, an event)",
+                "mob Some(\"journal-with-a-host-record\"), events at cursors [1, 3], latest cursor 3",
+            ),
+            (
+                "stored events page (the journal's mob from its first row, a record)",
+                "mob Some(\"journal-with-a-host-record\"), events at cursors [], latest cursor 1",
+            ),
+            ("member binding journal", "events at cursors [1, 3]"),
+            ("identity structural log", "valid, events at cursors [1, 3]"),
+            (
+                "terminal event if absent",
+                "appended at cursor 4, then found present",
+            ),
+            (
+                "step failed event if absent",
+                "appended at cursor 5, then found present",
+            ),
+            (
+                "fork job terminal if absent",
+                "appended at cursor 6, then found present",
+            ),
+            (
+                "prune",
+                "removed 2 events; left events at cursors [4, 5, 6], records at cursors [2]",
+            ),
+        ];
+        assert_eq!(
+            answers
+                .iter()
+                .map(|(scan, answer)| (*scan, answer.clone()))
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|(scan, answer)| (*scan, Ok((*answer).to_string())))
+                .collect::<Vec<_>>(),
+            "every scan reads the journal and answers its events"
+        );
+    }
+
     fn cursors_of(events: &[MobEvent]) -> Vec<u64> {
         events.iter().map(|event| event.cursor).collect()
     }
@@ -15105,6 +16538,7 @@ mod tests {
                         definition: Box::new(definition.clone()),
                     },
                 },
+                None,
                 meerkat_core::service::MobIncarnationId::mint(),
                 &creator,
             )
@@ -16482,6 +17916,34 @@ mod tests {
         ticks
     }
 
+    /// Open the store at `path` with a watch that nothing of the open wakes:
+    /// the store's files exist before its observer starts, and the open
+    /// commits and checkpoints nothing while that observer watches.
+    ///
+    /// A plain first open is not quiet. `SqliteMobStores::open` starts the
+    /// watch while its own connection is still open; when that connection is
+    /// the last to close, its close checkpoints the WAL into the database
+    /// file, and a checkpoint is a change the watch reports. That tick can
+    /// be pending or in flight when a row arms its count.
+    fn open_quiet_store(path: &Path) -> SqliteMobStores {
+        // A store that exists before its observer below starts.
+        drop(SqliteMobStores::open(path).unwrap());
+        let _drained = SqliteMobStores::drain_observers(path).expect("no owner remains");
+        // Held across the reopen: the reopen is neither the first nor the
+        // last connection, so it creates and removes nothing.
+        let held = open_existing_read_connection(path).unwrap();
+        let stores = SqliteMobStores::open(path).unwrap();
+        wait_for_watch_registrations(path);
+        let wal = path.with_file_name("mob.db-wal");
+        assert_eq!(
+            std::fs::metadata(&wal).map(|wal| wal.len()).unwrap_or(0),
+            0,
+            "the reopen committed nothing"
+        );
+        drop(held);
+        stores
+    }
+
     /// A quiet observer's own catch-up wakes nothing. A catch-up opens the
     /// database read-only; as its first connection it creates the WAL and
     /// the WAL index and writes the index, and none of that is a change, so
@@ -16491,21 +17953,7 @@ mod tests {
     #[test]
     fn a_quiet_observers_own_catch_up_wakes_nothing() {
         let (_dir, path) = temp_db_path();
-        // A store that exists before its observer below starts.
-        drop(SqliteMobStores::open(&path).unwrap());
-        let _drained = SqliteMobStores::drain_observers(&path).expect("no owner remains");
-        // Held across the reopen: the reopen is neither the first nor the
-        // last connection, so it creates and removes nothing.
-        let held = open_existing_read_connection(&path).unwrap();
-        let stores = SqliteMobStores::open(&path).unwrap();
-        wait_for_watch_registrations(&path);
-        let wal = path.with_file_name("mob.db-wal");
-        assert_eq!(
-            std::fs::metadata(&wal).map(|wal| wal.len()).unwrap_or(0),
-            0,
-            "the reopen committed nothing"
-        );
-        drop(held);
+        let stores = open_quiet_store(&path);
         let catch_up = Arc::clone(&stores.event_bus.catch_up);
         let ticks = count_watch_ticks(&catch_up);
 
@@ -16527,18 +17975,7 @@ mod tests {
     #[test]
     fn a_safety_sweep_on_a_quiet_store_is_not_a_wake() {
         let (_dir, path) = temp_db_path();
-        drop(SqliteMobStores::open(&path).unwrap());
-        let _drained = SqliteMobStores::drain_observers(&path).expect("no owner remains");
-        let held = open_existing_read_connection(&path).unwrap();
-        let stores = SqliteMobStores::open(&path).unwrap();
-        wait_for_watch_registrations(&path);
-        let wal = path.with_file_name("mob.db-wal");
-        assert_eq!(
-            std::fs::metadata(&wal).map(|wal| wal.len()).unwrap_or(0),
-            0,
-            "the reopen committed nothing"
-        );
-        drop(held);
+        let stores = open_quiet_store(&path);
         let catch_up = Arc::clone(&stores.event_bus.catch_up);
         // With a subscriber the sweep reads the store instead of returning
         // at once, so its catch-up tells that the sweep ran.
@@ -16570,17 +18007,24 @@ mod tests {
         drop(stores);
     }
 
-    /// The positive control of the two quiet rows above: a commit by
-    /// another writer is a tick a change woke, and it reaches the
-    /// subscriber. Without it those rows could pass blind: with a hook that
-    /// names every tick a sweep, or with a watch whose notifications never
-    /// registered (the commit would then arrive with the next sweep, and no
-    /// change tick would be counted).
+    /// The positive control of the two quiet rows above, on their own quiet
+    /// store: a commit by another writer reaches the subscriber, and it wakes
+    /// a tick counted as woken by a change. Without it those rows could pass
+    /// blind: with a hook that names every tick a sweep, or with a watch
+    /// whose notifications never registered (the commit would then arrive
+    /// with the next sweep, and no change tick would be counted).
+    ///
+    /// The two facts are waited for separately. The catch-up that delivers
+    /// the commit need not belong to the tick the commit woke: a tick already
+    /// in flight (a safety sweep, on this quiet store) reads the commit too,
+    /// and then the delivery precedes the count of the commit's own tick.
     #[test]
     fn a_commit_by_another_writer_is_a_counted_tick() {
         let (_dir, path) = temp_db_path();
-        let stores = SqliteMobStores::open(&path).unwrap();
-        wait_for_watch_registrations(&path);
+        // Quiet, so no tick the store's own open woke is pending or in
+        // flight when the count is armed, and none is counted in the commit's
+        // place.
+        let stores = open_quiet_store(&path);
         let catch_up = Arc::clone(&stores.event_bus.catch_up);
         let mut rx = stores.event_store().subscribe().unwrap();
         let ticks = count_watch_ticks(&catch_up);
@@ -16602,10 +18046,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         };
         assert_eq!(observed.cursor, 1);
-        assert!(
-            ticks.changed.load(Ordering::SeqCst) >= 1,
-            "the other writer's commit reached the subscriber, but no tick was counted as woken by a change"
-        );
+        // A notification that arrives while a tick runs stays queued for the
+        // next one, so the commit's own tick starts, and is counted, within
+        // the hang guard.
+        let deadline = std::time::Instant::now() + OBSERVER_HANG_GUARD;
+        while ticks.changed.load(Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the other writer's commit reached the subscriber, but no tick was counted as woken by a change"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
         drop(stores);
     }
 
@@ -17420,6 +18871,130 @@ mod tests {
         assert_eq!(stored.status, MobRunStatus::Running);
         assert!(stored.completed_at.is_none());
         assert_eq!(stored.flow_authority_inputs.len(), authority_input_count);
+    }
+
+    /// A clean run of `mob_id`, as the store's own writer takes it.
+    fn clean_run_of(mob_id: &MobId) -> MobRun {
+        MobRun::authority_backed_for_steps(
+            RunId::new(),
+            mob_id.clone(),
+            FlowId::from("flow-a"),
+            [crate::ids::StepId::from("step-1")],
+            MobRunStatus::Running,
+            serde_json::json!({"a": 1}),
+        )
+        .expect("authority-backed run")
+    }
+
+    /// Put `document` into the run table under `run_id`, past the store's own
+    /// writer: the way a record this build cannot read gets there.
+    fn plant_run_record(path: &std::path::Path, run_id: &RunId, document: &[u8]) {
+        Connection::open(path)
+            .unwrap()
+            .execute(
+                "INSERT INTO mob_runs (run_id, run_json) VALUES (?1, ?2)",
+                params![run_id.to_string(), document],
+            )
+            .unwrap();
+    }
+
+    /// The stored form of a run of `mob_id` whose status this build does not
+    /// know. The document is whole and says which mob the run belongs to; the
+    /// record as a whole cannot be read.
+    fn run_record_with_unknown_status(mob_id: &MobId) -> (RunId, Vec<u8>) {
+        let run = clean_run_of(mob_id);
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&encode_json(&run).unwrap()).unwrap();
+        document["status"] = serde_json::json!("a-status-this-build-does-not-know");
+        (run.run_id, serde_json::to_vec(&document).unwrap())
+    }
+
+    /// One run table holds the runs of two mobs, and one record of the first
+    /// mob cannot be read. The second mob's list answers its own run. The
+    /// first mob's list fails, as it did, and names the record.
+    #[tokio::test]
+    async fn a_run_record_that_cannot_be_read_fails_only_its_own_mobs_list() {
+        let (_dir, path) = temp_db_path();
+        let store = SqliteMobStores::open(&path).unwrap().run_store();
+        let orchard = MobId::from("orchard");
+        let harbor = MobId::from("harbor");
+
+        store.create_run(clean_run_of(&orchard)).await.unwrap();
+        let harbor_run = clean_run_of(&harbor);
+        let harbor_run_id = harbor_run.run_id.clone();
+        store.create_run(harbor_run).await.unwrap();
+        let (unreadable, document) = run_record_with_unknown_status(&orchard);
+        plant_run_record(&path, &unreadable, &document);
+
+        for flow in [None, Some(FlowId::from("flow-a"))] {
+            let listed = store
+                .list_runs(&harbor, flow.as_ref())
+                .await
+                .expect("a mob's list reads its own run records and no other mob's");
+            assert_eq!(
+                listed.iter().map(|run| &run.run_id).collect::<Vec<_>>(),
+                vec![&harbor_run_id],
+                "the other mob's list answers its one run"
+            );
+        }
+
+        // Every list of the mob the record belongs to fails, whichever flow
+        // it asks for: the record may be a run of that flow.
+        for flow in [
+            None,
+            Some(FlowId::from("flow-a")),
+            Some(FlowId::from("flow-b")),
+        ] {
+            let error = store
+                .list_runs(&orchard, flow.as_ref())
+                .await
+                .expect_err("a mob's list fails on a run record of its own that cannot be read");
+            assert!(
+                matches!(error, MobStoreError::Serialization(_)),
+                "{error:?}"
+            );
+            let text = error.to_string();
+            assert!(
+                text.contains(&unreadable.to_string()) && text.contains("orchard"),
+                "the failure names the run record and its mob: {text}"
+            );
+        }
+    }
+
+    /// A run record that does not say which mob it belongs to may be a run of
+    /// the mob that asks, so no list leaves it out: every list fails, as it
+    /// did, and names the record.
+    #[tokio::test]
+    async fn a_run_record_whose_mob_cannot_be_read_fails_every_list_and_is_named() {
+        let orchard = MobId::from("orchard");
+        let harbor = MobId::from("harbor");
+        let whole = encode_json(&clean_run_of(&orchard)).unwrap();
+        let cut_off = whole[..whole.len() / 2].to_vec();
+        let without_a_mob = serde_json::to_vec(&serde_json::json!({"flow_id": "flow-a"})).unwrap();
+
+        for (case, document) in [("cut off", cut_off), ("without a mob", without_a_mob)] {
+            let (_dir, path) = temp_db_path();
+            let store = SqliteMobStores::open(&path).unwrap().run_store();
+            store.create_run(clean_run_of(&orchard)).await.unwrap();
+            store.create_run(clean_run_of(&harbor)).await.unwrap();
+            let unattributed = RunId::new();
+            plant_run_record(&path, &unattributed, &document);
+
+            for mob in [&orchard, &harbor] {
+                let error = store
+                    .list_runs(mob, None)
+                    .await
+                    .expect_err("no list leaves out a run record that names no mob");
+                assert!(
+                    matches!(error, MobStoreError::Serialization(_)),
+                    "{case}: {error:?}"
+                );
+                assert!(
+                    error.to_string().contains(&unattributed.to_string()),
+                    "{case}: the failure names the run record: {error}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -18642,6 +20217,424 @@ mod tests {
         temporary_council_contract::convener_survives_insert_load_and_commit(&store).await;
     }
 
+    /// A council store operation whose blocking work reaches the store's
+    /// door after the store's directory was removed answers an error and
+    /// creates nothing: no directory, no database. Nothing waits for that
+    /// work once its caller was cancelled (a sweep a host's stand-down
+    /// aborts), so it can reach the door after the host removed the
+    /// directory. Through a creating door it made the directory again, with
+    /// an empty council store in it.
+    #[tokio::test]
+    async fn a_council_store_operation_after_the_stores_removal_creates_nothing() {
+        for operation in ["insert_new", "load", "commit", "list_all"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state_dir = dir.path().join("state");
+            let path = state_dir.join("council.sqlite3");
+            let store = SqliteTemporaryCouncilStore::open(&path).expect("open council store");
+            let record = temporary_council_contract::record("after-removal");
+            // Dropping the hold releases the door on every way out of this
+            // row: the runtime's shutdown waits for blocking work.
+            let mut held = store_open_hold::arm(&path);
+            let work = tokio::spawn(async move {
+                match operation {
+                    "insert_new" => store.insert_new(&record).await.map(|_| ()),
+                    "load" => store.load(&record.council_id).await.map(|_| ()),
+                    "commit" => store.commit(&record).await.map(|_| ()),
+                    _ => store.list_all().await.map(|_| ()),
+                }
+            });
+            assert!(
+                tokio::time::timeout(OBSERVER_HANG_GUARD, held.reached())
+                    .await
+                    .expect("the operation reaches its door within the hang guard"),
+                "{operation}: held before its open"
+            );
+            std::fs::remove_dir_all(&state_dir).expect("remove the store's directory");
+            held.release();
+            let answer = tokio::time::timeout(OBSERVER_HANG_GUARD, work)
+                .await
+                .expect("the released operation returns within the hang guard")
+                .expect("the operation's task ends");
+            assert_eq!(
+                (answer.is_err(), state_dir.exists()),
+                (true, false),
+                "{operation} after the removal answered {answer:?}"
+            );
+        }
+    }
+
+    /// The same with the store's files removed and its directory left
+    /// standing: the operation answers an error and the directory stays
+    /// empty. A door's operation guard plants the fence lock file beside
+    /// the database; the door that never creates must not leave that file
+    /// for a database that is gone.
+    #[tokio::test]
+    async fn a_council_store_operation_after_the_files_removal_leaves_the_directory_empty() {
+        for operation in ["insert_new", "load", "commit", "list_all"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state_dir = dir.path().join("state");
+            let path = state_dir.join("council.sqlite3");
+            let store = SqliteTemporaryCouncilStore::open(&path).expect("open council store");
+            let record = temporary_council_contract::record("after-removal");
+            // Dropping the hold releases the door on every way out of this
+            // row: the runtime's shutdown waits for blocking work.
+            let mut held = store_open_hold::arm(&path);
+            let work = tokio::spawn(async move {
+                match operation {
+                    "insert_new" => store.insert_new(&record).await.map(|_| ()),
+                    "load" => store.load(&record.council_id).await.map(|_| ()),
+                    "commit" => store.commit(&record).await.map(|_| ()),
+                    _ => store.list_all().await.map(|_| ()),
+                }
+            });
+            assert!(
+                tokio::time::timeout(OBSERVER_HANG_GUARD, held.reached())
+                    .await
+                    .expect("the operation reaches its door within the hang guard"),
+                "{operation}: held before its open"
+            );
+            std::fs::remove_dir_all(&state_dir).expect("remove the store's files");
+            std::fs::create_dir(&state_dir).expect("the directory stands again, empty");
+            held.release();
+            let answer = tokio::time::timeout(OBSERVER_HANG_GUARD, work)
+                .await
+                .expect("the released operation returns within the hang guard")
+                .expect("the operation's task ends");
+            let left: Vec<_> = std::fs::read_dir(&state_dir)
+                .expect("read the directory")
+                .flatten()
+                .map(|entry| entry.file_name())
+                .collect();
+            assert_eq!(
+                (answer.is_err(), left.is_empty()),
+                (true, true),
+                "{operation} after the removal answered {answer:?} and left {left:?}"
+            );
+        }
+    }
+
+    /// A forked-participant store operation whose blocking work reaches the
+    /// store's door after the store's directory was removed answers an
+    /// error and creates nothing, as the council store's operations do: the
+    /// two stores can stand on one file, and a host's stand-down aborts the
+    /// sweeper that lists this one.
+    #[tokio::test]
+    async fn a_forked_participant_store_operation_after_the_stores_removal_creates_nothing() {
+        for operation in [
+            "insert_reserved",
+            "load_by_capability_id",
+            "load_by_request_id",
+            "load_by_fork_session_id",
+            "load_exact",
+            "commit",
+            "list_all",
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state_dir = dir.path().join("state");
+            let path = state_dir.join("custody.sqlite3");
+            let store = SqliteForkedParticipantStore::open(&path).expect("open capability store");
+            let record = forked_participant_contract::record("after-removal");
+            let reference = forked_participant_contract::activated(&record)
+                .sidecar
+                .capability_ref
+                .expect("an activated record carries its reference");
+            // Dropping the hold releases the door on every way out of this
+            // row: the runtime's shutdown waits for blocking work.
+            let mut held = store_open_hold::arm(&path);
+            let work = tokio::spawn(async move {
+                match operation {
+                    "insert_reserved" => store.insert_reserved(&record).await.map(|_| ()),
+                    "load_by_capability_id" => store
+                        .load_by_capability_id(&record.capability_id)
+                        .await
+                        .map(|_| ()),
+                    "load_by_request_id" => store
+                        .load_by_request_id(&record.request_id)
+                        .await
+                        .map(|_| ()),
+                    "load_by_fork_session_id" => store
+                        .load_by_fork_session_id(&record.planned_child_session_id)
+                        .await
+                        .map(|_| ()),
+                    "load_exact" => store.load_exact(&reference).await.map(|_| ()),
+                    "commit" => store.commit(&record).await.map(|_| ()),
+                    _ => store.list_all().await.map(|_| ()),
+                }
+            });
+            assert!(
+                tokio::time::timeout(OBSERVER_HANG_GUARD, held.reached())
+                    .await
+                    .expect("the operation reaches its door within the hang guard"),
+                "{operation}: held before its open"
+            );
+            std::fs::remove_dir_all(&state_dir).expect("remove the store's directory");
+            held.release();
+            let answer = tokio::time::timeout(OBSERVER_HANG_GUARD, work)
+                .await
+                .expect("the released operation returns within the hang guard")
+                .expect("the operation's task ends");
+            assert_eq!(
+                (answer.is_err(), state_dir.exists()),
+                (true, false),
+                "{operation} after the removal answered {answer:?}"
+            );
+        }
+    }
+
+    /// Blocking store work a task started is counted by the task's owner
+    /// from the moment it is handed to the blocking pool until it has
+    /// returned, also when the task that awaited it was aborted meanwhile:
+    /// the owner settles only once the work is done.
+    #[tokio::test]
+    async fn store_work_of_an_aborted_task_is_counted_by_its_owner_until_it_returns() {
+        let (_dir, path) = temp_db_path();
+        let _stores = SqliteMobStores::open(&path).expect("open");
+        let store = SqliteTemporaryCouncilStore::open(&path).expect("open council store");
+        let owner = StoreWorkOwner::new();
+        // Dropping the hold releases the door on every way out of this row:
+        // the runtime's shutdown waits for blocking work.
+        let mut held = hold_next_store_open_for_test(&path);
+        let task = tokio::spawn(with_store_work_owner(owner.clone(), async move {
+            store.list_all().await.map(|records| records.len())
+        }));
+        assert!(
+            tokio::time::timeout(OBSERVER_HANG_GUARD, held.reached())
+                .await
+                .expect("the operation reaches its door within the hang guard"),
+            "held before its open"
+        );
+        assert_eq!(owner.in_flight(), 1, "counted while the task waits for it");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            (
+                owner.in_flight(),
+                tokio::time::timeout(Duration::from_millis(50), owner.settled())
+                    .await
+                    .is_ok()
+            ),
+            (1, false),
+            "still counted after its task was aborted"
+        );
+        held.release();
+        tokio::time::timeout(OBSERVER_HANG_GUARD, owner.settled())
+            .await
+            .expect("the released work returns within the hang guard");
+        assert_eq!(owner.in_flight(), 0);
+    }
+
+    /// A claim of the store's maintenance fence that a task was waiting
+    /// for when it was aborted is counted by the task's owner until its
+    /// blocking wait has returned: both claims start that wait through the
+    /// store's runner. Another holder keeps the fence meanwhile, by a lock
+    /// on the fence's lock file through a descriptor of its own, as another
+    /// process's fence is to this one. Once the owner is settled the fence
+    /// is free: the hold the claim's work answered was released before the
+    /// count fell.
+    #[tokio::test]
+    async fn a_fence_claim_of_an_aborted_task_is_counted_by_its_owner_until_it_returns() {
+        use private::MobEventStoreSealed as _;
+        for claim in ["definition update", "verified resume"] {
+            let (_dir, path) = temp_db_path();
+            let events = SqliteMobStores::open(&path).expect("open").event_store();
+            let foreign = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(meerkat_sqlite::fence_lock_path(&path))
+                .expect("the fence's lock file");
+            foreign.try_lock().expect("another holder takes the fence");
+            let owner = StoreWorkOwner::new();
+            let task = tokio::spawn(with_store_work_owner(owner.clone(), async move {
+                match claim {
+                    "definition update" => {
+                        events.acquire_definition_update_claim().await.map(|_| ())
+                    }
+                    _ => events.acquire_definition_resume_claim().await.map(|_| ()),
+                }
+            }));
+            let counted_by = std::time::Instant::now() + OBSERVER_HANG_GUARD;
+            while owner.in_flight() == 0 {
+                assert!(
+                    std::time::Instant::now() < counted_by,
+                    "{claim}: the claim's wait is counted by the task's owner"
+                );
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            assert_eq!(
+                (
+                    owner.in_flight(),
+                    tokio::time::timeout(Duration::from_millis(50), owner.settled())
+                        .await
+                        .is_ok()
+                ),
+                (1, false),
+                "{claim}: still counted after its task was aborted"
+            );
+            drop(foreign);
+            tokio::time::timeout(OBSERVER_HANG_GUARD, owner.settled())
+                .await
+                .expect("the claim's wait returns once the fence is free");
+            assert_eq!(owner.in_flight(), 0, "{claim}");
+            let free =
+                meerkat_sqlite::ExclusiveFence::try_acquire(&path).expect("the fence's lock files");
+            assert!(
+                free.is_some(),
+                "{claim}: the fence is free once the owner is settled"
+            );
+        }
+    }
+
+    /// A hold that store work answers (a fence, an operation guard) is
+    /// released before the work's owner stops counting it, where the task
+    /// that awaited the work was aborted: the runtime drops the answer on
+    /// the blocking thread, and the count sits behind the hold in it. The
+    /// hold here says when its drop begins and waits there for the test.
+    #[tokio::test]
+    async fn a_hold_answered_to_an_aborted_task_is_released_before_its_owner_stops_counting() {
+        struct Hold {
+            dropping: std::sync::mpsc::Sender<()>,
+            released: std::sync::mpsc::Receiver<()>,
+        }
+        impl Drop for Hold {
+            fn drop(&mut self) {
+                let _ = self.dropping.send(());
+                let _ = self.released.recv_timeout(OBSERVER_HANG_GUARD);
+            }
+        }
+        let owner = StoreWorkOwner::new();
+        let (started, has_started) = std::sync::mpsc::channel::<()>();
+        let (answer, may_answer) = std::sync::mpsc::channel::<()>();
+        let (dropping, is_dropping) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let task = tokio::spawn(with_store_work_owner(owner.clone(), async move {
+            spawn_store_hold(move || {
+                let _ = started.send(());
+                let _ = may_answer.recv_timeout(OBSERVER_HANG_GUARD);
+                Hold { dropping, released }
+            })
+            .await
+            .map(|_| ())
+        }));
+        tokio::task::spawn_blocking(move || has_started.recv_timeout(OBSERVER_HANG_GUARD))
+            .await
+            .expect("the wait for the work's start returns")
+            .expect("the work started");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        answer.send(()).expect("the work is still there");
+        tokio::task::spawn_blocking(move || is_dropping.recv_timeout(OBSERVER_HANG_GUARD))
+            .await
+            .expect("the wait for the hold's drop returns")
+            .expect("the runtime drops the hold nobody awaits");
+        assert_eq!(
+            (
+                owner.in_flight(),
+                tokio::time::timeout(Duration::from_millis(50), owner.settled())
+                    .await
+                    .is_ok()
+            ),
+            (1, false),
+            "still counted while the hold is not released"
+        );
+        release.send(()).expect("the hold is still being dropped");
+        tokio::time::timeout(OBSERVER_HANG_GUARD, owner.settled())
+            .await
+            .expect("the count falls once the hold is released");
+        assert_eq!(owner.in_flight(), 0);
+    }
+
+    /// A caller that is still there takes the hold, and the count falls
+    /// with the taking: the hold is the caller's from there on.
+    #[tokio::test]
+    async fn a_hold_taken_by_its_caller_is_counted_no_more() {
+        let owner = StoreWorkOwner::new();
+        let hold = with_store_work_owner(owner.clone(), async {
+            spawn_store_hold(|| String::from("hold"))
+                .await
+                .map(HeldAnswer::take)
+        })
+        .await
+        .expect("the work returns");
+        assert_eq!((hold.as_str(), owner.in_flight()), ("hold", 0));
+    }
+
+    /// Store work that panics on its blocking thread answers its caller as
+    /// it did before there were owners, by the failed join (a store
+    /// operation's typed internal error, an error for file work), and its
+    /// owner counts it no more: nothing waits for work that is gone.
+    #[tokio::test]
+    async fn store_work_that_panics_answers_as_a_failed_join_and_is_counted_no_more() {
+        let owner = StoreWorkOwner::new();
+        let operation = with_store_work_owner(
+            owner.clone(),
+            run_sqlite_task(None, || -> Result<(), MobStoreError> {
+                std::panic::panic_any("the store operation panicked")
+            }),
+        )
+        .await;
+        assert!(
+            matches!(&operation, Err(MobStoreError::Internal(detail)) if detail.contains("sqlite task join failed")),
+            "a store operation whose work panicked answers the failed join: {operation:?}"
+        );
+        let file_work = with_store_work_owner(
+            owner.clone(),
+            run_store_file_work(|| -> std::io::Result<()> {
+                std::panic::panic_any("the file work panicked")
+            }),
+        )
+        .await;
+        assert!(
+            file_work.is_err(),
+            "file work that panicked answers an error: {file_work:?}"
+        );
+        tokio::time::timeout(OBSERVER_HANG_GUARD, owner.settled())
+            .await
+            .expect("no work is counted after the panics");
+        assert_eq!(owner.in_flight(), 0);
+    }
+
+    /// File work run through the store's runner is counted like a store
+    /// operation's work, and work started under no owner is counted by
+    /// nobody.
+    #[tokio::test]
+    async fn file_work_through_the_stores_runner_is_counted_by_the_tasks_owner() {
+        let owner = StoreWorkOwner::new();
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, parked) = mpsc::channel::<()>();
+        let task = tokio::spawn(with_store_work_owner(
+            owner.clone(),
+            run_store_file_work(move || {
+                let _ = entered_tx.send(());
+                let _ = parked.recv();
+                Ok(())
+            }),
+        ));
+        tokio::task::spawn_blocking(move || entered.recv_timeout(OBSERVER_HANG_GUARD))
+            .await
+            .expect("the wait for the file work")
+            .expect("the file work starts within the hang guard");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            owner.in_flight(),
+            1,
+            "still counted after its task was aborted"
+        );
+        release.send(()).expect("the parked work is still there");
+        tokio::time::timeout(OBSERVER_HANG_GUARD, owner.settled())
+            .await
+            .expect("the released work returns within the hang guard");
+
+        run_store_file_work(|| Ok(()))
+            .await
+            .expect("file work under no owner");
+        assert_eq!(owner.in_flight(), 0, "work under no owner is not counted");
+    }
+
     /// The council row is plain JSON with no digest over it: a row as an
     /// earlier release wrote it (no `convener` key, no
     /// `temporary_mob_custody` key) loads as a council with no convener that
@@ -19755,8 +21748,8 @@ mod identity_fence_contention_tests {
     /// commit's fsync). Prints numbers, asserts nothing about them:
     ///
     /// ```text
-    /// ./scripts/repo-cargo test -p meerkat-mob --lib -- --ignored --nocapture \
-    ///     bench_convergence_status_write
+    /// ./scripts/repo-cargo test $(node scripts/core-workspace-args.mjs --tests -p meerkat-mob) \
+    ///     --lib -- --ignored --nocapture bench_convergence_status_write
     /// ```
     #[tokio::test]
     #[ignore = "measurement: prints convergence-status write latencies"]
@@ -19791,5 +21784,601 @@ mod identity_fence_contention_tests {
             took[WRITES * 99 / 100],
             took[WRITES - 1]
         );
+    }
+}
+
+/// A store that cannot be read for a reason that passes by itself answers
+/// the typed [`MobStoreError::Unavailable`] at its own doors, and a failure
+/// that lasts answers as it always has once the store can be read.
+///
+/// The two causes are real: a second connection that holds the database
+/// (the engine then answers busy, after its own wait), and the maintenance
+/// fence held by another holder (a lock on the fence's own lock file by
+/// another descriptor, as another process's fence is). No row waits a fixed
+/// time: the holder is released by dropping it, and the door is asked again.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod passing_failure_tests {
+    use super::*;
+    use crate::MobQuarantineClass;
+    use crate::storage::MobStorage;
+
+    /// The wait the doors of these rows hand the engine: the engine's own
+    /// wait for a held database, a minute in a release, kept short.
+    ///
+    /// A row shortens the wait only around the answers it expects to be
+    /// Unavailable, where the holder is still there and the wait can only
+    /// run out. An answer a row expects to pass, or to be a lasting
+    /// failure, is asked with the product's own wait, which is then a
+    /// bound for failure only: a short wait there would turn a moment's
+    /// contention on a loaded host (this process's own operations draining,
+    /// a last connection's checkpoint) into the answer the row refuses.
+    const DOOR_WAIT: Duration = Duration::from_millis(50);
+
+    /// A mob store at a path of its own, opened and kept.
+    fn a_store() -> (tempfile::TempDir, PathBuf, SqliteMobStores) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mob.db");
+        let stores = SqliteMobStores::open(&path).expect("open a new mob store");
+        (dir, path, stores)
+    }
+
+    /// How long a holder waits to take its own lock: the store's change
+    /// watch may be reading for a moment. A bound for failure only.
+    const HOLDER_GUARD: Duration = Duration::from_secs(30);
+
+    /// A second connection that holds the whole database: its locking mode
+    /// is exclusive, so its first read takes the database's exclusive lock
+    /// and keeps it until the connection closes. No other connection reads
+    /// or writes the database meanwhile.
+    fn holds_the_database(path: &Path) -> Connection {
+        let holder = Connection::open(path).expect("a second connection");
+        holder
+            .busy_timeout(HOLDER_GUARD)
+            .expect("the holder's own wait");
+        holder
+            .pragma_update_and_check(None, "locking_mode", "EXCLUSIVE", |row| {
+                row.get::<_, String>(0)
+            })
+            .expect("exclusive locking mode");
+        let _events: i64 = holder
+            .query_row("SELECT COUNT(*) FROM mob_events", [], |row| row.get(0))
+            .expect("the holder's read takes the database's lock");
+        holder
+    }
+
+    /// A second connection that holds the database's write lock: readers
+    /// still read (the database is in WAL mode), writers wait.
+    fn holds_the_write_lock(path: &Path) -> Connection {
+        let holder = Connection::open(path).expect("a second connection");
+        holder
+            .busy_timeout(HOLDER_GUARD)
+            .expect("the holder's own wait");
+        holder
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("the holder takes the write lock");
+        holder
+    }
+
+    /// Another holder of the store's maintenance fence: an exclusive lock
+    /// on the fence's lock file through a descriptor of its own, which is
+    /// what another process's fence is to this one. (This process's own
+    /// fence admits its own operations.)
+    fn another_holder_fences(path: &Path) -> std::fs::File {
+        let foreign = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(meerkat_sqlite::fence_lock_path(path))
+            .expect("the fence's lock file");
+        foreign.try_lock().expect("another holder takes the fence");
+        foreign
+    }
+
+    /// The store's typed answer inside a mob error, if it is one.
+    fn store_answer(error: &crate::MobError) -> Option<&MobStoreError> {
+        match error {
+            crate::MobError::StorageError(source) => source.downcast_ref::<MobStoreError>(),
+            _ => None,
+        }
+    }
+
+    fn is_unavailable(error: &MobStoreError) -> bool {
+        matches!(error, MobStoreError::Unavailable(_))
+    }
+
+    /// The open of the store's bundle, as a load makes it, with how the
+    /// load classes its failure.
+    fn open_as_a_load(path: &Path) -> Result<(), (bool, MobQuarantineClass)> {
+        match MobStorage::persistent(path) {
+            Ok(storage) => {
+                drop(storage);
+                Ok(())
+            }
+            Err(error) => Err((
+                store_answer(&error).is_some_and(is_unavailable),
+                error.restore_quarantine_class(),
+            )),
+        }
+    }
+
+    /// The busy wait a door of the store handed the engine, read from the
+    /// connection it opened.
+    fn engine_wait(conn: &Connection) -> Duration {
+        Duration::from_millis(
+            conn.pragma_query_value(None, "busy_timeout", |row| row.get::<_, u64>(0))
+                .expect("the connection's busy wait"),
+        )
+    }
+
+    /// The busy wait of the door of an operation that may write, opened on
+    /// the calling thread.
+    fn write_door_wait(path: &Path) -> Duration {
+        engine_wait(&open_connection(path).expect("the door of an operation that may write"))
+    }
+
+    /// The busy wait of the read-only door, opened on the calling thread.
+    fn read_door_wait(path: &Path) -> Duration {
+        engine_wait(&open_existing_read_connection(path).expect("the read-only door"))
+    }
+
+    /// The busy wait of a door opened by store work on a blocking thread,
+    /// as every operation of the stores opens its door.
+    async fn store_work_door_wait(path: PathBuf) -> Duration {
+        run_sqlite_task(None, move || Ok(write_door_wait(&path)))
+            .await
+            .expect("the store's blocking work")
+    }
+
+    /// The busy wait a caller chose for its store work
+    /// ([`with_busy_wait`]) is what the store's doors hand the engine for
+    /// that work: a door opened on the caller's own task, the read-only
+    /// door, and a door opened by the store's blocking work for it. A door
+    /// opened for another task at the same time, and every door once the
+    /// caller's work has returned, hands the engine the profile's own wait:
+    /// nothing changes for any other caller, and nothing stays behind on a
+    /// thread the work ran on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_callers_busy_wait_reaches_the_doors_of_its_own_store_work_and_no_other_door() {
+        const CHOSEN: Duration = Duration::from_millis(1234);
+        let profiles_own = meerkat_sqlite::SHARED_BUSY_TIMEOUT;
+        assert_ne!(CHOSEN, profiles_own);
+        let (_dir, path, _stores) = a_store();
+
+        assert_eq!(
+            (
+                write_door_wait(&path),
+                read_door_wait(&path),
+                store_work_door_wait(path.clone()).await
+            ),
+            (profiles_own, profiles_own, profiles_own),
+            "before any caller chose a wait"
+        );
+
+        let (own_task, read_only, blocking_work, another_task) = with_busy_wait(CHOSEN, async {
+            let own_task = write_door_wait(&path);
+            let read_only = read_door_wait(&path);
+            let blocking_work = store_work_door_wait(path.clone()).await;
+            // Another task's store work, while this caller's wait is in
+            // force: it is that task's, and waits as the profile says.
+            let another_task = tokio::spawn({
+                let path = path.clone();
+                async move {
+                    (
+                        write_door_wait(&path),
+                        read_door_wait(&path),
+                        store_work_door_wait(path).await,
+                    )
+                }
+            })
+            .await
+            .expect("the other task");
+            (own_task, read_only, blocking_work, another_task)
+        })
+        .await;
+        assert_eq!(
+            (own_task, read_only, blocking_work),
+            (CHOSEN, CHOSEN, CHOSEN),
+            "the doors of the caller's own store work wait as the caller chose"
+        );
+        assert_eq!(
+            another_task,
+            (profiles_own, profiles_own, profiles_own),
+            "the doors of another task's store work, opened meanwhile, wait as the profile says"
+        );
+
+        assert_eq!(
+            (
+                write_door_wait(&path),
+                read_door_wait(&path),
+                store_work_door_wait(path.clone()).await
+            ),
+            (profiles_own, profiles_own, profiles_own),
+            "once the caller's work has returned"
+        );
+    }
+
+    /// A database another connection holds answers the typed Unavailable at
+    /// each of the store's doors and in the reads through them, the store's
+    /// own async reads included, and the load classes it as a store that
+    /// could not serve; once the holder lets go the same doors read.
+    #[tokio::test]
+    async fn a_store_whose_database_another_connection_holds_answers_unavailable_until_it_lets_go()
+    {
+        let (_dir, path, stores) = a_store();
+        let instance = stores.identity_store_instance_id.clone();
+        let mob_id = MobId::from("held");
+        let wait = door_busy_wait::shorten(&path, DOOR_WAIT);
+        let holder = holds_the_database(&path);
+
+        assert_eq!(
+            open_as_a_load(&path),
+            Err((true, MobQuarantineClass::StoreUnavailable)),
+            "the store's open, as a load makes it"
+        );
+        let opened = open_connection(&path).map(drop);
+        assert!(
+            opened.as_ref().is_err_and(is_unavailable),
+            "the door of an operation that may write: {opened:?}"
+        );
+        let latest = stores.event_store().latest_cursor().await;
+        assert!(
+            latest.as_ref().is_err_and(is_unavailable),
+            "the event log's latest cursor: {latest:?}"
+        );
+        let replayed = stores
+            .event_store()
+            .replay_all()
+            .await
+            .map(|events| events.len());
+        assert!(
+            replayed.as_ref().is_err_and(is_unavailable),
+            "a replay of the event log: {replayed:?}"
+        );
+        let polled = poll_events_sync(&path, 0, 10).map(|events| events.len());
+        assert!(
+            polled.as_ref().is_err_and(is_unavailable),
+            "a poll of the event log: {polled:?}"
+        );
+        let runs = stores
+            .run_store()
+            .list_runs(&mob_id, None)
+            .await
+            .map(|runs| runs.len());
+        assert!(
+            runs.as_ref().is_err_and(is_unavailable),
+            "a read through the read-only door beside the event log: {runs:?}"
+        );
+        let spec = stores
+            .spec_store()
+            .get_spec(&mob_id)
+            .await
+            .map(|spec| spec.is_some());
+        assert!(
+            spec.as_ref().is_err_and(is_unavailable),
+            "a guarded read: {spec:?}"
+        );
+        let identity_read = open_existing_identity_read_connection(&path, &instance).map(drop);
+        assert!(
+            identity_read.as_ref().is_err_and(is_unavailable),
+            "the identity store's door for a read: {identity_read:?}"
+        );
+        let identity_write = open_existing_identity_write_connection(&path, &instance).map(drop);
+        assert!(
+            identity_write.as_ref().is_err_and(is_unavailable),
+            "the identity store's door for a write: {identity_write:?}"
+        );
+        let with_no_mob = read_mob_store_file(&path, |_| Ok(()));
+        assert!(
+            matches!(
+                with_no_mob,
+                Err(MobStoreFileReadFault::Read(MobStoreError::Unavailable(_)))
+            ),
+            "the read of a store with no running mob"
+        );
+
+        // What follows is expected to pass: the product's own wait.
+        drop(wait);
+        drop(holder);
+        assert_eq!(open_as_a_load(&path), Ok(()), "the holder let go");
+        assert_eq!(
+            stores
+                .event_store()
+                .latest_cursor()
+                .await
+                .expect("the log reads"),
+            0
+        );
+        assert_eq!(
+            stores
+                .run_store()
+                .list_runs(&mob_id, None)
+                .await
+                .expect("the runs read")
+                .len(),
+            0
+        );
+        open_existing_identity_read_connection(&path, &instance)
+            .map(drop)
+            .expect("the identity store's read door opens");
+        assert!(read_mob_store_file(&path, |_| Ok(())).is_ok());
+    }
+
+    /// A database another connection holds for writing answers the typed
+    /// Unavailable at the store's open, which writes the store's instance
+    /// marker; the reads of the event log are not held by a writer and
+    /// still read.
+    #[test]
+    fn a_store_another_connection_writes_answers_unavailable_at_its_open_and_still_reads() {
+        let (_dir, path, stores) = a_store();
+        drop(stores);
+        let wait = door_busy_wait::shorten(&path, DOOR_WAIT);
+        let holder = holds_the_write_lock(&path);
+
+        assert_eq!(
+            open_as_a_load(&path),
+            Err((true, MobQuarantineClass::StoreUnavailable)),
+            "the store's open, as a load makes it"
+        );
+        // What follows is expected to pass: the product's own wait.
+        drop(wait);
+        assert_eq!(
+            latest_event_cursor_sync(&path).expect("a writer does not hold the readers"),
+            0
+        );
+
+        holder
+            .execute_batch("ROLLBACK")
+            .expect("the holder lets go");
+        drop(holder);
+        assert_eq!(open_as_a_load(&path), Ok(()), "the holder let go");
+    }
+
+    /// A store whose maintenance fence another holder has answers the typed
+    /// Unavailable at the door every guarded operation takes, a read
+    /// included, at the identity store's door for a write, and at the two
+    /// fence claims (of a verified resume, which a restore takes after the
+    /// store's open, and of a definition update) once their wait is over.
+    /// The load classes it as a store that could not serve; once the fence
+    /// is released the same operations pass. The reads through the
+    /// read-only door take no fence and are not refused.
+    #[tokio::test]
+    async fn a_store_another_holder_fences_answers_unavailable_until_the_fence_is_released() {
+        use crate::store::private::MobEventStoreSealed as _;
+
+        let (_dir, path, stores) = a_store();
+        let instance = stores.identity_store_instance_id.clone();
+        let mob_id = MobId::from("fenced");
+        // The claims wait for the fence; the rows' wait stands in for
+        // their thirty seconds while another holder has it.
+        let wait = door_busy_wait::shorten(&path, DOOR_WAIT);
+        let fence = another_holder_fences(&path);
+
+        assert_eq!(
+            open_as_a_load(&path),
+            Err((true, MobQuarantineClass::StoreUnavailable)),
+            "the store's open, as a load makes it"
+        );
+        let resume = stores
+            .event_store()
+            .acquire_definition_resume_claim()
+            .await
+            .map(drop);
+        assert!(
+            resume.as_ref().is_err_and(is_unavailable),
+            "the fence claim of a verified resume: {resume:?}"
+        );
+        let update = stores
+            .event_store()
+            .acquire_definition_update_claim()
+            .await
+            .map(drop);
+        assert!(
+            update.as_ref().is_err_and(is_unavailable),
+            "the fence claim of a definition update: {update:?}"
+        );
+        let read = stores.spec_store().get_spec(&mob_id).await;
+        assert!(
+            read.as_ref().is_err_and(is_unavailable),
+            "a guarded read of a store that was open before the fence: {read:?}"
+        );
+        let identity_write = open_existing_identity_write_connection(&path, &instance).map(drop);
+        assert!(
+            identity_write.as_ref().is_err_and(is_unavailable),
+            "the identity store's door for a write: {identity_write:?}"
+        );
+        // What follows is expected to pass: the product's own waits. The
+        // update's claim below drains this process's own operations and
+        // kept connections within its wait, so a short one would bound a
+        // success.
+        drop(wait);
+        assert_eq!(
+            stores
+                .event_store()
+                .latest_cursor()
+                .await
+                .expect("the event log's reads take no fence"),
+            0
+        );
+
+        fence.unlock().expect("the other holder releases the fence");
+        drop(fence);
+        assert_eq!(open_as_a_load(&path), Ok(()), "the fence is released");
+        stores
+            .event_store()
+            .acquire_definition_resume_claim()
+            .await
+            .map(drop)
+            .expect("the resume's claim is taken");
+        stores
+            .event_store()
+            .acquire_definition_update_claim()
+            .await
+            .map(drop)
+            .expect("the update's claim is taken");
+        assert_eq!(
+            stores
+                .spec_store()
+                .get_spec(&mob_id)
+                .await
+                .expect("the read passes"),
+            None
+        );
+    }
+
+    /// A file that is not a store does not answer Unavailable: the failure
+    /// lasts, and the load classes it as a store that needs repair.
+    #[test]
+    fn a_file_that_is_not_a_store_does_not_answer_unavailable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mob.db");
+        std::fs::write(&path, b"this is not a mob store").expect("a file that is no database");
+
+        assert_eq!(
+            open_as_a_load(&path),
+            Err((false, MobQuarantineClass::StoreUnreadable)),
+            "the store's open, as a load makes it"
+        );
+        let latest = latest_event_cursor_sync(&path);
+        assert!(
+            latest.as_ref().is_err_and(|error| !is_unavailable(error)),
+            "a read of the event log: {latest:?}"
+        );
+        assert!(
+            matches!(
+                read_mob_store_file(&path, |_| Ok(())),
+                Err(MobStoreFileReadFault::ForeignSchema { .. })
+            ),
+            "the read of a store with no running mob refuses a file that is no store"
+        );
+    }
+
+    /// A store of another schema (its ledger names a version this build
+    /// does not know) does not answer Unavailable, also while another
+    /// connection holds the write lock: the door reads the ledger before
+    /// it writes, a writer does not hold that read, and the failure lasts.
+    /// The load classes it as a store that needs repair.
+    #[test]
+    fn a_store_of_another_schema_does_not_answer_unavailable() {
+        let (_dir, path, stores) = a_store();
+        drop(stores);
+        {
+            let raw = Connection::open(&path).expect("a raw connection");
+            let moved = raw
+                .execute("UPDATE meerkat_schema SET version = version + 1000", [])
+                .expect("move the ledger past this build");
+            assert!(moved > 0, "the store has a schema ledger");
+        }
+
+        assert_eq!(
+            open_as_a_load(&path),
+            Err((false, MobQuarantineClass::StoreUnreadable)),
+            "the store's open, as a load makes it"
+        );
+        assert!(
+            matches!(
+                read_mob_store_file(&path, |_| Ok(())),
+                Err(MobStoreFileReadFault::ForeignSchema { .. })
+            ),
+            "the read of a store with no running mob refuses a store of another schema"
+        );
+
+        let writer = holds_the_write_lock(&path);
+        assert_eq!(
+            open_as_a_load(&path),
+            Err((false, MobQuarantineClass::StoreUnreadable)),
+            "with a writer elsewhere the ledger is still read, and still refused"
+        );
+        writer
+            .execute_batch("ROLLBACK")
+            .expect("the writer lets go");
+    }
+
+    /// What the door can tell depends on what it could read. It takes the
+    /// fence before it looks at the file, so a file that is no store
+    /// answers Unavailable while another holder has the fence, and its
+    /// lasting answer once the fence is released.
+    #[test]
+    fn a_file_that_is_no_store_answers_its_lasting_failure_only_once_the_fence_is_released() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mob.db");
+        std::fs::write(&path, b"this is not a mob store").expect("a file that is no database");
+        let fence = another_holder_fences(&path);
+
+        assert_eq!(
+            open_as_a_load(&path),
+            Err((true, MobQuarantineClass::StoreUnavailable)),
+            "while the fence is held the door has read nothing of the file"
+        );
+
+        fence.unlock().expect("the other holder releases the fence");
+        drop(fence);
+        assert_eq!(
+            open_as_a_load(&path),
+            Err((false, MobQuarantineClass::StoreUnreadable)),
+            "once it can be read the file answers what it is"
+        );
+    }
+
+    /// The answer rests on the engine's typed result code and the fence's
+    /// typed refusal, never on a failure's text: a failure whose text says
+    /// "database is locked" under another code is not Unavailable, and a
+    /// busy or locked code is, whatever its text. A WAL conversion that
+    /// stayed contended and a migration that could not run pass by
+    /// themselves exactly when the engine failure they carry does.
+    #[test]
+    fn the_typed_answer_reads_the_result_code_and_never_the_text() {
+        use meerkat_sqlite::SqliteStoreError;
+        let failure = |code: std::os::raw::c_int, text: &str| {
+            rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), Some(text.to_string()))
+        };
+        let path = PathBuf::from("/a/mob.db");
+        for (code, text, passes) in [
+            (rusqlite::ffi::SQLITE_BUSY, "an unrelated text", true),
+            (rusqlite::ffi::SQLITE_LOCKED, "an unrelated text", true),
+            (rusqlite::ffi::SQLITE_CORRUPT, "database is locked", false),
+            (rusqlite::ffi::SQLITE_NOTADB, "database is busy", false),
+            (rusqlite::ffi::SQLITE_IOERR, "database is locked", false),
+        ] {
+            assert_eq!(
+                is_unavailable(&engine_error(failure(code, text))),
+                passes,
+                "engine code {code} with the text {text:?}"
+            );
+            assert_eq!(
+                is_unavailable(&door_error(SqliteStoreError::Sqlite(failure(code, text)))),
+                passes,
+                "a door's failure with engine code {code} and the text {text:?}"
+            );
+            assert_eq!(
+                is_unavailable(&door_error(SqliteStoreError::WalConversionContended {
+                    path: path.clone(),
+                    waited_ms: 60_000,
+                    source: failure(code, text),
+                })),
+                passes,
+                "a contended WAL conversion with engine code {code} and the text {text:?}"
+            );
+            assert_eq!(
+                is_unavailable(&door_error(SqliteStoreError::MigrationFailed {
+                    domain: "mob".to_string(),
+                    version: 1,
+                    name: "a migration".to_string(),
+                    source: failure(code, text),
+                })),
+                passes,
+                "a failed migration with engine code {code} and the text {text:?}"
+            );
+        }
+        assert!(is_unavailable(&door_error(
+            SqliteStoreError::MaintenanceFenceHeld { path: path.clone() }
+        )));
+        assert!(!is_unavailable(&door_error(
+            SqliteStoreError::UnsupportedDatabaseFile {
+                path,
+                detail: "maintenance fence is held; database is locked".to_string(),
+            }
+        )));
     }
 }

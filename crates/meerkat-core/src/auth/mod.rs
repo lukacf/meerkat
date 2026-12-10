@@ -14,6 +14,7 @@ pub mod mcp_attachment_identity_key;
 pub mod mcp_service_secret;
 pub mod metadata;
 pub mod principal;
+pub mod shell_secret_slot;
 pub mod status;
 pub mod token_store;
 
@@ -22,7 +23,10 @@ pub use binding_use::{
     AuthBindingUseWitness, authorize_explicit_auth_binding_use,
     authorize_then_materialize_auth_binding,
 };
-pub use error::{AuthError, AuthErrorKind};
+pub use error::{
+    AUTH_DETAIL_TOKEN_EXCHANGE_REFUSED, AuthError, AuthErrorKind, AuthFailureDetail,
+    AuthFailureDetailSlot,
+};
 pub use http_egress::HttpEgressRefusal;
 pub use lease::{
     AuthConstraints, AuthLease, AuthRefreshReason, HttpAuthorizationContent,
@@ -45,6 +49,7 @@ pub use lifecycle::{
     rehydrate_marked_tokens_for_status_for_identity,
     rehydrate_marked_tokens_for_status_for_identity_with_guard,
     rehydrate_marked_tokens_for_status_with_guard, retain_auth_login_lifecycle_exclusion,
+    take_marked_tokens_over_refused_credential_for_identity,
     try_acquire_auth_login_lifecycle_guard,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -83,6 +88,10 @@ pub use principal::{
     ActingOnBehalfOf, AuthGrant, GrantAction, GrantScope, PrincipalContractError, PrincipalId,
     PrincipalKind, PrincipalQualification, PrincipalRef, TrustDomainId, VisibilityClass,
     can_observe_visibility, metadata_grants_no_visibility,
+};
+pub use shell_secret_slot::{
+    ShellSecretSlotCustody, ShellSecretSlotGrant, ShellSecretSlotName, ShellSecretSlotNameError,
+    ShellSecretSlotPolicy, ShellSecretSlotRefusal, ShellSecretSlotSubject, ShellSecretSlotValues,
 };
 pub use status::{AuthErrorSummary, AuthStatus, AuthStatusPhase, CredentialObservation};
 pub use token_store::{

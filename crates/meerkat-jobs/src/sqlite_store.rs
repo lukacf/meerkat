@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::machines::detached_job::{
+    DetachedJobCancelCause, DetachedJobCapacityWait, DetachedJobEndHostEvent,
     DetachedJobMachineState, DetachedJobPhase, DetachedJobRestartClass, DetachedJobTerminalKind,
 };
 use crate::store::{
@@ -120,6 +121,38 @@ enum PersistedTerminalKind {
     NeedsAttention,
 }
 
+/// Whether the host event of the job's end was emitted. A record written
+/// before the fact existed has no such member and reads as `Untracked`:
+/// nothing is known of its event.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PersistedEndHostEvent {
+    #[default]
+    Untracked,
+    NotEmitted,
+    Emitted,
+}
+
+impl From<DetachedJobEndHostEvent> for PersistedEndHostEvent {
+    fn from(value: DetachedJobEndHostEvent) -> Self {
+        match value {
+            DetachedJobEndHostEvent::Untracked => Self::Untracked,
+            DetachedJobEndHostEvent::NotEmitted => Self::NotEmitted,
+            DetachedJobEndHostEvent::Emitted => Self::Emitted,
+        }
+    }
+}
+
+impl From<PersistedEndHostEvent> for DetachedJobEndHostEvent {
+    fn from(value: PersistedEndHostEvent) -> Self {
+        match value {
+            PersistedEndHostEvent::Untracked => Self::Untracked,
+            PersistedEndHostEvent::NotEmitted => Self::NotEmitted,
+            PersistedEndHostEvent::Emitted => Self::Emitted,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedMachineState {
     lifecycle_phase: PersistedPhase,
@@ -154,6 +187,82 @@ struct PersistedMachineState {
     terminal_kind: Option<PersistedTerminalKind>,
     terminal_delivery_sequence: u64,
     terminal_delivery_applied: bool,
+    /// Absent unless the job is queued behind a capacity limit, so a job that
+    /// never waited is stored exactly as before this member existed.
+    #[serde(default, skip_serializing_if = "PersistedCapacityWait::is_not_waiting")]
+    capacity_wait: PersistedCapacityWait,
+    /// Written only where a cancel request named its cause. Missing in a
+    /// record whose request named none, and in every record written before
+    /// the fact existed: both read as no cause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cancel_cause: Option<PersistedCancelCause>,
+    #[serde(default)]
+    end_host_event: PersistedEndHostEvent,
+    /// Missing in a record written before the fact existed: such an end
+    /// reads as taken by no completed run, so its telling is still owed.
+    #[serde(default)]
+    end_taken_by_completed_run: bool,
+}
+
+/// Why the job's cancel was requested, where the request named a cause.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PersistedCancelCause {
+    OriginSessionArchived,
+}
+
+impl From<DetachedJobCancelCause> for PersistedCancelCause {
+    fn from(value: DetachedJobCancelCause) -> Self {
+        match value {
+            DetachedJobCancelCause::OriginSessionArchived => Self::OriginSessionArchived,
+        }
+    }
+}
+
+impl From<PersistedCancelCause> for DetachedJobCancelCause {
+    fn from(value: PersistedCancelCause) -> Self {
+        match value {
+            PersistedCancelCause::OriginSessionArchived => Self::OriginSessionArchived,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PersistedCapacityWait {
+    #[default]
+    NotWaiting,
+    Session,
+    Mob,
+    Realm,
+}
+
+impl PersistedCapacityWait {
+    fn is_not_waiting(&self) -> bool {
+        *self == Self::NotWaiting
+    }
+}
+
+impl From<DetachedJobCapacityWait> for PersistedCapacityWait {
+    fn from(value: DetachedJobCapacityWait) -> Self {
+        match value {
+            DetachedJobCapacityWait::NotWaiting => Self::NotWaiting,
+            DetachedJobCapacityWait::Session => Self::Session,
+            DetachedJobCapacityWait::Mob => Self::Mob,
+            DetachedJobCapacityWait::Realm => Self::Realm,
+        }
+    }
+}
+
+impl From<PersistedCapacityWait> for DetachedJobCapacityWait {
+    fn from(value: PersistedCapacityWait) -> Self {
+        match value {
+            PersistedCapacityWait::NotWaiting => Self::NotWaiting,
+            PersistedCapacityWait::Session => Self::Session,
+            PersistedCapacityWait::Mob => Self::Mob,
+            PersistedCapacityWait::Realm => Self::Realm,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -544,55 +653,55 @@ impl DetachedJobStore for SqliteDetachedJobStore {
     ) -> Result<StoredJob, DetachedJobError> {
         self.with_connection(|conn| {
             let tx = meerkat_sqlite::begin_immediate(conn).map_err(sqlite_store_error)?;
-            let current = select_by_id(&tx, &replacement.job_id)?
-                .ok_or_else(|| DetachedJobError::NotFound(replacement.job_id.clone()))?;
-            if current.revision != expected_revision {
-                return Err(DetachedJobError::StaleRevision {
-                    job_id: replacement.job_id.clone(),
-                    expected: expected_revision,
-                    actual: current.revision,
-                });
-            }
-            if current.spec.submission_key != replacement.spec.submission_key
-                || !current.spec.same_admission(&replacement.spec)
-            {
-                return Err(DetachedJobError::Store(
-                    "compare-and-swap cannot change the submitted job specification".into(),
-                ));
-            }
-            validate_stored_job(&replacement)?;
-            replacement.revision = next_revision(expected_revision)?;
-            let encoded = encode_job(&replacement)?;
-            let pending = has_pending_outbox(&replacement);
-            let census_live = crate::store::job_is_census_live(&replacement);
-            let replacement_revision = revision_bytes(replacement.revision);
-            let expected_revision_bytes = revision_bytes(expected_revision);
-            let changed = tx
-                .execute(
-                    "UPDATE detached_jobs
-                        SET revision = ?2, has_pending_outbox = ?3, job_json = ?4,
-                            census_live = ?6
-                      WHERE job_id = ?1 AND revision = ?5",
-                    params![
-                        replacement.job_id.as_str(),
-                        replacement_revision.as_slice(),
-                        pending,
-                        encoded,
-                        expected_revision_bytes.as_slice(),
-                        census_live,
-                    ],
-                )
-                .map_err(raw_sqlite_error)?;
-            if changed != 1 {
-                let actual = current_revision(&tx, &replacement.job_id)?.unwrap_or_default();
-                return Err(DetachedJobError::StaleRevision {
-                    job_id: replacement.job_id.clone(),
-                    expected: expected_revision,
-                    actual,
-                });
-            }
+            replace_in_transaction(&tx, expected_revision, &mut replacement)?;
             tx.commit().map_err(raw_sqlite_error)?;
             Ok(replacement)
+        })
+    }
+
+    fn judges_capacity(&self) -> bool {
+        true
+    }
+
+    /// The count and the write share one immediate transaction, so another
+    /// connection, in this process or another, cannot claim between them.
+    async fn compare_and_swap_within_capacity(
+        &self,
+        expected_revision: u64,
+        mut replacement: StoredJob,
+        capacity: &crate::store::JobCapacityRequest,
+    ) -> Result<crate::store::CapacityClaimOutcome, DetachedJobError> {
+        self.with_connection(|conn| {
+            let tx = meerkat_sqlite::begin_immediate(conn).map_err(sqlite_store_error)?;
+            let others = {
+                let mut statement = tx
+                    .prepare(
+                        "SELECT job_id, realm_id, submission_key, revision,
+                                has_pending_outbox, census_live, job_json
+                           FROM detached_jobs
+                          WHERE census_live = 1 AND job_id != ?1",
+                    )
+                    .map_err(raw_sqlite_error)?;
+                let mut rows = statement
+                    .query(params![replacement.job_id.as_str()])
+                    .map_err(raw_sqlite_error)?;
+                let mut others = Vec::new();
+                while let Some(row) = rows.next().map_err(raw_sqlite_error)? {
+                    others.push(decode_job_row(row)?);
+                }
+                others
+            };
+            if let Some(held) = crate::store::first_full_capacity_limit(
+                capacity,
+                crate::store::capacity_clock_unix_ms(),
+                others.iter(),
+            ) {
+                // Nothing is written; the open transaction rolls back.
+                return Ok(held);
+            }
+            replace_in_transaction(&tx, expected_revision, &mut replacement)?;
+            tx.commit().map_err(raw_sqlite_error)?;
+            Ok(crate::store::CapacityClaimOutcome::Committed(replacement))
         })
     }
 
@@ -913,6 +1022,63 @@ impl DetachedJobStore for SqliteDetachedJobStore {
     fn outbox_commit_signal(&self) -> crate::JobOutboxCommitSignal {
         self.outbox_commits.clone()
     }
+}
+
+/// The compare-and-swap of one job inside an open transaction: the checks and
+/// the write, without the commit. `replacement` gets its new revision.
+fn replace_in_transaction(
+    conn: &Connection,
+    expected_revision: u64,
+    replacement: &mut StoredJob,
+) -> Result<(), DetachedJobError> {
+    let current = select_by_id(conn, &replacement.job_id)?
+        .ok_or_else(|| DetachedJobError::NotFound(replacement.job_id.clone()))?;
+    if current.revision != expected_revision {
+        return Err(DetachedJobError::StaleRevision {
+            job_id: replacement.job_id.clone(),
+            expected: expected_revision,
+            actual: current.revision,
+        });
+    }
+    if current.spec.submission_key != replacement.spec.submission_key
+        || !current.spec.same_admission(&replacement.spec)
+    {
+        return Err(DetachedJobError::Store(
+            "compare-and-swap cannot change the submitted job specification".into(),
+        ));
+    }
+    validate_stored_job(replacement)?;
+    replacement.revision = next_revision(expected_revision)?;
+    let encoded = encode_job(replacement)?;
+    let pending = has_pending_outbox(replacement);
+    let census_live = crate::store::job_is_census_live(replacement);
+    let replacement_revision = revision_bytes(replacement.revision);
+    let expected_revision_bytes = revision_bytes(expected_revision);
+    let changed = conn
+        .execute(
+            "UPDATE detached_jobs
+                SET revision = ?2, has_pending_outbox = ?3, job_json = ?4,
+                    census_live = ?6
+              WHERE job_id = ?1 AND revision = ?5",
+            params![
+                replacement.job_id.as_str(),
+                replacement_revision.as_slice(),
+                pending,
+                encoded,
+                expected_revision_bytes.as_slice(),
+                census_live,
+            ],
+        )
+        .map_err(raw_sqlite_error)?;
+    if changed != 1 {
+        let actual = current_revision(conn, &replacement.job_id)?.unwrap_or_default();
+        return Err(DetachedJobError::StaleRevision {
+            job_id: replacement.job_id.clone(),
+            expected: expected_revision,
+            actual,
+        });
+    }
+    Ok(())
 }
 
 fn select_by_id(conn: &Connection, job_id: &JobId) -> Result<Option<StoredJob>, DetachedJobError> {
@@ -1353,6 +1519,10 @@ impl From<&DetachedJobMachineState> for PersistedMachineState {
             terminal_kind: state.terminal_kind.map(PersistedTerminalKind::from),
             terminal_delivery_sequence: state.terminal_delivery_sequence,
             terminal_delivery_applied: state.terminal_delivery_applied,
+            capacity_wait: PersistedCapacityWait::from(state.capacity_wait),
+            cancel_cause: state.cancel_cause.map(PersistedCancelCause::from),
+            end_host_event: PersistedEndHostEvent::from(state.end_host_event),
+            end_taken_by_completed_run: state.end_taken_by_completed_run,
         }
     }
 }
@@ -1388,6 +1558,10 @@ impl From<PersistedMachineState> for DetachedJobMachineState {
             terminal_kind: state.terminal_kind.map(DetachedJobTerminalKind::from),
             terminal_delivery_sequence: state.terminal_delivery_sequence,
             terminal_delivery_applied: state.terminal_delivery_applied,
+            capacity_wait: DetachedJobCapacityWait::from(state.capacity_wait),
+            cancel_cause: state.cancel_cause.map(DetachedJobCancelCause::from),
+            end_host_event: DetachedJobEndHostEvent::from(state.end_host_event),
+            end_taken_by_completed_run: state.end_taken_by_completed_run,
         }
     }
 }
@@ -1487,6 +1661,83 @@ mod tests {
         assert_eq!(
             crate::JobSpec::from(decoded).terminal_application,
             crate::JobTerminalApplication::Subscribers
+        );
+    }
+
+    /// A record with no cancel cause writes no such member, so its document
+    /// is the one written before the cause existed, and such a document
+    /// reads as no cause. A document that holds the cause reads it back.
+    #[test]
+    fn a_machine_state_without_a_cancel_cause_writes_no_member_and_reads_none() {
+        use super::PersistedMachineState;
+        use crate::machines::detached_job::{
+            DetachedJobCancelCause, DetachedJobMachineAuthority, DetachedJobMachineState,
+        };
+
+        let mut state = DetachedJobMachineAuthority::new().state().clone();
+        let plain = serde_json::to_value(PersistedMachineState::from(&state))
+            .expect("the mirror serializes");
+        assert!(
+            plain.get("cancel_cause").is_none(),
+            "a record with no cancel cause wrote the member"
+        );
+        let plain: PersistedMachineState =
+            serde_json::from_value(plain).expect("a document without the member reads");
+        assert_eq!(DetachedJobMachineState::from(plain).cancel_cause, None);
+
+        state.cancel_requested = true;
+        state.cancel_cause = Some(DetachedJobCancelCause::OriginSessionArchived);
+        let document = serde_json::to_value(PersistedMachineState::from(&state))
+            .expect("the mirror serializes");
+        assert_eq!(
+            document.get("cancel_cause"),
+            Some(&serde_json::json!("origin_session_archived")),
+            "the stored spelling of the cause changed"
+        );
+        let kept: PersistedMachineState =
+            serde_json::from_value(document).expect("the mirror reads its own document");
+        assert_eq!(
+            DetachedJobMachineState::from(kept).cancel_cause,
+            Some(DetachedJobCancelCause::OriginSessionArchived)
+        );
+    }
+
+    /// A document written before the two end facts existed has neither
+    /// member. It reads as untracked (nothing is known of its host event)
+    /// and as taken by no completed run (its telling is still owed). A
+    /// document that holds them reads them back.
+    #[test]
+    fn a_machine_state_without_the_end_facts_reads_untracked_and_not_taken() {
+        use super::PersistedMachineState;
+        use crate::machines::detached_job::{
+            DetachedJobEndHostEvent, DetachedJobMachineAuthority, DetachedJobMachineState,
+        };
+
+        let mut state = DetachedJobMachineAuthority::new().state().clone();
+        state.end_host_event = DetachedJobEndHostEvent::Emitted;
+        state.end_taken_by_completed_run = true;
+        let mut document = serde_json::to_value(PersistedMachineState::from(&state))
+            .expect("the mirror serializes");
+        let kept: PersistedMachineState =
+            serde_json::from_value(document.clone()).expect("the mirror reads its own document");
+        let kept = DetachedJobMachineState::from(kept);
+        assert_eq!(kept.end_host_event, DetachedJobEndHostEvent::Emitted);
+        assert!(kept.end_taken_by_completed_run);
+
+        let members = document.as_object_mut().expect("the mirror is an object");
+        assert!(members.remove("end_host_event").is_some());
+        assert!(members.remove("end_taken_by_completed_run").is_some());
+        let earlier: PersistedMachineState =
+            serde_json::from_value(document).expect("an earlier document still reads");
+        let earlier = DetachedJobMachineState::from(earlier);
+        assert_eq!(
+            earlier.end_host_event,
+            DetachedJobEndHostEvent::Untracked,
+            "an earlier record's host event was read as known"
+        );
+        assert!(
+            !earlier.end_taken_by_completed_run,
+            "an earlier record's end was read as taken"
         );
     }
 
@@ -1722,5 +1973,310 @@ mod tests {
         assert!(!super::probe_settled_phase(
             br#"{"format_version":1,"job":{"machine_state":{"lifecycle_phase":"invented"}}}"#
         ));
+    }
+
+    /// The machine state of a stored job as the 0.9.19 release reads it: that
+    /// release's own lines (its restart class, phase, terminal kind and
+    /// `PersistedMachineState`), included from a fixture that holds lines
+    /// 87-157 of this file at the v0.9.19 tag, byte for byte. Nothing here
+    /// is typed by hand, and nothing follows the current type.
+    #[allow(dead_code)]
+    mod released_v0_9_19 {
+        use serde::{Deserialize, Serialize};
+        use std::collections::{BTreeMap, BTreeSet};
+
+        include!("../tests/released/v0_9_19_persisted_machine_state.rs.txt");
+
+        /// What the released type reads from a stored machine state.
+        pub(super) struct Read {
+            pub(super) queued: bool,
+            pub(super) attempt_count: u64,
+            pub(super) terminal: bool,
+        }
+
+        pub(super) fn read(stored: serde_json::Value) -> Result<Read, serde_json::Error> {
+            let state: PersistedMachineState = serde_json::from_value(stored)?;
+            Ok(Read {
+                queued: matches!(state.lifecycle_phase, PersistedPhase::Queued),
+                attempt_count: state.attempt_count,
+                terminal: state.terminal_kind.is_some(),
+            })
+        }
+
+        /// The stored machine state as the released type writes it back
+        /// after reading `stored`.
+        pub(super) fn rewrite(
+            stored: serde_json::Value,
+        ) -> Result<serde_json::Value, serde_json::Error> {
+            let state: PersistedMachineState = serde_json::from_value(stored)?;
+            serde_json::to_value(&state)
+        }
+    }
+
+    /// 64-bit FNV-1a, to pin the fixture's bytes without a digest crate.
+    fn fnv1a64(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
+
+    /// A job that a limit holds back is stored with one member the 0.9.19
+    /// release does not know. That release reads the stored job all the
+    /// same, as an ordinary queued job; and a job that is not held is stored
+    /// exactly as before, without the member.
+    #[tokio::test]
+    async fn a_job_held_for_capacity_reads_as_queued_under_the_released_type() {
+        let fixture = include_bytes!("../tests/released/v0_9_19_persisted_machine_state.rs.txt");
+        assert_eq!(
+            (fixture.len(), fnv1a64(fixture)),
+            (1864, 0x7020_ede3_71b6_d373),
+            "the fixture is lines 87-157 of src/sqlite_store.rs at v0.9.19, byte for byte \
+             (sha256 a52ebaea9bfc554b4d6a6f4bcd319d2c91e9af9a55e6f1d8808b9a642735dba6)"
+        );
+
+        let store = std::sync::Arc::new(crate::MemoryDetachedJobStore::new());
+        let service = crate::DetachedJobService::new(store.clone());
+        let job_id = service
+            .submit(crate::JobSpec::new(
+                "realm-a",
+                meerkat_core::SessionId::new(),
+                crate::ExecutionIntentId::new(),
+                crate::InteractionLineageId::new(),
+                crate::ToolIdentity::new("shell", "v1").expect("tool"),
+                crate::RunnerIdentity::new("meerkat.shell", "v1").expect("runner"),
+                crate::RestartClass::NonResumable,
+                crate::CanonicalArgumentsHash::new("sha256:args").expect("hash"),
+                crate::JobSubmissionKey::new("held-for-capacity").expect("key"),
+            ))
+            .await
+            .expect("submit")
+            .job_id;
+        let machine_state_of = |job: &crate::StoredJob| {
+            let document: serde_json::Value =
+                serde_json::from_slice(&super::encode_job(job).expect("encode")).expect("json");
+            document["job"]["machine_state"].clone()
+        };
+
+        let submitted = store.get(&job_id).await.expect("read").expect("job");
+        assert!(
+            machine_state_of(&submitted).get("capacity_wait").is_none(),
+            "a job no limit holds back is stored without the member"
+        );
+
+        service
+            .hold_for_capacity(&job_id, crate::JobCapacityWait::Session)
+            .await
+            .expect("hold");
+        let held = store.get(&job_id).await.expect("read").expect("job");
+        let stored = machine_state_of(&held);
+        assert_eq!(stored["capacity_wait"], "session");
+
+        let released =
+            released_v0_9_19::read(stored).expect("the 0.9.19 release reads the stored state");
+        assert!(released.queued, "it reads as an ordinary queued job");
+        assert_eq!(released.attempt_count, 0);
+        assert!(!released.terminal);
+    }
+
+    /// The other half of the mixed-version story. The 0.9.19 release writes
+    /// its own state type, which has no such member, so a record of a held
+    /// job that it rewrites while the job stays queued (it rewrites one when
+    /// a subscription is added to the job) loses the member. This release
+    /// then reads an ordinary queued job that no limit holds: the fact that
+    /// it waited is gone with the member.
+    #[tokio::test]
+    async fn a_held_job_rewritten_by_the_released_type_reads_as_not_held() {
+        let store = std::sync::Arc::new(crate::MemoryDetachedJobStore::new());
+        let service = crate::DetachedJobService::new(store.clone());
+        let job_id = service
+            .submit(crate::JobSpec::new(
+                "realm-a",
+                meerkat_core::SessionId::new(),
+                crate::ExecutionIntentId::new(),
+                crate::InteractionLineageId::new(),
+                crate::ToolIdentity::new("shell", "v1").expect("tool"),
+                crate::RunnerIdentity::new("meerkat.shell", "v1").expect("runner"),
+                crate::RestartClass::NonResumable,
+                crate::CanonicalArgumentsHash::new("sha256:args").expect("hash"),
+                crate::JobSubmissionKey::new("held-then-rewritten").expect("key"),
+            ))
+            .await
+            .expect("submit")
+            .job_id;
+        service
+            .hold_for_capacity(&job_id, crate::JobCapacityWait::Session)
+            .await
+            .expect("hold");
+        let held = store.get(&job_id).await.expect("read").expect("job");
+        let document: serde_json::Value =
+            serde_json::from_slice(&super::encode_job(&held).expect("encode")).expect("json");
+        let stored = document["job"]["machine_state"].clone();
+        assert_eq!(stored["capacity_wait"], "session");
+
+        let rewritten = released_v0_9_19::rewrite(stored)
+            .expect("the 0.9.19 release reads and writes the stored state");
+        assert!(
+            rewritten.get("capacity_wait").is_none(),
+            "the released type writes no such member: {rewritten}"
+        );
+        let read_back: super::PersistedMachineState =
+            serde_json::from_value(rewritten).expect("this release reads the rewritten state");
+        let state = super::DetachedJobMachineState::from(read_back);
+        assert_eq!(state.lifecycle_phase, super::DetachedJobPhase::Queued);
+        assert_eq!(
+            state.capacity_wait,
+            super::DetachedJobCapacityWait::NotWaiting,
+            "the rewritten job reads as a queued job that no limit holds"
+        );
+    }
+
+    /// A job whose cancel names its cause is stored with one member the
+    /// 0.9.19 release does not know. That release reads the stored job all
+    /// the same, as a job whose cancel was requested. A record it writes
+    /// back has no such member, and this release then reads the cancel
+    /// request without a cause: the cause is gone with the member.
+    #[tokio::test]
+    async fn a_caused_cancel_reads_as_a_cancel_request_under_the_released_type() {
+        let store = std::sync::Arc::new(crate::MemoryDetachedJobStore::new());
+        let service = crate::DetachedJobService::new(store.clone());
+        let job_id = service
+            .submit(crate::JobSpec::new(
+                "realm-a",
+                meerkat_core::SessionId::new(),
+                crate::ExecutionIntentId::new(),
+                crate::InteractionLineageId::new(),
+                crate::ToolIdentity::new("shell", "v1").expect("tool"),
+                crate::RunnerIdentity::new("meerkat.shell", "v1").expect("runner"),
+                crate::RestartClass::NonResumable,
+                crate::CanonicalArgumentsHash::new("sha256:args").expect("hash"),
+                crate::JobSubmissionKey::new("cancelled-with-a-cause").expect("key"),
+            ))
+            .await
+            .expect("submit")
+            .job_id;
+        let cancelled = service
+            .request_cancel_for_archived_origin(&job_id)
+            .await
+            .expect("cancel for an archived origin");
+        assert_eq!(
+            cancelled.terminal_result,
+            Some(crate::JobTerminalResult::Cancelled)
+        );
+        let stored_job = store.get(&job_id).await.expect("read").expect("job");
+        let document: serde_json::Value =
+            serde_json::from_slice(&super::encode_job(&stored_job).expect("encode")).expect("json");
+        let stored = document["job"]["machine_state"].clone();
+        assert_eq!(stored["cancel_cause"], "origin_session_archived");
+
+        let released = released_v0_9_19::read(stored.clone())
+            .expect("the 0.9.19 release reads the stored state");
+        assert!(released.terminal, "it reads as an ended job");
+
+        let rewritten = released_v0_9_19::rewrite(stored)
+            .expect("the 0.9.19 release reads and writes the stored state");
+        assert!(
+            rewritten.get("cancel_cause").is_none(),
+            "the released type writes no such member: {rewritten}"
+        );
+        assert_eq!(rewritten["cancel_requested"], true);
+        let read_back: super::PersistedMachineState =
+            serde_json::from_value(rewritten).expect("this release reads the rewritten state");
+        let state = super::DetachedJobMachineState::from(read_back);
+        assert_eq!(state.lifecycle_phase, super::DetachedJobPhase::Cancelled);
+        assert!(state.cancel_requested);
+        assert_eq!(
+            state.cancel_cause, None,
+            "the rewritten job reads as a cancel with no cause"
+        );
+    }
+
+    /// A job's end is stored with two members the 0.9.19 release does not
+    /// know: whether the end's host event was emitted, and whether a
+    /// completed run took the end. That release reads the stored job all the
+    /// same, as an ordinary ended job. A record it writes back has neither
+    /// member, and this release then reads the event as untracked (none is
+    /// emitted on a guess) and the end as taken by no completed run (it is
+    /// told again, never lost).
+    #[tokio::test]
+    async fn an_end_with_its_two_end_facts_reads_as_an_ended_job_under_the_released_type() {
+        use crate::machines::detached_job::DetachedJobEndHostEvent;
+
+        let store = std::sync::Arc::new(crate::MemoryDetachedJobStore::new());
+        let service = crate::DetachedJobService::new(store.clone());
+        let job_id = service
+            .submit(crate::JobSpec::new(
+                "realm-a",
+                meerkat_core::SessionId::new(),
+                crate::ExecutionIntentId::new(),
+                crate::InteractionLineageId::new(),
+                crate::ToolIdentity::new("shell", "v1").expect("tool"),
+                crate::RunnerIdentity::new("meerkat.shell", "v1").expect("runner"),
+                crate::RestartClass::NonResumable,
+                crate::CanonicalArgumentsHash::new("sha256:args").expect("hash"),
+                crate::JobSubmissionKey::new("ended-with-both-end-facts").expect("key"),
+            ))
+            .await
+            .expect("submit")
+            .job_id;
+        let claim = service
+            .claim_attempt(
+                &job_id,
+                crate::AttemptClaim::new(
+                    crate::WorkerId::new("worker-that-ends-the-job").expect("worker"),
+                    1,
+                    60_000,
+                    crate::RunnerHandleRef::new("pid-that-ends-the-job").expect("handle"),
+                ),
+            )
+            .await
+            .expect("claim");
+        service
+            .complete_attempt(&job_id, crate::AttemptWriteAuthority::from(&claim), 2, None)
+            .await
+            .expect("the job ends");
+        assert_eq!(
+            service
+                .claim_end_host_event(&job_id)
+                .await
+                .expect("claim the end's host event"),
+            crate::JobEndHostEventClaim::RecordedNow
+        );
+        service
+            .record_end_taken_by_completed_run(&job_id)
+            .await
+            .expect("the take is written to the job's record");
+        let stored_job = store.get(&job_id).await.expect("read").expect("job");
+        let document: serde_json::Value =
+            serde_json::from_slice(&super::encode_job(&stored_job).expect("encode")).expect("json");
+        let stored = document["job"]["machine_state"].clone();
+        assert_eq!(stored["end_host_event"], "emitted");
+        assert_eq!(stored["end_taken_by_completed_run"], true);
+
+        let released = released_v0_9_19::read(stored.clone())
+            .expect("the 0.9.19 release reads the stored state");
+        assert!(released.terminal, "it reads as an ended job");
+        assert!(!released.queued);
+        assert_eq!(released.attempt_count, 1);
+
+        let rewritten = released_v0_9_19::rewrite(stored)
+            .expect("the 0.9.19 release reads and writes the stored state");
+        assert!(
+            rewritten.get("end_host_event").is_none()
+                && rewritten.get("end_taken_by_completed_run").is_none(),
+            "the released type writes neither member: {rewritten}"
+        );
+        let read_back: super::PersistedMachineState =
+            serde_json::from_value(rewritten).expect("this release reads the rewritten state");
+        let state = super::DetachedJobMachineState::from(read_back);
+        assert_eq!(state.lifecycle_phase, super::DetachedJobPhase::Succeeded);
+        assert_eq!(
+            state.end_host_event,
+            DetachedJobEndHostEvent::Untracked,
+            "the rewritten end's host event reads as known"
+        );
+        assert!(
+            !state.end_taken_by_completed_run,
+            "the rewritten end reads as taken by a completed run"
+        );
     }
 }

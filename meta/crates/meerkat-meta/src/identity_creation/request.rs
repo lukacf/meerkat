@@ -29,14 +29,21 @@ use serde_json::{Value, json};
 
 use crate::identity_first::{AgentAddressability, AgentIdentity, DisplayName, DurableAgentSpec};
 
-use super::approval::{ApprovalPlan, PlanRequest, PlanTarget, plan_approval};
-use super::config::{ChangeClass, PeerOutcome, RequesterKind};
+use super::approval::{
+    ApprovalPlan, PlanRequest, PlanTarget, PlannedOutcome, ToolsApprovalPlan, ToolsTargets,
+    plan_approval, plan_approval_with_tools, plan_tools_approval,
+};
+use super::config::{ApprovalKind, ChangeClass, PeerOutcome, RequesterKind};
 use super::digest::{Sha256Digest, canonical_digest, canonical_json};
 use super::policy::{
     CORE_BATCH_MAX, DEFAULT_PEER_RULE_ID, IdentityCreationPolicy, PeerPolicy, PeerRule, is_key,
     is_meta_label,
 };
 use super::refusal::{IdentityRefusal, IdentityRefusalKind, NameTakenBy, RequestProblem};
+use super::tool_overrides::{
+    AgentToolOverrides, TOOL_OVERRIDES_NOT_STORED, ToolOverridesRequest, ToolsAgent,
+    ToolsBySurface, ToolsView, row_holds_tool_overrides, tools_change_right, tools_change_standing,
+};
 
 /// The host surface of the console. A console requester is the host on
 /// this surface.
@@ -118,6 +125,16 @@ pub struct RequesterFacts {
     /// An agent's authority labels, for the requester selectors and the
     /// label approvers.
     pub authority_labels: BTreeMap<String, String>,
+    /// What the requester's surface says of a change of tools by it: the
+    /// Console refuses a signed-in person who is no administrator every
+    /// one where its access rules are not enforced, and judges by the
+    /// person's right on the agent where they are.
+    pub(crate) tools_by_surface: ToolsBySurface,
+    /// The requester's view of the mob's agents, where its call has one:
+    /// a change of tools asks it whose tools the requester's surface lets
+    /// it change (`tools_change_right`). `None` for a call with no view,
+    /// which is asked nothing of it.
+    pub(crate) tools_view: Option<ToolsView>,
 }
 
 impl RequesterFacts {
@@ -133,6 +150,8 @@ impl RequesterFacts {
             },
             profile: Some(profile.into()),
             authority_labels,
+            tools_by_surface: ToolsBySurface::Left,
+            tools_view: None,
         }
     }
 
@@ -144,6 +163,8 @@ impl RequesterFacts {
             },
             profile: None,
             authority_labels: BTreeMap::new(),
+            tools_by_surface: ToolsBySurface::Left,
+            tools_view: None,
         }
     }
 
@@ -161,6 +182,8 @@ impl RequesterFacts {
             },
             profile: None,
             authority_labels: BTreeMap::new(),
+            tools_by_surface: ToolsBySurface::Left,
+            tools_view: None,
         }
     }
 }
@@ -224,6 +247,11 @@ pub struct IdentityEntryFacts {
     /// ([`Self::with_labels`]); every reserved label of an update is then
     /// refused.
     pub labels: BTreeMap<String, String>,
+    /// The tool overrides its record holds: empty for an identity that
+    /// follows its profile in every family, and when the caller gives none
+    /// ([`Self::with_tool_overrides`]). An update that names the overrides
+    /// the identity holds already changes nothing of them.
+    pub tool_overrides: AgentToolOverrides,
 }
 
 impl IdentityEntryFacts {
@@ -244,6 +272,7 @@ impl IdentityEntryFacts {
             profile: profile.into(),
             authority_labels,
             labels: BTreeMap::new(),
+            tool_overrides: AgentToolOverrides::default(),
         }
     }
 
@@ -251,6 +280,14 @@ impl IdentityEntryFacts {
     #[must_use]
     pub fn with_labels(mut self, labels: BTreeMap<String, String>) -> Self {
         self.labels = labels;
+        self
+    }
+
+    /// This identity, whose record holds the tool overrides
+    /// `tool_overrides`.
+    #[must_use]
+    pub fn with_tool_overrides(mut self, tool_overrides: AgentToolOverrides) -> Self {
+        self.tool_overrides = tool_overrides;
         self
     }
 }
@@ -315,6 +352,11 @@ pub struct CreateIdentitySpec {
     /// The peers, by identity.
     #[serde(default)]
     pub peers: Vec<String>,
+    /// The identity's tool overrides, beside its declared spec: a roster
+    /// row declares none, and Core's row holds them for an identity a
+    /// request created. Absent for an identity that follows its profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_overrides: Option<ToolOverridesRequest>,
 }
 
 impl CreateIdentitySpec {
@@ -323,6 +365,7 @@ impl CreateIdentitySpec {
         Self {
             spec,
             peers: Vec::new(),
+            tool_overrides: None,
         }
     }
 }
@@ -402,6 +445,18 @@ pub struct UpdateSetSpec {
     /// Peers to remove.
     #[serde(default)]
     pub peers_remove: Vec<String>,
+    /// The tool overrides, replaced whole: the identity then overrides
+    /// exactly the families named, and an empty value returns it to its
+    /// profile in every family. Absent, they are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_overrides: Option<ToolOverridesRequest>,
+    /// Whether the request this update was made from changes labels by
+    /// removing keys alone (its `set.labels_remove`, with no
+    /// `set.labels`): a refusal of the update for what a change of labels
+    /// carries then names that member. The surface's request type sets
+    /// it; it is no part of the update's written form.
+    #[serde(skip)]
+    pub(crate) labels_removed_only: bool,
 }
 
 /// An update of one identity.
@@ -683,6 +738,11 @@ pub struct CreatedSpec {
     pub spec: DurableAgentSpec,
     /// The peers, with each edge's basis.
     pub peers: BTreeMap<String, EdgeBasis>,
+    /// The tool overrides. Not written for an identity that follows its
+    /// profile, so such a request keeps the form and the digest it had
+    /// before a request could carry them.
+    #[serde(default, skip_serializing_if = "AgentToolOverrides::is_inherit")]
+    pub tool_overrides: AgentToolOverrides,
 }
 
 /// A profile change: the role migration of an identity from its profile
@@ -725,10 +785,89 @@ pub struct UpdatedSpec {
     pub peers_add: BTreeMap<String, EdgeBasis>,
     /// Peers removed.
     pub peers_remove: BTreeSet<String>,
+    /// The new tool overrides, replacing what the identity holds: the
+    /// empty value returns it to its profile in every family. Absent when
+    /// the update leaves them as they are, and then not written, so such
+    /// an update keeps the form and the digest it had before an update
+    /// could carry them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_overrides: Option<AgentToolOverrides>,
 }
 
 impl UpdatedSpec {
-    /// The change classes the update touches.
+    /// Whether the update carries tool overrides: it changes something a
+    /// rule for a change of tools can select the identity by (its profile,
+    /// its authority labels), names no new overrides, and the identity's
+    /// record holds some (`stored`). Such an update is also a change of
+    /// tools for the identity as it leaves it, where those rules may give
+    /// another outcome. The stored set itself is kept by an update that is
+    /// admitted.
+    pub(crate) fn carries_tools(&self, stored: &AgentToolOverrides) -> bool {
+        (self.profile.is_some() || self.authority_fields.is_some())
+            && self.tool_overrides.is_none()
+            && !stored.is_inherit()
+    }
+
+    /// The labels of an identity whose record carries `now`, as the update
+    /// leaves them. The labels are two halves, the authority fields
+    /// (`is_authority_field` says which keys those are) and the rest: each
+    /// half is replaced whole where the update names it and stays as it is
+    /// where it does not. The write of the identity's row and every
+    /// judgment of the identity as the update leaves it read them here.
+    pub(crate) fn labels_left(
+        &self,
+        now: &BTreeMap<String, String>,
+        is_authority_field: impl Fn(&str) -> bool,
+    ) -> BTreeMap<String, String> {
+        let (authority_now, descriptive_now): (BTreeMap<String, String>, BTreeMap<String, String>) =
+            now.iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .partition(|(key, _)| is_authority_field(key));
+        let mut labels = self.descriptive_labels.clone().unwrap_or(descriptive_now);
+        labels.extend(self.authority_fields.clone().unwrap_or(authority_now));
+        labels
+    }
+
+    /// The request member through which the update carries tool overrides
+    /// ([`Self::carries_tools`]): the move where it moves the identity,
+    /// otherwise the member its change of labels was sent in
+    /// (`labels_removed_only`: the request removes keys and sets none).
+    pub(crate) fn carrying_field(&self, labels_removed_only: bool) -> &'static str {
+        if self.profile.is_some() {
+            "set.profile"
+        } else if labels_removed_only {
+            "set.labels_remove"
+        } else {
+            "set.labels"
+        }
+    }
+
+    /// Whether the update changes the identity's tools, and for which of
+    /// its two targets the rules for a change of tools are asked then: the
+    /// identity as the update leaves it, for a set it carries
+    /// ([`Self::carries_tools`]); the identity as it is, for an update
+    /// that leaves it with no overrides at all (a reset), so that removing
+    /// a label, or a move, together with a reset is one step; both, for an
+    /// update that names any other set. `None` for an update that changes
+    /// no tools. Every judgment of an update asks here: the one made when
+    /// it is asked for and the one made when a held update is carried out.
+    pub(crate) fn tools_targets(&self, stored: &AgentToolOverrides) -> Option<ToolsTargets> {
+        if self.carries_tools(stored) {
+            return Some(ToolsTargets::AsItLeaves);
+        }
+        self.tool_overrides.as_ref().map(|overrides| {
+            if overrides.is_inherit() {
+                ToolsTargets::AsItIs
+            } else {
+                ToolsTargets::Every
+            }
+        })
+    }
+
+    /// The change classes the update touches. A change of the identity's
+    /// tools is none of them: an update that names tool overrides and
+    /// nothing else touches no class (the crate's `tools_targets` says
+    /// whether an update changes tools).
     pub fn change_classes(&self) -> BTreeSet<ChangeClass> {
         let Self {
             identity: _,
@@ -743,6 +882,7 @@ impl UpdatedSpec {
             authority_fields,
             peers_add,
             peers_remove,
+            tool_overrides: _,
         } = self;
         let mut classes = BTreeSet::new();
         if display_name.is_some()
@@ -897,6 +1037,106 @@ pub struct NormalizedRequest {
     pub request: IdentityRequest,
     /// Which outcome it gets.
     pub plan: ApprovalPlan,
+    /// The member at which the requester's right on an agent's tools was
+    /// asked for this request (`tools_change_right`): the member that
+    /// names tool overrides, or the one that carries the set an agent's
+    /// record holds. `None` for a request that asked none. The gate reads
+    /// it where such a request would be held for a decision.
+    pub(crate) tools_right_at: Option<String>,
+    /// What the rules for a change of tools gave by themselves, where the
+    /// request changes an agent's tools beside the change classes it
+    /// touches: the strictest of their outcomes. [`Self::plan`] holds the
+    /// stricter of that and of what the classes' rules give, and names the
+    /// class. `None` for a request that changes no tools.
+    pub tools_outcome: Option<ApprovalKind>,
+}
+
+/// A normalized update that changes an agent's tools and touches no change
+/// class, with its plan: what the rules for a change of tools give it. No
+/// change class decided, so it is no [`NormalizedRequest`], whose plan
+/// names one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct NormalizedToolsUpdate {
+    /// The request.
+    pub request: IdentityRequest,
+    /// Which outcome it gets.
+    pub plan: ToolsApprovalPlan,
+    /// The member at which the requester's right on the agent's tools was
+    /// asked ([`NormalizedRequest::tools_right_at`]).
+    pub(crate) tools_right_at: Option<String>,
+}
+
+/// A normalized update: one that touches change classes, or one that
+/// changes an agent's tools alone ([`normalize_any_update`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NormalizedUpdate {
+    /// It touches at least one change class; it may change tools too.
+    Classes(NormalizedRequest),
+    /// It changes the agent's tools and touches no change class.
+    ToolsAlone(NormalizedToolsUpdate),
+}
+
+/// A normalized request as the family carries it from its judgment to its
+/// hold or its commit: planned under its change classes, or under the
+/// rules for a change of tools alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NormalizedChange {
+    /// A request that touches at least one change class.
+    Classes(NormalizedRequest),
+    /// An update that changes an agent's tools and touches no class.
+    ToolsAlone(NormalizedToolsUpdate),
+}
+
+impl NormalizedChange {
+    /// The request.
+    pub(crate) fn request(&self) -> &IdentityRequest {
+        match self {
+            Self::Classes(normalized) => &normalized.request,
+            Self::ToolsAlone(normalized) => &normalized.request,
+        }
+    }
+
+    /// The outcome the rules give it.
+    pub(crate) fn outcome(&self) -> &PlannedOutcome {
+        match self {
+            Self::Classes(normalized) => &normalized.plan.outcome,
+            Self::ToolsAlone(normalized) => &normalized.plan.outcome,
+        }
+    }
+
+    /// The timeout of a decision on it, in milliseconds.
+    pub(crate) fn timeout_ms(&self) -> u64 {
+        match self {
+            Self::Classes(normalized) => normalized.plan.timeout_ms,
+            Self::ToolsAlone(normalized) => normalized.plan.timeout_ms,
+        }
+    }
+
+    /// The member at which the requester's right on an agent's tools was
+    /// asked for it, if it asked one.
+    pub(crate) fn tools_right_at(&self) -> Option<&str> {
+        match self {
+            Self::Classes(normalized) => normalized.tools_right_at.as_deref(),
+            Self::ToolsAlone(normalized) => normalized.tools_right_at.as_deref(),
+        }
+    }
+}
+
+impl From<NormalizedRequest> for NormalizedChange {
+    fn from(normalized: NormalizedRequest) -> Self {
+        Self::Classes(normalized)
+    }
+}
+
+impl From<NormalizedUpdate> for NormalizedChange {
+    fn from(normalized: NormalizedUpdate) -> Self {
+        match normalized {
+            NormalizedUpdate::Classes(normalized) => Self::Classes(normalized),
+            NormalizedUpdate::ToolsAlone(normalized) => Self::ToolsAlone(normalized),
+        }
+    }
 }
 
 fn refused(kind: IdentityRefusalKind, field: impl Into<String>) -> IdentityRefusal {
@@ -945,7 +1185,13 @@ fn check_name(name: &str, field: &str) -> Result<(), IdentityRefusal> {
 /// `REQUEST_BODY_MAX_BYTES`. A request that cannot be serialized could not
 /// be held either, and is refused the same way.
 fn within_body_limit(normalized: NormalizedRequest) -> Result<NormalizedRequest, IdentityRefusal> {
-    let size = serde_json::to_vec(&normalized.request).map_or(usize::MAX, |body| body.len());
+    request_within_body_limit(&normalized.request)?;
+    Ok(normalized)
+}
+
+/// Refuse `request` where its JSON text is past `REQUEST_BODY_MAX_BYTES`.
+fn request_within_body_limit(request: &IdentityRequest) -> Result<(), IdentityRefusal> {
+    let size = serde_json::to_vec(request).map_or(usize::MAX, |body| body.len());
     if size > REQUEST_BODY_MAX_BYTES {
         return Err(refused(
             IdentityRefusalKind::TextTooLarge {
@@ -954,7 +1200,7 @@ fn within_body_limit(normalized: NormalizedRequest) -> Result<NormalizedRequest,
             "request",
         ));
     }
-    Ok(normalized)
+    Ok(())
 }
 
 fn check_envelope(
@@ -1296,9 +1542,38 @@ pub fn normalize_create(
     let mut consequences = BTreeSet::new();
     let mut raise = false;
     let mut identities = Vec::with_capacity(checked.len());
+    // The first identity that carries tool overrides, by its place in the
+    // request.
+    let mut overridden: Option<usize> = None;
+    // The first identity whose request names tool overrides, by its place
+    // in the request: where the requester's right on an agent's tools was
+    // asked.
+    let mut right_asked: Option<usize> = None;
     for (identity, entry) in &checked {
         let path = format!("agents[{}]", entry.index);
         let spec = normalized_spec(&entry.request.spec, &path)?;
+        let tool_overrides = match &entry.request.tool_overrides {
+            Some(overrides) => {
+                let field = format!("{path}.tool_overrides");
+                tools_change_standing(requester, &field)?;
+                // The agent as this create would make it.
+                tools_change_right(
+                    requester,
+                    &[ToolsAgent {
+                        name: identity,
+                        profile: spec.profile.as_str(),
+                        labels: &spec.labels,
+                    }],
+                    &field,
+                )?;
+                right_asked = Some(right_asked.map_or(entry.index, |first| first.min(entry.index)));
+                overrides.normalized(&requester.requester, &field)?
+            }
+            None => AgentToolOverrides::default(),
+        };
+        if !tool_overrides.is_inherit() {
+            overridden = Some(overridden.map_or(entry.index, |first| first.min(entry.index)));
+        }
         for (key, value) in &entry.authority {
             consequences.insert(Consequence::new(
                 identity,
@@ -1317,7 +1592,11 @@ pub fn normalize_create(
             &mut consequences,
         )?;
         raise |= peers_need_approval;
-        identities.push(CreatedSpec { spec, peers });
+        identities.push(CreatedSpec {
+            spec,
+            peers,
+            tool_overrides,
+        });
     }
     let targets: Vec<PlanTarget<'_>> = checked
         .iter()
@@ -1331,16 +1610,27 @@ pub fn normalize_create(
         .values()
         .find_map(|entry| entry.authority.keys().next().cloned());
     let classes = BTreeSet::from([ChangeClass::Create]);
-    let plan = plan_approval(
-        policy.approval(),
-        requester,
-        &PlanRequest {
-            classes: &classes,
-            targets: &targets,
-            raise,
-            authority_field: authority_field.as_deref(),
-        },
-    )?;
+    let asked = PlanRequest {
+        classes: &classes,
+        targets: &targets,
+        raise,
+        authority_field: authority_field.as_deref(),
+    };
+    // A create that gives an agent tool overrides is a create and a change
+    // of that agent's tools: the rules for a change of tools are asked of
+    // each identity it gives a set, as the create makes it, and the plan
+    // is the stricter of what the two give.
+    let given_tools = created_with_tools(&identities, &targets);
+    let (plan, tools_outcome) = if given_tools.is_empty() {
+        (plan_approval(policy.approval(), requester, &asked)?, None)
+    } else {
+        let (plan, tools) =
+            plan_approval_with_tools(policy.approval(), requester, &asked, &given_tools)?;
+        (plan, Some(tools))
+    };
+    if let Some(index) = overridden {
+        tool_overrides_can_be_stored(&format!("agents[{index}].tool_overrides"))?;
+    }
     within_body_limit(NormalizedRequest {
         request: IdentityRequest {
             requester: requester.requester.clone(),
@@ -1350,7 +1640,44 @@ pub fn normalize_create(
             consequences,
         },
         plan,
+        tools_right_at: right_asked.map(|index| format!("agents[{index}].tool_overrides")),
+        tools_outcome,
     })
+}
+
+/// The identities of a create that are given tool overrides, as the rules
+/// select them: of `targets`, which holds one target for each of
+/// `identities`, in their order, the ones whose identity is given a set.
+/// Every judgment of a create asks here: the one made when it is asked
+/// for, and the one made when a held create is carried out.
+pub(crate) fn created_with_tools<'t>(
+    identities: &[CreatedSpec],
+    targets: &[PlanTarget<'t>],
+) -> Vec<PlanTarget<'t>> {
+    identities
+        .iter()
+        .zip(targets)
+        .filter(|(created, _)| !created.tool_overrides.is_inherit())
+        .map(|(_, target)| *target)
+        .collect()
+}
+
+/// Refuse a request whose tool overrides, at its member `field`, the
+/// identity store's row cannot hold: `unsupported`
+/// ([`TOOL_OVERRIDES_NOT_STORED`]). Asked last, once the request's own
+/// refusals and the host's rules have had their say, so that nothing is
+/// held for a decision, and nothing committed, for an override that could
+/// not be stored.
+fn tool_overrides_can_be_stored(field: &str) -> Result<(), IdentityRefusal> {
+    if row_holds_tool_overrides() {
+        return Ok(());
+    }
+    Err(refused(
+        IdentityRefusalKind::Unsupported {
+            feature: TOOL_OVERRIDES_NOT_STORED.to_owned(),
+        },
+        field,
+    ))
 }
 
 /// The identity a change of one identity names (an update, a removal, an
@@ -1395,14 +1722,19 @@ fn entry_target(entry: &IdentityEntryFacts) -> PlanTarget<'_> {
     }
 }
 
-/// Normalize an update of the identity `entry`.
-pub fn normalize_update(
+/// Normalize an update of the identity `entry`, whatever it changes: one
+/// that touches change classes ([`NormalizedUpdate::Classes`], with what
+/// the rules for a change of tools gave where it changes the identity's
+/// tools too), or one that changes the identity's tools alone
+/// ([`NormalizedUpdate::ToolsAlone`]), which no change class names and the
+/// rules for a change of tools alone plan.
+pub fn normalize_any_update(
     policy: &IdentityCreationPolicy,
     context: &RequestContext<'_>,
     envelope: RequestEnvelope,
     entry: &IdentityEntryFacts,
     spec: &UpdateIdentitySpec,
-) -> Result<NormalizedRequest, IdentityRefusal> {
+) -> Result<NormalizedUpdate, IdentityRefusal> {
     let requester = context.requester;
     check_envelope(&requester.requester, &envelope)?;
     check_entry(
@@ -1422,7 +1754,19 @@ pub fn normalize_update(
         authority_fields,
         peers_add,
         peers_remove,
+        tool_overrides: new_tool_overrides,
+        labels_removed_only,
     } = &spec.set;
+    // The overrides are replaced whole: an update that names the ones the
+    // identity holds already changes nothing of them.
+    let tool_overrides = match new_tool_overrides {
+        Some(overrides) => {
+            tools_change_standing(requester, "set.tool_overrides")?;
+            let overrides = overrides.normalized(&requester.requester, "set.tool_overrides")?;
+            (overrides != entry.tool_overrides).then_some(overrides)
+        }
+        None => None,
+    };
     let profile = match profile {
         Some(to) => {
             mob_profile(context, to, "set.profile")?;
@@ -1523,9 +1867,75 @@ pub fn normalize_update(
         authority_fields: authority_fields.clone(),
         peers_add,
         peers_remove,
+        tool_overrides,
     };
+    // An update that carries the overrides the identity's record holds is
+    // a change of tools as it leaves the identity: the requester's
+    // standing for one is asked, as for an update that names them, and
+    // the rules for a change of tools are asked there (below).
+    let carries_tools = updated.carries_tools(&entry.tool_overrides);
+    if carries_tools {
+        tools_change_standing(requester, updated.carrying_field(*labels_removed_only))?;
+    }
+    // An update that names tool overrides, or carries the set, is a change
+    // of the identity's tools: where the requester's call has a view, the
+    // view is asked the requester's right on the identity as its record
+    // stands and as the update leaves it, before the rules are asked. So
+    // is every change of the labels of an identity whose record holds a
+    // set, whichever labels they are: a view gives a right by any label,
+    // and an update must not leave a set standing where its requester
+    // would have no right, nor move an identity it has no right on out
+    // from under a rule. (The rules for a change of tools are asked of a
+    // move and of a change of authority fields only, as before.) An
+    // update that leaves the identity with no overrides at all (a reset)
+    // leaves no set to stand anywhere: it is asked of the identity as it
+    // is only, as the rules for a change of tools are for a reset, so a
+    // move together with a reset is one step.
+    let relabels_a_holder = (updated.descriptive_labels.is_some()
+        || updated.authority_fields.is_some())
+        && !entry.tool_overrides.is_inherit();
+    let mut tools_right_at = None;
+    if new_tool_overrides.is_some() || carries_tools || relabels_a_holder {
+        let field = if new_tool_overrides.is_some() {
+            "set.tool_overrides"
+        } else {
+            updated.carrying_field(*labels_removed_only)
+        };
+        let labels_left =
+            updated.labels_left(&entry.labels, |key| policy.authority_field(key).is_some());
+        let before_and_after = [
+            ToolsAgent {
+                name: &entry.identity,
+                profile: &entry.profile,
+                labels: &entry.labels,
+            },
+            ToolsAgent {
+                name: &entry.identity,
+                profile: updated
+                    .profile
+                    .as_ref()
+                    .map_or(entry.profile.as_str(), |change| change.to.as_str()),
+                labels: &labels_left,
+            },
+        ];
+        let left_with_none = updated
+            .tool_overrides
+            .as_ref()
+            .unwrap_or(&entry.tool_overrides)
+            .is_inherit();
+        let asked = if left_with_none {
+            &before_and_after[..1]
+        } else {
+            &before_and_after[..]
+        };
+        tools_change_right(requester, asked, field)?;
+        tools_right_at = Some(field.to_owned());
+    }
     let classes = updated.change_classes();
-    if classes.is_empty() {
+    // Whether the update changes the identity's tools, and for which of
+    // its targets the rules for a change of tools are asked.
+    let tools = updated.tools_targets(&entry.tool_overrides);
+    if classes.is_empty() && tools.is_none() {
         return Err(refused(
             IdentityRefusalKind::InvalidRequest {
                 problem: RequestProblem::Empty,
@@ -1551,26 +1961,99 @@ pub fn normalize_update(
             .unwrap_or(&entry.authority_labels),
     };
     let targets = [entry_target(entry), after];
-    let plan = plan_approval(
-        policy.approval(),
-        requester,
-        &PlanRequest {
-            classes: &classes,
-            targets: &targets,
-            raise: peers_need_approval,
-            authority_field: authority_field.as_deref(),
-        },
-    )?;
-    within_body_limit(NormalizedRequest {
-        request: IdentityRequest {
-            requester: requester.requester.clone(),
-            proposer: envelope.proposer,
-            source_evidence: envelope.source_evidence,
-            action: RequestAction::Update(Box::new(updated)),
-            consequences,
-        },
-        plan,
+    let asked = PlanRequest {
+        classes: &classes,
+        targets: &targets,
+        raise: peers_need_approval,
+        authority_field: authority_field.as_deref(),
+    };
+    // An update that changes tools and touches no class is planned by the
+    // rules for a change of tools alone, and names no class; one that does
+    // both gets the stricter of what the two give; one that changes no
+    // tools is planned as it always was.
+    let plan = match (classes.is_empty(), tools) {
+        (true, Some(tools)) => Planned::ToolsAlone(plan_tools_approval(
+            policy.approval(),
+            requester,
+            tools.of(&targets),
+        )?),
+        (false, Some(tools)) => {
+            let (plan, tools) =
+                plan_approval_with_tools(policy.approval(), requester, &asked, tools.of(&targets))?;
+            Planned::Classes(plan, Some(tools))
+        }
+        (_, None) => Planned::Classes(plan_approval(policy.approval(), requester, &asked)?, None),
+    };
+    // Returning the identity to its profile stores nothing, so only an
+    // update that leaves it with an override asks the store.
+    if updated
+        .tool_overrides
+        .as_ref()
+        .is_some_and(|overrides| !overrides.is_inherit())
+    {
+        tool_overrides_can_be_stored("set.tool_overrides")?;
+    }
+    let request = IdentityRequest {
+        requester: requester.requester.clone(),
+        proposer: envelope.proposer,
+        source_evidence: envelope.source_evidence,
+        action: RequestAction::Update(Box::new(updated)),
+        consequences,
+    };
+    request_within_body_limit(&request)?;
+    Ok(match plan {
+        Planned::Classes(plan, tools_outcome) => NormalizedUpdate::Classes(NormalizedRequest {
+            request,
+            plan,
+            tools_right_at,
+            tools_outcome,
+        }),
+        Planned::ToolsAlone(plan) => NormalizedUpdate::ToolsAlone(NormalizedToolsUpdate {
+            request,
+            plan,
+            tools_right_at,
+        }),
     })
+}
+
+/// The plan of an update: under its change classes, with what the rules
+/// for a change of tools gave where it changes tools too, or under those
+/// rules alone.
+enum Planned {
+    /// It touches at least one change class.
+    Classes(ApprovalPlan, Option<ApprovalKind>),
+    /// It changes tools and touches no class.
+    ToolsAlone(ToolsApprovalPlan),
+}
+
+/// The feature an update is refused `unsupported` with by
+/// [`normalize_update`] where it changes an agent's tools and touches no
+/// change class: its normal form names no class, so it is no
+/// [`NormalizedRequest`]. [`normalize_any_update`] normalizes it.
+pub const TOOLS_ALONE_HAS_ITS_OWN_NORMAL_FORM: &str = "tools_alone_has_its_own_normal_form";
+
+/// Normalize an update of the identity `entry` that touches at least one
+/// change class. An update that changes the identity's tools and touches
+/// no class has a normal form of its own type and is refused here,
+/// `unsupported` ([`TOOLS_ALONE_HAS_ITS_OWN_NORMAL_FORM`]), once every
+/// other refusal of the request and of the rules has had its say:
+/// [`normalize_any_update`] normalizes every update.
+pub fn normalize_update(
+    policy: &IdentityCreationPolicy,
+    context: &RequestContext<'_>,
+    envelope: RequestEnvelope,
+    entry: &IdentityEntryFacts,
+    spec: &UpdateIdentitySpec,
+) -> Result<NormalizedRequest, IdentityRefusal> {
+    match normalize_any_update(policy, context, envelope, entry, spec)? {
+        NormalizedUpdate::Classes(normalized) => Ok(normalized),
+        NormalizedUpdate::ToolsAlone(_) => Err(refused(
+            IdentityRefusalKind::Unsupported {
+                feature: TOOLS_ALONE_HAS_ITS_OWN_NORMAL_FORM.to_owned(),
+            },
+            "set.tool_overrides",
+        )),
+    }
 }
 
 /// Normalize a removal of the identity `entry`.
@@ -1612,6 +2095,8 @@ pub fn normalize_remove(
             consequences: BTreeSet::new(),
         },
         plan,
+        tools_right_at: None,
+        tools_outcome: None,
     })
 }
 
@@ -1649,6 +2134,8 @@ fn normalize_whole_identity(
             consequences: BTreeSet::new(),
         },
         plan,
+        tools_right_at: None,
+        tools_outcome: None,
     })
 }
 

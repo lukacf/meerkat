@@ -345,6 +345,11 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `member_instruction_blocked`: `Map<AgentIdentity, MemberInstructionBlock>`
 - `member_dispatch_admission_lineage`: `Map<AgentIdentity, AgentRuntimeId>`
 - `member_instruction_lineage`: `Map<AgentIdentity, AgentIdentity>`
+- `member_release_closing`: `Map<AgentIdentity, AgentRuntimeId>`
+- `owner_archive_cleanup_cleared`: `Bool`
+- `member_operation_owner_ended`: `Set<AgentIdentity>`
+- `member_released_from_owner`: `Set<AgentIdentity>`
+- `placed_retirement_quiesce`: `Map<AgentRuntimeId, PlacedRetirementQuiesce>`
 
 ## Inputs
 - `RunFlow`(run_id: RunId, step_ids: Set<StepId>, ordered_steps: Seq<StepId>, step_status: Map<StepId, Option<StepRunStatus>>, output_recorded: Map<StepId, Bool>, step_condition_results: Map<StepId, Option<Bool>>, step_has_conditions: Map<StepId, Bool>, step_dependencies: Map<StepId, Seq<StepId>>, step_dependency_modes: Map<StepId, DependencyMode>, step_branches: Map<StepId, Option<BranchId>>, step_collection_policies: Map<StepId, CollectionPolicyKind>, step_quorum_thresholds: Map<StepId, u32>, step_target_counts: Map<StepId, u64>, step_target_success_counts: Map<StepId, u64>, step_target_terminal_failure_counts: Map<StepId, u64>, escalation_threshold: u64, max_step_retries: u32, max_active_nodes: u64, max_active_frames: u64, max_frame_depth: u64)
@@ -621,6 +626,17 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `RecordMemberDispatchAdmissionLineage`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId)
 - `RecordMemberInstructionLineage`(agent_identity: AgentIdentity, root_identity: AgentIdentity)
 - `AuthorizeExternalPeerReciprocalTrustRemoval`(key: ExternalPeerKey, agent_identity: AgentIdentity)
+- `ResolvePeerWakeAdmission`(agent_identity: AgentIdentity, signer_peer_id: PeerId)
+- `BeginMemberReleaseClose`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, fence_token: FenceToken)
+- `ResolveMemberReleaseClosed`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId)
+- `EndMemberReleaseClose`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId)
+- `ClearOwnerArchiveCleanup`
+- `MarkMemberOperationOwnerEnded`(agent_identity: AgentIdentity)
+- `UnmarkMemberOperationOwnerEnded`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, fence_token: FenceToken, session_id: Option<SessionId>)
+- `ReleaseMemberOperationOwner`(agent_identity: AgentIdentity, conditioned: Bool, closed_live_registration: Bool, reports_to_owner: Bool, agent_runtime_id: AgentRuntimeId, fence_token: FenceToken, session_id: SessionId)
+- `RecordExplicitResumeMemberOperationOwnerEndedDormant`(attempt: ResumeAttemptId, agent_identity: AgentIdentity, binding: ResumeMemberBinding)
+- `BeginPlacedMemberRetirementQuiesce`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, fence_token: FenceToken)
+- `ResolvePlacedMemberRetirementQuiesce`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, outcome: PlacedRetirementQuiesce)
 
 ## Signals
 - `ObserveRuntimeReady`(agent_runtime_id: AgentRuntimeId, fence_token: FenceToken, runtime_epoch_id: Option<RuntimeEpochId>)
@@ -729,6 +745,11 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `RecoverRowlessCreatedEntry`(agent_identity: AgentIdentity)
 - `EndIdentityLife`(agent_identity: AgentIdentity)
 - `RecoverIdentityLifeResets`(resets: u64)
+- `RecoverOwnerArchiveCleanupCleared`
+- `RecoverMemberOperationOwnerEnded`(agent_identity: AgentIdentity)
+- `RecoverMemberReleasedFromOperationOwner`(agent_identity: AgentIdentity)
+- `RecoverMemberOperationOwnerEndNotApplied`(agent_identity: AgentIdentity)
+- `RecoverMemberSeatBegan`(agent_identity: AgentIdentity)
 
 ## Effects
 - `HoldMemberRunStarts`
@@ -937,8 +958,19 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `DeclaredRosterSealRefused`
 - `MemberDispatchAdmissionResolved`(lineage: MemberDispatchAdmissionLineage, host_answer: MemberDispatchAdmissionHostAnswer, verdict: MemberDispatchAdmissionVerdict)
 - `ExternalPeerReciprocalTrustRemovalRequested`(key: ExternalPeerKey, edge: ExternalPeerEdge, peer_id: PeerId, epoch: u64)
+- `PeerWakeAdmissionResolved`(agent_identity: AgentIdentity, signer_peer_id: PeerId, linked: Bool)
+- `OwnerArchiveCleanupCleared`
+- `MemberOperationOwnerEndedMarked`(agent_identity: AgentIdentity)
+- `MemberOperationOwnerEndedUnmarked`(agent_identity: AgentIdentity)
+- `MemberReleasedFromOperationOwner`(agent_identity: AgentIdentity)
+- `SessionProvisionOperationOwnerEnded`(agent_identity: AgentIdentity, session_id: SessionId)
+- `MemberLiveMaterializationOperationOwnerEnded`(agent_identity: AgentIdentity, observation: MemberLiveMaterializationObservationKind, reason: String)
+- `MemberWakeRefusedOperationOwnerEnded`(agent_identity: AgentIdentity, cause: MemberWakeCause)
+- `ExplicitResumeMemberOperationOwnerEnded`(agent_identity: AgentIdentity)
 
 ## Helpers
+- `mob_machine_placed_carrier_binding_active`(member_placement: Map<AgentIdentity, HostId>, current_binding_generations: Map<AgentIdentity, u64>, host_bind_phase: Map<HostId, HostBindPhase>, host_binding_generations: Map<HostId, u64>, agent_identity: AgentIdentity) -> `Bool`
+- `mob_machine_placed_carrier_binding_confirmed_revoked`(member_placement: Map<AgentIdentity, HostId>, current_binding_generations: Map<AgentIdentity, u64>, host_bind_phase: Map<HostId, HostBindPhase>, confirmed_revocations: Set<HostBindingGenerationTombstone>, agent_identity: AgentIdentity) -> `Bool`
 - `identity_reconcile_decision`(intent: IdentityAuthorityCondition, lease: IdentityLeaseCondition, replacement: IdentityReplacementCondition, external_binding_required: Bool, initial_delivery_required: Bool, session_creation_receipt: IdentityReceiptCondition, retirement_receipt: IdentityReceiptCondition, session: IdentitySessionCondition, runtime: IdentityResourceCondition, member: IdentityResourceCondition, external_binding_receipt: IdentityReceiptCondition, external_trust: IdentityExternalTrustCondition, external_ceremony: IdentityExternalCeremonyCondition, initial_delivery_receipt: IdentityReceiptCondition, initial_delivery: IdentityInitialDeliveryCondition, wiring: IdentityResourceCondition) -> `IdentityReconcileDecision`
 - `legacy_adoption_verdict`(is_entry: Bool, declared_entry: Bool, name_reserved: Bool, seated: Bool, observation_current: Bool, durable_identity_marker: Bool, own_identity_label: Bool, listed: Bool, intent_row: Bool, hosted: Bool, session_bound: Bool, retiring: Bool) -> `LegacyIdentityEntryAdoptionKind`
 - `identity_entry_verdict`(composition_authoritative: Bool, intent_managed: Bool, worker_holds_name: Bool, lifecycle_in_flight: Bool, seated: Bool, ever_created: Bool, placement: EntryPlacementKind, held_creation: Bool, profile_matches: Bool, migration_declared_from_current: Bool, session_memory_only: Bool, mode_matches: Bool, resume_role_moved: Bool, migration_declared_from_resume_role: Bool, preparation_required: Bool, record_only: Bool) -> `IdentityEntryVerdict`
@@ -958,7 +990,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `preparation_settle_verdict`(composition_authoritative: Bool, preparation_pending: Bool, constructed: Bool, attempt_named: Bool, names_held_attempt: Bool, names_activating_attempt: Bool, construction_open: Bool, before_deadline: Bool, binding_matches: Bool) -> `PreparationSettleVerdict`
 - `construction_end_verdict`(names_held_attempt: Bool, names_activating_attempt: Bool, end: ConstructionEndKind) -> `ConstructionEndVerdict`
 - `member_wake_refusal`(member_present: Bool, session_bound: Bool, placed: Bool, broken: Bool, retiring: Bool, mob_admitting: Bool, composition_authoritative: Bool, origin_open: Bool, host_pending: Bool, input_class: PeerInputClass, sender_waking: Bool, observed_missing: Bool, phase: Option<MemberMaterializationPhase>) -> `Option<MemberWakeRefusalKind>`
-- `member_boot_materialization`(policy: MemberRestorePolicyKind, composition_authoritative: Bool, host_pending: Bool, origin_open: Bool, obligation: MemberRecoveryObligationKind, kickoff_pending: Bool, network_transport: Bool, orchestrator_notified: Bool, has_durable_endpoint: Bool, host_required: Bool, session_unborn: Bool) -> `BootMaterializationKind`
+- `member_may_be_woken`(released_refusal: Option<MemberWakeRefusalKind>, phase: Option<MemberMaterializationPhase>, observed_missing: Bool, owner_ended: Bool, released_from_owner: Bool) -> `Bool`
+- `member_boot_materialization`(policy: MemberRestorePolicyKind, composition_authoritative: Bool, host_pending: Bool, origin_open: Bool, obligation: MemberRecoveryObligationKind, kickoff_pending: Bool, network_transport: Bool, orchestrator_notified: Bool, has_durable_endpoint: Bool, host_required: Bool, session_unborn: Bool, owner_ended: Bool) -> `BootMaterializationKind`
 - `peer_notice_disposition`(recipient_phase: Option<MemberMaterializationPhase>, sender_phase: Option<MemberMaterializationPhase>, notice_class: PeerInputClass) -> `PeerNoticeDisposition`
 - `member_registration_releasable`(residency: Option<MemberMaterializationPhase>, placed: Bool, sealed: Bool, has_endpoint: Bool, epoch_recorded: Bool, wired_to_placed: Bool) -> `Bool`
 - `member_release_verdict`(seated: Bool, placed: Bool, residency: Option<MemberMaterializationPhase>, releasable: Bool, wired_to_placed: Bool) -> `MemberReleaseVerdict`
@@ -1082,6 +1115,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `owner_bridge_cleanup_requires_owner`
 - `implicit_delegation_requires_owner`
 - `implicit_delegation_requires_cleanup`
+- `owner_archive_cleanup_cleared_requires_owed_cleanup`
 - `placement_never_targets_half_bound_host`
 - `placed_members_require_owner_bridge`
 - `live_endpoints_subset_of_bound_hosts`
@@ -1097,6 +1131,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `placed_completion_lifecycle_intent_matches_quiesce`
 - `placed_completion_lifecycle_intent_owns_no_adaptive_custody`
 - `placed_completion_custody_is_input_and_sequence_injective`
+- `kickoff_starting_excludes_pending_and_cancelled`
 - `placed_kickoff_custody_sets_are_disjoint`
 - `placed_kickoff_custody_is_identity_and_input_injective`
 - `retained_placed_kickoff_correlations_are_injective_and_live`
@@ -1124,6 +1159,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `candidate_composition_never_wakes`
 - `waking_has_an_open_attempt`
 - `attempt_and_epoch_follow_the_phase`
+- `release_closing_follows_the_phase`
 - `only_a_running_mob_wakes`
 - `rotation_intent_is_a_retiring_member`
 - `rotation_target_recorded_with_its_intent`
@@ -4670,6 +4706,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `runtime_recovered`
   - `no_prior_session_binding`
   - `replacing_absent`
+  - `operation_owner_not_ended`
   - `endpoint_present_after_seal`
 - Emits: `MemberSessionBindingChanged`, `SessionProvisionOperationOwnerAuthorized`, `PublishWakeRoute`
 - To: `Running`
@@ -4684,6 +4721,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `replacing_present`
   - `replacing_matches_current`
   - `replacement_changes_binding`
+  - `operation_owner_not_ended`
 - Emits: `MemberSessionBindingChanged`, `SessionProvisionOperationOwnerAuthorized`, `PublishWakeRoute`
 - To: `Running`
 
@@ -4696,6 +4734,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `prior_session_binding_present`
   - `binding_already_current`
   - `replacing_absent_or_current`
+  - `operation_owner_not_ended`
 - Emits: `SessionProvisionOperationOwnerAuthorized`
 - To: `Running`
 
@@ -5107,6 +5146,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Running`
 - On: `RecoverRosterMemberRetiring`(agent_identity, agent_runtime_id, fence_token, generation, session_id, host_id)
 - Guards:
+  - `not_already_retiring`
   - `runtime_recovered`
   - `identity_matches`
   - `generation_matches`
@@ -7289,6 +7329,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `expected_session_named`
   - `session_binding_differs`
   - `not_external_work_to_an_identity_member`
+  - `member_not_retiring`
+  - `external_addressability_not_rejected`
+  - `internal_route_not_rejected`
 - Emits: `SubmitWorkRejected`
 - To: `Running`
 
@@ -7307,6 +7350,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `session_binding_matches`
   - `member_not_dormant`
   - `member_not_waking`
+  - `member_release_not_closing`
 - Emits: `AppendLifecycleJournal`, `RequestRuntimeRetire`, `RequestKickoffQuiesce`
 - To: `Running`
 
@@ -7558,6 +7602,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `session_binding_matches`
   - `member_not_dormant`
   - `member_not_waking`
+  - `member_release_not_closing`
 - Emits: `AppendLifecycleJournal`, `RequestRuntimeRetire`, `RequestSessionIngressDetachForMobDestroy`, `RequestKickoffQuiesce`
 - To: `Running`
 
@@ -7599,6 +7644,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `session_binding_matches`
   - `member_not_dormant`
   - `member_not_waking`
+  - `member_release_not_closing`
 - Emits: `AppendLifecycleJournal`, `RequestRuntimeRetire`, `RequestSessionIngressDetachForMobDestroy`, `RequestKickoffQuiesce`
 - To: `Stopped`
 
@@ -8425,6 +8471,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `composition_authoritative`
   - `endpoint_present_after_seal`
   - `durable_snapshot_present`
+  - `operation_owner_not_ended`
 - Emits: `MemberLiveMaterializationClassified`
 - To: `Running`
 
@@ -8841,6 +8888,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `UnwireMembers`(edge)
 - Guards:
   - `edge_currently_wired`
+  - `retiring_placed_endpoint_quiesce_resolved`
 - Emits: `WiringGraphChanged`, `EmitWiringLifecycleNotice`
 - To: `Running`
 
@@ -8862,6 +8910,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `generation_matches`
   - `fence_token_matches`
   - `member_retiring`
+  - `placed_retirement_quiesce_resolved`
 - Emits: `WiringGraphChanged`
 - To: `Running`
 
@@ -8876,6 +8925,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `generation_matches`
   - `fence_token_matches`
   - `member_retiring`
+  - `placed_retirement_quiesce_resolved`
 - Emits: `WiringGraphChanged`
 - To: `Stopped`
 
@@ -8890,6 +8940,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `generation_matches`
   - `fence_token_matches`
   - `member_retiring`
+  - `placed_retirement_quiesce_resolved`
 - To: `Running`
 
 ### `CleanupRetiringMemberWiringAlreadyAbsentStopped`
@@ -8903,6 +8954,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `generation_matches`
   - `fence_token_matches`
   - `member_retiring`
+  - `placed_retirement_quiesce_resolved`
 - To: `Stopped`
 
 ### `RestoreRetiringMemberWiringRunning`
@@ -9040,6 +9092,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `edge_b_current_endpoint_registered`
   - `edge_a_current_peer_id_matches_endpoint`
   - `edge_b_current_peer_id_matches_endpoint`
+  - `retiring_placed_endpoint_quiesce_resolved`
 - Emits: `MemberTrustUnwiringRequested`
 - To: `Running`
 
@@ -9063,6 +9116,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `edge_b_current_endpoint_registered`
   - `edge_a_current_peer_id_matches_endpoint`
   - `edge_b_current_peer_id_matches_endpoint`
+  - `retiring_placed_endpoint_quiesce_resolved`
 - Emits: `MemberTrustUnwiringRequested`
 - To: `Stopped`
 
@@ -9106,6 +9160,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `retiring_generation_matches`
   - `retiring_fence_matches`
   - `retiring_member_marked`
+  - `placed_retirement_quiesce_resolved`
   - `retiring_recipient_or_preserved_respawn_topology`
   - `retiring_recipient_or_wired_survivor`
   - `filtered_overlay_member_endpoints_complete`
@@ -9138,6 +9193,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `edge_matches_members`
   - `a_member_peer_registered`
   - `b_member_peer_registered`
+  - `retiring_placed_endpoint_quiesce_resolved`
 - Emits: `MemberTrustUnwiringRequested`
 - To: `Running`
 
@@ -9149,6 +9205,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `edge_matches_members`
   - `a_member_peer_registered`
   - `b_member_peer_registered`
+  - `retiring_placed_endpoint_quiesce_resolved`
 - Emits: `MemberTrustUnwiringRequested`
 - To: `Stopped`
 
@@ -9159,6 +9216,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `edge_matches_members`
   - `a_member_peer_registered`
   - `b_member_peer_registered`
+  - `retiring_placed_endpoint_quiesce_resolved`
 - Emits: `MemberTrustUnwiringRequested`
 - To: `Running`
 
@@ -9169,6 +9227,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `edge_matches_members`
   - `a_member_peer_registered`
   - `b_member_peer_registered`
+  - `retiring_placed_endpoint_quiesce_resolved`
 - Emits: `MemberTrustUnwiringRequested`
 - To: `Stopped`
 
@@ -9203,6 +9262,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `generation_matches`
   - `fence_token_matches`
   - `member_retiring`
+  - `placed_retirement_quiesce_resolved`
 - Emits: `MemberTrustUnwiringRequested`
 - To: `Running`
 
@@ -9217,6 +9277,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `generation_matches`
   - `fence_token_matches`
   - `member_retiring`
+  - `placed_retirement_quiesce_resolved`
 - Emits: `MemberTrustUnwiringRequested`
 - To: `Stopped`
 
@@ -9328,6 +9389,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `generation_matches`
   - `fence_token_matches`
   - `member_retiring`
+  - `placed_retirement_quiesce_resolved`
   - `local_member_peer_registered`
   - `retiring_runtime_registered`
 - Emits: `WiringGraphChanged`, `ExternalPeerTrustUnwiringRequested`
@@ -9345,6 +9407,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `generation_matches`
   - `fence_token_matches`
   - `member_retiring`
+  - `placed_retirement_quiesce_resolved`
   - `local_member_peer_registered`
   - `retiring_runtime_registered`
 - Emits: `WiringGraphChanged`, `ExternalPeerTrustUnwiringRequested`
@@ -9396,6 +9459,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `generation_matches`
   - `fence_token_matches`
   - `member_retiring`
+  - `placed_retirement_quiesce_resolved`
   - `retiring_peer_endpoint_retained`
   - `retiring_peer_id_retained`
 - Emits: `WiringGraphChanged`
@@ -9413,6 +9477,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `generation_matches`
   - `fence_token_matches`
   - `member_retiring`
+  - `placed_retirement_quiesce_resolved`
   - `retiring_peer_endpoint_retained`
   - `retiring_peer_id_retained`
 - Emits: `WiringGraphChanged`
@@ -9734,6 +9799,27 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `HostRevoked`
 - To: `Running`
 
+### `RevokeHostNotRunningStopped`
+- From: `Stopped`
+- On: `RevokeHost`(host_id, binding_generation)
+- Guards:
+  - `host_tracked`
+  - `binding_generation_exact`
+  - `placed_kickoff_custody_drained_for_host`
+- Emits: `HostRevoked`
+- To: `Stopped`
+
+### `RevokeHostNotRunningCompleted`
+- From: `Completed`
+- On: `RevokeHost`(host_id, binding_generation)
+- Guards:
+  - `completed_only_under_destroy`
+  - `host_tracked`
+  - `binding_generation_exact`
+  - `placed_kickoff_custody_drained_for_host`
+- Emits: `HostRevoked`
+- To: `Completed`
+
 ### `RecoverOrdinaryHostBindRequestRunning`
 - From: `Running`
 - On: `RecoverHostBindRequest`(host_id, expected_endpoint, binding_generation, replacement)
@@ -9867,7 +9953,6 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RecoverHostBindingGenerationHighwater`(host_id, binding_generation)
 - Guards:
   - `binding_generation_positive`
-  - `binding_generation_not_regressed`
 - To: `Running`
 
 ### `RecoverHostBindingGenerationHighwaterStopped`
@@ -9875,7 +9960,6 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RecoverHostBindingGenerationHighwater`(host_id, binding_generation)
 - Guards:
   - `binding_generation_positive`
-  - `binding_generation_not_regressed`
 - To: `Stopped`
 
 ### `RecoverHostBindingGenerationHighwaterCompleted`
@@ -9883,7 +9967,6 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RecoverHostBindingGenerationHighwater`(host_id, binding_generation)
 - Guards:
   - `binding_generation_positive`
-  - `binding_generation_not_regressed`
 - To: `Completed`
 
 ### `RecoverHostBindingGenerationHighwaterDestroyed`
@@ -9891,7 +9974,6 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RecoverHostBindingGenerationHighwater`(host_id, binding_generation)
 - Guards:
   - `binding_generation_positive`
-  - `binding_generation_not_regressed`
 - To: `Destroyed`
 
 ### `RecoverConfirmedHostBindingRevocationRunning`
@@ -9944,6 +10026,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `placed_endpoints_binding_active`
   - `host_owns_edge_endpoint`
   - `edge_endpoints_published`
+  - `retiring_placed_endpoint_quiesce_resolved`
 - Emits: `RouteInstallRequested`
 - To: `Running`
 
@@ -10026,6 +10109,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `local_member_placed_on_host`
   - `placed_binding_active`
   - `local_endpoint_published`
+  - `retiring_placed_endpoint_quiesce_resolved`
 - Emits: `ExternalRouteInstallRequested`
 - To: `Running`
 
@@ -12475,6 +12559,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeMobEventRouterMemberRemoval`(agent_identity)
 - Guards:
   - `identity_present`
+  - `session_bound`
   - `runtime_not_live`
 - Emits: `AuthorizeMobEventRouterMemberRemoval`
 - To: `Running`
@@ -12484,6 +12569,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeMobEventRouterMemberRemoval`(agent_identity)
 - Guards:
   - `identity_present`
+  - `session_bound`
   - `runtime_not_live`
 - Emits: `AuthorizeMobEventRouterMemberRemoval`
 - To: `Stopped`
@@ -12493,6 +12579,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeMobEventRouterMemberRemoval`(agent_identity)
 - Guards:
   - `identity_present`
+  - `session_bound`
   - `runtime_not_live`
 - Emits: `AuthorizeMobEventRouterMemberRemoval`
 - To: `Completed`
@@ -12502,6 +12589,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeMobEventRouterMemberRemoval`(agent_identity)
 - Guards:
   - `identity_present`
+  - `session_bound`
   - `runtime_not_live`
 - Emits: `AuthorizeMobEventRouterMemberRemoval`
 - To: `Destroyed`
@@ -13679,6 +13767,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `session_matches_releasing`
   - `member_not_dormant`
   - `member_not_waking`
+  - `member_release_not_closing`
   - `runtime_retire_routable`
 - Emits: `AppendLifecycleJournal`, `RequestRuntimeRetire`, `RequestSessionIngressDetachForMobDestroy`, `MemberSessionBindingChanged`, `RequestKickoffQuiesce`
 - To: `Running`
@@ -13749,6 +13838,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `session_binding_matches`
   - `member_not_dormant`
   - `member_not_waking`
+  - `member_release_not_closing`
   - `runtime_retire_routable`
 - Emits: `AppendLifecycleJournal`, `RequestRuntimeRetire`, `RequestKickoffQuiesce`
 - To: `Running`
@@ -13799,6 +13889,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `session_matches_releasing`
   - `member_not_dormant`
   - `member_not_waking`
+  - `member_release_not_closing`
   - `runtime_retire_routable`
 - Emits: `AppendLifecycleJournal`, `RequestRuntimeRetire`, `RequestSessionIngressDetachForMobDestroy`, `MemberSessionBindingChanged`, `RequestKickoffQuiesce`
 - To: `Stopped`
@@ -13913,6 +14004,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `session_binding_matches`
   - `member_not_dormant`
   - `member_not_waking`
+  - `member_release_not_closing`
   - `runtime_retire_routable`
 - Emits: `AppendLifecycleJournal`, `RequestRuntimeRetire`, `RequestKickoffQuiesce`
 - To: `Stopped`
@@ -14403,6 +14495,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `current_session`
   - `member_dormant`
   - `composition_authoritative`
+  - `operation_owner_not_ended`
 - To: `Running`
 
 ### `ClassifyExplicitResumeMemberLiveRevivable`
@@ -16205,6 +16298,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `WakeMember`(agent_identity, cause, observed_missing, input_class, sender_waking)
 - Guards:
   - `wake_not_refused`
+  - `member_may_be_woken`
   - `member_dormant`
 - Emits: `MemberWakeClassified`, `MaterializeMember`
 - To: `Running`
@@ -16214,6 +16308,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `WakeMember`(agent_identity, cause, observed_missing, input_class, sender_waking)
 - Guards:
   - `wake_not_refused`
+  - `member_may_be_woken`
   - `member_waking`
 - Emits: `MemberWakeClassified`
 - To: `Running`
@@ -16223,6 +16318,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `WakeMember`(agent_identity, cause, observed_missing, input_class, sender_waking)
 - Guards:
   - `wake_not_refused`
+  - `member_may_be_woken`
   - `member_live`
 - Emits: `MemberWakeClassified`
 - To: `Running`
@@ -16556,7 +16652,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `attempt_open`
   - `no_build_preparation_to_record`
-- Emits: `MemberWakeFeedbackResolved`
+- Emits: `MemberWakeFeedbackResolved`, `OwedMemberWakesRecorded`
 - To: `Running`
 
 ### `ResolveMemberRevivalRetryableBuildPreparationRunning`
@@ -16566,7 +16662,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `attempt_open`
   - `build_preparation_refused`
   - `no_host_preparation_owed`
-- Emits: `MemberWakeFeedbackResolved`, `MemberBuildPreparationRetryArmed`
+- Emits: `MemberWakeFeedbackResolved`, `MemberBuildPreparationRetryArmed`, `OwedMemberWakesRecorded`
 - To: `Running`
 
 ### `AbandonMemberWakeDormantRunning`
@@ -16575,7 +16671,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `attempt_open`
   - `abandon_to_dormant`
-- Emits: `MemberWakeFeedbackResolved`
+- Emits: `MemberWakeFeedbackResolved`, `OwedMemberWakesRecorded`
 - To: `Running`
 
 ### `AbandonMemberWakeBrokenRunning`
@@ -16897,6 +16993,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `member_live`
   - `composition_authoritative`
   - `endpoint_present_after_seal`
+  - `operation_owner_not_ended`
 - To: `Running`
 
 ### `AuthorizeExplicitResumeMemberJoinRunning`
@@ -16915,6 +17012,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `current_fence`
   - `current_session`
   - `member_waking`
+  - `operation_owner_not_ended`
 - To: `Running`
 
 ### `AuthorizeExplicitResumeMemberHeldRunning`
@@ -17333,6 +17431,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `second_end_placed`
   - `first_end_dormant`
   - `first_end_wake_admitted`
+  - `first_end_may_be_woken`
 - Emits: `WiringGraphChanged`, `EmitWiringLifecycleNotice`, `MaterializeMember`
 - To: `Running`
 
@@ -17347,6 +17446,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `first_end_placed`
   - `second_end_dormant`
   - `second_end_wake_admitted`
+  - `second_end_may_be_woken`
 - Emits: `WiringGraphChanged`, `EmitWiringLifecycleNotice`, `MaterializeMember`
 - To: `Running`
 
@@ -17366,6 +17466,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `second_end_placed`
   - `first_end_dormant`
   - `first_end_wake_admitted`
+  - `first_end_may_be_woken`
 - Emits: `WiringGraphChanged`, `MemberTrustWiringRequested`, `EmitWiringLifecycleNotice`, `MaterializeMember`
 - To: `Running`
 
@@ -17385,6 +17486,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `first_end_placed`
   - `second_end_dormant`
   - `second_end_wake_admitted`
+  - `second_end_may_be_woken`
 - Emits: `WiringGraphChanged`, `MemberTrustWiringRequested`, `EmitWiringLifecycleNotice`, `MaterializeMember`
 - To: `Running`
 
@@ -21333,11 +21435,547 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `highwater_recovery_open`
 - To: `Destroyed`
 
+### `ResolvePeerWakeAdmissionRunning`
+- From: `Running`
+- On: `ResolvePeerWakeAdmission`(agent_identity, signer_peer_id)
+- Emits: `PeerWakeAdmissionResolved`
+- To: `Running`
+
+### `BeginMemberReleaseCloseRunning`
+- From: `Running`
+- On: `BeginMemberReleaseClose`(agent_identity, agent_runtime_id, fence_token)
+- Guards:
+  - `identity_binding_matches`
+  - `fence_token_matches`
+  - `member_is_local`
+  - `member_live`
+  - `member_release_not_closing`
+- To: `Running`
+
+### `BeginMemberReleaseCloseStopped`
+- From: `Stopped`
+- On: `BeginMemberReleaseClose`(agent_identity, agent_runtime_id, fence_token)
+- Guards:
+  - `identity_binding_matches`
+  - `fence_token_matches`
+  - `member_is_local`
+  - `member_live`
+  - `member_release_not_closing`
+- To: `Stopped`
+
+### `BeginMemberReleaseCloseCompleted`
+- From: `Completed`
+- On: `BeginMemberReleaseClose`(agent_identity, agent_runtime_id, fence_token)
+- Guards:
+  - `identity_binding_matches`
+  - `fence_token_matches`
+  - `member_is_local`
+  - `member_live`
+  - `member_release_not_closing`
+- To: `Completed`
+
+### `ResolveMemberReleaseClosedRunning`
+- From: `Running`
+- On: `ResolveMemberReleaseClosed`(agent_identity, agent_runtime_id)
+- Guards:
+  - `release_closing_marked`
+- Emits: `MemberMaterializationReleased`, `OwedMemberWakesRecorded`
+- To: `Running`
+
+### `ResolveMemberReleaseClosedStopped`
+- From: `Stopped`
+- On: `ResolveMemberReleaseClosed`(agent_identity, agent_runtime_id)
+- Guards:
+  - `release_closing_marked`
+- Emits: `MemberMaterializationReleased`, `OwedMemberWakesRecorded`
+- To: `Stopped`
+
+### `ResolveMemberReleaseClosedCompleted`
+- From: `Completed`
+- On: `ResolveMemberReleaseClosed`(agent_identity, agent_runtime_id)
+- Guards:
+  - `release_closing_marked`
+- Emits: `MemberMaterializationReleased`, `OwedMemberWakesRecorded`
+- To: `Completed`
+
+### `ResolveMemberReleaseClosedStaleRunning`
+- From: `Running`
+- On: `ResolveMemberReleaseClosed`(agent_identity, agent_runtime_id)
+- Guards:
+  - `release_closing_not_marked`
+- To: `Running`
+
+### `ResolveMemberReleaseClosedStaleStopped`
+- From: `Stopped`
+- On: `ResolveMemberReleaseClosed`(agent_identity, agent_runtime_id)
+- Guards:
+  - `release_closing_not_marked`
+- To: `Stopped`
+
+### `ResolveMemberReleaseClosedStaleCompleted`
+- From: `Completed`
+- On: `ResolveMemberReleaseClosed`(agent_identity, agent_runtime_id)
+- Guards:
+  - `release_closing_not_marked`
+- To: `Completed`
+
+### `ResolveMemberReleaseClosedStaleDestroyed`
+- From: `Destroyed`
+- On: `ResolveMemberReleaseClosed`(agent_identity, agent_runtime_id)
+- Guards:
+  - `release_closing_not_marked`
+- To: `Destroyed`
+
+### `EndMemberReleaseCloseRunning`
+- From: `Running`
+- On: `EndMemberReleaseClose`(agent_identity, agent_runtime_id)
+- To: `Running`
+
+### `EndMemberReleaseCloseStopped`
+- From: `Stopped`
+- On: `EndMemberReleaseClose`(agent_identity, agent_runtime_id)
+- To: `Stopped`
+
+### `EndMemberReleaseCloseCompleted`
+- From: `Completed`
+- On: `EndMemberReleaseClose`(agent_identity, agent_runtime_id)
+- To: `Completed`
+
+### `EndMemberReleaseCloseDestroyed`
+- From: `Destroyed`
+- On: `EndMemberReleaseClose`(agent_identity, agent_runtime_id)
+- To: `Destroyed`
+
+### `ClearOwnerArchiveCleanupRunning`
+- From: `Running`
+- On: `ClearOwnerArchiveCleanup`()
+- Guards:
+  - `lifecycle_origin_open`
+  - `owner_archive_cleanup_owed`
+  - `not_implicit_delegation_mob`
+- Emits: `OwnerArchiveCleanupCleared`
+- To: `Running`
+
+### `ClearOwnerArchiveCleanupNothingToClear`
+- From: `Running`
+- On: `ClearOwnerArchiveCleanup`()
+- Guards:
+  - `nothing_to_clear`
+- To: `Running`
+
+### `RecoverOwnerArchiveCleanupClearedRunning`
+- From: `Running`
+- On: `RecoverOwnerArchiveCleanupCleared`()
+- Guards:
+  - `replay_not_sealed`
+  - `owner_archive_cleanup_bound`
+  - `not_implicit_delegation_mob`
+- To: `Running`
+
+### `ClearOwnerArchiveCleanupLifecycleQuiescing`
+- From: `Running`
+- On: `ClearOwnerArchiveCleanup`()
+- Guards:
+  - `lifecycle_origin_closed`
+  - `owner_archive_cleanup_owed`
+  - `not_implicit_delegation_mob`
+- To: `Running`
+
+### `MarkMemberOperationOwnerEndedRunning`
+- From: `Running`
+- On: `MarkMemberOperationOwnerEnded`(agent_identity)
+- Guards:
+  - `member_seated`
+  - `not_released_from_owner`
+  - `not_marked`
+- Emits: `MemberOperationOwnerEndedMarked`
+- To: `Running`
+
+### `MarkMemberOperationOwnerEndedNoChange`
+- From: `Running`
+- On: `MarkMemberOperationOwnerEnded`(agent_identity)
+- Guards:
+  - `not_seated_or_released_or_marked`
+- To: `Running`
+
+### `UnmarkMemberOperationOwnerEndedRunning`
+- From: `Running`
+- On: `UnmarkMemberOperationOwnerEnded`(agent_identity, agent_runtime_id, fence_token, session_id)
+- Guards:
+  - `marked`
+  - `scope_current`
+- Emits: `MemberOperationOwnerEndedUnmarked`
+- To: `Running`
+
+### `UnmarkMemberOperationOwnerEndedNoChange`
+- From: `Running`
+- On: `UnmarkMemberOperationOwnerEnded`(agent_identity, agent_runtime_id, fence_token, session_id)
+- Guards:
+  - `not_marked_or_scope_not_current`
+- To: `Running`
+
+### `ReleaseMemberOperationOwnerRecorded`
+- From: `Running`
+- On: `ReleaseMemberOperationOwner`(agent_identity, conditioned, closed_live_registration, reports_to_owner, agent_runtime_id, fence_token, session_id)
+- Guards:
+  - `session_binding_present`
+  - `release_applies`
+  - `scope_current`
+  - `something_to_record`
+- Emits: `MemberReleasedFromOperationOwner`
+- To: `Running`
+
+### `ReleaseMemberOperationOwnerNothingRecorded`
+- From: `Running`
+- On: `ReleaseMemberOperationOwner`(agent_identity, conditioned, closed_live_registration, reports_to_owner, agent_runtime_id, fence_token, session_id)
+- Guards:
+  - `nothing_to_record`
+- To: `Running`
+
+### `RecoverMemberOperationOwnerEndedRunning`
+- From: `Running`
+- On: `RecoverMemberOperationOwnerEnded`(agent_identity)
+- Guards:
+  - `replay_not_sealed`
+- To: `Running`
+
+### `RecoverMemberReleasedFromOperationOwnerRunning`
+- From: `Running`
+- On: `RecoverMemberReleasedFromOperationOwner`(agent_identity)
+- Guards:
+  - `replay_not_sealed`
+- To: `Running`
+
+### `RecoverMemberOperationOwnerEndNotAppliedRunning`
+- From: `Running`
+- On: `RecoverMemberOperationOwnerEndNotApplied`(agent_identity)
+- Guards:
+  - `replay_not_sealed`
+- To: `Running`
+
+### `RecoverMemberSessionBindingFreshOwnerEndedRunning`
+- From: `Running`
+- On: `RecoverMemberSessionBinding`(agent_identity, agent_runtime_id, bridge_session_id, replacing)
+- Guards:
+  - `identity_runtime_matches`
+  - `runtime_recovered`
+  - `no_prior_session_binding`
+  - `replacing_absent`
+  - `endpoint_present_after_seal`
+  - `operation_owner_ended`
+- Emits: `MemberSessionBindingChanged`, `SessionProvisionOperationOwnerEnded`, `PublishWakeRoute`
+- To: `Running`
+
+### `RecoverMemberSessionBindingReplacingOwnerEndedRunning`
+- From: `Running`
+- On: `RecoverMemberSessionBinding`(agent_identity, agent_runtime_id, bridge_session_id, replacing)
+- Guards:
+  - `identity_runtime_matches`
+  - `runtime_recovered`
+  - `prior_session_binding_present`
+  - `replacing_present`
+  - `replacing_matches_current`
+  - `replacement_changes_binding`
+  - `operation_owner_ended`
+- Emits: `MemberSessionBindingChanged`, `SessionProvisionOperationOwnerEnded`, `PublishWakeRoute`
+- To: `Running`
+
+### `RecoverMemberSessionBindingAlreadyCurrentOwnerEndedRunning`
+- From: `Running`
+- On: `RecoverMemberSessionBinding`(agent_identity, agent_runtime_id, bridge_session_id, replacing)
+- Guards:
+  - `identity_runtime_matches`
+  - `runtime_recovered`
+  - `prior_session_binding_present`
+  - `binding_already_current`
+  - `replacing_absent_or_current`
+  - `operation_owner_ended`
+- Emits: `SessionProvisionOperationOwnerEnded`
+- To: `Running`
+
+### `RecoverMemberSeatBeganRunning`
+- From: `Running`
+- On: `RecoverMemberSeatBegan`(agent_identity)
+- Guards:
+  - `replay_not_sealed`
+- To: `Running`
+
+### `ClassifyMemberLiveMaterializationOperationOwnerEndedRunning`
+- From: `Running`
+- On: `ClassifyMemberLiveMaterialization`(agent_identity, observation, reason)
+- Guards:
+  - `lifecycle_origin_open`
+  - `identity_present`
+  - `session_binding_present`
+  - `member_live`
+  - `no_explicit_resume_work`
+  - `composition_authoritative`
+  - `endpoint_present_after_seal`
+  - `durable_snapshot_present`
+  - `operation_owner_ended`
+- Emits: `MemberLiveMaterializationOperationOwnerEnded`
+- To: `Running`
+
+### `WakeMemberOperationOwnerEndedRunning`
+- From: `Running`
+- On: `WakeMember`(agent_identity, cause, observed_missing, input_class, sender_waking)
+- Guards:
+  - `no_released_refusal`
+  - `marked_and_not_released`
+- Emits: `MemberWakeRefusedOperationOwnerEnded`
+- To: `Running`
+
+### `MarkMemberOperationOwnerEndedStopped`
+- From: `Stopped`
+- On: `MarkMemberOperationOwnerEnded`(agent_identity)
+- Guards:
+  - `member_seated`
+  - `not_released_from_owner`
+  - `not_marked`
+- Emits: `MemberOperationOwnerEndedMarked`
+- To: `Stopped`
+
+### `MarkMemberOperationOwnerEndedNoChangeStopped`
+- From: `Stopped`
+- On: `MarkMemberOperationOwnerEnded`(agent_identity)
+- Guards:
+  - `not_seated_or_released_or_marked`
+- To: `Stopped`
+
+### `UnmarkMemberOperationOwnerEndedStopped`
+- From: `Stopped`
+- On: `UnmarkMemberOperationOwnerEnded`(agent_identity, agent_runtime_id, fence_token, session_id)
+- Guards:
+  - `marked`
+  - `scope_current`
+- Emits: `MemberOperationOwnerEndedUnmarked`
+- To: `Stopped`
+
+### `UnmarkMemberOperationOwnerEndedNoChangeStopped`
+- From: `Stopped`
+- On: `UnmarkMemberOperationOwnerEnded`(agent_identity, agent_runtime_id, fence_token, session_id)
+- Guards:
+  - `not_marked_or_scope_not_current`
+- To: `Stopped`
+
+### `ReleaseMemberOperationOwnerRecordedStopped`
+- From: `Stopped`
+- On: `ReleaseMemberOperationOwner`(agent_identity, conditioned, closed_live_registration, reports_to_owner, agent_runtime_id, fence_token, session_id)
+- Guards:
+  - `session_binding_present`
+  - `release_applies`
+  - `scope_current`
+  - `something_to_record`
+- Emits: `MemberReleasedFromOperationOwner`
+- To: `Stopped`
+
+### `ReleaseMemberOperationOwnerNothingRecordedStopped`
+- From: `Stopped`
+- On: `ReleaseMemberOperationOwner`(agent_identity, conditioned, closed_live_registration, reports_to_owner, agent_runtime_id, fence_token, session_id)
+- Guards:
+  - `nothing_to_record`
+- To: `Stopped`
+
+### `MarkMemberOperationOwnerEndedCompleted`
+- From: `Completed`
+- On: `MarkMemberOperationOwnerEnded`(agent_identity)
+- Guards:
+  - `member_seated`
+  - `not_released_from_owner`
+  - `not_marked`
+- Emits: `MemberOperationOwnerEndedMarked`
+- To: `Completed`
+
+### `MarkMemberOperationOwnerEndedNoChangeCompleted`
+- From: `Completed`
+- On: `MarkMemberOperationOwnerEnded`(agent_identity)
+- Guards:
+  - `not_seated_or_released_or_marked`
+- To: `Completed`
+
+### `UnmarkMemberOperationOwnerEndedCompleted`
+- From: `Completed`
+- On: `UnmarkMemberOperationOwnerEnded`(agent_identity, agent_runtime_id, fence_token, session_id)
+- Guards:
+  - `marked`
+  - `scope_current`
+- Emits: `MemberOperationOwnerEndedUnmarked`
+- To: `Completed`
+
+### `UnmarkMemberOperationOwnerEndedNoChangeCompleted`
+- From: `Completed`
+- On: `UnmarkMemberOperationOwnerEnded`(agent_identity, agent_runtime_id, fence_token, session_id)
+- Guards:
+  - `not_marked_or_scope_not_current`
+- To: `Completed`
+
+### `ReleaseMemberOperationOwnerRecordedCompleted`
+- From: `Completed`
+- On: `ReleaseMemberOperationOwner`(agent_identity, conditioned, closed_live_registration, reports_to_owner, agent_runtime_id, fence_token, session_id)
+- Guards:
+  - `session_binding_present`
+  - `release_applies`
+  - `scope_current`
+  - `something_to_record`
+- Emits: `MemberReleasedFromOperationOwner`
+- To: `Completed`
+
+### `ReleaseMemberOperationOwnerNothingRecordedCompleted`
+- From: `Completed`
+- On: `ReleaseMemberOperationOwner`(agent_identity, conditioned, closed_live_registration, reports_to_owner, agent_runtime_id, fence_token, session_id)
+- Guards:
+  - `nothing_to_record`
+- To: `Completed`
+
+### `RecoverMemberOperationOwnerEndedCompleted`
+- From: `Completed`
+- On: `RecoverMemberOperationOwnerEnded`(agent_identity)
+- Guards:
+  - `replay_not_sealed`
+- To: `Completed`
+
+### `RecoverMemberReleasedFromOperationOwnerCompleted`
+- From: `Completed`
+- On: `RecoverMemberReleasedFromOperationOwner`(agent_identity)
+- Guards:
+  - `replay_not_sealed`
+- To: `Completed`
+
+### `RecoverMemberOperationOwnerEndNotAppliedCompleted`
+- From: `Completed`
+- On: `RecoverMemberOperationOwnerEndNotApplied`(agent_identity)
+- Guards:
+  - `replay_not_sealed`
+- To: `Completed`
+
+### `AuthorizeExplicitResumeMemberOperationOwnerEndedRunning`
+- From: `Running`
+- On: `AuthorizeExplicitResumeMember`(attempt, agent_identity, binding)
+- Guards:
+  - `exact_resume_attempt`
+  - `resume_not_cancelled`
+  - `member_work_not_pending`
+  - `host_preparation_settled`
+  - `operation_owner_ended`
+  - `member_dormant_live_or_waking`
+- Emits: `ExplicitResumeMemberOperationOwnerEnded`
+- To: `Running`
+
+### `AuthorizeExplicitResumeMemberOperationOwnerEndedStopped`
+- From: `Stopped`
+- On: `AuthorizeExplicitResumeMember`(attempt, agent_identity, binding)
+- Guards:
+  - `exact_resume_attempt`
+  - `resume_not_cancelled`
+  - `member_work_not_pending`
+  - `host_preparation_settled`
+  - `operation_owner_ended`
+  - `member_dormant_live_or_waking`
+- Emits: `ExplicitResumeMemberOperationOwnerEnded`
+- To: `Stopped`
+
+### `RecoverMemberSeatBeganCompleted`
+- From: `Completed`
+- On: `RecoverMemberSeatBegan`(agent_identity)
+- Guards:
+  - `replay_not_sealed`
+- To: `Completed`
+
+### `RecordExplicitResumeMemberOperationOwnerEndedDormantRunning`
+- From: `Running`
+- On: `RecordExplicitResumeMemberOperationOwnerEndedDormant`(attempt, agent_identity, binding)
+- Guards:
+  - `exact_resume_attempt`
+  - `resume_not_cancelled`
+  - `member_work_not_pending`
+  - `host_preparation_settled`
+  - `operation_owner_ended`
+  - `not_released_from_owner`
+  - `member_local`
+  - `member_live`
+  - `current_definition`
+  - `current_runtime`
+  - `current_fence`
+  - `current_session`
+- Emits: `ExplicitResumeMemberOperationOwnerEnded`
+- To: `Running`
+
+### `RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeRunning`
+- From: `Running`
+- On: `RecordExplicitResumeMemberOperationOwnerEndedDormant`(attempt, agent_identity, binding)
+- Guards:
+  - `nothing_to_record`
+- To: `Running`
+
+### `RecordExplicitResumeMemberOperationOwnerEndedDormantStopped`
+- From: `Stopped`
+- On: `RecordExplicitResumeMemberOperationOwnerEndedDormant`(attempt, agent_identity, binding)
+- Guards:
+  - `exact_resume_attempt`
+  - `resume_not_cancelled`
+  - `member_work_not_pending`
+  - `host_preparation_settled`
+  - `operation_owner_ended`
+  - `not_released_from_owner`
+  - `member_local`
+  - `member_live`
+  - `current_definition`
+  - `current_runtime`
+  - `current_fence`
+  - `current_session`
+- Emits: `ExplicitResumeMemberOperationOwnerEnded`
+- To: `Stopped`
+
+### `RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeStopped`
+- From: `Stopped`
+- On: `RecordExplicitResumeMemberOperationOwnerEndedDormant`(attempt, agent_identity, binding)
+- Guards:
+  - `nothing_to_record`
+- To: `Stopped`
+
+### `BeginPlacedMemberRetirementQuiesceRunning`
+- From: `Running`
+- On: `BeginPlacedMemberRetirementQuiesce`(agent_identity, agent_runtime_id, fence_token)
+- Guards:
+  - `identity_binding_matches`
+  - `fence_token_matches`
+  - `member_retiring`
+  - `member_host_owned`
+- To: `Running`
+
+### `BeginPlacedMemberRetirementQuiesceStopped`
+- From: `Stopped`
+- On: `BeginPlacedMemberRetirementQuiesce`(agent_identity, agent_runtime_id, fence_token)
+- Guards:
+  - `identity_binding_matches`
+  - `fence_token_matches`
+  - `member_retiring`
+  - `member_host_owned`
+- To: `Stopped`
+
+### `ResolvePlacedMemberRetirementQuiesceRunning`
+- From: `Running`
+- On: `ResolvePlacedMemberRetirementQuiesce`(agent_identity, agent_runtime_id, outcome)
+- Guards:
+  - `identity_binding_matches`
+  - `quiesce_requested`
+  - `outcome_resolves`
+- To: `Running`
+
+### `ResolvePlacedMemberRetirementQuiesceStopped`
+- From: `Stopped`
+- On: `ResolvePlacedMemberRetirementQuiesce`(agent_identity, agent_runtime_id, outcome)
+- Guards:
+  - `identity_binding_matches`
+  - `quiesce_requested`
+  - `outcome_resolves`
+- To: `Stopped`
+
 ## Coverage
 ### Code Anchors
 - `mob_handle_surface` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/handle.rs` — identity-first public MobMachine handle surface for ensure member, reconcile, and member command routing
 - `mob_actor_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor.rs` — MobMachine actor authority and command execution for wire, unwire, spawn, ensure member, reconcile, observe runtime, submit work, retire, recover durable incarnations, complete, mark completed, stop/stopped, resume, force cancel, subscribe events, shutdown, classify exact autonomous shutdown interruption versus terminal retirement anchors and kept durable runs, destroy, terminalized member, record operator action provenance, flow, run, create frame seed, create loop seed, project frame phase, project loop state, orchestrator, coordinator, cleanup, append failure ledger, escalate supervisor, peer, progress, notices, kickoff pending/replay and resolve started/callback pending/failed/clear, wiring graph, and session binding
-- `mob_owner_bridge_cleanup_authority` (machine `MobMachine`): `crates/meerkat-mob-mcp/src/lib.rs` — MobMachine owner bridge session cleanup authority for owner bridge cleanup requires owner and implicit delegation requires owner invariants
+- `mob_owner_bridge_cleanup_authority` (machine `MobMachine`): `crates/meerkat-mob-mcp/src/lib.rs` — MobMachine owner bridge session cleanup authority for owner bridge cleanup requires owner, implicit delegation requires owner and owner archive cleanup cleared requires owed cleanup invariants, and for the host's clear owner archive cleanup
 - `mob_coordination_board_authority` (machine `MobMachine`): `crates/meerkat-mob/src/coordination.rs` — MobMachine coordination board authority: record work intent, record resource claim, update coordination work intent status planned active blocked completed cancelled, update coordination resource claim status active released expired cancelled, observe coordination resource claim overlap, and the recorded/status-changed/overlap-observed coordination effects
 - `mob_operator_admission_authority` (machine `MobMachine`): `crates/meerkat-mob-mcp/src/agent_tools.rs` — MobMachine operator-admission authority for the mob tool surface: resolve create mob admission from the create-mobs capability observation and resolve profile mutation admission from the mutate-profiles capability observation, emitting the create-mob and profile-mutation admission resolved verdicts the surface mirrors (denied -> access denied)
 - `mob_membership_classifier_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor.rs` — MobMachine membership and runtime-incarnation classifiers owned by the actor: probe member admission duplicate, admitted or refused as an identity entry's name without entry custody from machine-owned binding, pending-spawn and entry state; compute respawn generation successor; reconcile desired workers to spawn retain or retire against current bindings, never an identity entry, emitting member spawn required, member retain required, and member retire required; set and observe external member rebind capability available or unavailable; classify turn timeout disposition detached canceled or retryable; and seed orphan budget once at startup, emitting the member admission probed, respawn generation computed, external member rebind capability, and turn timeout disposition classified effects
@@ -21352,18 +21990,21 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `mob_identity_entry_respawn_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor.rs` — MobMachine refuses a fresh-life respawn of an identity entry's member in every phase an entry lives in, realized by the actor: the respawn routes on that verdict, respawning an entry's member on its own session, and the retire-then-spawn admission answers the refusal typed, emitting the respawn refused effect
 - `mob_rotation_target_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/dormant_seat.rs` — MobMachine rotation targets realized by the actor: a same-session successor starts its retirement archive-only on the member's kept binding with its rotation recorded in one step, and its terminal seats the next incarnation Dormant on the same session after the shell released the runtime and kept the session; a restart records a rotation again from its retirement's start row and re-drives it; the intent and its target are recorded together, and a same-session rotation keeps its binding
 - `mob_scoped_release_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/member_wake.rs` — MobMachine scoped member release realized by the actor: a release scoped to a member incarnation that is not the current one on its session is classified stale and releases nothing
+- `mob_member_release_close_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/member_wake.rs` — MobMachine member release close realized by the actor: the incarnation whose registration a release closes is marked as closing in the step that starts the close, no runtime retire is routed to it while the mark stands, and the close's commit reports its end, a closed registration making the member dormant whatever a release of that registration would be answered by then and a close that closed nothing ending the mark alone
+- `mob_placed_retirement_quiesce_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/retirement_io.rs` — MobMachine placed member retirement quiesce realized by the actor: the retiring incarnation of a host-owned member is marked as requested in the step that starts the stage that asks its host to quiesce it, the step that ends the stage records how the quiesce ended, and the arms that authorize that member's trust cleanups require the recorded outcome
 - `mob_flow_fault_topology_escalation_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/flow.rs` — MobMachine flow-step fault, topology-edge, and supervisor-escalation classifiers owned by the flow engine: classify step output fault retry or terminal malformed json into a step fault disposition; evaluate topology edge rule allow deny or default into a policy decision verdict; and escalate to supervisor target found with a real supervisor identity or no eligible target, emitting the step output fault classified, topology edge verdict resolved, supervisor escalation requested, and supervisor escalation failed effects
 
 ### Scenarios
 - `coordination-board-records-and-overlap` — record coordination work intent and resource claim, update coordination work intent and resource claim status across planned active blocked completed cancelled released expired, and observe coordination resource claim overlap with recomputed revision and event sequence
 - `spawn-work-terminal` — member spawn, ensure member, reconcile, runtime-ready observation, work submission, and terminal work closure
 - `retire-recover-destroy` — member retires, the retire of an absent identity is answered in every phase, durable incarnation recovery preserves monotone identity history, stops/stopped, resumes, shuts down, and destroys cleanly
+- `explicit-resume-records-held-member-dormant` — In a running or stopped mob, a resume that finds a marked live member without a session records it dormant and emits the owner-ended effect. Repeating the input leaves the state unchanged and emits nothing (meerkat-mob test a_marked_live_member_the_resume_found_without_a_session_is_recorded_dormant_and_stays_held).
 - `member-custody-degraded` — a mob start that cannot restore a seated member's custody for a cause of the member's own records the member degraded (the restore and its cause) in every live phase, a later record replaces the cause, a re-attempt that restores it resolves the record, a record for an unseated identity or in a destroyed mob changes nothing, and an ended seat or a destroy takes the record (crates/meerkat-machine-schema/tests/mob_machine_member_custody_region.rs)
 - `wiring-and-session-binding` — wire and unwire members, enforce known identity for session bindings, expose pending spawn, member session binding changed, and wiring lifecycle notices
 - `flow-and-run-lifecycle` — run flow, start flow, create run, create frame seed, create loop seed, project frame phase, project loop state, start run, complete flow, finish run, mark completed, kickoff resolve started or failed, kickoff clear, flow terminalized, and force cancel running work
 - `event-subscriptions-and-notices` — subscribe agent, all agent, and mob events; emit member, run, flow, progress, terminal, and wiring notices
 - `orchestrator-coordinator-cleanup` — initialize, stop, resume, and destroy orchestrator; bind or unbind coordinator; begin and finish cleanup; notify coordinator and escalate supervisor
-- `owner-bridge-cleanup` — bind owner bridge session, owner bridge cleanup requires owner, implicit delegation requires owner, and recover owner bridge session authority for archive cleanup
+- `owner-bridge-cleanup` — bind owner bridge session, owner bridge cleanup requires owner, implicit delegation requires owner, and recover owner bridge session authority for archive cleanup; clear owner archive cleanup by the host, owner archive cleanup cleared requires owed cleanup, and recover owner archive cleanup cleared
 - `operator-provenance-and-peer-input` — record operator action provenance, trust operation peer, admit peer input, append failure ledger, surface peer-exposed member inputs, and resolve operator create mob admission and profile mutation admission verdicts the tool surface mirrors
 - `membership-admission-respawn-reconcile-rebind-timeout` — probe member admission duplicate or admitted, compute respawn generation, reconcile desired members to spawn retain or retire emitting member spawn required member retain required and member retire required, set and observe external member rebind capability available or unavailable, classify turn timeout disposition detached canceled or retryable, and seed orphan budget
 - `flow-fault-topology-supervisor-escalation` — classify step output fault retry or terminal malformed json into a step fault disposition, evaluate topology edge rule allow deny or default into a policy decision verdict resolved, and escalate to supervisor target found with eligible supervisor identity or no eligible target emitting supervisor escalation requested or failed

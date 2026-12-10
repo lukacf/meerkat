@@ -17,9 +17,11 @@
 //! before it is delivered, whose authority is Core's rule of the approved
 //! work. When the approved work ends or the grant's window does, whichever
 //! is first, the branch is retired, its controller grant revoked and the
-//! decision's cleanup settled; Core's pass sweeps whatever a stop or a busy
-//! custody left, from the grant owner's unrevoked controller grants and the
-//! host's open branches ([`crate::decision::DecisionExecutor::sweep`]).
+//! decision's cleanup settled: the work's watcher attempts that cleanup
+//! again while a step cannot be taken now, for as long as the runtime's
+//! custody lives, and Core's pass sweeps whatever a path or a stop left,
+//! from the grant owner's unrevoked controller grants and the host's open
+//! branches ([`crate::decision::DecisionExecutor::sweep`]).
 //!
 //! The host composes [`ApprovalGrants`] with its decision owner, its grant
 //! owner, its approval branches ([`ApprovalBranchHost`]), its requester reply

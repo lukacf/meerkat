@@ -1010,3 +1010,194 @@ async fn a_later_holder_of_a_retired_sources_name_gives_its_copy_nothing() {
     );
     handle.shutdown().await.expect("shutdown");
 }
+
+/// A member reads the same seat from its mob's store as from the running
+/// mob: the cold rows of [`MobStorage::stored_roster_with_seats`] hold, for
+/// each member the roster holds seated, the seat record
+/// [`MobHandle::member_seat`] answers, each kind at its door. The host's
+/// attested seat, a seat nobody attested, the calling member the host
+/// seats, and the members that member's own spawn tools seat
+/// (`spawn_member`, `spawn_many_members`), which name it as their creator.
+/// The cold rows are the roster's members, each once, and the read builds
+/// no mob.
+#[tokio::test]
+async fn a_stored_roster_reads_each_members_seat_as_the_running_mob_does() {
+    let service = Arc::new(MockSessionService::new());
+    let _ = service.enable_runtime_adapter();
+    let storage = MobStorage::in_memory();
+    let handle = MobBuilder::new(sample_definition_with_mob_tools(), storage.clone())
+        .with_session_service(service.clone())
+        .create()
+        .await
+        .expect("create the mob");
+    handle
+        .spawn_spec(worker_spec("attested").attest_host_seat())
+        .await
+        .expect("the host seats a member as its own");
+    handle
+        .spawn_spec(worker_spec("plain"))
+        .await
+        .expect("a seat nobody attested");
+    let parent = id("calling-member");
+    handle
+        .spawn(ProfileName::from("worker"), parent.clone(), None)
+        .await
+        .expect("the host seats the calling member");
+    let parent_session = handle
+        .resolve_bridge_session_id(&parent)
+        .await
+        .expect("the calling member's session");
+    let tools: Arc<dyn AgentToolDispatcher> =
+        Arc::new(super::super::tools::MobOperatorToolDispatcher::new(
+            handle.clone(),
+            true,
+            generated_mob_operator_authority_with_scope(
+                handle.mob_id().as_str(),
+                handle.live_incarnation(),
+            ),
+        ));
+    let dispatcher = super::dispatched_from_session(tools, parent_session);
+    for (tool, args) in [
+        (
+            "spawn_member",
+            serde_json::json!({"profile":"worker", "member_id":"single"}),
+        ),
+        (
+            "spawn_many_members",
+            serde_json::json!({"specs":[{"profile":"worker", "member_id":"batch"}]}),
+        ),
+    ] {
+        let args = serde_json::value::RawValue::from_string(args.to_string()).expect("raw args");
+        dispatcher
+            .dispatch(ToolCallView {
+                id: "stored-seat",
+                name: tool,
+                args: &args,
+            })
+            .await
+            .expect("the spawn tool seats the member");
+    }
+
+    let cold: std::collections::BTreeMap<AgentIdentity, Option<MemberSeat>> = storage
+        .stored_roster_with_seats(handle.mob_id())
+        .await
+        .expect("the stored roster reads")
+        .into_iter()
+        .map(|seated| (seated.member.agent_identity, seated.seat))
+        .collect();
+    let mut names = ["attested", "plain", "calling-member", "single", "batch"];
+    names.sort_unstable();
+    assert_eq!(
+        cold.keys().map(AgentIdentity::as_str).collect::<Vec<_>>(),
+        names,
+        "the cold rows are the roster's members, each once"
+    );
+    for name in names {
+        let loaded = seat_of(&handle, name).await;
+        println!(
+            "ROW {name}: the running mob reads {:?}, the store reads {:?}",
+            loaded.kind(),
+            cold[&id(name)].as_ref().map(MemberSeat::kind)
+        );
+        assert_eq!(
+            cold[&id(name)],
+            Some(loaded),
+            "{name}: the store reads the seat the running mob reads"
+        );
+    }
+    let kind_of = |name: &str| cold[&id(name)].as_ref().map(MemberSeat::kind);
+    assert_eq!(kind_of("attested"), Some(MemberSeatKind::Host));
+    assert_eq!(kind_of("plain"), Some(MemberSeatKind::Unproven));
+    for name in ["single", "batch"] {
+        assert_eq!(kind_of(name), Some(MemberSeatKind::Member), "{name}");
+        assert_eq!(
+            cold[&id(name)]
+                .as_ref()
+                .and_then(MemberSeat::recorded)
+                .map(|recorded| (&recorded.parent_mob_id, &recorded.creator_identity)),
+            Some((handle.mob_id(), &parent)),
+            "{name}: the stored seat names the calling member and its mob"
+        );
+    }
+    handle.shutdown().await.expect("shutdown");
+}
+
+/// A copy made of a member under the admission of that member's own turn
+/// (the admission `fork_off` asks for) reads the same seat from the store as
+/// from the running mob, with the spawner the journal names for such a copy.
+/// The copy is made here by a call on the handle, with no tool call of the
+/// member behind it, so the seat reads as the host's seat made for that
+/// member: it names the member and its mob, and it is not the member's own
+/// turn. What the row pins is that the store reads the very record the
+/// running mob reads, and the journal's spawner beside it.
+#[tokio::test]
+async fn a_stored_roster_reads_a_caller_turn_copys_seat_as_the_running_mob_does() {
+    let service = Arc::new(MockSessionService::new());
+    let _ = service.enable_runtime_adapter();
+    service.set_return_exact_run_result(true);
+    let storage = MobStorage::in_memory();
+    let handle = MobBuilder::new(sample_definition_with_mob_tools(), storage.clone())
+        .with_session_service(service.clone())
+        .create()
+        .await
+        .expect("create the mob");
+    let source = id("copying-member");
+    spawn_bounded_fork_source(&handle, &source).await;
+    let (fork, run) = handle
+        .fork_member_then_run_detached(
+            &source,
+            bounded_fork_child_spec(&id("own-copy")),
+            None,
+            "result",
+            256,
+            meerkat_core::DurableForkSourceAdmission::CallerTurn,
+            None,
+            None,
+        )
+        .await
+        .expect("the copy is made under the member's own turn's admission");
+    assert_eq!(fork.agent_identity, id("own-copy"));
+
+    let loaded = seat_of(&handle, "own-copy").await;
+    let cold = storage
+        .stored_roster_with_seats(handle.mob_id())
+        .await
+        .expect("the stored roster reads")
+        .into_iter()
+        .find(|seated| seated.member.agent_identity == id("own-copy"))
+        .expect("the store holds the copy");
+    println!(
+        "ROW own-copy: the running mob reads {:?} (own turn {}), the store reads {:?}; the seat names {:?}; the journal's spawner {:?}",
+        loaded.kind(),
+        loaded.own_turn(),
+        cold.seat.as_ref().map(MemberSeat::kind),
+        loaded
+            .recorded()
+            .map(|recorded| (&recorded.parent_mob_id, &recorded.creator_identity)),
+        cold.member.spawned_by
+    );
+    assert_eq!(
+        (loaded.kind(), loaded.own_turn()),
+        (MemberSeatKind::HostForMember, false),
+        "a copy made by a call on the handle is seated by the host for the member"
+    );
+    assert_eq!(
+        loaded
+            .recorded()
+            .map(|recorded| (&recorded.parent_mob_id, &recorded.creator_identity)),
+        Some((handle.mob_id(), &source)),
+        "the copy's seat names the copying member and its mob"
+    );
+    assert_eq!(
+        cold.seat,
+        Some(loaded),
+        "the store reads the seat the running mob reads"
+    );
+    assert_eq!(
+        cold.member.spawned_by,
+        Some(source),
+        "the journal names the copying member as the copy's spawner"
+    );
+    run.outcome().await.expect("the copy's turn answers");
+    handle.shutdown().await.expect("shutdown");
+}

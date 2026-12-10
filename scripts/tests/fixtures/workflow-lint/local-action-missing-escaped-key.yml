@@ -1,0 +1,15 @@
+# Workflow lint fixture: a step uses a local action the tree does not hold,
+# and writes its `uses` key with a YAML escape and the value on the lines
+# after it. No reader of lines would see the step; the linter does, and the
+# lint takes what the step uses from the linter.
+# Expected finding: is no local action of this tree.
+name: Missing local action, escaped key
+on:
+  workflow_dispatch: {}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Use an action that does not exist
+        "\x75ses":
+          ./scripts/tests/fixtures/workflow-lint/support/no-such-action

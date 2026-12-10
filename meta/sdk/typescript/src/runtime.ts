@@ -40,13 +40,16 @@ import {
   parseAgentDirectoryPage,
   parseAgentPage,
   parseAgentRecord,
+  parseAgentToolsPage,
   parseIdentityChangePlan,
   parseIdentityChangesHold,
   parseIdentityOperation,
   parseIdentityOutcome,
   parseIdentityWithdrawn,
+  parseLaunchPreview,
   planParams,
   settlePreparationParams,
+  toolsReadParams,
   updateAgentParams,
   type AgentChangeOptions,
   type AgentDirectoryPage,
@@ -56,6 +59,8 @@ import {
   type AgentSet,
   type AgentSpec,
   type AgentSummary,
+  type AgentToolsOptions,
+  type AgentToolsPage,
   type CreateAgents,
   type DirectoryOptions,
   type IdentityChange,
@@ -66,6 +71,7 @@ import {
   type IdentityOperation,
   type IdentityWithdrawn,
   type InstructionOutcome,
+  type LaunchPreview,
   type ListAgentsOptions,
   type OperationRef,
   type UpdateAgent,
@@ -88,6 +94,7 @@ import {
   SYSTEM_ROW_PRUNE_REFUSED_KIND,
   TRANSCRIPT_REVISION_CONFLICT_KIND,
   TOOL_GRANT_REQUEST_REFUSED_KIND,
+  MOB_HOST_OUTCOME_UNCERTAIN_KIND,
   REALM_MCP_OUTCOME_UNKNOWN_KIND,
   REALM_MCP_REFUSED_KIND,
   REALM_MCP_UNAVAILABLE_KIND,
@@ -113,6 +120,9 @@ import {
   SystemRowPruneRefusedError,
   TranscriptRevisionConflictError,
   ToolGrantRequestRefusedError,
+  DecisionFieldInvalidError,
+  parseDecisionFieldRefusal,
+  MobHostOutcomeUncertainError,
   RealmMcpOutcomeUnknownError,
   RealmMcpRefusedError,
   RealmMcpUnavailableError,
@@ -143,9 +153,38 @@ import {
   WaitEndedError,
   WorkGraphUnavailableError,
   WorkGraphConflictError,
+  WORK_ORDER_REFUSED_CODE,
+  WORK_ORDER_EXCHANGE_REFUSED_CODE,
+  WorkOrderRefusedError,
+  parseWorkOrderRefusal,
+  parseWorkOrderExchangeError,
   isRpcError,
   parseAnnouncementRpcError,
 } from "./errors.js";
+import {
+  parseWorkOrderExchange,
+  parseWorkOrderFollowedPairs,
+  parseWorkOrderOutcome,
+  parseWorkOrderPage,
+  parseWorkOrderRead,
+  workOrderListOptionsToDict,
+  workOrderInputToDict,
+  workOrderOfferToDict,
+  workOrderPendingOptionsToDict,
+  type WorkOrderCloseOptions,
+  type WorkOrderCloseOutcome,
+  type WorkOrderExchange,
+  type WorkOrderFollowedPair,
+  type WorkOrderGetOptions,
+  type WorkOrderInputOptions,
+  type WorkOrderListOptions,
+  type WorkOrderOffer,
+  type WorkOrderOutcome,
+  type WorkOrderPage,
+  type WorkOrderPendingOptions,
+  type WorkOrderRead,
+  type WorkOrderReasonInput,
+} from "./work-orders.js";
 import {
   INIT_PROTOCOL_ACCEPTED_THEN_SETTLED,
   InitDeadlineExceeded,
@@ -210,13 +249,18 @@ import {
   parseAgentMemoryRecord,
   parseAgentMemoryRecallResult,
   parseAgentMemoryForgetResult,
+  parseAgentMemoryPurgeResult,
+  parseAgentMemoryVerdictsPage,
+  parseAgentMemoryKeepResult,
   parseAgentMemoryUpdateResult,
   parseAgentMemoryManifestResult,
+  parsePendingMemoryPromotionsResult,
   parseMemoryStoreInfo,
   parseMemoryIndexResult,
   parseCallToolResult,
   parseMemberSnapshot,
   parseMemberReloadResult,
+  parseMemberReleaseResult,
   parseMemberHealth,
   parseRuntimeRouteResult,
   parseGatingEvaluateResult,
@@ -227,6 +271,8 @@ import {
   parseGatingQuestionSet,
   parseGatingQuestionSetResult,
   gatingQuestionAnswerToWire,
+  parseGatingAlert,
+  parseGatingAlertResult,
   parseRediscoverReport,
   parseReconcileEdgesReport,
   parsePersistedEvent,
@@ -268,6 +314,7 @@ import {
   parseSendResult,
   parseKeyedSendResult,
   parseSendStatusResult,
+  parseInputFactsResult,
   parseDispatchResult,
   parseScopedDispatchResult,
   parseScopedRecovery,
@@ -279,6 +326,7 @@ import {
   dispatchInputToDict,
   contentBlockToDict,
   parseWorkGraphItem,
+  parseWrittenWorkGraphItem,
   parseWorkGraphEdge,
   parseWorkGraphAttentionBinding,
   parseWorkGraphSnapshotResult,
@@ -314,13 +362,18 @@ import {
   type MemoryQueryResult,
   type AgentMemoryRecord,
   type AgentMemoryRecordMeta,
+  type PendingMemoryPromotion,
   type AgentMemoryForgetResult,
+  type AgentMemoryPurgeResult,
+  type AgentMemoryVerdictsPage,
+  type AgentMemoryKeepResult,
   type AgentMemoryUpdateResult,
   type MemoryStoreInfo,
   type MemoryIndexResult,
   type CallToolResult,
   type MemberSnapshot,
   type MemberReloadResult,
+  type MemberReleaseResult,
   type MemberHealth,
   type RuntimeRouteResult,
   type GatingEvaluateResult,
@@ -331,6 +384,8 @@ import {
   type GatingQuestionAnswer,
   type GatingQuestionSet,
   type GatingQuestionSetResult,
+  type GatingAlert,
+  type GatingAlertResult,
   type RediscoverReport,
   type ReconcileEdgesReport,
   type PersistedEvent,
@@ -369,6 +424,7 @@ import {
   type SendResult,
   type KeyedSendResult,
   type SendStatusResult,
+  type InputFactsResult,
   type RegisteredSpec,
   type DispatchResult,
   type DeliveryScope,
@@ -446,14 +502,23 @@ import {
   supportsFlowRunIdempotencyKey,
   HOSTED_MOBS,
   MOB_ADDRESSING,
+  MOB_STANDING,
   parseHostedMob,
+  parseMobBindHostResult,
   parseMobDestroyResult,
+  parseMobHosts,
   parseMobLifecycleResult,
   parseMobRedefineResult,
+  parseMobRevokeHostResult,
+  parseMobStanding,
   type HostedMob,
+  type MobBindHostResult,
   type MobDestroyResult,
+  type MobHostStatus,
   type MobLifecycleResult,
   type MobRedefineResult,
+  type MobRevokeHostResult,
+  type MobStanding,
 } from "./types.js";
 
 // -- Request ID counter ---------------------------------------------------
@@ -468,6 +533,22 @@ function asWireRecord(raw: unknown): Record<string, unknown> {
   return typeof raw === "object" && raw !== null
     ? (raw as Record<string, unknown>)
     : {};
+}
+
+/**
+ * The key of a keyed order write, as the caller gave it. The caller owns
+ * the key: the SDK makes none, so that a retry of a write can only be made
+ * under the key of its first attempt. A key that is no text, or blank, is
+ * refused here and nothing is sent.
+ */
+function workOrderOperationKey(operationKey: unknown): string {
+  if (typeof operationKey !== "string") {
+    throw new TypeError("operationKey must be a string");
+  }
+  if (operationKey.trim() === "") {
+    throw new TypeError("operationKey must not be empty");
+  }
+  return operationKey;
 }
 
 /** JSON-RPC 2.0 "method not found": an older gateway without the method. */
@@ -501,6 +582,40 @@ const ANNOUNCEMENT_METHODS_BEFORE_SOURCES: ReadonlySet<string> = new Set(
 export type AnnouncementMemberParam =
   | AnnouncementMember
   | { readonly mob_id: string; readonly identity: string };
+
+/**
+ * Confirm, by presence and type alone, that the gateway applied a finish-by
+ * request. A gateway that knows the field returns the target it stored; an
+ * older one returns none. The target's text is the gateway's: it is not read
+ * here, and no instant is compared.
+ */
+function verifyFinishBy(requested: unknown, returnedItem: unknown, update = false): void {
+  if (requested === undefined || (update && requested === null)) return;
+  const item = asWireRecord(returnedItem);
+  const returned = item.finish_by;
+  const revision = item.revision;
+  // Preserve only an intact identity pair, without coercion or precision loss.
+  const context = typeof item.id === "string" && item.id.trim().length > 0
+    && typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 0
+    ? { returnedItemId: item.id, returnedItemRevision: revision }
+    : undefined;
+  let expected: unknown = requested;
+  if (update) {
+    const operation = asWireRecord(requested);
+    if (operation.op === "clear" && Object.keys(operation).length === 1) expected = null;
+    else if (operation.op === "set" && Object.keys(operation).length === 2 && "value" in operation) expected = operation.value;
+    else throw new ContractMismatchError("WorkGraph finish_by response cannot confirm the requested operation; the operation may already have committed", context);
+  }
+  const matches = expected === null
+    ? returned === undefined || returned === null
+    : typeof expected === "string" && typeof returned === "string";
+  if (!matches) {
+    throw new ContractMismatchError(
+      "WorkGraph finish_by was not confirmed by the gateway response; the operation may already have committed",
+      context,
+    );
+  }
+}
 
 function announcementMemberToWire(member: AnnouncementMemberParam): Record<string, string> {
   return "mobId" in member
@@ -549,6 +664,15 @@ const COMPACT_MEMBER_DEFAULT_TIMEOUT_MS = 60_000;
  * in-place rebuilds of the member and the transcript reads around them).
  */
 const COMPACT_MEMBER_TRANSPORT_HEADROOM_MS = 30_000;
+/**
+ * A bind or a revoke of a member host has the gateway wait for the host's
+ * answer before it answers: up to a minute for a bind, and up to two for a
+ * revoke, which has the host end the members placed on it first. The
+ * transport is told to wait at least this long for the answer: a caller that
+ * gives up first cannot tell a change that committed from one that did not.
+ */
+const MOB_HOST_BIND_TRANSPORT_FLOOR_MS = 90_000;
+const MOB_HOST_REVOKE_TRANSPORT_FLOOR_MS = 150_000;
 // Backoff between exact-ticket observation retries after an admitted
 // delivery's wait failed for a transport or RPC reason; bounded by the
 // caller's remaining deadline.
@@ -659,6 +783,15 @@ export type BlobUploadSource = Blob | BlobUploadInput;
 export interface SendMessageOptions {
   readonly attachments?: readonly BlobUploadSource[];
   readonly handlingMode?: "queue" | "steer";
+  /**
+   * The mob the member sits in, when that is a mob a member of this mob
+   * made with its own tools (`mob_create`): the members such tools seat
+   * sit there. A mob no member of this mob made is refused
+   * (`foreign_mob_target`). It does not combine with `attachments`:
+   * the upload door takes no member's mob, so the two together throw a
+   * `TypeError` before anything is sent.
+   */
+  readonly memberMobId?: string;
 }
 
 export interface RememberAgentMemoryOptions {
@@ -666,6 +799,17 @@ export interface RememberAgentMemoryOptions {
   readonly body: string;
   readonly tags?: readonly string[];
   readonly realm?: string;
+  /**
+   * The record's review-by time, in milliseconds since the Unix epoch: the
+   * time after which it is due for a second look. A record past its time
+   * is still recalled and listed, after the records that are not past
+   * theirs. The record is written first and its time second: the result's
+   * `reviewByMs` is the time the record holds then, and where the time
+   * could not be stored the record is written all the same and
+   * `reviewByNotStored` says why (`reviewByNotStoredKind` is the reason as
+   * a token).
+   */
+  readonly reviewByMs?: number;
 }
 
 export interface RecallAgentMemoryOptions {
@@ -674,10 +818,42 @@ export interface RecallAgentMemoryOptions {
   readonly queryText?: string;
   readonly queryTerms?: readonly string[];
   readonly maxEntries?: number;
+  /**
+   * Read the one record this id names (its active version, or nothing when
+   * it has none); the selection, the query and `maxEntries` are then not
+   * consulted.
+   */
+  readonly recordId?: string;
 }
 
 export interface ForgetAgentMemoryOptions {
   readonly realm?: string;
+  /**
+   * The record to forget, by its record id: its active version is
+   * withdrawn, whichever version's id is given. Pass `null` as the
+   * `memoryId` argument to name the record by this id alone.
+   */
+  readonly recordId?: string;
+}
+
+/**
+ * A shared memory scope: a mob's by its key (the mob id), or the realm's
+ * own scope. The scopes `forgetAgentMemoryInScope` removes from.
+ */
+export type AgentMemorySharedScopeRef =
+  | { readonly kind: "mob"; readonly key: string }
+  | { readonly kind: "realm" };
+
+/**
+ * The memory scope a purge names: an identity's scope by its key, or a
+ * shared scope.
+ */
+export type AgentMemoryScopeRef =
+  | { readonly kind: "identity"; readonly key: string }
+  | AgentMemorySharedScopeRef;
+
+function agentMemoryScopeWire(scope: AgentMemoryScopeRef): Record<string, unknown> {
+  return scope.kind === "realm" ? { kind: "realm" } : { kind: scope.kind, key: scope.key };
 }
 
 export interface UpdateAgentMemoryOptions {
@@ -685,12 +861,47 @@ export interface UpdateAgentMemoryOptions {
   readonly body: string;
   readonly tags?: readonly string[];
   readonly realm?: string;
+  /**
+   * The record to edit, by its record id: its active version is edited,
+   * whichever version's id is given. Pass `null` as the `memoryId` argument
+   * to name the record by this id alone.
+   */
+  readonly recordId?: string;
+  /**
+   * The record's review-by time, in milliseconds since the Unix epoch. A
+   * number sets or moves it, `null` clears it, and an update that leaves
+   * the member out keeps the time as it is. The record is updated first
+   * and its time second: the result's `reviewByMs` is the time the record
+   * holds then (`null` once cleared), and where the change could not be
+   * stored the update stands and `reviewByNotStored` says why
+   * (`reviewByNotStoredKind` is the reason as a token).
+   */
+  readonly reviewByMs?: number | null;
 }
 
 export interface ManifestAgentMemoryOptions {
   readonly realm?: string;
   readonly tier?: "working_set" | "full";
   readonly k?: number;
+}
+
+export interface ListAgentMemoryVerdictsOptions {
+  readonly realm?: string;
+  /** Where the last page ended: its `nextCursor`, as it was given. */
+  readonly cursor?: string;
+  /** The records a page holds: 1 to 32, 16 by default. */
+  readonly limit?: number;
+}
+
+export interface KeepAgentMemoryOptions {
+  /** Why the record is kept: at most 400 bytes. */
+  readonly reason: string;
+  /**
+   * Who is recorded as having answered: the application (the default) or
+   * the member, which is the agent the call's `identity` names.
+   */
+  readonly resolver?: "application" | "member";
+  readonly realm?: string;
 }
 
 /** Input alternatives for {@link MobHandle.mobpackImport}. */
@@ -882,8 +1093,11 @@ export class IdentitiesHandle {
    * Stop a long-term agent and keep it: its name, record, conversation and
    * memory stay, messages to it are refused, and
    * {@link IdentitiesHandle.unarchive} brings it back. An agent that still
-   * owns mobs it created is not archived: the call is refused `owns_mobs`
-   * (`details.count`, and `details.mobs` for the host), and nothing is
+   * owns mobs it created (a mob a member release recorded as kept does not
+   * count) is not archived: the call is refused `owns_mobs`
+   * (`details.count`, and `details.mobs` for the host, or
+   * `details.may_be_incomplete` for a caller that is not given the mobs),
+   * and nothing is
    * changed; have the agent destroy its mobs first, or keep the agent. Like
    * any agent that
    * leaves, it is owed the harvest and distillation of its last
@@ -1085,6 +1299,53 @@ export class IdentitiesHandle {
     const params = planParams(change, request);
     return parseIdentityChangePlan(await this.runtime._rpc("meta/identity/plan", params));
   }
+
+  /**
+   * The tools of one agent, or of a profile alone: every tool family with
+   * what is stored for it, what the agent's next build mounts, what its
+   * member has mounted now and whether that can be used, and each family's
+   * tools (`entries`) with what the profile gives, what the agent's record
+   * adds, and whether the caller may add a tool or hand it back
+   * ({@link AgentToolsPage}).
+   *
+   * Name the agent (`name`), a profile of the mob alone (`profile`: what a
+   * new agent of it would get), or both (the agent as it would stand on
+   * that profile). Refused `identity_unknown` for a name no agent holds and
+   * `profile_unknown` for a profile the mob lacks. It wakes no agent, builds
+   * nothing and writes nothing.
+   *
+   * This is a read. The SDK sends no choice of tools:
+   * {@link IdentitiesHandle.create} and {@link IdentitiesHandle.update}
+   * never name an agent's stored tools, so an update leaves them as they
+   * are.
+   */
+  async tools(options: AgentToolsOptions): Promise<AgentToolsPage> {
+    const params = toolsReadParams(options);
+    return parseAgentToolsPage(await this.runtime._rpc("meta/identity/tools", params));
+  }
+
+  /**
+   * What the next start of the mob would do with each of its agents, read
+   * without starting anything ({@link LaunchPreview}).
+   *
+   * The preview promises nothing about a later start, which decides again
+   * on the state it finds. It previews the roster this launch was given (the
+   * call takes no roster) over the mob as it is stored, and names the agents
+   * that roster lists only: a stored agent the roster no longer lists is not
+   * in it. For each agent it says whether the start would `create` it,
+   * `keep` it or `change_role`, or that the start would refuse it or cannot
+   * tell yet, with the reason; and whether its session looks `resumable`,
+   * `fresh`, `unrestorable` or `unknown_until_launch`, with the reason.
+   *
+   * A mob that is stopped is previewed as after its resume and stays
+   * stopped. A candidate launch (`mob_composition.authority = "candidate"`)
+   * answers it too, which is how a host reads what an authoritative launch
+   * of the same roster would do before it starts one. It wakes no agent,
+   * builds nothing and writes nothing.
+   */
+  async launchPreview(): Promise<LaunchPreview> {
+    return parseLaunchPreview(await this.runtime._rpc("meta/identity/launch_preview", {}));
+  }
 }
 
 /** Safe application-facing durable-job surface. */
@@ -1150,8 +1411,8 @@ export class JobsHandle {
  * The mobs of the host this runtime talks to (`meta/mobs/*`).
  *
  * `create` adds a mob to the host, `list` and `get` read what the host has,
- * `lifecycle` stops or resumes one, `redefine` replaces its definition and
- * `destroy` removes it. Each call asks the gateway: nothing is kept between
+ * `standing` says whether one is idle, `lifecycle` stops or resumes one,
+ * `redefine` replaces its definition and `destroy` removes it. Each call asks the gateway: nothing is kept between
  * calls, so an entry is what the gateway said when it was asked. To work
  * with one of the mobs, name it: `runtime.mob(entry.mobId)`.
  *
@@ -1216,6 +1477,52 @@ export class MobsHandle {
     if (typeof mobId !== "string") throw new TypeError("mobId must be a string");
     const raw = await this.call("meta/mobs/get", { mob_id: mobId });
     return parseHostedMob(asWireRecord(raw).mob);
+  }
+
+  /**
+   * Where one mob of the host stands (`meta/mobs/standing`): idle, busy, or
+   * not known to be either, as Meerkat itself answers it for the mob.
+   *
+   * `result.isIdle` is true only for the word `idle`: nothing is in flight
+   * in the mob and every piece of evidence of that was read. `busy` is a mob
+   * with work in flight or owed. `unknown` is a mob with nothing counted in
+   * flight whose evidence was not all read: `result.causes` names each piece
+   * that was missing, and it is never empty for an `unknown`. A mob that is
+   * not loaded is answered from the host's records (`dormant`, `stopped`,
+   * `quarantined`, `held`) without counts, and nothing is loaded for the
+   * call.
+   *
+   * A loaded mob's actor is asked on its own loop, and the gateway bounds
+   * the wait for the answer. A mob whose members own no mob with members is
+   * asked once: the call costs that mob one command. A mob whose members do
+   * is read together with the loaded mobs they own, each asked once or
+   * twice, under the same bound, and the answer may then carry `composed`.
+   * The call speaks to the stdio
+   * gateway as its host, which reads Meerkat's verdict. A Console answers a
+   * caller who is no administrator of its access configuration
+   * `members_not_visible` for a loaded mob, without asking the mob, and
+   * beside it the standing of the members that caller's rules show it by
+   * the roster's own record (`membersStanding`).
+   *
+   * The gateway must advertise the `mob_standing` feature capability beside
+   * `hosted_mobs`; without it the call rejects with
+   * {@link CapabilityUnavailableError} and sends nothing. A mob the host
+   * does not have rejects with `RpcError` (data `kind` `foreign_mob_target`).
+   */
+  async standing(mobId: string): Promise<MobStanding> {
+    if (typeof mobId !== "string") throw new TypeError("mobId must be a string");
+    const method = "meta/mobs/standing";
+    await this.runtime._requireFeature(
+      HOSTED_MOBS,
+      method,
+      "this gateway does not serve the mobs of a host (meta/mobs/*)",
+    );
+    await this.runtime._requireFeature(
+      MOB_STANDING,
+      method,
+      "this gateway does not answer a mob's standing (meta/mobs/standing)",
+    );
+    return parseMobStanding(await this.runtime._rpc(method, { mob_id: mobId }));
   }
 
   /**
@@ -1476,6 +1783,9 @@ function rpcErrorFromPayload(
   if (code === -32602 && dataKind === REALM_MCP_REFUSED_KIND) {
     return new RealmMcpRefusedError(message, rid, method, err.data);
   }
+  if (code === -32602 && dataKind === MOB_HOST_OUTCOME_UNCERTAIN_KIND) {
+    return new MobHostOutcomeUncertainError(message, rid, method, err.data);
+  }
   if (code === CAPABILITY_UNAVAILABLE_CODE) {
     return new CapabilityUnavailableError(message, rid, method, err.data);
   }
@@ -1548,6 +1858,13 @@ function rpcErrorFromPayload(
   ) {
     return new ToolGrantRequestRefusedError(message, rid, method, err.data);
   }
+  if (code === -32602) {
+    // A field or a rule this SDK does not list stays the plain error below.
+    const refusal = parseDecisionFieldRefusal(err.data);
+    if (refusal !== null) {
+      return new DecisionFieldInvalidError(message, refusal, rid, method, err.data);
+    }
+  }
   if (code === WORKGRAPH_UNAVAILABLE_CODE) {
     return new WorkGraphUnavailableError(message, rid, method, err.data);
   }
@@ -1565,6 +1882,16 @@ function rpcErrorFromPayload(
     if (refusal !== null) {
       return new MobHostingRefusedError(message, refusal, rid, method, err.data);
     }
+  }
+  if (code === WORK_ORDER_REFUSED_CODE) {
+    const refusal = parseWorkOrderRefusal(err.data);
+    if (refusal !== null) {
+      return new WorkOrderRefusedError(message, refusal, rid, method, err.data);
+    }
+  }
+  if (code === WORK_ORDER_EXCHANGE_REFUSED_CODE) {
+    const exchangeError = parseWorkOrderExchangeError(message, rid, method, err.data);
+    if (exchangeError !== null) return exchangeError;
   }
   if (code === IDENTITY_UNRESUMABLE_CODE) {
     return new IdentityUnresumableError(message, rid, method, err.data);
@@ -1770,6 +2097,19 @@ export class MetaRuntime {
    */
   get gatewayShutdownHorizonMs(): number | null {
     return this._transport?.advertisedShutdownHorizonMs() ?? null;
+  }
+
+  /**
+   * How long this runtime's gateway waits for the answer to one host tool
+   * call, in milliseconds, as it advertised it: 120000 with the stock
+   * gateway. A tool handler that outlasts it is cut: the agent is given a
+   * tool timeout and the call's signal aborts (see {@link HostToolCall}).
+   * One call can have less, for one under a shorter `tools.tool_timeouts`
+   * entry; `HostToolCall.timeLimitMs` is what that call has. `null` without
+   * a running gateway or when the gateway advertised none.
+   */
+  get hostToolCallTimeLimitMs(): number | null {
+    return this._transport?.advertisedHostToolCallTimeLimitMs() ?? null;
   }
 
   /**
@@ -2089,6 +2429,11 @@ export class MetaRuntime {
       runtimeOptions.console_list_nested_mobs =
         this._config.consoleListNestedMobs;
     }
+    if (this._config.consoleLogRetentionMs !== null) {
+      runtimeOptions.console_log = {
+        retention_ms: this._config.consoleLogRetentionMs,
+      };
+    }
     if (this._config.httpListen) {
       runtimeOptions.http_listen = this._config.httpListen;
     }
@@ -2172,6 +2517,19 @@ export class MetaRuntime {
       );
     }
     return this._rpcUnchecked(method, params, options);
+  }
+
+  /**
+   * How long the transport waits for the answer of a request that names no
+   * wait of its own, in milliseconds; `undefined` when the transport does
+   * not say (or there is none).
+   *
+   * @internal
+   */
+  _transportRequestTimeoutMs(): number | undefined {
+    const configured = (this._transport as { requestTimeoutMs?: unknown } | null)
+      ?.requestTimeoutMs;
+    return typeof configured === "number" && Number.isFinite(configured) ? configured : undefined;
   }
 
   private async _rpcUnchecked(
@@ -2297,10 +2655,23 @@ export class MetaRuntime {
   }
 
   /**
-   * Receive each `meta/decisions/notice` the stdio gateway writes: one open
-   * durable decision, noticed once per connection when the host lists it.
-   * `event` is `held` (nothing of its content shown) or `presented` (shown to
-   * the stdio operator, with the rendering).
+   * Receive each `meta/decisions/notice` the stdio gateway writes for an open
+   * durable decision: once when the gateway's runtime opens it, or once when
+   * the connection starts for a decision already open, and once at the
+   * host's first list of it. A question set a member asked (`kind`
+   * `ask_user.questions`) arrives this way with no list call: read it with
+   * `gatingQuestions()` on the handle of any mob this host serves (the open
+   * sets are the host's: each such handle lists them all). That read returns
+   * it on a launch with a roster only: on a launch without one a set the
+   * store already holds is still noticed and the read returns none, so such
+   * a notice is not a readable question. `event` is `held`
+   * (nothing of its content shown) or `presented` (shown to the stdio
+   * operator at a list, with the rendering). A `held` notice that arrived
+   * before a handler was registered is kept (one per decision, the newest
+   * 1024 decisions) and handed to the handler when it registers; an older
+   * one comes again at the host's own list, so a host that registers late,
+   * never lists and had more than 1024 decisions open before can miss the
+   * oldest.
    */
   onDecisionNotice(handler: DecisionNoticeHandler): void {
     this._dispatcher.registerDecisionNoticeHandler(handler);
@@ -2409,6 +2780,8 @@ export class MetaRuntime {
       idempotencyKey?: undefined;
       /** An unkeyed send queues: `"queue"` is the default; a steer needs a key. */
       handlingMode?: "queue";
+      /** An urgent notice is a keyed send's. */
+      notice?: undefined;
     },
   ): Promise<SendResult>;
   /**
@@ -2432,6 +2805,17 @@ export class MetaRuntime {
    * gateway that does not advertise the `keyed_send_handling_mode` feature
    * capability would ignore the mode and queue, so a keyed steer is refused
    * there with {@link CapabilityUnavailableError} before anything is sent.
+   *
+   * `notice: "urgent"` makes a keyed send the operator's urgent notice: the
+   * member's next turn takes it before every other queued input and names
+   * it, and {@link inputFacts} reads whether the member was told of it and
+   * whether the member acknowledged it. A notice needs a key and never
+   * steers; both are refused before any call. The gateway refuses a notice
+   * for an identity that is externally bound or placed on another host,
+   * and commits nothing. A gateway that does not advertise
+   * `meta/input_facts` would ignore the notice and send ordinary work, so
+   * the notice is refused there with {@link CapabilityUnavailableError}
+   * before anything is sent.
    */
   async send(
     identity: string,
@@ -2441,6 +2825,7 @@ export class MetaRuntime {
       handlingMode?: "queue" | "steer";
       trackTurn?: false;
       expectedSpecDigest?: undefined;
+      notice?: "urgent";
     },
   ): Promise<KeyedSendResult>;
   async send(
@@ -2451,8 +2836,19 @@ export class MetaRuntime {
       expectedSpecDigest?: string;
       idempotencyKey?: string;
       handlingMode?: "queue" | "steer";
+      notice?: string;
     } = {},
   ): Promise<SendResult | KeyedSendResult> {
+    if (options.notice !== undefined) {
+      if (options.idempotencyKey === undefined) {
+        throw new TypeError("notice needs idempotencyKey: an urgent notice is a keyed send");
+      }
+      if (options.handlingMode === "steer") {
+        throw new TypeError(
+          'notice does not combine with handlingMode "steer": an urgent notice is delivered at the member\'s next turn',
+        );
+      }
+    }
     if (
       options.idempotencyKey !== undefined &&
       (options.trackTurn || options.expectedSpecDigest !== undefined)
@@ -2475,10 +2871,16 @@ export class MetaRuntime {
       params.content = content.map(contentBlockToDict);
     }
     if (options.idempotencyKey !== undefined) {
-      await this.requireKeyedSend(options.handlingMode === "steer");
+      await this.requireKeyedSend(
+        options.handlingMode === "steer",
+        options.notice !== undefined,
+      );
       params.idempotency_key = options.idempotencyKey;
       if (options.handlingMode !== undefined) {
         params.handling_mode = options.handlingMode;
+      }
+      if (options.notice !== undefined) {
+        params.notice = options.notice;
       }
       return parseKeyedSendResult(await this._rpc("meta/send", params));
     }
@@ -2494,9 +2896,11 @@ export class MetaRuntime {
    * gateway ignores `idempotency_key` and would send unkeyed. Keyed sends ship
    * with `meta/send_status`, so its advertisement is the gate. A keyed steer
    * also needs the `keyed_send_handling_mode` feature capability: a gateway
-   * without it ignores the mode and queues.
+   * without it ignores the mode and queues. A keyed notice needs
+   * `meta/input_facts`, which ships with it: a gateway without it ignores
+   * the notice and sends ordinary work.
    */
-  private async requireKeyedSend(steer = false): Promise<void> {
+  private async requireKeyedSend(steer = false, notice = false): Promise<void> {
     const raw = await this._rpc("meta/capabilities");
     const methods =
       typeof raw === "object" && raw !== null
@@ -2508,6 +2912,14 @@ export class MetaRuntime {
         "",
         "meta/send",
         { requires: "meta/send_status" },
+      );
+    }
+    if (notice && !methods.includes("meta/input_facts")) {
+      throw new CapabilityUnavailableError(
+        "this gateway does not serve urgent notices: it would ignore notice and send ordinary work",
+        "",
+        "meta/send",
+        { requires: "meta/input_facts" },
       );
     }
     if (steer) {
@@ -2538,6 +2950,30 @@ export class MetaRuntime {
   ): Promise<SendStatusResult> {
     return parseSendStatusResult(
       await this._rpc("meta/send_status", {
+        identity,
+        session_id: sessionId,
+        input_id: inputId,
+      }),
+    );
+  }
+
+  /**
+   * The facts of an input in a session `identity` has had
+   * (`meta/input_facts`): whether it is an urgent operator notice and
+   * whether the member was told of it, and whether the member
+   * acknowledged it. Name the input as for {@link sendStatus}: a keyed
+   * send's `admitted` status carries its `sessionId` and `inputId`.
+   * Resolves `facts: null` when the session holds no such input. It is
+   * refused exactly as {@link sendStatus} is. A fact reads `not_known` when
+   * the runtime withheld it from the read.
+   */
+  async inputFacts(
+    identity: string,
+    sessionId: string,
+    inputId: string,
+  ): Promise<InputFactsResult> {
+    return parseInputFactsResult(
+      await this._rpc("meta/input_facts", {
         identity,
         session_id: sessionId,
         input_id: inputId,
@@ -3479,9 +3915,11 @@ export class MetaRuntime {
    * left running unmanaged. Call it against a 0.9.15 gateway: on 0.9.9
    * through 0.9.14 a call that fails leaves the agent with the call's low
    * compaction threshold.
-   * A changed instruction that waits for a compaction takes effect with it:
-   * an update answered `applies_after_compaction` because the member's model
-   * takes a system instruction only ahead of the conversation.
+   * Against an earlier gateway a changed instruction that waits for a
+   * compaction takes effect with it: an update answered
+   * `applies_after_compaction` because the member's model takes a system
+   * instruction only ahead of the conversation. The gateway now applies such
+   * a change at the member's next run and needs no compaction for it.
    *
    * `options.floorTokens` is the member's compaction threshold for that one
    * turn, in tokens (gateway default 1024, a positive integer). A
@@ -4278,7 +4716,15 @@ export class MobHandle {
     message: string | DispatchContentBlock[],
     options?: SendMessageOptions,
   ): Promise<SendMessageResult> {
+    if (options?.memberMobId !== undefined && (options.attachments?.length ?? 0) > 0) {
+      throw new TypeError(
+        "attachments and memberMobId cannot be sent together: the upload door takes no member's mob",
+      );
+    }
     const params: Record<string, unknown> = { member_id: memberId };
+    if (options?.memberMobId !== undefined) {
+      params.member_mob_id = options.memberMobId;
+    }
     if (options?.handlingMode) {
       params.handling_mode = options.handlingMode;
     }
@@ -4369,6 +4815,9 @@ export class MobHandle {
 
   /** The state of an input a keyed send admitted, in this handle's mob: `MetaRuntime.sendStatus`. */
   readonly sendStatus = this._forward("sendStatus");
+
+  /** The facts of an input, in this handle's mob: `MetaRuntime.inputFacts`. */
+  readonly inputFacts = this._forward("inputFacts");
 
   /** Dispatch typed input to an identity, in this handle's mob: `MetaRuntime.dispatch`. */
   readonly dispatch = this._forward("dispatch");
@@ -4630,6 +5079,51 @@ export class MobHandle {
     await this._runtime._rpc("meta/retire_member", {
       member_id: memberId,
     });
+  }
+
+  /**
+   * Release a plain mob member (`meta/release_member`): the host closes the
+   * member's live session while it is idle. The member stays seated on the
+   * same session at the same generation, and its next delivery wakes it
+   * there with its history. This is how a host recovers a member whose
+   * sends are refused because the member that seated it was retired or
+   * released (`RpcError.data.kind === "member_operation_owner_ended"`):
+   * release it, then send its work again.
+   *
+   * A refusal is an `RpcError` that keeps the host's typed `data`:
+   * `mob_lifecycle_operation_pending` with `retryable: true` and
+   * `authority_retained: true` while the member has work in flight (call
+   * again when it is idle), and `release_member_long_term_agent` for a
+   * long-term agent, which is released by `retire`.
+   *
+   * `options.memberMobId` names the mob the member sits in when that is a
+   * mob a member of this mob made with its own tools (`mob_create`): the
+   * members such tools seat sit there, and no request reaches them by
+   * `mob_id`. A mob no member of this mob made is refused
+   * (`foreign_mob_target`).
+   *
+   * `options.expectedSessionId` makes the release conditional: the member
+   * is released only while it is on exactly that session. When it is not
+   * (another member holds the name now, or nobody does), the call releases
+   * nobody and does nothing else, and answers `release === "stale"`. A
+   * match is a release in its own right, not evidence of an earlier one. A
+   * refusal of such a release is never a reason to ask again without
+   * `expectedSessionId`: that would release whoever holds the name.
+   */
+  async releaseMember(
+    memberId: string,
+    options?: { memberMobId?: string; expectedSessionId?: string },
+  ): Promise<MemberReleaseResult> {
+    const params: Record<string, unknown> = { member_id: memberId };
+    if (options?.memberMobId !== undefined) {
+      params.member_mob_id = options.memberMobId;
+    }
+    if (options?.expectedSessionId !== undefined) {
+      params.expected_session_id = options.expectedSessionId;
+    }
+    return parseMemberReleaseResult(
+      await this._runtime._rpc("meta/release_member", params),
+    );
   }
 
   /**
@@ -5134,6 +5628,7 @@ export class MobHandle {
     };
     if (memory.realm !== undefined) params.realm = memory.realm;
     if (memory.tags !== undefined) params.tags = [...memory.tags];
+    if (memory.reviewByMs !== undefined) params.review_by_ms = memory.reviewByMs;
     return parseAgentMemoryRecord(
       await this._runtime._rpc("meta/agent_memory/remember", params),
     );
@@ -5149,18 +5644,34 @@ export class MobHandle {
     if (options.queryText !== undefined) params.query_text = options.queryText;
     if (options.queryTerms !== undefined) params.query_terms = [...options.queryTerms];
     if (options.maxEntries !== undefined) params.max_entries = options.maxEntries;
+    if (options.recordId !== undefined) params.record_id = options.recordId;
     const result = parseAgentMemoryRecallResult(
       await this._runtime._rpc("meta/agent_memory/recall", params),
     );
     return [...result.records];
   }
 
+  /**
+   * Withdraw a record from future recall. `memoryId` names one version: a
+   * version an update replaced is withdrawn alone and the record stays recalled.
+   * `options.recordId` withdraws the active version. If both IDs are given,
+   * they must belong to the same record; pass `null` to use only `recordId`.
+   * With bundled SQLite, keep the successful reply's `memoryId` for purge:
+   * it identifies the revision actually withdrawn. A retry with `deleted: false`
+   * does not recover a lost receipt. With a custom provider that does not return
+   * the retired revision from its write, confirm that revision before purging.
+   */
   async forgetAgentMemory(
     identity: string,
-    memoryId: string,
+    memoryId: string | null,
     options: ForgetAgentMemoryOptions = {},
   ): Promise<AgentMemoryForgetResult> {
-    const params: Record<string, unknown> = { identity, memory_id: memoryId };
+    if (memoryId === null && options.recordId === undefined) {
+      throw new Error("forgetAgentMemory needs a memoryId or a recordId");
+    }
+    const params: Record<string, unknown> = { identity };
+    if (memoryId !== null) params.memory_id = memoryId;
+    if (options.recordId !== undefined) params.record_id = options.recordId;
     if (options.realm !== undefined) params.realm = options.realm;
     return parseAgentMemoryForgetResult(
       await this._runtime._rpc("meta/agent_memory/forget", params),
@@ -5168,23 +5679,138 @@ export class MobHandle {
   }
 
   /**
+   * Retire a memory record of a shared scope: `{ kind: "mob", key }` (the
+   * mob id) or `{ kind: "realm" }`. The record is tombstoned: no longer
+   * recalled, injected or listed to agents; its text stays in the store
+   * until it is purged. `deleted` is false for an unknown id, a record of
+   * another scope, or a record already tombstoned. An identity's own
+   * records are retired with `forgetAgentMemory`.
+   */
+  async forgetAgentMemoryInScope(
+    scope: AgentMemorySharedScopeRef,
+    memoryId: string,
+    options: ForgetAgentMemoryOptions = {},
+  ): Promise<AgentMemoryForgetResult> {
+    const params: Record<string, unknown> = {
+      scope: agentMemoryScopeWire(scope),
+      memory_id: memoryId,
+    };
+    if (options.realm !== undefined) params.realm = options.realm;
+    return parseAgentMemoryForgetResult(
+      await this._runtime._rpc("meta/agent_memory/forget_in_scope", params),
+    );
+  }
+
+  /**
+   * Blank the content of a tombstoned memory record, for good. The scope is
+   * `{ kind: "identity", key }`, `{ kind: "mob", key }` or
+   * `{ kind: "realm" }`. The record must be tombstoned first (forget it); a
+   * record in any other state is refused. Its title, description, body and
+   * tags are blanked, and so are the earlier versions it replaced; the rows
+   * stay, tombstoned. Copies made from the record (a promotion, a derived
+   * record), any proposal made from it and session transcripts are not
+   * touched.
+   */
+  async purgeAgentMemory(
+    scope: AgentMemoryScopeRef,
+    memoryId: string,
+    options: ForgetAgentMemoryOptions = {},
+  ): Promise<AgentMemoryPurgeResult> {
+    const params: Record<string, unknown> = { memory_id: memoryId };
+    // An identity's record is named as forget names it.
+    if (scope.kind === "identity") {
+      params.identity = scope.key;
+    } else {
+      params.scope = agentMemoryScopeWire(scope);
+    }
+    if (options.realm !== undefined) params.realm = options.realm;
+    return parseAgentMemoryPurgeResult(
+      await this._runtime._rpc("meta/agent_memory/purge", params),
+    );
+  }
+
+  /**
+   * List an identity's records under an open usage-audit verdict. The
+   * memory steward's usage audit queues a `dead_weight` verdict on a record
+   * that was put into turns while no reply depended on it. A page holds at
+   * most `limit` records, the one that has waited longest first; pass a
+   * page's `nextCursor` back as `cursor` to read on. Each record is whole,
+   * with its usage figures and its open verdicts. A verdict's `rationale`
+   * is model-written text over transcripts that can include untrusted
+   * content: treat it as untrusted where it is shown to an agent.
+   */
+  async listAgentMemoryVerdicts(
+    identity: string,
+    options: ListAgentMemoryVerdictsOptions = {},
+  ): Promise<AgentMemoryVerdictsPage> {
+    const params: Record<string, unknown> = { identity };
+    if (options.realm !== undefined) params.realm = options.realm;
+    if (options.cursor !== undefined) params.cursor = options.cursor;
+    if (options.limit !== undefined) params.limit = options.limit;
+    return parseAgentMemoryVerdictsPage(
+      await this._runtime._rpc("meta/agent_memory/verdicts", params),
+    );
+  }
+
+  /**
+   * Answer that an identity's record is kept, and say why. Every open
+   * `dead_weight` verdict on the record's current version is settled with
+   * the reason. `recordId` names the record; any of its versions' ids names
+   * it. `kept` is false when the id names no record of the identity with a
+   * current version. A keep recorded as the member's is not applied while
+   * what that identity writes is held for review: `kept` is false, nothing
+   * is settled and `notApplied` says why. The application's keep is always
+   * applied. An update or a forget of the record settles its verdicts too.
+   */
+  async keepAgentMemory(
+    identity: string,
+    recordId: string,
+    options: KeepAgentMemoryOptions,
+  ): Promise<AgentMemoryKeepResult> {
+    const params: Record<string, unknown> = {
+      identity,
+      record_id: recordId,
+      reason: options.reason,
+    };
+    if (options.resolver !== undefined) params.resolver = options.resolver;
+    if (options.realm !== undefined) params.realm = options.realm;
+    return parseAgentMemoryKeepResult(
+      await this._runtime._rpc("meta/agent_memory/keep", params),
+    );
+  }
+
+  /**
    * Supersede a durable memory record within its lineage: the new
    * title/body/tags become the active record; the prior stays retrievable
-   * with provenance and is no longer recalled.
+   * with provenance and is no longer recalled. With the bundled store the
+   * new record keeps what the call cannot name: the kind and the description
+   * of the one it replaces, the tag that records how an agent learned the
+   * fact, and, while the body is unchanged, the evidence and the
+   * verification claim that back it.
+   *
+   * `memoryId` names the active version to replace. `memory.recordId` names
+   * the record: its active version is edited, whichever version's id is
+   * given. The result's `memoryId` is the new version's id and its
+   * `recordId` the record's, which stays the same across updates.
    */
   async updateAgentMemory(
     identity: string,
-    memoryId: string,
+    memoryId: string | null,
     memory: UpdateAgentMemoryOptions,
   ): Promise<AgentMemoryUpdateResult> {
+    if (memoryId === null && memory.recordId === undefined) {
+      throw new Error("updateAgentMemory needs a memoryId or a recordId");
+    }
     const params: Record<string, unknown> = {
       identity,
-      memory_id: memoryId,
       title: memory.title,
       body: memory.body,
     };
+    if (memoryId !== null) params.memory_id = memoryId;
+    if (memory.recordId !== undefined) params.record_id = memory.recordId;
     if (memory.realm !== undefined) params.realm = memory.realm;
     if (memory.tags !== undefined) params.tags = [...memory.tags];
+    if (memory.reviewByMs !== undefined) params.review_by_ms = memory.reviewByMs;
     return parseAgentMemoryUpdateResult(
       await this._runtime._rpc("meta/agent_memory/update", params),
     );
@@ -5193,7 +5819,9 @@ export class MobHandle {
   /**
    * List durable memory record metadata (id/kind/title/description/age/rank
    * — never bodies). Tier "working_set" (default) returns the top-K ranked
-   * records plus the recent/unranked slice; "full" returns everything.
+   * records plus the recent/unranked slice; "full" returns everything. A
+   * row of a record that holds a review-by time carries it as `reviewByMs`,
+   * and the rows of records past their time come after the others.
    */
   async manifestAgentMemory(
     identity: string,
@@ -5207,6 +5835,30 @@ export class MobHandle {
       await this._runtime._rpc("meta/agent_memory/manifest", params),
     );
     return [...result.records];
+  }
+
+  /**
+   * List the promotions into shared memory that wait on a gate. A steward
+   * dream that judges a note fit for a mob's shared memory raises a gate;
+   * the promotion is committed only when the gate is approved
+   * (`gatingDecide`, as the approver the gate names where it names one).
+   * Each entry carries the gate's id, the approver it names and its
+   * deadline, the steward's rationale and the source whole, oldest first.
+   * A timeout approves nothing.
+   *
+   * The sources and rationales are content agents wrote, possibly from
+   * sessions that read untrusted material: show them as data, and do not
+   * paste them into an agent's ordinary input.
+   */
+  async pendingAgentMemoryPromotions(
+    options: { realm?: string } = {},
+  ): Promise<PendingMemoryPromotion[]> {
+    const params: Record<string, unknown> = {};
+    if (options.realm !== undefined) params.realm = options.realm;
+    const result = parsePendingMemoryPromotionsResult(
+      await this._runtime._rpc("meta/agent_memory/pending_promotions", params),
+    );
+    return [...result.promotions];
   }
 
   // -- Tools --------------------------------------------------------------
@@ -5258,6 +5910,13 @@ export class MobHandle {
     return (entries as unknown[]).map(parseGatingPendingEntry);
   }
 
+  /**
+   * Approve, reject or escalate a pending gating action. A request that
+   * names an approver takes that approver's decision only: a decision made
+   * as another id is refused with an `RpcError` whose `data` is
+   * `{ kind: "approver_mismatch" }`. Tell the refusal apart by that kind,
+   * not by the message.
+   */
   async gatingDecide(
     pendingId: string,
     decision: string,
@@ -5328,8 +5987,12 @@ export class MobHandle {
    * asking agent then receives the typed answers. `presentedDigest` is the
    * set's `subjectDigest`. `answers` holds one entry per answered question;
    * at least one is needed, and a question left out reaches the agent as
-   * `unanswered`. The gateway refuses an invalid answer set and a set that
-   * is no longer open as invalid params.
+   * `unanswered`. The gateway refuses a set that is no longer open as
+   * invalid params. A request for an open set that is at fault in one field
+   * rejects with {@link DecisionFieldInvalidError}, which names the field
+   * (for one answer, the question it answers) and the rule it breaks:
+   * nothing was decided, and the same `pendingId` takes the corrected
+   * request.
    */
   async gatingAnswer(
     pendingId: string,
@@ -5372,12 +6035,51 @@ export class MobHandle {
     );
   }
 
+  /**
+   * List the open alerts agents raised with `alert_user`
+   * (`meta/gating/alerts`). An alert is not part of `gatingPending()` and
+   * not part of `gatingQuestions()`. Acknowledge one with
+   * `gatingAcknowledge()`; an alert nobody acknowledges ends `timed_out` at
+   * its deadline. A gateway older than alerts answers method not found.
+   */
+  async gatingAlerts(): Promise<GatingAlert[]> {
+    const raw = await this._runtime._rpc("meta/gating/alerts");
+    const entries =
+      typeof raw === "object" && raw !== null
+        ? (((raw as Record<string, unknown>).alerts as unknown[]) ?? [])
+        : [];
+    return (entries as unknown[]).map(parseGatingAlert);
+  }
+
+  /**
+   * Acknowledge an open alert (`meta/gating/decide` with `approve` and
+   * nothing to answer): the agent that raised it is then told once that the
+   * alert was acknowledged and when, never by whom. `presentedDigest` is the
+   * alert's `subjectDigest`. An alert takes no other decision: there is no
+   * call that rejects one. The gateway refuses an alert that is no longer
+   * open as invalid params, and a request for an open alert that is at
+   * fault in one field with {@link DecisionFieldInvalidError}.
+   */
+  async gatingAcknowledge(
+    pendingId: string,
+    options: { approverId: string; presentedDigest: string },
+  ): Promise<GatingAlertResult> {
+    return parseGatingAlertResult(
+      await this._runtime._rpc("meta/gating/decide", {
+        pending_id: pendingId,
+        decision: "approve",
+        approver_id: options.approverId,
+        presented_digest: options.presentedDigest,
+      }),
+    );
+  }
+
   // -- Durable decisions (the stdio host's `meta/decisions/*`) --------------
 
   /**
    * One page of durable decisions, in decision id order. Before the gateway
    * answers, it writes one `meta/decisions/notice` for each open decision of
-   * the page it has not noticed on this connection (see
+   * the page that no list on this connection has noticed yet (see
    * `MetaRuntime.onDecisionNotice`), and presents to the stdio operator those
    * the approver map lets it decide. The answer carries `decisions`,
    * `statuses`, `unreadable` and `next_after`.
@@ -5545,6 +6247,8 @@ export class MobHandle {
     );
   }
 
+  /** On finish-by mismatch, read the error's returnedItemId with workgraphGet;
+   * the create may already have committed and must not be blindly repeated. */
   async workgraphCreate(
     title: string,
     options?: WorkGraphCreateOptions,
@@ -5552,9 +6256,16 @@ export class MobHandle {
     const params = workGraphCreateOptionsToDict(options);
     params.title = title;
     const raw = await this._runtime._rpc("meta/workgraph/create", params);
-    return parseWorkGraphItem(asWireRecord(raw).item);
+    const item = asWireRecord(raw).item;
+    verifyFinishBy(params.finish_by, item);
+    return parseWorkGraphItem(item);
   }
 
+  /** A finish-by mismatch preserves a valid returned item id/revision on the
+   * error; use workgraphGet to inspect the possibly committed update.
+   * The helper checks presence and type only: a target after a set, none
+   * after a clear; it reads no timestamp.
+   * The gateway refuses updates to terminal items before this check. */
   async workgraphUpdate(
     id: string,
     expectedRevision: number,
@@ -5564,7 +6275,9 @@ export class MobHandle {
     params.id = id;
     params.expected_revision = expectedRevision;
     const raw = await this._runtime._rpc("meta/workgraph/update", params);
-    return parseWorkGraphItem(asWireRecord(raw).item);
+    const item = asWireRecord(raw).item;
+    verifyFinishBy(params.finish_by, item, true);
+    return parseWorkGraphItem(item);
   }
 
   async workgraphClaim(
@@ -5578,7 +6291,7 @@ export class MobHandle {
     params.expected_revision = expectedRevision;
     params.owner = workGraphOwnerInputToDict(owner);
     const raw = await this._runtime._rpc("meta/workgraph/claim", params);
-    return parseWorkGraphItem(asWireRecord(raw).item);
+    return parseWrittenWorkGraphItem(asWireRecord(raw));
   }
 
   async workgraphRelease(
@@ -5592,7 +6305,7 @@ export class MobHandle {
     };
     if (options?.namespace !== undefined) params.namespace = options.namespace;
     const raw = await this._runtime._rpc("meta/workgraph/release", params);
-    return parseWorkGraphItem(asWireRecord(raw).item);
+    return parseWrittenWorkGraphItem(asWireRecord(raw));
   }
 
   async workgraphClose(
@@ -5604,7 +6317,7 @@ export class MobHandle {
     params.id = id;
     params.expected_revision = expectedRevision;
     const raw = await this._runtime._rpc("meta/workgraph/close", params);
-    return parseWorkGraphItem(asWireRecord(raw).item);
+    return parseWrittenWorkGraphItem(asWireRecord(raw));
   }
 
   async workgraphBlock(
@@ -5618,7 +6331,7 @@ export class MobHandle {
     };
     if (options?.namespace !== undefined) params.namespace = options.namespace;
     const raw = await this._runtime._rpc("meta/workgraph/block", params);
-    return parseWorkGraphItem(asWireRecord(raw).item);
+    return parseWrittenWorkGraphItem(asWireRecord(raw));
   }
 
   async workgraphLink(
@@ -5653,7 +6366,7 @@ export class MobHandle {
       "meta/workgraph/evidence/add",
       params,
     );
-    return parseWorkGraphItem(asWireRecord(raw).item);
+    return parseWrittenWorkGraphItem(asWireRecord(raw));
   }
 
   async workgraphEscalatePolicy(
@@ -5674,9 +6387,11 @@ export class MobHandle {
       "meta/workgraph/policy/escalate",
       params,
     );
-    return parseWorkGraphItem(asWireRecord(raw).item);
+    return parseWrittenWorkGraphItem(asWireRecord(raw));
   }
 
+  /** On finish-by mismatch, read the error's returnedItemId with workgraphGet;
+   * the item and attention binding may already exist, so do not repeat create. */
   async workgraphGoalCreate(
     title: string,
     target: WorkGraphGoalTarget,
@@ -5685,9 +6400,9 @@ export class MobHandle {
     const params = workGraphGoalCreateOptionsToDict(options);
     params.title = title;
     params.target = workGraphGoalTargetToDict(target);
-    return parseWorkGraphGoalResult(
-      await this._runtime._rpc("meta/workgraph/goal/create", params),
-    );
+    const raw = await this._runtime._rpc("meta/workgraph/goal/create", params);
+    verifyFinishBy(params.finish_by, asWireRecord(raw).item);
+    return parseWorkGraphGoalResult(raw);
   }
 
   async workgraphGoalConfirm(
@@ -5787,6 +6502,377 @@ export class MobHandle {
     );
     const pruned = asWireRecord(raw).pruned;
     return typeof pruned === "number" ? pruned : 0;
+  }
+
+  // -- Work orders ----------------------------------------------------------
+  //
+  // `meta/workgraph/orders/*` and `meta/workgraph/exchanges/*`. Option
+  // objects are camelCase; the objects of Core's requests (an acceptor's
+  // designation, a subject, terms) are sent as given, in wire form.
+
+  /**
+   * Offer a work order as the host, exactly once under `operationKey`
+   * (`meta/workgraph/orders/offer`).
+   *
+   * `offer` is a {@link WorkOrderOffer} (`workOrderTransfer(...)`,
+   * `workOrderAssign(...)`). Its acceptor is a member of this handle's mob
+   * by name, or Core's designation of another owner of this graph.
+   *
+   * `operationKey` is yours and required: the SDK never makes one. The same
+   * key and offer again resolve `replayed` with the first receipt and write
+   * nothing, so a retry after a lost answer passes the key of the first
+   * attempt; the same key with another offer resolves `conflict`. A refused
+   * offer writes nothing and records no key: the same key is a new attempt
+   * later.
+   *
+   * Rejects with {@link WorkOrderRefusedError} for a refusal. Every failure
+   * on the acceptor's side is the one refusal `authority_not_live`.
+   */
+  async workgraphOrdersOffer(
+    operationKey: string,
+    offer: WorkOrderOffer,
+  ): Promise<WorkOrderOutcome> {
+    const params = workOrderOfferToDict(offer);
+    params.operation_key = workOrderOperationKey(operationKey);
+    return parseWorkOrderOutcome(
+      await this._runtime._rpc("meta/workgraph/orders/offer", params),
+    );
+  }
+
+  /**
+   * One keyed input on an order that exists. The method names the input's
+   * kind; `members` are the input's own, beside the key, the order and the
+   * version that was read.
+   */
+  private async _workgraphOrderInput(
+    method: string,
+    operationKey: string,
+    orderId: string,
+    expectedVersion: number,
+    members: Record<string, unknown>,
+  ): Promise<WorkOrderOutcome> {
+    const key = workOrderOperationKey(operationKey);
+    if (typeof orderId !== "string") throw new TypeError("orderId must be a string");
+    if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 0) {
+      throw new TypeError("expectedVersion must be a non-negative integer");
+    }
+    return parseWorkOrderOutcome(
+      await this._runtime._rpc(method, {
+        operation_key: key,
+        order_id: orderId,
+        expected_version: expectedVersion,
+        ...members,
+      }),
+    );
+  }
+
+  /**
+   * Withdraw an order the host offered, exactly once under `operationKey`
+   * (`meta/workgraph/orders/withdraw`).
+   *
+   * `expectedVersion` is the order's `version` as it was read: an order
+   * that moved since rejects with `stale_order_version`, whose details
+   * carry `current`. `options.reason` says why, if stated: a note, or a
+   * reason object ({@link workOrderReason}). `operationKey` is yours and
+   * required, as for {@link workgraphOrdersOffer}. Only the order's offerer
+   * withdraws it: its acceptor is refused `not_offerer`, and a caller that
+   * is no party of the order `order_not_found`.
+   */
+  async workgraphOrdersWithdraw(
+    operationKey: string,
+    orderId: string,
+    expectedVersion: number,
+    options: WorkOrderInputOptions = {},
+  ): Promise<WorkOrderOutcome> {
+    return this._workgraphOrderInput(
+      "meta/workgraph/orders/withdraw",
+      operationKey,
+      orderId,
+      expectedVersion,
+      workOrderInputToDict(options),
+    );
+  }
+
+  /**
+   * Accept an order offered to the host, exactly once under `operationKey`
+   * (`meta/workgraph/orders/accept`).
+   *
+   * The caller must be the order's intended acceptor: find such orders with
+   * `workgraphOrdersPending({ role: "acceptor" })`. The order's offerer is
+   * refused `not_intended_acceptor`, and a caller that is no party of the
+   * order `order_not_found`. The acceptance of a
+   * transfer moves the whole item to the acceptor; of an assign it creates
+   * the proposed item with the acceptor's claim. An offer that has run out
+   * rejects with `offer_expired`, and an item that moved past the offered
+   * revision with `item_revision_moved`.
+   *
+   * This call accepts for the host as a principal. A mob member accepts its
+   * own orders through its tools, bound to its seat: no call speaks for a
+   * member.
+   */
+  async workgraphOrdersAccept(
+    operationKey: string,
+    orderId: string,
+    expectedVersion: number,
+    options: { readonly extra?: WorkOrderInputOptions["extra"] } = {},
+  ): Promise<WorkOrderOutcome> {
+    return this._workgraphOrderInput(
+      "meta/workgraph/orders/accept",
+      operationKey,
+      orderId,
+      expectedVersion,
+      workOrderInputToDict(options),
+    );
+  }
+
+  /**
+   * Decline an order offered to the host, exactly once under `operationKey`
+   * (`meta/workgraph/orders/decline`).
+   *
+   * `reason` says why: a note for the offerer, or a reason object
+   * ({@link workOrderReason}; an empty one states nothing). The caller must
+   * be the order's intended acceptor, as for {@link workgraphOrdersAccept}.
+   */
+  async workgraphOrdersDecline(
+    operationKey: string,
+    orderId: string,
+    expectedVersion: number,
+    reason: WorkOrderReasonInput,
+    options: { readonly extra?: WorkOrderInputOptions["extra"] } = {},
+  ): Promise<WorkOrderOutcome> {
+    if (reason === undefined || reason === null) {
+      throw new TypeError("reason is required: a note or a reason object");
+    }
+    if (typeof options !== "object" || options === null) {
+      throw new TypeError("options must be an object");
+    }
+    return this._workgraphOrderInput(
+      "meta/workgraph/orders/decline",
+      operationKey,
+      orderId,
+      expectedVersion,
+      workOrderInputToDict({ ...options, reason }),
+    );
+  }
+
+  /**
+   * Close an accepted order the host holds, exactly once under
+   * `operationKey` (`meta/workgraph/orders/close`).
+   *
+   * `outcome` is `completed`, `failed` or `cancelled` (`handed_over` cannot
+   * be requested: a successor order's acceptance records it). `completed`
+   * needs `options.evidence` (`evidence_required` otherwise): each entry is
+   * the id of evidence already recorded on the subject item, or an evidence
+   * object; an id the item does not hold rejects with `evidence_unknown`.
+   * `options.reason` says why, for an unsuccessful closure. `options.result`
+   * is a text for the other party, read as the closure's `result`: Core
+   * takes it only with the outcome `completed` and answers invalid input
+   * otherwise; it is sent only when given, and one that is empty is refused
+   * before anything is sent. It is part of what the key stands for. The
+   * caller must be the order's holder: the acceptor of an accepted order.
+   */
+  async workgraphOrdersClose(
+    operationKey: string,
+    orderId: string,
+    expectedVersion: number,
+    outcome: WorkOrderCloseOutcome | (string & {}),
+    options: WorkOrderCloseOptions = {},
+  ): Promise<WorkOrderOutcome> {
+    if (typeof outcome !== "string") throw new TypeError("outcome must be a string");
+    return this._workgraphOrderInput(
+      "meta/workgraph/orders/close",
+      operationKey,
+      orderId,
+      expectedVersion,
+      workOrderInputToDict(options, outcome),
+    );
+  }
+
+  /**
+   * End an accepted order whose holder is gone, exactly once under
+   * `operationKey` (`meta/workgraph/orders/sever`).
+   *
+   * It ends nothing a live holder holds: while the holder sits in the seat
+   * the order pinned and holds the item, the sever rejects with
+   * `order_state_mismatch` and writes nothing. It commits once the host
+   * knows that seat has ended (the member was reset, respawned or retired)
+   * or the holder's claim on the item is gone. What the commit records
+   * follows from what it finds, never from the request: the receipt's
+   * `input` is `sever` or `lapse`, and the order's state `severed` or
+   * `lapsed`.
+   *
+   * The order's offerer may ask it, and so may an operator of the host: the
+   * host's own connection, which this call uses, is one (read the order's
+   * version with {@link workgraphOrdersGet} first). Without that
+   * standing a caller that is no party of the order is answered
+   * `order_not_found`, as for an order that does not exist.
+   */
+  async workgraphOrdersSever(
+    operationKey: string,
+    orderId: string,
+    expectedVersion: number,
+    options: WorkOrderInputOptions = {},
+  ): Promise<WorkOrderOutcome> {
+    return this._workgraphOrderInput(
+      "meta/workgraph/orders/sever",
+      operationKey,
+      orderId,
+      expectedVersion,
+      workOrderInputToDict(options),
+    );
+  }
+
+  /**
+   * Read one order by its id (`meta/workgraph/orders/get`).
+   *
+   * An order the caller is no party of answers exactly like one that does
+   * not exist (the refusal `order_not_found`), except for an operator of the
+   * host, which reads any one order of the mob by its id. The host's own
+   * connection, which this call uses, is one: that is how the host reads the
+   * version a sever states for an order it is no party of. The exception is
+   * this call's alone: {@link workgraphOrdersList} and
+   * {@link workgraphOrdersPending} list only the orders the caller is a
+   * party of. The key and digest of an input are in the read's decisions
+   * only where the reader made the input.
+   *
+   * `options.exchange` names a pair the caller follows (see
+   * {@link workgraphOrdersPairs}), at the handle of the pair's offering
+   * mob: the read is then of an order that mob sent under the pair, reduced
+   * to what the other side of the pair is told, and it says
+   * `notYetCarried` where the host has not carried the offer yet. It is
+   * sent only when given. A pair the caller does not follow here is
+   * answered exactly as a pair that does not exist.
+   */
+  async workgraphOrdersGet(
+    orderId: string,
+    options: WorkOrderGetOptions = {},
+  ): Promise<WorkOrderRead> {
+    if (typeof orderId !== "string") throw new TypeError("orderId must be a string");
+    if (typeof options !== "object" || options === null || Array.isArray(options)) {
+      throw new TypeError("options must be an object");
+    }
+    const params: Record<string, unknown> = { order_id: orderId };
+    if (options.exchange !== undefined) {
+      if (typeof options.exchange !== "string") {
+        throw new TypeError("exchange must be a string: a pair's id");
+      }
+      params.exchange = options.exchange;
+    }
+    return parseWorkOrderRead(await this._runtime._rpc("meta/workgraph/orders/get", params));
+  }
+
+  /**
+   * List the host's orders through Core's filter
+   * (`meta/workgraph/orders/list`). See {@link WorkOrderListOptions}.
+   *
+   * At the handle of a pair's offering mob, a list that names a pair the
+   * caller follows in `options.exchange` (see {@link workgraphOrdersPairs})
+   * and selects by nothing else lists the orders that mob sent under the
+   * pair, each reduced to what the other side of the pair is told; the
+   * page's `notYetCarried` then names those among them the host has not
+   * carried yet. A filter that selects by anything else beside the pair is
+   * served as the caller's own list.
+   */
+  async workgraphOrdersList(options?: WorkOrderListOptions): Promise<WorkOrderPage> {
+    return parseWorkOrderPage(
+      await this._runtime._rpc(
+        "meta/workgraph/orders/list",
+        workOrderListOptionsToDict(options),
+      ),
+    );
+  }
+
+  /**
+   * List the host's orders that are still offered
+   * (`meta/workgraph/orders/pending`).
+   *
+   * `options.role` is the part the caller plays in them: `offerer` (offered
+   * by it) or `acceptor` (offered to it: the orders it may accept or
+   * decline). It is sent only when given; the gateway reads `offerer`
+   * otherwise.
+   * An order listed here can have run out: read each order's `standing`.
+   */
+  async workgraphOrdersPending(options?: WorkOrderPendingOptions): Promise<WorkOrderPage> {
+    return parseWorkOrderPage(
+      await this._runtime._rpc(
+        "meta/workgraph/orders/pending",
+        workOrderPendingOptionsToDict(options),
+      ),
+    );
+  }
+
+  /**
+   * List the pairs of the host's exchange in force that name this handle's
+   * mob and that the caller follows (`meta/workgraph/orders/pairs`).
+   *
+   * A caller follows a pair where it may view both of its mobs; the host's
+   * own connection, which this call uses, follows every pair. Each pair
+   * comes with its id, the host's label for it, its two mobs and the side
+   * this mob is on. The id is what {@link workgraphOrdersList} and
+   * {@link workgraphOrdersGet} take as `exchange`, at the handle of the
+   * pair's offering mob. A caller that follows none reads an empty list, as
+   * on a host that declared no pair. The call sends no params and writes
+   * nothing.
+   */
+  async workgraphOrdersPairs(): Promise<readonly WorkOrderFollowedPair[]> {
+    return parseWorkOrderFollowedPairs(
+      await this._runtime._rpc("meta/workgraph/orders/pairs", {}),
+    );
+  }
+
+  /**
+   * Read the host's applied exchange declaration
+   * (`meta/workgraph/exchanges/get`): its rows, and for each member a row
+   * names, as its acceptor (`members`) or as one that may offer under it
+   * (`offerers`), whether an apply made in this load of its mob pinned its
+   * seat, and why not otherwise.
+   *
+   * The exchange is the host's own, one for all its mobs: every handle reads
+   * the same one.
+   */
+  async workgraphExchangesGet(): Promise<WorkOrderExchange> {
+    return parseWorkOrderExchange(
+      await this._runtime._rpc("meta/workgraph/exchanges/get", {}),
+    );
+  }
+
+  /**
+   * Apply an exchange declaration and pin, for this load of its mob, the
+   * seat each member a row names has now, as its acceptor or as one that
+   * may offer under it (`meta/workgraph/exchanges/apply`).
+   *
+   * `declaration` is the declaration as TOML text. `options.revision`, when
+   * given, must be the declaration's own revision: a guard against applying
+   * another text than the one meant. Resolves the applied declaration with
+   * `outcome` `applied`, or `unchanged` for the declaration that was applied
+   * already; either way its members are pinned again, which is how a member
+   * seated after an apply, or a mob loaded again, is reached.
+   *
+   * Host call only: the gateway serves it on the host's connection and on
+   * no other surface. Rejects with {@link WorkOrderExchangeError}: an older
+   * revision or other content under the applied revision is
+   * {@link WorkOrderExchangeApplyRefusedError}, and nothing changed.
+   */
+  async workgraphExchangesApply(
+    declaration: string,
+    options: { readonly revision?: number } = {},
+  ): Promise<WorkOrderExchange> {
+    if (typeof declaration !== "string") {
+      throw new TypeError("declaration must be the exchange declaration as TOML text");
+    }
+    if (typeof options !== "object" || options === null) {
+      throw new TypeError("options must be an object");
+    }
+    const params: Record<string, unknown> = { declaration };
+    if (options.revision !== undefined) {
+      if (!Number.isSafeInteger(options.revision)) {
+        throw new TypeError("revision must be an integer");
+      }
+      params.revision = options.revision;
+    }
+    return parseWorkOrderExchange(
+      await this._runtime._rpc("meta/workgraph/exchanges/apply", params),
+    );
   }
 
   // -- Mob announcements ---------------------------------------------------
@@ -6991,7 +8077,20 @@ export class MobHandle {
     remoteCommsName: string,
     remotePeerId: string,
     remoteAddress: string,
-    options?: { remotePubkeyB64?: string },
+    options?: {
+      remotePubkeyB64?: string;
+      /**
+       * The wake contact the peer's gateway gave beside the member's
+       * endpoint (`peerInfo`'s `wake_contact_*` values), passed on as it
+       * was given.
+       */
+      remoteWakeContact?: {
+        name: string;
+        peerId: string;
+        address: string;
+        pubkeyB64: string;
+      };
+    },
   ): Promise<void> {
     const params: Record<string, unknown> = {
       local_member_id: localMemberId,
@@ -7001,6 +8100,13 @@ export class MobHandle {
     };
     if (options?.remotePubkeyB64) {
       params.remote_pubkey_b64 = options.remotePubkeyB64;
+    }
+    if (options?.remoteWakeContact) {
+      params.remote_wake_contact_name = options.remoteWakeContact.name;
+      params.remote_wake_contact_peer_id = options.remoteWakeContact.peerId;
+      params.remote_wake_contact_address = options.remoteWakeContact.address;
+      params.remote_wake_contact_pubkey_b64 =
+        options.remoteWakeContact.pubkeyB64;
     }
     await this._runtime._rpc("meta/cross_mob/wire_local", params);
   }
@@ -7075,15 +8181,49 @@ export class MobHandle {
     const bySocket = [localInfo, remoteInfo].every(
       (info) => Boolean(info.dialable_address) && Boolean(info.pubkey_b64),
     );
+    // The wake contact a gateway gives with a socket member's endpoint:
+    // four values, present together or not at all (an older gateway gives
+    // none, and none is passed on).
+    const wakeContactOf = (info: Record<string, string>) =>
+      info.wake_contact_name &&
+      info.wake_contact_peer_id &&
+      info.wake_contact_address &&
+      info.wake_contact_pubkey_b64
+        ? {
+            name: info.wake_contact_name,
+            peerId: info.wake_contact_peer_id,
+            address: info.wake_contact_address,
+            pubkeyB64: info.wake_contact_pubkey_b64,
+          }
+        : undefined;
     const describe = (
       info: Record<string, string>,
-    ): [string, string, string, { remotePubkeyB64?: string } | undefined] =>
+    ): [
+      string,
+      string,
+      string,
+      (
+        | {
+            remotePubkeyB64?: string;
+            remoteWakeContact?: {
+              name: string;
+              peerId: string;
+              address: string;
+              pubkeyB64: string;
+            };
+          }
+        | undefined
+      ),
+    ] =>
       bySocket
         ? [
             info.comms_name,
             info.peer_id,
             info.dialable_address,
-            { remotePubkeyB64: info.pubkey_b64 },
+            {
+              remotePubkeyB64: info.pubkey_b64,
+              remoteWakeContact: wakeContactOf(info),
+            },
           ]
         : [info.comms_name, info.peer_id, info.address, undefined];
     const remotePeer = describe(remoteInfo);
@@ -7253,6 +8393,149 @@ export class MobHandle {
   /** Remove the label set for `runId`. */
   async deleteRunLabels(runId: string): Promise<void> {
     await this._runtime._rpc("meta/run_labels/delete", { run_id: runId });
+  }
+
+  // -- Member hosts: bind, list and revoke on the running mob ------------
+
+  /**
+   * How long the transport waits for the answer of a bind or a revoke: its
+   * own request timeout, and never less than `floorMs`, the time the gateway
+   * may wait for the member host and a margin.
+   */
+  private _hostAnswerTransportTimeoutMs(floorMs: number): number {
+    const configured = this._runtime._transportRequestTimeoutMs();
+    return configured !== undefined && configured > floorMs ? configured : floorMs;
+  }
+
+  /**
+   * List the member hosts this mob tracks (`meta/mob_hosts/list`).
+   *
+   * One {@link MobHostStatus} for each host a bind was started for: a bound
+   * host with its endpoint, authority epoch and declared capabilities, and a
+   * host whose bind is open, was refused or is unfinished
+   * (`bindPhase === "requested"`) with none of them. The read asks no host
+   * anything, changes nothing, and is served by a candidate launch. A mob no
+   * host was bound to answers an empty list.
+   */
+  async hosts(): Promise<MobHostStatus[]> {
+    return parseMobHosts(await this._runtime._rpc("meta/mob_hosts/list", {}));
+  }
+
+  /**
+   * Bind a member host to this running mob (`meta/mob_hosts/bind`).
+   *
+   * `descriptor` is the binding descriptor the member host wrote when it
+   * started (`rkat mob host --descriptor-out`), as the object its JSON
+   * holds: `kind` (`"host"`), `address`, `identity`, `bootstrap_token` and,
+   * for a host that serves live channels, `live_endpoint`. The mob and its
+   * members are left as they are: nothing is stopped, recreated or built
+   * again. The answer's `hostId` is the `placement` of an agent to be placed
+   * on the host, and what {@link revokeHost} takes.
+   *
+   * The descriptor holds the host's one-time bootstrap token. It is sent
+   * once, in this request, and nothing of it is kept: no property, no cache,
+   * no log line. Read it from the host's file when you call this and do not
+   * store it elsewhere.
+   *
+   * The call reaches what the gateway's own connection may do and no more.
+   * What the mob answers is thrown as the `RpcError` the gateway answered,
+   * with the mob's code, data and message. A candidate launch refuses every
+   * bind (`-32047`, `kind` `candidate_launch`).
+   *
+   * A refusal binds nothing, and the mob keeps running. `-32026` with `data`
+   * `{host: hostId}`: the bind made no connection to the descriptor's
+   * address and nothing was sent. `-32602` with no data: the host rejected
+   * it (a token that is not the host's or that an earlier bind used, or a
+   * host another mob of the same id holds). `-32028`: the host has since
+   * ended the binding the mob's entry was made against. After each the host
+   * is listed as `requested`, and {@link revokeHost} clears it. The host
+   * writes a new descriptor once a bind has used its token, so read the file
+   * again for a bind after a revoke. Binding a host that is already bound to
+   * this mob answers the same binding.
+   *
+   * An outcome that is not known is not a refusal: when the host's address
+   * took the bind and no usable answer came, this throws
+   * `MobHostOutcomeUncertainError`, the mob's actor has stopped, and the
+   * gateway has to be started again before the mob takes any work. A bind of
+   * the same host at the same address then settles it.
+   *
+   * The gateway waits for the member host before it answers, so the
+   * transport waits at least 90 seconds for this answer. A caller whose wait
+   * ends first reads {@link hosts} to learn what the mob holds.
+   */
+  async bindHost(descriptor: Readonly<Record<string, unknown>>): Promise<MobBindHostResult> {
+    if (typeof descriptor !== "object" || descriptor === null || Array.isArray(descriptor)) {
+      // Nothing of the argument is quoted: a caller may have passed the
+      // descriptor's text, which holds the token.
+      throw new TypeError(
+        "descriptor must be the object of a member host's binding descriptor " +
+          "(parse the file's JSON first)",
+      );
+    }
+    return parseMobBindHostResult(
+      await this._runtime._rpc(
+        "meta/mob_hosts/bind",
+        { descriptor: { ...descriptor } },
+        {
+          transportTimeoutMs: this._hostAnswerTransportTimeoutMs(
+            MOB_HOST_BIND_TRANSPORT_FLOOR_MS,
+          ),
+        },
+      ),
+    );
+  }
+
+  /**
+   * Revoke a member host of this running mob (`meta/mob_hosts/revoke`).
+   *
+   * `hostId` is the host's id, as {@link bindHost} and {@link hosts} answer
+   * it. A bound host is told first and ends the members the mob placed on
+   * it; the answer names them (`releasedMembers`). Their placement stays
+   * recorded: the mob does not move them to another host. A host that is
+   * only `requested` is cleared without a word to any host. The mob's other
+   * members are left as they are.
+   *
+   * A candidate launch refuses every revoke (`-32047`, `kind`
+   * `candidate_launch`), and what the mob answers is thrown as the `RpcError`
+   * the gateway answered.
+   *
+   * A bound host that is down cannot be revoked: the mob ends a binding only
+   * with the host's answer. The revoke is refused `-32026` with `data`
+   * `{host: hostId}`, nothing was sent, the host stays `bound` and the mob
+   * keeps running. The revoke is then owed: a bind of that host is refused
+   * until it has gone through. Call this again once the host serves at its
+   * address again. A gateway that is started again sends the owed revoke
+   * itself, and tries again while nothing takes a connection at the host's
+   * address: started while the host is down, it still lists the host as
+   * bound, and the revoke is still owed.
+   *
+   * When the host's address took the revoke and no usable answer came, the
+   * outcome is not known and this throws `MobHostOutcomeUncertainError`: the
+   * mob's actor has stopped. The gateway that is started again sends the
+   * revoke again itself, and the mob runs once the host answers it or
+   * nothing listens at the host's address. While the host takes connections
+   * and does not answer, the mob does not run.
+   *
+   * The gateway waits for a bound host to end its members before it answers,
+   * so the transport waits at least 150 seconds for this answer. A caller
+   * whose wait ends first reads {@link hosts} to learn whether the mob still
+   * tracks the host.
+   */
+  async revokeHost(hostId: string): Promise<MobRevokeHostResult> {
+    if (typeof hostId !== "string" || hostId === "") {
+      throw new TypeError("hostId must be a non-empty string: a host's id");
+    }
+    return parseMobRevokeHostResult(
+      await this._runtime._rpc(
+        "meta/mob_hosts/revoke",
+        { host_id: hostId },
+        {
+          transportTimeoutMs: this._hostAnswerTransportTimeoutMs(
+            MOB_HOST_REVOKE_TRANSPORT_FLOOR_MS,
+          ),
+        },
+      ),
+    );
   }
 }
 

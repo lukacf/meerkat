@@ -154,6 +154,13 @@ impl MobActor {
             tracing::warn!("ignoring stale resume topology completion");
             return;
         }
+        // The topology step is where the Resume restores the trust rows of
+        // the members it rebuilt. It ended: their listeners, bound by the
+        // rebuild with their accept held, begin to accept. An outcome that
+        // did not settle releases them too (the mob keeps those sessions, and
+        // a listener that never accepts answers no sender).
+        #[cfg(feature = "runtime-adapter")]
+        self.explicit_resume_held_listeners.release();
         match outcome {
             ResumeTopologyOutcome::Settled(result) => {
                 if !self.resume_topology_effect_custody.is_empty()

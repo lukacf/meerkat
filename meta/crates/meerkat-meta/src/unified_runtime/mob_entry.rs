@@ -61,6 +61,11 @@ pub(super) struct MobEntry {
     /// closes it.
     pub(super) cross_mob_routes:
         std::sync::OnceLock<Arc<super::cross_mob_routes::CrossMobWakeRoutes>>,
+    /// Whether this entry handed its mob the wake contacts the gateway
+    /// recorded for its cross-gateway links
+    /// ([`Self::supply_recorded_wake_contacts`]): once, at the entry's first
+    /// load.
+    pub(super) recorded_wake_contacts_supplied: std::sync::atomic::AtomicBool,
     pub(super) mob_events_subscriber_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
     /// Actor-loop liveness probe: a periodic O(1) round trip through the
     /// serialized mob command loop that pages (`ErrorEvent::ActorLoopStalled`)
@@ -644,6 +649,14 @@ impl<'rt> MobEntryRef<'rt> {
         self.entry().mob_runtime.workgraph_realm_migration()
     }
 
+    /// How the resolved mob's start left the attention ledger of its
+    /// WorkGraph store.
+    pub(crate) fn workgraph_attention_ledger_start(
+        &self,
+    ) -> Option<crate::workgraph_wiring::WorkGraphAttentionLedgerStart> {
+        self.entry().mob_runtime.workgraph_attention_ledger_start()
+    }
+
     /// The resolved mob's lossy WorkGraph fact hub.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn workgraph_fact_hub(&self) -> Option<crate::workgraph_events::WorkGraphFactHub> {
@@ -851,7 +864,7 @@ impl<'rt> MobEntryRef<'rt> {
         from_local_member: &str,
         remote_member_id: &str,
         remote_mob_id: &str,
-        content: impl Into<meerkat_core::ContentInput>,
+        content: crate::cross_mob_source::CrossMobContent,
         local_identity_runtime: Option<&Arc<crate::identity_first::IdentityRuntime>>,
     ) -> Result<String, super::cross_mob::CrossMobError> {
         super::cross_mob::send_cross_mob_in(
@@ -859,8 +872,34 @@ impl<'rt> MobEntryRef<'rt> {
             from_local_member,
             remote_member_id,
             remote_mob_id,
-            content.into(),
+            content,
             local_identity_runtime,
+        )
+        .await
+    }
+
+    /// What the raw member door of the same-process peer mob
+    /// `remote_mob_id` refuses `content` with, asked before
+    /// [`Self::send_cross_mob_with_identity_runtime`]
+    /// (see `raw_door_content_refusal_in`): `None` when that door takes the
+    /// content or is not the door the send goes through, and for a request
+    /// the send refuses for its sender `from_local_member`, which the send
+    /// then answers in its own words.
+    pub(crate) async fn raw_door_content_refusal(
+        &self,
+        from_local_member: &str,
+        local_identity_runtime: Option<&std::sync::Arc<crate::identity_first::IdentityRuntime>>,
+        remote_member_id: &str,
+        remote_mob_id: &str,
+        content: &meerkat_core::ContentInput,
+    ) -> Option<crate::mob_handle_runtime::MobRuntimeError> {
+        super::cross_mob::raw_door_content_refusal_in(
+            self,
+            from_local_member,
+            local_identity_runtime,
+            remote_member_id,
+            remote_mob_id,
+            content,
         )
         .await
     }
@@ -886,6 +925,28 @@ impl<'rt> MobEntryRef<'rt> {
             remote_peer_id,
             remote_address,
             remote_pubkey,
+            identity_runtime,
+        )
+        .await
+    }
+
+    /// Record the wake contact that came with the endpoint of the peer
+    /// `remote_comms_name`, for the member `local_member_id` of the resolved
+    /// mob, which is wired to that peer
+    /// ([`Self::wire_local_with_identity_runtime`]): the mob takes it, and
+    /// the gateway records the link with it.
+    pub(crate) async fn record_local_wire_wake_contact(
+        &self,
+        local_member_id: &str,
+        remote_comms_name: &str,
+        contact: meerkat_core::comms::TrustedPeerDescriptor,
+        identity_runtime: Option<&Arc<crate::identity_first::IdentityRuntime>>,
+    ) -> Result<(), super::cross_mob::WakeContactRefusal> {
+        super::cross_mob::record_local_wire_wake_contact_in(
+            self,
+            local_member_id,
+            remote_comms_name,
+            contact,
             identity_runtime,
         )
         .await
@@ -1616,6 +1677,30 @@ impl MobResolver {
         Err(not_the_default)
     }
 
+    /// Whether this host serves the mob `mob_id`, for a caller that must
+    /// tell "no" from "not known": `Some(true)` for the default mob and for
+    /// a mob the mob set serves beside it, loaded or stored and not loaded;
+    /// `Some(false)` for a mob the set's records do not serve; `None` when
+    /// a record could not be read, or the runtime's table of the host's
+    /// other mobs is gone. Nothing is built or loaded.
+    /// [`Self::served_mob_id`] answers a request from the same reads and
+    /// takes "not known" for "no".
+    pub(crate) async fn serves_without_a_load(&self, mob_id: &MobId) -> Option<bool> {
+        #[cfg(test)]
+        {
+            if self.second_mob_in_tests(Some(mob_id), false).is_some() {
+                return Some(true);
+            }
+        }
+        if mob_id == &self.default_resolved.mob_id {
+            return Some(true);
+        }
+        match self.hosted_mobs.upgrade() {
+            Some(other_mobs) => other_mobs.serves_read(mob_id).await,
+            None => None,
+        }
+    }
+
     /// Remove the topology state of the mob `mob_id`, a mob this host
     /// served beside its default mob and its mob set destroyed: the state
     /// file of every incarnation of that id and its lock, beside where the
@@ -1636,6 +1721,65 @@ impl MobResolver {
         match self.hosted_mobs.upgrade() {
             Some(other_mobs) => other_mobs.release_topology_state(mob_id).await,
             None => Ok(()),
+        }
+    }
+
+    /// Remove the stores that go with a mob from the directory of the mob
+    /// `mob_id`, a mob this host served beside its default mob and its mob
+    /// set destroyed ([`crate::hosted_mob_state`]). What destroys a mob of
+    /// the host calls it after the mob set's destroy answered, beside
+    /// [`Self::release_topology_state_of_a_destroyed_mob`], with the
+    /// resolver its door keeps.
+    ///
+    /// The mob set's records decide, not the caller: a mob the set hosts
+    /// under that id keeps its stores, and the call fails and removes
+    /// nothing. What it could not remove is removed, with the whole
+    /// directory, by the release before the next create under the id. A
+    /// call that names the default mob, whose stores are the launch's own,
+    /// fails; a runtime that is gone has nothing left to release. It loads
+    /// no mob and opens no store.
+    pub(crate) async fn release_stores_of_a_destroyed_mob(
+        &self,
+        mob_id: &MobId,
+    ) -> std::io::Result<()> {
+        if mob_id == &self.default_resolved.mob_id {
+            return Err(std::io::Error::other(format!(
+                "the mob {mob_id} is the default mob: its stores are the launch's own"
+            )));
+        }
+        match self.hosted_mobs.upgrade() {
+            Some(other_mobs) => other_mobs.release_stores(mob_id).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Take the rows of the mob `mob_id`, a mob this host served beside its
+    /// default mob and its mob set destroyed, out of the host's record of
+    /// the responsibility register's host facts: the decision grants and
+    /// the successions an operator declared for it. What destroys a mob of
+    /// the host calls it after the mob set's destroy answered, beside
+    /// [`Self::release_topology_state_of_a_destroyed_mob`].
+    ///
+    /// `incarnation` is the incarnation the destroy ended: only its rows
+    /// go, so a mob created under the id since keeps what was declared for
+    /// it. `None` where the caller does not know which incarnation ended
+    /// (a repeat that continued a destroy's cleanup): every row under the
+    /// id goes, except the rows of an incarnation that stands under it.
+    /// The host's record reads what stands under the id itself, from the
+    /// mob set's records: where that cannot be read no row leaves and the
+    /// release is owed
+    /// ([`ReleasedRows::Owed`](crate::work_register_declaration::ReleasedRows::Owed)),
+    /// asked again at the mob's next load and at the gateway's next start.
+    /// A runtime that is gone has no record to take a row out of. It loads
+    /// no mob.
+    pub(crate) async fn release_register_rows_of_a_destroyed_mob(
+        &self,
+        mob_id: &MobId,
+        incarnation: Option<meerkat_core::service::MobIncarnationId>,
+    ) -> Result<crate::work_register_declaration::ReleasedRows, String> {
+        match self.hosted_mobs.upgrade() {
+            Some(other_mobs) => other_mobs.release_register_rows(mob_id, incarnation).await,
+            None => Ok(crate::work_register_declaration::ReleasedRows::Kept),
         }
     }
 
@@ -1678,6 +1822,97 @@ impl MobResolver {
             ))),
         }
     }
+
+    /// The releases owed after the mob set destroyed the mob `mob_id`: its
+    /// topology state
+    /// ([`Self::release_topology_state_of_a_destroyed_mob`]), then the
+    /// stores that go with it
+    /// ([`Self::release_stores_of_a_destroyed_mob`]), then its memory
+    /// ([`Self::release_memory_of_a_destroyed_mob`]). Each is asked
+    /// whatever the one before answered, and each answers what that
+    /// function answers.
+    ///
+    /// They run on a task of the runtime's table of its other mobs, which
+    /// the runtime's shutdown joins, and the caller waits for the answers.
+    /// A caller that is dropped while it waits (a destroy whose request was
+    /// abandoned) leaves every release to run to its end: the mob set's
+    /// records decide each of them, not the caller. A release that fails
+    /// then says so in the host's log. A runtime that is gone answers as
+    /// each function does.
+    pub(crate) async fn release_what_the_host_kept_of_a_destroyed_mob(
+        &self,
+        mob_id: &MobId,
+    ) -> ReleasesAfterADestroy {
+        let resolver = self.clone();
+        let named = mob_id.clone();
+        let releases = async move {
+            let topology_state = resolver
+                .release_topology_state_of_a_destroyed_mob(&named)
+                .await;
+            let stores = resolver.release_stores_of_a_destroyed_mob(&named).await;
+            let memory = resolver.release_memory_of_a_destroyed_mob(&named).await;
+            ReleasesAfterADestroy {
+                topology_state,
+                stores,
+                memory,
+            }
+        };
+        let Some(other_mobs) = self.hosted_mobs.upgrade() else {
+            return releases.await;
+        };
+        let unheard_of = mob_id.clone();
+        let unheard = move |released: ReleasesAfterADestroy| {
+            let failed = [
+                ("topology state", released.topology_state.err()),
+                ("stores", released.stores.err()),
+                (
+                    "memory",
+                    match released.memory {
+                        Ok(DestroyedMobMemory::Done) => None,
+                        Ok(DestroyedMobMemory::KeptForTheMobUnderTheId) => Some(
+                            std::io::Error::other("a mob stands under the id: its memory is kept"),
+                        ),
+                        Err(error) => Some(error),
+                    },
+                ),
+            ];
+            for (release, error) in failed {
+                if let Some(error) = error {
+                    tracing::warn!(
+                        mob_id = %unheard_of,
+                        release,
+                        error = %error,
+                        "a release owed after a mob's destroy failed, and its caller was gone"
+                    );
+                }
+            }
+        };
+        let ended_unanswered = || {
+            std::io::Error::other(format!(
+                "the releases owed after the destroy of the mob {mob_id} were ended before \
+                 they answered: nothing is known to be released"
+            ))
+        };
+        match other_mobs.to_its_end(releases, unheard).await {
+            Some(released) => released,
+            None => ReleasesAfterADestroy {
+                topology_state: Err(ended_unanswered()),
+                stores: Err(ended_unanswered()),
+                memory: Err(ended_unanswered()),
+            },
+        }
+    }
+}
+
+/// What each release owed after a mob's destroy answered
+/// ([`MobResolver::release_what_the_host_kept_of_a_destroyed_mob`]).
+pub(crate) struct ReleasesAfterADestroy {
+    /// The answer of [`MobResolver::release_topology_state_of_a_destroyed_mob`].
+    pub(crate) topology_state: std::io::Result<()>,
+    /// The answer of [`MobResolver::release_stores_of_a_destroyed_mob`].
+    pub(crate) stores: std::io::Result<()>,
+    /// The answer of [`MobResolver::release_memory_of_a_destroyed_mob`].
+    pub(crate) memory: std::io::Result<DestroyedMobMemory>,
 }
 
 /// Test builds only: the second mob a fixture resolver serves, and the mob
@@ -1938,6 +2173,7 @@ fn default_mob_answers_for(
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use std::sync::Arc;
@@ -3493,7 +3729,7 @@ mod tests {
             from,
             remote_member,
             remote_mob,
-            "a message",
+            crate::cross_mob_source::CrossMobContent::Plain("a message".into()),
             None,
         ))
         .await

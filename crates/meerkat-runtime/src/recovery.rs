@@ -40,7 +40,7 @@
 //! started and redelivering it is correct. Content matching must never be used
 //! to manufacture consumption identity.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::identifiers::LogicalRuntimeId;
@@ -182,7 +182,12 @@ pub struct HeldTailFacts {
     /// `multiple_run_ids` or `no_run_rows`.
     pub run_rows: &'static str,
     /// The last assistant row's stop: `end_turn`, `tool_use`, `other` or
-    /// `absent`.
+    /// `absent`. A row that holds calls reads `tool_use` under every stop
+    /// label the live loop commits a response with (`end_turn`, `tool_use`,
+    /// `max_tokens`, `stop_sequence`, `cancelled`, `pause_turn`), as the
+    /// loop treats it; under `refusal`, `content_filter` and
+    /// `context_window_exceeded`, which the loop refuses whole, it reads
+    /// `other`.
     pub last_stop: &'static str,
     /// Calls the transcript shows without a result.
     pub dangling_calls: Vec<String>,
@@ -368,16 +373,46 @@ fn observe_durable_tail(authority_len: usize, head: &Session) -> DurableTailObse
                 }
                 open_call_ids.extend(assistant.tool_calls().map(|call| call.id.to_string()));
                 let effective_stop = match assistant.stop_reason {
-                    Some(StopReason::EndTurn) => DurableTailStopReason::EndTurn,
-                    Some(StopReason::ToolUse) if assistant.has_tool_calls() => {
-                        DurableTailStopReason::ToolUse
-                    }
                     // The live agent decides the tool phase from actual call
-                    // blocks, not the provider's stop label. A ToolUse label
-                    // with no calls is operationally terminal and recovery
-                    // must mirror that exact decision.
+                    // blocks, not the provider's stop label: it runs the
+                    // calls of every assistant row it commits. Under these
+                    // six labels it commits the response, so a row with
+                    // calls and one of them is the tool boundary of its
+                    // round whatever the label says (a provider can label a
+                    // turn that holds calls as an ordinary end, or cut it
+                    // off after them), and recovery mirrors that exact
+                    // decision. Whether its calls have results is the
+                    // pairing below, not the label.
+                    Some(
+                        StopReason::EndTurn
+                        | StopReason::ToolUse
+                        | StopReason::MaxTokens
+                        | StopReason::StopSequence
+                        | StopReason::Cancelled
+                        | StopReason::PauseTurn,
+                    ) if assistant.has_tool_calls() => DurableTailStopReason::ToolUse,
+                    Some(StopReason::EndTurn) => DurableTailStopReason::EndTurn,
+                    // The same decision the other way: a ToolUse label with
+                    // no calls is operationally terminal.
                     Some(StopReason::ToolUse) => DurableTailStopReason::EndTurn,
-                    Some(_) => DurableTailStopReason::Other,
+                    Some(
+                        StopReason::MaxTokens
+                        | StopReason::StopSequence
+                        | StopReason::Cancelled
+                        | StopReason::PauseTurn,
+                    ) => DurableTailStopReason::Other,
+                    // The live agent refuses a response under these three
+                    // labels whole: it commits no row of it and runs none of
+                    // its calls, because such a stop can cut a call
+                    // mid-input. A stored row under one of them is no tool
+                    // round of this loop, with calls or without. The match
+                    // names every label, so a new one is decided here before
+                    // it compiles.
+                    Some(
+                        StopReason::Refusal
+                        | StopReason::ContentFilter
+                        | StopReason::ContextWindowExceeded,
+                    ) => DurableTailStopReason::Other,
                     None => DurableTailStopReason::Absent,
                 };
                 last_assistant_stop = Some(effective_stop);
@@ -511,6 +546,37 @@ fn cursor_bound_inputs(head: &Session, run_cursor: DurableTailRunCursor) -> Opti
         Ok(Some(cursor)) => Some(cursor.bound_input_ids),
         Ok(None) | Err(_) => None,
     }
+}
+
+/// The inputs of a run cursor that a restart discards, when the cursor's run
+/// can go on without them: every other input the cursor names is bound to
+/// the run in the store (`bound_input_runs`), and at least one is.
+///
+/// A restart discards an ephemeral input and keeps a durable one, and a
+/// cursor names an input only from a round commit that lists it, so the
+/// content of a discarded input already stands in the run's committed
+/// rounds: the run needs nothing more of it, and continues on the inputs the
+/// restart kept. `None` when the cursor names no input of `discarded`, when
+/// an input it names is neither discarded nor bound to the run, and when the
+/// restart kept none of its inputs: a run does not continue for no input.
+fn cursor_inputs_a_restart_discards(
+    cursor_inputs: &[InputId],
+    run_id: &RunId,
+    bound_input_runs: &HashMap<InputId, RunId>,
+    discarded: &HashSet<InputId>,
+) -> Option<Vec<InputId>> {
+    let mut named_discarded = Vec::new();
+    let mut kept = false;
+    for input_id in cursor_inputs {
+        if discarded.contains(input_id) {
+            named_discarded.push(input_id.clone());
+        } else if bound_input_runs.get(input_id) == Some(run_id) {
+            kept = true;
+        } else {
+            return None;
+        }
+    }
+    (kept && !named_discarded.is_empty()).then_some(named_discarded)
 }
 
 fn durable_tail_run_cursor_name(cursor: DurableTailRunCursor) -> &'static str {
@@ -1962,9 +2028,12 @@ pub enum DurableTailRecoveryOutcome {
     Refused,
     /// The tail is a durable session's open run at a committed round, and
     /// the machine authorized continuing it. Nothing was written:
-    /// `candidate` is the provisional tail itself, its run cursor included,
+    /// `candidate` is the provisional tail itself with its run cursor,
     /// `run_id` the run to resume, and `receipt` the provisional receipt the
-    /// resumed run's next checkpoint chains from.
+    /// resumed run's next checkpoint chains from. The cursor names the
+    /// inputs the run continues on: the stored cursor's, less any that the
+    /// host's registration discarded
+    /// ([`recover_durable_tail_under_hosting_claim`]).
     Continue {
         candidate: Box<Session>,
         run_id: RunId,
@@ -1984,6 +2053,14 @@ pub struct ResumableRunObservation {
 
 /// Observe whether the session's durable tail is a continuable open run,
 /// with the same source preparation and classifier the recovery drive uses.
+///
+/// A registration's input recovery discards every unfinished ephemeral
+/// input. A cursor that names such inputs beside inputs the recovery keeps
+/// bound to the run is observed as continuable on the kept ones: the
+/// observation still lists every input of the stored cursor, and the
+/// registration records on its live authority each of them that it
+/// discards, which is where the drive reads them. A cursor that names only
+/// inputs the recovery discards is not observed as continuable.
 ///
 /// This only observes. The drive's machine verdict at materialization
 /// decides; a run marked resumable from this observation is released to
@@ -2011,9 +2088,20 @@ pub async fn observe_resumable_run(
         Ok(false) | Err(RuntimeStoreError::Unsupported(_)) => return Ok(None),
         Err(error) => return Err(error.into()),
     }
-    let RecoveryCandidatePreparation::Prepared(candidate) =
-        load_recovery_preparation(store, &runtime_id, session_id, PreparationMode::Recovery)
-            .await?
+    // The registration's input recovery discards every unfinished ephemeral
+    // row. A run whose cursor names such inputs beside inputs the recovery
+    // keeps continues on the kept ones; one whose cursor names nothing the
+    // recovery keeps is not resumable.
+    let discarded = load_input_ids_a_restart_discards(store, &runtime_id).await?;
+    let (RecoveryCandidatePreparation::Prepared(candidate), _left_out) =
+        load_recovery_preparation_less_discarded_cursor_inputs(
+            store,
+            &runtime_id,
+            session_id,
+            PreparationMode::Recovery,
+            &discarded,
+        )
+        .await?
     else {
         return Ok(None);
     };
@@ -2058,9 +2146,55 @@ pub struct OpenRunContinuation {
 /// from it again, as a restart's registration seeds a new actor: the dropped
 /// attempt's uncommitted content is gone, and the run continues from its last
 /// round commit.
+///
+/// One thing differs from a registration's reading, because this is read in
+/// the process that still runs the run. The store never holds an ephemeral
+/// input as bound to its run (its stored row stays an unfinished row outside
+/// the bound phases until its terminal row), so the store cannot say whether
+/// such an input of the cursor is bound. A registration reads that as not
+/// bound, rightly: its recovery discards the input. Here the live driver
+/// still holds it, so when the stored rows alone do not make the tail
+/// continuable, a cursor input whose stored row is such an unfinished
+/// ephemeral row is taken as bound to the cursor's run, and the tail is
+/// judged again. Every other input of the cursor is still judged from its
+/// stored row. The live driver's word decides either way: the resumed
+/// dispatch carries the inputs the driver holds bound to the run, and the
+/// agent refuses a resumed run whose dispatched inputs are not the cursor's.
 pub async fn observe_open_run_continuation(
     store: &dyn RuntimeStore,
     session_id: &SessionId,
+) -> Result<Option<OpenRunContinuation>, DurableTailRecoveryError> {
+    observe_open_run_continuation_less(store, session_id, &HashSet::new()).await
+}
+
+/// [`observe_open_run_continuation`] for the runtime owner that runs the
+/// session's run.
+///
+/// A run this owner continued after a restart on the inputs its registration
+/// kept may meet the same-process resume before it has committed a round of
+/// its own: the stored cursor then still names the inputs the registration
+/// discarded, and the store holds no row of them. `owner` says which they
+/// were, as it says to the recovery drive
+/// ([`recover_durable_tail_under_hosting_claim`]): they are left out of the
+/// cursor's binding rule, and the tail is handed back with its cursor naming
+/// none of them, as the drive handed it to the actor the run was continued
+/// on.
+pub async fn observe_open_run_continuation_under_owner(
+    store: &dyn RuntimeStore,
+    session_id: &SessionId,
+    owner: &crate::meerkat_machine::MeerkatMachine,
+) -> Result<Option<OpenRunContinuation>, DurableTailRecoveryError> {
+    let discarded = owner.recovery_discarded_cursor_inputs(session_id).await;
+    observe_open_run_continuation_less(store, session_id, &discarded).await
+}
+
+/// [`observe_open_run_continuation`], with the inputs a registration
+/// discarded (`discarded`) left out of the cursor's binding rule and of the
+/// cursor the tail is handed back with.
+async fn observe_open_run_continuation_less(
+    store: &dyn RuntimeStore,
+    session_id: &SessionId,
+    discarded: &HashSet<InputId>,
 ) -> Result<Option<OpenRunContinuation>, DurableTailRecoveryError> {
     let runtime_id = LogicalRuntimeId::for_session(session_id);
     let RecoveryCandidatePreparation::Prepared(candidate) =
@@ -2069,14 +2203,57 @@ pub async fn observe_open_run_continuation(
     else {
         return Ok(None);
     };
-    if candidate.class != DurableTailRecoveryClass::ContinuableCandidate {
-        return Ok(None);
-    }
+    let mut left_out = Vec::new();
+    let candidate = if candidate.class == DurableTailRecoveryClass::ContinuableCandidate {
+        candidate
+    } else {
+        let mut bound_input_runs = load_bound_input_runs(store, &runtime_id).await?;
+        let live_only =
+            load_unfinished_ephemeral_input_ids_outside_a_run(store, &runtime_id).await?;
+        // The inputs of the cursor that the registration discarded: the
+        // store holds no row of them.
+        if let Some(cursor_inputs) = candidate.cursor_bound_inputs.as_deref() {
+            left_out.extend(
+                cursor_inputs
+                    .iter()
+                    .filter(|input_id| {
+                        discarded.contains(*input_id) && !bound_input_runs.contains_key(*input_id)
+                    })
+                    .cloned(),
+            );
+        }
+        if live_only.is_empty() && left_out.is_empty() {
+            return Ok(None);
+        }
+        for input_id in live_only.into_iter().chain(left_out.iter().cloned()) {
+            bound_input_runs
+                .entry(input_id)
+                .or_insert_with(|| candidate.candidate_run_id.clone());
+        }
+        let RecoveryCandidatePreparation::Prepared(candidate) = load_recovery_preparation_with(
+            store,
+            &runtime_id,
+            session_id,
+            PreparationMode::Recovery,
+            &bound_input_runs,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        if candidate.class != DurableTailRecoveryClass::ContinuableCandidate {
+            return Ok(None);
+        }
+        candidate
+    };
     let Some(continuation) = candidate.continuation else {
         return Ok(None);
     };
     Ok(Some(OpenRunContinuation {
-        candidate: Box::new(continuation.candidate.as_ref().clone()),
+        candidate: Box::new(without_discarded_cursor_inputs(
+            continuation.candidate.as_ref().clone(),
+            &left_out,
+        )?),
         run_id: candidate.candidate_run_id,
         receipt: continuation.receipt,
     }))
@@ -2564,7 +2741,8 @@ fn observe_prior_commits(
 
 /// The run each input is still bound to, for every non-terminal input the
 /// store holds in Staged, Applied or AppliedPendingConsumption with a last
-/// run. A store that cannot list its input rows proves nothing bound: a cursor
+/// run and that recovery keeps (see `stored_input_bound_run`). A store that
+/// cannot list its input rows proves nothing bound: a cursor
 /// tail then classifies as an ordinary interrupted tail, never as continuable.
 async fn load_bound_input_runs(
     store: &dyn RuntimeStore,
@@ -2582,19 +2760,127 @@ async fn load_bound_input_runs(
         )));
     }
     let (rows, _revision, _token) = snapshot.into_parts();
-    Ok(rows
-        .into_iter()
-        .filter_map(|(bundle, _digest)| {
-            let bound_phase = matches!(
-                bundle.seed.phase,
-                InputLifecycleState::Staged
-                    | InputLifecycleState::Applied
-                    | InputLifecycleState::AppliedPendingConsumption
-            );
-            let run_id = bundle.seed.last_run_id?;
-            bound_phase.then_some((bundle.state.input_id, run_id))
-        })
-        .collect())
+    let mut bound = HashMap::new();
+    for (bundle, _digest) in rows {
+        if let Some(run_id) = stored_input_bound_run(&bundle)? {
+            bound.insert(bundle.state.input_id, run_id);
+        }
+    }
+    Ok(bound)
+}
+
+/// The run a stored input row keeps bound for a run cursor: the row's last
+/// run, when the row is Staged, Applied or AppliedPendingConsumption and
+/// recovery keeps the row.
+///
+/// A row recovery discards binds nothing. Whether it discards a row is the
+/// generated durability classification's answer, the same one the recovery
+/// of the input ledger acts on, asked here as that recovery asks it for a
+/// row of the unfinished set. A run cursor whose inputs include such a row
+/// names an input that will not be there when the run could begin again, so
+/// its tail is an ordinary interrupted one, repaired and not continued.
+fn stored_input_bound_run(
+    bundle: &crate::input_state::StoredInputState,
+) -> Result<Option<RunId>, DurableTailRecoveryError> {
+    let bound_phase = matches!(
+        bundle.seed.phase,
+        InputLifecycleState::Staged
+            | InputLifecycleState::Applied
+            | InputLifecycleState::AppliedPendingConsumption
+    );
+    let Some(run_id) = bundle.seed.last_run_id.clone() else {
+        return Ok(None);
+    };
+    if !bound_phase {
+        return Ok(None);
+    }
+    let disposition = crate::meerkat_machine::driver::machine_classify_recovered_input_durability(
+        &bundle.state,
+        false,
+    )
+    .map_err(|error| {
+        DurableTailRecoveryError::Authority(format!(
+            "the durability classification of stored input {} did not answer: {error}",
+            bundle.state.input_id
+        ))
+    })?;
+    if disposition == mm_dsl::RecoveredInputRecoveryDisposition::Discard {
+        return Ok(None);
+    }
+    Ok(Some(run_id))
+}
+
+/// The unfinished inputs whose stored row is outside the bound phases and is
+/// one cold recovery discards: the ephemeral inputs, which the store never
+/// holds as bound to a run. The process that runs such an input holds its
+/// real phase and run; the store cannot say them. A store that cannot list
+/// its input rows names none.
+async fn load_unfinished_ephemeral_input_ids_outside_a_run(
+    store: &dyn RuntimeStore,
+    runtime_id: &LogicalRuntimeId,
+) -> Result<Vec<InputId>, DurableTailRecoveryError> {
+    load_unfinished_input_ids_a_restart_discards(store, runtime_id, false).await
+}
+
+/// The unfinished inputs a registration's input recovery discards, by the
+/// classification of each stored row itself, whatever its phase: the queued
+/// row this release's writer keeps for an ephemeral input while its turn
+/// runs, and the bound row an earlier writer left for one. A store that
+/// cannot list its input rows names none.
+async fn load_input_ids_a_restart_discards(
+    store: &dyn RuntimeStore,
+    runtime_id: &LogicalRuntimeId,
+) -> Result<HashSet<InputId>, DurableTailRecoveryError> {
+    Ok(
+        load_unfinished_input_ids_a_restart_discards(store, runtime_id, true)
+            .await?
+            .into_iter()
+            .collect(),
+    )
+}
+
+/// The unfinished stored inputs whose classification is that cold recovery
+/// discards them; with `bound_rows_too` false, only those whose row is
+/// outside the bound phases.
+async fn load_unfinished_input_ids_a_restart_discards(
+    store: &dyn RuntimeStore,
+    runtime_id: &LogicalRuntimeId,
+    bound_rows_too: bool,
+) -> Result<Vec<InputId>, DurableTailRecoveryError> {
+    let snapshot = match store.load_input_states_with_versions(runtime_id).await {
+        Ok(snapshot) => snapshot,
+        Err(RuntimeStoreError::Unsupported(_)) => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    if snapshot.runtime_id() != runtime_id {
+        return Err(DurableTailRecoveryError::Authority(format!(
+            "store returned an input snapshot for {}, not {runtime_id}",
+            snapshot.runtime_id()
+        )));
+    }
+    let (rows, _revision, _token) = snapshot.into_parts();
+    let mut input_ids = Vec::new();
+    for (bundle, _digest) in rows {
+        let bound_phase = matches!(
+            bundle.seed.phase,
+            InputLifecycleState::Staged
+                | InputLifecycleState::Applied
+                | InputLifecycleState::AppliedPendingConsumption
+        );
+        if (bound_phase && !bound_rows_too) || bundle.seed.terminal_outcome.is_some() {
+            continue;
+        }
+        let disposition =
+            crate::meerkat_machine::driver::machine_classify_recovered_input_durability(
+                &bundle.state,
+                false,
+            )
+            .map_err(|error| DurableTailRecoveryError::Authority(error.to_string()))?;
+        if disposition == mm_dsl::RecoveredInputRecoveryDisposition::Discard {
+            input_ids.push(bundle.state.input_id);
+        }
+    }
+    Ok(input_ids)
 }
 
 async fn load_recovery_preparation(
@@ -2604,6 +2890,110 @@ async fn load_recovery_preparation(
     mode: PreparationMode,
 ) -> Result<RecoveryCandidatePreparation, DurableTailRecoveryError> {
     let bound_input_runs = load_bound_input_runs(store, runtime_id).await?;
+    load_recovery_preparation_with(store, runtime_id, session_id, mode, &bound_input_runs).await
+}
+
+/// [`load_recovery_preparation`] for a reader that knows which inputs a
+/// restart discards (`discarded`), with the inputs of the tail's run cursor
+/// among them that the preparation left out of the cursor's binding rule.
+///
+/// The tail is prepared from the stored rows first. When that does not make
+/// it continuable and its run can go on without the discarded inputs its
+/// cursor names ([`cursor_inputs_a_restart_discards`]), the tail is prepared
+/// again with those inputs taken as bound to the cursor's run, and that
+/// preparation is returned with them when it is continuable. Every other
+/// answer is the first preparation's, with no input left out.
+async fn load_recovery_preparation_less_discarded_cursor_inputs(
+    store: &dyn RuntimeStore,
+    runtime_id: &LogicalRuntimeId,
+    session_id: &SessionId,
+    mode: PreparationMode,
+    discarded: &HashSet<InputId>,
+) -> Result<(RecoveryCandidatePreparation, Vec<InputId>), DurableTailRecoveryError> {
+    let mut bound_input_runs = load_bound_input_runs(store, runtime_id).await?;
+    let preparation =
+        load_recovery_preparation_with(store, runtime_id, session_id, mode, &bound_input_runs)
+            .await?;
+    if discarded.is_empty() {
+        return Ok((preparation, Vec::new()));
+    }
+    let left_out = match &preparation {
+        RecoveryCandidatePreparation::Prepared(candidate)
+            if candidate.class != DurableTailRecoveryClass::ContinuableCandidate =>
+        {
+            candidate
+                .cursor_bound_inputs
+                .as_deref()
+                .and_then(|cursor_inputs| {
+                    cursor_inputs_a_restart_discards(
+                        cursor_inputs,
+                        &candidate.candidate_run_id,
+                        &bound_input_runs,
+                        discarded,
+                    )
+                })
+                .map(|left_out| (left_out, candidate.candidate_run_id.clone()))
+        }
+        _ => None,
+    };
+    let Some((left_out, run_id)) = left_out else {
+        return Ok((preparation, Vec::new()));
+    };
+    for input_id in &left_out {
+        bound_input_runs.insert(input_id.clone(), run_id.clone());
+    }
+    match load_recovery_preparation_with(store, runtime_id, session_id, mode, &bound_input_runs)
+        .await?
+    {
+        RecoveryCandidatePreparation::Prepared(candidate)
+            if candidate.class == DurableTailRecoveryClass::ContinuableCandidate
+                && candidate.candidate_run_id == run_id =>
+        {
+            Ok((RecoveryCandidatePreparation::Prepared(candidate), left_out))
+        }
+        _ => Ok((preparation, Vec::new())),
+    }
+}
+
+/// `session` with its run cursor naming none of `left_out`: the tail a run
+/// continues from once a restart discarded those inputs. The resumed run's
+/// batch is the inputs the restart kept, the agent checks its dispatched
+/// inputs against this cursor, and the run's next round commit writes a
+/// cursor that names the kept inputs alone.
+fn without_discarded_cursor_inputs(
+    mut session: Session,
+    left_out: &[InputId],
+) -> Result<Session, DurableTailRecoveryError> {
+    if left_out.is_empty() {
+        return Ok(session);
+    }
+    let Some(mut cursor) = session.try_run_cursor().map_err(|error| {
+        DurableTailRecoveryError::InvalidEvidence(format!(
+            "continuable tail run cursor is unreadable: {error}"
+        ))
+    })?
+    else {
+        return Ok(session);
+    };
+    cursor
+        .bound_input_ids
+        .retain(|input_id| !left_out.contains(input_id));
+    session.set_run_cursor(&cursor).map_err(|error| {
+        DurableTailRecoveryError::InvalidEvidence(format!(
+            "continuable tail run cursor cannot be written without its discarded inputs: {error}"
+        ))
+    })?;
+    Ok(session)
+}
+
+/// [`load_recovery_preparation`] with the inputs' bindings the caller read.
+async fn load_recovery_preparation_with(
+    store: &dyn RuntimeStore,
+    runtime_id: &LogicalRuntimeId,
+    session_id: &SessionId,
+    mode: PreparationMode,
+    bound_input_runs: &HashMap<InputId, RunId>,
+) -> Result<RecoveryCandidatePreparation, DurableTailRecoveryError> {
     match store.session_persistence_profile() {
         RuntimeSessionPersistenceProfile::HeadCanonicalV1 => {
             let source = match store.load_durable_tail_recovery_source(runtime_id).await {
@@ -2622,7 +3012,7 @@ async fn load_recovery_preparation(
                     source.runtime_authority().session_id()
                 )));
             }
-            prepare_head_canonical_recovery_candidate_in(&source, &bound_input_runs, mode)
+            prepare_head_canonical_recovery_candidate_in(&source, bound_input_runs, mode)
         }
         RuntimeSessionPersistenceProfile::WholeBlobV1 => {
             let committed = store
@@ -2640,12 +3030,7 @@ async fn load_recovery_preparation(
                 )));
             }
             let provisional = store.load_whole_blob_provisional_tail(runtime_id).await?;
-            prepare_whole_blob_recovery_candidate_in(
-                committed,
-                provisional,
-                &bound_input_runs,
-                mode,
-            )
+            prepare_whole_blob_recovery_candidate_in(committed, provisional, bound_input_runs, mode)
         }
     }
 }
@@ -2676,6 +3061,7 @@ pub async fn recover_durable_tail(
         None,
         DriveMode::Recovery,
         mm_dsl::DurableRecoveryOwnership::NotProven,
+        &HashSet::new(),
     )
     .await?
     .into_outcome()
@@ -2708,6 +3094,7 @@ pub async fn recover_durable_tail_for_run(
         Some(run_id),
         DriveMode::Recovery,
         mm_dsl::DurableRecoveryOwnership::NotProven,
+        &HashSet::new(),
     )
     .await?
     {
@@ -2765,6 +3152,7 @@ pub async fn resolve_held_durable_tail(
         None,
         DriveMode::Operator { apply },
         mm_dsl::DurableRecoveryOwnership::NotProven,
+        &HashSet::new(),
     )
     .await?;
     Ok(match answer {
@@ -2906,6 +3294,45 @@ pub async fn recover_durable_tail_retaining_committed_whole_blob(
         None,
         DriveMode::Recovery,
         mm_dsl::DurableRecoveryOwnership::NotProven,
+        &HashSet::new(),
+    )
+    .await?
+    .into_outcome()?;
+    Ok((outcome, committed_whole_blob))
+}
+
+/// [`recover_durable_tail_retaining_committed_whole_blob`] for a caller
+/// whose runtime owner may have the session registered.
+///
+/// `owner` says which inputs of the stored run cursor its registration of
+/// the session discarded, as it says to the drive under a hosting claim
+/// ([`recover_durable_tail_under_hosting_claim`]): a run that registration
+/// keeps marked to continue on the inputs it kept is then read as the open
+/// run it is, and never committed as interrupted under the mark. Ownership
+/// is not proven: the persisted lifecycle gates as for
+/// [`recover_durable_tail`]. An owner that has not registered the session
+/// holds no such input, and the drive is the store-owned one.
+pub async fn recover_durable_tail_retaining_committed_whole_blob_under_owner(
+    store: &dyn RuntimeStore,
+    session_id: &SessionId,
+    owner: &crate::meerkat_machine::MeerkatMachine,
+) -> Result<
+    (
+        DurableTailRecoveryOutcome,
+        Option<crate::store::CommittedWholeBlobSnapshot>,
+    ),
+    DurableTailRecoveryError,
+> {
+    let discarded_cursor_inputs = owner.recovery_discarded_cursor_inputs(session_id).await;
+    let mut committed_whole_blob = None;
+    let outcome = recover_durable_tail_capturing(
+        store,
+        session_id,
+        &mut committed_whole_blob,
+        None,
+        DriveMode::Recovery,
+        mm_dsl::DurableRecoveryOwnership::NotProven,
+        &discarded_cursor_inputs,
     )
     .await?
     .into_outcome()?;
@@ -2947,6 +3374,7 @@ pub async fn recover_durable_tail_for_session_archive(
         None,
         DriveMode::SessionArchive,
         mm_dsl::DurableRecoveryOwnership::NotProven,
+        &HashSet::new(),
     )
     .await?
     .into_outcome()?;
@@ -3002,6 +3430,25 @@ pub enum DurableTailDriveRole {
 /// lands before the recovery's commit changes the lifecycle row the commit
 /// is fenced on, so the commit fails typed instead of overwriting it.
 ///
+/// `owner` also says which inputs of the stored run cursor its registration
+/// of the session discarded (an ephemeral input ends with its host). The
+/// store no longer holds their rows, so the cursor's binding rule leaves
+/// them out when the registration kept at least one other input of the
+/// cursor bound to the run, and a continued run's tail is handed back with
+/// its cursor naming the kept inputs only. A drive that is not given the
+/// owner (every entry of this module that takes none) reads such a cursor
+/// as naming an input that is no longer bound, and commits the run as
+/// interrupted: a host whose runtime owner may have the session registered
+/// therefore always drives with the owner, here or through
+/// [`recover_durable_tail_retaining_committed_whole_blob_under_owner`].
+/// The machine's own drives take no owner: the settle of a run it ends
+/// without resuming it ([`recover_durable_tail_for_run`]) and the second
+/// drive of a predecessor's settlement exist to close the run, and the
+/// discard before a durability reload builds the session's registration
+/// again runs for a registration that will hold no record: a reload is a
+/// new registration, and before the continued run's own round commit it
+/// closes the run as any new registration does.
+///
 /// After a host store takeover, a superseded holder may still be finishing
 /// a tool call it dispatched before its window closed. A writer's
 /// interrupted commit answers every open call as outcome unknown, and a
@@ -3032,6 +3479,11 @@ pub async fn recover_durable_tail_under_hosting_claim(
     } else {
         proven_ownership(store, claim, role)
     };
+    // What the owner's registration of the session discarded of the stored
+    // run cursor's inputs: the store no longer holds those rows, so only the
+    // registration's live authority can say that the cursor's run goes on
+    // without them. An owner that has not registered the session holds none.
+    let discarded_cursor_inputs = owner.recovery_discarded_cursor_inputs(session_id).await;
     let mut committed_whole_blob = None;
     let outcome = recover_durable_tail_capturing(
         store,
@@ -3040,6 +3492,7 @@ pub async fn recover_durable_tail_under_hosting_claim(
         None,
         DriveMode::Recovery,
         ownership,
+        &discarded_cursor_inputs,
     )
     .await?
     .into_outcome()?;
@@ -3076,10 +3529,20 @@ async fn recover_durable_tail_capturing(
     expected_run: Option<&RunId>,
     mode: DriveMode,
     ownership: mm_dsl::DurableRecoveryOwnership,
+    discarded_cursor_inputs: &HashSet<InputId>,
 ) -> Result<DriveAnswer, DurableTailRecoveryError> {
     let runtime_id = LogicalRuntimeId::for_session(session_id);
-    let mut preparation =
-        load_recovery_preparation(store, &runtime_id, session_id, mode.preparation()).await?;
+    // The inputs of the tail's run cursor that the caller's registration
+    // discarded and this preparation left out of the cursor's binding rule.
+    let (mut preparation, mut left_out_cursor_inputs) =
+        load_recovery_preparation_less_discarded_cursor_inputs(
+            store,
+            &runtime_id,
+            session_id,
+            mode.preparation(),
+            discarded_cursor_inputs,
+        )
+        .await?;
     let mut rolled_back_incomplete_intent = false;
     let candidate = loop {
         match preparation {
@@ -3134,9 +3597,15 @@ async fn recover_durable_tail_capturing(
                     "rolled back incomplete HeadCanonical provisional intent"
                 );
                 rolled_back_incomplete_intent = true;
-                preparation =
-                    load_recovery_preparation(store, &runtime_id, session_id, mode.preparation())
-                        .await?;
+                (preparation, left_out_cursor_inputs) =
+                    load_recovery_preparation_less_discarded_cursor_inputs(
+                        store,
+                        &runtime_id,
+                        session_id,
+                        mode.preparation(),
+                        discarded_cursor_inputs,
+                    )
+                    .await?;
             }
             RecoveryCandidatePreparation::Held => {
                 return Ok(DriveAnswer::Outcome(DurableTailRecoveryOutcome::Held));
@@ -3500,6 +3969,9 @@ async fn recover_durable_tail_capturing(
             } = continuation;
             let continued =
                 Arc::try_unwrap(continued).unwrap_or_else(|shared| shared.as_ref().clone());
+            // The run continues on the inputs the restart kept: its cursor
+            // no longer names the ones the registration discarded.
+            let continued = without_discarded_cursor_inputs(continued, &left_out_cursor_inputs)?;
             return Ok(DriveAnswer::Outcome(DurableTailRecoveryOutcome::Continue {
                 candidate: Box::new(continued),
                 run_id: candidate_run_id,
@@ -4481,6 +4953,158 @@ mod store_authority_tests {
         message_timestamp_now,
     };
 
+    fn applied_row(
+        input: crate::input::Input,
+        run_id: &RunId,
+    ) -> crate::input_state::StoredInputState {
+        let mut state = crate::input_state::InputState::new_accepted(input.id().clone());
+        state.durability = Some(input.header().durability);
+        state.persisted_input = Some(input);
+        let mut seed = crate::input_state::InputStateSeed::new_accepted();
+        seed.phase = InputLifecycleState::Applied;
+        seed.last_run_id = Some(run_id.clone());
+        crate::input_state::StoredInputState { state, seed }
+    }
+
+    /// The generated durability classification of a stored row, as recovery
+    /// asks it for a row of the unfinished set.
+    fn recovery_disposition(
+        row: &crate::input_state::StoredInputState,
+    ) -> mm_dsl::RecoveredInputRecoveryDisposition {
+        crate::meerkat_machine::driver::machine_classify_recovered_input_durability(
+            &row.state, false,
+        )
+        .expect("the generated durability classification answers")
+    }
+
+    /// The class the generated tail classifier gives a provisional tail whose
+    /// run cursor names the inputs of `named`, with `rows` read for the
+    /// cursor's evidence the way the store's rows are, and whether it
+    /// carries a continuation.
+    fn cursor_tail_class(
+        run_id: &RunId,
+        named: &[&crate::input_state::StoredInputState],
+        rows: &[&crate::input_state::StoredInputState],
+    ) -> (DurableTailRecoveryClass, bool) {
+        let bound_input_runs: HashMap<InputId, RunId> = rows
+            .iter()
+            .filter_map(|row| {
+                stored_input_bound_run(row)
+                    .expect("the row is classified")
+                    .map(|run| (row.state.input_id.clone(), run))
+            })
+            .collect();
+        let (committed, provisional) = whole_blob_cursor_fixture(
+            run_id.clone(),
+            Vec::new(),
+            Some(cursor(
+                run_id,
+                named.iter().map(|row| row.state.input_id.clone()).collect(),
+                RunResumePoint::ToolsPending {
+                    assistant_message: staged_tool_call_message(run_id),
+                },
+            )),
+        );
+        let RecoveryCandidatePreparation::Prepared(candidate) =
+            prepare_whole_blob_recovery_candidate(committed, Some(provisional), &bound_input_runs)
+                .expect("the cursor tail prepares")
+        else {
+            panic!("the cursor tail must prepare a candidate");
+        };
+        (candidate.class, candidate.continuation.is_some())
+    }
+
+    /// An input that recovery discards binds no run. A job-end turn that had
+    /// committed a round when its host stopped leaves its input in the store
+    /// as an unfinished ephemeral row, applied to that run. Recovery discards
+    /// such a row before the run could begin again, so the row does not
+    /// count as bound: a run cursor that names it is then an ordinary
+    /// interrupted tail's, repaired and not continued, and no run is marked
+    /// that nothing could begin. A durable input applied to the same run
+    /// still binds it, and so does a row that records no class.
+    ///
+    /// Both decisions are the generated machine's: which rows recovery
+    /// discards (the durability classification) and what a tail is whose
+    /// cursor's inputs are not all bound (the tail classifier). The row
+    /// pins each answer, so evidence filtered by a rule of the shell's own
+    /// that disagrees with either fails here.
+    #[test]
+    fn an_input_that_recovery_discards_binds_no_run_for_its_cursor() {
+        let run_id = RunId::new();
+        let prompt = applied_row(
+            crate::input::Input::Prompt(crate::input::PromptInput::new("a prompt", None)),
+            &run_id,
+        );
+        let mut unclassed = applied_row(
+            crate::input::Input::Prompt(crate::input::PromptInput::new("a second prompt", None)),
+            &run_id,
+        );
+        unclassed.state.durability = None;
+        let record = meerkat_core::types::SystemNoticeMessage::persisted_background_job(
+            "shell",
+            "job-1",
+            meerkat_core::event::BackgroundJobTerminalStatus::Completed,
+            "exit code 0".to_string(),
+        );
+        let job_end = applied_row(
+            crate::input::Input::Continuation(crate::input::ContinuationInput::starter_job_ended(
+                record,
+                Vec::new(),
+            )),
+            &run_id,
+        );
+
+        // The generated durability classification: recovery keeps a durable
+        // row and a row without a class, and discards an unfinished
+        // ephemeral one.
+        assert_eq!(
+            recovery_disposition(&prompt),
+            mm_dsl::RecoveredInputRecoveryDisposition::Retain
+        );
+        assert_eq!(
+            recovery_disposition(&unclassed),
+            mm_dsl::RecoveredInputRecoveryDisposition::Retain
+        );
+        assert_eq!(
+            recovery_disposition(&job_end),
+            mm_dsl::RecoveredInputRecoveryDisposition::Discard
+        );
+
+        // A row recovery keeps binds its run; a row it discards binds none.
+        assert_eq!(
+            stored_input_bound_run(&prompt).expect("a durable row is classified"),
+            Some(run_id.clone())
+        );
+        assert_eq!(
+            stored_input_bound_run(&unclassed).expect("a row without a class is classified"),
+            Some(run_id.clone())
+        );
+        assert_eq!(
+            stored_input_bound_run(&job_end).expect("an ephemeral row is classified"),
+            None,
+            "an input recovery discards kept its run bound"
+        );
+
+        // The generated tail classifier: a cursor that names a kept input
+        // continues; one that names the discarded input is an interrupted
+        // tail's, the class of a cursor whose inputs are no longer bound,
+        // with no continuation. So is one that names the discarded input
+        // beside a kept one: every input a cursor names must be bound.
+        let rows = [&prompt, &unclassed, &job_end];
+        assert_eq!(
+            cursor_tail_class(&run_id, &[&prompt], &rows),
+            (DurableTailRecoveryClass::ContinuableCandidate, true)
+        );
+        let unbound = cursor_tail_class(&run_id, &[&prompt], &[]);
+        assert_ne!(unbound.0, DurableTailRecoveryClass::ContinuableCandidate);
+        assert!(!unbound.1);
+        assert_eq!(cursor_tail_class(&run_id, &[&job_end], &rows), unbound);
+        assert_eq!(
+            cursor_tail_class(&run_id, &[&prompt, &job_end], &rows),
+            unbound
+        );
+    }
+
     #[test]
     fn nonterminal_transcript_snapshot_is_not_a_recovered_turn_end() {
         let mut session = Session::new();
@@ -5444,6 +6068,120 @@ mod store_authority_tests {
         assert_eq!(
             candidate.class,
             DurableTailRecoveryClass::InterruptedRepairableCandidate
+        );
+    }
+
+    /// Which inputs of a cursor a restart's discards leave out of the
+    /// cursor's binding rule, for a cursor that names a kept input `kept`,
+    /// a discarded one `gone`, and one the store binds to nothing `loose`.
+    #[test]
+    fn a_restarts_discards_leave_a_cursor_only_what_the_run_can_go_on_without() {
+        let run_id = RunId::new();
+        let (kept, gone, loose) = (InputId::new(), InputId::new(), InputId::new());
+        let bound_input_runs = bound(&run_id, std::slice::from_ref(&kept));
+        let discarded = HashSet::from([gone.clone()]);
+        let left_out = |cursor_inputs: &[InputId]| {
+            cursor_inputs_a_restart_discards(cursor_inputs, &run_id, &bound_input_runs, &discarded)
+        };
+        assert_eq!(
+            (
+                left_out(&[kept.clone(), gone.clone()]),
+                left_out(&[gone.clone(), kept.clone()]),
+                left_out(std::slice::from_ref(&gone)),
+                left_out(std::slice::from_ref(&kept)),
+                left_out(&[kept.clone(), gone.clone(), loose]),
+                left_out(&[]),
+            ),
+            (
+                Some(vec![gone.clone()]),
+                Some(vec![gone.clone()]),
+                None,
+                None,
+                None,
+                None,
+            ),
+            "a discarded input is left out only beside a kept one: a cursor of discarded inputs \
+             alone, one that names no discarded input, one that names an input neither \
+             discarded nor bound, and an empty one leave nothing out"
+        );
+        // An input the store binds to another run is not a kept input of
+        // this cursor's run.
+        let other_run = RunId::new();
+        assert_eq!(
+            cursor_inputs_a_restart_discards(
+                &[kept.clone(), gone],
+                &run_id,
+                &bound(&other_run, &[kept]),
+                &discarded,
+            ),
+            None,
+            "an input bound to another run keeps nothing for this run"
+        );
+    }
+
+    /// A cursor that names a discarded input beside a kept one: the stored
+    /// rows alone repair the tail; with the discarded input taken as bound
+    /// the same tail continues, and the tail handed to the continued run
+    /// names the kept input alone.
+    #[test]
+    fn a_tail_whose_cursor_names_a_discarded_input_continues_on_the_kept_one() {
+        let run_id = RunId::new();
+        let (kept, gone) = (InputId::new(), InputId::new());
+        let fixture = || {
+            whole_blob_cursor_fixture(
+                run_id.clone(),
+                vec![Message::User(UserMessage::text("started the run"))],
+                Some(cursor(
+                    &run_id,
+                    vec![gone.clone(), kept.clone()],
+                    RunResumePoint::AwaitingModel,
+                )),
+            )
+        };
+        let class_and_cursor = |bound_input_runs: &HashMap<InputId, RunId>| {
+            let (committed, provisional) = fixture();
+            let RecoveryCandidatePreparation::Prepared(candidate) =
+                prepare_whole_blob_recovery_candidate(
+                    committed,
+                    Some(provisional),
+                    bound_input_runs,
+                )
+                .expect("the cursor tail prepares")
+            else {
+                panic!("the cursor tail must prepare a candidate");
+            };
+            let continued = candidate.continuation.as_ref().map(|continuation| {
+                without_discarded_cursor_inputs(
+                    continuation.candidate.as_ref().clone(),
+                    std::slice::from_ref(&gone),
+                )
+                .expect("the cursor is written without the discarded input")
+                .try_run_cursor()
+                .expect("the cursor reads")
+                .map(|cursor| cursor.bound_input_ids)
+            });
+            (candidate.class, continued)
+        };
+        let stored_rows = bound(&run_id, std::slice::from_ref(&kept));
+        let mut with_the_discarded_input = stored_rows.clone();
+        with_the_discarded_input.insert(gone.clone(), run_id.clone());
+        assert_eq!(
+            (
+                class_and_cursor(&stored_rows),
+                class_and_cursor(&with_the_discarded_input),
+            ),
+            (
+                (
+                    DurableTailRecoveryClass::InterruptedRepairableCandidate,
+                    None
+                ),
+                (
+                    DurableTailRecoveryClass::ContinuableCandidate,
+                    Some(Some(vec![kept.clone()]))
+                ),
+            ),
+            "by the stored rows alone the tail is repaired; with the discarded input taken as \
+             bound it continues, and its cursor then names the kept input alone"
         );
     }
 

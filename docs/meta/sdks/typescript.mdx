@@ -4,7 +4,7 @@ description: "TypeScript SDK for Meta with type-safe contracts, parity tests, an
 icon: "js"
 ---
 
-*Mirrored from Meerkat Meta main at [70db4ab7b685](https://github.com/lukacf/meerkat/commit/70db4ab7b68552c8cbf6d1314502d656e70af071) on 2026-11-25; Meta version 0.9.18 at that commit.*
+*Mirrored from Meerkat Meta main at [2626efda51ba](https://github.com/lukacf/meerkat/commit/2626efda51ba7188621d8d6440d51aaedc1bf970) on 2026-12-10; Meta version 0.9.22 at that commit.*
 
 The TypeScript SDK (`@rkat/meta-sdk`) provides type-safe access to the Meta JSON-RPC gateway from Node.js.
 
@@ -307,10 +307,11 @@ result.messages_before, result.messages_after;
 await rt.compactMember("triage:main", { floorTokens: 256, timeoutMs: 180_000 });
 ```
 
-A changed instruction that waits for a compaction takes effect with it: an
-update whose `instructions` outcome is `applies_after_compaction`, because
-the member's model takes a system instruction only ahead of the
-conversation.
+Against an earlier gateway a changed instruction that waits for a
+compaction takes effect with it: an update whose `instructions` outcome is
+`applies_after_compaction`, because the member's model takes a system
+instruction only ahead of the conversation. The gateway now applies such a
+change at the member's next run and needs no compaction for it.
 
 `floorTokens` is the member's compaction threshold for that one turn (gateway
 default 1024 tokens). A conversation shorter than the floor is left as it is,
@@ -428,12 +429,38 @@ under [`meta/decisions/decide`](/meta/api/rpc#meta%2Fdecisions%2Fdecide).
 
 `decisionIngresses` declares the ingresses as `runtime_options.decisions`.
 `MetaRuntime.onDecisionNotice(handler)` receives each `meta/decisions/notice`.
-The gateway writes the notices before a list answers; a handler may still be
-running after `decisionsList` resolves. Without an `attestation` the stdio
+With the released **Meta 0.9.19** gateway and SDK, register the handler before
+calling `decisionsList`. As it serves the list, the gateway writes one `held`
+notice for each open decision of the page this connection has not noticed yet
+(a decision that waits for a person and that the stdio operator may decide
+gets a `presented` notice instead, also where it was noticed `held` before:
+see [Notices on the stdio gateway](/meta/api/rpc#notices-on-the-stdio-gateway));
+registering the handler alone does not report new questions. Register the
+handler before the first list on a connection: a `held` notice that arrives
+while no handler is set is not sent again on that connection, and neither is
+a `presented` notice once its presentation is recorded; a list on a new
+connection notices the decision again.
+
+In the **development version**, the gateway writes a notice when a decision opens, once when the connection
+starts for a decision already open, and before a list answers; a handler may
+still be running after `decisionsList` resolves. A `held` notice that arrives
+before a handler is registered is kept (one per decision, the newest 1024
+decisions) and handed to the handler when it registers; an older one comes
+again at the host's own list. Without an `attestation` the stdio
 operator decides, eligible only for a decision presented to it on this
 connection. A decide called while the SDK serves a host tool callback rejects
 with `DecideInsideToolCallbackError` (`kind = "decide_inside_tool_callback"`)
 and sends nothing: an agent's tool call never decides.
+
+A notice of `kind` `ask_user.questions` names a question set that is open in
+the store: read it with `handle.gatingQuestions()` and answer it with
+`handle.gatingAnswer()`. That works on a launch with a roster
+(`.rosterProvider(...)`): a gateway serves its agents' questions only there.
+On a launch without a roster the handler is still called for a set the store
+already holds, and `decisionsList()` returns it, but `gatingQuestions()`
+returns no set and `gatingAnswer()` rejects with `RpcError` (`-32602`: the
+`pending_id` was not found). Such a notice is genuine and is not a readable
+question: do not treat it as one.
 
 ## Member restore
 
@@ -461,6 +488,18 @@ is not materialized from its last recorded build (`toolsSource` says which),
 and `rt.mobHandle().identityWarm(identity)` builds a member without a turn
 and records its tools. A tool record's `recordRevision` counts its writes
 and is not the identity's generation.
+
+## Session limit
+
+`maxSessions(n)` sets the gateway's session limit; it is sent as
+`runtime_options.max_sessions`. It takes a positive integer and throws for
+any other value; unset, the gateway's 16 applies. Set it well above the
+number of agent sessions (members, helpers and scheduled runs included) that
+can be in a turn, or built and waiting for their first turn, at one moment:
+past it a start leaves members broken, a send that wakes a member is refused
+for a retry (from 0.9.22; up to 0.9.21 it left the member broken), and a
+live member's turn is dropped. See
+[Session limit](/meta/reference/configuration#session-limit).
 
 ## Waiting for a turn
 
@@ -510,6 +549,155 @@ do not poll it.
 A wait that ends before a completion (a failed or cancelled run, a broken,
 retiring or deleted identity, or gateway shutdown) rejects with the typed
 `WaitEndedError`, whose `outcome` names why.
+
+## Token usage on completion events
+
+The typed `usage` fields below are in Meta 0.9.22. The 0.9.21 SDK does not expose them on its typed completion events, even when the gateway sends `usage` on the wire.
+
+The `usage` of `run_completed` is the session's total to date, not this
+run's share, and the `usage` of `turn_completed` is one model call's
+counters. Both are typed, so a host reads token counts from the events of
+`subscribeAgent` and `subscribeMob` without the raw payload. The two values
+have a type each, named as on the wire:
+
+| Event | `usage` | What it holds |
+|-------|---------|---------------|
+| `turn_completed` | a `TurnUsage`, or absent | The counters of one model call and, in `accounting`, the provider, the model and the input presented to the model. Tool-loop turns are included; calls such as compaction summaries publish no turn-completion event. |
+| `run_completed` | a `CumulativeUsage`, or absent | The session's total to date: every call recorded on the agent's session so far, earlier runs included. |
+
+```typescript
+import { isRunCompleted, isTurnCompleted } from "@rkat/meta-sdk";
+import type { CumulativeUsage, TurnUsage } from "@rkat/meta-sdk";
+
+for await (const { event } of rt.mobHandle().subscribeAgent("assistant")) {
+  if (isTurnCompleted(event)) {
+    const call: TurnUsage | undefined = event.usage;
+    if (call === undefined) {
+      console.log("no usable counters for this model call");
+    } else {
+      console.log("call:", call.inputTokens, call.outputTokens);
+      console.log(call.accounting?.model, call.accounting?.presentedTokens);
+    }
+  } else if (isRunCompleted(event)) {
+    const total: CumulativeUsage | undefined = event.usage;
+    if (total) console.log("session so far:", total.inputTokens, total.outputTokens);
+  }
+}
+```
+
+```typescript
+export interface TurnUsage { // one model call
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly cacheCreationTokens?: number; // absent: not reported
+  readonly cacheReadTokens?: number;
+  readonly reasoningTokens?: number;
+  readonly accounting?: ProviderTokenAccounting;
+}
+
+export interface CumulativeUsage { // a session's total to date
+  readonly inputTokens: number; // the sum of each recorded call's presented input
+  readonly outputTokens: number;
+  readonly cacheCreationTokens?: number; // absent: reported by no call so far
+  readonly cacheReadTokens?: number;
+  readonly reasoningTokens?: number;
+}
+
+export interface ProviderTokenAccounting {
+  readonly provider: string; // "anthropic", "openai", "gemini", "self_hosted", ...
+  readonly model: string; // the model the request was sent to
+  readonly presentedTokens: number; // the whole input presented to the model for this call
+  readonly convention: string; // how the provider's counters make up presentedTokens
+  readonly aggregation: string;
+}
+```
+
+A `CumulativeUsage` has no `accounting`: a session can span providers and
+models. `provider`, `convention` and `aggregation` are open strings: a value
+this SDK does not know is kept as it was sent. Members a newer gateway adds
+to `usage` are ignored.
+
+**A worked example.** One session, two runs. The first run makes three model
+calls (two ask for tools, the third closes the run), the second run makes
+one. The provider reports cached input separately, so a call's `inputTokens`
+is the uncached part only:
+
+| Run | Event | `inputTokens` | `accounting.presentedTokens` | `outputTokens` |
+|-----|-------|---------------|------------------------------|----------------|
+| 1 | `turn_completed`, `tool_use` | 1000 | 5000 | 200 |
+| 1 | `turn_completed`, `tool_use` | 300 | 4300 | 150 |
+| 1 | `turn_completed`, `end_turn` | 120 | 4420 | 90 |
+| 1 | `run_completed` | 13720 | no accounting | 440 |
+| 2 | `turn_completed`, `end_turn` | 200 | 4700 | 60 |
+| 2 | `run_completed` | 18420 | no accounting | 500 |
+
+- After the first run the total is that run: 5000 + 4300 + 4420 presented,
+  200 + 150 + 90 produced.
+- The second run presented 4700 tokens and produced 60. Its `run_completed`
+  says 18420 and 500, because that is the session. Take the latest total;
+  adding the two (13720 + 18420) counts the first run twice.
+- Adding the calls' `inputTokens` (1000 + 300 + 120) gives 1420 where 13720
+  tokens were presented. Add `accounting.presentedTokens`.
+
+**A run's own share** is what its model calls reported. Add it up from the
+`turn_completed` events between a `run_started` and its `run_completed`; the
+SDK does not do it for you, because the runtime publishes no such number:
+
+```typescript
+let presented = 0;
+let produced = 0;
+let unmeasured = 0;
+for await (const { event } of rt.mobHandle().subscribeAgent("assistant")) {
+  if (event.type === "run_started") {
+    presented = produced = unmeasured = 0;
+  } else if (isTurnCompleted(event)) {
+    if (event.usage === undefined) {
+      unmeasured += 1; // no usable counters: count the call, add no zero
+    } else {
+      presented += event.usage.accounting?.presentedTokens ?? event.usage.inputTokens;
+      produced += event.usage.outputTokens;
+    }
+  } else if (isRunCompleted(event)) {
+    console.log(`this run: ${presented} in, ${produced} out, ${unmeasured} call(s) without usage`);
+  }
+}
+```
+
+- A measured call from a current gateway always carries `accounting`; the
+  fallback above is for an event written before per-call accounting existed.
+- The sum holds the calls that published a `turn_completed`. The session's
+  total also holds calls that publish none: a compaction summary call, and a
+  call whose turn failed after the provider answered. The calls of
+  structured-output extraction report on the extraction events, which this
+  SDK delivers as an unknown event with the payload in `data`.
+- `subscribeAgent` first replays the events the agent still retains (see
+  [Replay and reconnect](/meta/api/sse#replay-and-reconnect)), so a reader that
+  connects late can see earlier runs before the live one. `subscribeMob`
+  does not replay.
+
+**Missing is not zero.**
+
+- A `turn_completed` without `usage` means the SDK has no usable counters for
+  that call: usage was missing, null, or rejected as malformed. It is not a call of zero tokens. When the provider reports no usage, the runtime names the provider
+  and the model of the call in a `turn_usage_accounting_unmeasured` event,
+  which this SDK delivers as an unknown event.
+- An optional counter that is absent was not reported. A `0` was reported as
+  zero.
+- The gateway always sends the session's total on `run_completed`, so on a
+  session with no measured call it reads
+  `{ inputTokens: 0, outputTokens: 0 }`: missing and zero are told apart on
+  the turn events, not on that total. `usage` is absent on a `run_completed`
+  only when the event carried none, or one that does not fit (next point).
+- A `usage` that does not fit (a counter that is not a non-negative integer,
+  a required counter missing, an incomplete `accounting` on a call) is left
+  out: the event arrives with its other fields and without `usage`, the
+  stream goes on, and the SDK warns once for that event with `console.warn`.
+  A counter above `Number.MAX_SAFE_INTEGER` (2^53 - 1) does not fit either:
+  `JSON.parse` has already rounded it, so it is not the count that was sent.
+
+The SDK computes nothing: it adds no total and fills in no counter. What each
+counter means for each provider is in Meerkat's
+[usage accounting reference](https://docs.rkat.ai/reference/usage-accounting).
 
 ## Scope-bound dispatch
 
@@ -631,9 +819,22 @@ const state = await identities.operation({ requestId: "adopt-scout-1" });
 | `operation({ requestId } \| { operationId })` | exactly one of the two | `IdentityOperation` |
 | `directory({ query?, after? })` | | `AgentDirectoryPage` |
 | `plan(change, request)` | `change` and a `CreateAgents`, `UpdateAgent` or `AgentRef` | `IdentityChangePlan` |
+| `tools({ name?, profile? })` | the agent, a profile alone, or both | `AgentToolsPage`: the tool families (`AgentToolUnit`), each with its tools (`AgentToolEntry`). A read: the SDK sends no choice of tools |
+| `launchPreview()` | | `LaunchPreview`: what the next start of the mob would do with each agent the launch's roster lists (`LaunchPreviewAgent`: `name`, `change`, `role`, `session`), and `revision`. A read that starts nothing; it promises nothing about a later start |
+
+`launchPreview` previews the roster this launch was given over the mob as it
+is stored, so it takes no roster. Each agent's `change.kind` is `create`,
+`keep`, `change_role`, `refused` or `unknown`, and its `session.state` is
+`resumable`, `fresh`, `unrestorable` or `unknown_until_launch`; each comes
+with a `reason` from a closed vocabulary (`LAUNCH_CHANGE_REASONS`,
+`LAUNCH_SESSION_REASONS`) and a `detail` sentence. A candidate launch
+(`mob_composition`) answers it over a stopped mob, which stays stopped: that
+is how a host reads what an authoritative start of the same roster would do.
+See [`meta/identity/launch_preview`](/meta/api/rpc#meta%2Fidentity%2Flaunch_preview).
 
 An `archive` or a `remove` of an agent that still owns mobs it created is
-refused `owns_mobs`: have the agent destroy them first (see
+refused `owns_mobs` (a mob a member release recorded as kept does not
+count): have the agent destroy them first (see
 [`meta/identity/archive`](/meta/api/rpc#meta%2Fidentity%2Farchive-meta%2Fidentity%2Funarchive-meta%2Fidentity%2Fremove-meta%2Fidentity%2Fadopt)).
 
 Options and answers are camelCase; the SDK spells the wire's names. A change
@@ -649,11 +850,13 @@ poll: read `operation` when you want the state; it also resolves `refused`
 (the operation ended refused) and `unknown`. Each `AgentOutcome` carries the
 agent's `specDigest` afterwards, a create's `seat` (`seated` or `owed`) and
 an update's `instructions` (`applies_at_next_run`,
-`applies_after_compaction`, `applies_at_next_session` with a `reason`, or
-`unchanged`). `applies_after_compaction` is a change that waits: the
-agent's model takes a system instruction only ahead of the conversation, and
-a short conversation may never reach the compaction that brings it into
-effect. `rt.reset(name)` does, and gives the agent's conversation up.
+`applies_at_next_session` with a `reason`, or
+`unchanged`). `applies_at_next_run` is the answer on every model that takes
+a system instruction. The vocabulary also holds `applies_after_compaction`,
+which only an earlier gateway answers: there the change of an agent
+whose model takes a system instruction only ahead of the conversation waits
+for a compaction, which a short conversation may never reach, and
+`rt.reset(name)` brings it into effect and gives the agent's conversation up.
 `rt.instructionStatus` is the authority for whether a change is in
 effect; see
 [Changing an agent's instructions](/meta/concepts/roster#changing-an-agent%E2%80%99s-instructions).
@@ -702,9 +905,11 @@ Every refusal of every call rejects with `IdentityRefusedError` (`-32058`);
 its kinds are the closed vocabulary `IDENTITY_REFUSAL_KINDS`
 (`IdentityRefusalKind`). A kind newer than the SDK is the same error with
 `knownKind` false. Only `operation` resolves a refusal as a value. An
-`archive` or a `remove` of an agent that still owns mobs it created is
-refused `owns_mobs`, and nothing is changed: `details` holds `count` (how
-many mobs) and `mobs` (their ids, given to this host), and the remedy is to
+`archive` or a `remove` of an agent that still owns mobs it created (a kept
+mob aside) is refused `owns_mobs`, and nothing is changed: `details` holds
+`count` (how many mobs) and `mobs` (their ids, given to this host; a caller
+that is not given them reads `may_be_incomplete` in their place), and the
+remedy is to
 have the agent destroy its mobs first, or to keep the agent. A
 candidate launch refuses a change with the gateway-wide
 `AnnouncementRefusedError` (`kind` `candidate_launch`). `field` and the keys
@@ -759,6 +964,45 @@ secret methods with `RealmMcpUnavailableError`; a write whose result is
 unknown rejects with `RealmMcpOutcomeUnknownError`. See
 [Realm MCP administration](/meta/api/rpc#realm-mcp-administration-stdio-gateway).
 
+## Session agent builder
+
+`buildAgent`, registered with `.sessionService(builder)`, is asked before a
+member's session is built, for a fresh spawn and for a resume. Once a builder
+is registered the gateway asks it for every member it builds, an identity
+member included. It is asked when the member is built: under the default
+`memberRestore` that is the member's first delivery after a start for every
+member that need not be live at the start, and such a member reads `active`
+before its builder has been asked (see `member_restore` in
+[Configuration](/meta/reference/configuration#sdk-and-gateway-runtime-options)).
+The gateway fills in `SessionBuildOptions` before it calls you:
+
+| Field | Filled in with |
+|-------|----------------|
+| `profileName` | The spawn's role, taken from the member's `profile_name` (else `role`) label |
+| `labels` | The member's peer labels merged with the request labels |
+| `appContext` | The host context attached to the spawn, if any |
+| `sessionId` | The spawn's `session_id` label when it carries one, else the id of the session the build is seated on: the resumed session's on a resume, the pre-assigned one on a spawn that assigned it |
+| `resumeSessionId` | The resumed session's id on a resume; `null` on a mint |
+| `forkSource`, `forkSourceIdentity` | On a fork child's builds, the member and session it was forked from and the source's durable identity; `null` otherwise |
+
+From what you return the gateway applies `additionalInstructions` (mint
+builds only; on a resume they are ignored, with a warning in the gateway's
+log), `labels`, `resumeSessionId` and the registered tools.
+
+To tell a resume from a new session, read `resumeSessionId`: it is set on a
+resume only. A spawn that assigned its session's id beforehand is still a
+mint: `resumeSessionId` is `null`, and the id arrives as `sessionId`. The
+gateway also reads `resumeSessionId` from what you return. On a mint, a value
+seats the build on that stored session, and the build is refused when the
+launch holds no session with that id (a launch without persistent state holds
+only the sessions of its own run). On a resume the build is refused when you
+return another id, and clearing the field changes nothing: the build stays on
+the session it was given. Leave it as it arrived unless the build is to
+resume a session. A builder can leave `additionalInstructions` empty when
+`resumeSessionId` is set: a resumed build ignores them, and the gateway logs
+a warning each time they are returned. To update the existing conversation instead, see
+[Changing instructions on an existing conversation](https://docs.rkat.ai/reference/session-contracts#changing-instructions-on-an-existing-conversation).
+
 ## Durable detached tools
 
 Long-running host work must declare detached execution rather than keeping a
@@ -811,6 +1055,136 @@ and never serialized into durable job state. `ctx.requester` is the requester
 of the run that submitted the job (see below), recorded with the job, or
 `undefined` when that run had none.
 
+## Callback tools behind discovery
+
+The gateway sends the definition of every callback tool (its name,
+description and argument schema) to the model with every request. A host
+that registers many tools can let some of them wait behind the member's
+[deferred tool catalog](https://docs.rkat.ai/reference/builtin-tools#deferred-tool-catalog-control-plane)
+instead, one tool at a time:
+
+```typescript
+draft.registerTool("weekly_report", buildWeeklyReport, {
+  description: "Build the weekly report",
+  discovery: "deferred",
+});
+```
+
+The option is the same on a session builder's `registerTool` and on a
+customizer draft's (`customizeBuild`), in the options form. The model finds
+such a tool with `tool_catalog_search`, asks for it with
+`tool_catalog_load`, and is sent its definition from its next request on.
+`discovery: "inline"`, or no `discovery`, sends the definition with every
+request, as before, and a tool that says nothing crosses the build wire in
+the shape it always had. The choice crosses as the tool object's `discovery`
+key; its type is `ToolDiscovery`.
+
+- **Discovery grants no access.** A tool the member's tool policy denies is
+  not found by a search and not loaded, no request carries its definition,
+  and a call of it is refused, exactly as for a tool that is sent inline.
+- **A small set stays inline.** A session defers tools only when the ones
+  that may wait are two or more, or together hold 160 bytes of name,
+  description and schema. One short opted-in tool is sent with every
+  request.
+- **Mob members opt in through their profile.** A member whose profile
+  mounts the mob tools has no deferred catalog unless its
+  `[profiles.<name>.tools.discovery]` section sets `mode = "deferred"`.
+  Without that profile setting it is sent every permitted tool with every
+  request, even when a callback tool is marked for deferred discovery, and
+  is offered no `tool_catalog_search`. With the profile setting, eligible
+  MCP tools and callbacks can wait under the thresholds above; permitted
+  mob and comms tools stay inline. Deferred discovery for Meta announcement
+  tools and remote/upcall members is not supported in 0.9.22.
+- **A build decides.** The catalog's two control tools are composed when a
+  member is built. A live member that was built while none of its tools
+  could wait is sent a tool that opts in later with every request, until
+  its next build.
+- **Realtime sessions are not covered.** A realtime session is offered the
+  tools the member's text turns have made visible: the tools that never
+  wait, the catalog's two control tools and what a text turn has already
+  loaded. A tool that waits behind the catalog is not among them, and
+  asking for it from the realtime session does not make it callable there:
+  the load waits for the member's next text turn, and the realtime session
+  is offered the tool when its channel is refreshed or opened again. Keep a
+  tool inline, which is the default, if a realtime session must call it.
+- **An earlier gateway ignores `discovery`** and sends the tool with every
+  request. A value other than `"inline"` or `"deferred"` throws here, and a
+  gateway that reads the key refuses a build whose answer carries any other
+  value.
+
+## How long a tool call may take
+
+The gateway waits for a tool handler's answer for a limited time: the host
+tool call time limit, 120 seconds, counted from the moment the agent's call
+is dispatched. It applies to every tool the host serves, registered in
+`buildAgent` or in `customizeBuild`. The gateway advertises the limit and the
+runtime reports it:
+
+```typescript
+runtime.hostToolCallTimeLimitMs; // 120000; null when the gateway advertised none
+```
+
+One call can have less than the limit. The operator's tool timeout for the
+agent (`tools.tool_timeouts.<tool>`, or `tools.default_timeout`, in the host
+configuration the gateway was given) ends a call sooner when it is shorter.
+It never extends the limit. So every call names what it has left, and a tool
+handler's optional third argument is the call (`HostToolCall`: `tool`,
+`timeLimitMs`, `signal`):
+
+```typescript
+import { HostToolCallCutError } from "@rkat/meta-sdk";
+
+draft.registerTool("verify", async (args, _requester, call) => {
+  // The host's own bound, under what the call has.
+  const budgetMs = (call?.timeLimitMs ?? 120_000) - 5_000;
+  try {
+    return await runVerifier(args, { signal: call?.signal, timeoutMs: budgetMs });
+  } catch (error) {
+    const cut = call?.signal.reason;
+    if (cut instanceof HostToolCallCutError) {
+      console.warn(`cut: ${cut.reason} after ${cut.limitMs} ms`);
+    }
+    throw error;
+  }
+});
+```
+
+A call's time counts from the dispatch of the agent's call, so a call that
+waits for a free dispatch slot uses its time while it waits (an agent runs
+`tools.max_concurrent` tool calls at once, ten unless the operator says
+otherwise). A call that would reach the host with less than one second of
+its time left, or less than a tenth of a bound shorter than ten seconds, is
+not sent to the host: the agent is given the timeout and the handler is not
+called.
+
+When a call outlasts a time bound, the gateway stops waiting, and says so to
+each party:
+
+- The agent is given an error tool result with the code `timeout`
+  (`Tool '<name>' timed out after <ms>ms`), and its run goes on. When the
+  bound was the gateway's own limit, the result also carries `data`:
+  `{"kind": "host_tool_call_time_limit", "limit_ms": 120000}`.
+- The gateway logs one warning that starts `host tool call cut`, with the
+  fields `tool`, `limit_ms`, `reason` and `scope_id`
+  (see [Gateway logging](#gateway-logging-stderr)).
+- The gateway tells the host. The SDK aborts `call.signal` with a
+  `HostToolCallCutError` (`reason`, `limitMs`, `tool`) and writes no answer.
+  A promise cannot be cancelled: a handler that ignores the signal runs on,
+  and its late answer is dropped.
+
+| `reason` | The bound that ended the call |
+|----------|-------------------------------|
+| `host_tool_call_time_limit` | The gateway's host tool call time limit |
+| `tool_timeout` | The operator's tool timeout for the agent |
+| `caller_wait` | The agent's session runs for a caller that stopped waiting, such as a `delegate` helper |
+| `dispatch_deadline` | Another deadline of the call's dispatch |
+| `host_completion_deadline` | The SDK's own 125-second wait for a handler: the backstop under a gateway that tells the host of no cut |
+
+The reasons are the values of `HOST_TOOL_CALL_CUT_REASONS`; a reason a newer
+gateway sends is kept as it came. A cut is pre-commit, like every
+cancellation: observe the signal before committing an effect. Work that must
+outlast the limit is a [detached tool](#durable-detached-tools).
+
 ## Who a tool call serves
 
 A tool handler's optional second argument is the original requester of the
@@ -837,7 +1211,7 @@ draft.registerTool("read_mail", async (args, requester) => {
 });
 ```
 
-For identity-first builds with a `rosterProvider`, `.agentMemory()` enables optional identity-scoped hot memory injection from `<persistentState>/agent-memory` with contextual recall by default. Options include `realm`, `selection`, `maxEntries`, `recallTimeoutMs`, `recallFailurePolicy`, and `instructionHeader`; automatic injection defaults to a 500 ms timeout and skips the memory block if recall fails. Write records with `handle.rememberAgentMemory(identity, { title, body, tags, realm })`, read them with `handle.recallAgentMemory(identity, { realm, selection, queryText, queryTerms, maxEntries })`, and withdraw them from the agent with `handle.forgetAgentMemory(identity, memoryId, { realm })`; new records are available on the next identity-first send and during later materialize/resume/respawn/reset flows. Forgetting a record removes it from future recall/injection, but does not erase text already delivered into an active model context, and it is not an erasure of the record: the bundled store keeps its text (see [`meta/agent_memory/forget`](/meta/api/rpc#meta%2Fagent_memory%2Fforget)).
+For identity-first builds with a `rosterProvider`, `.agentMemory()` enables optional identity-scoped hot memory injection from `<persistentState>/agent-memory` with contextual recall by default. Options include `realm`, `selection`, `maxEntries`, `recallTimeoutMs`, `recallFailurePolicy`, and `instructionHeader`; automatic injection defaults to a 500 ms timeout and skips the memory block if recall fails. Write records with `handle.rememberAgentMemory(identity, { title, body, tags, realm })`, read them with `handle.recallAgentMemory(identity, { realm, selection, queryText, queryTerms, maxEntries })`, and withdraw them from the agent with `handle.forgetAgentMemory(identity, memoryId, { realm })`; new records are available on the next identity-first send and during later materialize/resume/respawn/reset flows. Forgetting a record removes it from future recall/injection, but does not erase text already delivered into an active model context, and it is not an erasure of the record: the bundled store keeps its text until it is purged with `handle.purgeAgentMemory`, a call of its own that a release before it does not have (see [`meta/agent_memory/forget`](/meta/api/rpc#meta%2Fagent_memory%2Fforget)).
 
 `recallAgentMemory` selects records and does not list them: `"contextual"`
 (the default) returns the active records that match the query, `"always"`
@@ -865,6 +1239,25 @@ const newest = await handle.recallAgentMemory("scout", {
   maxEntries: 64,
 });
 ```
+
+A record can hold a review-by time, after which it is due for a second look:
+it is still recalled and listed, after the records that are not past theirs
+(see [Review-by times](/meta/concepts/memory#review-by-times)).
+`rememberAgentMemory(identity, { ..., reviewByMs })` sets it, in
+milliseconds since the Unix epoch. In `updateAgentMemory`, a `reviewByMs`
+number sets or moves it, `null` clears it, and an update without the member
+keeps it. `reviewByMs` on a recalled record and a manifest row is the time
+the record holds, and on an update's result the time it holds after an
+update that named one (`null` once cleared). Where a time the call named
+could not be stored, the record write stands and the result's
+`reviewByNotStored` says why, with `reviewByNotStoredKind` as its token (the
+[RPC reference](/meta/api/rpc#review-by-times) lists the tokens).
+
+A record of a shared scope is retired with `handle.forgetAgentMemoryInScope({ kind: "mob", key: mobId }, memoryId, { realm })` (or `{ kind: "realm" }`), and the content of a retired record is blanked for good with `handle.purgeAgentMemory({ kind: "identity", key: identity }, memoryId, { realm })`, which answers `{ memoryId, purged, purgedIds }`. The memory steward's write limit is `agentMemory({ steward: { writeScopes: "all" | "identity" | "own_identity" } })`. In 0.9.22, a deployment's guidance to a memory stage is `agentMemory({ distiller: { guidance: "..." }, steward: { guidance: "..." } })`. See [Removing and purging records](/meta/concepts/memory#removing-and-purging-records), [Where the memory steward writes](/meta/concepts/memory#where-the-memory-steward-writes) and [Deployment guidance for the distiller and the steward](/meta/concepts/memory#deployment-guidance-for-the-distiller-and-the-steward).
+
+In 0.9.22, the records of an identity that an open usage-audit verdict stands against are read in pages with `handle.listAgentMemoryVerdicts(identity, { cursor, limit, realm })`, which answers `{ records, nextCursor }` (each record whole, with its `usage` and its open `verdicts`), and a record is answered as kept with `handle.keepAgentMemory(identity, recordId, { reason, resolver, realm })`, which answers `{ recordId, memoryId, kept, settled, notApplied }`. A keep recorded as the member's (`resolver: "member"`) is not applied while what that identity writes is held for review: `kept` is `false`, nothing is settled and `notApplied` is `{ kind, reason }` (`kind` is `"writes_held"`; the kinds may grow, and a keep with a `kind` you do not know was not applied either). See [Usage-audit verdicts](/meta/concepts/memory#usage-audit-verdicts).
+
+In 0.9.22, who decides the steward's promotion gates and how long one stays open is `agentMemory({ steward: { promotionGate: { requestedApprover: "archivist", approvalTimeoutMs: 1_800_000 } } })`, and `handle.pendingAgentMemoryPromotions({ realm })` lists the promotions that wait, each with its gate (`requestedApprover`, `deadlineAtMs`), the steward's rationale and the source whole. The texts are untrusted content: show them as data. See [Promotion gates](/meta/concepts/memory#promotion-gates).
 
 ## Type definitions
 
@@ -902,6 +1295,9 @@ compatibility with existing TypeScript objects; parsed responses use `null` when
 a field is absent or malformed. Unknown outcome strings are preserved.
 `nextPendingId` identifies an escalation successor; the SDK does not automatically
 retry or execute the action. See [Gating](/meta/concepts/gating) for decision semantics.
+A decision made as another approver than the one the request names rejects with
+an `RpcError` whose `data` is `{ kind: "approver_mismatch" }`: tell it apart by
+that kind, not by the message.
 `gatingDecide` reads the result of a gated action. From 0.9.15
 `meta/gating/decide` answers a question set's `pending_id` with another
 result, which carries `kind: "question_set"` and no `action_id`: decide a
@@ -911,6 +1307,33 @@ question set with `gatingAnswer` or `gatingDismiss`, which read it.
 minted, with no decision: it returns `pendingId`, `actionId`, `actorId`,
 `outcome` (`safe_draft`), `withdrawnAtMs`, `withdrawnBy` and `reason`. A request
 that was already decided, timed out or withdrawn is refused as an unknown id.
+
+`handle.gatingAlerts()` lists the open [alerts](/meta/concepts/gating#alerts)
+agents raised with `alert_user` (they are part of neither `gatingPending()`
+nor `gatingQuestions()`). Each `GatingAlert` carries the `pendingId` the
+acknowledgement takes, the raising agent as `origin`, its `text`,
+`createdAtMs`, `deadlineAtMs` and the `subjectDigest` the acknowledgement
+sends back. An alert takes one decision, and no call rejects or dismisses
+one:
+
+```ts
+for (const alert of await handle.gatingAlerts()) {
+  const result = await handle.gatingAcknowledge(alert.pendingId, {
+    approverId: "on-call",
+    presentedDigest: alert.subjectDigest,
+  });
+  // result.acknowledged === true
+}
+```
+
+`GatingAlertResult` carries `pendingId`, `kind` (`alert`), `outcome`
+(`acknowledged`), `decidedAtMs` and `acknowledged`, which is true only for
+that kind and outcome. The agent that raised the alert is told that it was
+acknowledged and when; the approver the host names stays in the decision's
+evidence and is not told to the agent. A refused acknowledgement rejects
+with `RpcError` (`-32602`), and with `DecisionFieldInvalidError` where the
+request for an open alert is at fault in one field; see
+[Acknowledging an alert](/meta/api/rpc#acknowledging-an-alert).
 
 From 0.9.15. `handle.gatingQuestions()` lists the open
 [question sets](/meta/concepts/gating#question-sets) agents asked with `ask_user`
@@ -940,13 +1363,49 @@ anything is sent); a question left out reaches the agent as `unanswered`, and
 free text is allowed only where the question sets `allowFreeText`.
 `handle.gatingDismiss(pendingId, { approverId, presentedDigest })` tells the
 agent no answer is coming. Both return a `GatingQuestionSetResult`
-(`pendingId`, `kind`, `outcome`: `answered` or `dismissed`, `decidedAtMs`). The
-gateway refuses an invalid answer set as invalid params (`-32602`). A set that
-itself refuses the decide (it is no longer open, or `presentedDigest` is not
-its digest) is refused `-32602` with the typed refusal in the error's data:
-`data.kind = "decision_refused"` and `data.decision_refusal.kind` (`not_open`,
-`subject_changed`, `expired` or `not_eligible`); see
+(`pendingId`, `kind`, `outcome`: `answered` or `dismissed`, `decidedAtMs`). A
+set that itself refuses the decide (it is no longer open, or `presentedDigest`
+is not its digest) is refused `-32602` with the typed refusal in the error's
+data: `data.kind = "decision_refused"` and `data.decision_refusal.kind`
+(`not_open`, `subject_changed`, `expired` or `not_eligible`); see
 [Answering a question set](/meta/api/rpc#answering-a-question-set).
+
+A request for an open set that is at fault in one field rejects with
+`DecisionFieldInvalidError` (an `RpcError`, `-32602`). Nothing was decided or
+recorded, the set is as it was held, and the same `pendingId` takes the
+corrected request, so a host corrects the one answer and sends again:
+
+```ts
+import { DecisionFieldInvalidError } from "@rkat/meta-sdk";
+
+try {
+  await handle.gatingAnswer(pendingId, { approverId: "operator", presentedDigest, answers });
+} catch (refused) {
+  if (!(refused instanceof DecisionFieldInvalidError)) throw refused;
+  // refused.field === "answer", refused.questionId === "region",
+  // refused.reason === "unknown_choice": ask the person again for that one
+  // question, keep the other answers, and answer the same request.
+}
+```
+
+`field` is the name of the field at fault, one of `DECISION_FIELD_NAMES`
+(`decision`, `presented_digest`, `answers`, `answer`, `approver_id`,
+`reason`); for `answer`, one entry of `answers`, `questionId` is the question
+it answers, and it is `null` for every other field. `reason` is the rule the
+field breaks, one of `DECISION_FIELD_REASONS` (`required`, `malformed`,
+`not_accepted`, `no_answers`, `unknown_question`, `repeated_question`,
+`unanswered_given`, `unknown_choice`, `free_text_not_allowed`,
+`empty_free_text`, `free_text_too_long`). Both are closed vocabularies
+(`DecisionFieldName`, `DecisionFieldReason`), and the error is raised only for
+a field and a rule of them: an answer that names a field or a rule this SDK
+does not list, as a later gateway may, rejects with a plain `RpcError` with
+the same code and sentence and the gateway's `data` kept.
+`parseDecisionFieldRefusal(data)` reads the three from an error's data, or
+`null`. `gatingDismiss()` and `gatingAcknowledge()` reject with the same error
+for their fields. A set or an alert that is no longer open, and a decide a
+candidate launch refuses, name no field and reject as before. A gateway that
+does not name fields yet rejects with a plain `RpcError` with the same code
+and sentence. See [Correcting a field](/meta/api/rpc#correcting-a-field).
 
 There is no Meta SDK for the browser: the browser client of these methods is
 the Console's own `@console-core` package (`normalizeQuestionSet`,
@@ -979,6 +1438,130 @@ export interface RosterContext {
 }
 ```
 
+## Member hosts
+
+A mob can place agents on other machines, each running a member host
+(`rkat mob host`; see
+[Multi-Host Placement](https://docs.rkat.ai/guides/mobs#multi-host-placement)).
+A handle binds, lists and revokes the member hosts of its mob while the mob
+runs: the mob is not recreated, and its agents keep their sessions.
+
+```typescript
+import { readFileSync } from "node:fs";
+
+const mob = rt.mobHandle();                // or rt.mob(mobId)
+
+// The file the member host wrote (rkat mob host --descriptor-out). It holds
+// the host's one-time bootstrap token: read it when you bind, keep no copy.
+const descriptor = JSON.parse(readFileSync("worker-west.host.json", "utf8"));
+const bound = await mob.bindHost(descriptor);
+console.log(bound.hostId, bound.capabilities.engineVersion);
+
+for (const host of await mob.hosts()) {
+  console.log(host.hostId, host.bindPhase, host.materializedMemberCount);
+}
+
+const revoked = await mob.revokeHost(bound.hostId);
+console.log(revoked.releasedMembers);      // the agents the host ended
+```
+
+| Method | Resolves | Description |
+|--------|----------|-------------|
+| `hosts()` | `MobHostStatus[]` | The member hosts the mob tracks (`meta/mob_hosts/list`): one entry for each host a bind was started for. Asks no host anything and changes nothing. A mob no host was bound to answers an empty array |
+| `bindHost(descriptor)` | `MobBindHostResult` | Bind a member host (`meta/mob_hosts/bind`). `descriptor` is the object of the host's binding descriptor file. The result's `hostId` is the `placement` of an agent to be placed on the host, with the host's declared `capabilities` and the binding's `authorityEpoch` |
+| `revokeHost(hostId)` | `MobRevokeHostResult` | Revoke a member host (`meta/mob_hosts/revoke`). A bound host is told first and ends the agents the mob placed on it; `releasedMembers` names them, and their placement stays recorded. A host that is only `requested` is cleared without a word to any host |
+
+A `MobHostStatus` has `hostId`, `bindPhase` (`"bound"` or `"requested"`;
+`bound` is true for the first) and `materializedMemberCount`. A bound host
+also has `endpoint`, `authorityEpoch` and `capabilities` (a
+`MobHostCapabilities`: the protocol range, the engine version and what the
+host can run), and once the mob has observed it `controlReachability`,
+`lastSeenMs` and `freshnessReason`. A requested host, whose bind is open,
+was refused or is unfinished, has `null` for all of them.
+
+- **The token.** The descriptor holds the host's one-time bootstrap token.
+  The SDK sends it once, in the bind request, and keeps nothing of it: no
+  property, no cache, no log line, and no error quotes it. An argument that
+  is not an object (the file's text, for one) is refused with a `TypeError`
+  that quotes nothing. The host writes a new descriptor once a bind has used
+  its token, so read the file again for a later bind.
+- **Access.** The calls reach what the gateway's own connection may already
+  do with the mob and no more. What the mob answers rejects with the
+  `RpcError` the gateway answered, with the mob's code, data and message. A
+  candidate launch refuses `bindHost` and `revokeHost` with
+  `AnnouncementRefusedError` (`-32047`, `kind` `candidate_launch`) and still
+  answers `hosts()`. The Console serves none of the three.
+- **A refusal changes nothing on the host, and the mob keeps running.** Its
+  agents and their sessions are as they were. Read `code` and `data`:
+  - `-32026` with `data` `{host: hostId}`: the request made no connection to
+    the host's address, and nothing was sent. After a bind the host is
+    listed as `requested` until `revokeHost` clears it; bind again once the
+    host listens, with the descriptor it then holds, or with the descriptor
+    that names the right address. After a revoke the host stays `bound` and
+    the revoke is owed: a bind of that host is refused until it has gone
+    through, so send the same `revokeHost` again once the host serves
+    again. A gateway that is started again sends the owed revoke itself,
+    and tries again while nothing takes a connection at the host's address
+    (started while the host is down, it still lists it `bound`, with the
+    revoke still owed).
+  - `-32026` with `data` `{timeout_ms}` and no host: the mob could not send
+    the request within its wait. Nothing was sent, and the mob holds what it
+    holds after the refusal above.
+  - `-32602` with no data, for a bind the host rejected: the token is not
+    the host's or was already used, or another mob of the same id holds the
+    host. The host is listed as `requested`; `revokeHost` clears it.
+  - `-32028`: the host has since ended the binding the mob's `requested`
+    entry was made against. `revokeHost` the entry, then bind again.
+  - Binding a host that is already bound to this mob answers the same
+    binding.
+- **Waits.** The gateway waits for the member host before it answers, so the
+  transport waits at least 90 seconds for a bind and 150 for a revoke (and
+  its own request timeout when that is longer). The mob takes no other
+  command while it waits: a `send` to a member is answered only when the
+  bind or the revoke has ended, and `hosts()`, the roster and the status
+  still answer. A caller whose wait ends first reads `hosts()` to learn what
+  the mob holds.
+- **An outcome that is not known** is not a refusal. When the host's address
+  took a bind or a revoke and no usable answer came, the call rejects with
+  `MobHostOutcomeUncertainError` (an `RpcError`, `-32602`): `command` is
+  `"bind_host"` or `"revoke_host"`, `hostId` names the host and
+  `actorStopped` is `true`. The mob's actor has stopped: `hosts()` and
+  `listMembers()` still answer, sends and host changes are refused, and
+  `shutdown()` rejects because the gateway cannot complete its own. Start
+  the gateway again. After a bind the mob runs, the host is listed as
+  `requested`, and a bind of the same host at the same address, with the
+  descriptor it holds now, settles it. After a revoke the gateway sends the
+  revoke again itself: once the host answers it, the host leaves the
+  listing; while nothing listens at the host's address, the mob runs and the
+  revoke stays owed; while the host takes connections and does not answer,
+  the mob does not run. See
+  [When the outcome is not known](/meta/api/rpc#when-the-outcome-is-not-known)
+  for what to do when the host is gone or hangs.
+
+```typescript
+import { MobHostOutcomeUncertainError, RpcError } from "@rkat/meta-sdk";
+
+try {
+  await mob.bindHost(descriptor);
+} catch (error) {
+  if (error instanceof MobHostOutcomeUncertainError) {
+    // Not a refusal: the mob stopped. Restart the gateway, then bind again.
+  } else if (error instanceof RpcError && error.code === -32026) {
+    // Nothing listens at the descriptor's address; nothing was sent.
+  }
+  throw error;
+}
+```
+
+A binding is the mob's durable state: a gateway started again on the same
+state directory lists the hosts as the mob left them.
+
+The three methods need a gateway that serves them (`meta/capabilities` lists
+them): upgrade the gateway before the SDKs that call them. The parsers
+`parseMobHosts`, `parseMobHostStatus`, `parseMobHostCapabilities`,
+`parseMobBindHostResult` and `parseMobRevokeHostResult` are exported for a
+host that reads the wire itself.
+
 ## More than one mob on a gateway
 
 A gateway hosts the mob its launch names and can host more. `rt.mobHandle()`
@@ -999,7 +1582,7 @@ const members = await research.listMembers();    // every call carries mob_id
 await research.send(members[0].agentIdentity, "Review PR #42");
 ```
 
-**The hosting calls.** `rt.mobs` has six calls, and each asks the gateway
+**The hosting calls.** `rt.mobs` has seven calls, and each asks the gateway
 every time: the SDK keeps no list of mobs and no state of one.
 
 | Call | Wire method | Resolves |
@@ -1007,6 +1590,7 @@ every time: the SDK keeps no list of mobs and no state of one.
 | `mobs.create(mobConfig)` | `meta/mobs/create` | the new mob's `HostedMob`; `mobConfig` is the mob definition as TOML text, and the mob's id is the definition's `[mob] id` |
 | `mobs.list()` | `meta/mobs/list` | `HostedMob[]`, the launch's own mob first; loads no mob |
 | `mobs.get(mobId)` | `meta/mobs/get` | one `HostedMob`; loads the mob when the host created it and it is not loaded |
+| `mobs.standing(mobId)` | `meta/mobs/standing` | `MobStanding`: whether the mob is idle, busy or not known to be either; loads no mob |
 | `mobs.lifecycle(mobId, action)` | `meta/mobs/lifecycle` | `MobLifecycleResult`: the mob's entry (`mob`) and, for a stop, its stop report (`stopReport`); `action` is `"stop"` or `"resume"` |
 | `mobs.redefine(mobId, mobConfig, expectedRevision)` | `meta/mobs/redefine` | `MobRedefineResult`: the mob's entry and the update's `receipt` (`MobRedefineReceipt`: `previousRevision`, `committedRevision`, `projectionRevision`, `eventCursor`, `declaredFields`); `expectedRevision` is the mob's `revision` (below) |
 | `mobs.destroy(mobId)` | `meta/mobs/destroy` | `MobDestroyResult`: `mobId` and the `destroyReport`; removes the mob's storage |
@@ -1057,6 +1641,87 @@ if (entry.revision !== null) {
 Read `(await mobs.get(mobId)).revision` before a `redefine` and pass it as
 `expectedRevision`: the `get` loads a mob the host created, so its entry
 carries the revision. A `quarantined` or `held` mob has none.
+
+**Is a mob idle.** `mobs.standing(mobId)` resolves Meerkat's own standing of
+the mob as a `MobStanding`: `mobId`, `standing`, `isIdle`, `knownStanding`,
+`reason` (or `null`), `causes`, `counts` (`MobStandingCounts`, or `null`
+for a mob that has no actor to ask) and `composed` (`MobStandingComposed`,
+or `null`).
+
+```typescript
+const stood = await rt.mobs.standing("research");
+if (stood.isIdle) {
+  await rt.mobs.lifecycle("research", "stop");
+} else if (stood.standing === "unknown") {
+  console.log("not known to be idle:", stood.causes.join(", "));
+}
+```
+
+`isIdle` is true for the word `idle` and for no other: nothing is in flight
+in the mob and every piece of evidence of that was read. `busy` is a mob with
+work in flight or owed (`counts.runs` counts member turns and flow runs).
+`unknown` is a mob with nothing counted in flight whose evidence was not all
+read: `causes` names each missing piece and is never empty for it. A mob
+whose member created or owns another mob with members says `unknown` with
+`owned_mob_members_unread` by itself: its own read does not read the members
+of a mob its members own. A mob that a member created stays below this mob
+after that member was retired, for as long as it exists. The host serves
+those mobs too and reads them
+together: when it could read them all, it answers `idle` when all are quiet
+or `busy` when one of them is working, and the answer carries `composed`
+with what the mob's own observation said (`ownStanding`, which is `unknown`
+or `idle`, and `ownCauses`); `counts` stay the asked mob's own. When it
+could not read them all, the answer is `unknown` with
+`owned_mob_members_unread` and `composed` is `null`. Read the causes of an
+answer from `causes` alone: `composed.ownCauses`
+are not causes of the answer. A mob that is not
+loaded reads `dormant`, or `stopped` when the host's records keep its stop,
+without counts, and nothing is loaded for the call. `standing`, `reason` and
+`causes` are open lists (`MOB_STANDINGS`, `MOB_STANDING_REASONS`,
+`MOB_UNKNOWN_CAUSES`, each with its `..._TOKENS` tuple and the types
+`MobStandingWord`, `MobStandingReason` and `MobUnknownCause`): a word newer
+than this SDK is kept as its text, `knownStanding` is false for such a
+standing, and it never reads as idle. The call asks a loaded mob's actor
+once (a mob whose members own mobs is read together with the loaded mobs
+they own, each asked once or twice), and the gateway bounds the wait for one
+answer at five seconds. The stdio gateway
+answers its host Meerkat's verdict. A Console answers that verdict to an
+administrator of the access configuration; every other caller reads, for a
+loaded mob, `unknown` with the one cause `members_not_visible` and no
+counts, whatever the mob holds and whatever its members are doing or own.
+Beside the mob's word such a caller reads `membersStanding`
+(`MobMembersStanding`), the standing of the members its rules show it by
+the roster's own record: `busy` when one of them has work of its own, `idle`
+(`isIdle`) when each of them was read quiet in turn, `unknown` with `causes`
+when one could not be read, and `membersRead`, how many were read. It is
+read from those members' own sessions and from nothing else, so it is the
+same whatever the members the caller is not shown are doing, and it is the
+same whether the mob is loaded or not, with three limits: after a restart
+of the host a mob beside the launch mob shows such a caller no
+`membersStanding` until the mob has been loaded once, a load or unload
+that lasts longer than five seconds shows as none, and a member's session
+that a restore bound again can change whether a member it spawned follows
+it. The
+members are judged on the roster's record alone: a member the host itself,
+the mob's definition or a schedule seated by its own identity, role and
+labels, and a member another member of the same mob spawned as its spawner
+is; a member of which the record does not say who seated it (one the host
+spawned with `meta/spawn_member`, for one) is decided closed, so a caller
+under a deny keyed on a role, a label or an agent is not given its standing.
+The member list also reads what the Console holds in memory, so the two can
+differ; see
+[The members a caller is shown](/meta/api/rpc#the-members-a-caller-is-shown). A
+member's waiting inbox entry counts as its work whoever sent it, so a viewer
+of a member learns that it has work slightly before the member's status
+would show the run. `membersStanding` is `null` for the host, for an
+administrator and for a caller shown no member; one answer can take two
+five second bounds in turn.
+The
+call needs the gateway's
+`mob_standing` feature capability (`supportsMobStanding`) beside
+`hosted_mobs`; an earlier gateway has neither the capability nor the
+method, and the call rejects with `CapabilityUnavailableError` without
+sending anything.
 
 The calls need the gateway's `hosted_mobs` feature capability
 (`supportsHostedMobs`). Their own refusals reject with
@@ -1140,6 +1805,364 @@ other. A mob created under the id of a destroyed mob starts with none of that
 mob's callback tools: the gateway names each mob's incarnation with the build
 (`mob_incarnation` beside `mob_id`), and the first member build of the later
 mob releases every tool kept under that mob id.
+
+## Work orders
+
+A work order is an offer of work from one owner to another, kept in the
+mob's WorkGraph: a transfer of an item the offerer holds, or an assignment
+of an item the offer proposes. `MobHandle` has one call for each of the
+gateway's work order methods (`meta/workgraph/orders/*`,
+`meta/workgraph/exchanges/*`). A caller of these calls is a principal, the
+host itself: it offers orders and withdraws them, accepts or declines an
+order offered to it, closes one it holds, and reads the orders it is a party
+of. A mob member decides and closes its own orders through its tools, bound
+to its seat; no call speaks for a member.
+
+| Method | Wire method | Resolves |
+|--------|-------------|----------|
+| `workgraphOrdersOffer(operationKey, offer)` | `orders/offer` | `WorkOrderOutcome` |
+| `workgraphOrdersWithdraw(operationKey, orderId, expectedVersion, { reason? })` | `orders/withdraw` | `WorkOrderOutcome` |
+| `workgraphOrdersAccept(operationKey, orderId, expectedVersion)` | `orders/accept` | `WorkOrderOutcome` |
+| `workgraphOrdersDecline(operationKey, orderId, expectedVersion, reason)` | `orders/decline` | `WorkOrderOutcome` |
+| `workgraphOrdersClose(operationKey, orderId, expectedVersion, outcome, { evidence?, reason?, result? })` | `orders/close` | `WorkOrderOutcome` |
+| `workgraphOrdersSever(operationKey, orderId, expectedVersion, { reason? })` | `orders/sever` | `WorkOrderOutcome` |
+| `workgraphOrdersGet(orderId, { exchange? })` | `orders/get` | `WorkOrderRead` |
+| `workgraphOrdersList({ namespace?, mine?, acceptor?, offerer?, itemId?, parentItemId?, exchange?, counterpartOrder?, states?, limit?, cursor?, extra? })` | `orders/list` | `WorkOrderPage` (`orders`, `nextCursor`, `notYetCarried`) |
+| `workgraphOrdersPending({ role?, ...the list's options without mine and states })` | `orders/pending` | `WorkOrderPage` |
+| `workgraphOrdersPairs()` | `orders/pairs` | `readonly WorkOrderFollowedPair[]` |
+| `workgraphExchangesGet()` | `exchanges/get` | `WorkOrderExchange` |
+| `workgraphExchangesApply(declaration, { revision? })` | `exchanges/apply` | `WorkOrderExchange` with `outcome` |
+
+```typescript
+import { WorkOrderRefusedError, workOrderTransfer } from "@rkat/meta-sdk";
+
+const mob = rt.mobHandle();
+
+// The host holds the claim of an item and offers it to the member "intake".
+const outcome = await mob.workgraphOrdersOffer(
+  "offer-2026-11-29-intake", // your key: keep it for a retry
+  workOrderTransfer("intake", item.id, item.revision),
+);
+if (outcome.outcome === "conflict") {
+  // the key is owned by another input: outcome.orderId, outcome.step
+}
+
+for (const order of (await mob.workgraphOrdersPending()).orders) {
+  // An offer can have run out though no input has recorded it yet.
+  if (order.standing !== "current" || order.version === null) continue;
+  try {
+    // A key that is the same on a retry of this withdrawal.
+    await mob.workgraphOrdersWithdraw(`withdraw-${order.id}`, order.id, order.version);
+  } catch (error) {
+    if (error instanceof WorkOrderRefusedError && error.kind === "stale_order_version") {
+      const current = error.details.current; // the order moved: read it again
+    }
+  }
+}
+```
+
+**Before the first call.** A gateway that serves work orders for the mob to
+this caller lists the feature capability `work_orders.v1`
+(`supportsWorkOrders(await mob.capabilities())`); the order calls send their
+request either way, and a gateway without work orders answers method not
+found. `work_orders.launch_declaration.v1`
+(`supportsWorkOrderLaunchDeclaration`) says that the launch carries the
+exchange declaration that is applied; it pins no member (see the exchange
+declaration below).
+
+**The key of a write.** `operationKey` is yours and required on every
+order write; the SDK never makes one. After a lost answer, retry with the
+original key. That never repeats a committed write. If you can still read
+the recorded work, the same content resolves to `replayed` with the first
+receipt; other content resolves to `conflict`, an outcome rather than an
+error. Losing access can instead reject the call without the receipt or
+winning order id. This does not free the key. An initial refusal that made
+no keyed commit leaves the key available.
+
+**An offer.** `workOrderTransfer(acceptor, itemId, itemRevision)` offers the
+whole of an item the caller holds, as it is at that revision;
+`workOrderAssign(acceptor, title, { description })` proposes an item that is
+created when the offer is accepted. `acceptor` is the name of a member of
+the handle's mob, or a designation object: `workOrderMember(name)`, or
+Core's `{ kind: "local", key }` for another owner of this graph. The gateway
+refuses a `counterpart` designation as invalid params: an order between two
+mobs is offered by a member's own tool, never through these calls. `terms` (`offer_expires_at`, `holder_lease_seconds`, `note`),
+`parent` and `supersedes` are optional; the objects of Core's request are
+wire objects, sent as given. The caller is the offerer and never a member of
+the offer; `counterpart_order` and `realm_id` are never sent, and an offer
+that names either throws a `TypeError` before anything is sent.
+
+**Deciding and closing.** `workgraphOrdersPending({ role: "acceptor" })`
+lists the orders offered to the host. `workgraphOrdersAccept` takes one (a
+transfer moves the whole item to the acceptor; an assign creates the
+proposed item with the acceptor's claim) and
+`workgraphOrdersDecline(..., reason)` turns it down; both need the caller to
+be the order's intended acceptor (its offerer is refused
+`not_intended_acceptor`, and a caller that is no party of the order
+`order_not_found`).
+`workgraphOrdersClose(..., outcome, { evidence, reason, result })` closes an
+accepted order the caller holds: `completed` needs `evidence` (ids of
+evidence recorded on the subject item, or evidence objects), and `failed`
+and `cancelled` may state a `reason`. A reason is a note (text) or
+`workOrderReason(note, { code })`. A `completed` close may also state a
+`result`: a text for the other party, which the order's read shows as the
+closure's `result` (the `result` member of `order.closure`). Core takes it only with the
+outcome `completed`, not empty and of at most 4096 bytes, and answers
+invalid input otherwise; it is part of what the key stands for, so a retry
+passes the same text. The request never names the input's kind: the method
+does.
+
+**A holder that is gone.** `workgraphOrdersSever` ends an accepted order
+whose holder's seat has ended (the member was reset, respawned or retired)
+or whose claim on the item is gone. It ends nothing a live holder holds:
+until then it rejects with `order_state_mismatch` and writes nothing. The
+order's offerer may ask it, and so may the host's own connection, which
+these calls use, as an operator of the host. The receipt says what the
+commit recorded (`input` `sever` or `lapse`). A `sever` it records for a
+holder whose seat ended has the cause `party_seat_ended` (the decision's
+`sever_cause`), and that commit releases the item's claim in the holder's
+mob, through the item's own lifecycle, and stops its attention.
+
+**Reading one order.** `workgraphOrdersGet(orderId)` reads an order the caller is a
+party of; an order it is no party of answers exactly like one that does not
+exist (`order_not_found`). An operator of the host is the exception: it
+reads any one order of the mob by its id, which is how the host's own
+connection reads the version a sever states. The exception is that call's
+alone: `workgraphOrdersList` and `workgraphOrdersPending` list only
+the orders the caller is a party of.
+
+**Reads.** `WorkOrderRead` has the order's `id`, `version`, `kind`, `state`,
+`standing`, its parties (`offerer`, `acceptor`), `subject`, `terms`,
+`decisions` and timestamps. `state` is the stored state; `standing` says how
+the order stood when it was read. A read records nothing, so an offer whose
+stated time has run out is still `offered` with standing
+`offer_expired_unobserved`: read both. An order whose stored record the
+lifecycle cannot classify reads the standing `not_classified`, with `state`
+and `version` as stored: nothing is said of how it stands now, it is never
+read as `current`, and every input on it is answered as a fault of the
+store. `workgraphOrdersPending` lists the
+orders that are still offered, in the part `role` names (`"offerer"`, the
+gateway's default, or `"acceptor"`); `role` is sent only when given.
+
+**An order between two mobs.** A member offers work to a member of another
+mob of the same gateway through its own tool: an assign whose acceptor is
+`{"kind": "counterpart", "exchange": ..., "party_ref": ...}`, under a pair
+the host's exchange declaration names. These calls offer none (the gateway
+refuses that acceptor here), and they read one: the host's own connection
+reads any one order of the mob by its id. Such an order can end without a
+decision of either party, and the read says how:
+
+- `state` `severed`: the host ended the order, and the last decision's
+  `sever_cause` (one of `WORK_ORDER_SEVER_CAUSES`) says why.
+  With the cause `exchange_withdrawn`, the host ended it because its pair
+  was removed (or declared again with other parties) or the other mob was
+  destroyed. For the cause `exchange_withdrawn` the item, its claim and its
+  attention are untouched.
+  With the cause `party_seat_ended`, the holder's seat ended and an operator
+  ended the order in the holder's mob (`workgraphOrdersSever` there). That
+  sever, of the order in the holder's mob, releases the item's claim there,
+  through the item's own lifecycle, and stops its attention. The offerer's
+  order in the other mob then reads `severed` with the same cause and
+  touches no item: the offering mob holds no item of that work.
+- `state` `declined` with the reason code `offer_expired` (the last
+  decision's `reason`, `code`, one of `WORK_ORDER_REASON_CODES`): the offer's
+  time ran out on the other side, or before the work reached it.
+- `state` `declined` with a note that says that the seat the work was
+  offered to, or the seat that offered it, has ended: an offer bound to a
+  seat that ended was taken back. The note is text for a person. No code
+  states it, so do not branch on it.
+
+A cause or a code an SDK does not list is kept as the gateway sent it.
+
+**Following the orders of a pair.** A caller that may view both mobs of a
+pair follows the orders between them, and the host's own connection, which
+these calls use, follows every pair. `workgraphOrdersPairs()` lists the
+pairs of the exchange in force that name the handle's mob and that the
+caller follows: each a `WorkOrderFollowedPair` with the pair's id (`pair`),
+the host's `label` for it, its two mobs (`offererMob`, `acceptorMob`) and
+the `side` the handle's mob is on (`offerer` or `acceptor`,
+`WORK_ORDER_PAIR_SIDES`). A caller that follows none reads an empty list,
+as on a host that declared no pair. An order is read where it was sent. At
+the handle of a pair's offering mob, `workgraphOrdersList({ exchange: pair })`
+with no other selection lists the orders that mob sent under the pair, and
+`workgraphOrdersGet(orderId, { exchange: pair })` reads one of them: each
+reduced to what the other side of the pair is told. A list that selects by
+anything else beside the pair is the caller's own list, and a pair the
+caller does not follow at that handle is answered exactly as a pair that
+does not exist. The handle of the accepting mob shows a follower nothing of
+what that mob received.
+
+```typescript
+for (const followed of await mob.workgraphOrdersPairs()) {
+  // The orders of a pair are read at the handle of its offering mob.
+  if (followed.side !== "offerer") continue;
+  const page = await mob.workgraphOrdersList({ exchange: followed.pair });
+  for (const order of page.orders) {
+    const waiting = page.notYetCarried.includes(order.id);
+  }
+}
+```
+
+**Whether an offer has reached the other side.** An offer a member makes
+under a pair is written in its own mob first, and the host then carries it
+to the other mob. Three reads say where it stands:
+
+- `WorkOrderRead.carried` (`carried`, `not_yet` or `not_known`,
+  `WORK_ORDER_CARRIED`) is on the read of the order's offerer, and of an
+  operator of the host reading one order by its id, while the order is
+  stored as `offered`. It is `null` on every other read, which means that
+  nothing was asked. `not_known` says that the host cannot tell now: it is
+  never `carried` in its place.
+- A follower's read says it without a cause: `WorkOrderRead.notYetCarried`
+  is true on `workgraphOrdersGet(orderId, { exchange: pair })` of an order
+  whose offer is not carried yet, and `WorkOrderPage.notYetCarried` holds
+  the ids of such orders among those
+  `workgraphOrdersList({ exchange: pair })` lists. The gateway says neither
+  where nothing waits, and `workgraphOrdersPending` never does: the flag is
+  then false and the list empty. False, or an id the list does not hold,
+  does not say that the offer is carried: the gateway names what the host's
+  last pass left not carried, and an order offered since that pass is not
+  named yet.
+- The cause is on the exchange's read and on the answer of an apply: a
+  pair's `notCarried` lists what the host's last pass left not carried,
+  each a `WorkOrderNotCarried` with the sending order's `orderId`, the
+  `direction` (`offer`, or `decision` for what the other side did and the
+  sending order does not read yet), the `cause`
+  (`offering_mob_not_loaded`, `accepting_mob_not_loaded`,
+  `accepting_mob_has_no_workgraph`, `refused` or `failed`) and, only with
+  the cause `refused`, Core's refusal code in `orderRefusal` (`null` for
+  every other cause). It is empty where every order of the pair is
+  carried, and also where the host's pass carries nothing under the pair:
+  a table this run has not declared carries nothing, and the offerer's
+  `carried` then reads `not_known`, not `not_yet`. Only a caller that came
+  with no access view reads it, and the
+  host's own connection is one; for any other caller it is empty whatever
+  waits.
+
+**The exchange declaration.** A member the host's exchange declaration names
+as an acceptor takes offers only once an apply made in this load of its mob
+has reached its seat; a member no declaration names needs none. `workgraphExchangesApply(tomlText)` applies a
+declaration and pins the seat each declared member has now (`outcome`
+`applied`, or `unchanged` for the declaration that was applied already,
+which pins again: apply it again after a member is seated or its mob is
+loaded again). `workgraphExchangesGet()` shows the applied rows, a
+withdrawn row included with its state and revision, and, for each member a
+row in force names as its acceptor, how it stands: `standing` is one of
+three (`WORK_ORDER_EXCHANGE_MEMBER_STANDINGS`), with a `reason` where it is
+not `pinned`. `pinned`: an apply made in this load of the member's mob
+reached the seat it has now. `not_pinned`: none did, and `reason` says which
+reading was made (`mob_not_loaded`, `no_live_seat`,
+`no_apply_in_this_load`, `private_member`). `not_known`, with the reason
+`seat_not_known` and no seat: the read says neither that the member is
+pinned nor that it is not, as an offer to it would be told to ask again.
+Either the member's mob could not answer for it at that read. Or the member
+is seated and the exchange does not know: an apply that names a new
+acceptor in its mob is being recorded, or an apply of this run is still
+owed (its write has no known outcome, or its pin could not be made). While
+one is owed, a seated member no apply pinned reads so, and so does every
+member listed among the offerers; an acceptor an earlier apply pinned still
+reads `pinned`, except where the record the gateway read back holds a table
+this run did not declare, and there it reads so too. The gateway makes
+that apply again by itself. Or an earlier apply pinned the member under a
+table that is no longer the one this run declared, and no apply is owed: it
+reads so until an operator applies a declaration (a member no apply pinned
+reads `no_apply_in_this_load` there). The seat is read
+first: a member whose mob is not loaded, that has no live seat or that is
+private to a person reads `not_pinned` with that reason whatever the
+exchange holds. In every case but the last a later read answers by itself;
+in the last only an operator's apply does. A member only a
+withdrawn row names is not listed: an offer to it is answered as an offer
+to a member no row declares. Every load of a mob begins with
+no declared member pinned, after a restart and after a reload alike, and
+also where the launch carried the declaration: such a member reads
+`no_apply_in_this_load` and an offer to it is refused `authority_not_live`
+until the declaration is applied in that load.
+`declaredInThisRun` (the wire's `declared_in_this_run`, a boolean on the
+read and on the answer of an apply) is whether this run declared the
+applied table: its launch's declaration stands as the applied one, or an
+operator's apply answered in this run. A pair listed with `state`
+`in_force` admits a use only where it is true. After a restart whose
+launch carried no declaration it is false: `launch` reads `absent`, `pairs`
+still lists the table an earlier run applied, and every use of a row is
+refused `authority_not_live` until `workgraphExchangesApply` is called in
+that run. Where the gateway answers no such member it is not said
+(`null`), which is neither true nor false. A value that is no boolean is
+refused, never read as false: the call rejects with `ContractMismatchError`.
+`offerers` lists, in the same
+row shape, the members that may offer under a row in force: every member
+such a row names, marked or not, and, for a row that admits every member of
+its mob (such a row names nobody), the members of that mob an apply marked
+in this load; a member of that mob with no mark is not listed. A member only
+a withdrawn row lets offer is not listed either: it offers nothing under
+that row. An apply
+marks them as it marks acceptors, and a load begins with no mark for them
+too. The exchange is the host's own,
+one for all its mobs, so every handle reads the same one; the gateway serves
+the apply on the host's connection only. A row's `state` is `in_force`,
+`withdrawn` or `not_served` (`WORK_ORDER_EXCHANGE_PAIR_STATES`). A row that
+reads `not_served` is a stored row whose other mob is another gateway's:
+the gateway serves no such row, and it admits no use. Every apply and every
+launch refuses a declaration that holds one, so only a store that a
+development build wrote can hold such a row.
+
+**Errors.** A refusal of Core's order service rejects with
+`WorkOrderRefusedError` (code `-32061`): `kind` is Core's refusal code and
+`details` holds the refusal's own fields. Every failure on the acceptor's
+side of a new offer is the one kind `authority_not_live`, whatever its cause
+(a name no member holds, a declared member no apply has reached); the reason
+is read with `workgraphExchangesGet`. `authority_not_known` is another answer and says nothing
+about either party: the host could not read, at that moment, what the call
+stands on. Nothing was written, and the same call with the same
+`operationKey` may be made again. A call made while the mob's roster is
+being changed (for example, a member is being placed or retired) can be
+answered so: an offer, for one, is admitted under the same key once the
+change is over. So can an offer or an accept where the host could not read
+a member's seat or how the member stands under the exchange declaration,
+and an offer to a member of a mob while an apply that names a new acceptor
+in that mob is being recorded. While an apply of this run is still owed
+(its write ended with no known outcome, or its pin could not be made), an
+offer to a declared member, or a member's own offer or act, can be
+answered so too: the gateway makes that apply again by itself, one
+attempt each pass, and no call of yours is owed. It stays owed until an
+attempt answers or is refused for what the declaration is, or until an
+operator's apply answers (which ends it) or
+ends with no known outcome (which takes its place); an operator's apply
+that wrote nothing (it was refused, or answered that nothing was recorded)
+leaves it owed. Under a table this run did not declare, with no apply
+owed, an offer to a member an earlier apply pinned is answered so for as
+long as that lasts: until an operator applies a declaration.
+An exchange call rejects with
+`WorkOrderExchangeError` (code `-32060`) with its `kind`:
+`WorkOrderExchangeApplyRefusedError` for `exchange_apply_refused` (`refusal`
+is `older_revision`, `other_content`, `too_many_withdrawn`, or
+`route_not_served` with `pair`: the declaration holds a row whose other mob
+is another gateway's, which the gateway does not serve, and `pair` is the id
+of the first such row; nothing
+changed), `WorkOrderExchangeOutcomeNotKnownError` for
+`exchange_outcome_not_known` (`pending` lists the rows that answer unknown
+until a declaration is applied again) and
+`WorkOrderExchangeSeatsNotKnownError` for `exchange_seats_not_known` (the
+apply could not read the seat of a member the declaration names, or of a
+member of a mob whose every member a row lets offer; `mob` and
+`member` say which, and `member` can be a name the declaration does not
+hold; `member` is `null` beside a `mob` where the gateway could not read
+that mob's set at that moment, and no member's seat was read; nothing
+changed and nobody was marked, and the same
+declaration can be applied again). Params the gateway cannot read stay
+JSON-RPC invalid params (`-32602`). Decide by `kind`; a message is for
+display only.
+
+**Values this SDK does not list.** The order's vocabularies are Core's and
+may gain values. `WORK_ORDER_KINDS`, `WORK_ORDER_STATES`,
+`WORK_ORDER_STANDINGS`, `WORK_ORDER_OUTCOMES`, `WORK_ORDER_REFUSAL_KINDS`,
+`WORK_ORDER_CARRIED`, the exchange's lists and the lists of what a pair has
+not carried (`WORK_ORDER_NOT_CARRIED_DIRECTIONS`,
+`WORK_ORDER_NOT_CARRIED_CAUSES`) name what this SDK knows, and the typed fields are
+open unions (`| (string & {})`). A value it does not list reaches you as the
+gateway sent it, with the matching `known*` field false: it is never a throw
+and never read as a known value. Members a result does not name are kept in
+its `extra`, and nested objects (parties, subject, terms, decisions) are the
+gateway's, under the wire's names.
 
 ## Mob announcements
 
@@ -1389,6 +2412,8 @@ The builder exposes no `roleMigrations(...)` setter and sends no `role_migration
 
 The builder forwards `consoleConfig(path)` as `runtime_options.console_config_path`, which lets the bundled console consume the same `console_config` contract projected by `/console/experience`. The console default is fail-closed: with neither `auth(...)` nor `consoleAuthRequired(false)` the gateway trusts no signing key and refuses every console request with 401 (it logs a startup warning naming this). `consoleAuthRequired(false)` is the explicit opt-out; use it only for a local or host-protected console. The Python twin is `.console_auth_required(False)`.
 
+In 0.9.22, `consoleLog({ retentionMs })` declares how long the console log keeps the frames retention removes (`runtime_options.console_log.retention_ms`, a whole number of milliseconds, at least 3600000): the gateway removes older frames and keeps send records, private replies, agent lifecycle records and app locators however old. Without the call nothing is sent and the log keeps every frame. See [Console log retention](/meta/reference/configuration#console-log-retention). The Python twin is `.console_log(retention_ms=N)`.
+
 `DurableAgentSpec` carries the two per-identity knobs the Rust type deserializes: `runtimeModeOverride` (`"autonomous_host"` or `"turn_driven"`; `null` defers to the profile's `runtime_mode`, whose meerkat default is `autonomous_host`) and `initialMessage` (the first turn a fresh `autonomous_host` member runs on: a string or `DispatchContentBlock[]`, Rust `ContentInput`; `null` leaves meerkat's fallback spawn prompt). Both are omitted from the roster payload when unset. `durableAgentSpecToDict` and `parseDurableAgentSpec` translate them (`runtime_mode_override`, `initial_message`). The Python twins are `runtime_mode_override` and `initial_message` on `DurableAgentSpec`.
 
 The gateway binds `127.0.0.1` on an ephemeral port by default. `httpListen("0.0.0.0:8080")`, `allowRemote()` and `httpPublicBaseUrl(url)` are the exposure knobs (`runtime_options.http_listen`, `allow_remote`, `http_public_base_url`): a non-loopback bind is refused at init unless `auth(...)` enforces console auth or `allowRemote()` acknowledges the exposure, and the advertised base is read back as `runtime.rustHttpPublicBaseUrl` while `runtime.rustHttpBaseUrl` stays the same-host form the SDK itself dials. See [Deployment](/meta/guides/deployment).
@@ -1396,6 +2421,8 @@ The gateway binds `127.0.0.1` on an ephemeral port by default. `httpListen("0.0.
 `meerkatConfig(path)` forwards a Meerkat host `config.toml` as `runtime_options.meerkat_config_path`, the only door for the `[self_hosted]` and `[realm]` tables Meerkat keeps out of `mob.toml` (a host-config `[models]` table reaches the factory too, but a profile's `model` must be catalogued, provider-annotated or defined under `mob.toml`'s own `[models.<id>]` to pass the init model check); a missing, malformed or non-validating file refuses init rather than building agents from the default config, and a top-level `[self_hosted]` or `[realm]` table inside `mob.toml` is refused at init with a message naming this option. The Python twin is `.meerkat_config(path)`. See [Self-hosted models and the Meerkat host config](/meta/reference/configuration#self-hosted-models-and-the-meerkat-host-config).
 
 `memberCommsTcp(address = "127.0.0.1:0")` gives the locally hosted mob members signed TCP comms endpoints (`runtime_options.member_comms_address`): each member binds a port on `address`. From 0.9.15 `MobHandle.peerInfo` reports it as `dialable_address`, and the rest of this note, on wiring members of two gateways and on what a wire survives, applies from 0.9.15. `MobHandle.wireCrossMob(localMemberId, remoteMemberId, remoteHandle)` wires a member of this mob and a member of another mob to each other, so the two agents can send each other ordinary peer messages. Every runtime starts its own gateway process, so two mob handles are normally two processes: call `memberCommsTcp()` on both builders. `peerInfo` answers `member_id`, `mob_id`, `comms_name`, `peer_id`, `address` (the in-process address), `pubkey_b64` (the member's own transport key) and, only for a member with a socket endpoint, `dialable_address`. When both answers carry `dialable_address`, each side is wired to the other by that address and the member's key (never the gateway key of `peerPubkey()`); otherwise each side is wired by the in-process address with no key, which works when one process hosts both mobs, and a member that process does not have is refused in plain words with nothing wired. A refused second side undoes the first, unless that side was wired before the call. Calling the helper again for a pair that is already wired with the same endpoints changes nothing. A wire is never replaced: when a side is already wired to that peer with another endpoint (another address, or another key after a respawn), its `wireLocal` is refused in plain words and nothing changes; call `unwireLocal` on both sides, each with the other member's current `peerInfo`, then wire again. A member of a stopped mob still accepts a message through a wire and is handed it when its mob resumes. The Python twins are `.member_comms_tcp(address)` and `wire_cross_mob(...)`.
+
+For a member with a socket endpoint, `peerInfo` also answers its mob's wake contact, as four text values that are present together or not at all: `wake_contact_name`, `wake_contact_peer_id`, `wake_contact_address` and `wake_contact_pubkey_b64` (the mob's own identity at a socket address, served while the gateway runs). `wireCrossMob` passes each side the other side's contact when the answer gives it whole (`wireLocal(..., { remotePubkeyB64, remoteWakeContact: { name, peerId, address, pubkeyB64 } })`); a gateway that answers none gets none passed on, and the wire is the wire it was. With the contact, a peer message to a member that is not built (released to rest by its gateway, so nothing listens at its address) no longer fails as unreachable: the send asks the contact once, the receiving mob builds the member for a sender that member is wired to, and the message is handed to it once. The contact gets no trust: a message it signs gains no admission. It rides the same trust as the endpoint: whoever may call `wireLocal` for a member names both. The sending gateway records the link with its contact in its own metadata store, so the contact is there again after that gateway restarts, with no second wire; `unwireLocal` removes the record. After a restart of the receiving gateway its contact is at a new address, unless its mob definition fixes the mob's own listener (`[backend.external.supervisor_bridge] bind_address`, with `[backend.external] address_base`): with a fixed address a wake across gateways survives the restart; otherwise call `wireCrossMob` again, which for a pair already wired with the same endpoints changes nothing but the contact. The cross-mob control channel does not carry the contact.
 
 Between two gateways, a wire survives a gateway restart on persistent state only when each wired member's `dialable_address` is the same after the restart. With `memberCommsTcp()`'s default address (port `0`, a port the system picks at each start) it is not: the restarted member binds another port, is restored `broken`, and its wires are dead. Give a mob with persistent state a fixed address (`memberCommsTcp("host:port")`). To wire a member again after its address changed: `respawnMember` the broken member (it comes back active with its new address, and on a fresh conversation: a respawn starts the member on a new session); `unwireLocal` on the other gateway, with the respawned member's current `peerInfo`; `unwireLocal` on the restarted gateway, with the other member's current `peerInfo`; then `wireCrossMob` again. With member socket endpoints, run one member per gateway today.
 

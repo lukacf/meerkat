@@ -102,6 +102,32 @@ fn continuity_keys<'a>(
         .collect()
 }
 
+/// System rows of the projected request a response answered. A position is
+/// part of the evidence: moving an instruction across a conversation row
+/// changes what the provider saw even when its text and timestamp match.
+fn system_history_digest(messages: &[Message]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"openai-system-history-v2\0");
+    for (index, message) in messages.iter().enumerate() {
+        let Message::System(row) = message else {
+            continue;
+        };
+        let bytes = row.content.as_bytes();
+        hash.update((index as u64).to_be_bytes());
+        hash.update((bytes.len() as u64).to_be_bytes());
+        hash.update(bytes);
+    }
+    hash.finalize().into()
+}
+
+fn continuation_prefix_key(response_id: &str, prefix: &[u8; 32]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"openai-response-prefix-v1\0");
+    hash.update(prefix);
+    hash.update(response_id.as_bytes());
+    hash.finalize().into()
+}
+
 /// What this process knows about which service issued OpenAI-family
 /// continuity material (reasoning items, message items, response ids,
 /// hosted-tool items).
@@ -280,12 +306,41 @@ impl OpenAiContinuityLedger {
         issuer: &OpenAiContinuityIssuer,
         material: impl IntoIterator<Item = OpenAiContinuityMaterial<'a>>,
     ) {
-        let keys = continuity_keys(material);
-        if keys.is_empty() {
-            return;
+        self.record_keys(issuer, &continuity_keys(material));
+    }
+
+    /// Record one successful response and the System rows of the projected
+    /// request it answered. Material and history evidence expire together.
+    /// A caller importing material without its request should use `record_response`.
+    pub fn record_response_for_request<'a>(
+        &self,
+        issuer: &OpenAiContinuityIssuer,
+        messages: &[Message],
+        material: impl IntoIterator<Item = OpenAiContinuityMaterial<'a>>,
+    ) {
+        let prefix = system_history_digest(messages);
+        let mut keys = HashSet::new();
+        for item in material {
+            if let Some(key) = item.key() {
+                keys.insert(key);
+            }
+            if let OpenAiContinuityMaterial::Metadata(
+                ProviderMeta::OpenAi {
+                    response_id: Some(id),
+                    ..
+                }
+                | ProviderMeta::OpenAiAssistantMessage {
+                    response_id: Some(id),
+                    ..
+                }
+                | ProviderMeta::OpenAiResponse { response_id: id },
+            ) = item
+            {
+                keys.insert(continuation_prefix_key(id, &prefix));
+            }
         }
-        let generation = self.generation;
-        self.with_inner(|inner| inner.record(issuer, &keys, generation));
+        let keys: Vec<_> = keys.into_iter().collect();
+        self.record_keys(issuer, &keys);
     }
 
     /// Record the assistant step `step` as one response received from
@@ -309,7 +364,18 @@ impl OpenAiContinuityLedger {
         step: &[AssistantBlock],
     ) -> bool {
         let keys = continuity_keys(step.iter().flat_map(OpenAiContinuityMaterial::of_block));
-        !keys.is_empty() && self.with_inner(|inner| inner.received_all(issuer, &keys))
+        self.received_keys(issuer, &keys)
+    }
+
+    fn record_keys(&self, issuer: &OpenAiContinuityIssuer, keys: &[[u8; 32]]) {
+        if !keys.is_empty() {
+            let generation = self.generation;
+            self.with_inner(|inner| inner.record(issuer, keys, generation));
+        }
+    }
+
+    fn received_keys(&self, issuer: &OpenAiContinuityIssuer, keys: &[[u8; 32]]) -> bool {
+        !keys.is_empty() && self.with_inner(|inner| inner.received_all(issuer, keys))
     }
 }
 
@@ -358,6 +424,33 @@ impl OpenAiContinuityTarget {
     #[must_use]
     pub fn new(issuer: OpenAiContinuityIssuer, ledger: Arc<OpenAiContinuityLedger>) -> Self {
         Self { issuer, ledger }
+    }
+
+    /// Whether this receiver recorded the System history of the request
+    /// that produced `response_id`. `before_step` excludes the response's
+    /// assistant step and everything the next call will send as its suffix.
+    #[must_use]
+    pub fn received_response_with_prefix(
+        &self,
+        response_id: &str,
+        before_step: &[Message],
+    ) -> bool {
+        let key = continuation_prefix_key(response_id, &system_history_digest(before_step));
+        self.ledger.received_keys(&self.issuer, &[key])
+    }
+
+    /// Copy an existing response/history binding to a projection's private
+    /// ledger. Imported step material alone does not establish this binding.
+    pub fn retain_response_prefix_in(
+        &self,
+        snapshot: &OpenAiContinuityLedger,
+        response_id: &str,
+        before_step: &[Message],
+    ) {
+        let key = continuation_prefix_key(response_id, &system_history_digest(before_step));
+        if self.ledger.received_keys(&self.issuer, &[key]) {
+            snapshot.record_keys(&self.issuer, &[key]);
+        }
     }
 
     /// The service this target is.

@@ -4650,8 +4650,58 @@ CREATE TABLE runtime_tool_grant_audit (
         Ok((path, custody))
     }
 
+    /// Test-only hold at the store's open door: a test arms it for one
+    /// database path, and the next operation that opens that database
+    /// through [`open_runtime_connection`] says that it arrived and waits
+    /// there, on its blocking thread, until the test lets it go.
+    #[cfg(test)]
+    mod open_hold {
+        use std::path::{Path, PathBuf};
+        use std::sync::Mutex;
+        use std::sync::mpsc::{Receiver, Sender};
+        use std::time::Duration;
+
+        type Held = (PathBuf, Sender<()>, Receiver<()>);
+
+        static ARMED: Mutex<Vec<Held>> = Mutex::new(Vec::new());
+
+        /// How long a held open waits for its release before it goes on by
+        /// itself, so a failing test cannot park a blocking thread forever.
+        pub(super) const GUARD: Duration = Duration::from_secs(10);
+
+        /// Arm the hold for `path`: the first receiver answers when an
+        /// operation has reached the door, the sender lets it go on.
+        pub(super) fn arm(path: &Path) -> (Receiver<()>, Sender<()>) {
+            let (entered, has_entered) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            ARMED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((path.to_path_buf(), entered, released));
+            (has_entered, release)
+        }
+
+        pub(super) fn wait_if_armed(path: &Path) {
+            let held = {
+                let mut armed = ARMED
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                armed
+                    .iter()
+                    .position(|(armed_path, _, _)| armed_path == path)
+                    .map(|index| armed.remove(index))
+            };
+            if let Some((_, entered, released)) = held {
+                let _ = entered.send(());
+                let _ = released.recv_timeout(GUARD);
+            }
+        }
+    }
+
     #[track_caller]
     fn open_runtime_connection(path: &Path) -> Result<RuntimeConn, RuntimeStoreError> {
+        #[cfg(test)]
+        open_hold::wait_if_armed(path);
         let caller = std::panic::Location::caller();
         let guard =
             meerkat_sqlite::OperationGuard::for_database(path).map_err(map_shared_sqlite_error)?;
@@ -11662,6 +11712,14 @@ ORDER BY runtime_id";
                     }
                 }
                 PreparedRecoveryInputStateMutation::Delete { input_id, .. } => {
+                    let stored: StoredInputState =
+                        serde_json::from_slice(&current).map_err(|error| {
+                            RuntimeStoreError::ReadFailed(format!(
+                                "recovery delete of input {input_id} cannot read the row it \
+                                 names: {error}"
+                            ))
+                        })?;
+                    crate::store::refuse_recovery_delete_of_a_kept_input_row(runtime_id, &stored)?;
                     changed.push(SqliteRecoveryInputMutation::Delete {
                         input_id: input_id.clone(),
                     });
@@ -15739,10 +15797,14 @@ ORDER BY runtime_id";
                         descent,
                     )?
                 } else {
+                    // The boundary was verified above, in this transaction:
+                    // the physical head's check takes that result instead
+                    // of verifying the boundary a second time.
                     let physical =
-                        meerkat_store::sqlite_store::verify_physical_head_retains_boundary_prefix_for_runtime_in_txn(
+                        meerkat_store::sqlite_store::verify_physical_head_retains_verified_boundary_prefix_for_runtime_in_txn(
                             &tx,
                             boundary_head,
+                            &committed,
                             &physical_head,
                         )
                         .map_err(|error| {
@@ -20325,6 +20387,238 @@ ORDER BY runtime_id";
 
         fn line(code: &[u8], at: usize) -> usize {
             code[..at].split(|&byte| byte == b'\n').count()
+        }
+
+        fn is_ident(byte: u8) -> bool {
+            byte.is_ascii_alphanumeric() || byte == b'_'
+        }
+
+        fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+            haystack
+                .windows(needle.len())
+                .position(|window| window == needle)
+        }
+
+        fn trim_end(bytes: &[u8]) -> &[u8] {
+            let end = bytes
+                .iter()
+                .rposition(|byte| !byte.is_ascii_whitespace())
+                .map_or(0, |last| last + 1);
+            &bytes[..end]
+        }
+
+        /// The first `terminator` at bracket depth zero from `from`, or
+        /// where the enclosing bracket closes, or the end.
+        fn end_at_depth_zero(code: &[u8], from: usize, terminators: &[u8]) -> usize {
+            let mut depth = 0_usize;
+            for (offset, &byte) in code[from..].iter().enumerate() {
+                if depth == 0 && terminators.contains(&byte) {
+                    return from + offset;
+                }
+                match byte {
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => {
+                        if depth == 0 {
+                            return from + offset;
+                        }
+                        depth -= 1;
+                    }
+                    _ => {}
+                }
+            }
+            code.len()
+        }
+
+        /// The names of the functions of `code` that answer an open handle:
+        /// a connection, alone or with its operation guard.
+        fn handle_openers(code: &[u8]) -> Vec<String> {
+            let mut openers = Vec::new();
+            let mut at = 0;
+            while let Some(found) = find(&code[at..], b"fn ") {
+                let name_start = at + found + 3;
+                at = name_start;
+                let name_end = name_start
+                    + code[name_start..]
+                        .iter()
+                        .take_while(|&&byte| is_ident(byte))
+                        .count();
+                let signature = &code[name_end..end_at_depth_zero(code, name_end, b"{;")];
+                if find(signature, b"Result<RuntimeConn").is_some()
+                    || find(signature, b"Result<Connection").is_some()
+                {
+                    openers.push(String::from_utf8_lossy(&code[name_start..name_end]).into_owned());
+                }
+            }
+            openers
+        }
+
+        /// What in `code` could hand an open handle back from a closure given
+        /// to `spawn_blocking_holding_claim`, one line per finding. A handle
+        /// is a local of its closure: bound by a plain `let` whose value is
+        /// an opener's answer (or an `if` or a `match` over openers), and
+        /// used afterwards only through a borrow, a method call or `drop`.
+        /// Not seen by it: a function that answers a connection inside
+        /// another type is no opener here (an opener is known by the two
+        /// spellings of its answer type), and a method that takes the handle
+        /// by value reads as a method call.
+        fn answered_handles(code: &[u8]) -> Vec<String> {
+            let openers = handle_openers(code);
+            let mut findings = Vec::new();
+            for open in calls(code, "spawn_blocking_holding_claim") {
+                let span = open..closing(code, open);
+                let body = &code[span.clone()];
+                let mut handles: Vec<(&[u8], Range<usize>)> = Vec::new();
+                let mut at = 0;
+                while let Some(found) = find(&body[at..], b"let ") {
+                    let start = at + found;
+                    at = start + 4;
+                    if start > 0 && is_ident(body[start - 1]) {
+                        continue;
+                    }
+                    let mut name_start = at;
+                    if body[name_start..].starts_with(b"mut ") {
+                        name_start += 4;
+                    }
+                    let name_end = name_start
+                        + body[name_start..]
+                            .iter()
+                            .take_while(|&&byte| is_ident(byte))
+                            .count();
+                    let end = end_at_depth_zero(body, name_end, b";");
+                    let Some(equals) = find(&body[name_end..end], b"=") else {
+                        continue;
+                    };
+                    let plain = trim_end(&body[name_end..name_end + equals]);
+                    if name_end == name_start || !(plain.is_empty() || plain.starts_with(b":")) {
+                        continue;
+                    }
+                    let value_start = name_end + equals + 1;
+                    let value = &body[value_start..end];
+                    let leading = value
+                        .iter()
+                        .position(|byte| !byte.is_ascii_whitespace())
+                        .unwrap_or(value.len());
+                    let value = &value[leading..];
+                    let chooses = value.starts_with(b"if ") || value.starts_with(b"match ");
+                    let opens = openers.iter().any(|opener| {
+                        if chooses {
+                            calls(value, opener).next().is_some()
+                        } else {
+                            value.starts_with(opener.as_bytes())
+                                && value.get(opener.len()) == Some(&b'(')
+                        }
+                    });
+                    if opens {
+                        handles.push((&body[name_start..name_end], start..end));
+                    }
+                }
+                for opener in &openers {
+                    for call in calls(body, opener) {
+                        if !handles.iter().any(|(_, bound)| bound.contains(&call)) {
+                            findings.push(format!(
+                                "sqlite.rs:{}: the answer of {opener} is not bound to a local \
+                                 of its blocking closure by a plain let",
+                                line(code, span.start + call)
+                            ));
+                        }
+                    }
+                }
+                for (name, bound) in &handles {
+                    let mut at = bound.end;
+                    while let Some(found) = find(&body[at..], name) {
+                        let start = at + found;
+                        let end = start + name.len();
+                        at = end;
+                        if (start > 0 && (is_ident(body[start - 1]) || body[start - 1] == b'.'))
+                            || body.get(end).is_some_and(|&byte| is_ident(byte))
+                        {
+                            continue;
+                        }
+                        let before = trim_end(&body[..start]);
+                        if before.ends_with(b"let") || before.ends_with(b"let mut") {
+                            // Bound again: the uses from here are the new
+                            // binding's, which is judged by its own `let`.
+                            break;
+                        }
+                        let after = body[end..]
+                            .iter()
+                            .copied()
+                            .find(|byte| !byte.is_ascii_whitespace());
+                        let borrowed = before.ends_with(b"&") || before.ends_with(b"&mut");
+                        let dropped = before.ends_with(b"drop(") && after == Some(b')');
+                        if borrowed || dropped || after == Some(b'.') {
+                            continue;
+                        }
+                        findings.push(format!(
+                            "sqlite.rs:{}: the handle `{}` leaves its blocking closure's local \
+                             by value",
+                            line(code, span.start + start),
+                            String::from_utf8_lossy(name)
+                        ));
+                    }
+                }
+            }
+            findings
+        }
+
+        /// The store's blocking closures answer data, never an open handle.
+        /// The claim-holding runner counts a closure for its caller's store
+        /// work owner until the closure has returned; its answer is handed
+        /// back uncounted, and where the caller was aborted the runtime
+        /// drops that answer after the count has fallen. So a connection or
+        /// a guard must be a local of the closure that opened it and be
+        /// closed when the closure returns: an answered handle of an aborted
+        /// task would stay open past a count of zero.
+        #[test]
+        fn no_blocking_closure_hands_an_open_handle_back() {
+            let code = code_only(include_str!("sqlite.rs"));
+            assert!(
+                handle_openers(&code)
+                    .iter()
+                    .any(|opener| opener == "open_runtime_connection"),
+                "the store's openers are found"
+            );
+            assert!(
+                calls(&code, "spawn_blocking_holding_claim").count() > 50,
+                "the store's blocking closures are found"
+            );
+            let findings = answered_handles(&code);
+            assert!(findings.is_empty(), "{}", findings.join("\n"));
+
+            // The check itself: a borrowed handle passes; an answered one, one
+            // passed on by value and an opener's answer returned unbound are
+            // each found.
+            let opener = "fn open_runtime_connection(path: &Path) \
+                          -> Result<RuntimeConn, RuntimeStoreError> { open(path) }\n";
+            for (closure, found) in [
+                ("let conn = open_runtime_connection(&path)?; read(&conn)", 0),
+                (
+                    "let mut conn = open_runtime_connection(&path)?; \
+                     let tx = conn.transaction()?; write(&mut conn, &tx)",
+                    0,
+                ),
+                (
+                    "let conn = match kind { A => { open_runtime_connection(&path)? } }; \
+                     read(&conn)",
+                    0,
+                ),
+                ("let conn = open_runtime_connection(&path)?; Ok(conn)", 1),
+                (
+                    "let conn = open_runtime_connection(&path)?; keep(conn, 1)",
+                    1,
+                ),
+                ("open_runtime_connection(&path)", 1),
+            ] {
+                let source = format!(
+                    "{opener}fn operation() {{ \
+                     spawn_blocking_holding_claim(move || {{ {closure} }}) }}\n"
+                );
+                assert_eq!(
+                    answered_handles(&code_only(&source)).len(),
+                    found,
+                    "{closure}"
+                );
+            }
         }
 
         #[test]
@@ -32960,6 +33254,11 @@ ORDER BY runtime_id";
             // Hold SQLite's write reservation on a dedicated thread so the
             // finalizer is known to be inside its first, non-yielding poll when
             // cancellation arrives.
+            //
+            // Every wait below ends on a signal, under a hang guard only: how
+            // long a loaded host takes to open a connection or to finish a
+            // commit is not what this row asserts.
+            const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
             let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel(1);
             let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
             let blocker_path = store.path.clone();
@@ -32971,24 +33270,24 @@ ORDER BY runtime_id";
                 drop(blocker_tx);
             });
             locked_rx
-                .recv_timeout(std::time::Duration::from_secs(1))
+                .recv_timeout(HANG_GUARD)
                 .expect("blocking writer should acquire SQLite reservation");
-            let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+            // The finalizer signals this right before it asks SQLite for the
+            // write reservation the blocker holds: from then on it is inside
+            // the poll that keeps the finalization.
+            let lock_wait = std::sync::Arc::clone(&store.unregister_finalization_lock_wait);
             let mut finalizer = tokio::spawn({
                 let store = std::sync::Arc::clone(&store);
                 let runtime_id = runtime_id.clone();
-                let entered = std::sync::Arc::clone(&entered);
                 async move {
-                    entered.notify_one();
                     store
                         .commit_unregister_finalization(&runtime_id, finalization)
                         .await
                 }
             });
-            tokio::time::timeout(std::time::Duration::from_secs(1), entered.notified())
+            tokio::time::timeout(HANG_GUARD, lock_wait.notified())
                 .await
-                .expect("finalizer task should start");
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                .expect("finalizer should reach its wait for the SQLite write reservation");
 
             finalizer.abort();
             assert!(
@@ -33000,7 +33299,7 @@ ORDER BY runtime_id";
 
             release_tx.send(()).unwrap();
             blocker.join().unwrap();
-            let joined = tokio::time::timeout(std::time::Duration::from_secs(2), finalizer)
+            let joined = tokio::time::timeout(HANG_GUARD, finalizer)
                 .await
                 .expect("finalizer should finish after the competing writer releases");
             match joined {
@@ -34216,6 +34515,48 @@ ORDER BY runtime_id";
                 "delivery reads created store files:\n{}",
                 created.join("\n")
             );
+        }
+
+        /// A read of the store that a task was awaiting when it was aborted
+        /// is counted by the task's store work owner until its blocking
+        /// work has returned: the store hands its operations' work over
+        /// through the claim-holding runner, which counts it. The read is
+        /// held on its blocking thread at the store's open door.
+        #[tokio::test]
+        async fn a_read_of_an_aborted_task_is_counted_by_its_owner_until_it_returns() {
+            use meerkat_core::store_work::{StoreWorkOwner, with_store_work_owner};
+            let root = TempDir::new().unwrap();
+            let store = SqliteRuntimeStore::new(root.path().join("runtime.sqlite3")).unwrap();
+            let (has_entered, release) = open_hold::arm(store.path());
+            let owner = StoreWorkOwner::new();
+            let task = tokio::spawn(with_store_work_owner(owner.clone(), async move {
+                let runtime_id = LogicalRuntimeId::new("aborted-reader");
+                RuntimeStore::load_session_resume_observation(&store, &runtime_id)
+                    .await
+                    .map(|_| ())
+            }));
+            tokio::task::spawn_blocking(move || has_entered.recv_timeout(open_hold::GUARD))
+                .await
+                .expect("the wait for the read's start returns")
+                .expect("the read reached the store's open door");
+            assert_eq!(owner.in_flight(), 1, "counted while it runs");
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            assert_eq!(
+                (
+                    owner.in_flight(),
+                    tokio::time::timeout(Duration::from_millis(50), owner.settled())
+                        .await
+                        .is_ok()
+                ),
+                (1, false),
+                "still counted after its task was aborted"
+            );
+            release.send(()).expect("the read is still there");
+            tokio::time::timeout(open_hold::GUARD, owner.settled())
+                .await
+                .expect("the read returns once it is released");
+            assert_eq!(owner.in_flight(), 0);
         }
 
         /// A database removed under another holder's maintenance fence (an

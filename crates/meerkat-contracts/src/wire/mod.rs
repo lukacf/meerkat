@@ -10,6 +10,7 @@ mod connection;
 mod decision;
 mod error;
 mod event;
+mod guidance;
 mod help;
 mod host;
 mod image_generation;
@@ -18,6 +19,7 @@ mod live;
 mod mcp_live;
 mod mob;
 mod models;
+mod no_action;
 mod operator_instruction;
 mod params;
 mod portable_spec;
@@ -67,9 +69,11 @@ pub use compaction_request::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use config::ConfigWriteResult;
 pub use config::{
-    ConfigPatchParams, ConfigSetParams, WireConfigWriteRefusal, WireLiveChannelCloseFailure,
-    WireLiveChannelRefreshFailure, WireLiveCloseFailure, WireLiveConfigPropagationReport,
-    WireLiveHotSwapSkip, WireLiveHotSwapSkipReason, WireLiveRefreshFailure, WireLiveSwapFailure,
+    ConfigPatchParams, ConfigSetParams, WireConfigDeclarationRefusal, WireConfigWriteRefusal,
+    WireLiveChannelCloseFailure, WireLiveChannelRefreshFailure, WireLiveCloseFailure,
+    WireLiveConfigPropagationReport, WireLiveHotSwapSkip, WireLiveHotSwapSkipReason,
+    WireLiveRefreshFailure, WireLiveSwapFailure, check_config_member_names, check_config_patch,
+    read_config_patch_body, require_config_object,
 };
 pub use connection::{
     AuthLogoutParams, AuthStatusParams, BindingIdParams, ConnectorLoginCancelParams,
@@ -104,6 +108,11 @@ pub use decision::{
     WireDecisionTier, WirePresentationAudience, WirePresentationLink, WirePresentationRecord,
     WireUnreadableDecision,
 };
+pub use guidance::{
+    GuidanceStatusNotOnWire, SessionGuidanceStatusParams, SessionGuidanceStatusResult,
+    WireGuidanceReason, WireGuidanceRoad, WireGuidanceStatus, WireSessionGuidance,
+};
+pub use no_action::{SessionNoActionRecordParams, SessionNoActionRecordResult, WireNoActionRecord};
 pub use operator_instruction::{
     InstructionSetErrorData, MobInstructionStatusParams, MobInstructionStatusResult,
     MobInstructionWriteResult, MobRevokeInstructionParams, MobSetInstructionParams,
@@ -185,6 +194,8 @@ pub use mcp_live::{
     McpAddParams, McpLiveOpResponse, McpLiveOpStatus, McpLiveOperation, McpReloadParams,
     McpRemoveParams,
 };
+// The member inbox read (`mob/member_inbox`): its request, its result, and
+// the parts, rows and words the result is made of.
 pub use mob::{
     MOB_RUN_ACCOUNTING_UNPRICED_REASON, MobAdoptMemberIdentityDeclarationParams,
     MobAdoptMemberIdentityDeclarationResult, MobAppendSystemContextParams,
@@ -203,33 +214,35 @@ pub use mob::{
     MobForkMemberParams, MobForkMemberResult, MobFrameSpecInput, MobFrameStepInput,
     MobGrantScopesParams, MobGrantScopesResult, MobGrantsResult, MobHardCancelParams,
     MobHardCancelResult, MobHelperResult, MobHostStatus, MobHostsResult, MobIdParams,
-    MobIngressInteractionParams, MobIngressInteractionResult, MobLifecycleParams,
-    MobLifecycleResult, MobLimitsSpecInput, MobListMembersMatchingParams,
-    MobListMembersMatchingResult, MobListResult, MobMemberFilterWire, MobMemberHistoryParams,
-    MobMemberHistoryResult, MobMemberListEntryWire, MobMemberLiveChannelParams,
-    MobMemberLiveControlParams, MobMemberLiveOpenParams, MobMemberLiveStatusParams,
-    MobMemberParams, MobMemberSendParams, MobMemberSendResult, MobMemberSpecWire,
-    MobMemberStatusResult, MobMemberToolDeclarationParams, MobMemberToolDeclarationResult,
-    MobMembersResult, MobOrchestratorInput, MobPeerTarget, MobPolicyModeInput,
-    MobProfileBindingInput, MobProfileCreateParams, MobProfileDeleteParams, MobProfileDeleteResult,
-    MobProfileInput, MobProfileListResult, MobProfileLookupResult, MobProfileNameParams,
-    MobProfileUpdateParams, MobReconcileFailureWire, MobReconcileOptionsWire, MobReconcileParams,
-    MobReconcileReportWire, MobReconcileResult, MobRepeatUntilInput,
-    MobResolveIdentityConvergenceBlockParams, MobResolveIdentityConvergenceBlockResult,
-    MobRespawnParams, MobRespawnReceipt, MobRespawnResult, MobRestoreRetryResult, MobRetireResult,
+    MobIngressInteractionParams, MobIngressInteractionResult, MobKeepNotRecorded,
+    MobKeepNotRecordedReason, MobLifecycleParams, MobLifecycleResult, MobLimitsSpecInput,
+    MobListMembersMatchingParams, MobListMembersMatchingResult, MobListResult, MobMemberFilterWire,
+    MobMemberHistoryParams, MobMemberHistoryResult, MobMemberJobParams, MobMemberJobResult,
+    MobMemberListEntryWire, MobMemberLiveChannelParams, MobMemberLiveControlParams,
+    MobMemberLiveOpenParams, MobMemberLiveStatusParams, MobMemberParams, MobMemberSendParams,
+    MobMemberSendResult, MobMemberSpecWire, MobMemberStatusResult, MobMemberToolDeclarationParams,
+    MobMemberToolDeclarationResult, MobMembersResult, MobOrchestratorInput, MobPeerTarget,
+    MobPolicyModeInput, MobProfileBindingInput, MobProfileCreateParams, MobProfileDeleteParams,
+    MobProfileDeleteResult, MobProfileInput, MobProfileListResult, MobProfileLookupResult,
+    MobProfileNameParams, MobProfileUpdateParams, MobReconcileFailureWire, MobReconcileOptionsWire,
+    MobReconcileParams, MobReconcileReportWire, MobReconcileResult, MobReleaseMemberParams,
+    MobReleaseMemberRequest, MobReleaseMemberResult, MobReleaseOutcome, MobRepeatUntilInput,
+    MobReportingMember, MobResolveIdentityConvergenceBlockParams,
+    MobResolveIdentityConvergenceBlockResult, MobRespawnParams, MobRespawnReceipt,
+    MobRespawnResult, MobRestoreRetryResult, MobRetireMemberResult, MobRetireResult,
     MobRevokeHostParams, MobRevokeHostResult, MobRevokeScopesParams, MobRevokeScopesResult,
     MobRoleWiringRuleInput, MobRotateSupervisorResult, MobRouteInstallsResult, MobRunParams,
     MobRunResult, MobRunResultParams, MobSkillSourceInput, MobSnapshotResult, MobSpawnHelperParams,
     MobSpawnManyFailedResult, MobSpawnManyFailureCause, MobSpawnManyParams, MobSpawnManyResult,
     MobSpawnManyResultEntry, MobSpawnManyResultPayload, MobSpawnManyResultStatus,
     MobSpawnManySpawnedResult, MobSpawnParams, MobSpawnPolicyInput, MobSpawnReceiptWire,
-    MobSpawnResult, MobSpawnSpecParams, MobStatusResult, MobStepOutputFormatInput,
-    MobStreamCloseParams, MobStreamCloseResult, MobStreamCursor, MobStreamOpenParams,
-    MobStreamOpenResult, MobSubmitWorkParams, MobSubmitWorkResult, MobSupervisorSpecInput,
-    MobToolConfigInput, MobTopologyRuleInput, MobTopologySpecInput, MobTurnStartParams,
-    MobUnwireParams, MobUnwireResult, MobWaitMembersResult, MobWaitParams, MobWireMembersBatchEdge,
-    MobWireMembersBatchParams, MobWireMembersBatchResult, MobWireParams, MobWireResult,
-    MobWiringRulesInput, SupervisorRotationIncompleteDataWire,
+    MobSpawnResult, MobSpawnSpecParams, MobStandingResult, MobStatusResult,
+    MobStepOutputFormatInput, MobStreamCloseParams, MobStreamCloseResult, MobStreamCursor,
+    MobStreamOpenParams, MobStreamOpenResult, MobSubmitWorkParams, MobSubmitWorkResult,
+    MobSupervisorSpecInput, MobToolConfigInput, MobTopologyRuleInput, MobTopologySpecInput,
+    MobTurnStartParams, MobUnwireParams, MobUnwireResult, MobWaitMembersResult, MobWaitParams,
+    MobWireMembersBatchEdge, MobWireMembersBatchParams, MobWireMembersBatchResult, MobWireParams,
+    MobWireResult, MobWiringRulesInput, SupervisorRotationIncompleteDataWire,
     SupervisorRotationIncompleteDetailsWire, SupervisorRotationIncompleteKind,
     SupervisorRotationReportWire, SupervisorRotationRetryAuthority, SupervisorRotationRetryScope,
     WireAgentRuntimeId, WireAppendSystemContextStatus, WireCallbackToolSetDeclaration,
@@ -241,25 +254,34 @@ pub use mob::{
     WireIdentityConvergenceCondition, WireIdentityConvergenceMode,
     WireIdentityConvergenceResolutionOutcome, WireIdentityConvergenceStatus,
     WireIdentityProfileMemberDeclaration, WireIdentityReconcileDecision, WireIdentityWiringCustody,
-    WireMemberCustodyDeferral, WireMemberCustodyDeferralCause, WireMemberCustodyRestore,
-    WireMemberHealthClass, WireMemberHistoryPageBody, WireMemberInputAdmission,
-    WireMemberLaunchMode, WireMemberLifecycleCapabilities, WireMemberPreviewUnavailable,
-    WireMemberProgressEvent, WireMemberProgressSnapshot, WireMemberRef, WireMemberRefError,
-    WireMemberRegistrationHookCall, WireMemberReloadRefusal, WireMemberRunState,
-    WireMemberToolAccessConstraint, WireMemberToolAccessDeclaration, WireMemberToolCommitOutcome,
-    WireMemberToolDeclaration, WireMobBackendKind, WireMobDestroyIncompleteData,
-    WireMobDestroyMemberRefusal, WireMobDestroyReport, WireMobError, WireMobLifecycleAction,
-    WireMobLifecycleFailure, WireMobLifecycleStatus, WireMobMemberStatus, WireMobProfile,
-    WireMobQuarantineClass, WireMobReconcileStage, WireMobRespawnOutcome,
+    WireJobCancelCause, WireMemberCustodyDeferral, WireMemberCustodyDeferralCause,
+    WireMemberCustodyRestore, WireMemberHealthClass, WireMemberHistoryPageBody,
+    WireMemberInputAdmission, WireMemberLaunchMode, WireMemberLifecycleCapabilities,
+    WireMemberPreviewUnavailable, WireMemberProgressEvent, WireMemberProgressSnapshot,
+    WireMemberRef, WireMemberRefError, WireMemberRegistrationHookCall, WireMemberReloadRefusal,
+    WireMemberRunState, WireMemberToolAccessConstraint, WireMemberToolAccessDeclaration,
+    WireMemberToolCommitOutcome, WireMemberToolDeclaration, WireMobBackendKind,
+    WireMobDestroyIncompleteData, WireMobDestroyMemberRefusal, WireMobDestroyReport, WireMobError,
+    WireMobLifecycleAction, WireMobLifecycleFailure, WireMobLifecycleStatus, WireMobMemberStatus,
+    WireMobProfile, WireMobQuarantineClass, WireMobReconcileStage, WireMobRespawnOutcome,
     WireMobRestoreRetryOutcome, WireMobResumeOverrideField, WireMobRun, WireMobRunAccounting,
     WireMobRunMemberAccounting, WireMobRunResultEnvelope, WireMobRunStatus,
-    WireMobRunUsageAttribution, WireMobRuntimeMode, WireMobToolConfig, WireMobWireAction,
-    WirePeerConnectivity, WirePeerConnectivitySnapshot, WireProjectionProvenance,
-    WireQuarantinedMob, WireReachability, WireRenderClass, WireRenderMetadata, WireRenderSalience,
-    WireRouteInstallObligation, WireRuntimeBinding, WireScopeDeniedDetail, WireToolAccessPolicy,
-    WireToolFilter, WireTrustedPeerIdentity, WireTrustedPeerSpec, WireUnreachablePeer,
-    WireWorkExecutionLifecyclePhase, WireWorkGraphFlowExecutionBinding, WireWorkGraphFlowWorkRef,
-    WireWorkOrigin,
+    WireMobRunUsageAttribution, WireMobRuntimeMode, WireMobStanding, WireMobStandingComposed,
+    WireMobStandingCounts, WireMobStandingReason, WireMobToolConfig, WireMobUnknownCause,
+    WireMobWireAction, WirePeerConnectivity, WirePeerConnectivitySnapshot,
+    WireProjectionProvenance, WireQuarantinedMob, WireReachability, WireRenderClass,
+    WireRenderMetadata, WireRenderSalience, WireRouteInstallObligation, WireRuntimeBinding,
+    WireScopeDeniedDetail, WireToolAccessPolicy, WireToolFilter, WireTrustedPeerIdentity,
+    WireTrustedPeerSpec, WireUnreachablePeer, WireWorkExecutionLifecyclePhase,
+    WireWorkGraphFlowExecutionBinding, WireWorkGraphFlowWorkRef, WireWorkOrigin,
+};
+pub use mob::{
+    MobMemberInboxParams, MobMemberInboxResult, WireMemberInboxCompleteness,
+    WireMemberInboxCountPart, WireMemberInboxDeliveredOutcome, WireMemberInboxDeliveredPart,
+    WireMemberInboxDeliveredRow, WireMemberInboxInputOutcome, WireMemberInboxInputRow,
+    WireMemberInboxInputsPart, WireMemberInboxItemKind, WireMemberInboxQueuedPart,
+    WireMemberInboxQueuedRow, WireMemberInboxSender, WireMemberInboxSenderCounts,
+    WireMemberInboxUnreadCause,
 };
 pub use models::{
     CatalogModelEntry, ModelsCatalogResponse, ProviderCatalog, WireModelBetaHeader,
@@ -306,8 +328,10 @@ pub use runtime::{
     WireRuntimeState,
 };
 pub use schedule::{
-    ListSchedulesParams, Occurrence, Schedule, ScheduleIdParams, ScheduleListResult,
-    ScheduleOccurrencesParams, ScheduleOccurrencesResult, UpdateScheduleParams,
+    ListSchedulesParams, Occurrence, OccurrenceAnswer, OverdueAnswer, Schedule, ScheduleAnswer,
+    ScheduleCreateParams, ScheduleEndReasonAnswer, ScheduleEndedAnswer, ScheduleIdParams,
+    ScheduleListAnswer, ScheduleListResult, ScheduleOccurrencesAnswer, ScheduleOccurrencesParams,
+    ScheduleOccurrencesResult, ScheduleUpdateBody, ScheduleUpdateParams, UpdateScheduleParams,
 };
 pub use session::{
     ActivateInstructionParams, ForkSessionAtParams, ForkSessionReplaceParams, InterruptResult,
@@ -374,4 +398,8 @@ pub use tool_grant::{
     WireUnreadableToolGrantAuditRow,
 };
 pub use usage::{WireTurnUsage, WireUsage};
-pub use workgraph::{WorkEventsResult, WorkItemsResult};
+pub use workgraph::{
+    WireWorkOrderRefusal, WireWorkRegisterRefusal, WorkEventsResult, WorkItemsResult,
+    WorkOrderErrorData, WorkOrderIdParams, WorkOrderRefusalNotOnWire, WorkOrdersResult,
+    WorkRegisterErrorData, WorkRegisterReadParams, WorkRegisterRefusalNotOnWire,
+};

@@ -70,6 +70,10 @@ pub struct ResolverEnvironment {
     /// two fields above, so the struct keeps every field public on wasm32.
     #[cfg(not(target_arch = "wasm32"))]
     admits_pending_account_limits: bool,
+    /// See [`Self::with_auth_failure_detail_slot`]. Native only, like the
+    /// fields above.
+    #[cfg(not(target_arch = "wasm32"))]
+    auth_failure_detail_slot: Option<meerkat_core::AuthFailureDetailSlot>,
 }
 
 impl ResolverEnvironment {
@@ -88,6 +92,8 @@ impl ResolverEnvironment {
             host_launch_guard: None,
             #[cfg(not(target_arch = "wasm32"))]
             admits_pending_account_limits: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            auth_failure_detail_slot: None,
         }
     }
 
@@ -106,6 +112,8 @@ impl ResolverEnvironment {
             host_launch_guard: None,
             #[cfg(not(target_arch = "wasm32"))]
             admits_pending_account_limits: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            auth_failure_detail_slot: None,
         }
     }
 
@@ -222,6 +230,46 @@ impl ResolverEnvironment {
 impl Default for ResolverEnvironment {
     fn default() -> Self {
         Self::testing()
+    }
+}
+
+impl ResolverEnvironment {
+    /// Hand this resolution a slot for what its failure adds to the kind
+    /// ([`meerkat_core::AuthFailureDetail`]). The error a resolution fails
+    /// with is a released, closed type and carries no such detail; a
+    /// provider runtime that holds one states it here
+    /// ([`Self::state_auth_failure_detail`]) and the caller takes it from
+    /// its own clone of the slot once the resolution has failed.
+    ///
+    /// On wasm32 it changes nothing: the environment is returned as it is
+    /// and nothing is ever stated. No provider that states a detail is built
+    /// for wasm32.
+    #[must_use]
+    pub fn with_auth_failure_detail_slot(self, slot: meerkat_core::AuthFailureDetailSlot) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut env = self;
+            env.auth_failure_detail_slot = Some(slot);
+            env
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = slot;
+            self
+        }
+    }
+
+    /// State what the failure this resolution is about to return adds to its
+    /// kind. Without a slot nobody asked, and nothing is kept.
+    pub fn state_auth_failure_detail(&self, detail: meerkat_core::AuthFailureDetail) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(slot) = &self.auth_failure_detail_slot {
+            slot.state(detail);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = detail;
+        }
     }
 }
 

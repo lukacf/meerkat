@@ -79,6 +79,9 @@ pub use model_routing::RuntimeModelRoutingHandle;
 pub use oauth_flow::RuntimeOAuthFlowHandle;
 pub use peer_comms::RuntimePeerCommsHandle;
 pub use peer_interaction::RuntimePeerInteractionHandle;
+#[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]
+#[doc(hidden)]
+pub use peer_interaction::end_answer_claim_hold;
 pub use session_admission::RuntimeSessionAdmissionHandle;
 pub use session_claim::RuntimeSessionClaimRegistry;
 pub use session_context::RuntimeSessionContextHandle;
@@ -97,6 +100,9 @@ pub use turn_state::RuntimeTurnStateHandle;
 /// private initial DSL state only.
 pub struct HandleDslAuthority {
     inner: Arc<Mutex<mm_dsl::MeerkatMachineAuthority>>,
+    /// The quiescence counter that belongs to `inner`: the session entry's
+    /// for a session-owned handle, a private one otherwise.
+    quiescence: crate::session_quiescence::SessionQuiescenceCounter,
     teardown_gate: Arc<HandleTeardownGate>,
     durability_health: Option<crate::meerkat_machine::DurabilityHealthHandle>,
 }
@@ -145,9 +151,18 @@ impl HandleTeardownGate {
 impl HandleDslAuthority {
     /// Wrap an existing shared DSL authority. The returned handle and the
     /// caller's `Arc` both point at the same underlying authority instance.
+    ///
+    /// The handle counts its writes into a quiescence counter of its own,
+    /// made here, and not into any session entry's: a session's quiescence
+    /// read does not see a write made through this handle. A handle over a
+    /// session entry's authority is built with the entry's counter instead
+    /// (`from_shared_with_runtime_gates`), which the runtime does where it
+    /// hands out a session's bindings.
     pub fn from_shared(inner: Arc<Mutex<mm_dsl::MeerkatMachineAuthority>>) -> Self {
         Self {
             inner,
+            // No session entry hands this authority out: it counts for itself.
+            quiescence: crate::session_quiescence::SessionQuiescenceCounter::new(),
             teardown_gate: HandleTeardownGate::open(),
             durability_health: None,
         }
@@ -161,6 +176,7 @@ impl HandleDslAuthority {
     ) -> Self {
         Self {
             inner,
+            quiescence: crate::session_quiescence::SessionQuiescenceCounter::new(),
             teardown_gate,
             durability_health: None,
         }
@@ -169,14 +185,17 @@ impl HandleDslAuthority {
     /// Wrap a session-owned authority with both of its mechanical fail-closed
     /// gates. Persistent runtime bindings carry the exact durability-health
     /// handle shared by their runtime entry and driver; storeless bindings
-    /// carry `None`.
+    /// carry `None`. `quiescence` is the session entry's counter, created
+    /// with `inner`.
     pub(crate) fn from_shared_with_runtime_gates(
         inner: Arc<Mutex<mm_dsl::MeerkatMachineAuthority>>,
+        quiescence: crate::session_quiescence::SessionQuiescenceCounter,
         teardown_gate: Arc<HandleTeardownGate>,
         durability_health: Option<crate::meerkat_machine::DurabilityHealthHandle>,
     ) -> Self {
         Self {
             inner,
+            quiescence,
             teardown_gate,
             durability_health,
         }
@@ -192,6 +211,7 @@ impl HandleDslAuthority {
     pub fn ephemeral() -> Self {
         Self {
             inner: Arc::new(Mutex::new(mm_dsl::MeerkatMachineAuthority::new())),
+            quiescence: crate::session_quiescence::SessionQuiescenceCounter::new(),
             teardown_gate: HandleTeardownGate::open(),
             durability_health: None,
         }
@@ -204,6 +224,34 @@ impl HandleDslAuthority {
             }),
             None => Ok(()),
         }
+    }
+
+    /// The durability gate for `input`. Every input needs a session whose
+    /// durable state and live shell are one verified image, with one
+    /// exception: the claim of an answer the machine holds as owed for a
+    /// peer input (`PeerEndAnswerClaimed`). A session that degraded only
+    /// after the durable commit of an end still applies it: every owed
+    /// entry it holds comes from an end the store holds, and the claim
+    /// removes one such entry, with what the machine keeps for it (its
+    /// outcome and, for a request, its lane), and adds nothing. In every
+    /// other degraded state the claim is refused like any input.
+    fn ensure_durability_ready_for(
+        &self,
+        input: &mm_dsl::MeerkatMachineInput,
+        context: &'static str,
+    ) -> Result<(), DslTransitionError> {
+        let Some(health) = self.durability_health.as_ref() else {
+            return Ok(());
+        };
+        let judged = if matches!(
+            input,
+            mm_dsl::MeerkatMachineInput::PeerEndAnswerClaimed { .. }
+        ) {
+            health.require_ready_or_committed_end()
+        } else {
+            health.require_ready()
+        };
+        judged.map_err(|required| DslTransitionError::guard_rejected(context, required.to_string()))
     }
 
     /// Apply a DSL input under the shared authority's mutex.
@@ -265,16 +313,17 @@ impl HandleDslAuthority {
     ) -> Result<(mm_dsl::MeerkatMachineTransition, S), DslTransitionError> {
         MeerkatMachineFieldlessRuntimeInternalInput::reject_raw_dsl_input(&input)
             .map_err(|reason| DslTransitionError::no_matching(context, reason))?;
-        self.ensure_durability_ready(context)?;
+        self.ensure_durability_ready_for(&input, context)?;
         self.teardown_gate.ensure_open(context)?;
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.ensure_durability_ready(context)?;
+        self.ensure_durability_ready_for(&input, context)?;
         self.teardown_gate.ensure_open(context)?;
-        let transition = mm_dsl::MeerkatMachineMutator::apply(&mut *guard, input)
-            .map_err(|err| map_kernel_error(err, context))?;
+        let transition =
+            crate::session_quiescence::doors::counted_apply(&mut guard, &self.quiescence, input)
+                .map_err(|err| map_kernel_error(err, context))?;
         // A run-establishing input on a held member takes its no-op Held arm
         // (#1500). Through a handle that is a refusal: the caller must not
         // proceed as if a run started.
@@ -329,17 +378,18 @@ impl HandleDslAuthority {
     ) -> Result<S, DslTransitionError> {
         MeerkatMachineFieldlessRuntimeInternalInput::reject_raw_dsl_input(&input)
             .map_err(|reason| DslTransitionError::no_matching(context, reason))?;
-        self.ensure_durability_ready(context)?;
+        self.ensure_durability_ready_for(&input, context)?;
         self.teardown_gate.ensure_open(context)?;
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.ensure_durability_ready(context)?;
+        self.ensure_durability_ready_for(&input, context)?;
         self.teardown_gate.ensure_open(context)?;
-        let effects = mm_dsl::MeerkatMachineMutator::apply(&mut *guard, input)
-            .map(|transition| transition.into_effects())
-            .map_err(|err| map_kernel_error(err, context))?;
+        let effects =
+            crate::session_quiescence::doors::counted_apply(&mut guard, &self.quiescence, input)
+                .map(|transition| transition.into_effects())
+                .map_err(|err| map_kernel_error(err, context))?;
         Ok(sample(&effects))
     }
 
@@ -395,7 +445,7 @@ impl HandleDslAuthority {
                 "generated model-routing authority changed after sticky-fallback staging",
             ));
         }
-        mm_dsl::MeerkatMachineMutator::apply(&mut *guard, input)
+        crate::session_quiescence::doors::counted_apply(&mut guard, &self.quiescence, input)
             .map_err(|error| map_kernel_error(error, context))?;
         Ok(sample(guard.state()))
     }
@@ -423,8 +473,7 @@ impl HandleDslAuthority {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.ensure_durability_ready(context)?;
         self.teardown_gate.ensure_open(context)?;
-        guard
-            .apply_signal(signal)
+        crate::session_quiescence::doors::counted_apply_signal(&mut guard, &self.quiescence, signal)
             .map(|transition| transition.into_effects())
             .map_err(|err| map_kernel_error(err, context))
     }
@@ -444,9 +493,12 @@ impl HandleDslAuthority {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.ensure_durability_ready(context)?;
         self.teardown_gate.ensure_open(context)?;
-        guard
-            .apply_signal(signal)
-            .map_err(|err| map_kernel_error(err, context))?;
+        crate::session_quiescence::doors::counted_apply_signal(
+            &mut guard,
+            &self.quiescence,
+            signal,
+        )
+        .map_err(|err| map_kernel_error(err, context))?;
         Ok(sample(guard.state()))
     }
 

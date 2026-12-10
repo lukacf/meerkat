@@ -32,8 +32,8 @@ pub use core_executor::{
     CoreExecutorInterruptHandle, CoreExecutorPostStopCleanupHandle, CoreExecutorPreDequeueHandle,
     CoreExecutorPublicationHandle, CoreExecutorTeardownReason, CoreExecutorTranscriptNoticeHandle,
     CoreExecutorTurnFinalizationBoundaryHandle, CoreExecutorTurnFinalizationGuard,
-    CoreInteractionTerminalPublicationReceipt, CorePreDequeueOutcome, SettledRunCause,
-    SettledRunTerminal,
+    CoreInteractionTerminalPublicationReceipt, CorePreDequeueOutcome, RunFirstDispatch,
+    SettledRunCause, SettledRunTerminal,
 };
 pub use identifiers::{InputId, RunId, WaitRequestId};
 pub use run_event::RunEvent;

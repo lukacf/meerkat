@@ -53,6 +53,93 @@ fn test_definition() -> MobDefinition {
     MobDefinition::from_toml(&classic_mob_toml()).expect("parse test mob definition")
 }
 
+#[test]
+fn a_downstream_host_can_construct_the_steward_with_the_released_six_arguments() {
+    use meerkat_meta::memory::distiller::SessionStoreTranscriptSource;
+    use meerkat_meta::memory::steward::{
+        FactoryStewardHandle, StewardConfig, StewardEngine, StewardProfile,
+    };
+
+    let dir = tempfile::tempdir().expect("state dir");
+    let profile = StewardProfile::embedded_default();
+    let handle =
+        FactoryStewardHandle::new(dir.path(), meerkat::Config::default(), "fixture", &profile);
+    let store = SqliteAgentMemoryStore::open(dir.path()).expect("temporary memory store");
+    let transcripts = SessionStoreTranscriptSource::new(Arc::new(meerkat::MemoryStore::new()));
+    let steward = StewardEngine::new(
+        profile,
+        StewardConfig::default(),
+        Arc::new(handle),
+        Arc::new(store),
+        Arc::new(transcripts),
+        "fixture",
+    );
+    assert_eq!(steward.realm(), "fixture");
+}
+
+#[tokio::test]
+async fn a_legacy_provider_preserves_forget_retries_and_errors_without_reporting_a_revision()
+-> Result<(), meerkat_meta::AgentMemoryError> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use meerkat_meta::identity_first::AgentMemoryForgetResult;
+    use meerkat_meta::{AgentMemoryError, AgentMemoryRecallRequest, AgentMemoryRecord};
+
+    struct Legacy(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl AgentMemoryProvider for Legacy {
+        async fn recall(
+            &self,
+            _: AgentMemoryRecallRequest,
+        ) -> Result<Vec<AgentMemoryRecord>, AgentMemoryError> {
+            Ok(Vec::new())
+        }
+
+        async fn forget_record_authored(
+            &self,
+            scope: &MemoryScope,
+            id: &str,
+            author: MemoryAuthor,
+        ) -> Result<AgentMemoryForgetResult, AgentMemoryError> {
+            assert_eq!(scope.realm(), "fixture");
+            assert_eq!(id, "requested-revision");
+            assert_eq!(author, MemoryAuthor::Application);
+            match self.0.fetch_add(1, Ordering::SeqCst) {
+                call @ 0..=1 => Ok(AgentMemoryForgetResult {
+                    memory_id: "stable-record".into(),
+                    deleted: call == 0,
+                }),
+                _ => Err(AgentMemoryError::Io("fixture write failed".into())),
+            }
+        }
+    }
+
+    let store = Legacy(AtomicUsize::new(0));
+    let provider: &dyn AgentMemoryProvider = &store;
+    let scope = MemoryScope::Realm {
+        realm: "fixture".into(),
+    };
+    let forget = || {
+        provider.forget_record_with_revision_authored(
+            &scope,
+            "requested-revision",
+            MemoryAuthor::Application,
+        )
+    };
+    for deleted in [true, false] {
+        let (reply, retired) = forget().await?;
+        assert_eq!(reply.memory_id, "stable-record");
+        assert_eq!(reply.deleted, deleted);
+        assert_eq!(retired, None);
+    }
+    assert!(
+        matches!(forget().await, Err(AgentMemoryError::Io(message)) if message == "fixture write failed")
+    );
+    assert_eq!(store.0.load(Ordering::SeqCst), 3);
+    Ok(())
+}
+
 // A commander-like profile that ALSO enables meerkat's built-in tool
 // categories (builtins/mob/mob_tasks) — the incident-pack commander shape.
 // Guards that the recorder `memory` external tool still registers when those
@@ -174,7 +261,7 @@ async fn seed_identity_record(
     identity: &str,
     title: &str,
     body: &str,
-) {
+) -> String {
     store
         .remember_authored(
             &MemoryScope::Identity {
@@ -193,7 +280,242 @@ async fn seed_identity_record(
             MemoryAuthor::Operator { principal: None },
         )
         .await
-        .expect("seed memory record");
+        .expect("seed memory record")
+        .memory_id
+}
+
+#[tokio::test]
+async fn an_operator_purges_the_retired_revision_after_reopening_the_store()
+-> Result<(), Box<dyn std::error::Error>> {
+    use meerkat_meta::identity_first::agent_memory::AgentMemoryPurgeError;
+    use meerkat_meta::memory::capabilities::MemoryPanelStore;
+    use meerkat_meta::memory::records::MemoryRecordEdit;
+
+    let dir = tempfile::tempdir()?;
+    let scope = |name: &str| MemoryScope::Identity {
+        realm: "default".into(),
+        identity: name.into(),
+    };
+    let owner = scope("author");
+    let sibling = scope("sibling");
+    let operator = || MemoryAuthor::Operator { principal: None };
+    let store = SqliteAgentMemoryStore::open(dir.path())?;
+    let stable = seed_identity_record(&store, "author", "draft", "first body").await;
+    let other = seed_identity_record(&store, "sibling", "control", "keep this").await;
+    store
+        .edit_authored(
+            &owner,
+            &stable,
+            MemoryRecordEdit {
+                body: Some("revised body".into()),
+                tags: Some(vec!["edited".into()]),
+                ..Default::default()
+            },
+            operator(),
+        )
+        .await?;
+    let edited = store
+        .read_whole(&owner, &stable)
+        .await?
+        .expect("active record");
+    assert_eq!(edited.record_id, stable);
+    let revision = edited.record.id;
+    assert_ne!(revision, stable);
+    assert!(matches!(
+        store.purge_authored(&owner, &revision, operator()).await,
+        Err(AgentMemoryPurgeError::NotTombstoned {
+            status: "active",
+            ..
+        })
+    ));
+
+    let (forgotten, retired) = store
+        .forget_record_with_revision_authored(&owner, &stable, operator())
+        .await?;
+    assert!(forgotten.deleted);
+    assert_eq!(forgotten.memory_id, stable);
+    assert_eq!(retired.as_deref(), Some(revision.as_str()));
+    assert!(store.read_whole(&owner, &stable).await?.is_none());
+    drop(store);
+
+    let store = SqliteAgentMemoryStore::open(dir.path())?;
+    let retired = retired.expect("SQLite identifies the revision it retired");
+    assert!(
+        !store
+            .purge_authored(&sibling, &retired, operator())
+            .await?
+            .purged
+    );
+    let before = store
+        .record_by_id("default", &retired)
+        .await?
+        .expect("retired row");
+    assert_eq!(before.body, "revised body", "forget must not purge");
+    assert_eq!(before.tags, ["edited"]);
+    let receipt = store.purge_authored(&owner, &retired, operator()).await?;
+    assert!(receipt.purged);
+    assert_eq!(receipt.purged_ids, [retired.as_str(), stable.as_str()]);
+    for id in &receipt.purged_ids {
+        let row = store
+            .record_by_id("default", id)
+            .await?
+            .expect("purge keeps the row");
+        assert_eq!(row.scope, owner);
+        assert!(
+            row.title.is_empty()
+                && row.description.is_empty()
+                && row.body.is_empty()
+                && row.tags.is_empty()
+        );
+    }
+    assert!(
+        !store
+            .purge_authored(&owner, &retired, operator())
+            .await?
+            .purged
+    );
+    let unaffected = store
+        .read_whole(&sibling, &other)
+        .await?
+        .expect("sibling remains active");
+    assert_eq!(unaffected.record.body, "keep this");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_downstream_steward_applies_its_write_limit_to_real_memory_records() {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use meerkat_meta::memory::distiller::SessionStoreTranscriptSource;
+    use meerkat_meta::memory::steward::{
+        DreamOutcome, StewardClientHandle, StewardConfig, StewardEngine, StewardError,
+        StewardProfile, StewardWriteScopes,
+    };
+
+    struct Replies(Mutex<VecDeque<Value>>);
+    #[async_trait::async_trait]
+    impl StewardClientHandle for Replies {
+        async fn client(&self) -> Result<Arc<dyn LlmClient>, StewardError> {
+            let reply = self
+                .0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected steward call");
+            Ok(Arc::new(meerkat_client::TestClient::new(vec![
+                LlmEvent::TextDelta {
+                    delta: reply.to_string(),
+                    meta: None,
+                },
+                LlmEvent::Done {
+                    outcome: LlmDoneOutcome::success(StopReason::EndTurn),
+                },
+            ])))
+        }
+
+        fn invalidate(&self) {
+            panic!("the scripted client needs no credentials");
+        }
+    }
+
+    let mob = MemoryScope::Mob {
+        realm: "default".into(),
+        mob: "team".into(),
+    };
+    for (limit, team_allowed, cross_allowed) in [
+        (StewardWriteScopes::All, true, true),
+        (StewardWriteScopes::Identity, false, true),
+        (StewardWriteScopes::OwnIdentity, false, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SqliteAgentMemoryStore::open(dir.path()).unwrap());
+        let source =
+            seed_identity_record(&store, "identity:worker", "Source", "Initial observation").await;
+        let create = |scope: Value, title: &str, sources: &[&str]| {
+            json!({"op": "create", "kind": "fact", "title": title, "body": title,
+                "scope": scope, "derived_from": sources})
+        };
+        let replies = Arc::new(Replies(Mutex::new(VecDeque::from([
+            json!({"requests": []}),
+            json!({
+                "ops": [
+                    create(json!({"kind": "mob", "key": "team"}), "Team note", &[]),
+                    create(json!({"kind": "identity", "key": "identity:worker"}), "Worker note", &[&source]),
+                    create(json!({"kind": "identity", "key": "identity:colleague"}), "Colleague note", &[&source])
+                ],
+                "proposal_verdicts": [], "quarantine_verdicts": [], "open_loop_escalations": [],
+                "contradictions": [], "working_set": []
+            }),
+        ]))));
+        let steward = Arc::new(
+            StewardEngine::new(
+                StewardProfile::embedded_default(),
+                StewardConfig {
+                    enabled: true,
+                    min_signals: 1,
+                    ..Default::default()
+                },
+                replies.clone(),
+                store.clone(),
+                Arc::new(SessionStoreTranscriptSource::new(Arc::new(
+                    meerkat::MemoryStore::new(),
+                ))),
+                "default",
+            )
+            .with_write_scopes(limit),
+        );
+        steward.note_session_completed();
+        let outcome = steward.dream_now().await;
+        let DreamOutcome::Completed(run) = outcome else {
+            panic!("{limit:?}: {outcome:?}");
+        };
+        assert!(replies.0.lock().unwrap().is_empty());
+        assert_eq!(
+            run.ops_committed,
+            1 + usize::from(team_allowed) + usize::from(cross_allowed),
+            "{limit:?}: {:?}",
+            run.skips
+        );
+        let shared = store
+            .manifest(std::slice::from_ref(&mob), meerkat_meta::ManifestTier::Full)
+            .await
+            .unwrap();
+        assert!(
+            shared
+                .iter()
+                .map(|row| row.title.as_str())
+                .eq(team_allowed.then_some("Team note")),
+            "{limit:?}"
+        );
+        let mut personal = identity_titles(&store, "default", "identity:worker").await;
+        personal.sort();
+        assert_eq!(personal, ["Source", "Worker note"], "{limit:?}");
+        let colleague = identity_titles(&store, "default", "identity:colleague").await;
+        assert!(
+            colleague
+                .iter()
+                .map(String::as_str)
+                .eq(cross_allowed.then_some("Colleague note")),
+            "{limit:?}"
+        );
+        assert_eq!(
+            run.skips
+                .iter()
+                .any(|s| s.contains("create op targets mob scope") && s.contains("write_scopes")),
+            !team_allowed,
+            "{limit:?}: {:?}",
+            run.skips
+        );
+        assert_eq!(
+            run.skips
+                .iter()
+                .any(|s| s.contains("own_identity") && s.contains(&source)),
+            !cross_allowed,
+            "{limit:?}: {:?}",
+            run.skips
+        );
+    }
 }
 
 async fn build_classic_runtime(
@@ -750,9 +1072,15 @@ async fn build_err(builder: meerkat_meta::UnifiedRuntimeBuilder) -> String {
 async fn builder_full_memory_stack_installs_engines_and_panel() {
     let dir = tempfile::tempdir().expect("state dir");
     let engines = meerkat_meta::memory_wiring::MemoryEnginesConfig {
+        // A downstream host can still supply every released field in a literal.
         steward: meerkat_meta::memory::steward::StewardConfig {
             enabled: true,
-            ..Default::default()
+            cadence: "*/6h".to_string(),
+            model: None,
+            per_mob: false,
+            runs_per_day: 4,
+            min_signals: 1,
+            max_output_tokens: None,
         },
         distiller: meerkat_meta::memory::distiller::DistillerConfig {
             enabled: true,
@@ -763,6 +1091,7 @@ async fn builder_full_memory_stack_installs_engines_and_panel() {
         .definition(test_definition())
         .persistent_state(dir.path().join("state"))
         .persistent_agent_memory_stack(AgentMemoryConfig::default(), engines)
+        .steward_write_scopes(meerkat_meta::memory::StewardWriteScopes::Identity)
         .build()
         .await
         .expect("build full memory stack");
@@ -804,6 +1133,98 @@ async fn builder_full_memory_stack_installs_engines_and_panel() {
     )
     .await;
     assert!(err.contains("requires persistent_state"), "{err}");
+}
+
+/// A host gives each memory stage its deployment guidance through the
+/// public doors. The options are made with their setters, since their
+/// types take no literal outside the crate; they reach the engines of a
+/// stack assembled with `attach_memory_engines_with_options`, each stage
+/// its own; and the runtime builder takes them beside the write limit. A
+/// text over the bound is refused where the guidance is made, with the
+/// bound named.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_gives_the_memory_stages_their_guidance_through_the_public_doors() {
+    use meerkat_meta::memory::events::{MemoryEventSink, MemoryTimelineEvent};
+    use meerkat_meta::memory::{MAX_STAGE_GUIDANCE_BYTES, StageGuidanceError, StewardWriteScopes};
+    use meerkat_meta::memory_wiring::{
+        MemoryEnginesConfig, MemoryEnginesOptions, MemoryStackSeams,
+        attach_memory_engines_with_options,
+    };
+    use meerkat_meta::{DistillerOptions, StageGuidance, StewardOptions};
+
+    struct NoEvents;
+    impl MemoryEventSink for NoEvents {
+        fn emit(&self, _event: MemoryTimelineEvent) {}
+    }
+
+    assert_eq!(
+        StageGuidance::new(&"x".repeat(MAX_STAGE_GUIDANCE_BYTES + 1)),
+        Err(StageGuidanceError::TooLarge {
+            bytes: MAX_STAGE_GUIDANCE_BYTES + 1,
+            max_bytes: MAX_STAGE_GUIDANCE_BYTES,
+        })
+    );
+    let for_distiller =
+        StageGuidance::new("Delivery dates belong in the order system.").expect("guidance");
+    let for_steward =
+        StageGuidance::new("Keep supplier contacts; drop meeting notes.").expect("guidance");
+    let options = MemoryEnginesOptions::default()
+        .with_distiller(DistillerOptions::default().with_guidance(for_distiller.clone()))
+        .with_steward(StewardOptions::default().with_guidance(for_steward.clone()));
+    assert_eq!(options.distiller.guidance.as_ref(), Some(&for_distiller));
+    assert_eq!(options.steward.guidance.as_ref(), Some(&for_steward));
+
+    let dir = tempfile::tempdir().expect("state dir");
+    let engines = MemoryEnginesConfig {
+        distiller: meerkat_meta::memory::distiller::DistillerConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        steward: meerkat_meta::memory::steward::StewardConfig {
+            enabled: true,
+            ..Default::default()
+        },
+    };
+    let state = dir.path().join("stack");
+    let provider: Arc<dyn AgentMemoryProvider> =
+        Arc::new(SqliteAgentMemoryStore::open(state.join("agent-memory")).expect("memory store"));
+    let stack = attach_memory_engines_with_options(
+        provider,
+        &AgentMemoryConfig::default(),
+        &engines,
+        MemoryStackSeams {
+            persistent_state: Some(state),
+            transcript_store: Some(Arc::new(meerkat::MemoryStore::new())),
+            event_sink: Some(Arc::new(NoEvents)),
+            ..Default::default()
+        },
+        None,
+        StewardWriteScopes::All,
+        options.clone(),
+    )
+    .expect("the stack assembles");
+    assert_eq!(
+        stack
+            .distiller
+            .as_ref()
+            .and_then(|engine| engine.guidance()),
+        Some(&for_distiller)
+    );
+    assert_eq!(
+        stack.steward.as_ref().and_then(|engine| engine.guidance()),
+        Some(&for_steward)
+    );
+
+    let runtime = UnifiedRuntime::builder()
+        .definition(test_definition())
+        .persistent_state(dir.path().join("state"))
+        .persistent_agent_memory_stack(AgentMemoryConfig::default(), engines)
+        .steward_write_scopes(StewardWriteScopes::Identity)
+        .memory_engines_options(options)
+        .build()
+        .await
+        .expect("build with the engines' options");
+    runtime.shutdown().await;
 }
 
 /// Every file named `name` under `root`.

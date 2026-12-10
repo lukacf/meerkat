@@ -28,14 +28,15 @@ Rust-embedder-only APIs. MCP servers and the deferred tool catalog are in
 
 | Family | Tools | Enabled by |
 |---|---|---|
-| Builtins | `task_list`, `task_create`, `task_get`, `task_update`, `datetime`, `apply_patch`, `view_image`, `blob_save_file`, `blob_load_file`, `blob_inspect` (blob tools need a blob store) | CLI `--tools safe` and up; `enable_builtins`; `tools.builtins_enabled` |
+| Builtins | `task_list`, `task_create`, `task_get`, `task_update`, `datetime`, `no_action`, `apply_patch`, `view_image`, `blob_save_file`, `blob_load_file`, `blob_inspect` (blob tools need a blob store) | CLI `--tools safe` and up; `enable_builtins`; `tools.builtins_enabled` |
 | Shell | `shell`, `shell_jobs`, `shell_job_status`, `shell_job_cancel`, `monitor_start` (where the session has a durable job store; a mob profile keeps it off with `deny = ["monitor_start"]`) | CLI `--tools workspace` or `full`; `enable_shell`; `tools.shell_enabled` |
 | Image generation | `generate_image` | Visible when the runtime wires it (default CLI, RPC, REST) |
 | Web search | Provider-native search, or the `web_search` fallback | Native is on where the model supports it, unless `--no-web-search` or a restricting tool policy turns it off; fallback only with `enable_web_search: true` |
 | Memory | `memory_search` | `--tools full`; `enable_memory` |
+| Memory | `memory_handover` | every session that can be compacted, unless its host names the native tools the build keeps and does not name this one |
 | Schedule | `meerkat_schedule_*` | `tools.schedule_enabled` (default true); `enable_schedule` |
 | WorkGraph | `workgraph_*` | `--tools full`; `enable_workgraph`; `tools.workgraph_enabled` |
-| Comms | `send_message`, `reply_to_peer`, `send_request`, `send_response`, `peers` | The comms runtime (see the comms guide) |
+| Comms | `send_message`, `reply_to_peer`, `send_request`, `send_response`, `peers`, `send_status` (reads what became of a send this session made), and `acknowledge_arrival` where the host attached the session's acknowledgement authority (the runtime-backed surfaces do) | The comms runtime (see the comms guide) |
 | Mob | `delegate`, `conclude_objective`, `mob_*` | `--tools full`; `enable_mob`; `tools.mob_enabled` |
 | Skills | `browse_skills`, `load_skill`, `skill_list_resources`, `skill_read_resource`, `skill_invoke_function` | Off; only an explicit host tool policy enables them |
 | Model switch | `brain_swap {target_model}` | Only when the host can switch and more than one model is reachable |
@@ -57,9 +58,17 @@ and provider-native web search stays unless `--no-web-search`.
 
 Shell:
 
-- Arguments: `command`; `working_dir` (relative to the project root, must stay
-  inside it); `timeout_secs` (at least 1); `background` (offered only where
-  durable background jobs exist).
+- Arguments: `command`; `stdin` (text written to the command's standard input,
+  then closed: a script for `sh -s` or `python3 -`; at most 1 MiB; passed on
+  by sh, bash, zsh and Nushell, under Nushell also as `$in`; refused with any
+  other shell program; `monitor_start` refuses it);
+  `working_dir` (relative to the project root, must stay inside it);
+  `timeout_secs` (at least 1); `background` (offered only where durable
+  background jobs exist).
+- The file tools (`apply_patch`, `view_image`, `blob_save_file`,
+  `blob_load_file`) resolve paths against the same project root, so without
+  `working_dir` a relative path names the same file for them and for the
+  command.
 - A call without `timeout_secs` gets `[shell] timeout_secs` (default 30 s; 0
   keeps 30 s) since 0.9.1. In 0.9.0 `[shell] timeout_secs` was read but not
   applied, so every such call got 30 s.
@@ -70,7 +79,8 @@ Shell:
 - Output is one text block: a status line (`exit code N (Xs)` or the
   timeout), stdout, then `[stderr]` when non-empty. Stdout over the cap keeps
   head and tail around a marker with a `sed -n 'A,Bp'` range; stderr gets half
-  the cap. Commands read stdin from `/dev/null`. `shell_job_status` is also
+  the cap. Without `stdin` a command reads its standard input from
+  `/dev/null`; it never reads the host's. `shell_job_status` is also
   one compact text block (job state in the text). Since 0.8.43 neither has
   JSON fields such as `exit_code` or `stdout`.
 - `background: true` submits a durable realm job and returns a receipt; the
@@ -188,8 +198,11 @@ may run. A refused call is an ordinary `access_denied` tool error.
   tools; each name must be a composed tool, a built-in family tool, a mob tool,
   an MCP `tool_names` entry or a bundle tool, or the build fails with
   `DeclaredToolUnknown` (unknown names are left to the call-time gate while the
-  profile has an MCP server without `tool_names`). `deny` and `read_only` are
-  re-applied on every build, resume included; a spawn cannot widen them.
+  profile has an MCP server without `tool_names`, while the member's grant gate
+  names an MCP server the build does not configure or sets
+  `unconfigured_mcp_servers = true`, or while a bundle the profile opts into is
+  withheld). `deny` and `read_only` are re-applied on every build, resume
+  included; a spawn cannot widen them.
 - Profiles supplied by a model through agent mob tools cannot set
   `mcp_servers`, `rust_bundles` or host-path skills.
 
@@ -277,7 +290,36 @@ and confinement still applies to a call it opens.
 `workgraph_snapshot`, `workgraph_events`, `workgraph_claim`,
 `workgraph_release`, `workgraph_update`, `workgraph_block`, `workgraph_close`,
 `workgraph_link`, `workgraph_add_evidence`; `workgraph_policy_escalate` and
-`workgraph_attention_reassign` only with a runtime-bound attention authority.
+`workgraph_attention_reassign` only with a runtime-bound attention authority;
+`workgraph_wait` only while a schedule host serves the waits of the WorkGraph
+store behind the tools; `workgraph_wait_status` wherever that store keeps waits
+a host can serve, with or without a timer.
+
+- `workgraph_wait {id, until: "closed", deadline_at}` records that the caller
+  wants to be told when the item closes, or when `deadline_at` passes first. It
+  answers at once with a receipt and never blocks the turn. The waiter is the
+  caller (the calling session or mob member), never an argument. When the item
+  closes first the waiter is woken once; when the deadline passes first the
+  waiter is woken once and, if an owner holds the item then, that owner too.
+  Where no host serves the store's waits the tool is absent from the list.
+- `workgraph_wait_status` reads how the caller's own waits and their wakes
+  stand: for each wait its item, what it waits for, its deadline, whether it is
+  waiting, satisfied or timed out, and for each of its two wakes (the waiter's,
+  and after a timeout the item owner's) whether it is not owed, owed,
+  delivered, undeliverable or owner-not-found. With no arguments it lists the
+  waits that still wait and the waits that owe a wake, newest first; a wait
+  that ended and owes nothing is read by its `wait_id`. Arguments: `wait_id`,
+  `id` (the item), `owed_only`, `limit`. It reads only the calling session's
+  waits (a mob member's: its own), takes no waiter, and another caller's wait
+  reads exactly as a wait that does not exist. It opens nothing and fires
+  nothing.
+- `finish_by` is an optional item time beside the existing `due_at`. `due_at` is
+  "Available from": before it an item is not ready and takes no claim. `finish_by`
+  is "Finish by", the target time; nothing is held back when it passes. An update
+  keeps it when the field is absent or null, sets it with
+  `{"op":"set","value":<RFC3339>}` and clears it with `{"op":"clear"}`. A keyed
+  create's identity covers it: a changed value is refused without a write.
+  Setting or clearing it makes an older projection stale.
 
 - `workgraph_create` has no parent field. Link a child with
   `workgraph_link {kind: "parent", from_id: <child>, to_id: <parent>}` right

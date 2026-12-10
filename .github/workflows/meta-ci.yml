@@ -1,7 +1,8 @@
 name: Meta CI
 
 # Meta's CI in the monorepo, moved here from meta/.github/workflows/ci.yml for
-# the transition: it runs on every pull request, push and dispatch, exits
+# the transition: it runs on a release candidate's pull request and push (the
+# paths filter of its triggers) and on every dispatch, exits
 # early when no path in Meta's scope changed, and reports one aggregate job,
 # `Meta gate`. The root CI (ci.yml, scripts/ci-cargo-lanes.mjs) plans Meta's
 # Rust rows: rustfmt (the root's fmt check), Clippy on the pull request, and
@@ -23,7 +24,8 @@ name: Meta CI
 # Budget: the root CI's, with the root CI's own step. On a pull request the
 # lanes' execution path (each job's run time plus the jobs it waits for, the
 # classification included; runner queue excluded) may take 1080 s and the
-# push-to-terminal time without runner queue 1200 s; a push or a dispatch
+# push-to-terminal time without runner queue, and without the wait before
+# the attempt's first job was created, 1200 s; a push or a dispatch
 # only reports them. The gate runs ci.yml's "Enforce lane execution budget"
 # step, copied byte for byte (scripts/ci-release-projection-selftest.mjs and
 # meta/scripts/test_ci_workflow.py fail on any difference), with this
@@ -43,10 +45,11 @@ name: Meta CI
 #   test-typescript          - the TypeScript SDK suite
 #   test-python              - the Python SDK suite against a fresh
 #                              rpc_gateway
-#   rust-unit-build          - pull requests: Meta's lib test harness,
+#   rust-unit-build (x3)     - pull requests: Meta's lib test harness, a
+#                              part of the unit-test build per leg, each
 #                              compiled once into a nextest archive
-#   rust-unit (x4)           - pull requests: Meta's lib tests, a nextest
-#                              partition per leg, run from that archive
+#   rust-unit (x6)           - pull requests: Meta's lib tests, two nextest
+#                              partitions per part, run from its archive
 #   rust-examples            - every example built and linked (a pull
 #                              request also runs the bin tests and
 #                              meta-extension-state's suite)
@@ -56,20 +59,25 @@ name: Meta CI
 #   rust-features-check      - the no-default-features check
 #   rust-extension-state     - the extension-state feature's integration
 #                              targets
-#   rust-extension-state-lib - pull requests: that feature's lib tests
+#   rust-extension-state-lib - pull requests: that feature's lib tests, a
+#                              part of the unit-test build per leg (x3)
 #   rust-voice               - the openai-live feature's voice integration
 #                              cases (a pull request also runs the gateway
 #                              binaries' voice cases)
-#   rust-voice-lib           - pull requests: that feature's lib voice cases
-#   console-backends         - the five acceptance backends, built once for
-#                              the console and console-browser jobs
+#   rust-voice-lib           - pull requests: that feature's lib voice cases,
+#                              a part of the unit-test build per leg (x3)
+#   console-backends         - the five acceptance backends and the incident
+#                              pack's two binaries, built once for the
+#                              console, console-browser and
+#                              console-acceptance jobs
 #   console                  - console contracts and the API, voice, memory
 #                              and workgraph suites
 #   console-browser (x7)     - the browser scenarios, --shard=i/6, and the
 #                              native MCP Apps checks in a leg of their own
 #   console-fixtures         - the customization fixtures and the acceptance
 #                              fixture's own tests
-#   console-acceptance       - the stock incident topology acceptance
+#   console-acceptance       - the stock incident topology acceptance, on
+#                              the two binaries console-backends built
 #   console-perf             - composer typing in a real browser (no Rust)
 #   flow-editor-contracts    - the flow editor's source, projection and
 #                              visual contracts (no Rust)
@@ -81,16 +89,31 @@ name: Meta CI
 #   gate                     - "Meta gate", the aggregate and the budget
 
 on:
+  # Only a release candidate starts this workflow: the same paths filter as
+  # ci.yml's, on the push and on the pull request (the version stamp the
+  # release hook moves, and the one-line file a change edits to declare its
+  # head a candidate; see ci.yml's trigger comment). A pull request or a
+  # push that changes neither file starts no run and gets no `Meta gate`;
+  # a dispatch is not filtered. The classifier counts a change of
+  # ci/release-candidate as Meta's with every lane
+  # (meta/scripts/ci-changes.py), so a declared head's push runs
+  # meta-checks, which a Meta release requires of that commit.
   push:
     branches:
       - main
       - 'release/**'
+    paths:
+      - artifacts/schemas/version.json
+      - ci/release-candidate
   pull_request:
     types:
       - opened
       - synchronize
       - reopened
       - ready_for_review
+    paths:
+      - artifacts/schemas/version.json
+      - ci/release-candidate
   workflow_dispatch: {}
 
 # A newer push to a pull request cancels its older run. Every push and
@@ -294,8 +317,24 @@ jobs:
     name: test-python
     needs: changes
     if: needs.changes.outputs.python == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # A push and a dispatch can run this job on the runner the repository
+    # variable MEERKAT_CI_PUSH_RUNNER names (a JSON label or label list),
+    # with ci.yml's own expression: the jobs that compile meerkat-meta are
+    # the long ones of a run. Unset, and on every pull request, the job
+    # runs on the pinned hosted image. The same line stands on every job
+    # of this workflow that compiles Rust on a push or a dispatch
+    # (meta/scripts/test_ci_workflow.py names them).
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
+    # One gateway build took 57 minutes; the suite runs after it. On a push
+    # or a dispatch the SDK productization row follows, and its test target
+    # is a second build: a test target of meerkat-meta turns on its
+    # dev-dependencies' features, so Cargo compiles Core from meerkat-core
+    # up, Meta's library and its binaries again in that form (the
+    # rust-integration lane builds the same form: 54 to over 60 minutes
+    # with no objects in the cache). The row then has its own nextest
+    # bound of 30 minutes. Neither that second build nor the row has been
+    # timed in this job yet.
+    timeout-minutes: 180
     permissions:
       contents: read
       # The sccache bucket's workload identity, as in the root CI.
@@ -309,6 +348,13 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
+      # The runtime of the SDK productization row that ends this job, set up
+      # BEFORE the build, as rust-integration sets up its SDK step's
+      # runtimes: a setup action exports variables, and one that a build
+      # script tracks would otherwise differ between the job's Cargo calls.
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "20"
       - name: Setup Rust
         uses: ./.github/actions/setup-rust-ci
       - name: Setup sccache
@@ -328,6 +374,11 @@ jobs:
           save-if: false
           shared-key: ci-registry
           cache-targets: "false"
+      - name: Install nextest
+        if: github.event_name != 'pull_request'
+        uses: ./.github/actions/setup-cargo-tool-ci
+        with:
+          tool: nextest
       - run: python -m pip install 'sdk/python[dev]'
       # Gateway-backed structural tests materialize OpenAI profiles but never
       # issue provider requests. Meerkat resolves auth during construction, so
@@ -337,6 +388,66 @@ jobs:
       - run: make test-python CARGO=../scripts/repo-cargo
         env:
           OPENAI_API_KEY: meta-ci-bootstrap-only-not-a-secret
+      # The SDK productization row: one ignored test of the integration
+      # target sdk_productization. After TypeScript validate, it runs the
+      # named keyless SQLite memory and work-order cases and both SDKs'
+      # parity and productization scripts against the rpc_gateway the test
+      # build links (the Python SDK installed into a
+      # fresh venv), and asserts each script's summary: nothing failed and
+      # exactly the listed check names. No other lane runs it, since it is
+      # ignored, so it runs here when this job runs on a push or on a
+      # dispatch, not on a pull request. Ignored rows only, and selecting
+      # nothing is a failure.
+      # The step then reads its own output and fails unless it holds the
+      # row's PASS line once, the summary line of one test run and passed,
+      # the six named TypeScript gateway passes, and the four parity and
+      # productization summaries (with counts and names). The target
+      # holds this one test: a second test in it changes the summary line
+      # and fails the step until the step names it. The step sets no
+      # provider key: the row's scripts read only the gateway's path from
+      # the environment.
+      # The row's time is measured nowhere yet. It has a nextest bound of
+      # its own (.config/nextest.toml: 30 one-minute periods, where Meta's
+      # tests have five), and a pass nextest marks slow, as it does from
+      # the first minute, is a pass here.
+      # The build compiles with the job's own settings, the stack size
+      # apart, which rust-integration's builds of the same form carry too:
+      # no color variable is set, color is switched off by nextest's own
+      # flag, and the check reads a copy of the output without color
+      # sequences.
+      - name: SDK productization row
+        if: github.event_name != 'pull_request'
+        working-directory: .
+        env:
+          RUST_MIN_STACK: "16777216"
+        run: |
+          set -euo pipefail
+          npm --prefix meta/sdk/typescript ci --silent --no-fund --no-audit
+          row=phase_g_req_g_001_req_g_002_sdk_productization_contracts
+          out="${RUNNER_TEMP}/sdk-productization.log"
+          ./scripts/repo-cargo nextest run -p meerkat-meta --test sdk_productization \
+            --run-ignored only -E "test(=${row})" \
+            --no-tests=fail --no-fail-fast --retries 0 --color never \
+            --status-level pass --success-output immediate 2>&1 | tee "${out}"
+          clean="${RUNNER_TEMP}/sdk-productization.plain.log"
+          sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "${out}" > "${clean}"
+          missing=0
+          need() {
+            local found
+            found="$(grep -c -E -- "$2" "${clean}" || true)"
+            if [[ "${found}" != "$1" ]]; then
+              echo "::error::SDK productization row: expected $1 line(s) matching '$2', found ${found}"
+              missing=1
+            fi
+          }
+          need 1 "^ +PASS \\[[^]]*\\] +(\\([0-9]+/[0-9]+\\) +)?meerkat-meta::sdk_productization ${row}\$"
+          need 1 '^ +Summary \[[^]]*\] 1 test run: 1 passed( \(1 slow\))?, 0 skipped$'
+          need 1 '^ *TypeScript gateway acceptance: 6 named cases passed$'
+          need 1 '^ *SDK SUMMARY typescript parity: 8 passed, 0 failed: .+'
+          need 1 '^ *SDK SUMMARY typescript productization: 12 passed, 0 failed: .+'
+          need 1 '^ *SDK SUMMARY python parity: 8 passed, 0 failed: .+'
+          need 1 '^ *SDK SUMMARY python productization: 12 passed, 0 failed: .+'
+          exit "${missing}"
 
   # Meta's lib tests with default features, on a pull request that reaches
   # the rust lane. The root CI runs them on the push (main unit,
@@ -356,10 +467,24 @@ jobs:
   # rows do: Cargo resolves features per invocation, so Core's crates then
   # compile with the same features and are those rows' sccache objects; the
   # job compiles Meta's crates only.
+  # The harness compiles in parts (the root planner's UNIT_SPLIT_PACKAGES,
+  # ci/meerkat-meta-unit-parts.json): the whole lib test binary is one rustc
+  # that held 16.5 GiB at one build job when measured, on a runner of 15.6 GiB;
+  # a part's holds about 12.1 GiB. Each leg of this job builds one part
+  # (`--features unit-split,unit-part-N`: that part's unit-test modules and
+  # the ungated ones) into an archive of its own, and the rust-unit legs run
+  # each part's archive. An ungated module compiles in every part, so the
+  # first part runs every test it compiles and each other part runs the
+  # tests under its own modules (`scripts/unit-test-parts.py filter N`,
+  # nothing for the first): each lib test runs in one part.
   rust-unit-build:
-    name: rust-unit-build
+    name: rust-unit-build (part ${{ matrix.part }}/3)
     needs: changes
     if: needs.changes.outputs.rust == 'true' && github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
     runs-on: ubuntu-24.04
     # With no sccache objects for the current lock state or version, Meta's
     # Rust lanes ran 54 to over 60 minutes (rust-unit legs were cut at 60).
@@ -454,121 +579,22 @@ jobs:
       # compiled: the package's lib tests, default features, Cargo's test
       # profile. Meta's 16 MiB stack (ci/products.json test_stack) is set
       # here too, as it was for that compile.
-      # While the archive command runs, a background sampler prints one
-      # "resource reading" line every 30 seconds into this step's own log:
-      # memory available, swap used, memory pressure, the root file system's
-      # free space (and the target directory's file system when it is
-      # another one) and resident memory summed under fixed labels. A
-      # process name is only compared with a fixed list and never printed;
-      # no line holds arguments, environment values or paths. At most 200
-      # samples, each command under its own time limit. A build whose runner
-      # is lost while Meta compiles then leaves its last readings in the
-      # log. Readings only: nothing is cleaned, retried or resized, and no
-      # cause is claimed; a gap in the lines is missing evidence, not a
-      # diagnosis. The sampler's failures are ignored and the step's exit
-      # status is the archive command's. The sampler waits in one-second
-      # slices and leaves as soon as its parent is no longer this step's
-      # shell, so it outlives that shell by about a second at most
-      # (scripts/test_ci_workflow.py runs this script).
+      # The archive command runs under scripts/ci-resource-readings.sh, the one
+      # implementation of the readings: while the command runs, the script's
+      # sampler prints one "resource reading" line every 30 seconds into this
+      # step's own log (memory available, swap used, memory pressure, free
+      # disk space and resident memory summed under fixed labels; numbers and
+      # fixed words only, no arguments, environment values or paths). A build
+      # whose runner is lost while Meta compiles leaves its last readings
+      # only where its log is kept. Readings only: the sampler's failures are
+      # ignored and the step's exit status is the archive command's
+      # (scripts/test_ci_workflow.py runs the script and this step).
       - name: Build the lib test archive
         working-directory: .
         env:
           RUST_MIN_STACK: "16777216"
-        run: |
-          set +e
-          (
-            export TZ=UTC
-            trap 'kill "${nap:-}" 2>/dev/null; exit 0' TERM
-            place="${CARGO_TARGET_DIR}"
-            while [[ "${place}" == */* && ! -e "${place}" ]]; do place="${place%/*}"; done
-            if [[ ! -e "${place}" ]]; then place=/; fi
-            root_device="$(exec timeout 10 stat -c %d /)"
-            target_device="$(exec timeout 10 stat -c %d -- "${place}")"
-            distinct=""
-            if [[ "${root_device}" =~ ^[0-9]+$ && "${target_device}" =~ ^[0-9]+$ && "${root_device}" != "${target_device}" ]]; then
-              distinct=yes
-            fi
-            for ((sample = 1; sample <= 200; sample++)); do
-              total="" available="" swap_total="" swap_free=""
-              while read -r key value _; do
-                case "${key}" in
-                  MemTotal:) total="${value}" ;;
-                  MemAvailable:) available="${value}" ;;
-                  SwapTotal:) swap_total="${value}" ;;
-                  SwapFree:) swap_free="${value}" ;;
-                esac
-              done < /proc/meminfo
-              memory="unavailable"
-              if [[ "${total}" =~ ^[0-9]+$ && "${available}" =~ ^[0-9]+$ ]]; then
-                memory="$((available / 1024)) MiB available of $((total / 1024)) MiB"
-              fi
-              swap="unavailable"
-              if [[ "${swap_total}" =~ ^[0-9]+$ && "${swap_free}" =~ ^[0-9]+$ ]]; then
-                swap="$(((swap_total - swap_free) / 1024)) MiB used of $((swap_total / 1024)) MiB"
-              fi
-              pressure="unavailable"
-              while read -r kind average _; do
-                if [[ "${kind}" == full && "${average}" =~ ^avg10=[0-9.]+$ ]]; then pressure="${average#avg10=}"; fi
-              done < /proc/pressure/memory
-              root="unavailable"
-              if [[ "$(exec timeout 10 stat -f -c '%a %b %S' /)" =~ ^([0-9]+)\ ([0-9]+)\ ([0-9]+)$ ]]; then
-                root="$((BASH_REMATCH[1] * BASH_REMATCH[3] / 1048576)) MiB free of $((BASH_REMATCH[2] * BASH_REMATCH[3] / 1048576)) MiB"
-              fi
-              target=""
-              if [[ -n "${distinct}" ]]; then
-                target="; target filesystem unavailable"
-                if [[ "$(exec timeout 10 stat -f -c '%a %b %S' -- "${place}")" =~ ^([0-9]+)\ ([0-9]+)\ ([0-9]+)$ ]]; then
-                  target="; target filesystem $((BASH_REMATCH[1] * BASH_REMATCH[3] / 1048576)) MiB free of $((BASH_REMATCH[2] * BASH_REMATCH[3] / 1048576)) MiB"
-                fi
-              fi
-              compiler=0 linker=0 cache=0 build=0 runner=0 other=0 counted=""
-              for entry in /proc/[0-9]*/status; do
-                name="" resident=""
-                while read -r key value rest; do
-                  case "${key}" in
-                    Name:) name="${value}${rest:+ ${rest}}" ;;
-                    VmRSS:)
-                      resident="${value}"
-                      break
-                      ;;
-                  esac
-                done < "${entry}"
-                if [[ ! "${resident}" =~ ^[0-9]+$ ]]; then continue; fi
-                counted=yes
-                case "${name}" in
-                  rustc) compiler=$((compiler + resident)) ;;
-                  ld | mold | ld.lld | lld | collect2 | cc | gcc) linker=$((linker + resident)) ;;
-                  sccache) cache=$((cache + resident)) ;;
-                  cargo) build=$((build + resident)) ;;
-                  cargo-nextest) runner=$((runner + resident)) ;;
-                  *) other=$((other + resident)) ;;
-                esac
-              done
-              sums="unavailable"
-              if [[ -n "${counted}" ]]; then
-                sums="compiler $((compiler / 1024)) MiB, linker $((linker / 1024)) MiB, compile cache $((cache / 1024)) MiB"
-                sums+=", build tool $((build / 1024)) MiB, test runner $((runner / 1024)) MiB, other $((other / 1024)) MiB"
-              fi
-              printf -v now '%(%H:%M:%SZ)T' -1
-              printf 'resource reading [%s] %d: memory %s; swap %s; memory pressure full avg10 %s; root filesystem %s%s; resident: %s\n' \
-                "${now}" "${sample}" "${memory}" "${swap}" "${pressure}" "${root}" "${target}" "${sums}"
-              for ((slice = 0; slice < 30; slice++)); do
-                parent=""
-                read -r _ _ _ parent _ < "/proc/${BASHPID}/stat"
-                if [[ "${parent:-$$}" != "$$" ]] || ! kill -0 "$$"; then exit 0; fi
-                sleep 1 &
-                nap=$!
-                wait "${nap}" || exit 0
-              done
-            done
-          ) 2>/dev/null &
-          sampler=$!
-          ./scripts/repo-cargo nextest archive -p meerkat-meta --lib --timings --archive-file "${RUNNER_TEMP}/nextest-meta-unit.tar.zst"
-          status=$?
-          kill "${sampler}" 2>/dev/null
-          pkill -P "${sampler}" 2>/dev/null
-          wait "${sampler}" 2>/dev/null
-          exit "${status}"
+          PART: ${{ matrix.part }}
+        run: ./scripts/ci-resource-readings.sh ./scripts/repo-cargo nextest archive -p meerkat-meta --features "unit-split,unit-part-${PART}" --lib --timings --archive-file "${RUNNER_TEMP}/nextest-meta-unit.tar.zst"
       # Measurement only: the difference of the compiler cache's counters
       # across the compile, and the timing report Cargo wrote. Every figure
       # is one the tool states; what cannot be read is printed as "unknown".
@@ -580,7 +606,7 @@ jobs:
         continue-on-error: true
         shell: bash
         env:
-          INSTR_SELECTION: "meerkat-meta lib test, default features"
+          INSTR_SELECTION: "meerkat-meta lib test, default features, unit part ${{ matrix.part }} of 3"
           INSTR_PACKAGE: meerkat-meta
         run: |
           sccache --show-stats --stats-format json > "${RUNNER_TEMP}/instr-sccache-after.json" 2>/dev/null || true
@@ -817,23 +843,30 @@ jobs:
       - name: Record the workspace path the archive was built at
         run: printf '%s\n' "${GITHUB_WORKSPACE}" > "${RUNNER_TEMP}/nextest-meta-unit.workspace"
       # The root CI's check of its own archives (main-unit-archive-build),
-      # with the legs' count partitions and nextest's default profile: the
-      # partitions' lists, together, are the archive's whole list with no
-      # test twice. It prints the count and the list's digest.
+      # with the legs' count partitions, the part's own filter (the tests a
+      # leg of this part runs: `scripts/unit-test-parts.py filter N`, empty
+      # for the first part, which runs every test it compiles) and nextest's
+      # default profile: the partitions' lists, together, are the part's
+      # whole selection with no test twice. It prints the count and the
+      # list's digest.
       - name: Verify the partitions cover every test exactly once
         working-directory: .
         shell: bash
         env:
-          PARTITIONS: "4"
+          PARTITIONS: "2"
+          PART: ${{ matrix.part }}
         run: |
           set -euo pipefail
           archive="${RUNNER_TEMP}/nextest-meta-unit.tar.zst"
+          own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"
+          filter=()
+          if [[ -n "${own}" ]]; then filter=(-E "${own}"); fi
           list() {
             cargo-nextest nextest list --archive-file "${archive}" --workspace-remap "${GITHUB_WORKSPACE}" \
-              --message-format oneline "$@" | LC_ALL=C sort
+              --message-format oneline "${filter[@]}" "$@" | LC_ALL=C sort
           }
           list > "${RUNNER_TEMP}/all.txt"
-          [[ -s "${RUNNER_TEMP}/all.txt" ]] || { echo "::error::the lib test archive lists no test"; exit 1; }
+          [[ -s "${RUNNER_TEMP}/all.txt" ]] || { echo "::error::part ${PART} of the lib test archive selects no test"; exit 1; }
           : > "${RUNNER_TEMP}/union.txt"
           for (( index = 1; index <= PARTITIONS; index++ )); do
             list --partition "count:${index}/${PARTITIONS}" >> "${RUNNER_TEMP}/union.txt"
@@ -841,18 +874,18 @@ jobs:
           LC_ALL=C sort "${RUNNER_TEMP}/union.txt" -o "${RUNNER_TEMP}/union.txt"
           duplicates="$(uniq -d "${RUNNER_TEMP}/union.txt" | wc -l)"
           if [[ "${duplicates}" != "0" ]] || ! cmp -s "${RUNNER_TEMP}/all.txt" "${RUNNER_TEMP}/union.txt"; then
-            echo "::error::the ${PARTITIONS} partitions do not cover the archive's $(wc -l < "${RUNNER_TEMP}/all.txt") tests exactly once (duplicates: ${duplicates})"
+            echo "::error::the ${PARTITIONS} partitions do not cover part ${PART}'s $(wc -l < "${RUNNER_TEMP}/all.txt") tests exactly once (duplicates: ${duplicates})"
             diff "${RUNNER_TEMP}/all.txt" "${RUNNER_TEMP}/union.txt" | head -20 || true
             exit 1
           fi
-          echo "meta-unit: ${PARTITIONS} partitions cover all $(wc -l < "${RUNNER_TEMP}/all.txt") tests exactly once (sha256 of the sorted list: $(sha256sum < "${RUNNER_TEMP}/all.txt" | cut -d ' ' -f 1))"
+          echo "meta-unit: part ${PART}: ${PARTITIONS} partitions cover all $(wc -l < "${RUNNER_TEMP}/all.txt") tests exactly once (sha256 of the sorted list: $(sha256sum < "${RUNNER_TEMP}/all.txt" | cut -d ' ' -f 1))"
       - name: Retain the lib test archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           # Keyed by the run, not the attempt: a rerun of one failed leg does
           # not run this job again and reads the archive of the run's first
           # attempt, and a rerun of this job replaces it.
-          name: nextest-meta-unit-${{ github.run_id }}
+          name: nextest-meta-unit-part${{ matrix.part }}-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/nextest-meta-unit.tar.zst
             ${{ runner.temp }}/nextest-meta-unit.workspace
@@ -866,24 +899,26 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: meta-ci-timings-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: meta-ci-timings-${{ github.job }}-part${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ github.workspace }}/target/cargo-timings/
           if-no-files-found: ignore
           retention-days: 7
 
-  # The lib tests, a quarter per leg (nextest --partition count:i/4), run
-  # from rust-unit-build's archive: a leg compiles nothing, so it sets up
+  # The lib tests, each part's in two legs (nextest --partition count:i/2
+  # of the part's own selection), run from that part's archive of
+  # rust-unit-build: a leg compiles nothing, so it sets up
   # no compiler cache, linker or registry and holds no identity. It reads
   # the archive of its own run only (the artifact's name alone: no token,
   # run or repository), the way the console jobs read the backends.
   rust-unit:
-    name: rust-unit (${{ matrix.partition }}/4)
+    name: rust-unit (part ${{ matrix.part }}, ${{ matrix.partition }}/2)
     needs: [changes, rust-unit-build]
     if: needs.changes.outputs.rust == 'true' && github.event_name == 'pull_request'
     strategy:
       fail-fast: false
       matrix:
-        partition: [1, 2, 3, 4]
+        part: [1, 2, 3]
+        partition: [1, 2]
     runs-on: ubuntu-24.04
     # The legs' limit from when each compiled the harness itself, kept.
     timeout-minutes: 90
@@ -900,7 +935,7 @@ jobs:
       - name: Fetch the lib test archive
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          name: nextest-meta-unit-${{ github.run_id }}
+          name: nextest-meta-unit-part${{ matrix.part }}-${{ github.run_id }}
           path: ${{ runner.temp }}/nextest-archive
       # Before any test: what was fetched is a non-empty archive and a
       # non-empty record of the path it was built at, and that path is this
@@ -931,16 +966,22 @@ jobs:
       # default profile, as before; a partition that selects no test fails
       # (nextest's documented default, stated). (A block: the lane doctor
       # reads a one-line `run:` that starts with cargo as a wrapper bypass.)
-      # No resource sampler here: a leg compiles nothing, and the "resource
+      # No resource readings here: a leg compiles nothing, and the "resource
       # reading" lines are printed where the harness is compiled, by
       # rust-unit-build's "Build the lib test archive" step.
+      # A part after the first runs the tests under its own modules (the
+      # first runs every test it compiles): see rust-unit-build.
       - name: Lib tests
         working-directory: .
         env:
           RUST_MIN_STACK: "16777216"
           PARTITION: ${{ matrix.partition }}
+          PART: ${{ matrix.part }}
         run: |
-          cargo-nextest nextest run --archive-file "${RUNNER_TEMP}/nextest-archive/nextest-meta-unit.tar.zst" --workspace-remap "${GITHUB_WORKSPACE}" --no-tests=fail --partition "count:${PARTITION}/4" --no-fail-fast
+          own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"
+          filter=()
+          if [[ -n "${own}" ]]; then filter=(-E "${own}"); fi
+          cargo-nextest nextest run --archive-file "${RUNNER_TEMP}/nextest-archive/nextest-meta-unit.tar.zst" --workspace-remap "${GITHUB_WORKSPACE}" --no-tests=fail "${filter[@]}" --partition "count:${PARTITION}/2" --no-fail-fast
 
   # Every example built and linked (Cargo's default test selection builds
   # them; the root CI only type-checks them), on every run that reaches the
@@ -962,12 +1003,15 @@ jobs:
     name: rust-examples
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # A cold pull request round compiled Core's crates twice here, once for
     # the examples (dev) and once for the bins' tests (the test profile): PR
-    # #2011's run was cut at 60 minutes in the second build. The limit stays
-    # as it was: no cold round with one profile has been measured.
-    timeout-minutes: 90
+    # #2011's run was cut at 60 minutes in the second build. No cold pull
+    # request round with one profile has been measured.
+    # 150 minutes, for the reason given at rust-voice: this job's time on a
+    # push that moved Core is the build of Meta's library (84.0 and 78.1
+    # minutes on the two pushes measured there, of the 90 it had).
+    timeout-minutes: 150
     permissions:
       contents: read
       # The sccache bucket's workload identity, as in the root CI.
@@ -1145,6 +1189,20 @@ jobs:
         uses: ./.github/actions/setup-cargo-tool-ci
         with:
           tool: nextest
+      # The runtimes of the SDK step that ends this shard (the SDK jobs' own
+      # versions), set up BEFORE the shard's build: a setup action exports
+      # variables, and one that a build script tracks would make the SDK
+      # step's Cargo calls rebuild from that crate up if it changed between
+      # the build and them. Set here, every Cargo call of the job sees the
+      # same environment.
+      - if: matrix.shard == 4
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - if: matrix.shard == 4
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "20"
       # One --test per pattern; read splits the list without expanding the
       # globs against the checkout.
       - name: Integration tests
@@ -1157,6 +1215,24 @@ jobs:
           tests=()
           for pattern in "${patterns[@]}"; do tests+=(--test "${pattern}"); done
           ./scripts/repo-cargo nextest run -p meerkat-meta "${tests[@]}" -E 'not test(converged_idle_gateway_consumes_near_zero_cpu)' --no-fail-fast
+      # The held-question rows of the two SDKs (three each) need a question
+      # set that is pending before a gateway starts, which no SDK call opens,
+      # so test-python and test-typescript skip them. They run here, in the
+      # shard whose step above built decision_notice_at_opening: its ignored
+      # test seed_a_pending_question_set_for_an_sdk_row is their seed step,
+      # and every integration target builds rpc_gateway, so this compiles
+      # nothing. --built-already fails the step if Cargo compiles a unit: the
+      # script counts Cargo's status lines with their color removed (this
+      # workflow forces color). The script seeds one fresh directory per SDK
+      # under a temporary parent in /tmp, removes it, and fails unless three
+      # rows ran and none was skipped for each SDK. The installs are the SDK
+      # jobs' own; the runtimes were set up before the shard's build.
+      - name: SDK held-question rows on seeded directories
+        if: matrix.shard == 4
+        run: |
+          python -m pip install 'sdk/python[dev]'
+          npm --prefix sdk/typescript ci --silent --no-fund --no-audit
+          PYTHON=python scripts/run-sdk-held-question-rows.sh --built-already
 
   # meerkat-meta without its default features, which no other lane
   # compiles (a check). Not a duplicate of the push's root rows, so it runs
@@ -1165,7 +1241,7 @@ jobs:
     name: rust-features-check
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # With no sccache objects for the current lock state or version, Meta's
     # Rust lanes ran 54 to over 60 minutes (rust-unit legs were cut at 60).
     timeout-minutes: 90
@@ -1209,10 +1285,13 @@ jobs:
     name: rust-extension-state
     needs: changes
     if: needs.changes.outputs.extension_state == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # With no sccache objects for the current lock state or version, Meta's
     # Rust lanes ran 54 to over 60 minutes (rust-unit legs were cut at 60).
-    timeout-minutes: 90
+    # 150 minutes, for the reason given at rust-voice: this job's time on a
+    # push that moved Core is the build of Meta's library (78.8 and 80.7
+    # minutes on the two pushes measured there, of the 90 it had).
+    timeout-minutes: 150
     permissions:
       contents: read
       # The sccache bucket's workload identity, as in the root CI.
@@ -1254,11 +1333,18 @@ jobs:
   # the extension_state lane (the root CI's feature suite runs them on the
   # push). The feature's lib test harness is a compile of its own (521 s on
   # 4 CPUs of the machine the budget was sized on), so it has a job of its
-  # own.
+  # own. It compiles in parts, as rust-unit-build's does and for the same
+  # reason: a leg per part builds that part with the feature and runs the
+  # job's cases that the part holds (a part after the first: those under its
+  # own modules), so each case runs in one leg.
   rust-extension-state-lib:
-    name: rust-extension-state-lib
+    name: rust-extension-state-lib (part ${{ matrix.part }}/3)
     needs: changes
     if: needs.changes.outputs.extension_state == 'true' && github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
     runs-on: ubuntu-24.04
     # With no sccache objects for the current lock state or version, Meta's
     # Rust lanes ran 54 to over 60 minutes (rust-unit legs were cut at 60).
@@ -1291,6 +1377,21 @@ jobs:
           save-if: false
           shared-key: ci-registry
           cache-targets: "false"
+      # The test step runs its cases in nextest (its filter keeps a part to
+      # its own modules).
+      - name: Install nextest
+        uses: ./.github/actions/setup-cargo-tool-ci
+        with:
+          tool: nextest
+      # The runner's size, once, before the compile: processors, memory, disk
+      # and swap, the lines the unit build's swap step prints first
+      # (scripts/ci-resource-readings.sh --size). It adds no swap and changes
+      # nothing, and continue-on-error keeps a failure here from failing the
+      # job.
+      - name: Show the runner's size before the compile
+        continue-on-error: true
+        working-directory: .
+        run: ./scripts/ci-resource-readings.sh --size
       # Measurement only: the compiler cache's counters before the compile,
       # into a file. It prints nothing and cannot fail the job.
       - name: Compile statistics, before
@@ -1298,11 +1399,23 @@ jobs:
         shell: bash
         run: |
           sccache --show-stats --stats-format json > "${RUNNER_TEMP}/instr-sccache-before.json" 2>/dev/null || true
-      - name: Extension-state lib tests
+      # The compile, in a step of its own: the lib test harness with the
+      # job's features is built and nothing runs. The job compiled and ran
+      # its tests in one step: a runner lost in such a step leaves one step
+      # record and no word on whether the compile had ended. The command is
+      # the test step's own, with `--no-run` in place of the filters and with
+      # Cargo's `--timings`, on the same stack, so that the test step below
+      # finds the build fresh and compiles nothing again (its own Cargo lines
+      # show whether it did). It runs under scripts/ci-resource-readings.sh,
+      # which prints one "resource reading" line every 30 seconds into this
+      # step's log (numbers and fixed words only; nothing of the environment)
+      # and exits with the build's status.
+      - name: Build the extension-state lib tests
         working-directory: .
         env:
           RUST_MIN_STACK: "16777216"
-        run: ./scripts/repo-cargo test -p meerkat-meta --features extension-state,announcement-test-faults,console-test-faults --lib --timings -- extension_ document_mcp_child_supply
+          PART: ${{ matrix.part }}
+        run: ./scripts/ci-resource-readings.sh ./scripts/repo-cargo test -p meerkat-meta --features "extension-state,announcement-test-faults,console-test-faults,unit-split,unit-part-${PART}" --lib --timings --no-run
       # Measurement only: the difference of the compiler cache's counters
       # across the compile, and the timing report Cargo wrote. Every figure
       # is one the tool states; what cannot be read is printed as "unknown".
@@ -1314,7 +1427,7 @@ jobs:
         continue-on-error: true
         shell: bash
         env:
-          INSTR_SELECTION: "meerkat-meta lib test, features extension-state,announcement-test-faults,console-test-faults, filter extension_ document_mcp_child_supply"
+          INSTR_SELECTION: "meerkat-meta lib test, features extension-state,announcement-test-faults,console-test-faults, filter extension_ document_mcp_child_supply, unit part ${{ matrix.part }} of 3"
           INSTR_PACKAGE: meerkat-meta
         run: |
           sccache --show-stats --stats-format json > "${RUNNER_TEMP}/instr-sccache-after.json" 2>/dev/null || true
@@ -1546,6 +1659,22 @@ jobs:
               except Exception as error:
                   say(f"unknown (a part of the report failed: {type(error).__name__})")
           PY
+      # The tests, on the build of the step above: the same package, features
+      # and stack, and the job's cases (a test whose name holds one of the
+      # two words), in nextest: its filter can also keep a part after the
+      # first to the tests under its own modules, which Cargo's name filters
+      # cannot, so a case in an ungated module runs in the first part only.
+      # A part that holds none of the cases passes.
+      - name: Extension-state lib tests
+        working-directory: .
+        env:
+          RUST_MIN_STACK: "16777216"
+          PART: ${{ matrix.part }}
+        run: |
+          cases='test(extension_) | test(document_mcp_child_supply)'
+          own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"
+          if [[ -n "${own}" ]]; then cases="(${cases}) & (${own})"; fi
+          ./scripts/repo-cargo nextest run -p meerkat-meta --features "extension-state,announcement-test-faults,console-test-faults,unit-split,unit-part-${PART}" --lib -E "${cases}" --no-tests=pass --no-fail-fast
       # The reports Cargo wrote for the compile (--timings), as evidence
       # beside the lines above. Never a reason to fail the job.
       - name: Retain the Cargo timing reports
@@ -1553,7 +1682,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: meta-ci-timings-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: meta-ci-timings-${{ github.job }}-part${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ github.workspace }}/target/cargo-timings/
           if-no-files-found: ignore
           retention-days: 7
@@ -1567,10 +1696,21 @@ jobs:
     name: rust-voice
     needs: changes
     if: needs.changes.outputs.voice == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # With no sccache objects for the current lock state or version, Meta's
     # Rust lanes ran 54 to over 60 minutes (rust-unit legs were cut at 60).
-    timeout-minutes: 90
+    # Since then the build of Meta's library, most of it one compiler thread,
+    # grew to within minutes of the 90 this job and five others had. On two
+    # consecutive pushes that moved Core (runs 48358054162 and 48390316808)
+    # rust-examples took 84.0 and 78.1 minutes, rust-extension-state 78.8 and
+    # 80.7, console-backends 88.5 and 79.9, console-fixtures 76.6 and 77.0,
+    # flow-editor 76.7 and 76.0, and this job 84.9 minutes and then a cut at
+    # 90, in its build step after 89 min 37 s: no test had started, and the
+    # gate failed the run on the cut. Which of the six is slowest depends on
+    # the runner (the five others moved by -10 to +2 per cent between the two
+    # runs, while this job's build took 84 min 2 s in the first), so all six
+    # get 150 minutes.
+    timeout-minutes: 150
     permissions:
       contents: read
       # The sccache bucket's workload identity, as in the root CI.
@@ -1628,9 +1768,15 @@ jobs:
   # runner this job alone can pass the budget, and it runs only for a pull
   # request that changes the feature's own inputs.
   rust-voice-lib:
-    name: rust-voice-lib
+    name: rust-voice-lib (part ${{ matrix.part }}/3)
     needs: changes
     if: needs.changes.outputs.voice == 'true' && github.event_name == 'pull_request'
+    # The harness compiles in parts, a leg per part, as rust-unit-build's
+    # does and for the same reason; each of the job's cases runs in one leg.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
     runs-on: ubuntu-24.04
     # With no sccache objects for the current lock state or version, Meta's
     # Rust lanes ran 54 to over 60 minutes (rust-unit legs were cut at 60).
@@ -1663,6 +1809,21 @@ jobs:
           save-if: false
           shared-key: ci-registry
           cache-targets: "false"
+      # The test step runs its cases in nextest (its filter keeps a part to
+      # its own modules).
+      - name: Install nextest
+        uses: ./.github/actions/setup-cargo-tool-ci
+        with:
+          tool: nextest
+      # The runner's size, once, before the compile: processors, memory, disk
+      # and swap, the lines the unit build's swap step prints first
+      # (scripts/ci-resource-readings.sh --size). It adds no swap and changes
+      # nothing, and continue-on-error keeps a failure here from failing the
+      # job.
+      - name: Show the runner's size before the compile
+        continue-on-error: true
+        working-directory: .
+        run: ./scripts/ci-resource-readings.sh --size
       # Measurement only: the compiler cache's counters before the compile,
       # into a file. It prints nothing and cannot fail the job.
       - name: Compile statistics, before
@@ -1670,13 +1831,24 @@ jobs:
         shell: bash
         run: |
           sccache --show-stats --stats-format json > "${RUNNER_TEMP}/instr-sccache-before.json" 2>/dev/null || true
-      - name: Voice lib cases
+      # The compile, in a step of its own: the lib test harness with the
+      # openai-live feature is built once, for both commands of the test
+      # step, and nothing runs. The job compiled and ran its tests in one
+      # step: a runner lost in such a step leaves one step record and no word
+      # on whether the compile had ended. The command is the test commands'
+      # own, with `--no-run` in place of the filter and with Cargo's
+      # `--timings`, on the same stack, so that the test step below finds the
+      # build fresh and compiles nothing again (its own Cargo lines show
+      # whether it did). It runs under scripts/ci-resource-readings.sh, which
+      # prints one "resource reading" line every 30 seconds into this step's
+      # log (numbers and fixed words only; nothing of the environment) and
+      # exits with the build's status.
+      - name: Build the voice lib tests
         working-directory: .
         env:
           RUST_MIN_STACK: "16777216"
-        run: |
-          ./scripts/repo-cargo test -p meerkat-meta --features openai-live --lib --timings console_voice
-          ./scripts/repo-cargo test -p meerkat-meta --features openai-live --lib gateway_openai_live_registration
+          PART: ${{ matrix.part }}
+        run: ./scripts/ci-resource-readings.sh ./scripts/repo-cargo test -p meerkat-meta --features "openai-live,unit-split,unit-part-${PART}" --lib --timings --no-run
       # Measurement only: the difference of the compiler cache's counters
       # across the compile, and the timing report Cargo wrote. Every figure
       # is one the tool states; what cannot be read is printed as "unknown".
@@ -1688,7 +1860,7 @@ jobs:
         continue-on-error: true
         shell: bash
         env:
-          INSTR_SELECTION: "meerkat-meta lib test, features openai-live, filters console_voice and gateway_openai_live_registration"
+          INSTR_SELECTION: "meerkat-meta lib test, features openai-live, filters console_voice and gateway_openai_live_registration, unit part ${{ matrix.part }} of 3"
           INSTR_PACKAGE: meerkat-meta
         run: |
           sccache --show-stats --stats-format json > "${RUNNER_TEMP}/instr-sccache-after.json" 2>/dev/null || true
@@ -1920,6 +2092,21 @@ jobs:
               except Exception as error:
                   say(f"unknown (a part of the report failed: {type(error).__name__})")
           PY
+      # The tests, on the build of the step above: the same package, feature
+      # and stack, and the job's two cases (a test whose name holds one of
+      # the two words), in nextest, whose filter keeps a part after the first
+      # to the tests under its own modules (see rust-extension-state-lib). A
+      # part that holds none of the cases passes.
+      - name: Voice lib cases
+        working-directory: .
+        env:
+          RUST_MIN_STACK: "16777216"
+          PART: ${{ matrix.part }}
+        run: |
+          cases='test(console_voice) | test(gateway_openai_live_registration)'
+          own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"
+          if [[ -n "${own}" ]]; then cases="(${cases}) & (${own})"; fi
+          ./scripts/repo-cargo nextest run -p meerkat-meta --features "openai-live,unit-split,unit-part-${PART}" --lib -E "${cases}" --no-tests=pass --no-fail-fast
       # The reports Cargo wrote for the compile (--timings), as evidence
       # beside the lines above. Never a reason to fail the job.
       - name: Retain the Cargo timing reports
@@ -1927,7 +2114,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: meta-ci-timings-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: meta-ci-timings-${{ github.job }}-part${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ github.workspace }}/target/cargo-timings/
           if-no-files-found: ignore
           retention-days: 7
@@ -1938,17 +2125,30 @@ jobs:
   # as one archive (example-backend.cjs runs META_EXAMPLE_BIN_DIR's binaries
   # and never falls back to cargo). Each browser leg built them itself
   # before: 393 s of a 14.3-minute leg (run 38776842877).
+  # The same one compile also builds the incident pack's two binaries (the
+  # example incident_command_center and the bin mcp_fixture: the same
+  # package, profile and features) for console-acceptance, which compiled the
+  # same library a second time. That job checks the two files it unpacks
+  # against the digests this job publishes as outputs, so it runs the bytes
+  # this run built.
   console-backends:
     name: console-backends
     needs: changes
     if: needs.changes.outputs.console == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
+    # A build with compiler-cache misses took 52 to 59 minutes; packing and retaining the archive come after it.
+    # 150 minutes, for the reason given at rust-voice: this job's time on a
+    # push that moved Core is the build of Meta's library (88.5 and 79.9
+    # minutes on the two pushes measured there, of the 90 it had).
+    timeout-minutes: 150
     permissions:
       contents: read
       id-token: write
     env:
       RUSTC_WRAPPER: sccache
+    outputs:
+      incident_command_center_sha256: ${{ steps.incident_digests.outputs.incident_command_center }}
+      mcp_fixture_sha256: ${{ steps.incident_digests.outputs.mcp_fixture }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -1987,7 +2187,7 @@ jobs:
           sccache --show-stats --stats-format json > "${RUNNER_TEMP}/instr-sccache-before.json" 2>/dev/null || true
       - name: Build console acceptance backends
         working-directory: .
-        run: ./scripts/repo-cargo build -p meerkat-meta --example library_mode_reference --example console_acceptance_fixture --example memory_console_reference --example workgraph_console_reference --example mcp_apps_gateway_fixture --timings
+        run: ./scripts/repo-cargo build -p meerkat-meta --example library_mode_reference --example console_acceptance_fixture --example memory_console_reference --example workgraph_console_reference --example mcp_apps_gateway_fixture --example incident_command_center --bin mcp_fixture --timings
       # Measurement only: the difference of the compiler cache's counters
       # across the compile, and the timing report Cargo wrote. Every figure
       # is one the tool states; what cannot be read is printed as "unknown".
@@ -1999,7 +2199,7 @@ jobs:
         continue-on-error: true
         shell: bash
         env:
-          INSTR_SELECTION: "meerkat-meta examples library_mode_reference, console_acceptance_fixture, memory_console_reference, workgraph_console_reference, mcp_apps_gateway_fixture, default features"
+          INSTR_SELECTION: "meerkat-meta examples library_mode_reference, console_acceptance_fixture, memory_console_reference, workgraph_console_reference, mcp_apps_gateway_fixture, incident_command_center, bin mcp_fixture, default features"
           INSTR_PACKAGE: meerkat-meta
         run: |
           sccache --show-stats --stats-format json > "${RUNNER_TEMP}/instr-sccache-after.json" 2>/dev/null || true
@@ -2232,9 +2432,20 @@ jobs:
                   say(f"unknown (a part of the report failed: {type(error).__name__})")
           PY
       # The artifact keeps no file mode; the archive keeps the binaries
-      # executable.
+      # executable. The bin sits beside the examples' directory, not in it.
       - name: Pack the backends
-        run: tar -C "${CARGO_TARGET_DIR}/debug/examples" -cf "${RUNNER_TEMP}/console-backends.tar" library_mode_reference console_acceptance_fixture memory_console_reference workgraph_console_reference mcp_apps_gateway_fixture
+        run: tar -C "${CARGO_TARGET_DIR}/debug/examples" -cf "${RUNNER_TEMP}/console-backends.tar" library_mode_reference console_acceptance_fixture memory_console_reference workgraph_console_reference mcp_apps_gateway_fixture incident_command_center -C "${CARGO_TARGET_DIR}/debug" mcp_fixture
+      # What console-acceptance checks its two files against: the digests of
+      # the files as built, published as this job's outputs (not through the
+      # archive they describe).
+      - name: Record the incident pack binaries' digests
+        id: incident_digests
+        run: |
+          for name in examples/incident_command_center mcp_fixture; do
+            digest="$(sha256sum "${CARGO_TARGET_DIR}/debug/${name}" | cut -d' ' -f1)"
+            echo "console-backends built ${name##*/} sha256 ${digest}"
+            echo "${name##*/}=${digest}" >> "${GITHUB_OUTPUT}"
+          done
       - name: Retain the backends
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -2293,6 +2504,11 @@ jobs:
       # checked on every adapter suite's frame sequences.
       - run: npm --prefix console run contracts:timeline-incremental --silent
       - run: npm --prefix console run typecheck:contracts --silent
+      - run: npm --prefix console run typecheck:vitest --silent
+      # The bundle's syntax lowering, and the dev server's configuration:
+      # `npm run dev` pre-bundles with the installed packages and forwards
+      # every backend route of the console's contract to the gateway.
+      - run: npm --prefix console run test:build --silent
       - run: npm --prefix console run test:scenario-registry --silent
       - run: npm --prefix console run e2e:api:list --silent
       - run: npm --prefix console run e2e:browser:list --silent
@@ -2409,12 +2625,18 @@ jobs:
   # console_customization_fixtures target, built here first with the
   # acceptance fixture example's own tests through the root wrapper (the
   # npm script's cargo test then finds both fresh).
+  # Cold after a release version bump the job was cancelled at the old 60
+  # minutes (push run 47526839788; its second attempt, warm, took 4 minutes),
+  # so it got the 90 minutes of the Rust lanes. It now has 150, for the
+  # reason given at rust-voice: its time on a push that moved Core is the
+  # build of Meta's library (76.6 and 77.0 minutes on the two pushes measured
+  # there).
   console-fixtures:
     name: console-fixtures
     needs: changes
     if: needs.changes.outputs.console == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
+    timeout-minutes: 150
     permissions:
       contents: read
       id-token: write
@@ -2464,28 +2686,25 @@ jobs:
         run: npm --prefix console run fixtures:console-customization --silent
 
   # Needs Playwright (it captures screenshots) and its own two binaries,
-  # built here through the root wrapper; the pack's script runs them from
-  # META_EXAMPLE_BIN_DIR. The bundles are built first, as the script did
-  # before its own build, so the example embeds fresh ones.
+  # which console-backends builds with the acceptance backends; the pack's
+  # script runs them from META_EXAMPLE_BIN_DIR and compiles nothing here.
+  # They embed the bundles console-backends built before its compile. This
+  # job still builds the bundles first, as it did before its own compile.
   console-acceptance:
     name: console-acceptance
-    needs: changes
+    needs: [changes, console-backends]
     if: needs.changes.outputs.console == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      # The incident example and its fixture build against all of Core next
-      # to Playwright's Chromium, and the runner's root disk is the limit
-      # (rust-integration ran out of it on PR #2011's runs). No step here
-      # uses these preinstalled toolchains.
+      # Written for the compile this job no longer runs, next to Playwright's
+      # Chromium on the runner's root disk. It stays: the job now holds the
+      # backends' archive there instead, and no run of it has yet shown the
+      # headroom without this step. No step here uses these preinstalled
+      # toolchains.
       - name: Free runner disk
         run: |
           df -h /
@@ -2496,35 +2715,46 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: meta/console/package-lock.json
-      - name: Setup Rust
-        uses: ./.github/actions/setup-rust-ci
-      - name: Setup sccache
-        uses: ./.github/actions/setup-sccache-ci
+      - name: Fetch the console acceptance backends
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          bucket: ${{ env.SCCACHE_GCS_BUCKET_NAME }}
-          workload_identity_provider: ${{ vars.MEERKAT_GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ vars.MEERKAT_GCP_SERVICE_ACCOUNT }}
-          project_id: ${{ vars.MEERKAT_GCP_PROJECT_ID }}
-          key_prefix: sccache/${{ env.RUSTUP_TOOLCHAIN }}/linux-x64
-      - name: Setup mold linker
-        uses: ./.github/actions/setup-mold-ci
-      - name: Restore the cargo registry
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          save-if: false
-          shared-key: ci-registry
-          cache-targets: "false"
+          name: console-backends
+          path: ${{ runner.temp }}/console-backends
+      # Only the pack's two binaries are unpacked. Each must be the file
+      # console-backends built in this run: its digest is compared with the
+      # one that job published, both are printed, and a difference or a
+      # missing digest fails the job here, before the acceptance runs.
+      # The script runs the server from META_EXAMPLE_BIN_DIR. The server
+      # looks for mcp_fixture by itself: CARGO_BIN_EXE_mcp_fixture first,
+      # then Cargo's target directory, and it builds the bin when it finds
+      # neither. The variable names the checked file, so the server runs
+      # that file, and refuses a missing one, in a job that compiles nothing.
+      - name: Unpack and verify the incident pack's binaries
+        env:
+          BUILT_INCIDENT_COMMAND_CENTER_SHA256: ${{ needs.console-backends.outputs.incident_command_center_sha256 }}
+          BUILT_MCP_FIXTURE_SHA256: ${{ needs.console-backends.outputs.mcp_fixture_sha256 }}
+        run: |
+          bin_dir="${RUNNER_TEMP}/console-backends/bin"
+          mkdir -p "${bin_dir}"
+          tar -C "${bin_dir}" -xf "${RUNNER_TEMP}/console-backends/console-backends.tar" incident_command_center mcp_fixture
+          status=0
+          for name in incident_command_center mcp_fixture; do
+            built_variable="BUILT_${name^^}_SHA256"
+            built="${!built_variable}"
+            unpacked="$(sha256sum "${bin_dir}/${name}" | cut -d' ' -f1)"
+            echo "console-backends built ${name} sha256 ${built:-missing}"
+            echo "console-acceptance unpacked ${name} sha256 ${unpacked}"
+            if [[ ! "${built}" =~ ^[0-9a-f]{64}$ || "${built}" != "${unpacked}" ]]; then
+              echo "::error::${name} is not the file console-backends built in this run"
+              status=1
+            fi
+          done
+          if [[ "${status}" != 0 ]]; then exit 1; fi
+          echo "META_EXAMPLE_BIN_DIR=${bin_dir}" >> "${GITHUB_ENV}"
+          echo "CARGO_BIN_EXE_mcp_fixture=${bin_dir}/mcp_fixture" >> "${GITHUB_ENV}"
       - run: npm --prefix console ci --silent --no-fund --no-audit
       - run: npm --prefix console exec -- playwright install --with-deps chromium
       - run: npm --prefix console run build --silent
-      - name: Build the incident pack's binaries
-        working-directory: .
-        run: |
-          ./scripts/repo-cargo build -p meerkat-meta --example incident_command_center --bin mcp_fixture
-          bin_dir="${RUNNER_TEMP}/incident-bins"
-          mkdir -p "${bin_dir}"
-          ln -s "${CARGO_TARGET_DIR}/debug/examples/incident_command_center" "${CARGO_TARGET_DIR}/debug/mcp_fixture" "${bin_dir}/"
-          echo "META_EXAMPLE_BIN_DIR=${bin_dir}" >> "${GITHUB_ENV}"
       - name: Stock incident topology acceptance
         run: examples/001-incident-command-center-pack/topology_examples.sh
       - name: Upload incident topology screenshots
@@ -2590,12 +2820,32 @@ jobs:
   # The flow editor's rendered browser checks against the meta_flow_editor
   # host (flow-editor/test/flow-editor-binary.cjs finds it under
   # CARGO_TARGET_DIR).
+  #
+  # Its limit was 90 minutes, as Meta's other compile lanes had, from this
+  # job's 41 runs on 100 consecutive pushes to main. The build step took
+  # 1 min 42 s to 2 min 36 s in 23 of them, 25 min 9 s to 40 min 56 s in 16,
+  # and 52 min 58 s and 58 min 33 s in two. The last was a push that moved
+  # Core crates under Meta's, with the registry cache restored: the build
+  # compiled them, then meerkat-meta alone for 35 min 40 s, and the job was
+  # cut at the 60 minute limit it had, in its last browser check. The steps
+  # before the build take about 1 min 15 s and the two browser checks about
+  # 15 s together. How much of those builds the compiler cache served is
+  # not known: the job printed the cache's counters only before the build.
+  # It now has 150 minutes, for the reason given at rust-voice: on the two
+  # pushes measured there the job took 76.7 and 76.0 minutes, the build step
+  # 74 min 28 s of the second.
+  # The build step's own limit sits under the job's (145 minutes under 150,
+  # the five minutes it had under 90), because a
+  # step cut at the job's limit ends the job with no later step run, and the
+  # counters after the build would not print. A build cut at its own limit
+  # ends the job as failed, where a cut at the job's limit ended it as
+  # cancelled; the gate fails on either.
   flow-editor:
     name: flow-editor
     needs: changes
     if: needs.changes.outputs.flow_editor == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
+    timeout-minutes: 150
     permissions:
       contents: read
       id-token: write
@@ -2632,7 +2882,63 @@ jobs:
       - run: npm --prefix flow-editor exec -- playwright install --with-deps chromium
       - name: Build the flow editor host
         working-directory: .
+        timeout-minutes: 145
         run: ./scripts/repo-cargo build -p meerkat-meta --bin meta_flow_editor
+      # The compiler cache's counters after the build, as in the warm-cache
+      # job and with its text: whether the cache served a slow or cut build.
+      # It runs after a failed or cut build too and cannot fail the job; the
+      # browser checks after it still wait on the build's success.
+      - name: Compiler cache counters, after the compile
+        if: ${{ always() }}
+        continue-on-error: true
+        shell: bash
+        working-directory: .
+        run: |
+          sccache --show-stats --stats-format json > "${RUNNER_TEMP}/flow-editor-sccache-after.json" 2>/dev/null || true
+          python3 - <<'PY' || echo "flow-editor: compiler cache counters: unknown (the report script did not run)"
+          import json
+          import os
+          from pathlib import Path
+
+          try:
+              text = (Path(os.environ["RUNNER_TEMP"]) / "flow-editor-sccache-after.json").read_text(encoding="utf-8")
+              stats = json.loads(text)["stats"]
+              if not isinstance(stats, dict):
+                  raise ValueError("no statistics object")
+          except Exception:
+              print("flow-editor: compiler cache counters: unknown (the reading after the compile is missing or unreadable)")
+              raise SystemExit(0)
+
+
+          def count(key):
+              value = stats.get(key)
+              if isinstance(value, dict):
+                  value = value.get("counts")
+                  if not isinstance(value, dict) or not all(type(item) is int for item in value.values()):
+                      return "unknown"
+                  return str(sum(value.values()))
+              return str(value) if type(value) is int else "unknown"
+
+
+          def seconds(key):
+              value = stats.get(key)
+              if isinstance(value, dict) and type(value.get("secs")) is int and type(value.get("nanos")) is int:
+                  return f"{value['secs'] + value['nanos'] / 1e9:.1f}"
+              return "unknown"
+
+
+          counters = (
+              "compile_requests", "requests_executed", "cache_hits", "cache_misses", "cache_errors",
+              "cache_timeouts", "cache_read_errors", "forced_recaches", "cache_writes", "cache_write_errors",
+              "compilations", "compile_fails", "non_cacheable_compilations", "requests_not_cacheable",
+          )
+          print("flow-editor: compiler cache counters since its server started in this job: "
+                + " ".join(f"{key}={count(key)}" for key in counters))
+          print("flow-editor: compiler cache seconds:"
+                f" compiling={seconds('compiler_write_duration')} ({count('compilations')} compilations sccache ran)"
+                f" cache_read_hits={seconds('cache_read_hit_duration')} ({count('cache_hits')} hits)"
+                f" cache_writes={seconds('cache_write_duration')} ({count('cache_writes')} writes)")
+          PY
       - run: npm --prefix flow-editor run test:browser-source --silent
       - run: npm --prefix flow-editor run test:browser-interactions --silent
 
@@ -2647,12 +2953,23 @@ jobs:
   # (a push that reaches Meta runs those jobs themselves). It warms a cache
   # and proves nothing the root CI's downstream rows do not, so the gate
   # does not wait for it.
+  #
+  # Its limit is 90 minutes, from three measurements on main pushes with the
+  # registry cache restored in each: one run finished in 28 min 28 s, one in
+  # 56 min 46 s, and one was cut at the 60 minute limit this job had, its
+  # build done in 40 min 53 s and its check 18 min 30 s old. How much of
+  # those compiles the cache served is not known: the job printed the
+  # cache's counters only before the compile. The compile step's own limit
+  # sits under the job's, because a step cut at the job's limit ends the job
+  # with no later step run, and the counters after the compile would not
+  # print. A compile cut at its own limit ends the job as failed, where a
+  # cut at the job's limit ended it as cancelled; the gate reads neither.
   warm-cache:
     name: warm-cache
     needs: changes
     if: github.event_name == 'push' && needs.changes.outputs.meta == 'false'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
+    timeout-minutes: 90
     permissions:
       contents: read
       # The sccache bucket's workload identity, as in the root CI.
@@ -2683,9 +3000,67 @@ jobs:
           cache-targets: "false"
       - name: Compile Meta's production binaries and its no-default-features check
         working-directory: .
+        timeout-minutes: 85
         run: |
           ./scripts/repo-cargo build -p meerkat-meta --bin meta_flow_editor --bin rpc_gateway
           ./scripts/repo-cargo check -p meerkat-meta --no-default-features
+      # The compiler cache's counters after the compile, so a slow or cut run
+      # says whether the cache served it. The cache's server starts in this
+      # job, so the counters are this job's own. They are read as JSON into a
+      # file and only named counters are printed: the text form prints the
+      # cache's location. It runs after a failed or cut compile too, cannot
+      # fail the job, and prints "unknown" for what it cannot read.
+      - name: Compiler cache counters, after the compile
+        if: ${{ always() }}
+        continue-on-error: true
+        shell: bash
+        working-directory: .
+        run: |
+          sccache --show-stats --stats-format json > "${RUNNER_TEMP}/warm-cache-sccache-after.json" 2>/dev/null || true
+          python3 - <<'PY' || echo "warm-cache: compiler cache counters: unknown (the report script did not run)"
+          import json
+          import os
+          from pathlib import Path
+
+          try:
+              text = (Path(os.environ["RUNNER_TEMP"]) / "warm-cache-sccache-after.json").read_text(encoding="utf-8")
+              stats = json.loads(text)["stats"]
+              if not isinstance(stats, dict):
+                  raise ValueError("no statistics object")
+          except Exception:
+              print("warm-cache: compiler cache counters: unknown (the reading after the compile is missing or unreadable)")
+              raise SystemExit(0)
+
+
+          def count(key):
+              value = stats.get(key)
+              if isinstance(value, dict):
+                  value = value.get("counts")
+                  if not isinstance(value, dict) or not all(type(item) is int for item in value.values()):
+                      return "unknown"
+                  return str(sum(value.values()))
+              return str(value) if type(value) is int else "unknown"
+
+
+          def seconds(key):
+              value = stats.get(key)
+              if isinstance(value, dict) and type(value.get("secs")) is int and type(value.get("nanos")) is int:
+                  return f"{value['secs'] + value['nanos'] / 1e9:.1f}"
+              return "unknown"
+
+
+          counters = (
+              "compile_requests", "requests_executed", "cache_hits", "cache_misses", "cache_errors",
+              "cache_timeouts", "cache_read_errors", "forced_recaches", "cache_writes", "cache_write_errors",
+              "compilations", "compile_fails", "non_cacheable_compilations", "requests_not_cacheable",
+          )
+          print("warm-cache: compiler cache counters since its server started in this job: "
+                + " ".join(f"{key}={count(key)}" for key in counters))
+          print("warm-cache: compiler cache seconds:"
+                f" compiling={seconds('compiler_write_duration')} ({count('compilations')} compilations sccache ran)"
+                f" cache_read_hits={seconds('cache_read_hit_duration')} ({count('cache_hits')} hits)"
+                f" cache_writes={seconds('cache_write_duration')} ({count('cache_writes')} writes)")
+          PY
 
   gate:
     name: Meta gate
@@ -2789,7 +3164,7 @@ jobs:
           GUARD_LANE_REASONS: "{}"
           GUARD_LANE_JOBS: ""
           # The jobs that wait for another job besides the classification.
-          LANE_UPSTREAMS: console=console-backends;console-browser*=console-backends;rust-unit*=rust-unit-build
+          LANE_UPSTREAMS: console=console-backends;console-browser*=console-backends;console-acceptance=console-backends;rust-unit*=rust-unit-build*
           # Seconds to wait before each retry of a GitHub API request that
           # answered with a server error (5xx).
           API_RETRY_DELAYS: 5 10 20
@@ -2806,6 +3181,13 @@ jobs:
 
           API_RETRY_DELAYS = [int(delay) for delay in os.environ.get("API_RETRY_DELAYS", "").split()]
           SERVER_ERROR = re.compile(r"HTTP 5\d\d")
+          # An attempt whose first job was created less than this many seconds
+          # after the attempt started reads as not held. The Actions service
+          # creates an ordinary run's first job a second or two after the attempt
+          # starts (0 to 2 s on the pull request runs of 2026-11-29 and 30), and
+          # such a run prints and decides exactly as it did before the wait was
+          # read: those seconds stay in the ceiling's figure.
+          HELD_FLOOR_SECONDS = 30
 
 
           def api(path):
@@ -2885,14 +3267,18 @@ jobs:
                   page = api(f"/repos/{repo}/actions/runs/{run_id}/attempts/{n}")[0]
                   attempt_starts.append((n, ts(page["run_started_at"])))
 
+              listings = {}
+
               def attempt_jobs(n):
-                  return [
-                      job
-                      for page in api(
-                          f"/repos/{repo}/actions/runs/{run_id}/attempts/{n}/jobs?per_page=30"
-                      )
-                      for job in page["jobs"]
-                  ]
+                  if n not in listings:
+                      listings[n] = [
+                          job
+                          for page in api(
+                              f"/repos/{repo}/actions/runs/{run_id}/attempts/{n}/jobs?per_page=30"
+                          )
+                          for job in page["jobs"]
+                      ]
+                  return listings[n]
 
               def ran_in(started):
                   number, clock = attempt_starts[0]
@@ -2947,6 +3333,39 @@ jobs:
                           "conclusion": job["conclusion"],
                       }
                   )
+
+              # An attempt's clock starts when the run is requested, but its
+              # first job is created only when the Actions service lets the run
+              # in. Until then the attempt has no job: nothing of it runs and
+              # nothing of it waits for a runner (Meta CI run 46417545300: first
+              # job created 1209 s after the run started, 26 s of execution in
+              # all, verdict runaway at 1235 s). Those seconds are the attempt's
+              # held time. They are read from the attempt's own job listing, over
+              # the jobs that started in that attempt (a listing gives a job it
+              # carried over the re-run's creation time): the earliest creation
+              # time among them. That is the attempt's first job as long as the
+              # jobs that wait for no other job are created together when the
+              # run is let in and one of them starts, which is how the service
+              # creates jobs and is not judged here. A listing that names a job
+              # of the attempt as created after it started does not hold that
+              # attempt's creation times, and the attempt then reads as not held;
+              # so does one whose first job came within HELD_FLOOR_SECONDS.
+              clocks = dict(attempt_starts)
+              held = {}
+              for lane in lanes:
+                  ran = lane["attempt"]
+                  if ran not in held:
+                      own = [
+                          (ts(job["created_at"]), ts(job["started_at"]))
+                          for job in attempt_jobs(ran)
+                          if job.get("created_at") and job.get("started_at") and ran_in(ts(job["started_at"]))[0] == ran
+                      ]
+                      held[ran] = 0
+                      if own and all(created <= started for created, started in own):
+                          wait = int((min(created for created, _ in own) - clocks[ran]).total_seconds())
+                          if wait >= HELD_FLOOR_SECONDS:
+                              held[ran] = wait
+                  lane["held"] = held[ran]
               return lanes
 
 
@@ -2999,8 +3418,9 @@ jobs:
               )
               # The runaway ceiling is measured without runner queue: the
               # 40-job account cap is shared, so queue is reported, never
-              # budgeted.
-              lane["exec_terminal"] = max(0, lane["terminal"] - lane["path_queued"])
+              # budgeted. Neither is the attempt's held time, before its first
+              # job existed.
+              lane["exec_terminal"] = max(0, lane["terminal"] - lane["path_queued"] - lane["held"])
 
           # Lanes that also wait for other lanes (LANE_UPSTREAMS; this
           # workflow's lanes wait for none and leave it unset; Meta CI, which
@@ -3039,7 +3459,7 @@ jobs:
                       lane["path_queued"] = lane["queued"] + (
                           longest["path_queued"] if longest["attempt"] == lane["attempt"] else 0
                       )
-                      lane["exec_terminal"] = max(0, lane["terminal"] - lane["path_queued"])
+                      lane["exec_terminal"] = max(0, lane["terminal"] - lane["path_queued"] - lane["held"])
                       extended = True
               if not extended:
                   break
@@ -3069,6 +3489,7 @@ jobs:
           exec_path = exec_critical["exec_path"]
           terminal = critical["terminal"]
           queued = critical["path_queued"]
+          held = critical["held"]
           exec_terminal = runaway_critical["exec_terminal"]
 
           # The verdict is the measurement; only pull requests fail on it.
@@ -3076,7 +3497,7 @@ jobs:
               verdict_type = "runaway"
           elif exec_path > max_exec:
               verdict_type = "exec_over_budget"
-          elif queued >= queue_warn:
+          elif queued >= queue_warn or held >= queue_warn:
               verdict_type = "queue_delayed"
           else:
               verdict_type = "within_budget"
@@ -3099,17 +3520,34 @@ jobs:
               f"timeout-minutes bounds it."
               for lane in outside
           ]
+          # What a held attempt's lines add; an attempt that was not held
+          # prints what it always printed.
+          def before_first(lane):
+              return f" and {lane['held']} s before the attempt's first job was created" if lane["held"] else ""
+
+          left_out = "runner queue" + (
+              " and the wait for the attempt's first job" if runaway_critical["held"] else ""
+          )
+          held_notes = [
+              f"Attempt {ran}: of its jobs that started, the first was created {seconds} s after the attempt "
+              f"started. The ceiling and the table's last time column leave those seconds out, as they leave "
+              f"out runner queue."
+              for ran, seconds in sorted({lane["attempt"]: lane["held"] for lane in lanes}.items())
+              if seconds
+          ]
           verdict = (
               f"Lane execution: {exec_path}/{max_exec} s (execution critical path: {exec_critical['name']}); "
               f"push-to-terminal: {terminal} s (critical path: {critical['name']}, "
-              f"attempt {critical['attempt']}, {queued} s of it runner queue); "
-              f"push-to-terminal excluding runner queue: {exec_terminal}/{max_terminal} s "
+              f"attempt {critical['attempt']}, {queued} s of it runner queue{before_first(critical)}); "
+              f"push-to-terminal excluding {left_out}: {exec_terminal}/{max_terminal} s "
               f"(critical path: {runaway_critical['name']}); "
               f"slowest lane: {slowest['name']}, ran {slowest['duration']} s; verdict: {verdict_type}"
               + "".join(f"; outside the budget: {lane['name']}, ran {lane['duration']} s" for lane in outside)
           )
           print(verdict)
           print("\n".join(table))
+          for note in held_notes:
+              print(note)
           for note in outside_notes:
               print(f"::warning title=Guard lane outside the budget::{note}")
           summary = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -3120,6 +3558,7 @@ jobs:
                       + "".join(f"Guard lane outside the budget: {note}\n\n" for note in outside_notes)
                       + "\n".join(table)
                       + "\n"
+                      + "".join(f"\n{note}\n" for note in held_notes)
                   )
           output = os.environ.get("GITHUB_OUTPUT")
           if output:
@@ -3129,6 +3568,7 @@ jobs:
                       f"terminal_seconds={terminal}\n"
                       f"terminal_excluding_queue_seconds={exec_terminal}\n"
                       f"queue_seconds={queued}\n"
+                      f"held_seconds={held}\n"
                       f"budget_verdict={verdict_type}\n"
                       "guard_lanes_outside_budget="
                       + json.dumps(
@@ -3152,6 +3592,12 @@ jobs:
                   f"runners on the critical path (classification included); runner queue is reported, "
                   f"not budgeted."
               )
+          if held >= queue_warn:
+              print(
+                  f"::warning title=CI run held before its first job::attempt {critical['attempt']}'s first "
+                  f"job was created {held} s after the attempt started ({critical['name']} is on the critical "
+                  f"path); the wait is reported, not budgeted."
+              )
           failed = False
           if enforce and exec_path > max_exec:
               print(
@@ -3163,8 +3609,9 @@ jobs:
           if enforce and exec_terminal > max_terminal:
               print(
                   f"::error::CI exceeded the {max_terminal}-second push-to-terminal runaway ceiling "
-                  f"excluding runner queue ({exec_terminal} s; critical path {runaway_critical['name']}, "
-                  f"which also waited {runaway_critical['path_queued']} s for runners, not counted)."
+                  f"excluding {left_out} ({exec_terminal} s; critical path {runaway_critical['name']}, "
+                  f"which also waited {runaway_critical['path_queued']} s for runners"
+                  f"{before_first(runaway_critical)}, not counted)."
               )
               failed = True
           if failed:

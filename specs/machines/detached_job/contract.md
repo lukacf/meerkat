@@ -31,6 +31,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `terminal_kind`: `Option<DetachedJobTerminalKind>`
 - `terminal_delivery_sequence`: `u64`
 - `terminal_delivery_applied`: `Bool`
+- `capacity_wait`: `DetachedJobCapacityWait`
+- `cancel_cause`: `Option<DetachedJobCancelCause>`
+- `end_host_event`: `DetachedJobEndHostEvent`
+- `end_taken_by_completed_run`: `Bool`
 
 ## Inputs
 - `Submit`(job_id: String, restart_class: DetachedJobRestartClass)
@@ -50,6 +54,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ClassifyWorkerLoss`(observed_at_ms: u64)
 - `MarkNeedsAttention`(observed_at_ms: u64)
 - `MarkDeliveryApplied`(delivery_id: String, delivery_sequence: u64)
+- `HoldForCapacity`(scope: DetachedJobCapacityWait)
+- `RequestCancelForArchivedOrigin`
+- `RecordEndHostEventEmitted`
+- `RecordEndTakenByCompletedRun`
 
 ## Signals
 
@@ -68,6 +76,11 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `RetryScheduled`(retry_due_at_ms: u64)
 - `TerminalCommitted`(job_id: String, terminal_kind: DetachedJobTerminalKind, delivery_sequence: u64)
 - `DeliveryApplied`(delivery_id: String, delivery_sequence: u64)
+- `CapacityHoldRecorded`(scope: DetachedJobCapacityWait)
+- `EndHostEventRecorded`
+- `EndHostEventRecordedBefore`
+- `EndHostEventUntracked`
+- `EndTakenByCompletedRunRecorded`
 
 ## Invariants
 - `fence_tracks_claim_count`
@@ -79,6 +92,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `applied_notifications_are_committed`
 - `nonterminal_has_no_terminal_delivery`
 - `terminal_delivery_follows_every_notification`
+- `capacity_wait_only_while_queued`
+- `cancel_cause_requires_a_cancel_request`
+- `end_delivery_facts_require_a_terminal_phase`
 
 ## Transitions
 ### `SubmitQueued`
@@ -599,6 +615,290 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - ``
 - Emits: `DeliveryApplied`
+- To: `NeedsAttention`
+
+### `HoldQueuedForCapacity`
+- From: `Queued`
+- On: `HoldForCapacity`(scope)
+- Guards:
+  - ``
+- Emits: `CapacityHoldRecorded`
+- To: `Queued`
+
+### `RequestCancelForArchivedOriginRunning`
+- From: `Running`
+- On: `RequestCancelForArchivedOrigin`()
+- Guards:
+  - ``
+- Emits: `CancelRequested`
+- To: `Running`
+
+### `RequestCancelForArchivedOriginWaitingExternal`
+- From: `WaitingExternal`
+- On: `RequestCancelForArchivedOrigin`()
+- Guards:
+  - ``
+- Emits: `CancelRequested`
+- To: `WaitingExternal`
+
+### `RequestCancelForArchivedOriginAlreadyRequestedRunning`
+- From: `Running`
+- On: `RequestCancelForArchivedOrigin`()
+- Guards:
+  - ``
+- Emits: `CancelRequested`
+- To: `Running`
+
+### `RequestCancelForArchivedOriginAlreadyRequestedWaitingExternal`
+- From: `WaitingExternal`
+- On: `RequestCancelForArchivedOrigin`()
+- Guards:
+  - ``
+- Emits: `CancelRequested`
+- To: `WaitingExternal`
+
+### `RequestCancelForArchivedOriginAlreadyCancelled`
+- From: `Cancelled`
+- On: `RequestCancelForArchivedOrigin`()
+- Emits: `CancelRequested`
+- To: `Cancelled`
+
+### `RequestCancelForArchivedOriginQueued`
+- From: `Queued`
+- On: `RequestCancelForArchivedOrigin`()
+- Emits: `TerminalCommitted`
+- To: `Cancelled`
+
+### `RequestCancelForArchivedOriginRetryScheduled`
+- From: `RetryScheduled`
+- On: `RequestCancelForArchivedOrigin`()
+- Guards:
+  - ``
+- Emits: `TerminalCommitted`
+- To: `Cancelled`
+
+### `RequestCancelForArchivedOriginLossObserved`
+- From: `LossObserved`
+- On: `RequestCancelForArchivedOrigin`()
+- Guards:
+  - ``
+- Emits: `TerminalCommitted`
+- To: `Cancelled`
+
+### `RequestCancelForArchivedOriginAlreadyRequestedRetryScheduled`
+- From: `RetryScheduled`
+- On: `RequestCancelForArchivedOrigin`()
+- Guards:
+  - ``
+- Emits: `TerminalCommitted`
+- To: `Cancelled`
+
+### `RequestCancelForArchivedOriginAlreadyRequestedLossObserved`
+- From: `LossObserved`
+- On: `RequestCancelForArchivedOrigin`()
+- Guards:
+  - ``
+- Emits: `TerminalCommitted`
+- To: `Cancelled`
+
+### `RecordSucceededEndHostEventEmitted`
+- From: `Succeeded`
+- On: `RecordEndHostEventEmitted`()
+- Guards:
+  - ``
+- Emits: `EndHostEventRecorded`
+- To: `Succeeded`
+
+### `ObserveSucceededEndHostEventRecordedBefore`
+- From: `Succeeded`
+- On: `RecordEndHostEventEmitted`()
+- Guards:
+  - ``
+- Emits: `EndHostEventRecordedBefore`
+- To: `Succeeded`
+
+### `ObserveSucceededEndHostEventUntracked`
+- From: `Succeeded`
+- On: `RecordEndHostEventEmitted`()
+- Guards:
+  - ``
+- Emits: `EndHostEventUntracked`
+- To: `Succeeded`
+
+### `RecordFailedEndHostEventEmitted`
+- From: `Failed`
+- On: `RecordEndHostEventEmitted`()
+- Guards:
+  - ``
+- Emits: `EndHostEventRecorded`
+- To: `Failed`
+
+### `ObserveFailedEndHostEventRecordedBefore`
+- From: `Failed`
+- On: `RecordEndHostEventEmitted`()
+- Guards:
+  - ``
+- Emits: `EndHostEventRecordedBefore`
+- To: `Failed`
+
+### `ObserveFailedEndHostEventUntracked`
+- From: `Failed`
+- On: `RecordEndHostEventEmitted`()
+- Guards:
+  - ``
+- Emits: `EndHostEventUntracked`
+- To: `Failed`
+
+### `RecordCancelledEndHostEventEmitted`
+- From: `Cancelled`
+- On: `RecordEndHostEventEmitted`()
+- Guards:
+  - ``
+- Emits: `EndHostEventRecorded`
+- To: `Cancelled`
+
+### `ObserveCancelledEndHostEventRecordedBefore`
+- From: `Cancelled`
+- On: `RecordEndHostEventEmitted`()
+- Guards:
+  - ``
+- Emits: `EndHostEventRecordedBefore`
+- To: `Cancelled`
+
+### `ObserveCancelledEndHostEventUntracked`
+- From: `Cancelled`
+- On: `RecordEndHostEventEmitted`()
+- Guards:
+  - ``
+- Emits: `EndHostEventUntracked`
+- To: `Cancelled`
+
+### `RecordWorkerLostEndHostEventEmitted`
+- From: `WorkerLost`
+- On: `RecordEndHostEventEmitted`()
+- Guards:
+  - ``
+- Emits: `EndHostEventRecorded`
+- To: `WorkerLost`
+
+### `ObserveWorkerLostEndHostEventRecordedBefore`
+- From: `WorkerLost`
+- On: `RecordEndHostEventEmitted`()
+- Guards:
+  - ``
+- Emits: `EndHostEventRecordedBefore`
+- To: `WorkerLost`
+
+### `ObserveWorkerLostEndHostEventUntracked`
+- From: `WorkerLost`
+- On: `RecordEndHostEventEmitted`()
+- Guards:
+  - ``
+- Emits: `EndHostEventUntracked`
+- To: `WorkerLost`
+
+### `RecordNeedsAttentionEndHostEventEmitted`
+- From: `NeedsAttention`
+- On: `RecordEndHostEventEmitted`()
+- Guards:
+  - ``
+- Emits: `EndHostEventRecorded`
+- To: `NeedsAttention`
+
+### `ObserveNeedsAttentionEndHostEventRecordedBefore`
+- From: `NeedsAttention`
+- On: `RecordEndHostEventEmitted`()
+- Guards:
+  - ``
+- Emits: `EndHostEventRecordedBefore`
+- To: `NeedsAttention`
+
+### `ObserveNeedsAttentionEndHostEventUntracked`
+- From: `NeedsAttention`
+- On: `RecordEndHostEventEmitted`()
+- Guards:
+  - ``
+- Emits: `EndHostEventUntracked`
+- To: `NeedsAttention`
+
+### `RecordSucceededEndTakenByCompletedRun`
+- From: `Succeeded`
+- On: `RecordEndTakenByCompletedRun`()
+- Guards:
+  - ``
+- Emits: `EndTakenByCompletedRunRecorded`
+- To: `Succeeded`
+
+### `ObserveSucceededEndTakenByCompletedRunBefore`
+- From: `Succeeded`
+- On: `RecordEndTakenByCompletedRun`()
+- Guards:
+  - ``
+- Emits: `EndTakenByCompletedRunRecorded`
+- To: `Succeeded`
+
+### `RecordFailedEndTakenByCompletedRun`
+- From: `Failed`
+- On: `RecordEndTakenByCompletedRun`()
+- Guards:
+  - ``
+- Emits: `EndTakenByCompletedRunRecorded`
+- To: `Failed`
+
+### `ObserveFailedEndTakenByCompletedRunBefore`
+- From: `Failed`
+- On: `RecordEndTakenByCompletedRun`()
+- Guards:
+  - ``
+- Emits: `EndTakenByCompletedRunRecorded`
+- To: `Failed`
+
+### `RecordCancelledEndTakenByCompletedRun`
+- From: `Cancelled`
+- On: `RecordEndTakenByCompletedRun`()
+- Guards:
+  - ``
+- Emits: `EndTakenByCompletedRunRecorded`
+- To: `Cancelled`
+
+### `ObserveCancelledEndTakenByCompletedRunBefore`
+- From: `Cancelled`
+- On: `RecordEndTakenByCompletedRun`()
+- Guards:
+  - ``
+- Emits: `EndTakenByCompletedRunRecorded`
+- To: `Cancelled`
+
+### `RecordWorkerLostEndTakenByCompletedRun`
+- From: `WorkerLost`
+- On: `RecordEndTakenByCompletedRun`()
+- Guards:
+  - ``
+- Emits: `EndTakenByCompletedRunRecorded`
+- To: `WorkerLost`
+
+### `ObserveWorkerLostEndTakenByCompletedRunBefore`
+- From: `WorkerLost`
+- On: `RecordEndTakenByCompletedRun`()
+- Guards:
+  - ``
+- Emits: `EndTakenByCompletedRunRecorded`
+- To: `WorkerLost`
+
+### `RecordNeedsAttentionEndTakenByCompletedRun`
+- From: `NeedsAttention`
+- On: `RecordEndTakenByCompletedRun`()
+- Guards:
+  - ``
+- Emits: `EndTakenByCompletedRunRecorded`
+- To: `NeedsAttention`
+
+### `ObserveNeedsAttentionEndTakenByCompletedRunBefore`
+- From: `NeedsAttention`
+- On: `RecordEndTakenByCompletedRun`()
+- Guards:
+  - ``
+- Emits: `EndTakenByCompletedRunRecorded`
 - To: `NeedsAttention`
 
 ## Coverage

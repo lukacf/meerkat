@@ -53,13 +53,13 @@ pub use builder::CommsDispatcherConfig;
 pub use builder::McpDispatcherConfig;
 #[cfg(not(target_arch = "wasm32"))]
 pub use builder::{BuiltinDispatcherConfig, ToolDispatcherBuilder, build_builtin_dispatcher};
-#[cfg(feature = "comms")]
-pub use builtin::CommsToolSurface;
 pub use builtin::{
     BuiltinTool, BuiltinToolConfig, BuiltinToolEntry, BuiltinToolError, CompositeDispatcher,
     CompositeDispatcherError, EnforcedToolPolicy, MemoryTaskStore, ResolvedToolPolicy, TaskStore,
     ToolMode, ToolPolicyLayer,
 };
+#[cfg(feature = "comms")]
+pub use builtin::{CommsToolSurface, RuntimeArrivalAcknowledger};
 #[cfg(not(target_arch = "wasm32"))]
 pub use builtin::{FileTaskStore, ensure_rkat_dir, ensure_rkat_dir_async, find_project_root};
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
@@ -87,7 +87,7 @@ pub fn link_embedded_registrations() {}
 inventory::submit! {
     meerkat_capabilities::CapabilityRegistration {
         id: meerkat_capabilities::CapabilityId::Builtins,
-        description: "Built-in tools: task_list, task_create, task_get, task_update, datetime, apply_patch, view_image, generate_image, blob_save_file, blob_load_file, blob_inspect",
+        description: "Built-in tools: task_list, task_create, task_get, task_update, datetime, apply_patch, view_image, generate_image, blob_save_file, blob_load_file, blob_inspect, no_action",
         scope: meerkat_capabilities::CapabilityScope::Universal,
         requires_feature: None,
         prerequisites: &[],

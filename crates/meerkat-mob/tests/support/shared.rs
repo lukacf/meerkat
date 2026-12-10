@@ -75,11 +75,12 @@ use self::meerkat_mob::runtime::bridge_protocol::{
     WireSpawnContinuityIntent, portable_member_spec_digest,
 };
 use self::meerkat_mob::runtime::host_actor::{
-    HostBindingDeletionAuthority, HostBindingPersistenceAuthority, HostCapabilityFacts,
-    HostDescriptorSink, HostMemberSubstrate, MemberRowPersistenceAuthority, MobHostActorConfig,
-    MobHostActorError, MobHostActorHandle, MobHostBindingPersistence, MobHostBindingRecord,
-    MobHostRevocationReceipt, ProviderPresenceProbe, ProviderPresenceProbeError,
-    RuntimeStoreHostBindingPersistence, TurnOutcomeAckPersistenceAuthority,
+    ForkedParticipantObligationAuthority, HostBindingDeletionAuthority,
+    HostBindingPersistenceAuthority, HostCapabilityFacts, HostDescriptorSink, HostMemberSubstrate,
+    MemberRowPersistenceAuthority, MobHostActorConfig, MobHostActorError, MobHostActorHandle,
+    MobHostBindingPersistence, MobHostBindingRecord, MobHostRevocationReceipt,
+    ProviderPresenceProbe, ProviderPresenceProbeError, RuntimeStoreHostBindingPersistence,
+    TrackedInputCancelPersistenceAuthority, TurnOutcomeAckPersistenceAuthority,
     TurnOutcomePendingPersistenceAuthority, TurnOutcomePersistenceAuthority,
     build_host_comms_runtime, spawn_mob_host_actor,
 };
@@ -375,6 +376,11 @@ pub struct HostFixtureOptions {
     /// actor must fail-stop; a fresh actor over the same store recovers the
     /// committed terminal exactly.
     pub persistence_ack_loss: HostPersistenceAckLossFault,
+    /// Lose the host's turn-outcome record writes before they commit (see
+    /// [`TurnOutcomeRecordWriteFault`]). The actor keeps serving and the
+    /// tracked turn stays Pending. A restore composes the ordinary
+    /// persistence again.
+    pub turn_outcome_record_write_fault: Option<Arc<TurnOutcomeRecordWriteFault>>,
     /// Stable host identity across fixture "restarts" (§20.3 identity_dir
     /// analogue). `None` ⇒ fresh keypair.
     pub identity_secret: Option<[u8; 32]>,
@@ -494,6 +500,7 @@ impl HostFixtureOptions {
             runtime_store: None,
             failing_persistence: false,
             persistence_ack_loss: HostPersistenceAckLossFault::None,
+            turn_outcome_record_write_fault: None,
             identity_secret: None,
             member_substrate: MemberSubstrateOption::None,
             member_realm: None,
@@ -597,10 +604,15 @@ pub enum MemberSubstrateOption {
 /// Host B's member realm: durable session roots + runtime store that survive
 /// a fixture restart (the revival rows rebuild the service over the SAME
 /// realm — §15.7 / A20).
+///
+/// The realm's blob store survives a fixture restart too, as a daemon
+/// realm's store does: a row puts a blob there before the daemon starts and
+/// finds it after a restart.
 pub struct MemberRealm {
     pub temp: tempfile::TempDir,
     pub paths: ControllingMobPaths,
     pub runtime_store: Arc<dyn meerkat_runtime::RuntimeStore>,
+    pub blob_store: Arc<dyn meerkat_core::BlobStore>,
 }
 
 pub fn member_realm() -> Arc<MemberRealm> {
@@ -614,6 +626,7 @@ pub fn member_realm() -> Arc<MemberRealm> {
         temp,
         paths,
         runtime_store,
+        blob_store: Arc::new(meerkat_store::MemoryBlobStore::default()),
     })
 }
 
@@ -691,11 +704,17 @@ impl MaterializePreflightProbe for ScriptedPreflightProbe {
 /// call typed. Everything the materialize/release arc touches delegates; only
 /// the logical create operation is intercepted, regardless of which exact
 /// actor/boundary-aware trait entry point carries it.
+pub type MemberBuildCustomizer =
+    Arc<dyn Fn(&mut meerkat_core::service::SessionBuildOptions) + Send + Sync>;
+
 pub struct FailingOnceSessionService {
     inner: Arc<dyn meerkat_mob::MobSessionService>,
     fail_create_call: Option<u64>,
     create_calls: AtomicU64,
     failed_once: AtomicBool,
+    /// The error the next create answers instead of reaching the inner
+    /// service, once ([`Self::fail_next_create_with`]).
+    next_create_error: std::sync::Mutex<Option<fn() -> meerkat_core::service::SessionError>>,
     corrupt_create_result_call: Option<u64>,
     corrupted_create_result_once: AtomicBool,
     actual_session_id: std::sync::Mutex<Option<meerkat_core::SessionId>>,
@@ -705,9 +724,13 @@ pub struct FailingOnceSessionService {
     fail_projection_drain: bool,
     projection_drain_failed_once: AtomicBool,
     recorded_creates: std::sync::Mutex<Vec<RecordedMemberCreate>>,
+    build_customizer: std::sync::Mutex<Option<MemberBuildCustomizer>>,
     recorded_instruction_records: std::sync::Mutex<Vec<RecordedInstructionRecord>>,
     instruction_record_gate: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     instruction_records_held: AtomicU64,
+    resume_verdict_gate:
+        std::sync::Mutex<Option<(meerkat_core::SessionId, Arc<tokio::sync::Semaphore>)>>,
+    resume_verdicts_held: AtomicU64,
     keep_durable_tails: AtomicBool,
     withheld_durable_tails: std::sync::Mutex<Option<meerkat_core::service::DurableResumeHold>>,
     fail_durable_tail_settles: AtomicBool,
@@ -715,6 +738,8 @@ pub struct FailingOnceSessionService {
     session_load_faults:
         std::sync::Mutex<std::collections::BTreeMap<meerkat_core::SessionId, SessionLoadFault>>,
     session_loads: std::sync::Mutex<std::collections::BTreeMap<meerkat_core::SessionId, u64>>,
+    runtime_turn_refusals_remaining: AtomicU64,
+    runtime_turns_refused: AtomicU64,
 }
 
 /// What [`FailingOnceSessionService::fail_session_loads`] answers for every
@@ -811,6 +836,7 @@ impl FailingOnceSessionService {
             fail_create_call,
             create_calls: AtomicU64::new(0),
             failed_once: AtomicBool::new(false),
+            next_create_error: std::sync::Mutex::new(None),
             corrupt_create_result_call,
             corrupted_create_result_once: AtomicBool::new(false),
             actual_session_id: std::sync::Mutex::new(None),
@@ -820,16 +846,57 @@ impl FailingOnceSessionService {
             fail_projection_drain,
             projection_drain_failed_once: AtomicBool::new(false),
             recorded_creates: std::sync::Mutex::new(Vec::new()),
+            build_customizer: std::sync::Mutex::new(None),
             recorded_instruction_records: std::sync::Mutex::new(Vec::new()),
             instruction_record_gate: std::sync::Mutex::new(None),
             instruction_records_held: AtomicU64::new(0),
+            resume_verdict_gate: std::sync::Mutex::new(None),
+            resume_verdicts_held: AtomicU64::new(0),
             keep_durable_tails: AtomicBool::new(false),
             withheld_durable_tails: std::sync::Mutex::new(None),
             fail_durable_tail_settles: AtomicBool::new(false),
             durable_tail_settle_failed: AtomicBool::new(false),
             session_load_faults: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             session_loads: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            runtime_turn_refusals_remaining: AtomicU64::new(0),
+            runtime_turns_refused: AtomicU64::new(0),
         })
+    }
+
+    /// Answer the next create with `make`'s error instead of reaching the
+    /// inner service, once: a create the session service cannot serve now.
+    /// The inner service sees nothing of that create, so what the stores
+    /// hold of it afterwards is what its caller prepared before it asked.
+    pub fn fail_next_create_with(&self, make: fn() -> meerkat_core::service::SessionError) {
+        *self
+            .next_create_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(make);
+    }
+
+    /// Answer the next `count` runtime turns with a refused reasoning effort
+    /// level before anything is applied, as a session's build refuses one:
+    /// the request is refused with nothing applied, so the runtime ends the
+    /// turn's input as never executed, with the failed run's receipt.
+    pub fn refuse_next_runtime_turns(&self, count: u64) {
+        self.runtime_turn_refusals_remaining
+            .store(count, Ordering::SeqCst);
+    }
+
+    /// How many runtime turns this service refused so far.
+    pub fn runtime_turns_refused(&self) -> u64 {
+        self.runtime_turns_refused.load(Ordering::SeqCst)
+    }
+
+    /// The refusal [`Self::refuse_next_runtime_turns`] answers with.
+    pub fn refused_runtime_turn() -> meerkat_core::ReasoningEffortRefusal {
+        serde_json::from_value(serde_json::json!({
+            "requested": "max", "provider": "anthropic", "model": "claude-opus-4-5",
+            "route": {"backend": "anthropic_api", "api": "messages"},
+            "reason": "unsupported_level", "supported": ["low", "medium", "high"],
+            "facts": "catalog",
+        }))
+        .expect("a reasoning effort refusal")
     }
 
     /// Answer every persisted read of `session_id` with `fault`'s typed
@@ -886,7 +953,16 @@ impl FailingOnceSessionService {
             .clone()
     }
 
-    fn record_create(&self, req: &meerkat_core::service::CreateSessionRequest) {
+    /// Host-owned build inputs, forwarded through the real factory unchanged.
+    /// Only test fixtures opt into this hook; no authority is forged here.
+    pub fn set_build_customizer(&self, customizer: MemberBuildCustomizer) {
+        *self.build_customizer.lock().unwrap() = Some(customizer);
+    }
+
+    fn record_create(&self, req: &mut meerkat_core::service::CreateSessionRequest) {
+        if let Some(customizer) = self.build_customizer.lock().unwrap().as_ref() {
+            customizer(req.build.as_mut().expect("member create has build options"));
+        }
         self.recorded_creates
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -917,6 +993,59 @@ impl FailingOnceSessionService {
     /// [`Self::hold_instruction_records`].
     pub fn instruction_records_held(&self) -> u64 {
         self.instruction_records_held.load(Ordering::SeqCst)
+    }
+
+    /// Hold every resume verdict of `session_id`, once its owner issued it,
+    /// until the returned gate has a permit for it
+    /// ([`tokio::sync::Semaphore::add_permits`]). The restore that asked for
+    /// the verdict stands between it and the member's provision meanwhile.
+    pub fn hold_resume_verdicts(
+        &self,
+        session_id: meerkat_core::SessionId,
+    ) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *self
+            .resume_verdict_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((session_id, Arc::clone(&gate)));
+        gate
+    }
+
+    /// Hold no later resume verdict. One already at the gate still waits for
+    /// its permit.
+    pub fn serve_resume_verdicts(&self) {
+        *self
+            .resume_verdict_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// How many resume verdicts reached the gate of
+    /// [`Self::hold_resume_verdicts`].
+    pub fn resume_verdicts_held(&self) -> u64 {
+        self.resume_verdicts_held.load(Ordering::SeqCst)
+    }
+
+    /// Wait at the gate of [`Self::hold_resume_verdicts`], if it holds
+    /// `session_id`'s verdicts.
+    async fn hold_resume_verdict(&self, session_id: &meerkat_core::SessionId) {
+        let gate = {
+            let held = self
+                .resume_verdict_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            held.as_ref()
+                .filter(|(held_session, _)| held_session == session_id)
+                .map(|(_, gate)| Arc::clone(gate))
+        };
+        if let Some(gate) = gate {
+            self.resume_verdicts_held.fetch_add(1, Ordering::SeqCst);
+            gate.acquire()
+                .await
+                .expect("the resume verdict gate stays open")
+                .forget();
+        }
     }
 
     /// Keep every durable tail at a cold start: the settle answers as the
@@ -986,6 +1115,14 @@ impl FailingOnceSessionService {
 
     fn begin_create_call(&self) -> Result<u64, meerkat_core::service::SessionError> {
         let call = self.create_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(make) = self
+            .next_create_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            return Err(make());
+        }
         if self.fail_create_call == Some(call) && !self.failed_once.swap(true, Ordering::SeqCst) {
             return Err(meerkat_core::service::SessionError::FailedWithData {
                 message: format!("injected test create_session call {call} failure"),
@@ -1027,7 +1164,8 @@ impl meerkat_core::service::SessionService for FailingOnceSessionService {
         &self,
         req: meerkat_core::service::CreateSessionRequest,
     ) -> Result<meerkat_core::RunResult, meerkat_core::service::SessionError> {
-        self.record_create(&req);
+        let mut req = req;
+        self.record_create(&mut req);
         let call = self.begin_create_call()?;
         let result = self.inner.create_session(req).await?;
         Ok(self.finish_create_call(call, result))
@@ -1267,18 +1405,24 @@ impl meerkat_mob::MobSessionService for FailingOnceSessionService {
         &self,
         session_id: &meerkat_core::SessionId,
     ) -> Result<meerkat_mob::SessionResumeVerdict, meerkat_core::service::SessionError> {
-        self.inner
+        let verdict = self
+            .inner
             .materialize_session_resume_verdict(session_id)
-            .await
+            .await;
+        self.hold_resume_verdict(session_id).await;
+        verdict
     }
 
     async fn materialize_session_resume_verdict_under_runtime_turn_boundary(
         &self,
         session_id: &meerkat_core::SessionId,
     ) -> Result<meerkat_mob::SessionResumeVerdict, meerkat_core::service::SessionError> {
-        self.inner
+        let verdict = self
+            .inner
             .materialize_session_resume_verdict_under_runtime_turn_boundary(session_id)
-            .await
+            .await;
+        self.hold_resume_verdict(session_id).await;
+        verdict
     }
 
     async fn settle_durable_tail_before_cold_start(
@@ -1369,7 +1513,8 @@ impl meerkat_mob::MobSessionService for FailingOnceSessionService {
         &self,
         req: meerkat_core::service::CreateSessionRequest,
     ) -> Result<meerkat_core::RunResult, meerkat_core::service::SessionError> {
-        self.record_create(&req);
+        let mut req = req;
+        self.record_create(&mut req);
         let call = self.begin_create_call()?;
         let result = self
             .inner
@@ -1384,7 +1529,8 @@ impl meerkat_mob::MobSessionService for FailingOnceSessionService {
         resume_preparation: Option<meerkat_mob::SessionResumePreparationReceipt>,
         actor_witness_slot: &meerkat_session::LiveSessionActorWitnessSlot,
     ) -> Result<meerkat_core::RunResult, meerkat_core::service::SessionError> {
-        self.record_create(&req);
+        let mut req = req;
+        self.record_create(&mut req);
         let call = self.begin_create_call()?;
         let result = self
             .inner
@@ -1402,7 +1548,8 @@ impl meerkat_mob::MobSessionService for FailingOnceSessionService {
         req: meerkat_core::service::CreateSessionRequest,
         authorization: meerkat_runtime::ArchivedSessionActorMaterializationAuthorization,
     ) -> Result<meerkat_core::RunResult, meerkat_core::service::SessionError> {
-        self.record_create(&req);
+        let mut req = req;
+        self.record_create(&mut req);
         let call = self.begin_create_call()?;
         let result = self
             .inner
@@ -1416,7 +1563,8 @@ impl meerkat_mob::MobSessionService for FailingOnceSessionService {
         req: meerkat_core::service::CreateSessionRequest,
         authorization: meerkat_runtime::ArchivedSessionActorMaterializationAuthorization,
     ) -> Result<meerkat_core::RunResult, meerkat_core::service::SessionError> {
-        self.record_create(&req);
+        let mut req = req;
+        self.record_create(&mut req);
         let call = self.begin_create_call()?;
         let result = self
             .inner
@@ -1435,7 +1583,8 @@ impl meerkat_mob::MobSessionService for FailingOnceSessionService {
         resume_preparation: meerkat_mob::SessionResumePreparationReceipt,
         actor_witness_slot: &meerkat_session::LiveSessionActorWitnessSlot,
     ) -> Result<meerkat_core::RunResult, meerkat_core::service::SessionError> {
-        self.record_create(&req);
+        let mut req = req;
+        self.record_create(&mut req);
         let call = self.begin_create_call()?;
         let result = self
             .inner
@@ -1528,8 +1677,38 @@ impl meerkat_mob::MobSessionService for FailingOnceSessionService {
         meerkat_core::lifecycle::core_executor::CoreApplyOutput,
         meerkat_core::service::SessionError,
     > {
+        if self
+            .runtime_turn_refusals_remaining
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                remaining.checked_sub(1)
+            })
+            .is_ok()
+        {
+            self.runtime_turns_refused.fetch_add(1, Ordering::SeqCst);
+            return Err(meerkat_core::service::SessionError::Agent(
+                meerkat_core::error::AgentError::ReasoningEffortRefused(Box::new(
+                    Self::refused_runtime_turn(),
+                )),
+            ));
+        }
         self.inner
             .apply_runtime_turn(session_id, run_id, req, boundary, contributing_input_ids)
+            .await
+    }
+
+    /// A refused turn's directed input ends with an interaction terminal the
+    /// runtime publishes through this service: forwarded, since the trait's
+    /// default refuses every publication.
+    async fn publish_interaction_terminals_for_actor(
+        &self,
+        actor_witness: &meerkat_session::LiveSessionActorWitness,
+        events: &[meerkat_core::event::AgentEvent],
+    ) -> Result<
+        Vec<meerkat_core::lifecycle::core_executor::CoreInteractionTerminalPublicationReceipt>,
+        meerkat_core::service::SessionError,
+    > {
+        self.inner
+            .publish_interaction_terminals_for_actor(actor_witness, events)
             .await
     }
 
@@ -2075,6 +2254,203 @@ impl MobHostBindingPersistence for PostCommitUncertainHostBindingPersistence {
     }
 }
 
+/// How many of a host's turn-outcome record writes are lost before they
+/// commit, shared between the fixture's persistence and the row that reads
+/// it. Such a write changes nothing in the store and answers a typed error,
+/// so the actor's exact re-read proves a definite no-write: the actor keeps
+/// serving, its authority keeps the tracked turn Pending, and the watcher
+/// that asked for the record ends without one. Unlike
+/// [`HostPersistenceAckLossFault::TurnOutcomeRecord`], which commits the
+/// record and loses only its answer, nothing here is recorded.
+pub struct TurnOutcomeRecordWriteFault {
+    remaining: AtomicU64,
+    lost: AtomicU64,
+}
+
+impl TurnOutcomeRecordWriteFault {
+    /// Lose the first `count` record writes.
+    pub fn losing_first(count: u64) -> Arc<Self> {
+        Arc::new(Self {
+            remaining: AtomicU64::new(count),
+            lost: AtomicU64::new(0),
+        })
+    }
+
+    /// Lose every record write until [`Self::heal`].
+    pub fn losing_every_write() -> Arc<Self> {
+        Self::losing_first(u64::MAX)
+    }
+
+    /// Let every later record write through.
+    pub fn heal(&self) {
+        self.remaining.store(0, Ordering::SeqCst);
+    }
+
+    /// How many record writes were lost so far.
+    pub fn lost_writes(&self) -> u64 {
+        self.lost.load(Ordering::SeqCst)
+    }
+
+    fn loses_this_write(&self) -> bool {
+        let loses = self
+            .remaining
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                if remaining == u64::MAX {
+                    Some(remaining)
+                } else {
+                    remaining.checked_sub(1)
+                }
+            })
+            .is_ok();
+        if loses {
+            self.lost.fetch_add(1, Ordering::SeqCst);
+        }
+        loses
+    }
+}
+
+/// The ordinary R8 persistence, except that the turn-outcome record write
+/// is lost before it commits while its [`TurnOutcomeRecordWriteFault`] says
+/// so. Every other region is written honestly.
+pub struct LosingTurnOutcomeRecordHostBindingPersistence {
+    inner: RuntimeStoreHostBindingPersistence,
+    fault: Arc<TurnOutcomeRecordWriteFault>,
+}
+
+#[async_trait::async_trait]
+impl MobHostBindingPersistence for LosingTurnOutcomeRecordHostBindingPersistence {
+    async fn list_records(&self) -> Result<Vec<(String, MobHostBindingRecord)>, MobHostActorError> {
+        self.inner.list_records().await
+    }
+
+    async fn load(&self, mob_id: &str) -> Result<Option<MobHostBindingRecord>, MobHostActorError> {
+        self.inner.load(mob_id).await
+    }
+
+    async fn list_revocations(
+        &self,
+    ) -> Result<Vec<(String, MobHostRevocationReceipt)>, MobHostActorError> {
+        self.inner.list_revocations().await
+    }
+
+    async fn load_revocation(
+        &self,
+        mob_id: &str,
+    ) -> Result<Option<MobHostRevocationReceipt>, MobHostActorError> {
+        self.inner.load_revocation(mob_id).await
+    }
+
+    async fn put_if_absent(
+        &self,
+        mob_id: &str,
+        record: &MobHostBindingRecord,
+        authority: &HostBindingPersistenceAuthority,
+    ) -> Result<bool, MobHostActorError> {
+        self.inner.put_if_absent(mob_id, record, authority).await
+    }
+
+    async fn compare_and_put(
+        &self,
+        mob_id: &str,
+        expected: &MobHostBindingRecord,
+        next: &MobHostBindingRecord,
+        authority: &HostBindingPersistenceAuthority,
+    ) -> Result<bool, MobHostActorError> {
+        self.inner
+            .compare_and_put(mob_id, expected, next, authority)
+            .await
+    }
+
+    async fn compare_and_put_member_rows(
+        &self,
+        mob_id: &str,
+        expected: &MobHostBindingRecord,
+        next: &MobHostBindingRecord,
+        authority: &MemberRowPersistenceAuthority,
+    ) -> Result<bool, MobHostActorError> {
+        self.inner
+            .compare_and_put_member_rows(mob_id, expected, next, authority)
+            .await
+    }
+
+    async fn compare_and_put_turn_outcome_pending(
+        &self,
+        mob_id: &str,
+        expected: &MobHostBindingRecord,
+        next: &MobHostBindingRecord,
+        authority: &TurnOutcomePendingPersistenceAuthority,
+    ) -> Result<bool, MobHostActorError> {
+        self.inner
+            .compare_and_put_turn_outcome_pending(mob_id, expected, next, authority)
+            .await
+    }
+
+    async fn compare_and_put_turn_outcomes(
+        &self,
+        mob_id: &str,
+        expected: &MobHostBindingRecord,
+        next: &MobHostBindingRecord,
+        authority: &TurnOutcomePersistenceAuthority,
+    ) -> Result<bool, MobHostActorError> {
+        if self.fault.loses_this_write() {
+            return Err(MobHostActorError::Internal {
+                detail: "injected turn-outcome record write loss before commit".to_string(),
+            });
+        }
+        self.inner
+            .compare_and_put_turn_outcomes(mob_id, expected, next, authority)
+            .await
+    }
+
+    async fn compare_and_put_turn_outcome_ack(
+        &self,
+        mob_id: &str,
+        expected: &MobHostBindingRecord,
+        next: &MobHostBindingRecord,
+        authority: &TurnOutcomeAckPersistenceAuthority,
+    ) -> Result<bool, MobHostActorError> {
+        self.inner
+            .compare_and_put_turn_outcome_ack(mob_id, expected, next, authority)
+            .await
+    }
+
+    async fn compare_and_put_tracked_input_cancel(
+        &self,
+        mob_id: &str,
+        expected: &MobHostBindingRecord,
+        next: &MobHostBindingRecord,
+        authority: &TrackedInputCancelPersistenceAuthority,
+    ) -> Result<bool, MobHostActorError> {
+        self.inner
+            .compare_and_put_tracked_input_cancel(mob_id, expected, next, authority)
+            .await
+    }
+
+    async fn compare_and_put_forked_participant_obligations(
+        &self,
+        mob_id: &str,
+        expected: &MobHostBindingRecord,
+        next: &MobHostBindingRecord,
+        authority: &ForkedParticipantObligationAuthority,
+    ) -> Result<bool, MobHostActorError> {
+        self.inner
+            .compare_and_put_forked_participant_obligations(mob_id, expected, next, authority)
+            .await
+    }
+
+    async fn revoke(
+        &self,
+        mob_id: &str,
+        expected: &MobHostBindingRecord,
+        receipt: &MobHostRevocationReceipt,
+        authority: &HostBindingDeletionAuthority,
+    ) -> Result<bool, MobHostActorError> {
+        self.inner
+            .revoke(mob_id, expected, receipt, authority)
+            .await
+    }
+}
+
 /// Everything the W2 daemon composes, minus the CLI: real loopback acceptor
 /// (port 0), host identity comms runtime with NO listener of its own (ingress
 /// comes from the acceptor), the mob host actor with recover-or-create over
@@ -2387,7 +2763,21 @@ impl PartitionedHostDaemon {
     /// boot rejects invalid durable authority instead of panicking inside the
     /// fixture helper.
     pub async fn restore_result(self) -> Result<HostDaemonFixture, MobHostActorError> {
-        self.restore_result_with_faults(false, false).await
+        self.restore_result_with_faults(false, false, None).await
+    }
+
+    /// [`Self::restore`], with the model client the restored daemon builds
+    /// its members with. The partitioned daemon keeps no member client of
+    /// its own, so a plain restore composes the default test client whatever
+    /// client the daemon had before; a row that takes a member turn after
+    /// the restore and reads its reply hands the client back here.
+    pub async fn restore_with_member_llm_client(
+        self,
+        member_llm_client: Arc<dyn meerkat_client::LlmClient>,
+    ) -> HostDaemonFixture {
+        self.restore_result_with_faults(false, false, Some(member_llm_client))
+            .await
+            .expect("restore partitioned host daemon over durable truth with a member client")
     }
 
     /// Restore over the retained durable rows while making member-region CAS
@@ -2395,7 +2785,7 @@ impl PartitionedHostDaemon {
     /// the injector again, which lets recovery tests prove the same snapshot
     /// remains retryable after a definite no-write.
     pub async fn restore_with_failing_member_region_persistence(self) -> HostDaemonFixture {
-        self.restore_result_with_faults(true, false)
+        self.restore_result_with_faults(true, false, None)
             .await
             .expect("restore partitioned host with failing member-region persistence")
     }
@@ -2403,7 +2793,7 @@ impl PartitionedHostDaemon {
     /// Restore with a one-shot attach-window failure during boot revival.
     /// The same durable row can then be retried through MaterializeReplay.
     pub async fn restore_with_stopping_first_executor_after_ensure(self) -> HostDaemonFixture {
-        self.restore_result_with_faults(false, true)
+        self.restore_result_with_faults(false, true, None)
             .await
             .expect("restore partitioned host with stopped first revived executor")
     }
@@ -2412,8 +2802,10 @@ impl PartitionedHostDaemon {
         self,
         failing_member_region_persistence: bool,
         stop_first_executor_after_ensure: bool,
+        member_llm_client: Option<Arc<dyn meerkat_client::LlmClient>>,
     ) -> Result<HostDaemonFixture, MobHostActorError> {
         spawn_host_daemon_fixture(HostFixtureOptions {
+            member_llm_client,
             runtime_store: Some(self.store),
             identity_secret: Some(self.identity_secret),
             member_substrate: self.member_substrate,
@@ -2539,8 +2931,7 @@ pub async fn spawn_host_daemon_fixture(
         }
         MemberSubstrateOption::PersistentTemp => {
             let realm = opts.member_realm.clone().unwrap_or_else(member_realm);
-            let blob_store: Arc<dyn meerkat_core::BlobStore> =
-                Arc::new(meerkat_store::MemoryBlobStore::default());
+            let blob_store = Arc::clone(&realm.blob_store);
             let service = persistent_service_with_client_and_blob_store(
                 &realm.paths,
                 Arc::clone(&realm.runtime_store),
@@ -2678,6 +3069,11 @@ pub async fn spawn_host_daemon_fixture(
             RuntimeStoreHostBindingPersistence::new(Arc::clone(&store)),
             opts.persistence_ack_loss,
         ))
+    } else if let Some(fault) = opts.turn_outcome_record_write_fault.clone() {
+        Arc::new(LosingTurnOutcomeRecordHostBindingPersistence {
+            inner: RuntimeStoreHostBindingPersistence::new(Arc::clone(&store)),
+            fault,
+        })
     } else if opts.failing_member_region_persistence {
         Arc::new(FailingCasHostBindingPersistence {
             inner: RuntimeStoreHostBindingPersistence::new(Arc::clone(&store)),
@@ -2866,6 +3262,9 @@ pub struct ScriptedV7State {
     /// `UnsupportedProtocolVersion`: a host downgraded after it answered
     /// the probe.
     refuse_next_v7_materialize: bool,
+    /// The outcome word this host answers a `QuiesceMember` with while it
+    /// answers the probe (`Features`): `None` never answers it.
+    quiesce_outcome: Option<&'static str>,
     /// The `command` name of every request received, in order.
     command_kinds: Vec<String>,
     /// The `command` name and the cause of every request this host refused,
@@ -2936,6 +3335,19 @@ fn scripted_v7_answer(
             Some(ScriptedV7Answer::Reply(
                 serde_json::json!({ "result": "host_features", "features": features }),
             ))
+        }
+        // The quiesce of a retiring placed member: the scripted outcome,
+        // with the residency the command names echoed, or no answer.
+        ScriptedV7Mode::Features(_) if kind == "quiesce_member" => {
+            Some(match state.quiesce_outcome {
+                Some(outcome) => ScriptedV7Answer::Reply(serde_json::json!({
+                    "result": "member_quiesced",
+                    "agent_identity": params["agent_identity"],
+                    "generation": params["generation"],
+                    "outcome": { "outcome": outcome },
+                })),
+                None => ScriptedV7Answer::Hold,
+            })
         }
         _ if kind == "materialize_member"
             && std::mem::take(&mut state.refuse_next_v7_materialize) =>
@@ -3121,6 +3533,12 @@ impl ScriptedHostPeer {
     /// How this host answers commands stamped above protocol V6.
     pub fn serve_v7(&self, mode: ScriptedV7Mode) {
         self.v7_state().mode = mode;
+    }
+
+    /// The outcome word this host answers a `QuiesceMember` with while it
+    /// answers the `HostFeatures` probe; `None` never answers it.
+    pub fn script_quiesce_outcome(&self, outcome: Option<&'static str>) {
+        self.v7_state().quiesce_outcome = outcome;
     }
 
     /// Refuse the next V7 `MaterializeMember` with
@@ -4457,6 +4875,39 @@ fn persistent_service_with_builder_in_realm<B: meerkat_session::SessionAgentBuil
     )
 }
 
+/// The address the fixture services of this process give their sessions'
+/// socket comms ([`use_socket_member_comms_in_this_process`]); `None` keeps
+/// in-process comms.
+static SOCKET_MEMBER_COMMS: std::sync::Mutex<Option<std::net::SocketAddr>> =
+    std::sync::Mutex::new(None);
+
+/// From now on every fixture session service created in this process builds
+/// its sessions with socket comms: a member gets a signed TCP listener of
+/// its own at `address`, so another process can dial it while it is built.
+/// In-process comms, the default, give a member no address another process
+/// can dial. A fixed port keeps the member's address across a release and a
+/// wake; port 0 gives every build a new one. The switch is the process's,
+/// not a mob's: a row sets it in a process of its own, before it creates
+/// the mob, and spawns one member.
+pub fn use_socket_member_comms_in_this_process(address: std::net::SocketAddr) {
+    *SOCKET_MEMBER_COMMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(address);
+}
+
+/// The configuration the fixture's sessions are built from.
+fn fixture_session_config() -> meerkat::Config {
+    let mut config = meerkat::Config::default();
+    if let Some(address) = *SOCKET_MEMBER_COMMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        config.comms.mode = meerkat_core::config::CommsRuntimeMode::Tcp;
+        config.comms.address = Some(address.to_string());
+    }
+    config
+}
+
 fn persistent_service_with_builder_and_blob_store_in_realm<
     B: meerkat_session::SessionAgentBuilder + 'static,
 >(
@@ -4475,7 +4926,7 @@ fn persistent_service_with_builder_and_blob_store_in_realm<
         .context_root(paths.context_root.clone())
         .builtins(true)
         .comms(true);
-    let mut builder = meerkat::FactoryAgentBuilder::new(factory, meerkat::Config::default());
+    let mut builder = meerkat::FactoryAgentBuilder::new(factory, fixture_session_config());
     builder.default_llm_client = Some(client);
     // Workgraph-profiled members build fail-closed without installed
     // WorkGraph tools (the persistence-bundle default in production).
@@ -6238,6 +6689,75 @@ pub fn scripted_member_client_completing_for_provider(
     Arc::new(ScriptedCompletingClient {
         text: text.to_string(),
         provider,
+    })
+}
+
+/// Every stream completes with the text the file at `path` holds when the
+/// stream is asked for: the file is read again for each request and the
+/// client keeps no copy of it.
+struct FileReplyingClient {
+    path: std::path::PathBuf,
+    provider: meerkat_core::Provider,
+}
+
+#[async_trait::async_trait]
+impl meerkat_client::LlmClient for FileReplyingClient {
+    fn project_replay_messages(
+        &self,
+        messages: &[meerkat_core::Message],
+    ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+        Ok(messages.to_vec())
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: &'a meerkat_client::LlmRequest,
+    ) -> meerkat_client::types::LlmStream<'a> {
+        // A file that cannot be read answers a text that says so: a row that
+        // looks for the file's value then fails on what the reply holds.
+        let text = std::fs::read_to_string(&self.path).unwrap_or_else(|error| {
+            format!(
+                "the reply file {} could not be read: {error}",
+                self.path.display()
+            )
+        });
+        let events = vec![
+            meerkat_client::LlmEvent::TextDelta {
+                delta: text,
+                meta: None,
+            },
+            meerkat_client::LlmEvent::UsageUpdate {
+                usage: meerkat_core::TurnUsage::host_declared(
+                    self.provider,
+                    &request.model,
+                    meerkat_core::Usage::default(),
+                ),
+            },
+            meerkat_client::LlmEvent::Done {
+                outcome: meerkat_client::LlmDoneOutcome::success(meerkat_core::StopReason::EndTurn),
+            },
+        ];
+        Box::pin(futures::stream::iter(events.into_iter().map(Ok)))
+    }
+
+    fn provider(&self) -> meerkat_core::Provider {
+        self.provider
+    }
+
+    async fn health_check(&self) -> Result<(), meerkat_client::LlmError> {
+        Ok(())
+    }
+}
+
+/// A member client whose every turn completes with the text the file at
+/// `path` holds at that turn (read again for each request; no copy is
+/// kept), so a reply shows what the file held when the member answered.
+pub fn member_client_replying_from_file(
+    path: impl Into<std::path::PathBuf>,
+) -> Arc<dyn meerkat_client::LlmClient> {
+    Arc::new(FileReplyingClient {
+        path: path.into(),
+        provider: meerkat_core::Provider::Anthropic,
     })
 }
 

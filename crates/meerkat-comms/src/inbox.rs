@@ -14,6 +14,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::{Notify, oneshot};
 
+mod delivered;
+
 use crate::classify::{IngressClassificationContext, PeerCommsHandleSlot, PreparedIngressItem};
 use crate::peer_types::PeerIngressState;
 use crate::trust::TrustStore;
@@ -146,6 +148,12 @@ pub(crate) struct ClassifiedInboxEntry {
     /// The governed work the item was sent under, when an in-process sender
     /// carried one.
     pub(crate) governed_send_origin: Option<meerkat_core::GovernedSendOrigin>,
+    /// The delivery marks an authenticated sender put on its peer message;
+    /// empty for an item of any other sender. Read only where the queue
+    /// claim is built.
+    pub(crate) message_marks: meerkat_core::comms::PeerMessageMarks,
+    /// Wall-clock time at which the queue admitted the item.
+    pub(crate) enqueued_at: meerkat_core::time_compat::SystemTime,
 }
 
 /// Internal admission decision paired with the peer-trust diagnostic that the
@@ -190,6 +198,9 @@ struct ClassifiedInboxQueue {
     runtime_handover_count: u64,
     terminal_outcomes: meerkat_core::interaction::PeerIngressTerminalOutcomeCounts,
     last_delivery_correlation: Option<meerkat_core::interaction::PeerIngressDeliveryCorrelation>,
+    /// What the queue keeps of the items it handed off: rows and counts per
+    /// sender. Written at the exact hand-off and nowhere else.
+    delivered: delivered::DeliveredRecord,
 }
 
 #[derive(Debug, Clone)]
@@ -291,7 +302,39 @@ impl ClassifiedInboxQueue {
             runtime_handover_count: 0,
             terminal_outcomes: Default::default(),
             last_delivery_correlation: None,
+            delivered: delivered::DeliveredRecord::default(),
         }
+    }
+
+    /// Record one exact hand-off as typed state of the queue: the delivered
+    /// row. Called where an item leaves the queue for its consumer, with the
+    /// item that left; it holds none of the content.
+    fn record_delivered(
+        &mut self,
+        entry: &ClassifiedInboxEntry,
+        interaction_id: Option<InteractionId>,
+        runtime_input_id: Option<meerkat_core::lifecycle::InputId>,
+        outcome: meerkat_core::PeerIngressDeliveredOutcome,
+    ) {
+        let mut row = meerkat_core::PeerIngressDeliveredSnapshot::new(
+            entry.raw_item_id,
+            entry.class,
+            entry.kind,
+            entry.enqueued_at,
+            meerkat_core::time_compat::SystemTime::now(),
+            outcome,
+        );
+        row.interaction_id = interaction_id;
+        row.canonical_peer_id = entry.ingress_fact.canonical_peer_id;
+        row.display_name = entry.ingress_fact.display_name.clone();
+        row.runtime_input_id = runtime_input_id;
+
+        self.delivered.record(
+            row,
+            entry
+                .admission_diagnostic
+                .is_some_and(PeerIngressAdmissionDiagnostic::trusted_at_admission),
+        );
     }
 
     fn dropped_counter(&self) -> Arc<AtomicU64> {
@@ -417,6 +460,46 @@ impl ClassifiedInboxQueue {
         }
     }
 
+    /// Resolve the receive of an external item from `sender` before the item
+    /// is decoded, for a sender this queue does not trust.
+    ///
+    /// `None`: this queue does not require peer auth, `sender` holds a trust
+    /// row, or the generated authority did not drop the receive. The item is
+    /// then decoded and admitted as any other. Otherwise the reason is the
+    /// generated authority's, resolved from the facts
+    /// [`Self::admit_peer_receive`] gives it for the same sender, read under
+    /// the same lock: a closed queue, a full queue, then the missing trust
+    /// row. The caller has ruled the auth exemption out. Nothing is enqueued.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn refuse_untrusted_receive_before_decode(
+        &mut self,
+        sender: &crate::identity::PubKey,
+        kind: PeerIngressKind,
+    ) -> Option<DropReason> {
+        if !self.auth_required || self.trusted_peers.read().contains(&sender.to_peer_id()) {
+            return None;
+        }
+        let Some(authority) = self.resolve_receive_authority(PeerIngressReceiveFacts {
+            kind,
+            current_phase: self.phase.into(),
+            auth_required: self.auth_required,
+            auth_exempt: false,
+            trusted: false,
+            queued_work_present: !self.entries.is_empty(),
+            queue_closed: self.closed,
+            queue_capacity_available: self.entries.len() < self.capacity,
+        }) else {
+            return Some(DropReason::ClassificationRejected);
+        };
+        self.phase = authority.authority_phase.into();
+        match authority.outcome {
+            PeerIngressReceiveOutcome::Admitted => None,
+            PeerIngressReceiveOutcome::DroppedUntrustedSender => Some(DropReason::UntrustedSender),
+            PeerIngressReceiveOutcome::DroppedSessionClosed => Some(DropReason::SessionClosed),
+            PeerIngressReceiveOutcome::DroppedInboxFull => Some(DropReason::InboxFull),
+        }
+    }
+
     fn admit_and_push(
         &mut self,
         prepared: PreparedIngressItem,
@@ -464,6 +547,14 @@ impl ClassifiedInboxQueue {
             text_projection: prepared.text_projection,
             sender_authentication: prepared.sender_authentication,
             governed_send_origin: prepared.governed_send_origin,
+            // A mark is a claim on its sender's own topic: the entry keeps
+            // marks only for a sender the transport established.
+            message_marks: if prepared.sender_authentication.is_established() {
+                prepared.message_marks
+            } else {
+                meerkat_core::comms::PeerMessageMarks::default()
+            },
+            enqueued_at: meerkat_core::time_compat::SystemTime::now(),
         };
         let is_actionable = entry.actionable;
         self.entries.push_back(entry);
@@ -516,6 +607,12 @@ impl ClassifiedInboxQueue {
             self.handed_off_count = self.handed_off_count.saturating_add(1);
             self.note_peer_dequeue(entry_ref);
             self.capacity_notify.notify_one();
+            self.record_delivered(
+                entry_ref,
+                queued_interaction_id(entry_ref),
+                None,
+                meerkat_core::PeerIngressDeliveredOutcome::VolatileHandedOff,
+            );
             if let Some(completion) = &entry_ref.ingress_completion {
                 completion.resolve(IngressDeliveryOutcome::VolatileHandedOff);
             }
@@ -635,6 +732,12 @@ impl ClassifiedInboxQueue {
                 (Kind::Rejected, Some(input_id), None)
             }
         };
+        self.record_delivered(
+            &entry,
+            interaction_id,
+            runtime_input_id.clone(),
+            meerkat_core::PeerIngressDeliveredOutcome::Runtime(kind),
+        );
         self.last_delivery_correlation =
             Some(meerkat_core::interaction::PeerIngressDeliveryCorrelation {
                 raw_item_id: entry.raw_item_id,
@@ -682,6 +785,12 @@ impl ClassifiedInboxQueue {
         if !self.entries.is_empty() {
             self.ingress_notify.notify_waiters();
         }
+        self.record_delivered(
+            &entry,
+            queued_interaction_id(&entry),
+            None,
+            meerkat_core::PeerIngressDeliveredOutcome::VolatileHandedOff,
+        );
         if let Some(completion) = entry.ingress_completion {
             completion.resolve(IngressDeliveryOutcome::VolatileHandedOff);
         }
@@ -763,6 +872,27 @@ impl ClassifiedInboxQueue {
         }
     }
 
+    /// The queue for a reader of a member's inbox, in this one reading under
+    /// the queue's lock: the queued surface as `snapshot` answers it, when
+    /// each queued item entered the queue, the queue's bound and what the
+    /// queue handed off.
+    fn inbox_snapshot(&self) -> meerkat_core::PeerIngressInboxSnapshot {
+        let queued_at = self
+            .entries
+            .iter()
+            .map(|entry| {
+                meerkat_core::PeerIngressQueuedAt::new(entry.raw_item_id, entry.enqueued_at)
+            })
+            .collect();
+        meerkat_core::PeerIngressInboxSnapshot::new(self.snapshot(), queued_at, self.capacity)
+            .with_delivered(
+                self.delivered.without_sender(),
+                self.delivered.lifecycle(),
+                self.delivered.by_sender(),
+                self.delivered.uncounted_handoffs(),
+            )
+    }
+
     fn runtime_snapshot(&self) -> (PeerIngressQueueSnapshot, PeerIngressState) {
         (self.snapshot(), self.phase)
     }
@@ -827,7 +957,16 @@ pub struct InboxSender {
     /// Set once this inbox left the in-process registry through its own
     /// runtime ([`InboxSender::mark_left`]). Shared by every clone.
     left: Arc<AtomicBool>,
+    /// The source this inbox's runtime answers peers' send status reads
+    /// from, once its session runtime installed one
+    /// ([`InboxSender::install_send_status_source`]). Shared by every
+    /// clone. It is no part of the queue: a read is never an entry.
+    send_status_source: SendStatusSourceSlot,
 }
+
+/// Where an inbox keeps the source of its send status answers.
+type SendStatusSourceSlot =
+    Arc<RwLock<Option<Arc<dyn meerkat_core::ReceivedPeerInputStatusSource>>>>;
 
 impl Inbox {
     /// Create a raw transport-only inbox, returning both the inbox and a sender.
@@ -852,6 +991,7 @@ impl Inbox {
                 actionable_notify: None,
                 dropped_count: None,
                 left: Arc::new(AtomicBool::new(false)),
+                send_status_source: Arc::new(RwLock::new(None)),
             },
         )
     }
@@ -903,6 +1043,7 @@ impl Inbox {
                 actionable_notify: Some(actionable_notify),
                 dropped_count: Some(dropped_count),
                 left: Arc::new(AtomicBool::new(false)),
+                send_status_source: Arc::new(RwLock::new(None)),
             },
         )
     }
@@ -953,6 +1094,16 @@ impl Inbox {
         self.classified_queue
             .as_ref()
             .map(|queue| queue.lock().snapshot())
+    }
+
+    /// Snapshot the classified ingress queue for a reader of a member's
+    /// inbox, without draining it: see `ClassifiedInboxQueue::inbox_snapshot`.
+    pub(crate) fn classified_inbox_snapshot(
+        &self,
+    ) -> Option<meerkat_core::PeerIngressInboxSnapshot> {
+        self.classified_queue
+            .as_ref()
+            .map(|queue| queue.lock().inbox_snapshot())
     }
 
     /// Test-only payload snapshot. Production observers use the typed queue
@@ -1026,6 +1177,17 @@ impl InboxSender {
         Arc::ptr_eq(&self.notify, &other.notify)
     }
 
+    /// Whether this inbox's trust store holds a row for `sender` now: the
+    /// store its admission reads. A reading for the host acceptor, which
+    /// keeps a connection open while such a row is still owed; admission
+    /// itself still decides what is taken.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn trusts_sender(&self, sender: &crate::identity::PubKey) -> bool {
+        self.classification_context
+            .as_ref()
+            .is_some_and(|context| context.trusted_peers.read().contains(&sender.to_peer_id()))
+    }
+
     /// Record that this inbox left the in-process registry through its own
     /// runtime: the runtime released its route, was dropped, or a successor
     /// replaced it. Set by the registry under its write lock, on exactly
@@ -1038,6 +1200,149 @@ impl InboxSender {
     /// Whether [`Self::mark_left`] ran for this inbox.
     pub(crate) fn has_left(&self) -> bool {
         self.left.load(Ordering::Acquire)
+    }
+
+    /// Install the source this inbox's runtime answers peers' send status
+    /// reads from. A later install replaces an earlier one.
+    pub(crate) fn install_send_status_source(
+        &self,
+        source: Arc<dyn meerkat_core::ReceivedPeerInputStatusSource>,
+    ) {
+        *self.send_status_source.write() = Some(source);
+    }
+
+    /// The receive judgement of an envelope, made from its verified header
+    /// before the envelope is decoded: `sender` signed it, `kind` is the
+    /// type of its kind and `request_intent` the intent a request names.
+    ///
+    /// `None`: the envelope is decoded and admitted as any other. That is
+    /// every envelope of an inbox that does not require peer auth, of a
+    /// sender this inbox trusts, and a request with the supervisor bridge
+    /// intent, which a supervisor sends before its trust edge exists.
+    ///
+    /// The bridge intent is the one door: a frame from a key this inbox does
+    /// not trust is not decoded, except a signed request that names exactly
+    /// that intent. The signature on such a request proves only that its
+    /// sender holds the key it names, a key anybody can make; what the
+    /// request may do is the bridge's own judgement, made on the decoded
+    /// request. Before the decode the frame is bounded like any other, in
+    /// size and in nesting (`transport::codec::ReceivedFrame`). The row
+    /// `the_supervisor_bridge_request_is_the_one_frame_an_untrusted_key_gets_decoded`
+    /// fails when a second kind or intent gets decoded.
+    ///
+    /// `Some(reason)`: the envelope is refused and never decoded. The
+    /// reason is the generated receive authority's own (a closed queue, a
+    /// full queue, then the missing trust row), and the drop is logged and
+    /// counted as admission logs and counts it on a connection. Nothing is
+    /// enqueued.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn refusal_before_decode(
+        &self,
+        sender: &crate::identity::PubKey,
+        kind: crate::transport::codec::KindType,
+        request_intent: Option<&str>,
+    ) -> Option<DropReason> {
+        use crate::transport::codec::KindType;
+
+        let (Some(ctx), Some(classified_queue)) =
+            (&self.classification_context, &self.classified_queue)
+        else {
+            return None;
+        };
+        if !ctx.require_peer_auth {
+            return None;
+        }
+        let bridge_intent = meerkat_core::comms::CommsPeerRequestIntent::SupervisorBridge.as_str();
+        if kind == KindType::Request && request_intent == Some(bridge_intent) {
+            return None;
+        }
+        // The kind the ingress classification gives each envelope type.
+        let ingress_kind = match kind {
+            KindType::Message | KindType::IncarnationFencedMessage => PeerIngressKind::Message,
+            KindType::Request | KindType::Lifecycle => PeerIngressKind::Request,
+            KindType::Response => PeerIngressKind::Response,
+            KindType::Ack => PeerIngressKind::Ack,
+        };
+        let reason = classified_queue
+            .lock()
+            .refuse_untrusted_receive_before_decode(sender, ingress_kind)?;
+        tracing::warn!(
+            peer_id = %sender.to_peer_id(),
+            kind = ?ingress_kind,
+            reason = ?reason,
+            "classified inbox refused external peer ingress from its header, before the envelope was decoded"
+        );
+        // The drop counter counts what admission counts on a connection: the
+        // drop of an acknowledgement or a response, and not the drop of a
+        // kind that waits for its delivery.
+        if matches!(kind, KindType::Response | KindType::Ack)
+            && let Some(counter) = &self.dropped_count
+        {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(reason)
+    }
+
+    /// Whether this inbox answers a send status read by `asker` at all:
+    /// where peer auth is required (by this inbox or by the caller's
+    /// transport), only a trusted peer is answered, the same rule peer
+    /// ingress applies. An inbox without a classification context refuses
+    /// nobody here.
+    pub(crate) fn answers_send_status_of(
+        &self,
+        asker: &crate::identity::PubKey,
+        require_peer_auth: bool,
+    ) -> bool {
+        let Some(ctx) = &self.classification_context else {
+            return true;
+        };
+        !(require_peer_auth || ctx.require_peer_auth)
+            || ctx.trusted_peers.read().contains(&asker.to_peer_id())
+    }
+
+    /// Answer `asker`'s read of the input it sent this inbox's runtime as
+    /// `envelope_id`.
+    ///
+    /// `asker` is the verified signer of the question (the key the sending
+    /// router asked under, in process). The source looks the input up under
+    /// that peer's id, so a peer reaches only inputs it sent itself. This
+    /// touches no queue state: nothing is admitted, claimed, counted or
+    /// notified.
+    ///
+    /// `None`: the asker is not answered. The inbox has left its registry,
+    /// or peer auth is required (by this inbox or by the caller's
+    /// transport) and the asker is not a trusted peer now, the same rule
+    /// peer ingress applies. To the asker that is an unreachable peer.
+    pub(crate) async fn answer_send_status(
+        &self,
+        asker: &crate::identity::PubKey,
+        envelope_id: uuid::Uuid,
+        require_peer_auth: bool,
+    ) -> Option<crate::types::SendStatusAnswer> {
+        use crate::types::SendStatusAnswer;
+        if self.has_left() {
+            return None;
+        }
+        if self.classification_context.is_none() {
+            return Some(SendStatusAnswer::CannotAnswer);
+        }
+        if !self.answers_send_status_of(asker, require_peer_auth) {
+            return None;
+        }
+        let asker_id = asker.to_peer_id();
+        let source = self.send_status_source.read().clone();
+        let Some(source) = source else {
+            return Some(SendStatusAnswer::CannotAnswer);
+        };
+        Some(
+            match source
+                .received_peer_input_status(asker_id, envelope_id)
+                .await
+            {
+                Some(status) => SendStatusAnswer::Known { status },
+                None => SendStatusAnswer::NotKnown,
+            },
+        )
     }
 
     /// **Test-only seam for C-H3.** Simulate the classify-then-admit
@@ -1116,11 +1421,13 @@ impl InboxSender {
         &self,
         envelope: Envelope,
         require_peer_auth: bool,
+        message_marks: meerkat_core::comms::PeerMessageMarks,
     ) -> IngressDeliveryOutcome {
         self.send_classified_for_delivery(
             InboxItem::External { envelope },
             None,
             listener_sender_authentication(require_peer_auth),
+            message_marks,
         )
         .await
     }
@@ -1137,12 +1444,14 @@ impl InboxSender {
         envelope: Envelope,
         require_peer_auth: bool,
         observed_source: SocketAddr,
+        message_marks: meerkat_core::comms::PeerMessageMarks,
     ) -> IngressDeliveryOutcome {
         let observed_source = require_peer_auth.then_some(observed_source);
         self.send_classified_for_delivery(
             InboxItem::External { envelope },
             observed_source,
             listener_sender_authentication(require_peer_auth),
+            message_marks,
         )
         .await
     }
@@ -1254,7 +1563,7 @@ impl InboxSender {
         self.send_wait_with_sender_authentication(
             item,
             meerkat_core::PeerIngressSenderAuthentication::Unverified,
-            None,
+            crate::signed_extras::BesideEnvelope::default(),
         )
         .await
     }
@@ -1263,16 +1572,17 @@ impl InboxSender {
     /// awaiting queue capacity instead of reporting `InboxFull`, for an
     /// in-process delivery: the sending runtime built the envelope from its
     /// own keypair in this process, so its sender is established. The item
-    /// keeps the governed origin its sender carried, if any.
+    /// keeps what its sender carried beside the envelope: the governed
+    /// origin, if any, and the delivery marks.
     pub(crate) async fn send_wait_in_process(
         &self,
         item: InboxItem,
-        governed_send_origin: Option<meerkat_core::GovernedSendOrigin>,
+        beside: crate::signed_extras::BesideEnvelope,
     ) -> AdmissionOutcome {
         self.send_wait_with_sender_authentication(
             item,
             meerkat_core::PeerIngressSenderAuthentication::InProcess,
-            governed_send_origin,
+            beside,
         )
         .await
     }
@@ -1281,11 +1591,11 @@ impl InboxSender {
         &self,
         item: InboxItem,
         sender_authentication: meerkat_core::PeerIngressSenderAuthentication,
-        governed_send_origin: Option<meerkat_core::GovernedSendOrigin>,
+        beside: crate::signed_extras::BesideEnvelope,
     ) -> AdmissionOutcome {
         if self.classification_context.is_some() {
             return self
-                .send_classified_wait(item, sender_authentication, governed_send_origin)
+                .send_classified_wait(item, sender_authentication, beside)
                 .await;
         }
         let _ = item;
@@ -1314,7 +1624,7 @@ impl InboxSender {
         &self,
         item: InboxItem,
         park_bound: std::time::Duration,
-        governed_send_origin: Option<meerkat_core::GovernedSendOrigin>,
+        beside: crate::signed_extras::BesideEnvelope,
     ) -> BoundedIngressDelivery {
         let (Some(ctx), Some(classified_queue)) =
             (&self.classification_context, &self.classified_queue)
@@ -1332,7 +1642,8 @@ impl InboxSender {
         // own keypair in this process, and the item keeps the governed origin
         // that sender carried.
         prepared.sender_authentication = meerkat_core::PeerIngressSenderAuthentication::InProcess;
-        prepared.governed_send_origin = governed_send_origin;
+        prepared.governed_send_origin = beside.governed_origin;
+        prepared.message_marks = beside.marks;
         // ONE budget across both parks, tracked as remaining time rather than
         // as a `tokio::time::Instant` deadline: the wasm glue behind
         // `crate::tokio` exposes neither `Instant` nor `timeout_at`, and this
@@ -1409,7 +1720,7 @@ impl InboxSender {
         &self,
         item: InboxItem,
         sender_authentication: meerkat_core::PeerIngressSenderAuthentication,
-        governed_send_origin: Option<meerkat_core::GovernedSendOrigin>,
+        beside: crate::signed_extras::BesideEnvelope,
     ) -> AdmissionOutcome {
         let (Some(ctx), Some(classified_queue)) =
             (&self.classification_context, &self.classified_queue)
@@ -1433,7 +1744,8 @@ impl InboxSender {
         };
         let mut result = result;
         result.sender_authentication = sender_authentication;
-        result.governed_send_origin = governed_send_origin;
+        result.governed_send_origin = beside.governed_origin;
+        result.message_marks = beside.marks;
         let kind = result.kind;
         let mut prepared = Some(result);
         let capacity_notify = classified_queue.lock().capacity_notifier();
@@ -1499,6 +1811,7 @@ impl InboxSender {
         item: InboxItem,
         observed_tcp_source: Option<SocketAddr>,
         sender_authentication: meerkat_core::PeerIngressSenderAuthentication,
+        message_marks: meerkat_core::comms::PeerMessageMarks,
     ) -> IngressDeliveryOutcome {
         let (Some(ctx), Some(classified_queue)) =
             (&self.classification_context, &self.classified_queue)
@@ -1514,6 +1827,7 @@ impl InboxSender {
             };
         };
         prepared.sender_authentication = sender_authentication;
+        prepared.message_marks = message_marks;
         let (completion, receipt) = IngressCompletion::new();
         let decision = classified_queue
             .lock()
@@ -1548,13 +1862,19 @@ impl Drop for Inbox {
     }
 }
 
+/// The interaction id a queued item is known by: the envelope's id for an
+/// item from a peer, the event's own id for a plain event that carries one.
+fn queued_interaction_id(entry: &ClassifiedInboxEntry) -> Option<InteractionId> {
+    match &entry.item {
+        InboxItem::External { envelope } => Some(InteractionId(envelope.id)),
+        InboxItem::PlainEvent { interaction_id, .. } => interaction_id.map(InteractionId),
+    }
+}
+
 fn snapshot_entry(entry: &ClassifiedInboxEntry) -> PeerIngressEntrySnapshot {
     PeerIngressEntrySnapshot {
         raw_item_id: entry.raw_item_id,
-        interaction_id: match &entry.item {
-            InboxItem::External { envelope } => Some(InteractionId(envelope.id)),
-            InboxItem::PlainEvent { interaction_id, .. } => interaction_id.map(InteractionId),
-        },
+        interaction_id: queued_interaction_id(entry),
         class: entry.class,
         actionable: entry.actionable,
         delivery_contract: entry.delivery_contract,
@@ -2680,6 +3000,7 @@ mod tests {
             actionable_notify: Some(actionable_notify),
             dropped_count: Some(counter.clone()),
             left: Arc::new(AtomicBool::new(false)),
+            send_status_source: Arc::new(RwLock::new(None)),
         };
 
         let first = sender.send_classified(InboxItem::External {
@@ -2717,6 +3038,7 @@ mod tests {
             actionable_notify: Some(actionable_notify),
             dropped_count: Some(counter.clone()),
             left: Arc::new(AtomicBool::new(false)),
+            send_status_source: Arc::new(RwLock::new(None)),
         };
 
         assert_eq!(
@@ -2769,6 +3091,7 @@ mod tests {
             actionable_notify: Some(actionable_notify),
             dropped_count: Some(counter.clone()),
             left: Arc::new(AtomicBool::new(false)),
+            send_status_source: Arc::new(RwLock::new(None)),
         };
 
         assert_eq!(
@@ -2827,6 +3150,7 @@ mod tests {
             actionable_notify: Some(actionable_notify),
             dropped_count: Some(counter.clone()),
             left: Arc::new(AtomicBool::new(false)),
+            send_status_source: Arc::new(RwLock::new(None)),
         };
 
         assert_eq!(
@@ -2896,6 +3220,7 @@ mod tests {
             actionable_notify: Some(actionable_notify),
             dropped_count: Some(counter.clone()),
             left: Arc::new(AtomicBool::new(false)),
+            send_status_source: Arc::new(RwLock::new(None)),
         };
 
         assert_eq!(
@@ -2962,6 +3287,7 @@ mod tests {
             actionable_notify: Some(actionable_notify),
             dropped_count: Some(counter.clone()),
             left: Arc::new(AtomicBool::new(false)),
+            send_status_source: Arc::new(RwLock::new(None)),
         };
 
         for _ in 0..CAPACITY {

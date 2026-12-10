@@ -4,7 +4,7 @@ description: "Use Meta as a Rust library: bootstrap runtimes, route module calls
 icon: "code"
 ---
 
-*Mirrored from Meerkat Meta main at [70db4ab7b685](https://github.com/lukacf/meerkat/commit/70db4ab7b68552c8cbf6d1314502d656e70af071) on 2026-11-25; Meta version 0.9.18 at that commit.*
+*Mirrored from Meerkat Meta main at [2626efda51ba](https://github.com/lukacf/meerkat/commit/2626efda51ba7188621d8d6440d51aaedc1bf970) on 2026-12-10; Meta version 0.9.22 at that commit.*
 
 The Rust crate `meerkat-meta` is the primary interface for Meta. All other interfaces (JSON-RPC, SDKs, console) are built on top of it.
 
@@ -12,7 +12,7 @@ The Rust crate `meerkat-meta` is the primary interface for Meta. All other inter
 
 ```toml Cargo.toml
 [dependencies]
-meerkat-meta = "0.9.18"
+meerkat-meta = "0.9.22"
 tokio = { version = "1", features = ["full"] }
 serde_json = "1"
 ```
@@ -202,6 +202,33 @@ if let Some(record) = records.first() {
         .await?;
 }
 ```
+
+In Meta 0.9.22, a host that decides the memory steward's promotion
+gates reads what waits with
+`runtime.pending_agent_memory_promotions("default")`. Each
+`PendingMemoryPromotion` carries the gate's `pending_id`, the open `gate`
+(its `requested_approver` and `deadline_at_ms`), the steward's `rationale`
+and the `source` whole; decide one with `decide_gating_action`, as the
+approver the gate names. A decision names its approver: an empty or blank
+`approver_id` is refused with `GatingDecideError::EmptyPrincipal`. The stock
+gateway's steward raises these gates (see
+[Promotion gates](/meta/concepts/memory#promotion-gates)); a Rust host that wires
+its own `MemoryGatingBridge` names the approver and the window in the gating
+request it makes. The source's text and the rationale are untrusted content:
+show them as data.
+
+A Rust host hears of the end of a gate through a `GatingResolutionObserver`
+it registers with `runtime.register_gating_resolution_observer(...)`. An
+observer hears only the ends that happen after it is registered: no end is
+kept for an observer that registers later. A gate whose deadline passed while
+the runtime was down ends when its restored state is first read, which can be
+before the host has registered anything. A host whose observer is registered
+after a restore therefore reads what ended before it from the gating audit
+(`gating_audit_entries`, `gating_audit_after`), as the stock gateway's start
+does for the memory steward's promotions. In Meta 0.9.22, on a
+runtime that keeps its gating state across restarts an observer is told of an
+end once the state that records it is written, in the order the ends were
+decided, and not inside the call that ended the gate.
 
 ### Bootstrap completion
 
@@ -732,6 +759,31 @@ A session hook (`SessionHook`, installed with `.session_hook(...)`) runs
 `before_create` on every build of a session: a member's first build and each
 rebuild of its session, including the restore of a member after a restart.
 An edit the hook makes to the request applies to that build only.
+
+The request says which kind of build it is. The build options in `req.build`
+answer it with `session_build_intent()`: `SessionBuildIntent::Resume` when the
+build continues a stored session, `SessionBuildIntent::Mint` when it makes a
+new one, with or without an id assigned beforehand. Meerkat sets `Resume` when
+it restores a member on its stored session, and `Mint` for a spawn and for the
+first build of a seat whose session is still unborn. Meta reads the same
+intent on the same request once the hook has returned. A hook whose policy is
+for new sessions only passes a resumed build through (`apply_create_policy`
+stands for the host's own code):
+
+```rust
+use meerkat_core::service::SessionBuildIntent;
+
+match req.build.as_ref().map(|build| build.session_build_intent()) {
+    Some(SessionBuildIntent::Resume) => Ok(()),
+    _ => apply_create_policy(req),
+}
+```
+
+The intent is recorded by the calls that seat a build on a session
+(`resume_existing_session`, `mint_session_with_id`, `mint_fresh_session`). A
+request built by hand that assigns `resume_session` directly keeps the default
+intent and reads as `Resume`, even when that session only carries the id of a
+new one.
 
 A member whose profile enables `tools.mob` gets Meerkat's default mob operator
 authority, which may spawn every profile of its mob. A host narrows it in the

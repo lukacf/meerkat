@@ -68,6 +68,7 @@ rust_library(
         "//tools/bazel:release_build": [],
         "//conditions:default": [
             "test-oracle",
+            "transition-exclusivity-checks",
         ],
     }),
     edition = "2024",
@@ -78,7 +79,7 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.18",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-machine-kernels",
     },
     proc_macro_deps = all_crate_deps(
@@ -104,6 +105,7 @@ rust_library(
         "//tools/bazel:release_build": [],
         "//conditions:default": [
             "test-oracle",
+            "transition-exclusivity-checks",
         ],
     }),
     edition = "2024",
@@ -116,7 +118,7 @@ rust_library(
         "//crates/meerkat:__pkg__",
     ],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.18",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-machine-kernels",
     },
     proc_macro_deps = all_crate_deps(
@@ -146,6 +148,7 @@ rust_test(
     crate_root = "src/lib.rs",
     crate_features = [
         "test-oracle",
+        "transition-exclusivity-checks",
     ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
@@ -155,7 +158,7 @@ rust_test(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.18",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-machine-kernels",
     },
     tags = [
@@ -199,6 +202,7 @@ rust_test(
     crate_root = "tests/content_shape_wire_contract.rs",
     crate_features = [
         "test-oracle",
+        "transition-exclusivity-checks",
     ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
@@ -210,7 +214,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.18",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "content_shape_wire_contract",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-machine-kernels",
     },
@@ -253,6 +257,7 @@ rust_test(
     crate_root = "tests/kernel_typed_round_trip.rs",
     crate_features = [
         "test-oracle",
+        "transition-exclusivity-checks",
     ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
@@ -264,7 +269,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.18",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "kernel_typed_round_trip",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-machine-kernels",
     },
@@ -307,6 +312,7 @@ rust_test(
     crate_root = "tests/live_token_debug_redaction.rs",
     crate_features = [
         "test-oracle",
+        "transition-exclusivity-checks",
     ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
@@ -318,7 +324,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.18",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "live_token_debug_redaction",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-machine-kernels",
     },
@@ -361,6 +367,7 @@ rust_test(
     crate_root = "tests/native_helper_arity.rs",
     crate_features = [
         "test-oracle",
+        "transition-exclusivity-checks",
     ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
@@ -372,7 +379,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.18",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "native_helper_arity",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-machine-kernels",
     },

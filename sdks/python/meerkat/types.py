@@ -99,9 +99,19 @@ from .generated.types import (
     StopRunResult as StopRunResult,
     CompactSessionResult as CompactSessionResult,
     MobCompactMemberResult as MobCompactMemberResult,
+    MobMemberInboxResult as MobMemberInboxResult,
+    WireMemberInboxQueuedRow as WireMemberInboxQueuedRow,
+    WireMemberInboxInputRow as WireMemberInboxInputRow,
+    WireMemberInboxDeliveredRow as WireMemberInboxDeliveredRow,
+    WireMemberInboxSenderCounts as WireMemberInboxSenderCounts,
+    MobKeepNotRecorded as MobKeepNotRecorded,
+    MobReleaseMemberResult as MobReleaseMemberResult,
+    MobReportingMember as MobReportingMember,
+    MobRetireMemberResult as MobRetireMemberResult,
     WireCompactionRequestOutcome as WireCompactionRequestOutcome,
     RecallInputResult as RecallInputResult,
     WireQueuedInputRecall as WireQueuedInputRecall,
+    WireNoActionRecord as WireNoActionRecord,
     ToolDispatchSettlementFailure as ToolDispatchSettlementFailure,
     WireRunStopContributor as WireRunStopContributor,
     WireRunStopReceipt as WireRunStopReceipt,
@@ -109,6 +119,8 @@ from .generated.types import (
     MobMemberListEntryWire as MobMemberListEntryWire,
     MobMemberHistoryParams as MobMemberHistoryParams,
     MobMemberHistoryResult as MobMemberHistoryResult,
+    MobMemberJobParams as MobMemberJobParams,
+    MobMemberJobResult as MobMemberJobResult,
     MobMemberLiveChannelParams as MobMemberLiveChannelParams,
     MobMemberLiveControlParams as MobMemberLiveControlParams,
     MobMemberLiveOpenParams as MobMemberLiveOpenParams,
@@ -653,6 +665,24 @@ class ScheduleRecord(TypedDict):
     description: NotRequired[str | None]
     planning_cursor_utc: NotRequired[str | None]
     deleted_at_utc: NotRequired[str | None]
+    # Beside the released keys; each is None where it does not apply.
+    # ``ended`` ({"reason", "at_utc"}) is answered by a read (get, list).
+    expires_at_utc: NotRequired[str | None]
+    ended: NotRequired[dict[str, Any] | None]
+    # ``overdue`` is open on a read ("each", "latest_only", or a choice a
+    # later release added, kept as it came) and closed on a write.
+    overdue: NotRequired[str | None]
+    # What each wake of the schedule reads for the turn it wakes: a list of
+    # {"kind": "work_item", "id": ...} (read when the wake is delivered) and
+    # {"kind": "file", "path": ...} (named, not carried). Open on a read: a
+    # reference of a kind a later release added is kept as it came. Closed
+    # on a write.
+    read_at_wake: NotRequired[list[dict[str, Any]] | None]
+    # The name of the condition the host checks before each occurrence
+    # fires, and the id of the schedule that takes this one's place once it
+    # has expired (an ended schedule's ``ended`` names it too).
+    condition: NotRequired[str | None]
+    successor: NotRequired[str | None]
 
 
 class ScheduleOccurrenceRecord(TypedDict):
@@ -692,6 +722,11 @@ class ScheduleOccurrenceRecord(TypedDict):
     dispatched_at_utc: NotRequired[str | None]
     completed_at_utc: NotRequired[str | None]
     superseded_by_revision: NotRequired[int | None]
+    superseded_by_occurrence: NotRequired[str | None]
+    missed_due_times: NotRequired[int | None]
+    # True for an occurrence that ended skipped because its schedule's
+    # condition was not met when it was due to fire; None otherwise.
+    condition_not_met: NotRequired[bool | None]
 
 
 class ScheduleListResult(TypedDict):
@@ -725,6 +760,9 @@ from .generated.types import WorkGraphEventKind as WorkGraphEventKind  # noqa: E
 # hand `WorkEvidenceRef`/`WorkItem`) are deleted.
 from .generated.types import WorkItem as WorkItem  # noqa: E402
 from .generated.types import WorkItemOwner as WorkItemOwner  # noqa: E402
+# An item with its targets (`finish_by`): a new type beside `WorkItem`, which
+# is as it was released. The client's readers answer `WorkItem`.
+from .generated.types import WorkItemView as WorkItemView  # noqa: E402
 from .generated.types import WorkItemClaim as WorkItemClaim  # noqa: E402
 from .generated.types import WorkItemExternalRef as WorkItemExternalRef  # noqa: E402
 from .generated.types import WorkEvidenceRef as WorkEvidenceRef  # noqa: E402
@@ -737,6 +775,19 @@ from .generated.types import WorkGraphEvent as WorkGraphEvent  # noqa: E402
 from .generated.types import ConfigEnvelope as ConfigEnvelope  # noqa: E402
 from .generated.types import WorkGraphItemsResponse as WorkGraphItemsResponse  # noqa: E402
 from .generated.types import WorkGraphEventsResponse as WorkGraphEventsResponse  # noqa: E402
+from .generated.types import WorkGraphEventRecord as WorkGraphEventRecord  # noqa: E402
+from .generated.types import WorkGraphFeedPage as WorkGraphFeedPage  # noqa: E402
+
+# The typed read of waits (`workgraph/waits`): its request, its answer, one
+# row of it, and the five words a row holds.
+from .generated.types import WorkWaitCondition as WorkWaitCondition  # noqa: E402
+from .generated.types import WorkWaitEndedBy as WorkWaitEndedBy  # noqa: E402
+from .generated.types import WorkWaitOn as WorkWaitOn  # noqa: E402
+from .generated.types import WorkWaitState as WorkWaitState  # noqa: E402
+from .generated.types import WorkWaitStatusPage as WorkWaitStatusPage  # noqa: E402
+from .generated.types import WorkWaitStatusRequest as WorkWaitStatusRequest  # noqa: E402
+from .generated.types import WorkWaitStatusRow as WorkWaitStatusRow  # noqa: E402
+from .generated.types import WorkWaitWakeState as WorkWaitWakeState  # noqa: E402
 
 # Re-export of the generated wire type — the contract inventory gate enforces
 # that the snapshot wrapper consumes the generated shape, not a hand mirror.
@@ -749,6 +800,54 @@ from .generated.types import WorkItemFilter as WorkItemFilter  # noqa: E402
 from .generated.types import ReadyWorkFilter as ReadyWorkFilter  # noqa: E402
 from .generated.types import WorkGraphSnapshotFilter as WorkGraphSnapshotFilter  # noqa: E402
 from .generated.types import WorkGraphEventFilter as WorkGraphEventFilter  # noqa: E402
+
+# Generated wire types for the work order reads (`workgraph/orders/get`,
+# `workgraph/orders/list`). The hand-written readers that check them are in
+# `meerkat.work_orders`.
+from .generated.types import ProposedWorkItem as ProposedWorkItem  # noqa: E402
+from .generated.types import WorkMemberSeat as WorkMemberSeat  # noqa: E402
+from .generated.types import WireWorkOrderRefusal as WireWorkOrderRefusal  # noqa: E402
+from .generated.types import WorkOrderCarried as WorkOrderCarried  # noqa: E402
+from .generated.types import WorkOrderDesignation as WorkOrderDesignation  # noqa: E402
+from .generated.types import WorkOrderEventKind as WorkOrderEventKind  # noqa: E402
+from .generated.types import WorkOrderFilter as WorkOrderFilter  # noqa: E402
+from .generated.types import WorkOrderIdParams as WorkOrderIdParams  # noqa: E402
+from .generated.types import WorkOrderKind as WorkOrderKind  # noqa: E402
+from .generated.types import WorkOrderParty as WorkOrderParty  # noqa: E402
+from .generated.types import WorkOrderRead as WorkOrderRead  # noqa: E402
+from .generated.types import WorkOrderRefusalCode as WorkOrderRefusalCode  # noqa: E402
+from .generated.types import WorkOrderRole as WorkOrderRole  # noqa: E402
+from .generated.types import WorkOrdersResult as WorkOrdersResult  # noqa: E402
+from .generated.types import WorkOrderStanding as WorkOrderStanding  # noqa: E402
+from .generated.types import WorkOrderState as WorkOrderState  # noqa: E402
+
+# Generated wire types for the responsibility register's read
+# (`workgraph/register/read`). The hand-written readers that check them are
+# in `meerkat.work_register`.
+from .generated.types import WireWorkRegisterRefusal as WireWorkRegisterRefusal  # noqa: E402
+from .generated.types import WorkActorRecord as WorkActorRecord  # noqa: E402
+from .generated.types import WorkActorSource as WorkActorSource  # noqa: E402
+from .generated.types import WorkDeciderBinding as WorkDeciderBinding  # noqa: E402
+from .generated.types import WorkDecisionGrant as WorkDecisionGrant  # noqa: E402
+from .generated.types import WorkDelegationRead as WorkDelegationRead  # noqa: E402
+from .generated.types import WorkGrantSource as WorkGrantSource  # noqa: E402
+from .generated.types import WorkParticipant as WorkParticipant  # noqa: E402
+from .generated.types import WorkParticipantRole as WorkParticipantRole  # noqa: E402
+from .generated.types import WorkProposal as WorkProposal  # noqa: E402
+from .generated.types import WorkProposalAnswer as WorkProposalAnswer  # noqa: E402
+from .generated.types import WorkProposalState as WorkProposalState  # noqa: E402
+from .generated.types import WorkRegisterReadback as WorkRegisterReadback  # noqa: E402
+from .generated.types import WorkRegisterReadParams as WorkRegisterReadParams  # noqa: E402
+from .generated.types import WorkRegisterRefusalCode as WorkRegisterRefusalCode  # noqa: E402
+from .generated.types import WorkRegisterRole as WorkRegisterRole  # noqa: E402
+from .generated.types import WorkResponsibility as WorkResponsibility  # noqa: E402
+from .generated.types import WorkResponsibilityState as WorkResponsibilityState  # noqa: E402
+from .generated.types import WorkResponsibilityTenure as WorkResponsibilityTenure  # noqa: E402
+from .generated.types import WorkRuling as WorkRuling  # noqa: E402
+from .generated.types import WorkRulingException as WorkRulingException  # noqa: E402
+from .generated.types import WorkRulingRead as WorkRulingRead  # noqa: E402
+from .generated.types import WorkRulingState as WorkRulingState  # noqa: E402
+from .generated.types import WorkVerdict as WorkVerdict  # noqa: E402
 
 
 class MobEventCursorEntry(TypedDict, total=False):

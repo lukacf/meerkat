@@ -59,6 +59,8 @@ const NATIVE_MACHINE_HELPERS: &[&str] = &[
     "mob_machine_member_peer_endpoint_peer_id",
     "mob_machine_host_id_matches_peer_id",
     "mob_machine_member_peer_id_available_for_identity",
+    "mob_machine_member_peer_id_ownership_is_global",
+    "mob_machine_live_member_peer_ids_are_unique",
     "mob_machine_member_has_no_external_peer_edges",
     "mob_machine_member_prior_peer_endpoints_after_migration",
     "mob_machine_member_endpoint_migration_cleanup_peer_id",
@@ -107,8 +109,6 @@ const NATIVE_MACHINE_HELPERS: &[&str] = &[
     "mob_machine_fresh_rotation_sessions",
     "mob_machine_placed_cleanup_absent_for_identity",
     "mob_machine_placed_cleanup_obligation",
-    "mob_machine_placed_carrier_binding_active",
-    "mob_machine_placed_carrier_binding_confirmed_revoked",
     "mob_machine_host_binding_generation_tombstone",
     // MobHostBindingAuthority natives (mob-scoped row clears + generation-scoped
     // turn-outcome retention). Non-canonical scoped authority: Rust bodies live
@@ -414,6 +414,8 @@ pub fn validate(def: &MachineDef) -> Result<(), Error> {
     if errors.is_empty() {
         for t in &def.transitions {
             if let Err(msg) = crate::gen_schema::derive_from_phases(def, t) {
+                errors.push(Error::new(t.span, msg));
+            } else if let Err(msg) = crate::phase_guard_fidelity::validate_transition(def, t) {
                 errors.push(Error::new(t.span, msg));
             }
         }

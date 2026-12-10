@@ -3238,3 +3238,608 @@ impl HostOfARememberingMob {
         drop(host);
     }
 }
+
+/// Rows of the directory a host keeps for a mob it created beside its
+/// launch mob ([`crate::hosted_mob_state`]) and of its one release.
+///
+/// The fixture is a launch over a state directory that records its storage
+/// layout, as a gateway's does. No store of this module's mobs lies in the
+/// directory: each row puts files there itself, under the names of the
+/// listed pieces and under a name no piece lists, and reads which of them
+/// the host's release took.
+///
+/// They are a module of this file, not a file of their own: they bind the
+/// memory release these rows are about, and a test module file of their own
+/// would be one more file to keep out of the published package.
+#[allow(clippy::expect_used, clippy::panic)]
+mod mob_state_dir_tests {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use meerkat_mob::MobId;
+    use serde_json::json;
+
+    use super::super::UnifiedRuntime;
+    use super::super::mob_entries::lazy_start_tests::StoredHost;
+    use super::super::mob_entries_tests::{definition, second_mob, set_of, shut_down};
+    use crate::hosted_mob_state::{HostedMobPiece, HostedMobState, PIECES, PieceForm};
+    use crate::mob_handle_runtime::MobBootstrapSpec;
+    use crate::mob_memory_release::MobMemoryRelease;
+    use crate::storage_layout::MetaStorageLayout;
+
+    /// The layout of a launch over `stored`'s state directory.
+    fn layout_of(stored: &StoredHost) -> MetaStorageLayout {
+        MetaStorageLayout::with_injected_roots(stored.state_dir().to_path_buf(), None)
+    }
+
+    /// A launch over `stored`'s state directory that records its layout, with
+    /// what `compose` adds to its spec.
+    async fn launch_with(
+        stored: &StoredHost,
+        compose: impl FnOnce(MobBootstrapSpec) -> MobBootstrapSpec,
+    ) -> UnifiedRuntime {
+        let layout = layout_of(stored);
+        stored
+            .launch_composed(|spec| compose(spec.with_meta_storage_layout(layout)))
+            .await
+    }
+
+    /// A launch over `stored`'s state directory that records its layout.
+    async fn launch(stored: &StoredHost) -> UnifiedRuntime {
+        launch_with(stored, |spec| spec).await
+    }
+
+    /// The directory of the mob `id` below `stored`'s state directory, by the
+    /// layout's own accessor.
+    fn dir_of(stored: &StoredHost, id: &MobId) -> PathBuf {
+        layout_of(stored)
+            .hosted_mob_dir(id.as_str())
+            .expect("the directory of a mob with an id")
+    }
+
+    /// Fill the directory of the mob `id` with one file of each listed piece (a
+    /// file below the directory of a piece that is one) and one file no piece
+    /// lists.
+    fn fill(stored: &StoredHost, id: &MobId) -> PathBuf {
+        let dir = dir_of(stored, id);
+        std::fs::create_dir_all(&dir).expect("the mob's directory");
+        for piece in PIECES {
+            match piece.form {
+                PieceForm::Directory => {
+                    let path = piece.path_in(&dir);
+                    std::fs::create_dir_all(&path).expect("the piece's directory");
+                    std::fs::write(path.join("one"), b"bytes").expect("a file of the piece");
+                }
+                // A database lies with its log, its journal and its lock files.
+                PieceForm::SqliteDatabase | PieceForm::File => {
+                    for path in piece.paths_in(&dir) {
+                        std::fs::write(path, b"rows").expect("a file of the piece");
+                    }
+                }
+            }
+        }
+        std::fs::write(dir.join("not-a-listed-piece"), b"other").expect("a file no piece lists");
+        dir
+    }
+
+    /// The names directly in `dir`, sorted; none for a directory that is not
+    /// there.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The names `fill` puts directly into a mob's directory for the listed
+    /// pieces `keep` selects (a database with everything beside it), with the
+    /// name no piece lists, sorted.
+    fn names_of(keep: impl Fn(&HostedMobPiece) -> bool) -> Vec<String> {
+        let mut names: Vec<String> = PIECES
+            .iter()
+            .filter(|piece| keep(piece))
+            .flat_map(|piece| piece.paths_in(Path::new("")))
+            .map(|path| path.to_string_lossy().into_owned())
+            .chain(["not-a-listed-piece".to_string()])
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The names `fill` puts directly into a mob's directory, sorted.
+    fn every_name() -> Vec<String> {
+        names_of(|_| true)
+    }
+
+    /// Destroy the mob `id` through `host`'s mob set and wait until the runtime
+    /// holds no entry of it. Nothing here releases what the host keeps under
+    /// the id.
+    async fn destroyed_by_the_set(host: &UnifiedRuntime, id: &MobId) {
+        let destroyed = Box::pin(set_of(host).mob_destroy(id)).await;
+        assert!(
+            destroyed.is_ok(),
+            "the mob set destroys the mob: {:?}",
+            destroyed.as_ref().err()
+        );
+        for _ in 0..200 {
+            if !host.mob_entries_in_tests().contains(id) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    /// The labels the host keeps in memory under the mob `id`.
+    async fn labels_of(
+        host: &UnifiedRuntime,
+        id: &MobId,
+    ) -> Option<crate::runtime::LabelRpcResult> {
+        crate::runtime::dispatch_label_method(
+            host.metadata_table(),
+            id.as_str(),
+            "meta/mob_labels/get",
+            &json!({}),
+        )
+        .await
+    }
+
+    /// A release of a hosted mob's agent memory that fails while a row says
+    /// so: a release that can refuse a create and comes before the release of
+    /// the mob's directory.
+    #[derive(Default)]
+    struct MemoryOfTheRows {
+        fails: AtomicBool,
+    }
+
+    impl MobMemoryRelease for MemoryOfTheRows {
+        fn release_mob(&self, _mob_id: &MobId) -> Result<(), String> {
+            if self.fails.load(Ordering::SeqCst) {
+                Err("the release was made to fail by a row".to_string())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn finish_earlier_releases(&self) {}
+    }
+
+    /// Where a launch keeps the directories of the mobs it creates beside its
+    /// launch mob is one rule: below the state directory of the layout it was
+    /// composed over; below the directory it declared for its WorkGraph store
+    /// where it has no such state directory, or a layout that is declared
+    /// ephemeral; and nowhere where it declared neither.
+    #[tokio::test]
+    async fn the_directories_of_a_launchs_other_mobs_lie_below_its_state_directory() {
+        let stored = StoredHost::new();
+        let workgraph = tempfile::tempdir().expect("a directory for the WorkGraph store");
+        let below_the_state_directory = Some(HostedMobState::under(stored.state_dir()));
+        let below_the_workgraphs = Some(HostedMobState::under(workgraph.path()));
+
+        assert_eq!(
+            stored.spec().hosted_mob_state(),
+            None,
+            "a launch that declared neither keeps no directory"
+        );
+        assert_eq!(
+            stored
+                .spec()
+                .with_meta_storage_layout(layout_of(&stored))
+                .hosted_mob_state(),
+            below_the_state_directory
+        );
+        assert_eq!(
+            stored
+                .spec()
+                .with_meta_storage_layout(layout_of(&stored))
+                .with_workgraph_admission_sidecar(workgraph.path())
+                .hosted_mob_state(),
+            below_the_state_directory,
+            "the state directory comes before the WorkGraph's"
+        );
+        assert_eq!(
+            stored
+                .spec()
+                .with_workgraph_admission_sidecar(workgraph.path())
+                .hosted_mob_state(),
+            below_the_workgraphs
+        );
+        assert_eq!(
+            stored
+                .spec()
+                .with_meta_storage_layout(MetaStorageLayout::declared_ephemeral(
+                    stored.state_dir().to_path_buf()
+                ))
+                .with_workgraph_admission_sidecar(workgraph.path())
+                .hosted_mob_state(),
+            below_the_workgraphs,
+            "a layout that is declared ephemeral is no state directory"
+        );
+        let composed_over = tempfile::tempdir().expect("a directory a launch is composed over");
+        let mut over_a_directory = stored.spec();
+        over_a_directory.persistent_store_dir = Some(composed_over.path().to_path_buf());
+        assert_eq!(
+            over_a_directory.hosted_mob_state(),
+            Some(HostedMobState::under(composed_over.path())),
+            "a persistent launch that declared neither keeps them below the directory it \
+             was composed over"
+        );
+        let mut with_a_workgraph = stored
+            .spec()
+            .with_workgraph_admission_sidecar(workgraph.path());
+        with_a_workgraph.persistent_store_dir = Some(composed_over.path().to_path_buf());
+        assert_eq!(
+            with_a_workgraph.hosted_mob_state(),
+            below_the_workgraphs,
+            "the WorkGraph's directory comes before the directory the launch was composed over"
+        );
+    }
+
+    /// A create under an id takes away the whole directory an earlier mob of
+    /// that id left, listed pieces and anything else, and leaves the directory
+    /// of another mob as it was. A host that created no mob beside its launch
+    /// mob has no hosted directory.
+    #[tokio::test]
+    async fn a_create_under_an_id_releases_the_whole_directory_an_earlier_mob_left() {
+        let stored = StoredHost::new();
+        let host = launch(&stored).await;
+        assert!(
+            !stored.state_dir().join("hosted-mobs.d").exists(),
+            "a host of one mob has no hosted directory"
+        );
+        let of_the_second = definition("second");
+        let left = fill(&stored, &of_the_second.id);
+        let other = fill(&stored, &MobId::from("another-mob"));
+
+        let id = second_mob(&host, of_the_second).await;
+        assert_eq!(
+            names_in(&left),
+            Vec::<String>::new(),
+            "nothing an earlier mob left is in the new mob's directory"
+        );
+        assert_eq!(
+            names_in(&stored.state_dir().join("hosted-mobs.d")),
+            ["another-mob"],
+            "and nothing of it is left under another name"
+        );
+        assert_eq!(
+            names_in(&other),
+            every_name(),
+            "another mob's directory is as it was"
+        );
+        shut_down(&host, &[&id]).await;
+    }
+
+    /// A destroy through the host's method removes the stores that go with a
+    /// mob from the mob's directory and leaves the ones that stay until a mob
+    /// is created under the id, with anything there that no piece lists.
+    #[tokio::test]
+    async fn a_destroy_removes_the_stores_that_go_with_a_mob_and_keeps_the_others() {
+        let stored = StoredHost::new();
+        let host = launch(&stored).await;
+        let id = second_mob(&host, definition("second")).await;
+        let dir = fill(&stored, &id);
+        let other = fill(&stored, &MobId::from("another-mob"));
+
+        let destroyed = crate::rpc::mob_hosting_tests::result(
+            &host,
+            "meta/mobs/destroy",
+            json!({"mob_id": id.to_string()}),
+        )
+        .await;
+        assert!(destroyed.is_object(), "the destroy answers: {destroyed}");
+        let kept = names_of(|piece| {
+            piece.at_destroy == crate::hosted_mob_state::AtDestroy::KeptUntilACreateUnderTheId
+        });
+        assert_eq!(
+            names_in(&dir),
+            kept,
+            "the stores that go with a mob are gone, a database with its log, its journal and \
+             its lock files, and the others are kept"
+        );
+        assert!(
+            kept.len() < every_name().len(),
+            "at least one listed piece goes with a mob"
+        );
+        assert_eq!(
+            names_in(&other),
+            every_name(),
+            "another mob's directory is as it was"
+        );
+        shut_down(&host, &[]).await;
+    }
+
+    /// A create that a release before the directory's refuses leaves the
+    /// directory untouched: the release of the directory is the last release
+    /// that can refuse a create. Once that earlier release succeeds, the same
+    /// create goes through and the directory is gone.
+    #[tokio::test]
+    async fn a_create_refused_by_an_earlier_release_leaves_the_mobs_directory_untouched() {
+        let stored = StoredHost::new();
+        let host = launch_with(&stored, MobBootstrapSpec::with_hosted_mob_memory_declared).await;
+        let memory = Arc::new(MemoryOfTheRows::default());
+        host.mob_runtime()
+            .mob_memory_release()
+            .bind(Arc::clone(&memory) as _);
+        let of_the_second = definition("second");
+        let again = of_the_second.clone();
+        let left = fill(&stored, &of_the_second.id);
+
+        memory.fails.store(true, Ordering::SeqCst);
+        let created = Box::pin(set_of(&host).mob_create_definition(of_the_second)).await;
+        assert!(
+            matches!(
+                &created,
+                Err(error) if meerkat_mob_mcp::MobMcpState::is_create_refusal(error)
+            ),
+            "the create is refused: {:?}",
+            created.as_ref().map(|_| "created")
+        );
+        assert_eq!(
+            names_in(&left),
+            every_name(),
+            "the directory is as it was after a create an earlier release refused"
+        );
+
+        memory.fails.store(false, Ordering::SeqCst);
+        let id = second_mob(&host, again).await;
+        assert_eq!(
+            names_in(&left),
+            Vec::<String>::new(),
+            "the create that goes through released the directory"
+        );
+        shut_down(&host, &[&id]).await;
+    }
+
+    /// A directory that cannot be released refuses the create, in the one form
+    /// every release owed before a create answers in, and leaves everything
+    /// whole: what stands under the mob's name is as it was, and what the host
+    /// keeps in memory under the id (a label of the destroyed mob) is not
+    /// forgotten. Once what stood in the way is gone the same create goes
+    /// through, and the earlier mob's label is gone with it.
+    #[tokio::test]
+    async fn a_directory_that_cannot_be_released_refuses_the_create_and_forgets_nothing() {
+        let stored = StoredHost::new();
+        let host = launch(&stored).await;
+        let of_the_second = definition("second");
+        let again = of_the_second.clone();
+        let once_more = of_the_second.clone();
+        let id = second_mob(&host, of_the_second).await;
+        assert_eq!(
+            crate::runtime::dispatch_label_method(
+                host.metadata_table(),
+                id.as_str(),
+                "meta/mob_labels/set",
+                &json!({"labels": {"owner": "of-the-destroyed"}}),
+            )
+            .await,
+            Some(crate::runtime::LabelRpcResult::Accepted),
+            "a label of the second mob"
+        );
+        let kept = Some(crate::runtime::LabelRpcResult::Labels(BTreeMap::from([(
+            "owner".to_string(),
+            "of-the-destroyed".to_string(),
+        )])));
+        destroyed_by_the_set(&host, &id).await;
+
+        // What stands under the mob's name is no directory: the release
+        // refuses it and removes nothing.
+        let in_the_way = dir_of(&stored, &id);
+        std::fs::create_dir_all(stored.state_dir().join("hosted-mobs.d"))
+            .expect("the hosted directory");
+        std::fs::write(&in_the_way, b"no directory of a mob's stores").expect("a file in the way");
+
+        let created = Box::pin(set_of(&host).mob_create_definition(again)).await;
+        let answer = created
+            .as_ref()
+            .err()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        assert!(
+            matches!(
+                &created,
+                Err(error) if meerkat_mob_mcp::MobMcpState::is_create_refusal(error)
+            ) && answer.contains(crate::private_owners::CREATE_RELEASE_FAILED),
+            "the create is refused in the one form: {:?}",
+            created.as_ref().map(|_| "created").map_err(|_| &answer)
+        );
+        assert!(
+            !answer.contains(&stored.state_dir().display().to_string())
+                && !answer.contains("hosted-mobs.d"),
+            "the refusal carries no path of the host: {answer}"
+        );
+        assert_eq!(
+            std::fs::read(&in_the_way).ok().as_deref(),
+            Some(b"no directory of a mob's stores".as_slice()),
+            "what stood in the way is left as it was"
+        );
+        assert_eq!(
+            labels_of(&host, &id).await,
+            kept,
+            "what the host keeps in memory under the id is not forgotten"
+        );
+
+        std::fs::remove_file(&in_the_way).expect("what stood in the way goes");
+        assert_eq!(
+            second_mob(&host, once_more).await,
+            id,
+            "the create goes through once the directory can be released"
+        );
+        assert_ne!(
+            labels_of(&host, &id).await,
+            kept,
+            "the earlier mob's label went with the create that went through"
+        );
+        shut_down(&host, &[&id]).await;
+    }
+
+    /// A mob that a member of a host-created mob made keeps its images in
+    /// that mob's own store, which lies in that mob's directory and goes with
+    /// it at its destroy. So the destroy of the upper mob ends a lower mob
+    /// that goes with its owner's archive too: left standing, it would hold
+    /// sessions whose images are gone. A lower mob its host kept past its
+    /// owner's archive is not ended by the destroy, and no row here drives
+    /// that case. The row asks the stores for the lower mob's id as a
+    /// session of it would and puts no member into the lower mob. It prints
+    /// what a lower mob is answered where it still stands.
+    #[tokio::test]
+    async fn a_mob_made_under_a_destroyed_host_mob_does_not_stand_without_its_images() {
+        use crate::blob_store::{Base64BlobStoreAdapter, BinaryBlobStore, ObjectStoreBlobStore};
+        use crate::host_blob_stores::HostBlobStores;
+
+        let stored = StoredHost::new();
+        let launch_binary: Arc<dyn BinaryBlobStore> = Arc::new(ObjectStoreBlobStore::memory());
+        let launch_core: Arc<dyn meerkat_core::BlobStore> =
+            Arc::new(Base64BlobStoreAdapter::new(Arc::clone(&launch_binary)));
+        let stores = HostBlobStores::over_directory(launch_core);
+        let given = stores.clone();
+        let host = launch_with(&stored, move |spec| spec.with_host_blob_stores(given)).await;
+
+        // The upper mob, created by the host, and a member seated in it. The
+        // row keeps no handle of the upper mob past this block: a destroy
+        // is asked by a caller that released its own.
+        let upper = second_mob(&host, definition("second")).await;
+        let owner_session = {
+            let upper_handle = set_of(&host)
+                .handle_for(&upper)
+                .await
+                .expect("the set serves the upper mob");
+            let resolved = host.resolve_mob(Some(&upper)).await;
+            assert!(
+                resolved.is_ok(),
+                "the upper mob resolves: {:?}",
+                resolved.as_ref().err()
+            );
+            if let Ok(mob) = resolved {
+                let seated =
+                    Box::pin(mob.spawn(meerkat_mob::SpawnMemberSpec::new("worker", "owner"))).await;
+                assert!(
+                    seated.is_ok(),
+                    "a member of the upper mob: {:?}",
+                    seated.as_ref().err()
+                );
+            }
+            upper_handle
+                .resolve_bridge_session_id(&meerkat_mob::AgentIdentity::from("owner"))
+                .await
+                .expect("the member's session")
+        };
+
+        // The member makes a mob of its own: the lower mob.
+        let lower = Box::pin(
+            set_of(&host).mob_create_definition_with_owner_bridge_session(
+                definition("lower"),
+                owner_session,
+                true,
+                false,
+            ),
+        )
+        .await
+        .expect("a mob the member owns");
+
+        // A session of the lower mob holds the store the launch's record
+        // answers for its mob: the upper mob's own.
+        let core = stores.core();
+        let of_the_upper = core
+            .store_of_mob(upper.as_str())
+            .expect("the upper mob has a store")
+            .expect("and it is its own");
+        let mut of_the_lower = None;
+        for _ in 0..200 {
+            if let Ok(Some(store)) = core.store_of_mob(lower.as_str())
+                && std::ptr::addr_eq(Arc::as_ptr(&store), Arc::as_ptr(&of_the_upper))
+            {
+                of_the_lower = Some(store);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let of_the_lower = of_the_lower.expect("the lower mob's members use the upper mob's store");
+        let written = of_the_lower
+            .put_image("image/png", "iVBORw0KGgo=")
+            .await
+            .expect("a session of the lower mob stores an image");
+        assert!(
+            of_the_lower.get(&written.blob_id).await.is_ok(),
+            "and reads it while the upper mob stands"
+        );
+        let blobs = dir_of(&stored, &upper).join("blobs");
+        assert!(
+            blobs.is_dir(),
+            "the image lies in the upper mob's directory"
+        );
+        assert!(
+            matches!(
+                launch_binary.get_bytes(&written.blob_id).await,
+                Err(meerkat_core::BlobStoreError::NotFound(_))
+            ),
+            "and not in the launch's store"
+        );
+
+        // The host destroys the upper mob. A destroy whose storage cleanup
+        // is still owed answers that it is incomplete, and its repeat
+        // continues it.
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "meta/mobs/destroy",
+            "params": {"mob_id": upper.to_string()},
+        })
+        .to_string();
+        let mut destroyed = serde_json::Value::Null;
+        let mut asked = 0;
+        while asked < 100 {
+            asked += 1;
+            let answer = crate::rpc::handle_unified_rpc_json(
+                &host,
+                &request,
+                std::time::Duration::from_secs(1),
+                None,
+                None,
+            )
+            .await;
+            destroyed = serde_json::from_str(&answer).expect("a JSON answer");
+            if destroyed.get("error").is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        println!("the destroy of the upper mob was asked {asked} time(s): {destroyed}");
+        let stands = set_of(&host).handle_for(&lower).await.is_ok();
+        println!("the lower mob stands after the upper mob's destroy: {stands}");
+        println!(
+            "the upper mob's blobs directory exists after its destroy: {}",
+            blobs.exists()
+        );
+        if stands {
+            // What a session of a lower mob that still stands is answered for
+            // the image it stored: printed, not judged.
+            let read = of_the_lower.get(&written.blob_id).await;
+            println!(
+                "the standing lower mob's session reads its image: {:?}",
+                read.as_ref()
+                    .map(|_| "found")
+                    .map_err(|error| format!("{error:?}"))
+            );
+        }
+        assert!(
+            destroyed.get("error").is_none(),
+            "the destroy of the upper mob answers: {destroyed}"
+        );
+        assert!(
+            !blobs.exists(),
+            "the upper mob's blobs directory is gone with the mob"
+        );
+        assert!(
+            !stands,
+            "a mob that a member of the destroyed mob made does not stand after that mob's \
+             destroy: its images lay in the destroyed mob's store"
+        );
+        shut_down(&host, &[&lower]).await;
+    }
+}

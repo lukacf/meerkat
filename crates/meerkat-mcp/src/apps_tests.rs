@@ -55,6 +55,8 @@ struct Server {
     block_reads_after_call: Arc<AtomicBool>,
     read_entered: Arc<Semaphore>,
     read_release: Arc<Semaphore>,
+    /// The metadata of every tool result, in place of the fixture's own.
+    result_meta: Arc<Mutex<Option<Value>>>,
 }
 
 impl Default for Server {
@@ -68,6 +70,7 @@ impl Default for Server {
             block_reads_after_call: Default::default(),
             read_entered: Arc::new(Semaphore::new(0)),
             read_release: Arc::new(Semaphore::new(0)),
+            result_meta: Default::default(),
         }
     }
 }
@@ -150,7 +153,11 @@ impl ServerHandler for Server {
         if self.block_reads_after_call.load(Ordering::SeqCst) {
             self.block_reads.store(true, Ordering::SeqCst);
         }
-        Ok(serde_json::from_value(wire_result(&request.name)).unwrap())
+        let mut result = wire_result(&request.name);
+        if let Some(meta) = self.result_meta.lock().unwrap().clone() {
+            result["_meta"] = meta;
+        }
+        Ok(serde_json::from_value(result).unwrap())
     }
 }
 
@@ -1254,4 +1261,418 @@ async fn resource_target_records_the_lease_publication_used() {
     .await;
     router.shutdown().await;
     fixture.finish(result).await;
+}
+
+/// A server that declares the apps extension decides what the host keeps
+/// with its tool result: its definition, its result and its view. Host data
+/// with a key that begins with `$serde_json::private::`, at any depth, is
+/// not read back as it was written, so such a call is answered with a tool
+/// error and nothing of the result is kept. The transport asks the server's
+/// answer before it decodes it, so an answer whose metadata uses such a key
+/// is refused there: the tool error is the fixed text that says this host
+/// could not read the server's answer. That holds for the JSON layer's own
+/// key alone too, whatever its string holds: the answer's bytes hold the
+/// key. The tool ran once. A result whose metadata only resembles such a
+/// key keeps its host data as before.
+#[tokio::test]
+async fn an_app_result_whose_host_data_uses_a_reserved_key_is_answered_with_a_tool_error() {
+    /// What becomes of a result with the metadata of a case.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Outcome {
+        Refused,
+        Kept,
+    }
+
+    for (case, meta, expected) in [
+        (
+            "the reserved key behind another key, deep in the metadata",
+            json!({"io.example/private": {"!token": "host-only-secret", "$serde_json::private::RawValue": "{}"}}),
+            Outcome::Refused,
+        ),
+        (
+            "another key of the reserved namespace inside an array",
+            json!({"io.example/private": [1, {"$serde_json::private::Other": "host-only-secret"}]}),
+            Outcome::Refused,
+        ),
+        (
+            "the bare namespace as a key of the metadata",
+            json!({"$serde_json::private::": "host-only-secret"}),
+            Outcome::Refused,
+        ),
+        (
+            "the layer's own key alone, its string an object with the key behind another",
+            json!({"$serde_json::private::RawValue": "{\"!token\":\"host-only-secret\",\"$serde_json::private::RawValue\":\"{}\"}"}),
+            Outcome::Refused,
+        ),
+        (
+            "keys and text that only resemble it",
+            json!({
+                "$serde_json": 1,
+                "$serde_json::private": 2,
+                "$SERDE_JSON::PRIVATE::RawValue": 3,
+                "note": "$serde_json::private::RawValue"
+            }),
+            Outcome::Kept,
+        ),
+        (
+            "the layer's own key alone, its string an ordinary object",
+            json!({"$serde_json::private::RawValue": "{\"note\":\"read on the wire\"}"}),
+            Outcome::Refused,
+        ),
+    ] {
+        let fixture = Fixture::start().await;
+        *fixture.server.result_meta.lock().unwrap() = Some(meta);
+        let router = fixture.router(true).await;
+        let result = AssertUnwindSafe(async {
+            let args = serde_json::value::to_raw_value(&json!({})).unwrap();
+            let outcome = tokio::time::timeout(
+                LIMIT,
+                router.dispatch_with_context(
+                    ToolCallView {
+                        id: "original-call",
+                        name: "workspace_display",
+                        args: &args,
+                    },
+                    &context(),
+                ),
+            )
+            .await
+            .unwrap();
+            if expected == Outcome::Refused {
+                let error = match outcome {
+                    Err(error) => error,
+                    Ok(outcome) => panic!(
+                        "{case}: the call is answered with a tool error, not kept: {}",
+                        serde_json::to_string(&outcome.result.host_metadata).unwrap()
+                    ),
+                };
+                let said = error.to_string();
+                assert!(
+                    said.contains("could not read the server's answer"),
+                    "{case}: the error is the transport's fixed text: {said}"
+                );
+                assert!(
+                    !said.contains("host-only-secret")
+                        && !said.contains("read on the wire")
+                        && !said.contains("RawValue"),
+                    "{case}: the error holds nothing of the host data: {said}"
+                );
+            } else {
+                let result = outcome
+                    .unwrap_or_else(|error| panic!("{case}: the result is kept: {error}"))
+                    .result;
+                assert!(
+                    result.host_metadata.contains_key(MCP_APPS_EXTENSION),
+                    "{case}: the host data is kept"
+                );
+            }
+            assert_eq!(
+                fixture.server.calls.lock().unwrap().len(),
+                1,
+                "{case}: the tool was called once"
+            );
+        })
+        .catch_unwind()
+        .await;
+        router.shutdown().await;
+        fixture.finish(result).await;
+    }
+}
+
+/// How deep the arrays and objects of a JSON text nest.
+fn nesting_of(text: &str) -> usize {
+    let (mut open, mut deepest, mut in_string, mut escaped) = (0_usize, 0_usize, false, false);
+    for byte in text.bytes() {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                open += 1;
+                deepest = deepest.max(open);
+            }
+            b']' | b'}' => open = open.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
+}
+
+/// An app result's host data is held to the bound as it is kept: in the map
+/// of host data that holds it. Host data nested to the bound is kept. One
+/// level more, the server's answer itself still nests within the bound, the
+/// transport decodes it, and the router answers the call with a tool error
+/// that names the bound. That answer is for a tool that ran: it says that
+/// the result was not kept and that nothing is undone, in the words the loop
+/// has for a result's host data, and does not call the run a failed
+/// execution. Deeper, the answer nests past the bound and the transport
+/// refuses it before it is decoded: the tool error is the fixed text that
+/// says this host could not read the server's answer. Either way nothing of
+/// the result is kept, and the tool ran once.
+#[tokio::test]
+async fn an_app_result_whose_host_data_nests_past_the_bound_is_answered_with_a_tool_error() {
+    /// The deepest nesting of arrays and objects that is taken.
+    const NESTING_BOUND: usize = meerkat_core::MAX_JSON_NESTING;
+
+    /// Metadata whose arrays and objects nest `depth` deep.
+    fn meta_nested(depth: usize) -> serde_json::Value {
+        let mut value = json!("host-only-secret");
+        for _ in 1..depth {
+            value = serde_json::Value::Array(vec![value]);
+        }
+        json!({ "io.example/private": value })
+    }
+
+    /// What one call answers when the server's result carries `meta`: how
+    /// deep the host data nests as it is kept with the result, or the tool
+    /// error as a model reads it.
+    async fn call_answering(case: &str, meta: serde_json::Value) -> Result<usize, String> {
+        let fixture = Fixture::start().await;
+        *fixture.server.result_meta.lock().unwrap() = Some(meta);
+        let router = fixture.router(true).await;
+        let mut seen = None;
+        let result = AssertUnwindSafe(async {
+            let args = serde_json::value::to_raw_value(&json!({})).unwrap();
+            let outcome = tokio::time::timeout(
+                LIMIT,
+                router.dispatch_with_context(
+                    ToolCallView {
+                        id: "original-call",
+                        name: "workspace_display",
+                        args: &args,
+                    },
+                    &context(),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                fixture.server.calls.lock().unwrap().len(),
+                1,
+                "{case}: the tool was called once"
+            );
+            seen = Some(match outcome {
+                Ok(outcome) => {
+                    let host_data = &outcome.result.host_metadata;
+                    assert!(
+                        host_data.contains_key(MCP_APPS_EXTENSION),
+                        "{case}: the host data is kept"
+                    );
+                    Ok(nesting_of(&serde_json::to_string(host_data).unwrap()))
+                }
+                Err(error) => Err(error.to_transcript_content()),
+            });
+        })
+        .catch_unwind()
+        .await;
+        router.shutdown().await;
+        fixture.finish(result).await;
+        seen.expect("the call answered")
+    }
+
+    // The host data holds the server's metadata some levels down. A probe
+    // well under the bound measures those levels.
+    let probe = NESTING_BOUND / 2;
+    let levels_around = call_answering("a probe", meta_nested(probe))
+        .await
+        .expect("the probe's host data is kept")
+        - probe;
+
+    let at_the_bound = NESTING_BOUND - levels_around;
+    assert_eq!(
+        call_answering("host data nested to the bound", meta_nested(at_the_bound)).await,
+        Ok(NESTING_BOUND),
+        "host data nested to the bound is kept"
+    );
+
+    // One level past the bound is the router's; deeper is the transport's.
+    let names_the_bound = format!("arrays and objects nested more than {NESTING_BOUND} deep");
+    for (depth, says) in [
+        (at_the_bound + 1, names_the_bound.as_str()),
+        (at_the_bound + 2, "could not read the server's answer"),
+        (at_the_bound + 14, "could not read the server's answer"),
+    ] {
+        let case = format!("host data nested {} deep", depth + levels_around);
+        let said = match call_answering(&case, meta_nested(depth)).await {
+            Err(said) => said,
+            Ok(kept) => panic!(
+                "{case}: the call is answered with a tool error; host data nested {kept} deep was kept"
+            ),
+        };
+        assert!(said.contains(says), "{case}: the error says so: {said}");
+        assert!(
+            !said.contains("host-only-secret"),
+            "{case}: the error holds nothing of the host data: {said}"
+        );
+        if depth == at_the_bound + 1 {
+            // The router's answer, as a model reads it. The tool ran, so it
+            // is not told a failed execution: it is told that the result
+            // was not kept and that nothing is undone.
+            let read: Value = serde_json::from_str(&said).expect("the tool error is JSON");
+            assert_eq!(
+                read,
+                json!({
+                    "error": "tool_error",
+                    "message": format!(
+                        "Tool result was not kept: its host data uses {names_the_bound}. \
+                         This does not undo any entered tool execution."
+                    ),
+                }),
+                "{case}: the answer for a tool that ran"
+            );
+        }
+    }
+}
+
+/// The host data kept with an app tool's result holds the call's own
+/// arguments: in the invocation, in the map of host data, two levels down.
+/// The loop counts a call's arguments alone and takes them up to the bound,
+/// so arguments within two levels of the bound would be taken, the tool
+/// would run, and its result could then not be kept. Such a call is refused
+/// before the tool is called and before its view is read: the answer is an
+/// invalid-arguments tool error that names the fault and says that the tool
+/// was not called, and it holds nothing of the arguments. Arguments that are
+/// kept within the bound are taken as before, and the host data then nests
+/// to the bound. A tool whose result carries no host data takes the same
+/// arguments as before: the router has no check of its own for them.
+#[tokio::test]
+async fn an_app_call_is_refused_before_the_tool_runs_where_its_arguments_could_not_be_kept() {
+    /// The deepest nesting of arrays and objects that is taken.
+    const NESTING_BOUND: usize = meerkat_core::MAX_JSON_NESTING;
+    /// The levels the host data puts around a call's arguments.
+    const LEVELS_AROUND: usize = 2;
+
+    /// Arguments whose arrays and objects nest `depth` deep.
+    fn arguments_nested(depth: usize) -> Value {
+        let mut value = json!("argument-leaf");
+        for _ in 1..depth {
+            value = Value::Array(vec![value]);
+        }
+        json!({ "rows": value })
+    }
+
+    /// What one call of `tool` with `arguments` leaves: the answer (how
+    /// deep the kept host data nests, none where the result carries none; or
+    /// the tool error as a model reads it), how often the server was sent
+    /// the call, and how often its view was read.
+    async fn call_with(
+        case: &str,
+        tool: &str,
+        arguments: Value,
+    ) -> (Result<Option<usize>, Value>, usize, usize) {
+        let fixture = Fixture::start().await;
+        let router = fixture.router(true).await;
+        let mut seen = None;
+        let result = AssertUnwindSafe(async {
+            let args = serde_json::value::to_raw_value(&arguments).unwrap();
+            let outcome = tokio::time::timeout(
+                LIMIT,
+                router.dispatch_with_context(
+                    ToolCallView {
+                        id: "original-call",
+                        name: tool,
+                        args: &args,
+                    },
+                    &context(),
+                ),
+            )
+            .await
+            .unwrap();
+            let answer = match outcome {
+                Ok(outcome) => {
+                    let host_data = &outcome.result.host_metadata;
+                    Ok(host_data
+                        .contains_key(MCP_APPS_EXTENSION)
+                        .then(|| nesting_of(&serde_json::to_string(host_data).unwrap())))
+                }
+                Err(error) => Err(error.to_error_payload()),
+            };
+            seen = Some((
+                answer,
+                fixture.server.calls.lock().unwrap().len(),
+                fixture.server.reads.lock().unwrap().len(),
+            ));
+        })
+        .catch_unwind()
+        .await;
+        router.shutdown().await;
+        fixture.finish(result).await;
+        seen.unwrap_or_else(|| panic!("{case}: the call answered"))
+    }
+
+    // Kept within the bound: the tool runs once and the host data nests to
+    // the bound, with the arguments two levels down in it.
+    let at_the_bound = NESTING_BOUND - LEVELS_AROUND;
+    let (answer, calls, _) = call_with(
+        "arguments kept at the bound",
+        "workspace_display",
+        arguments_nested(at_the_bound),
+    )
+    .await;
+    assert_eq!(
+        (answer, calls),
+        (Ok(Some(NESTING_BOUND)), 1),
+        "arguments kept at the bound: the tool runs once and its host data is kept"
+    );
+
+    // Past the bound where they would be kept, and within it counted alone.
+    let names_the_bound = format!("arrays and objects nested more than {NESTING_BOUND} deep");
+    for (case, arguments, names) in [
+        (
+            "arguments nested one level less than the bound",
+            arguments_nested(NESTING_BOUND - 1),
+            names_the_bound.as_str(),
+        ),
+        (
+            "arguments nested to the bound",
+            arguments_nested(NESTING_BOUND),
+            names_the_bound.as_str(),
+        ),
+        (
+            "arguments with a reserved key behind another key",
+            json!({"rows": {"!note": "argument-leaf", "$serde_json::private::Other": 1}}),
+            "a key that begins with `$serde_json::private::`",
+        ),
+    ] {
+        let (answer, calls, reads) = call_with(case, "workspace_display", arguments).await;
+        assert_eq!(
+            (calls, reads),
+            (0, 0),
+            "{case}: the tool is not called and its view is not read; the answer was {answer:?}"
+        );
+        let read = match answer {
+            Err(read) => read,
+            Ok(kept) => panic!("{case}: the call is refused; host data was kept: {kept:?}"),
+        };
+        assert_eq!(read["error"], "invalid_arguments", "{case}: {read}");
+        let said = read["message"].as_str().unwrap_or_default();
+        assert!(
+            said.contains(names) && said.contains("the tool was not called"),
+            "{case}: the answer names the fault and says that the tool was not called: {read}"
+        );
+        assert!(
+            !read.to_string().contains("argument-leaf"),
+            "{case}: the answer holds nothing of the arguments: {read}"
+        );
+    }
+
+    // A tool whose result carries no host data: the same arguments reach it.
+    let (answer, calls, _) = call_with(
+        "a tool without host data",
+        "default_audience",
+        arguments_nested(NESTING_BOUND),
+    )
+    .await;
+    assert_eq!(
+        (answer, calls),
+        (Ok(None), 1),
+        "a tool without host data takes arguments nested to the bound and runs once"
+    );
 }

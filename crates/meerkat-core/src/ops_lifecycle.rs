@@ -183,6 +183,24 @@ pub enum OperationTerminalOutcome {
     },
 }
 
+impl OperationTerminalOutcome {
+    /// The owner-facing detail this outcome carries: a completed operation's
+    /// result content, a failure's error, or the reason of an aborted,
+    /// cancelled or terminated one.
+    #[must_use]
+    pub fn owner_detail(&self) -> String {
+        match self {
+            Self::Completed(result) => result.content.clone(),
+            Self::Failed { error } => error.clone(),
+            Self::Aborted { reason } | Self::Cancelled { reason } => {
+                reason.clone().unwrap_or_default()
+            }
+            Self::Terminated { reason } => reason.clone(),
+            Self::Retired => String::new(),
+        }
+    }
+}
+
 /// Current lifecycle status for an operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -255,6 +273,43 @@ impl OperationPublicResultClass {
             Self::Cancelled => "Cancelled",
         }
     }
+}
+
+/// The kind of end a background job's producer is about to apply to the
+/// job's operation, as the job's own record states it
+/// ([`OpsLifecycleRegistry::settle_operation_starter_job`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StarterJobEndKind {
+    Completed,
+    Failed,
+    Cancelled,
+    /// The job's worker was lost; nobody watched the job end.
+    WorkerLost,
+    /// The job needs attention; nobody watched it end.
+    NeedsAttention,
+}
+
+/// Who applies a background job's end to the job's operation
+/// ([`OpsLifecycleRegistry::settle_operation_starter_job`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StarterJobEndApplier {
+    /// The attempt that ran the job, at its own settlement.
+    LiveAttempt,
+    /// A recovery pass that found the job ended in the job store.
+    RecoveryPass,
+    /// A cancel entry that ended a job no attempt was running.
+    CancelEntry,
+    /// The start call whose process could not be started; that call itself
+    /// returns the failure.
+    StartCall,
+}
+
+/// The job an ended operation was started for by the session's own agent, as
+/// the registry's generated classifier answers it
+/// ([`OpsLifecycleRegistry::classify_operation_starter_continuation`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationStarterJob {
+    pub job_id: String,
 }
 
 /// Generated classification for completion-feed entries that should wake the
@@ -464,6 +519,198 @@ pub enum CompletionCursorConsumer {
     RuntimeInjected,
 }
 
+/// Where a model boundary of one run lists job ends from, as the registry's
+/// generated machine answers it
+/// ([`OpsLifecycleRegistry::classify_completion_told_through`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CompletionToldThrough {
+    /// The asking run lists the completion-feed entries above this sequence:
+    /// its own carry when it carries, and otherwise what completed runs have
+    /// taken.
+    pub cursor: crate::completion_feed::CompletionSeq,
+    /// An entry above this sequence has been placed in no request before; an
+    /// entry at or below it is told again.
+    pub first_told_after: crate::completion_feed::CompletionSeq,
+}
+
+impl CompletionToldThrough {
+    /// The answer of a registry's machine: `cursor` is where the asking run
+    /// lists from, `first_told_after` the sequence above which no request has
+    /// held an entry. The type is non-exhaustive, so a registry outside this
+    /// crate builds its answer here.
+    pub fn new(
+        cursor: crate::completion_feed::CompletionSeq,
+        first_told_after: crate::completion_feed::CompletionSeq,
+    ) -> Self {
+        Self {
+            cursor,
+            first_told_after,
+        }
+    }
+}
+
+/// What claiming the host event of one ended operation answered
+/// ([`JobEndDeliveryLedger::claim_end_host_events`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EndHostEventClaim {
+    /// No durable record stands behind the operation. The registration's own
+    /// rule (an end is emitted when it is first told) decides, as it did
+    /// before the ledger existed.
+    NoRecord,
+    /// The durable record held the event as not emitted and now holds it as
+    /// emitted: the caller emits it.
+    RecordedNow,
+    /// The durable record already held the event as emitted, by this or by
+    /// an earlier registration of the session: it is not emitted again.
+    RecordedBefore,
+    /// The record was written before this fact existed, or could not be
+    /// read or written. Nothing is known of the event, and none is emitted
+    /// on a guess.
+    Unknown,
+}
+
+impl EndHostEventClaim {
+    /// Whether the caller emits the end's host event.
+    #[must_use]
+    pub const fn emits(self) -> bool {
+        matches!(self, Self::NoRecord | Self::RecordedNow)
+    }
+}
+
+/// The durable job record behind one ended operation, as the ledger of job
+/// end delivery answers it ([`JobEndDeliveryLedger::durable_jobs_behind`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DurableJobBehind {
+    /// No durable job record stands behind the operation.
+    NoRecord,
+    /// The id of the durable job record behind the operation: the job's
+    /// durable identity, the id its start receipt gave and its durable
+    /// completion record names it by. No unload or restart changes it.
+    Job(String),
+    /// As [`Self::Job`], for a record whose own machine holds the job as
+    /// ended because its worker was lost: the host that ran it stopped, and
+    /// no worker reported for the job again. The answer is that typed state
+    /// of the record; no word of the end is read for it.
+    LostJob(String),
+    /// The ledger could not read its records: whether a record stands behind
+    /// the operation is not known.
+    Unreadable,
+}
+
+/// The durable side of a job end's delivery to the session that owns it.
+///
+/// A session's operation registry lives as long as its registration: an
+/// unload deletes it, and with it what the registration knew of the ends it
+/// told. Two facts of an end must outlive that, and they are typed state of
+/// the durable job record's own machine: whether the end's host event was
+/// emitted, and whether a run of the agent that completed took the end. The
+/// owner of the durable records implements this trait and installs it on
+/// the registry ([`OpsLifecycleRegistry::install_job_end_delivery_ledger`]);
+/// the agent's boundary and the completed-run commit reach it there.
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+pub trait JobEndDeliveryLedger: Send + Sync {
+    /// The durable job record behind each of `operations`, in order: one
+    /// answer per operation. A read; nothing is recorded.
+    ///
+    /// The agent's boundary asks it for the ends it is about to tell when
+    /// its transcript keeps a completion record or a notice an end could
+    /// belong to, and matches by the job's id. The ids a registration holds
+    /// for an operation do not outlive it; the record's id does, so an end
+    /// whose record the transcript kept is not told a second time by a
+    /// notice after an unload or a restart. An operation the ledger cannot
+    /// answer for is `Unreadable`: the boundary then cannot match it to what
+    /// the transcript keeps, and tells the end by its notice.
+    ///
+    /// A lost-worker end is answered as [`DurableJobBehind::LostJob`]. Where
+    /// the transcript holds the recovery notice that names the job's process
+    /// as still running and killed by recovery, that notice told the loss,
+    /// and the boundary adds no job notice for the end beside it.
+    async fn durable_jobs_behind(&self, operations: &[OperationId]) -> Vec<DurableJobBehind>;
+    /// Claims the host event of each of `operations`, in order: one answer
+    /// per operation. The record is written before the caller emits, so an
+    /// end's event is emitted at most once, also across an unload or a
+    /// restart of its session.
+    async fn claim_end_host_events(&self, operations: &[OperationId]) -> Vec<EndHostEventClaim>;
+
+    /// Records that a completed run took the ends of `operations`. A
+    /// registration built later tells them to no run. A record that cannot
+    /// be written leaves the end as not taken: it is told again, never lost.
+    async fn record_ends_taken(&self, operations: &[OperationId]);
+
+    /// Names the set of durable records this ledger answers for. The shell
+    /// job manager's ledger names the realm its records are stored under.
+    ///
+    /// A registry keeps one ledger per name
+    /// ([`OpsLifecycleRegistry::install_job_end_delivery_ledger`]): two
+    /// owners of durable records can serve one session under different
+    /// names (a host's own job route under the host's realm, the session's
+    /// tools under the realm of the session's build), and each holds only
+    /// the records of its own. The default is the empty name.
+    fn record_scope(&self) -> String {
+        String::new()
+    }
+}
+
+/// The run `run_id` committed as completed: the registry takes the job ends
+/// it carried ([`OpsLifecycleRegistry::commit_carried_completions`]), and
+/// the ends that took are recorded at the registry's ledger of job end
+/// delivery, when one is installed. Called by whoever commits the run, once,
+/// after the commit.
+///
+/// The ledger is written after the registry's commit. A host that stops in
+/// between reads those ends as not taken: they are told again, never lost.
+///
+/// The ends are named from the completion feed between the cursor before the
+/// commit and the cursor after it. The feed's read window is bounded: an end
+/// that the window dropped between the two cursors
+/// ([`CompletionBatch::gap_after`](crate::completion_feed::CompletionBatch::gap_after))
+/// can no longer be named, so it is not recorded as taken. A registration of
+/// the session built later tells such an end again; its host event is still
+/// claimed at its record and is not emitted a second time.
+pub async fn take_carried_completions(
+    registry: &dyn OpsLifecycleRegistry,
+    run_id: &RunId,
+    projection: Option<&EpochCursorState>,
+) -> Result<Option<crate::completion_feed::CompletionSeq>, OpsLifecycleError> {
+    let ledger = registry.job_end_delivery_ledger();
+    let taken_before = match ledger {
+        Some(_) => registry
+            .completion_cursor(CompletionCursorConsumer::AgentApplied)?
+            .unwrap_or(0),
+        None => 0,
+    };
+    let advanced = registry.commit_carried_completions(run_id, projection)?;
+    if let (Some(through), Some(ledger), Some(feed)) =
+        (advanced, ledger, registry.completion_feed())
+    {
+        let batch = feed.list_since(taken_before);
+        if let Some(gap) = batch.gap_after(taken_before) {
+            // Not taken at the ledger, by the rule above: told again by a
+            // later registration, never lost.
+            tracing::debug!(
+                taken_before = gap.requested_after_seq,
+                dropped_through = gap.dropped_through,
+                taken_through = through,
+                "job ends dropped from the completion feed's window are not recorded as taken"
+            );
+        }
+        let operations: Vec<OperationId> = batch
+            .entries
+            .iter()
+            .filter(|entry| entry.seq <= through)
+            .map(|entry| entry.operation_id.clone())
+            .collect();
+        if !operations.is_empty() {
+            ledger.record_ends_taken(&operations).await;
+        }
+    }
+    Ok(advanced)
+}
+
 /// Whether an operation registry is still the live lifecycle authority of
 /// the owner session that holds it.
 ///
@@ -587,6 +834,104 @@ pub trait OpsLifecycleRegistry: Send + Sync {
         ))
     }
 
+    /// Declare that the session's own agent started this operation for
+    /// `job_id`: the producer calls it right after it registered the
+    /// operation for the agent's own fresh start of a background job, and for
+    /// no other registration. The fact is held by this registry instance
+    /// only (recovery never restores it) and is what
+    /// [`Self::classify_operation_starter_continuation`] answers from. This
+    /// call is the only way an operation comes to give its owner a turn at
+    /// its end: nothing in an operation's registration spec does.
+    ///
+    /// The provided answer is `Unsupported`: a registry that cannot hold the
+    /// fact continues no starter.
+    fn declare_operation_starter_job(
+        &self,
+        _id: &OperationId,
+        _job_id: &str,
+    ) -> Result<(), OpsLifecycleError> {
+        Err(OpsLifecycleError::Unsupported(
+            "declare_operation_starter_job".into(),
+        ))
+    }
+
+    /// [`Self::declare_operation_starter_job`] for a start whose run holds
+    /// retained work (`ToolDispatchContext::retained_work`, a governed run):
+    /// the registry keeps the identity beside the fact, in this registration
+    /// only. The identity is passive data: it names the staged run and
+    /// grants nothing. A job-end turn for such a starter is never admitted
+    /// on its own; it is asked as a resume of exactly that work, which the
+    /// runtime's native owner checks against the current original
+    /// invocation, grant and ceilings ([`Self::classify_operation_starter_resume`]).
+    ///
+    /// The provided answer is `Unsupported`.
+    fn declare_operation_starter_job_with_retained_work(
+        &self,
+        _id: &OperationId,
+        _job_id: &str,
+        _retained_work: crate::retained_work::RetainedWorkIdentity,
+    ) -> Result<(), OpsLifecycleError> {
+        Err(OpsLifecycleError::Unsupported(
+            "declare_operation_starter_job_with_retained_work".into(),
+        ))
+    }
+
+    /// The retained work an ended starter job's turn may be asked to resume,
+    /// if any.
+    ///
+    /// `Some` only when the registry's generated classifier says so from
+    /// what this registry instance holds: the starter fact with retained
+    /// work, a stored end the job's own attempt observed, and no turn of the
+    /// agent that has taken that end yet. An unbound starter, a withdrawn
+    /// fact, a record read back after a restart and an end already told
+    /// answer `None`.
+    ///
+    /// The provided answer is `None`.
+    fn classify_operation_starter_resume(
+        &self,
+        _id: &OperationId,
+    ) -> Result<Option<crate::retained_work::RetainedWorkIdentity>, OpsLifecycleError> {
+        Ok(None)
+    }
+
+    /// Tell the registry which end is about to be applied to an operation
+    /// and who applies it. The producer calls it before every end it applies
+    /// and states only what it read: the kind of end and the applier. The
+    /// registry's generated machine decides: an end the job's own attempt
+    /// observed keeps the starter fact; any other end withdraws it while the
+    /// operation has not ended. An operation that has already ended keeps
+    /// what it holds, so a late settlement cannot change the answer for that
+    /// end.
+    ///
+    /// The provided answer is `Ok`: a registry that holds no starter fact has
+    /// nothing to settle.
+    fn settle_operation_starter_job(
+        &self,
+        _id: &OperationId,
+        _end_kind: StarterJobEndKind,
+        _applied_by: StarterJobEndApplier,
+    ) -> Result<(), OpsLifecycleError> {
+        Ok(())
+    }
+
+    /// Whether an ended operation continues the agent that started it with a
+    /// turn of its own, and for which job.
+    ///
+    /// `Some` only when the registry's generated classifier says so from what
+    /// this registry instance holds for the operation: the starter fact
+    /// ([`Self::declare_operation_starter_job`], not withdrawn) and a stored
+    /// end that is completed, failed or cancelled. Every other operation, a
+    /// record read back after a restart, an end applied after a withdrawal
+    /// and an end the registry made itself answer `None`.
+    fn classify_operation_starter_continuation(
+        &self,
+        _id: &OperationId,
+    ) -> Result<Option<OperationStarterJob>, OpsLifecycleError> {
+        Err(OpsLifecycleError::Unsupported(
+            "classify_operation_starter_continuation".into(),
+        ))
+    }
+
     /// Classify whether a generated invalid-transition rejection is an
     /// idempotent success for the requested lifecycle action.
     fn classify_operation_transition_idempotence(
@@ -611,7 +956,23 @@ pub trait OpsLifecycleRegistry: Send + Sync {
         ))
     }
 
-    /// Drain all completed operations from the registry, returning their outcomes.
+    /// Drain the completed operations from the registry, returning their
+    /// outcomes.
+    ///
+    /// A registry may keep an ended operation in place and leave it out of
+    /// the answer: the runtime's registry does so for a background job the
+    /// session's own agent started whose end still owes the resume of the
+    /// starting run's retained work (the same operations it keeps past its
+    /// retention bound). Such an operation is drained by a later call, once
+    /// its end has been taken or its delivery was refused.
+    ///
+    /// A drained operation's record is gone, and with it what the registry
+    /// knew of the job the agent started on it. So an end that nothing holds
+    /// (the starting run's work is not retained, or its delivery was
+    /// refused) and that the runtime's wake has not yet taken is, after a
+    /// drain, told as a notice only: it no longer continues the agent that
+    /// started the job. The completion feed keeps the drained operation's
+    /// entry.
     fn collect_completed(
         &self,
     ) -> Result<Vec<(OperationId, OperationTerminalOutcome)>, OpsLifecycleError> {
@@ -656,6 +1017,78 @@ pub trait OpsLifecycleRegistry: Send + Sync {
         Err(OpsLifecycleError::Unsupported(
             "advance_completion_cursor".into(),
         ))
+    }
+
+    /// Where a model boundary of `run_id` lists job ends from.
+    ///
+    /// A job end is carried by a run when a boundary of that run places it
+    /// in a request ([`Self::carry_completion_cursor`]) and taken only when
+    /// that run commits as completed
+    /// ([`Self::commit_carried_completions`]). The run that carries lists
+    /// from its carry, so it is told each end once; every other run lists
+    /// from the agent-applied cursor, so it is told each end no completed run
+    /// has taken. The registry's generated machine answers.
+    ///
+    /// `Ok(None)`: this registry carries nothing. The boundary then lists
+    /// from its own cursor and advances it directly
+    /// ([`Self::advance_completion_cursor`]), which takes an end when it is
+    /// placed in a request.
+    fn classify_completion_told_through(
+        &self,
+        _run_id: &RunId,
+    ) -> Result<Option<CompletionToldThrough>, OpsLifecycleError> {
+        Ok(None)
+    }
+
+    /// Record that a model boundary of `run_id` placed the job ends through
+    /// `cursor` in a request. Nothing is taken: the agent-applied cursor
+    /// stays where it is until that run commits as completed. Answers the
+    /// carried cursor after the carry.
+    fn carry_completion_cursor(
+        &self,
+        _run_id: &RunId,
+        _cursor: crate::completion_feed::CompletionSeq,
+    ) -> Result<crate::completion_feed::CompletionSeq, OpsLifecycleError> {
+        Err(OpsLifecycleError::Unsupported(
+            "carry_completion_cursor".into(),
+        ))
+    }
+
+    /// The run `run_id` committed as completed: the job ends it carried are
+    /// taken. Called by whoever commits the run, once, after the commit. A
+    /// run that failed, was cancelled or was rolled back calls nothing, so
+    /// its ends are told to the next run.
+    ///
+    /// `Ok(Some(cursor))`: this run carried, and the agent-applied cursor is
+    /// now `cursor` (`projection` is updated as
+    /// [`Self::advance_completion_cursor`] updates it). `Ok(None)`: this run
+    /// carried nothing, or another run has taken the carry over, or this
+    /// registry carries nothing; no cursor moved.
+    fn commit_carried_completions(
+        &self,
+        _run_id: &RunId,
+        _projection: Option<&EpochCursorState>,
+    ) -> Result<Option<crate::completion_feed::CompletionSeq>, OpsLifecycleError> {
+        Ok(None)
+    }
+
+    /// Install a ledger of job end delivery for this registry's session.
+    /// A handle, not a fact: the facts are typed state of the durable job
+    /// records the ledger writes.
+    ///
+    /// A registry keeps one ledger per record scope
+    /// ([`JobEndDeliveryLedger::record_scope`]): a ledger replaces the one
+    /// installed before it under the same scope and leaves the ledgers of
+    /// other scopes installed. The default keeps none.
+    fn install_job_end_delivery_ledger(&self, _ledger: std::sync::Arc<dyn JobEndDeliveryLedger>) {}
+
+    /// The ledger of job end delivery installed on this registry, if any.
+    ///
+    /// Where ledgers of several record scopes are installed, the answer
+    /// puts each question to every one of them, and the one that holds a
+    /// record of the operation answers for it.
+    fn job_end_delivery_ledger(&self) -> Option<std::sync::Arc<dyn JobEndDeliveryLedger>> {
+        None
     }
 
     /// Register an authority-owned barrier wait and await its completion.

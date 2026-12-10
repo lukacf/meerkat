@@ -321,7 +321,9 @@ impl UnifiedRuntime {
     }
 
     pub async fn shutdown(&self) -> UnifiedRuntimeShutdownReport {
-        self.shutdown_with_root_budget(MOB_TERMINAL_SHUTDOWN_BUDGET)
+        // Bootstrap can shut down on several error branches. Keep the full
+        // teardown future out of each caller's frame on the successful path.
+        crate::boxed_future::boxed(|| self.shutdown_with_root_budget(MOB_TERMINAL_SHUTDOWN_BUDGET))
             .await
     }
 
@@ -1327,6 +1329,7 @@ async fn abort_and_join_remote_host_reconnect(task: tokio::task::JoinHandle<()>)
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used)]
 mod remote_host_task_tests {
     use super::abort_and_join_remote_host_reconnect;
@@ -1795,6 +1798,7 @@ comms = true
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod shutdown_horizon_tests {
     /// The published shutdown horizon must not silently collapse.
     ///
@@ -1826,6 +1830,7 @@ mod shutdown_horizon_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod run_failed_crash_error_tests {
     use super::run_failed_crash_error;
 
@@ -1886,6 +1891,7 @@ mod run_failed_crash_error_tests {
 /// waiting on a store that never answers keeps neither shutdown nor
 /// `run()`'s shutdown signal from ending.
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod event_log_intake_tests {
     use super::*;
@@ -2345,8 +2351,12 @@ mod event_log_intake_tests {
 }
 
 /// `app`, recording on every request it serves the hosts `listener`
-/// serves ([`ServedHosts`](crate::gateway_composition::ServedHosts)).
+/// serves ([`ServedHosts`](crate::gateway_composition::ServedHosts)), and
+/// refusing a request whose JSON body uses a key the JSON layer reserves
+/// for itself before any route runs, as a gateway's listener does
+/// ([`crate::reserved_json_keys`]).
 fn served_by(listener: &tokio::net::TcpListener, app: axum::Router) -> axum::Router {
+    let app = crate::reserved_json_keys::refusing_reserved_json_keys(app);
     match listener.local_addr() {
         Ok(addr) => app.layer(axum::Extension(
             crate::gateway_composition::ServedHosts::new(addr, None),

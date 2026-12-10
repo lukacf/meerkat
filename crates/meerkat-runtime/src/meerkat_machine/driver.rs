@@ -4,6 +4,10 @@
 #[path = "checkpoint_completion_tests.rs"]
 mod checkpoint_completion_tests;
 
+#[cfg(all(test, feature = "sqlite-store"))]
+#[path = "live_token_recovery_tests.rs"]
+mod live_token_recovery_tests;
+
 use std::sync::Arc;
 
 use meerkat_core::lifecycle::{CoreApplyFailureCause, InputId, RunBoundaryReceipt, RunId};
@@ -3969,12 +3973,14 @@ impl DriverEntry {
             return Ok(());
         };
         let shared = self.shared_dsl_authority();
+        let quiescence = self.quiescence_counter();
         let result = {
             let mut authority = shared
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(
-                &mut *authority,
+            crate::session_quiescence::doors::counted_apply(
+                &mut authority,
+                &quiescence,
                 input.clone(),
             )
             .map(|_| ())
@@ -5131,6 +5137,34 @@ impl DriverEntry {
         }
     }
 
+    /// Reserve a job-end turn that the retained-work carrier delivers; see
+    /// [`EphemeralRuntimeDriver::reserve_starter_job_ended_turn`].
+    pub(crate) fn reserve_starter_job_ended_turn(
+        &mut self,
+    ) -> Result<Option<u64>, RuntimeDriverError> {
+        match self {
+            DriverEntry::Ephemeral(d) => d.reserve_starter_job_ended_turn(),
+            DriverEntry::Persistent(d) => d.inner_mut().reserve_starter_job_ended_turn(),
+        }
+    }
+
+    /// Settle the open reservation of a job-end turn; see
+    /// [`EphemeralRuntimeDriver::settle_starter_job_ended_turn_reservation`].
+    pub(crate) fn settle_starter_job_ended_turn_reservation(
+        &mut self,
+        reservation: u64,
+        committed: bool,
+    ) -> Result<(), RuntimeDriverError> {
+        match self {
+            DriverEntry::Ephemeral(d) => {
+                d.settle_starter_job_ended_turn_reservation(reservation, committed)
+            }
+            DriverEntry::Persistent(d) => d
+                .inner_mut()
+                .settle_starter_job_ended_turn_reservation(reservation, committed),
+        }
+    }
+
     pub(crate) fn runtime_lifecycle_facts(
         &self,
     ) -> Result<crate::meerkat_machine::RuntimeLifecycleFacts, RuntimeDriverError> {
@@ -5203,6 +5237,16 @@ impl DriverEntry {
         }
     }
 
+    /// Give the driver the blob store of its session
+    /// ([`PersistentRuntimeDriver::bind_blob_store`]). A storeless driver
+    /// keeps no durable copy of an input, so it has no store to be given.
+    pub(crate) fn bind_blob_store(&mut self, blob_store: Arc<dyn meerkat_core::BlobStore>) {
+        match self {
+            DriverEntry::Ephemeral(_) => {}
+            DriverEntry::Persistent(d) => d.bind_blob_store(blob_store),
+        }
+    }
+
     pub(crate) fn batch_work_authorization(
         &self,
         run_id: &RunId,
@@ -5214,6 +5258,18 @@ impl DriverEntry {
         }
     }
 
+    /// The request-only contexts the rows of `input_ids` hold from their
+    /// admissions, for the turn that takes them.
+    pub(crate) fn batch_admitted_turn_contexts(
+        &self,
+        input_ids: &[InputId],
+    ) -> Vec<meerkat_core::lifecycle::run_primitive::TurnRequestContext> {
+        match self {
+            DriverEntry::Ephemeral(d) => d.batch_admitted_turn_contexts(input_ids),
+            DriverEntry::Persistent(d) => d.inner_ref().batch_admitted_turn_contexts(input_ids),
+        }
+    }
+
     pub(crate) fn shared_dsl_authority(
         &self,
     ) -> crate::driver::ephemeral::SharedIngressDslAuthority {
@@ -5221,6 +5277,11 @@ impl DriverEntry {
             DriverEntry::Ephemeral(d) => d.shared_dsl_authority(),
             DriverEntry::Persistent(d) => d.inner_ref().shared_dsl_authority(),
         }
+    }
+
+    /// The quiescence counter that belongs to [`Self::shared_dsl_authority`].
+    pub(crate) fn quiescence_counter(&self) -> crate::session_quiescence::SessionQuiescenceCounter {
+        self.shell_driver().quiescence_counter()
     }
 
     pub(crate) fn absorb_post_admission_effects(
@@ -5280,6 +5341,19 @@ impl DriverEntry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::meerkat_machine::dsl_authority::resumable_run_id_from_authority(&authority)
+    }
+
+    /// The inputs of the stored run cursor that this registration's input
+    /// recovery discarded while it marked the cursor's run resumable. A live
+    /// fact: it is never persisted, and a new registration holds none.
+    pub(crate) fn recovery_discarded_cursor_inputs(&self) -> std::collections::HashSet<InputId> {
+        let authority = self.shared_dsl_authority();
+        let authority = authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::meerkat_machine::dsl_authority::recovery_discarded_cursor_inputs_from_authority(
+            &authority,
+        )
     }
 
     /// Release the resumable run `run_id` to ordinary requeue: its kept
@@ -5446,6 +5520,19 @@ impl DriverEntry {
             DriverEntry::Persistent(d) => {
                 d.set_control_projection(next_phase, current_run_id, pre_run_phase);
             }
+        }
+    }
+
+    /// End the session, for the records its machine holds marked, ahead of
+    /// its retire (see the ephemeral driver's method of the same name). The
+    /// records are the machine's in memory and no store row holds them, so
+    /// a driver that commits to a store commits nothing for this.
+    pub(crate) fn end_session_for_marked_peer_inputs_ahead_of_retire(&mut self) {
+        match self {
+            DriverEntry::Ephemeral(d) => d.end_session_for_marked_peer_inputs_ahead_of_retire(),
+            DriverEntry::Persistent(d) => d
+                .inner_mut()
+                .end_session_for_marked_peer_inputs_ahead_of_retire(),
         }
     }
 
@@ -6271,6 +6358,31 @@ impl DriverEntry {
         }
     }
 
+    /// [`Self::abandon_pending_inputs`] for an end that owes a pass for the
+    /// answers its sweep makes owed: `peer_end_answers` is owed where the
+    /// abandonment is committed, at the durable commit of a store-backed
+    /// driver, whatever the archival after it does, and at the abandonment
+    /// itself for an ephemeral one. An abandonment that ends no input owes
+    /// it too: the sweep is the session's end for the peer records the
+    /// machine holds marked.
+    pub(crate) async fn abandon_pending_inputs_owing_peer_end_answers(
+        &mut self,
+        reason: crate::input_state::InputAbandonReason,
+        peer_end_answers: &mut super::OwedPeerEndAnswerPass,
+    ) -> Result<usize, RuntimeDriverError> {
+        match self {
+            DriverEntry::Ephemeral(d) => {
+                let abandoned = d.abandon_pending_inputs(reason)?;
+                peer_end_answers.owe();
+                Ok(abandoned)
+            }
+            DriverEntry::Persistent(d) => {
+                d.abandon_pending_inputs_owing_peer_end_answers(reason, peer_end_answers)
+                    .await
+            }
+        }
+    }
+
     /// [`Self::abandon_pending_inputs`] whose one durable commit also writes
     /// the rows of `terminal_rows`, the terminal inputs whose batches the
     /// caller staged under the same checkpoint. An ephemeral driver has
@@ -6310,6 +6422,21 @@ impl DriverEntry {
         match self {
             DriverEntry::Ephemeral(driver) => driver.abandon_inputs(input_ids, reason),
             DriverEntry::Persistent(driver) => driver.abandon_inputs(input_ids, reason).await,
+        }
+    }
+
+    /// Acknowledge `input_id` for the session's member
+    /// ([`EphemeralRuntimeDriver::acknowledge_input`]); a persistent driver
+    /// commits the row that now carries the time.
+    pub(crate) async fn acknowledge_input(
+        &mut self,
+        input_id: &InputId,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<crate::input_acknowledgement::InputAcknowledgement>, RuntimeDriverError>
+    {
+        match self {
+            DriverEntry::Ephemeral(driver) => driver.acknowledge_input(input_id, now),
+            DriverEntry::Persistent(driver) => driver.acknowledge_input(input_id, now).await,
         }
     }
 
@@ -6538,19 +6665,31 @@ impl DriverEntry {
         }
     }
 
+    /// Commit a prepared destroy. `peer_end_answers` is owed where the
+    /// destroy is committed: at the durable commit of a store-backed driver,
+    /// whatever the archival after it does, and at once for an ephemeral
+    /// one, whose prepared destroy is its commit.
     pub(crate) async fn commit_prepared_destroy_lifecycle(
         &mut self,
         lifecycle: PreparedDestroyLifecycle,
         runless_terminal: &mut super::RunlessTerminalAnnouncement,
+        peer_end_answers: &mut super::OwedPeerEndAnswerPass,
     ) -> Result<(), RuntimeDriverError> {
         match (self, lifecycle) {
-            (DriverEntry::Ephemeral(_), PreparedDestroyLifecycle::Ephemeral(_)) => Ok(()),
+            (DriverEntry::Ephemeral(_), PreparedDestroyLifecycle::Ephemeral(_)) => {
+                peer_end_answers.owe();
+                Ok(())
+            }
             (
                 DriverEntry::Persistent(driver),
                 PreparedDestroyLifecycle::PersistentFailStop { changed_input_ids },
             ) => {
                 driver
-                    .commit_prepared_destroy_lifecycle(changed_input_ids, runless_terminal)
+                    .commit_prepared_destroy_lifecycle(
+                        changed_input_ids,
+                        runless_terminal,
+                        peer_end_answers,
+                    )
                     .await
             }
             _ => Err(RuntimeDriverError::Internal(
@@ -6984,6 +7123,7 @@ pub(crate) fn machine_begin_run(
     // authority directly.
     let projection = {
         let authority = driver.shared_dsl_authority();
+        let quiescence = driver.quiescence_counter();
         let mut auth = authority
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -6998,7 +7138,9 @@ pub(crate) fn machine_begin_run(
             auth.state().lifecycle_phase == crate::meerkat_machine::dsl::MeerkatPhase::Retired;
         if !already_prepared {
             let apply_result = if is_retired_drain {
-                auth.apply_signal(
+                crate::session_quiescence::doors::counted_apply_signal(
+                    &mut auth,
+                    &quiescence,
                     crate::meerkat_machine::dsl::MeerkatMachineSignal::DrainQueuedRun {
                         run_id: crate::meerkat_machine::dsl::RunId::from_domain(&run_id),
                     },
@@ -7011,8 +7153,9 @@ pub(crate) fn machine_begin_run(
                         to: RuntimeState::Running,
                     });
                 };
-                crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(
-                    &mut *auth,
+                crate::session_quiescence::doors::counted_apply(
+                    &mut auth,
+                    &quiescence,
                     crate::meerkat_machine::dsl::MeerkatMachineInput::Prepare {
                         session_id: dsl_session_id,
                         run_id: crate::meerkat_machine::dsl::RunId::from_domain(&run_id),
@@ -7076,6 +7219,7 @@ pub(crate) fn machine_begin_resumed_run(
     let dsl_run_id = crate::meerkat_machine::dsl::RunId::from_domain(run_id);
     let started = {
         let authority = driver.shared_dsl_authority();
+        let quiescence = driver.quiescence_counter();
         let mut auth = authority
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -7091,8 +7235,9 @@ pub(crate) fn machine_begin_resumed_run(
             return Ok(ResumedRunStart::NotResumable);
         };
         let (capability, raw_input_ids) = plan.into_parts();
-        let prepared = crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(
-            &mut *auth,
+        let prepared = crate::session_quiescence::doors::counted_apply(
+            &mut auth,
+            &quiescence,
             crate::meerkat_machine::dsl::MeerkatMachineInput::Prepare {
                 session_id: dsl_session_id,
                 run_id: dsl_run_id.clone(),
@@ -7167,11 +7312,13 @@ pub(crate) fn machine_suspend_run_for_stop(
 ) -> Result<bool, RuntimeDriverError> {
     let projection = {
         let authority = driver.shared_dsl_authority();
+        let quiescence = driver.quiescence_counter();
         let mut auth = authority
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let suspended = crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(
-            &mut *auth,
+        let suspended = crate::session_quiescence::doors::counted_apply(
+            &mut auth,
+            &quiescence,
             crate::meerkat_machine::dsl::MeerkatMachineInput::SuspendRunForStop {
                 run_id: crate::meerkat_machine::dsl::RunId::from_domain(run_id),
                 durable_session,
@@ -7307,6 +7454,16 @@ pub(crate) enum FailedRunContributorDisposition {
     /// a variant of its own only to keep that class's error line out of the
     /// log for a refused request.
     Refused,
+    /// The run was dispatched as a resumed run and failed in a way an
+    /// ordinary run's failure replays. A call of its committed rounds may
+    /// already have run, so none of its contributors returns to a lane: the
+    /// machine ends them with the run, in the commit of the run's terminal,
+    /// each with the stored reason `ResumedRunFailed` (the staged ones and
+    /// the ones a committed round already applied), and the loop then
+    /// closes the run's provisional tail in the process. The reason tells
+    /// a reader that the run may have carried the input out; the receipt
+    /// stays the failed run's.
+    EndedWithResumedRun,
 }
 
 impl FailedRunContributorDisposition {
@@ -7314,7 +7471,10 @@ impl FailedRunContributorDisposition {
     /// terminal outbox. The machine-terminal path staged one before this point;
     /// the others did not.
     pub(crate) fn owes_terminal_outboxes(self) -> bool {
-        matches!(self, Self::Replayed | Self::Terminalized | Self::Refused)
+        matches!(
+            self,
+            Self::Replayed | Self::Terminalized | Self::Refused | Self::EndedWithResumedRun
+        )
     }
 
     pub(crate) fn as_str(self) -> &'static str {
@@ -7323,6 +7483,7 @@ impl FailedRunContributorDisposition {
             Self::Replayed => "Replayed",
             Self::Terminalized => "Terminalized",
             Self::Refused => "Refused",
+            Self::EndedWithResumedRun => "EndedWithResumedRun",
         }
     }
 }
@@ -7753,6 +7914,7 @@ pub(crate) fn machine_apply_run_return_projection(
     let publish_control_immediately = matches!(driver, DriverEntry::Ephemeral(_))
         || matches!(disposition, RunReturnDisposition::Rollback);
     let authority = driver.shared_dsl_authority();
+    let quiescence = driver.quiescence_counter();
     let projection = {
         let mut auth = authority
             .lock()
@@ -7780,7 +7942,7 @@ pub(crate) fn machine_apply_run_return_projection(
                 }
             }
         };
-        if crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(&mut *auth, input).is_err() {
+        if crate::session_quiescence::doors::counted_apply(&mut auth, &quiescence, input).is_err() {
             return Err(crate::runtime_state::RuntimeStateTransitionError {
                 from: current_phase,
                 to: RuntimeState::Running,
@@ -7828,6 +7990,31 @@ fn service_turn_terminal_is_coherent(
         }
         _ => false,
     }
+}
+
+/// Whether the terminal a direct service turn of `run_id` is about to
+/// commit is the terminal of a completed run, as the runtime-loop run commit
+/// carries one ([`runtime_loop_commit_outcome`]): `Completed`, or the
+/// coherent budget terminal the run owns. The service-turn commit also
+/// commits a hard-failure terminal, which is a failed run. Read under the
+/// commit's lease, before the commit clears the run.
+pub(crate) fn service_turn_terminal_is_a_completed_run(
+    driver: &DriverEntry,
+    run_id: &RunId,
+) -> bool {
+    use crate::meerkat_machine::dsl::{TurnPhase, TurnTerminalOutcome};
+
+    let authority = driver.shared_dsl_authority();
+    let auth = authority
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let witness = TurnTerminalWitness::of(auth.state());
+    let run = crate::meerkat_machine::dsl::RunId::from_domain(run_id);
+    let completed = witness.turn_phase == TurnPhase::Completed
+        && witness.terminal_outcome == Some(TurnTerminalOutcome::Completed)
+        && witness.terminal_cause_kind.is_none()
+        && witness.turn_terminal_run_id.as_ref() == Some(&run);
+    completed || witness.is_budget_terminal_of(&run)
 }
 
 pub(crate) async fn machine_commit_service_turn_terminal_receipt(
@@ -7957,12 +8144,14 @@ pub(crate) async fn machine_commit_service_turn_terminal_receipt(
         ));
     }
     let authority = driver.shared_dsl_authority();
+    let quiescence = driver.quiescence_counter();
     let service_turn_commit_result = {
         let mut auth = authority
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let applied = crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(
-            &mut *auth,
+        let applied = crate::session_quiescence::doors::counted_apply(
+            &mut auth,
+            &quiescence,
             crate::meerkat_machine::dsl::MeerkatMachineInput::ServiceTurnCommitted {
                 run_id: crate::meerkat_machine::dsl::RunId::from_domain(&run_id),
             },
@@ -9245,6 +9434,10 @@ fn registered_runtime_authority_from_converged_record_id(
     })?;
     crate::meerkat_machine::dsl_authority::recover_supervisor_authority_snapshot(
         &mut authority,
+        // The authority is still being recovered: no entry holds it and no
+        // reader can sample it, so its doors count on a counter of their
+        // own. The entry's counter is created where the entry is built.
+        &crate::session_quiescence::SessionQuiescenceCounter::new(),
         record.supervisor_authority().clone(),
     )
     .map_err(|error| RuntimeDriverError::RecoveryCorruption {
@@ -9258,6 +9451,8 @@ fn registered_runtime_authority_from_converged_record_id(
         .live_bridge_recovery()
         .restore_into(&mut recovered_state)
         .map_err(|reason| RuntimeDriverError::RecoveryCorruption { reason })?;
+    #[cfg(any(test, feature = "test-support"))]
+    super::recovery_candidate_test_support::transform_candidate(session_id, &mut recovered_state);
     authority =
         crate::meerkat_machine::dsl::MeerkatMachineAuthority::recover_from_state(recovered_state)
             .map_err(|error| RuntimeDriverError::RecoveryCorruption {
@@ -9657,6 +9852,23 @@ pub(crate) async fn machine_recover_persistent_inputs_from_observed(
             machine_classify_recovered_input_durability(&bundle.state, pending_terminal_carrier)?,
             crate::meerkat_machine::dsl::RecoveredInputRecoveryDisposition::Discard
         ) {
+            // A discarded input that the stored cursor of the marked run
+            // names: the run goes on without it, and the live authority
+            // records that, because the store holds no row of it afterwards.
+            if let Some(observation) = resumable_run
+                && observation.bound_input_ids.contains(&bundle.state.input_id)
+                && !driver.record_recovery_discarded_cursor_input(
+                    &observation.run_id,
+                    &bundle.state.input_id,
+                )
+            {
+                tracing::warn!(
+                    %runtime_id,
+                    run_id = %observation.run_id,
+                    input_id = %bundle.state.input_id,
+                    "the live authority refused to record a discarded input of the stored cursor; the recovery drive will read the cursor as naming an input that is not bound"
+                );
+            }
             continue;
         }
 
@@ -9765,12 +9977,14 @@ pub(crate) async fn machine_recover_persistent_inputs_from_observed(
     if let Some(progress) = recovered_unregister_progress {
         let session_id = driver.session_authority_id_for_recovery();
         let authority = driver.shared_dsl_authority();
+        let quiescence = driver.quiescence_counter();
         {
             let mut authority = authority
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             super::session_management::replay_durable_unregister_progress_id(
                 &mut authority,
+                &quiescence,
                 &session_id,
                 Some(progress),
             )?;
@@ -10604,13 +10818,21 @@ pub(crate) fn machine_prepare_destroy(
 }
 
 /// Commit a prepared destroy. A durable commit of the inputs the destroy
-/// abandoned owes `runless_terminal` before the fallible steps after it.
+/// abandoned owes `runless_terminal` before the fallible steps after it, and
+/// the commit itself owes `peer_end_answers`: the pass for the answers the
+/// destroy's sweep made owed.
 pub(crate) async fn machine_commit_prepared_destroy(
     driver: &mut DriverEntry,
     lifecycle: PreparedDestroyLifecycle,
     runless_terminal: &mut super::RunlessTerminalAnnouncement,
+    peer_end_answers: &mut super::OwedPeerEndAnswerPass,
 ) -> Result<(), RuntimeDriverError> {
-    Box::pin(driver.commit_prepared_destroy_lifecycle(lifecycle, runless_terminal)).await?;
+    Box::pin(driver.commit_prepared_destroy_lifecycle(
+        lifecycle,
+        runless_terminal,
+        peer_end_answers,
+    ))
+    .await?;
     driver.sync_control_projection_from_dsl_authority();
     Ok(())
 }
@@ -15126,6 +15348,72 @@ mod recovery_tests {
             "successful recovery should restore the input row"
         );
         assert_eq!(driver.queue_lane(), vec![input_id]);
+    }
+
+    /// A host that stops while a job-end turn is queued leaves that turn's
+    /// continuation in the store, as its producer built it and as admission
+    /// stamped it. The next process recovers the runtime and serves the
+    /// session: the continuation is not recovered (the job's end is told by
+    /// the shell's notice after a restart), and a prompt queued behind it is
+    /// recovered as the store holds it.
+    #[tokio::test]
+    async fn persistent_recovery_serves_a_runtime_whose_job_end_turn_was_queued_at_the_stop() {
+        use crate::store::RuntimeStore;
+
+        let runtime_id = LogicalRuntimeId::new("job-end-turn-queued-at-the-stop");
+        let record = meerkat_core::types::SystemNoticeMessage::persisted_background_job(
+            "shell",
+            "job-1",
+            meerkat_core::event::BackgroundJobTerminalStatus::Completed,
+            "exit code 0".to_string(),
+        );
+        let job_end = Input::Continuation(crate::input::ContinuationInput::starter_job_ended(
+            record,
+            Vec::new(),
+        ));
+        let job_end_id = job_end.id().clone();
+        let mut state = crate::input_state::InputState::new_accepted(job_end_id.clone());
+        state.durability = Some(job_end.header().durability);
+        state.runtime_semantics = Some(
+            crate::ingress_types::RuntimeInputSemantics::try_from_generated_admission(
+                &job_end, true,
+            )
+            .expect("the job-end continuation's generated admission"),
+        );
+        state.persisted_input = Some(job_end);
+        let job_end_row = crate::input_state::StoredInputState {
+            state,
+            seed: queued_seed_with_admission_sequence(10),
+        };
+
+        let prompt = Input::Prompt(crate::input::PromptInput::new("queued prompt", None));
+        let prompt_id = prompt.id().clone();
+        let mut state = crate::input_state::InputState::new_accepted(prompt_id.clone());
+        state.runtime_semantics = Some(generated_runtime_semantics(&prompt));
+        state.persisted_input = Some(prompt);
+        let prompt_row = crate::input_state::StoredInputState {
+            state,
+            seed: queued_seed_with_admission_sequence(11),
+        };
+
+        let store = crate::store::memory::InMemoryRuntimeStore::new();
+        for row in [job_end_row, prompt_row] {
+            store
+                .persist_input_state(&runtime_id, &persistable(row))
+                .await
+                .expect("persist the queued row");
+        }
+
+        let mut driver = crate::driver::ephemeral::EphemeralRuntimeDriver::new(runtime_id.clone());
+        machine_recover_persistent_driver(&store, &runtime_id, &mut driver)
+            .await
+            .expect("a runtime whose job-end turn was queued at the stop recovers");
+
+        assert!(
+            driver.input_state(&job_end_id).is_none(),
+            "the job-end continuation is not recovered"
+        );
+        assert_eq!(driver.queue_lane(), vec![prompt_id]);
     }
 
     /// A crash during a materialization rollback that began with the keep

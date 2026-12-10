@@ -129,6 +129,11 @@ event: run_completed
 data: {"type": "run_completed", "session_id": "session-1", "result": "Done."}
 ```
 
+The frames above are abridged. `turn_completed` and `run_completed` also
+carry token `usage`: one model call's counters on the first, the session's
+total to date on the second. See
+[Token usage payload](/concepts/events#token-usage-payload).
+
 Routers built from a live-only subscribe function
 (`agent_events_sse_router`) keep connection-local `<agent_id>:<n>` ids and do
 not replay.

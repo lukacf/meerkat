@@ -220,6 +220,26 @@ fn peer_response_addressee_resolved_effect(
         })
 }
 
+fn inbound_peer_id_claim_resolved_effect(
+    effects: Vec<mm_dsl::MeerkatMachineEffect>,
+    context: &'static str,
+) -> Result<meerkat_core::InboundIdClaim, DslTransitionError> {
+    effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            mm_dsl::MeerkatMachineEffect::InboundPeerIdClaimResolved { verdict } => {
+                Some(verdict.into())
+            }
+            _ => None,
+        })
+        .ok_or_else(|| {
+            DslTransitionError::guard_rejected(
+                context,
+                "machine transition did not emit InboundPeerIdClaimResolved",
+            )
+        })
+}
+
 impl PeerInteractionHandle for RuntimePeerInteractionHandle {
     fn request_sent(
         &self,
@@ -329,6 +349,25 @@ impl PeerInteractionHandle for RuntimePeerInteractionHandle {
         peer_response_addressee_resolved_effect(effects, context)
     }
 
+    /// One read-only classification by the machine, which holds the
+    /// request, message and owed answer records together.
+    fn resolve_inbound_id_claim(
+        &self,
+        candidate: &meerkat_core::interaction::PeerInputCandidate,
+    ) -> Result<meerkat_core::InboundIdClaim, DslTransitionError> {
+        let context = "PeerInteractionHandle::resolve_inbound_id_claim";
+        let effects = self.dsl.apply_signal_with_effects(
+            mm_dsl::MeerkatMachineSignal::ResolveInboundPeerIdClaim {
+                corr_id: PeerCorrelationId::from_uuid(candidate.interaction.id.0).into(),
+                sender: candidate.from_peer_id().map(dsl_peer_id),
+                is_message: candidate.class()
+                    == meerkat_core::interaction::PeerInputClass::ActionableMessage,
+            },
+            context,
+        )?;
+        inbound_peer_id_claim_resolved_effect(effects, context)
+    }
+
     fn classify_response_reply(
         &self,
         status: meerkat_core::ResponseStatus,
@@ -382,6 +421,146 @@ impl PeerInteractionHandle for RuntimePeerInteractionHandle {
             .map(handling_mode_from_dsl)
     }
 
+    fn message_sent(
+        &self,
+        corr_id: PeerCorrelationId,
+        addressee: meerkat_core::comms::PeerId,
+    ) -> Result<(), DslTransitionError> {
+        self.apply_input_and_dispatch_cleanup(
+            mm_dsl::MeerkatMachineInput::PeerMessageSent {
+                corr_id: corr_id.into(),
+                addressee: dsl_peer_id(addressee),
+            },
+            "PeerInteractionHandle::message_sent",
+        )
+    }
+
+    fn message_end_answer_arrived(
+        &self,
+        corr_id: PeerCorrelationId,
+        responder: meerkat_core::comms::PeerId,
+    ) -> Result<(), DslTransitionError> {
+        self.apply_input_and_dispatch_cleanup(
+            mm_dsl::MeerkatMachineInput::PeerMessageEndAnswerArrived {
+                corr_id: corr_id.into(),
+                responder: dsl_peer_id(responder),
+            },
+            "PeerInteractionHandle::message_end_answer_arrived",
+        )
+    }
+
+    fn message_received(
+        &self,
+        corr_id: PeerCorrelationId,
+        sender: meerkat_core::comms::PeerId,
+    ) -> Result<(), DslTransitionError> {
+        self.apply_input_and_dispatch_cleanup(
+            mm_dsl::MeerkatMachineInput::PeerMessageReceived {
+                corr_id: corr_id.into(),
+                sender: dsl_peer_id(sender),
+            },
+            "PeerInteractionHandle::message_received",
+        )
+    }
+
+    fn inbound_message_sender(
+        &self,
+        corr_id: PeerCorrelationId,
+    ) -> Option<meerkat_core::comms::PeerId> {
+        let dsl_key: mm_dsl::PeerCorrelationId = corr_id.into();
+        let sender = self
+            .dsl
+            .with_state_lock(|state| state.inbound_peer_message_senders.get(&dsl_key).cloned())?;
+        meerkat_core::comms::PeerId::parse(&sender.0).ok()
+    }
+
+    fn end_answer_owed(
+        &self,
+        corr_id: PeerCorrelationId,
+    ) -> Option<meerkat_core::OwedPeerEndAnswer> {
+        let dsl_key: mm_dsl::PeerCorrelationId = corr_id.into();
+        // Both maps are read under one lock: an entry and its outcome are
+        // written and removed by the same transitions.
+        let (owed, outcome) = self.dsl.with_state_lock(|state| {
+            (
+                state.peer_end_answers_owed.get(&dsl_key).cloned(),
+                state.peer_end_answer_outcomes.get(&dsl_key).copied(),
+            )
+        });
+        let owed = owed?;
+        let Some(outcome) = outcome else {
+            tracing::error!(
+                corr_id = %corr_id,
+                "peer_end_answers_owed holds an entry without its outcome; no answer is sent"
+            );
+            return None;
+        };
+        // The machine's key is always the canonical id's own rendering
+        // (`dsl_peer_id`). A value that does not parse back is a broken
+        // invariant: nothing is answered to a peer that cannot be named.
+        match meerkat_core::comms::PeerId::parse(&owed.0) {
+            Ok(addressee) => Some(meerkat_core::OwedPeerEndAnswer::new(
+                addressee,
+                outcome.into(),
+            )),
+            Err(error) => {
+                tracing::error!(
+                    corr_id = %corr_id,
+                    error = %error,
+                    "peer_end_answers_owed holds a peer id that is not canonical; no answer is sent"
+                );
+                None
+            }
+        }
+    }
+
+    fn end_answer_claimed(
+        &self,
+        corr_id: PeerCorrelationId,
+        addressee: meerkat_core::comms::PeerId,
+    ) -> Result<(), DslTransitionError> {
+        self.apply_input_and_dispatch_cleanup(
+            mm_dsl::MeerkatMachineInput::PeerEndAnswerClaimed {
+                corr_id: corr_id.into(),
+                addressee: dsl_peer_id(addressee),
+            },
+            "PeerInteractionHandle::end_answer_claimed",
+        )?;
+        #[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]
+        end_answer_claim_hold::after_claim(corr_id);
+        Ok(())
+    }
+
+    fn message_input_settled(
+        &self,
+        corr_id: PeerCorrelationId,
+        sender: meerkat_core::comms::PeerId,
+    ) -> Result<bool, DslTransitionError> {
+        let dsl_key: mm_dsl::PeerCorrelationId = corr_id.into();
+        let sender = dsl_peer_id(sender);
+        // The handle lists that sender's record and applies the input only
+        // where one is listed that the machine does not keep marked, so an
+        // id with none, and one whose record stands because its input was
+        // abandoned with its effect in the session's history, is
+        // `Ok(false)` and not a refusal; the transition's guards are still
+        // the judge, so a record removed in between is a rejection here,
+        // never a second removal.
+        if !self.dsl.with_state_lock(|state| {
+            state.inbound_peer_message_senders.get(&dsl_key) == Some(&sender)
+                && !state.peer_inputs_ended_in_history.contains(&dsl_key)
+        }) {
+            return Ok(false);
+        }
+        self.apply_input_and_dispatch_cleanup(
+            mm_dsl::MeerkatMachineInput::PeerMessageInputSettled {
+                corr_id: dsl_key,
+                sender,
+            },
+            "PeerInteractionHandle::message_input_settled",
+        )
+        .map(|()| true)
+    }
+
     fn install_cleanup_observer(&self, observer: Arc<dyn PeerInteractionCleanupObserver>) {
         // Downgrade to a `Weak` so this handle does not keep the observer
         // (typically the session's `CommsRuntime`) alive. The caller retains
@@ -393,5 +572,241 @@ impl PeerInteractionHandle for RuntimePeerInteractionHandle {
             .cleanup_observer
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(&observer));
+    }
+
+    fn record_peer_send(
+        &self,
+        corr_id: PeerCorrelationId,
+        addressee: meerkat_core::comms::PeerId,
+        sent_at_ms: u64,
+    ) -> Result<(), DslTransitionError> {
+        self.apply_input_and_dispatch_cleanup(
+            mm_dsl::MeerkatMachineInput::PeerSendRecorded {
+                corr_id: corr_id.into(),
+                addressee: dsl_peer_id(addressee),
+                sent_at_ms,
+            },
+            "PeerInteractionHandle::record_peer_send",
+        )
+    }
+
+    fn peer_send_record(&self, corr_id: PeerCorrelationId) -> Option<meerkat_core::PeerSendRecord> {
+        let dsl_key: mm_dsl::PeerCorrelationId = corr_id.into();
+        // One generation holds a send's three facts, and they are read under
+        // one lock: the transitions that write and rotate them are whole.
+        let (addressee, sent_at_ms, last_state) = self.dsl.with_state_lock(|state| {
+            if let Some(addressee) = state.peer_send_addressees_a.get(&dsl_key) {
+                (
+                    Some(addressee.clone()),
+                    state.peer_send_sent_at_ms_a.get(&dsl_key).copied(),
+                    state.peer_send_last_states_a.get(&dsl_key).copied(),
+                )
+            } else {
+                (
+                    state.peer_send_addressees_b.get(&dsl_key).cloned(),
+                    state.peer_send_sent_at_ms_b.get(&dsl_key).copied(),
+                    state.peer_send_last_states_b.get(&dsl_key).copied(),
+                )
+            }
+        });
+        let addressee = addressee?;
+        let Some(sent_at_ms) = sent_at_ms else {
+            tracing::error!(
+                corr_id = %corr_id,
+                "a recorded peer send has an addressee and no clock; it reads as not recorded"
+            );
+            return None;
+        };
+        // The machine's value is always the canonical id's own rendering
+        // (`dsl_peer_id`). One that does not parse back is a broken
+        // invariant: nobody is asked about a send whose peer cannot be named.
+        match meerkat_core::comms::PeerId::parse(&addressee.0) {
+            Ok(addressee) => Some(meerkat_core::PeerSendRecord::new(
+                addressee,
+                sent_at_ms,
+                last_state.map(Into::into),
+            )),
+            Err(error) => {
+                tracing::error!(
+                    corr_id = %corr_id,
+                    error = %error,
+                    "a recorded peer send holds a peer id that is not canonical; it reads as not recorded"
+                );
+                None
+            }
+        }
+    }
+
+    fn observe_peer_send_state(
+        &self,
+        corr_id: PeerCorrelationId,
+        responder: meerkat_core::comms::PeerId,
+        state: meerkat_core::PeerSendState,
+    ) -> Result<(), DslTransitionError> {
+        let context = "PeerInteractionHandle::observe_peer_send_state";
+        let Some(state) = mm_dsl::PeerSendState::from_reported(state) else {
+            return Err(DslTransitionError::guard_rejected(
+                context,
+                "the reported send state is not one this machine records",
+            ));
+        };
+        self.apply_input_and_dispatch_cleanup(
+            mm_dsl::MeerkatMachineInput::PeerSendStateObserved {
+                corr_id: corr_id.into(),
+                responder: dsl_peer_id(responder),
+                state,
+            },
+            context,
+        )
+    }
+}
+
+/// Test support: hold one owed peer end answer between its claim and its
+/// send.
+///
+/// A sender of an owed answer claims the entry and only then hands the frame
+/// to its transport ([`PeerInteractionHandle::end_answer_claimed`], then the
+/// send). A hold armed for a correlation id is taken right after that claim
+/// was applied: it reports that the claim was reached and keeps the claiming
+/// thread until it is released, so a row can let other work pass a point
+/// while one answer stands claimed and unsent. The claiming thread blocks, so
+/// a row that arms a hold runs on a multi-thread runtime.
+#[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]
+pub mod end_answer_claim_hold {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock, mpsc};
+
+    use meerkat_core::peer_correlation::PeerCorrelationId;
+
+    struct Armed {
+        reached: Arc<crate::tokio::sync::Semaphore>,
+        release: mpsc::Receiver<()>,
+    }
+
+    type Holds = Mutex<HashMap<PeerCorrelationId, Armed>>;
+
+    fn holds() -> &'static Holds {
+        static HOLDS: OnceLock<Holds> = OnceLock::new();
+        HOLDS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// The holds of an observer before its look ([`hold_the_observer`]).
+    fn observer_holds() -> &'static Holds {
+        static HOLDS: OnceLock<Holds> = OnceLock::new();
+        HOLDS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// The hold of one answer's claim, armed by [`hold`], or of one answer's
+    /// observer before its look, armed by [`hold_the_observer`].
+    #[derive(Debug)]
+    pub struct HeldEndAnswerClaim {
+        corr_id: PeerCorrelationId,
+        reached: Arc<crate::tokio::sync::Semaphore>,
+        release: mpsc::Sender<()>,
+        armed_in: fn() -> &'static Holds,
+    }
+
+    impl HeldEndAnswerClaim {
+        /// Wait until the held point was reached. The task that reached it
+        /// is then held.
+        pub async fn reached(&self) {
+            if let Ok(permit) = self.reached.acquire().await {
+                // Left in place: `was_reached` reads it.
+                drop(permit);
+            }
+        }
+
+        /// Whether the held point was reached.
+        #[must_use]
+        pub fn was_reached(&self) -> bool {
+            self.reached.available_permits() > 0
+        }
+
+        /// Let the held task go on. A hold that was never reached is
+        /// disarmed.
+        pub fn release(&self) {
+            let _ = self.release.send(());
+            (self.armed_in)()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.corr_id);
+        }
+    }
+
+    impl Drop for HeldEndAnswerClaim {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    /// Arm a hold of the claim of the answer owed under `corr_id`.
+    #[must_use]
+    pub fn hold(corr_id: PeerCorrelationId) -> HeldEndAnswerClaim {
+        arm(corr_id, holds)
+    }
+
+    /// Arm a hold of the observer of the end of the input under `corr_id`,
+    /// taken before the observer looks for an answer to send: the observer
+    /// reports that it got there and is kept until it is released, so a row
+    /// can let a retirement pass while an answer is owed and the observer
+    /// has not claimed it.
+    #[must_use]
+    pub fn hold_the_observer(corr_id: PeerCorrelationId) -> HeldEndAnswerClaim {
+        arm(corr_id, observer_holds)
+    }
+
+    fn arm(corr_id: PeerCorrelationId, armed_in: fn() -> &'static Holds) -> HeldEndAnswerClaim {
+        let reached = Arc::new(crate::tokio::sync::Semaphore::new(0));
+        let (release, released) = mpsc::channel();
+        armed_in()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                corr_id,
+                Armed {
+                    reached: Arc::clone(&reached),
+                    release: released,
+                },
+            );
+        HeldEndAnswerClaim {
+            corr_id,
+            reached,
+            release,
+            armed_in,
+        }
+    }
+
+    /// Taken by the handle right after it applied the claim of `corr_id`.
+    pub(super) fn after_claim(corr_id: PeerCorrelationId) {
+        hold_here(holds, corr_id);
+    }
+
+    /// Taken by the observer of an input's end before it looks whether an
+    /// answer is owed under `corr_id`.
+    pub(crate) fn before_the_observer_looks(corr_id: PeerCorrelationId) {
+        hold_here(observer_holds, corr_id);
+    }
+
+    fn hold_here(armed_in: fn() -> &'static Holds, corr_id: PeerCorrelationId) {
+        let armed = armed_in()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&corr_id);
+        let Some(armed) = armed else {
+            return;
+        };
+        armed.reached.add_permits(1);
+        let wait = || {
+            // A dropped hold releases too: the sender is gone.
+            let _ = armed.release.recv();
+        };
+        let multi_thread = crate::tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+            handle.runtime_flavor() == crate::tokio::runtime::RuntimeFlavor::MultiThread
+        });
+        if multi_thread {
+            crate::tokio::task::block_in_place(wait);
+        } else {
+            wait();
+        }
     }
 }

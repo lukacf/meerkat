@@ -816,6 +816,24 @@ pub enum AuthStatusRehydrateError {
     MarkerSave(TokenStoreError),
 }
 
+/// The publication `tokens` carries for this credential: its durable marker
+/// names this token key and its expiry is the stored one. `None` for a
+/// record without such a marker.
+#[cfg(not(target_arch = "wasm32"))]
+fn marked_publication_for_identity(
+    tokens: &PersistedTokens,
+    key: &TokenKey,
+) -> Option<durable_marker::AuthLeaseDurableRestorePublication> {
+    durable_marker::restore_publication_from_metadata(&tokens.metadata, key).filter(|publication| {
+        publication.expires_at() == persisted_token_expires_at_epoch_secs(tokens)
+    })
+}
+
+/// Restore the lease from `tokens` whatever the lease holds. The one
+/// unconditional restore: the predecessor read of an exclusive credential
+/// mutation uses it under the credential's coordinator lock, before the
+/// replacement or clear it precedes, and a status read uses it for a lease
+/// that does not require a new sign-in over a held credential.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn restore_marked_token_lifecycle_for_identity(
     auth_lease: &GeneratedAuthLeaseHandle,
@@ -823,19 +841,60 @@ pub(crate) fn restore_marked_token_lifecycle_for_identity(
     tokens: &PersistedTokens,
 ) -> Result<Option<PersistedTokens>, AuthStatusRehydrateError> {
     let key = TokenKey::from_credential_identity(credential_identity);
-    let Some(publication) =
-        durable_marker::restore_publication_from_metadata(&tokens.metadata, &key)
-    else {
+    let Some(publication) = marked_publication_for_identity(tokens, &key) else {
         return Ok(None);
     };
-    if publication.expires_at() != persisted_token_expires_at_epoch_secs(tokens) {
-        return Ok(None);
-    }
     let lease_key = LeaseKey::from_credential_identity(credential_identity);
     auth_lease
         .restore_published_credential_lifecycle(&lease_key, &publication)
         .map_err(AuthStatusRehydrateError::LifecycleRestore)?;
     Ok(Some(tokens.clone()))
+}
+
+/// Take `tokens`, a stored record of this credential that the lease did not
+/// publish itself, over the credential the lease holds, when the AuthMachine
+/// says so ([`crate::handles::AuthLeaseHandle::take_stored_publication`]):
+/// a lease that requires a new sign-in takes a record published strictly
+/// after the credential it holds. Answers whether the record was taken.
+///
+/// The record is offered only when it is this credential's own, valid and
+/// newer than the lease's publication by its durable marker (the marker
+/// relation refuses a record that names another token key, or whose marker
+/// expiry is not the stored one). The verdict and the restore run as one
+/// step over the lease, on this record: the store is not read again.
+///
+/// The marker relation is read here, before the lease's registry lock is
+/// taken. That is sound: what it reads of the lease (that it holds a
+/// credential, and that the record is newer than its publication) the
+/// AuthMachine decides again under the lock, as the Take verdict's own
+/// guard, so a lease that changed in between answers Keep and nothing is
+/// restored; and what it reads of the record (its marker names this token
+/// key, which the handle checks once more before it takes the lock, and
+/// its marker's expiry is the stored one) does not depend on the lease.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn take_marked_tokens_over_refused_credential_for_identity(
+    auth_lease: &GeneratedAuthLeaseHandle,
+    credential_identity: &AuthCredentialIdentity,
+    tokens: &PersistedTokens,
+) -> Result<bool, AuthStatusRehydrateError> {
+    let key = TokenKey::from_credential_identity(credential_identity);
+    let lease_key = LeaseKey::from_credential_identity(credential_identity);
+    let snapshot = auth_lease.snapshot(&lease_key);
+    if !snapshot.credential_present
+        || durable_marker::marker_relation_for_tokens_and_snapshot(tokens, &snapshot, &key)
+            != durable_marker::AuthLeaseDurableMarkerRelation::TokenNewer
+    {
+        return Ok(false);
+    }
+    let Some(publication) =
+        durable_marker::restore_publication_from_metadata(&tokens.metadata, &key)
+    else {
+        return Ok(false);
+    };
+    auth_lease
+        .take_stored_publication(&lease_key, &publication)
+        .map(|verdict| verdict == crate::handles::StoredPublicationAdoption::Take)
+        .map_err(AuthStatusRehydrateError::LifecycleRestore)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1085,18 +1144,38 @@ fn apply_marked_tokens_status_rehydration(
         return Ok(None);
     }
     // A matching durable publication does not supersede a live Refreshing or
-    // ReauthRequired phase. Nonmatching restoration keeps its existing rules.
+    // ReauthRequired phase. A lease that requires a new sign-in over the
+    // credential it holds keeps that verdict on a status read as it does on
+    // a use: the record is offered to the AuthMachine's take, which restores
+    // it only when it was published after that credential (a later sign-in),
+    // so a status read never gives a refused lease an older publication or
+    // the refused one again. Every other nonmatching restoration keeps its
+    // existing rules.
     let lease_key = LeaseKey::from_credential_identity(credential_identity);
-    let restored = if durable_marker::marker_relation_for_tokens_and_snapshot(
-        &tokens,
-        &auth_lease.snapshot(&lease_key),
-        &key,
-    ) == durable_marker::AuthLeaseDurableMarkerRelation::Matches
-    {
-        Some(tokens)
-    } else {
-        restore_marked_token_lifecycle_for_identity(auth_lease, credential_identity, &tokens)?
-    };
+    let snapshot = auth_lease.snapshot(&lease_key);
+    let restored =
+        if durable_marker::marker_relation_for_tokens_and_snapshot(&tokens, &snapshot, &key)
+            == durable_marker::AuthLeaseDurableMarkerRelation::Matches
+        {
+            Some(tokens)
+        } else if snapshot.credential_present
+            && snapshot.phase == Some(AuthLeasePhase::ReauthRequired)
+        {
+            // The read still answers a valid marked record it did not take:
+            // the lease's phase, not the record, says a new sign-in is needed.
+            if marked_publication_for_identity(&tokens, &key).is_none() {
+                None
+            } else {
+                take_marked_tokens_over_refused_credential_for_identity(
+                    auth_lease,
+                    credential_identity,
+                    &tokens,
+                )?;
+                Some(tokens)
+            }
+        } else {
+            restore_marked_token_lifecycle_for_identity(auth_lease, credential_identity, &tokens)?
+        };
     if restored.is_some() {
         let lease_key = LeaseKey::from_credential_identity(credential_identity);
         auth_lease

@@ -24,16 +24,29 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 use crate::input_state::InputLifecycleState;
 
 mod acknowledged_before_registration;
+mod ephemeral_input_row_never_bound;
+mod job_end_past_the_chain_bound;
+mod job_end_turn_killed_at_a_committed_round;
+mod job_end_turn_stored_row;
 mod next_request;
 mod next_request_recovery;
 mod recall;
+mod recycle_beside_a_marked_run;
 mod recycle_beside_a_steer;
 mod request_only_context;
 mod requester;
+mod resumed_run_not_replayed;
+mod run_continues_on_its_durable_inputs;
+mod untold_end_across_a_registration_end;
 mod waits_across_a_restart;
 
 /// How long a test makes the runner's append record lag the boundary take.
 const APPEND_RECORD_LAG: Duration = Duration::from_millis(150);
+
+/// How long the rig waits for a step it started before it reports a hang:
+/// the module's hang guard. Every wait under it ends on its event, so a
+/// passing row waits no longer; it only has to outlast a busy host.
+const RIG_GUARD: Duration = super::tests::HANG_GUARD;
 
 /// What the simulated runner does next inside `apply`.
 #[derive(Debug, Clone, Copy)]
@@ -56,6 +69,9 @@ enum RunnerStep {
     /// Fail the run after the owning service reports the image discarded, as
     /// the persistent service does before returning a non-committing error.
     FailDiscardingImage,
+    /// Fail the run with a teardown whose reason is that the session is
+    /// unavailable. The run's image is kept.
+    FailSessionUnavailable,
     /// Cancel the run.
     Cancel,
     /// Cancel the run after the owning service reports the image discarded,
@@ -181,7 +197,7 @@ impl RunnerScript {
     async fn step_and_wait(&self, step: RunnerStep) {
         let before = self.steps_done.load(Ordering::SeqCst);
         self.step(step);
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(RIG_GUARD, async {
             while self.steps_done.load(Ordering::SeqCst) <= before {
                 tokio::task::yield_now().await;
             }
@@ -488,6 +504,7 @@ impl CoreExecutor for DurableSteerExecutor {
                 RunnerStep::Finish
                 | RunnerStep::FailKeepingImage
                 | RunnerStep::FailDiscardingImage
+                | RunnerStep::FailSessionUnavailable
                 | RunnerStep::Cancel
                 | RunnerStep::CancelDiscardingImage => {}
             }
@@ -496,6 +513,7 @@ impl CoreExecutor for DurableSteerExecutor {
                 RunnerStep::Finish
                     | RunnerStep::FailKeepingImage
                     | RunnerStep::FailDiscardingImage
+                    | RunnerStep::FailSessionUnavailable
                     | RunnerStep::Cancel
                     | RunnerStep::CancelDiscardingImage
             ) {
@@ -525,6 +543,11 @@ impl CoreExecutor for DurableSteerExecutor {
                     self.state.discard_uncommitted_durable_deliveries(&run_id);
                     break Err(CoreExecutorError::apply_failed_runtime_turn(
                         "scripted turn failure after an uncommitted image",
+                    ));
+                }
+                RunnerStep::FailSessionUnavailable => {
+                    break Err(CoreExecutorError::session_unavailable_requires_teardown(
+                        "scripted teardown: the session is unavailable",
                     ));
                 }
                 RunnerStep::Cancel => break Err(CoreExecutorError::Cancelled),
@@ -647,15 +670,17 @@ impl DurableSteerRig {
             .await
             .expect("batch prompt accepted");
         assert!(outcome.is_accepted());
-        tokio::time::timeout(Duration::from_secs(5), self.script.apply_started.notified())
+        tokio::time::timeout(RIG_GUARD, self.script.apply_started.notified())
             .await
             .expect("batch apply starts");
         input_id
     }
 
     async fn admit(&self, input: Input) -> Option<crate::completion::CompletionHandle> {
+        // Where a delivery waits, it waits until its row drives the runner on,
+        // so an admission it held up would not answer: a hang guard.
         let (outcome, completion) = tokio::time::timeout(
-            Duration::from_secs(5),
+            RIG_GUARD,
             self.adapter
                 .accept_input_with_completion(&self.session_id, input),
         )
@@ -667,7 +692,7 @@ impl DurableSteerRig {
     }
 
     async fn wait_for_waiting_delivery(&self) {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(RIG_GUARD, async {
             while !self.state.has_waiting_delivery_for_test() {
                 tokio::task::yield_now().await;
             }
@@ -691,7 +716,7 @@ impl DurableSteerRig {
     }
 
     async fn wait_for_phase(&self, input_id: &InputId, expected: InputLifecycleState) {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(RIG_GUARD, async {
             loop {
                 if self.phase(input_id).await == Some(expected) {
                     return;
@@ -710,7 +735,7 @@ impl DurableSteerRig {
     /// which can be after the input already shows Staged, so a test asserting
     /// what was applied waits for the record, not for the phase.
     async fn wait_for_applied_durable(&self, expected: usize) {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(RIG_GUARD, async {
             while self.script.applied_durable().len() < expected {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
@@ -726,7 +751,7 @@ impl DurableSteerRig {
     /// before. A test that reads what one boundary delivered waits for that
     /// boundary's row.
     async fn wait_for_boundary_takes(&self, expected: usize) -> Vec<Vec<(InputId, String)>> {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(RIG_GUARD, async {
             loop {
                 let takes = self.script.boundary_takes();
                 if takes.len() >= expected {
@@ -745,7 +770,7 @@ impl DurableSteerRig {
     async fn wait_for_apply_calls(&self, expected: usize) {
         let mut observable = self.script.applies_observable.subscribe();
         tokio::time::timeout(
-            Duration::from_secs(5),
+            RIG_GUARD,
             observable.wait_for(|applies| *applies >= expected),
         )
         .await
@@ -2564,6 +2589,78 @@ async fn stop_run_never_replays_the_batch_when_the_stopped_run_fails() {
     );
     assert_next_run_carries_only_a_fresh_sentinel(&rig).await;
     assert_eq!(contributions(&rig.script.primitives(), &batch), 1);
+}
+
+/// The same failure racing the stop on a persistent runtime, with a turn
+/// queued behind the stopped run. The stopped batch ends cancelled and is
+/// archived with its receipt before the runtime puts the failed batch
+/// behind the queued work; the turn queued behind it still runs next,
+/// alone, and the runtime serves a turn accepted after it.
+#[tokio::test]
+async fn persistent_stop_of_a_failing_run_leaves_the_turn_queued_behind_it_to_run() {
+    let store: Arc<dyn crate::store::RuntimeStore> =
+        Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let rig = DurableSteerRig::persistent(Arc::clone(&store)).await;
+    let batch = rig.start_busy_turn().await;
+    let stopped_run = current_run(&rig);
+    let behind = queued_prompt("queued behind the stopped run");
+    let behind_id = behind.id().clone();
+    let behind_completion = rig
+        .admit(behind)
+        .await
+        .expect("the turn queued behind has a completion handle");
+    assert_eq!(
+        rig.phase(&behind_id).await,
+        Some(InputLifecycleState::Queued)
+    );
+    *rig.script.interrupt_step.lock().unwrap() = Some(RunnerStep::FailDiscardingImage);
+    let contributors = stopped_contributors(
+        stop_bounded(&rig, &stopped_run, "stop R")
+            .await
+            .expect("stop R"),
+        &stopped_run,
+    );
+    assert_eq!(contributors.len(), 1);
+    assert_eq!(contributors[0].input_id, batch);
+    assert_eq!(contributors[0].terminal, cancelled_terminal());
+
+    // The turn queued behind runs next, alone.
+    rig.wait_for_apply_calls(2).await;
+    assert_eq!(rig.script.primitives()[1], vec![behind_id.clone()]);
+    rig.script.step(RunnerStep::Finish);
+    let outcome = tokio::time::timeout(Duration::from_secs(5), behind_completion.wait())
+        .await
+        .expect("the turn queued behind resolves")
+        .expect("the turn queued behind has a completion");
+    assert!(
+        !matches!(
+            outcome,
+            crate::completion::CompletionOutcome::Cancelled
+                | crate::completion::CompletionOutcome::RuntimeTerminated { .. }
+        ),
+        "{outcome:?}"
+    );
+    rig.wait_for_phase(&behind_id, InputLifecycleState::Consumed)
+        .await;
+    assert_next_run_carries_only_a_fresh_sentinel(&rig).await;
+    assert_eq!(contributions(&rig.script.primitives(), &batch), 1);
+    // Read after the sweep and two later runs: the stopped input's stored
+    // record is what the stop left, with the one start it was staged for.
+    let runtime_id = MeerkatMachine::logical_runtime_id(&rig.session_id);
+    let row = store
+        .load_input_state(&runtime_id, &batch)
+        .await
+        .expect("load the stopped row")
+        .expect("the stopped row is stored");
+    assert_eq!(
+        (
+            row.seed.phase,
+            row.seed.terminal_outcome,
+            row.seed.attempt_count
+        ),
+        (InputLifecycleState::Abandoned, cancelled_terminal(), 1),
+        "the stopped input's stored record (phase, terminal record, attempts counted)"
+    );
 }
 
 /// Once the stop is committed, a failed interrupt dispatch does not fail the

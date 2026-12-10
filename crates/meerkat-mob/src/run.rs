@@ -673,6 +673,7 @@ macro_rules! non_flow_reducer_authority_mob_machine_inputs {
             | mob_dsl::MobMachineInput::SettleExplicitResumeCleanup { .. }
             | mob_dsl::MobMachineInput::SeedMemberResidency { .. }
             | mob_dsl::MobMachineInput::WakeMember { .. }
+            | mob_dsl::MobMachineInput::ResolvePeerWakeAdmission { .. }
             | mob_dsl::MobMachineInput::PlanBootMaterialization { .. }
             | mob_dsl::MobMachineInput::SealBootMaterializationPlan
             | mob_dsl::MobMachineInput::ClassifyPeerNotice { .. }
@@ -709,6 +710,11 @@ macro_rules! non_flow_reducer_authority_mob_machine_inputs {
             | mob_dsl::MobMachineInput::ResolveMemberDispatchAdmission { .. }
             | mob_dsl::MobMachineInput::RecordMemberDispatchAdmissionLineage { .. }
             | mob_dsl::MobMachineInput::RecordMemberInstructionLineage { .. }
+            | mob_dsl::MobMachineInput::BeginMemberReleaseClose { .. }
+            | mob_dsl::MobMachineInput::ResolveMemberReleaseClosed { .. }
+            | mob_dsl::MobMachineInput::EndMemberReleaseClose { .. }
+            | mob_dsl::MobMachineInput::BeginPlacedMemberRetirementQuiesce { .. }
+            | mob_dsl::MobMachineInput::ResolvePlacedMemberRetirementQuiesce { .. }
             | mob_dsl::MobMachineInput::OpenDeclaredApply
             | mob_dsl::MobMachineInput::CloseDeclaredApply
             | mob_dsl::MobMachineInput::FinishExplicitResume { .. }
@@ -736,6 +742,11 @@ macro_rules! non_flow_reducer_authority_mob_machine_inputs {
             | mob_dsl::MobMachineInput::SetSpawnPolicy { .. }
             | mob_dsl::MobMachineInput::ResolveSpawnPolicy { .. }
             | mob_dsl::MobMachineInput::BindOwnerBridgeSession { .. }
+            | mob_dsl::MobMachineInput::ClearOwnerArchiveCleanup
+            | mob_dsl::MobMachineInput::MarkMemberOperationOwnerEnded { .. }
+            | mob_dsl::MobMachineInput::UnmarkMemberOperationOwnerEnded { .. }
+            | mob_dsl::MobMachineInput::ReleaseMemberOperationOwner { .. }
+            | mob_dsl::MobMachineInput::RecordExplicitResumeMemberOperationOwnerEndedDormant { .. }
             | mob_dsl::MobMachineInput::BindObjectiveOwner { .. }
             | mob_dsl::MobMachineInput::Shutdown
             | mob_dsl::MobMachineInput::ResolveAutonomousShutdownMemberAction { .. }
@@ -1993,6 +2004,7 @@ impl FlowAuthorityInputRecord {
             | mob_dsl::MobMachineInput::SettleExplicitResumeCleanup { .. }
             | mob_dsl::MobMachineInput::SeedMemberResidency { .. }
             | mob_dsl::MobMachineInput::WakeMember { .. }
+            | mob_dsl::MobMachineInput::ResolvePeerWakeAdmission { .. }
             | mob_dsl::MobMachineInput::PlanBootMaterialization { .. }
             | mob_dsl::MobMachineInput::SealBootMaterializationPlan
             | mob_dsl::MobMachineInput::ClassifyPeerNotice { .. }
@@ -2029,6 +2041,11 @@ impl FlowAuthorityInputRecord {
             | mob_dsl::MobMachineInput::ResolveMemberDispatchAdmission { .. }
             | mob_dsl::MobMachineInput::RecordMemberDispatchAdmissionLineage { .. }
             | mob_dsl::MobMachineInput::RecordMemberInstructionLineage { .. }
+            | mob_dsl::MobMachineInput::BeginMemberReleaseClose { .. }
+            | mob_dsl::MobMachineInput::ResolveMemberReleaseClosed { .. }
+            | mob_dsl::MobMachineInput::EndMemberReleaseClose { .. }
+            | mob_dsl::MobMachineInput::BeginPlacedMemberRetirementQuiesce { .. }
+            | mob_dsl::MobMachineInput::ResolvePlacedMemberRetirementQuiesce { .. }
             | mob_dsl::MobMachineInput::OpenDeclaredApply
             | mob_dsl::MobMachineInput::CloseDeclaredApply
             | mob_dsl::MobMachineInput::FinishExplicitResume { .. }
@@ -2055,6 +2072,13 @@ impl FlowAuthorityInputRecord {
             | mob_dsl::MobMachineInput::SetSpawnPolicy { .. }
             | mob_dsl::MobMachineInput::ResolveSpawnPolicy { .. }
             | mob_dsl::MobMachineInput::BindOwnerBridgeSession { .. }
+            | mob_dsl::MobMachineInput::ClearOwnerArchiveCleanup
+            | mob_dsl::MobMachineInput::MarkMemberOperationOwnerEnded { .. }
+            | mob_dsl::MobMachineInput::UnmarkMemberOperationOwnerEnded { .. }
+            | mob_dsl::MobMachineInput::ReleaseMemberOperationOwner { .. }
+            | mob_dsl::MobMachineInput::RecordExplicitResumeMemberOperationOwnerEndedDormant {
+                ..
+            }
             | mob_dsl::MobMachineInput::Shutdown
             | mob_dsl::MobMachineInput::ForceCancel { .. }
             | mob_dsl::MobMachineInput::KickoffMarkPending { .. }

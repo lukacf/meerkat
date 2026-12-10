@@ -1,12 +1,17 @@
 //! HTTP routes for the admin console REST API.
 
+mod alerts;
 pub(crate) mod audit;
 mod every_mob;
 mod mcp_apps;
+mod member_inbox;
+mod memory_forget;
+mod memory_purge;
 mod mobs_selector;
 mod question_sets;
 mod row_key;
 pub(crate) mod schedules;
+mod scoped_memory;
 mod shared_panels;
 mod timeline_of_mobs;
 pub use mcp_apps::ConsoleToolApplicationIngress;
@@ -14,10 +19,19 @@ pub(crate) use mobs_selector::MobsSelector;
 use mobs_selector::{MobsParameter, MobsSelectorRefusal};
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod every_mob_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod host_lists_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod memory_dream_run_guidance_tests;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod memory_panel_audit_verdict_tests;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod mobs_selector_tests;
 
 use async_stream::stream;
@@ -56,7 +70,8 @@ use crate::access::{
     ACTION_MOB_MEMORY_READ, ACTION_MOB_OBSERVE, ACTION_OPERATOR_MEMORY_READ,
     ACTION_OPERATOR_MEMORY_READ_ANY, ACTION_RUNTIME_ADMIN, ACTION_SCHEDULE_MANAGE,
     ACTION_WORKGRAPH_MANAGE, ACTION_WORKGRAPH_VIEW, AccessController, AccessResource, AccessView,
-    AgentResourceAttributes, LiveAccessView, PrivateOwnerRecordReader,
+    AgentResourceAttributes, LiveAccessView, PrivateOwnerRecordReader, RecordedSeating,
+    RosterRecordMember,
 };
 // The test modules build access rules and groups through `use super::*`.
 #[cfg(test)]
@@ -83,9 +98,12 @@ use crate::mob_handle_runtime::{
     MEMBER_STATE_ACTIVE, MEMBER_STATE_RETIRING, MobRuntime, member_status_state_string,
 };
 use crate::rpc::memory_methods::{
+    agent_memory_forget_answer, agent_memory_manifest_answer, agent_memory_recall_answer,
+    agent_memory_remember_answer, agent_memory_target_rpc_error, agent_memory_update_answer,
     parse_agent_memory_forget_params, parse_agent_memory_manifest_params,
     parse_agent_memory_recall_params, parse_agent_memory_remember_params,
     parse_agent_memory_update_params, parse_memory_quarantine_decide_params,
+    with_review_by_applied,
 };
 use crate::rpc::mob_addressing::LaunchMobOnly;
 use crate::rpc::{JSONRPC_VERSION, JsonRpcError, JsonRpcRequest, JsonRpcResponse};
@@ -704,7 +722,7 @@ const CONSOLE_BINDING_REFRESH_DEADLINE: Duration = CONSOLE_MEMBER_STATUS_TIMEOUT
 
 const CONSOLE_FRONTEND_INDEX_HTML: &str = include_str!("../console-dist/index.html");
 const CONSOLE_FRONTEND_APP_JS: &str = include_str!("../console-dist/console-app.js");
-const CONSOLE_FRONTEND_APP_CSS: &str = include_str!("../console-dist/console-app.css");
+const CONSOLE_FRONTEND_APP_CSS: &str = include!("../console-dist/console-app.css.inc");
 const MAX_MULTIPART_IMAGE_BYTES: usize = 25 * 1024 * 1024;
 const MAX_MULTIPART_IMAGES: usize = 4;
 const MAX_MULTIPART_BODY_BYTES: usize =
@@ -1506,6 +1524,7 @@ fn gating_audit_entry_served(
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used)]
 mod member_keyed_gating_audit_tests {
     use super::*;
@@ -2915,7 +2934,10 @@ async fn console_attention_rpc(
 /// ([`crate::rpc::mob_hosting`]). This branch answers before the runtime
 /// dispatch, and the route has no entry gate, so it asks the door's access
 /// check itself, first, with the caller's view: every method of the family
-/// needs the admin grant, the reads too. A create, a stop, a resume, a
+/// but the standing needs the admin grant, the reads too. A mob's standing
+/// (`meta/mobs/standing`) needs no grant: its caller addresses the mob, and
+/// what it reads of the standing follows what the caller is entitled to
+/// ([`crate::rpc::mob_hosting::StandingCaller`]). A create, a stop, a resume, a
 /// redefinition and a destroy are console changes: a read-only console
 /// refuses them, and right before the change is made the caller is checked
 /// again (its login is still current) and its grants are read again under
@@ -3016,6 +3038,41 @@ async fn console_mob_hosting_rpc(
     {
         return response_value(response_id, None, Some(refusal));
     }
+    // A mob's standing is read by what its caller is entitled to: the
+    // family is told whether the caller is an administrator of the access
+    // configuration (a caller no member of any mob is kept from) and
+    // whether `meta/mobs/get` would answer it the mob's entry. Nothing of
+    // the mob's roster is read for that decision. A caller who is no
+    // administrator is also given the standing of the members its rules
+    // show it by the roster's own record: the family reads that record and
+    // asks this door to judge it.
+    if request.method == crate::rpc::mob_hosting::MOBS_STANDING {
+        let standing_caller = crate::rpc::mob_hosting::StandingCaller {
+            administrator: caller.is_admin(),
+            told_the_mobs_state: console_rpc_access_violation(
+                Some(caller),
+                crate::rpc::mob_hosting::MOBS_GET,
+                &request.params,
+            )
+            .is_none(),
+        };
+        let shown = ConsoleMembersShown {
+            caller,
+            launch_mob: launch_mob.as_ref(),
+        };
+        return match crate::rpc::mob_hosting::handle_mob_standing_for_a_caller(
+            resolver,
+            crate::rpc::mob_addressing::MobRefusalDoor::Callers,
+            &request.params,
+            standing_caller,
+            &shown,
+        )
+        .await
+        {
+            Ok(result) => response_value(response_id, Some(result), None),
+            Err(error) => response_value(response_id, None, Some(error)),
+        };
+    }
     match crate::rpc::mob_hosting::handle_mob_hosting_method_listing(
         resolver,
         crate::rpc::mob_addressing::MobRefusalDoor::Callers,
@@ -3028,6 +3085,255 @@ async fn console_mob_hosting_rpc(
         Ok(result) => response_value(response_id, Some(result), None),
         Err(error) => response_value(response_id, None, Some(error)),
     }
+}
+
+/// The members of a mob one caller of this console is shown by the roster's
+/// own record, for the family's read of those members' standing
+/// ([`crate::rpc::mob_hosting::MembersShownToACaller`]).
+///
+/// The judgment is `agent.view` on each member, by the caller's view taken
+/// for the mob as the door hands it to every request of that mob, decided
+/// on the record the family read ([`members_shown_by_the_roster_record`]).
+/// It reads no mob, no spawn registry and no access cache, and it records
+/// nothing (the mob's owner comes with the record, given by the family):
+/// on the same record its answer is the same for a mob that is loaded and
+/// for one that is not, before a restart of the host and after it.
+///
+/// It is not the judgment of `meta/list_members`, which also reads what
+/// this Console holds in memory. See [`members_shown_by_the_roster_record`]
+/// for where the two differ.
+struct ConsoleMembersShown<'a> {
+    /// The caller, as the door took its request.
+    caller: &'a AccessView,
+    /// The launch mob's id as the door knows it.
+    launch_mob: Option<&'a meerkat_mob::MobId>,
+}
+
+impl crate::rpc::mob_hosting::MembersShownToACaller for ConsoleMembersShown<'_> {
+    fn members_shown(
+        &self,
+        mob_id: &meerkat_mob::MobId,
+        roster: &[crate::rpc::mob_hosting::RecordedMember],
+    ) -> Option<Vec<meerkat_mob::AgentIdentity>> {
+        // The caller's view of the mob, as the door hands it to the member
+        // list: taken for the mob when it is not the launch mob.
+        let (_, view) = crate::rpc::mob_addressing::judge_named_mob(
+            &crate::rpc::mob_addressing::NamedMob::from_query(Some(mob_id.to_string())),
+            self.launch_mob,
+            self.caller.clone(),
+        )
+        .ok()?;
+        Some(members_shown_by_the_roster_record(&view, mob_id, roster))
+    }
+}
+
+/// The members among `roster`, the members of the mob `mob_id` as its
+/// roster records them, that the caller of `view` may view, decided on that
+/// record alone ([`AccessView::views_by_the_roster_record`]).
+///
+/// Each member is its Console identity (its durable identity label, else
+/// its name on the roster), its role and the labels of its roster row
+/// without any lineage label a row can carry. Its lineage is what the
+/// record itself holds, by its seat record
+/// ([`crate::rpc::mob_hosting::SeatedBy`]) and the journal's own fields:
+///
+/// - a member the host itself, the mob's definition or a schedule seated
+///   has no lineage above itself, and its row's labels are all it carries
+///   (an identity's member is the host's, whoever asked for the identity);
+/// - a member another member of the same mob seated (its own call, or the
+///   host for its session) follows that member, when the roster still holds
+///   under that name a member on the session and at the generation the seat
+///   names: a name is never followed by itself, since a member that left
+///   frees its name for whoever is seated next. A side chat follows the
+///   source Meerkat's fork record verifies
+///   ([`crate::side_chat::verified_side_chat_source`]);
+/// - a member that a member of another mob seated follows that member by
+///   its name alone (its mob and its name, as the Console names it): that
+///   mob's record is not read here, so a rule that names the creator
+///   decides, and a rule keyed on a role, a label or another agent is
+///   decided closed for the link;
+/// - of every other member the record does not say who seated it: a seat
+///   with no record or one that proves no seater, a seat made by a member
+///   the roster no longer holds on that session at that generation (it
+///   left, or it was respawned or rotated since), a spawner that only the
+///   journal names, and a seat the host made without attesting it as its
+///   own.
+///
+/// The private owner a row carries is read as everywhere. The family gives
+/// a member of a mob beside the launch mob that has none of its own its
+/// mob's owner before it asks, as the Console's listing does
+/// (`PrivateOwners::give_mob_owner`): that record of whom each mob is
+/// private to is the one fact read beside the roster's record, and a mob
+/// it cannot tell the owner of is withheld from all but administrators.
+///
+/// What else this Console holds beside the record is not read, and a rule
+/// that only such a fact could decide is decided closed, the same for a
+/// loaded mob and for one that is not:
+///
+/// - for a member of which the record does not say who seated it, a deny
+///   keyed on another role, on another label value or on another agent
+///   applies, and an allow by its spawner does not reach it: the Console's
+///   spawn registry may name a spawner the record does not;
+/// - a label a spawn registered that the roster row does not hold is not
+///   read: for a member an agent seated, a deny keyed on a label key the
+///   row does not hold applies;
+/// - whether a generated runtime alias is its identity's current one is the
+///   identity runtime's fact: a row named by such an alias is not shown.
+///
+/// So a member the Console's member list hides by one of these facts is
+/// not among the members named here, and the two can differ the other way
+/// for a member an agent spawned: the list follows the Console's spawn
+/// registry, and this judgment follows the seat record.
+///
+/// The rows are judged in the order of their names, so a loaded roster and
+/// a stored one of the same members answer the same.
+pub(crate) fn members_shown_by_the_roster_record(
+    view: &AccessView,
+    mob_id: &meerkat_mob::MobId,
+    roster: &[crate::rpc::mob_hosting::RecordedMember],
+) -> Vec<meerkat_mob::AgentIdentity> {
+    use crate::rpc::mob_hosting::{RecordedMember, SeatedBy};
+
+    let mut rows: Vec<(String, &RecordedMember)> = roster
+        .iter()
+        .map(|row| {
+            (
+                crate::member_comms_id::runtime_alias_str(row.member.as_str()).into_owned(),
+                row,
+            )
+        })
+        .collect();
+    rows.sort_by(|(_, one), (_, other)| one.member.as_str().cmp(other.member.as_str()));
+    // A member's Console identity, by its name on the roster. The record is
+    // judged the same for a loaded mob and for one that is not, so the
+    // resolver is asked with no Core read: a row is named by its label,
+    // else by its name.
+    let identity_of: BTreeMap<&str, std::borrow::Cow<'_, str>> = rows
+        .iter()
+        .map(|(alias, row)| {
+            (
+                alias.as_str(),
+                crate::member_comms_id::resolve_member_identity(
+                    &None::<&meerkat_mob::MobHandle>,
+                    &row.member,
+                    &row.labels,
+                )
+                .unwrap_or(std::borrow::Cow::Borrowed(alias.as_str())),
+            )
+        })
+        .collect();
+    // The member the roster holds under a roster name, for a seat that
+    // names the member that made it.
+    let seated_now: BTreeMap<&str, &RecordedMember> = rows
+        .iter()
+        .map(|(_, row)| (row.member.as_str(), *row))
+        .collect();
+    // A side chat names its source as this roster records its fork. No
+    // running mob answers which rows are identities' members: a row is
+    // named by its label, else by its name.
+    let side_chats =
+        if crate::side_chat::any_side_chat_marker(rows.iter().map(|(_, row)| &row.labels)) {
+            crate::side_chat::side_chat_lineages(
+                &None::<&meerkat_mob::MobHandle>,
+                &rows
+                    .iter()
+                    .map(|(alias, row)| crate::side_chat::SideChatRosterRow {
+                        alias: alias.clone(),
+                        labels: &row.labels,
+                        spawned_by: row.spawned_by.as_ref(),
+                        fork_source: row.fork_source.as_ref(),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            BTreeMap::new()
+        };
+    // The Console identity of the member `name` of this roster.
+    let console_identity = |name: &meerkat_mob::AgentIdentity| {
+        let alias = crate::member_comms_id::runtime_alias_str(name.as_str());
+        identity_of
+            .get(&*alias)
+            .map(|identity| (**identity).to_string())
+    };
+    let (judged, members): (Vec<&meerkat_mob::AgentIdentity>, Vec<RosterRecordMember>) = rows
+        .iter()
+        // Whether a generated runtime alias is current is not a fact of
+        // the record.
+        .filter(|(alias, _)| !crate::member_comms_id::is_reserved_generated_alias(alias))
+        .map(|(alias, row)| {
+            let mut labels = row.labels.clone();
+            crate::console_spawn::sanitize_unverified_lineage_labels(&mut labels);
+            let side_chat = side_chats.get(alias.as_str());
+            crate::side_chat::project_side_chat_lineage(&mut labels, side_chat);
+            // The member that seated this one, by its seat record. A name
+            // is never followed by itself: a member that left frees its
+            // name for whoever is seated next. A member of this mob is
+            // followed only where the roster holds, under the name the seat
+            // records, a member on the session and at the generation the
+            // seat records. A member of another mob is named by its mob and
+            // its name, as the Console names it: that mob's record is not
+            // read here, so the link is a name alone (unless a member of
+            // this roster holds that very string, which would be read in
+            // its place).
+            let spawner = match &row.seated_by {
+                SeatedBy::Member {
+                    mob_id: seated_in,
+                    member,
+                    generation,
+                    session,
+                } if seated_in == mob_id => seated_now
+                    .get(member.as_str())
+                    .filter(|seated| {
+                        seated.generation == *generation && seated.session.as_ref() == Some(session)
+                    })
+                    .and_then(|_| console_identity(member)),
+                SeatedBy::Member {
+                    mob_id: seated_in,
+                    member,
+                    ..
+                } => crate::console_member_ref::nested_member_identity(
+                    seated_in.as_str(),
+                    &crate::member_comms_id::runtime_alias_str(member.as_str()),
+                )
+                .filter(|named| {
+                    !identity_of.iter().any(|(alias, identity)| {
+                        *alias == named.as_str() || **identity == *named.as_str()
+                    })
+                }),
+                SeatedBy::Nobody | SeatedBy::NotTold => None,
+            };
+            // A spawner that only the journal names is a name and no more:
+            // the record does not say that the member under that name now
+            // is the one that spawned this member, so it is not told, also
+            // where the seat says that nobody seated it.
+            let named_by_the_journal_alone = spawner.is_none() && row.spawned_by.is_some();
+            let seating = if spawner.is_some() || side_chat.is_some() {
+                RecordedSeating::ByAParent
+            } else if row.seated_by == SeatedBy::Nobody && !named_by_the_journal_alone {
+                RecordedSeating::ByNobody
+            } else {
+                RecordedSeating::NotTold
+            };
+            if let Some(spawner) = spawner {
+                labels.insert(crate::console_spawn::SPAWNED_BY_LABEL.to_string(), spawner);
+            }
+            (
+                &row.member,
+                RosterRecordMember {
+                    attributes: crate::runtime::console_member_access_attributes(
+                        alias, &row.role, &labels,
+                    ),
+                    seating,
+                },
+            )
+        })
+        .unzip();
+    judged
+        .into_iter()
+        .zip(view.views_by_the_roster_record(&members))
+        .filter(|(_, viewed)| *viewed)
+        .map(|(member, _)| member.clone())
+        .collect()
 }
 
 /// An opaque, stable digest of the caller the Console resolved for a
@@ -3077,6 +3383,7 @@ pub(crate) fn person_caller_scope(principal: &meerkat_core::PrincipalRef) -> Opt
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod person_caller_scope_tests {
     use super::*;
     use meerkat_core::{PrincipalKind, PrincipalRef, TrustDomainId};
@@ -3527,6 +3834,15 @@ impl ConsoleRequestDoor {
 /// changes the graph through the request mob's WorkGraph view and that
 /// mob's admission, and through nothing else of a mob.
 ///
+/// The work order doors (`meta/workgraph/orders/*`) are on it, the read
+/// of the pairs a caller follows among them (it lists the pairs that name
+/// the request mob): an
+/// order is offered, read and decided in the request mob's WorkGraph view,
+/// under that mob's admission, with the host's answers about that mob's
+/// members; the host's part of work orders is one for every mob of the
+/// launch. The read of the host's exchange is not: it reads no value of a
+/// mob.
+///
 /// `meta/console/send` and `meta/console/recover_send` are on it: a send is
 /// reserved, recorded, deduplicated and recovered under the named mob in
 /// the console's log, it reaches that mob's member through that mob's
@@ -3540,6 +3856,19 @@ impl ConsoleRequestDoor {
 /// the console's listing ([`resolve_console_send_identity_alias`]). The
 /// member lane serves the launch mob alone, so such a mob without an
 /// identity runtime has no member a send reaches.
+///
+/// `meta/mob_status` is on it: it reads the members of the named mob from
+/// that mob's handle (the facts its machine recorded, its lane gauge and
+/// its limit), and judges each member on the caller's view of that mob.
+///
+/// `meta/member_inbox` is on it: it reads one member's inbox from the named
+/// mob's handle, names the member in that mob's own roster, states the
+/// caller's sight from the caller's view of that mob, and is held while
+/// that mob's identity plane is owed
+/// ([`member_action_held_for_an_owed_identity_plane`]): the read names a
+/// member by an id that mob's identity runtime is to answer for. A member
+/// of a mob nested under the named mob is read from the nested mob's handle
+/// in the named mob's mob set, on the caller's view of the nested mob.
 const CONSOLE_METHODS_SERVED_PER_MOB: &[&str] = &[
     "meta/console/inspect_identity",
     "meta/console/query_timeline",
@@ -3558,12 +3887,15 @@ const CONSOLE_METHODS_SERVED_PER_MOB: &[&str] = &[
     "meta/identity/operation",
     "meta/identity/plan",
     "meta/identity/remove",
+    "meta/identity/tools",
     "meta/identity/unarchive",
     "meta/identity/update",
     "meta/identity/withdraw",
     "meta/list_members",
+    "meta/member_inbox",
     "meta/mob_events/query",
     "meta/mob_events/subscribe",
+    "meta/mob_status",
     "meta/schedule/create",
     "meta/schedule/delete",
     "meta/schedule/list",
@@ -3582,6 +3914,7 @@ const CONSOLE_METHODS_SERVED_PER_MOB: &[&str] = &[
     "meta/workgraph/attention/pause",
     "meta/workgraph/attention/prune",
     "meta/workgraph/attention/reassign",
+    "meta/workgraph/attention/reconcile",
     "meta/workgraph/attention/resume",
     "meta/workgraph/block",
     "meta/workgraph/claim",
@@ -3597,6 +3930,16 @@ const CONSOLE_METHODS_SERVED_PER_MOB: &[&str] = &[
     "meta/workgraph/goal/status",
     "meta/workgraph/link",
     "meta/workgraph/list",
+    "meta/workgraph/orders/accept",
+    "meta/workgraph/orders/close",
+    "meta/workgraph/orders/decline",
+    "meta/workgraph/orders/get",
+    "meta/workgraph/orders/list",
+    "meta/workgraph/orders/offer",
+    "meta/workgraph/orders/pairs",
+    "meta/workgraph/orders/pending",
+    "meta/workgraph/orders/sever",
+    "meta/workgraph/orders/withdraw",
     "meta/workgraph/policy/escalate",
     "meta/workgraph/ready",
     "meta/workgraph/release",
@@ -3729,15 +4072,16 @@ async fn console_send_route_mob(
 /// names exactly the member of that name in that mob: a member of the mob
 /// the request is served for, or of a mob a member of that mob made. Every
 /// other console method refuses the field ([`take_console_member_mob`]).
-/// `meta/get_member` and `meta/member_status` read the roster of the mob
-/// the request is served for and take that mob alone
-/// ([`CONSOLE_ROSTER_READS`]). Sorted, one name per line.
+/// `meta/get_member` and `meta/member_status` read the roster of the mob the
+/// request is served for and take that mob alone ([`CONSOLE_ROSTER_READS`]).
+/// Sorted, one name per line.
 const CONSOLE_METHODS_TAKING_MEMBER_MOB_ID: &[&str] = &[
     "meta/console/inspect_identity",
     "meta/console/query_timeline",
     "meta/console/send",
     "meta/get_member",
     "meta/inspect_identity",
+    "meta/member_inbox",
     "meta/member_status",
     "meta/retire",
     "meta/status_identity",
@@ -4763,7 +5107,11 @@ async fn console_rpc_answer(
     let auth_context: &ConsoleHttpAuthContext = &auth_context;
     // A read over every mob judges each entry in the entry's own mob: the
     // members of the loaded mobs are recorded as those mobs' agents first.
-    if mobs == MobsSelector::EveryAddressable {
+    // The exchange's read is such a read: it lists members of every mob a
+    // pair names, and reads each in the caller's view of the member's mob.
+    if mobs == MobsSelector::EveryAddressable
+        || crate::rpc::work_order_exchange_methods::is_exchange_method(&request_method)
+    {
         record_members_of_the_loaded_mobs(resolver, &auth_context.audience).await;
     }
     let expected_caller_scope = match take_expected_caller_scope(&mut parsed_request.params) {
@@ -4961,6 +5309,9 @@ async fn console_rpc_answer(
     // The detached jobs the console's router holds are the launch mob's:
     // an answer served for another mob carries none of them.
     let served_for_the_launch_mob = request_mob.served.stored.is_none();
+    // A send's `notice` parameter, read once at the door.
+    let send_notice =
+        ConsoleSendNotice::of_method_params(parsed_request.method.as_str(), &parsed_request.params);
     let response_value = Box::pin(handle_console_runtime_rpc_with_visibility(
         &request_mob.runtime,
         state.module_runtime.clone(),
@@ -4983,7 +5334,9 @@ async fn console_rpc_answer(
         request_mob.workgraph.as_ref(),
         request_mob.topology.as_ref(),
         state.mob_announcements.get(),
-        &ConsoleSendGovernance::for_request(state, auth_context).serving(&request_mob),
+        &ConsoleSendGovernance::for_request(state, auth_context)
+            .serving(&request_mob)
+            .noticing(send_notice),
         &console_topology_apply_scope(auth_context),
     ))
     .await;
@@ -5296,6 +5649,7 @@ fn log_voice_readiness(identity: &str, pre_check_ms: u64, answer: &ReadinessAnsw
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used)]
 mod voice_readiness_budget_tests {
     use super::*;
@@ -5547,9 +5901,12 @@ async fn handle_console_voice_rpc_inner(
         {
             return console_read_only_rpc_error(id);
         }
-        if let Some(denial) =
-            console_rpc_access_violation(Some(&auth.audience), &request.method, &request.params)
-        {
+        if let Some(denial) = console_rpc_access_violation_as_spelled(
+            Some(&auth.audience),
+            absent,
+            &request.method,
+            &request.params,
+        ) {
             return response_value(id, None, Some(denial));
         }
     }
@@ -6007,6 +6364,11 @@ struct ConsoleSendBody {
     /// mob and is read as no field.
     #[serde(default)]
     member_mob_id: Option<Value>,
+    /// The send's `notice` ([`crate::operator_notice`]): `"urgent"` makes
+    /// it the operator's urgent notice. Read here, beside the request,
+    /// and handed to the send with its governance.
+    #[serde(default)]
+    notice: Option<Value>,
 }
 
 async fn console_send_handler(
@@ -6059,12 +6421,14 @@ async fn console_send_handler(
     if let Err(refusal) = auth_context.refuse_other_caller(body.expected_caller_scope.as_deref()) {
         return refusal.into_response();
     }
+    let send_notice = ConsoleSendNotice::of_param(body.notice.as_ref());
     let request = body.request;
     if let Some(refusal) = reserved_origin_kind_refusal(&request) {
         return console_json_error(StatusCode::BAD_REQUEST, "reserved_origin_kind", &refusal);
     }
-    let governance =
-        ConsoleSendGovernance::for_request(&state, &auth_context).serving_route(&route_mob);
+    let governance = ConsoleSendGovernance::for_request(&state, &auth_context)
+        .serving_route(&route_mob)
+        .noticing(send_notice);
     let path = ConsoleSendPath::of_state(&state).of_route(&route_mob);
     // A send that names a member the caller may not know of goes on as one
     // that names a name no member holds, and its answer is spelled back
@@ -6831,9 +7195,15 @@ async fn console_send_gate_of(
     if let Some(view) = access_view.filter(|view| view.hides_agent(identity)) {
         // A member the caller may not know of is answered as a name no
         // member holds is: by the access rules where they refuse the caller
-        // a send to such a name, and as an unknown member otherwise.
-        let absent = absent_member_spelling(identity, &absent_name_nonce());
-        if view.enforced() && !view.allows_agent(ACTION_AGENT_SEND, &absent) {
+        // a send to such a name, and as an unknown member otherwise. The
+        // rules judge the name as the caller spelled it, as a name no entry
+        // describes, so a rule that names exactly that name decides the
+        // send as it decides one to a name no member holds.
+        if view.enforced()
+            && !view
+                .decide_name_no_entry_describes(ACTION_AGENT_SEND, identity)
+                .is_allow()
+        {
             return Err(ConsoleSendGateRefusal::AccessDenied);
         }
         return Err(ConsoleSendGateRefusal::UnknownIdentity(
@@ -7040,6 +7410,56 @@ async fn console_send_target_known(
         .is_ok_and(|entry| entry.is_some())
 }
 
+/// What the door of a Console send read for the send's `notice` parameter
+/// ([`crate::operator_notice`]). A door reads it once, beside the send's
+/// request, and hands it to the send with its governance.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum ConsoleSendNotice {
+    /// The send carries no notice.
+    #[default]
+    Unmarked,
+    /// The send is the operator's urgent notice.
+    Marked(meerkat_runtime::OperatorNoticeMark),
+    /// The parameter holds a value that is no notice mark: the send is
+    /// refused, with this message.
+    Invalid(String),
+}
+
+impl ConsoleSendNotice {
+    /// What `value`, a send's `notice` parameter, names.
+    pub(crate) fn of_param(value: Option<&Value>) -> Self {
+        match crate::operator_notice::mark_of_param(value) {
+            Ok(None) => Self::Unmarked,
+            Ok(Some(mark)) => Self::Marked(mark),
+            Err(refusal) => Self::Invalid(refusal),
+        }
+    }
+
+    /// What the parameters of the request `method` name: a notice only on
+    /// `meta/console/send`.
+    pub(crate) fn of_method_params(method: &str, params: &Value) -> Self {
+        if method == "meta/console/send" {
+            Self::of_param(params.get(crate::operator_notice::NOTICE_PARAM))
+        } else {
+            Self::Unmarked
+        }
+    }
+
+    /// The mark the send carries, if any.
+    ///
+    /// # Errors
+    /// The invalid request refusal, for a value that is no notice mark.
+    pub(crate) fn mark(
+        &self,
+    ) -> Result<Option<meerkat_runtime::OperatorNoticeMark>, ConsoleSendError> {
+        match self {
+            Self::Unmarked => Ok(None),
+            Self::Marked(mark) => Ok(Some(*mark)),
+            Self::Invalid(refusal) => Err(ConsoleSendError::InvalidRequest(refusal.clone())),
+        }
+    }
+}
+
 /// The trusted host's governance of one Console send and the verified human
 /// who sent it.
 #[derive(Default)]
@@ -7075,6 +7495,15 @@ pub(crate) struct ConsoleSendGovernance {
     /// resolved another. A method that reads or writes a record that names
     /// its mob reads the mob here.
     pub(crate) served_mob: ServedMob,
+    /// What the send's door read for its `notice` parameter
+    /// ([`Self::noticing`]): none unless the door read one.
+    pub(crate) operator_notice: ConsoleSendNotice,
+    /// The fire a scheduled send is made for
+    /// ([`crate::schedule_wiring::ConsoleFire`]): the lane that makes the
+    /// send has it read against the member it found, before it reserves or
+    /// records anything for the send. None for every send that is no
+    /// schedule's fire.
+    pub(crate) fire: Option<Arc<crate::schedule_wiring::ConsoleFire>>,
 }
 
 impl ConsoleSendGovernance {
@@ -7102,7 +7531,17 @@ impl ConsoleSendGovernance {
                 .flatten(),
             sender: Some(auth_context.sender(&state.decisions)),
             served_mob: ServedMob::default(),
+            operator_notice: ConsoleSendNotice::Unmarked,
+            // A request's send is no schedule's fire.
+            fire: None,
         }
+    }
+
+    /// This governance, of a send whose door read `notice` for its
+    /// `notice` parameter.
+    fn noticing(mut self, notice: ConsoleSendNotice) -> Self {
+        self.operator_notice = notice;
+        self
     }
 
     /// This governance, of a request its door serves for the mob
@@ -7483,39 +7922,76 @@ async fn console_send_member_lane(
     governance: &ConsoleSendGovernance,
 ) -> Result<crate::console_aggregator::ConsoleInteractionAccepted, CheckedConsoleSendError> {
     governance.refuse_ungoverned_delivery(request.identity.as_str())?;
+    // The operator's urgent notice, as the send's door read it: a value
+    // that is no notice mark is refused before anything is reserved.
+    let operator_notice = governance.operator_notice.mark()?;
     governance
         .refuse_unless_caller_current()
         .map_err(|_| CheckedConsoleSendError::CallerNotCurrent)?;
-    Ok(Box::pin(aggregator.send_for_mob(
-        request,
-        governance.served_mob.stored.as_ref(),
-        &governance.scope,
-        governance.sender.as_ref(),
-    ))
-    .await?)
+    Ok(match operator_notice {
+        Some(mark) => {
+            Box::pin(aggregator.send_operator_notice_for_mob(
+                request,
+                governance.served_mob.stored.as_ref(),
+                &governance.scope,
+                governance.sender.as_ref(),
+                mark,
+            ))
+            .await?
+        }
+        None => match governance.fire.as_deref() {
+            // A schedule's fire: the lane has it read against the member
+            // it finds for the send.
+            Some(fire) => {
+                Box::pin(aggregator.send_for_mob_of_a_fire(
+                    request,
+                    governance.served_mob.stored.as_ref(),
+                    &governance.scope,
+                    governance.sender.as_ref(),
+                    fire,
+                ))
+                .await?
+            }
+            None => {
+                Box::pin(aggregator.send_for_mob(
+                    request,
+                    governance.served_mob.stored.as_ref(),
+                    &governance.scope,
+                    governance.sender.as_ref(),
+                ))
+                .await?
+            }
+        },
+    })
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[path = "console_request_mob_tests.rs"]
 mod console_request_mob_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_hosted_mobs_tests.rs"]
 mod console_hosted_mobs_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[path = "console_host_mob_members_tests.rs"]
 mod console_host_mob_members_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[path = "console_human_input_tests.rs"]
 mod console_human_input_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[path = "console_human_governed_bind_tests.rs"]
 mod console_human_governed_bind_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "console_experience_binding_tests.rs"]
 mod console_experience_binding_tests;
 
@@ -7528,117 +8004,151 @@ mod console_side_chat_tests;
 mod console_private_side_chat_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+#[path = "console_member_making_tests.rs"]
+mod console_member_making_tests;
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_member_mob_tests.rs"]
 mod console_member_mob_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_private_member_schedule_end_tests.rs"]
 mod console_private_member_schedule_end_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "console_gating_request_time_tests.rs"]
 mod console_gating_request_time_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_private_audience_tests.rs"]
 mod console_private_audience_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_absent_answer_tests.rs"]
 mod console_absent_answer_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_set_aside_memory_tests.rs"]
 mod console_set_aside_memory_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_malformed_params_tests.rs"]
 mod console_malformed_params_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[path = "console_frame_witness_tests.rs"]
 mod console_frame_witness_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "console_role_label_list_tests.rs"]
 mod console_role_label_list_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_kept_apart_tests.rs"]
 mod console_kept_apart_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "console_access_save_refusal_tests.rs"]
 mod console_access_save_refusal_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "console_ended_member_access_tests.rs"]
 mod console_ended_member_access_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_member_memory_scope_tests.rs"]
 mod console_member_memory_scope_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "console_recorded_field_refusal_tests.rs"]
 mod console_recorded_field_refusal_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_stored_session_seat_tests.rs"]
 mod console_stored_session_seat_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_schedule_tests.rs"]
 mod console_schedule_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_shared_object_tests.rs"]
 mod console_shared_object_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[path = "console_actor_tests.rs"]
 mod console_actor_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[path = "console_reply_tests.rs"]
 mod console_reply_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_audit_tests.rs"]
 mod console_audit_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "console_attribution_tests.rs"]
 mod console_attribution_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_sign_out_tests.rs"]
 mod console_sign_out_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_flow_editor_caller_tests.rs"]
 mod console_flow_editor_caller_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_decision_caller_tests.rs"]
 mod console_decision_caller_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_approver_tests.rs"]
 mod console_approver_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_nested_mob_tests.rs"]
 mod console_nested_mob_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "console_announcement_audience_tests.rs"]
 mod console_announcement_audience_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "console_question_set_tests.rs"]
 mod console_question_set_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "console_request_name_tests.rs"]
 mod console_request_name_tests;
 
@@ -7689,6 +8199,17 @@ async fn console_send_identity_first_governed(
         .into());
     }
     let handling_mode = parse_identity_first_handling_mode(request.handling_mode.as_deref())?;
+    // The operator's urgent notice, as the send's door read it: a value
+    // that is no notice mark, and a notice that steers (a notice is for
+    // the member's next turn), are refused before the target is looked at
+    // or anything is reserved.
+    let operator_notice = governance.operator_notice.mark()?;
+    if operator_notice.is_some() && handling_mode == meerkat_core::types::HandlingMode::Steer {
+        return Err(ConsoleSendError::InvalidRequest(
+            crate::operator_notice::STEER_REFUSAL.to_string(),
+        )
+        .into());
+    }
 
     let (identity, status) = match identity_runtime.status(&parsed_identity).await {
         Ok(status) => (parsed_identity, status),
@@ -7757,6 +8278,21 @@ async fn console_send_identity_first_governed(
     // frame recorded instead (below).
     let mut attribution =
         crate::console_aggregator::ConsoleHumanAttribution::of_sender(governance.sender.as_ref());
+    // Who waits on the send's turn, by its typed origin kind: a schedule's
+    // fire comes through this path as its sender, and no one waits on it.
+    // The frame the send makes records the same kind for a redispatch.
+    attribution.waiter =
+        crate::console_aggregator::ConsoleSendWaiter::of_origin_kind(request.origin_kind);
+    // A governed send is admitted by the host's binder, which the mark
+    // cannot ride: refused before anything is reserved, never delivered as
+    // ordinary work.
+    if governed.is_some() && operator_notice.is_some() {
+        return Err(ConsoleSendError::InvalidRequest(
+            crate::operator_notice::GOVERNED_REFUSAL.to_string(),
+        )
+        .into());
+    }
+    attribution.operator_notice = operator_notice;
     if governed.is_some() && !request.skill_refs.is_empty() {
         return Err(ConsoleSendError::InvalidRequest(
             "a governed Console send carries no skill selection".to_string(),
@@ -7786,6 +8322,18 @@ async fn console_send_identity_first_governed(
         )
         .into());
     }
+    // Refuse a notice the target cannot take before anything is reserved:
+    // only a local session-backed member's admission carries the mark.
+    if operator_notice.is_some()
+        && !identity_runtime
+            .carries_console_skill_selection(&identity)
+            .await
+    {
+        return Err(ConsoleSendError::InvalidRequest(
+            crate::operator_notice::LANE_REFUSAL.to_string(),
+        )
+        .into());
+    }
     let session_id = status
         .session_id
         .as_ref()
@@ -7794,6 +8342,25 @@ async fn console_send_identity_first_governed(
         .agent_runtime_id
         .as_ref()
         .map(|id| id.as_str().to_string());
+    // A schedule's fire is read against the member this lane found for the
+    // send, before anything is reserved or recorded for it: the member Core
+    // holds for the identity now, to which the dispatch below is bound by
+    // that member's runtime id (a member seated since refuses it). The read
+    // is made for the member the send's name spells in the roster; an
+    // identity Core holds no member for has none to read against, and its
+    // fire is read before the send path only.
+    if let Some(fire) = governance.fire.as_deref()
+        && runtime_member_id.is_some()
+        && let (Some(member_id), Some(generation)) =
+            (status.member_id.as_deref(), status.generation)
+        && fire.names(member_id)
+        && !Box::pin(fire.lets_through(generation)).await
+    {
+        return Err(ConsoleSendError::State(
+            "the fire of a scheduled send was not let through to the member it was read against",
+        )
+        .into());
+    }
     // The caller is checked again after the reads above, right before the
     // send is reserved: a login that ended meanwhile sends nothing.
     governance
@@ -7809,6 +8376,18 @@ async fn console_send_identity_first_governed(
             session_id.as_deref(),
             &governance.scope,
             governance.sender.as_ref(),
+        ))
+        .await?
+    } else if let Some(mark) = operator_notice {
+        // The notice's frame records its mark: every dispatch made from
+        // the frame carries it, and the same key without it conflicts.
+        Box::pin(aggregator.reserve_operator_notice_interaction_for_mob(
+            request.clone(),
+            mob,
+            session_id.as_deref(),
+            &governance.scope,
+            governance.sender.as_ref(),
+            mark,
         ))
         .await?
     } else {
@@ -7878,11 +8457,15 @@ async fn console_send_identity_first_governed(
                     // The requester and the label the send's frame recorded
                     // when it was accepted, as the member lane's redispatch
                     // reads them: never the live caller's, whose console may
-                    // name a requester the send never had, or none.
-                    attribution = crate::console_aggregator::ConsoleHumanAttribution::of_sender(
-                        crate::console_aggregator::ConsoleSender::of_frame_payload(&frame.payload)
-                            .as_ref(),
-                    );
+                    // name a requester the send never had, or none. So is its
+                    // notice mark the frame's: a recorded notice this build
+                    // cannot read leaves the send as it is, never dispatched
+                    // as ordinary work.
+                    attribution =
+                        crate::console_aggregator::ConsoleHumanAttribution::of_frame_payload(
+                            &frame.payload,
+                        )
+                        .map_err(ConsoleSendError::InvalidRequest)?;
                     (accepted, Some(claim), false)
                 }
                 // A governed send that submitted nothing (see
@@ -7926,6 +8509,10 @@ async fn console_send_identity_first_governed(
                         crate::console_aggregator::ConsoleSender::of_frame_payload(&frame.payload)
                             .as_ref(),
                     );
+                    attribution.waiter =
+                        crate::console_aggregator::ConsoleSendWaiter::of_frame_payload(
+                            &frame.payload,
+                        );
                     (accepted, Some(claim), true)
                 }
                 NativeSendObservation::Absent | NativeSendObservation::Unknown { .. } => {
@@ -9229,6 +9816,7 @@ fn is_console_mutating_rpc_method(method: &str) -> bool {
             | "meta/blob/upload"
             | "meta/ensure_member"
             | "meta/retire_member"
+            | "meta/release_member"
             | "meta/respawn_member"
             | "meta/reload_member"
             | "meta/identity/warm"
@@ -9252,9 +9840,11 @@ fn is_console_mutating_rpc_method(method: &str) -> bool {
             | "meta/schedule/pause"
             | "meta/schedule/resume"
             | "meta/schedule/delete"
+            | "meta/agent_memory/purge"
             | "meta/agent_memory/remember"
             | "meta/agent_memory/update"
             | "meta/agent_memory/forget"
+            | "meta/agent_memory/forget_in_scope"
             | "meta/memory/quarantine/decide"
             | "meta/gating/decide"
             | "meta/mob_labels/set"
@@ -9818,6 +10408,19 @@ pub(crate) fn gating_origin_agent_viewable(
 /// namespace, as the row's own identity and the access attribute cache name
 /// it.
 ///
+/// `registered` says whether the reading can tell what a spawn registered
+/// for the row ([`crate::console_spawn::SpawnEvidence`]). A reading that
+/// cannot tell (the registry copy notes the row's mob as not read) decides
+/// the row as the access records decide a live agent whose spawn facts are
+/// not known
+/// ([`crate::access::HeldAccessView::decide_agent_spawn_facts_not_known`]):
+/// a rule the row's own role and labels match is decided by them, and
+/// every other rule (keyed on another role, on a label the row does not
+/// carry or carries with another value, or on another agent) is decided
+/// closed, since the member's spawner may be what it selects. Missing
+/// evidence never shows a caller a member that the evidence could have
+/// kept from it.
+///
 /// No list shows a caller what the caller's view refuses: a row whose
 /// identity the access attribute cache knows is listed only if `agent.view`
 /// on that identity, decided on the cache's entry as every agent-scoped
@@ -9829,20 +10432,22 @@ pub(crate) fn gating_origin_agent_viewable(
 /// caller's view over the cache taken once for the whole list: each row
 /// costs one decision on its own attributes and, when that allows and the
 /// cache knows the identity, one more on the cache's entry.
-fn listed_member_visible(
+pub(crate) fn listed_member_visible(
     held: &crate::access::HeldAccessView<'_>,
     resource: &AccessResource<'_>,
-    registered: Option<&BTreeMap<String, String>>,
+    registered: crate::console_spawn::SpawnEvidence<Option<&BTreeMap<String, String>>>,
     side_chat: Option<&crate::side_chat::SideChatLineage>,
     namespace: &str,
 ) -> bool {
+    use crate::console_spawn::SpawnEvidence;
+
     let Some(identity) = resource.identity else {
         // A row that names no agent has no lineage to follow.
         return held.view().decide(ACTION_AGENT_VIEW, resource).is_allow();
     };
     let mut labels = resource.labels.cloned().unwrap_or_default();
     crate::console_spawn::sanitize_unverified_lineage_labels(&mut labels);
-    if let Some(registered) = registered {
+    if let SpawnEvidence::Told(Some(registered)) = registered {
         crate::console_spawn::merge_registered_lineage_labels(&mut labels, registered);
     }
     crate::side_chat::project_side_chat_lineage(&mut labels, side_chat);
@@ -9851,17 +10456,20 @@ fn listed_member_visible(
             *parent = namespace_console_identity(parent, namespace);
         }
     }
-    held.decide_agent_with_attributes(
-        ACTION_AGENT_VIEW,
-        &AgentResourceAttributes {
-            identity: identity.to_string(),
-            agent_id: resource.agent_id.map(ToString::to_string),
-            role: resource.role.map(ToString::to_string),
-            labels,
-        },
-    )
-    .is_allow()
-        && !held.refuses_view_of_known_agent(identity)
+    let attributes = AgentResourceAttributes {
+        identity: identity.to_string(),
+        agent_id: resource.agent_id.map(ToString::to_string),
+        role: resource.role.map(ToString::to_string),
+        labels,
+    };
+    let decision = match registered {
+        SpawnEvidence::Told(_) => held.decide_agent_with_attributes(ACTION_AGENT_VIEW, &attributes),
+        // What a spawn registered is not told: decided closed.
+        SpawnEvidence::NotTold => {
+            held.decide_agent_spawn_facts_not_known(ACTION_AGENT_VIEW, &attributes)
+        }
+    };
+    decision.is_allow() && !held.refuses_view_of_known_agent(identity)
 }
 
 /// The verified side chat lineage of each of `entries`, members of
@@ -9970,8 +10578,12 @@ async fn retain_visible_member_rows(
                 labels: labels.as_ref(),
                 mob: crate::access::AccessResourceMob::default(),
             },
-            identity
-                .and_then(|identity| registered.labels_of_row(handle.mob_id().as_str(), identity)),
+            // What the registry copy tells of the row's entry: its labels,
+            // that it has none, or that it cannot tell.
+            identity.map_or(
+                crate::console_spawn::SpawnEvidence::Told(None),
+                |identity| registered.evidence_of_row(handle.mob_id().as_str(), identity),
+            ),
             side_chat,
             "",
         )
@@ -10030,7 +10642,11 @@ async fn visible_identity_records(
                 .map_or("", String::as_str);
             (
                 record,
-                registered.next().flatten(),
+                // What the record's runtime tells of what a spawn registered
+                // for it.
+                registered
+                    .next()
+                    .unwrap_or(crate::console_spawn::SpawnEvidence::Told(None)),
                 side_chats.next().flatten(),
                 namespace,
                 listed_records_nested_mob(&record.identity, &record.labels, namespace),
@@ -10039,7 +10655,9 @@ async fn visible_identity_records(
         .collect();
     let decide = |held: &crate::access::HeldAccessView<'_>,
                   record: &ConsoleIdentityRecord,
-                  registry_labels: Option<&BTreeMap<String, String>>,
+                  registry_labels: crate::console_spawn::SpawnEvidence<
+        Option<&BTreeMap<String, String>>,
+    >,
                   side_chat: Option<&crate::side_chat::SideChatLineage>,
                   namespace: &str| {
         listed_member_visible(
@@ -10106,15 +10724,238 @@ async fn visible_identity_records(
     Ok(identities)
 }
 
+/// How the Console judges a change of an agent's tool overrides by the
+/// caller of `view`, in a mob whose family is the launch's own
+/// (`launchs_own_family`) or another composition's: the one answer its
+/// handler hands the family and the read of an agent's tools
+/// ([`console_tools_change_refused`]) go by.
+///
+/// - An administrator (a subject the access configuration lists in
+///   `admins`, whether its rules are enforced or not): the Console judges
+///   nothing, and the family alone does.
+/// - Any other caller where the mob's family is not the launch's own:
+///   every change is refused by the Console itself. Such a family is
+///   handed no view of the caller and is told nothing of the Console, so
+///   nothing there could ask the caller's right on the agent.
+/// - Any other caller where the access rules are enforced: by the caller's
+///   right on the agent. An update needs its own action and
+///   `agent.tool_grants.manage` on the agent it names
+///   ([`identity_change_requirements`]), and the family asks the caller's
+///   view the same right on the agent's record, as it stands and as the
+///   update leaves it, and on each agent a create would make.
+/// - Any other caller where the rules are not enforced, and every caller
+///   of a Console with no access configuration: every change is refused.
+///   No rule says there which agents the caller is given, so there is
+///   nothing to judge by.
+///
+/// Whoever passes here is still judged by the host's identity policy,
+/// which must name the class `tools` for the requester.
+fn console_surface_tools(
+    view: Option<&AccessView>,
+    launchs_own_family: bool,
+) -> crate::rpc::identity_methods::SurfaceTools {
+    use crate::rpc::identity_methods::{SurfaceTools, ToolsDenied};
+    let denied = tool_overrides_access_denied as ToolsDenied;
+    match view {
+        Some(view) if view.is_admin() => SurfaceTools::Left,
+        _ if !launchs_own_family => SurfaceTools::RefusedAlone(denied),
+        Some(view) if view.enforced() => SurfaceTools::ByRight(denied),
+        _ => SurfaceTools::Refused(denied),
+    }
+}
+
+/// Whether no rule says which agents the caller of `view` is given the
+/// tools of: the caller is no administrator, and the access rules are not
+/// enforced or there is no access configuration. The Console refuses such
+/// a caller every change of tool overrides, whichever family serves the
+/// mob.
+fn no_rule_gives_the_caller_tools(view: Option<&AccessView>) -> bool {
+    !view.is_some_and(|view| view.is_admin() || view.enforced())
+}
+
+/// The refusal of a create, an update or the plan of either that carries
+/// tool overrides ([`crate::rpc::identity_methods::carries_tool_overrides`])
+/// from a caller no rule gives an agent's tools
+/// ([`no_rule_gives_the_caller_tools`]): the access refusal every denied
+/// action gets (`-32030`, `access_denied`), naming
+/// `agent.tool_grants.manage` and the agent an update names. `None` for
+/// every other request, and for a caller whose change is judged by the
+/// access rules, by the Console's handler or by the family alone.
+///
+/// Asked before anything else of the access check, and with the caller's
+/// own params only, so the answer says nothing of whether the agent exists.
+fn tool_overrides_refused(
+    view: Option<&AccessView>,
+    method: &str,
+    params: &Value,
+) -> Option<JsonRpcError> {
+    use crate::rpc::identity_methods::{IDENTITY_CREATE, IDENTITY_PLAN, IDENTITY_UPDATE};
+    if !matches!(method, IDENTITY_CREATE | IDENTITY_UPDATE | IDENTITY_PLAN)
+        || !crate::rpc::identity_methods::carries_tool_overrides(params)
+        || !no_rule_gives_the_caller_tools(view)
+    {
+        return None;
+    }
+    let agent = params
+        .get("set")
+        .and_then(|_| console_method_members(method, params).into_iter().next());
+    Some(tool_overrides_access_denied(agent.as_deref()))
+}
+
+/// The Console's refusal of a change that carries tool overrides from a
+/// caller who may not make it: the access refusal every denied action
+/// gets, naming `agent.tool_grants.manage` and `agent`, the agent an
+/// update names (none for a create). One refusal, whichever check gives
+/// it: the access check on the params as written
+/// ([`tool_overrides_refused`], and the requirement of an update), or the
+/// family on the request as it reads it.
+fn tool_overrides_access_denied(agent: Option<&str>) -> JsonRpcError {
+    JsonRpcError {
+        code: ACCESS_DENIED_RPC_CODE,
+        message: format!("access denied: {ACTION_AGENT_TOOL_GRANTS_MANAGE}"),
+        data: Some(json!({
+            "kind": "access_denied",
+            "action": ACTION_AGENT_TOOL_GRANTS_MANAGE,
+            "resource": agent,
+        })),
+    }
+}
+
+/// Why the Console refuses a change of tool overrides by this caller
+/// before the family of the mob's agents is asked, in the order such a
+/// change meets the refusals: a Console that changes nothing for the
+/// caller (`can_mutate` is false), a candidate launch, and the access
+/// check. `None` for a caller whose change reaches the family. The read of
+/// an agent's tools (`method` with its `params`) says it as the kind of
+/// its `change_refusal`.
+///
+/// The access check is what a change by the same caller would be
+/// answered: where the Console refuses the caller every change of tools,
+/// that; where it judges by the caller's right on the agent, the answer
+/// of the access check itself to an update of the agent the read names
+/// that carries tool overrides (its own action and
+/// `agent.tool_grants.manage` on that agent). A read of a profile alone
+/// names no agent: the right on a new agent's tools is judged on the agent
+/// a create would make, which a profile alone does not say. So that read
+/// says the caller may change the tools only where the caller may create
+/// an agent and holds `agent.tool_grants.manage` whatever the agent: with
+/// no resource, which only a rule with no selector gives. A caller whose
+/// right is given by a selector is refused here, though a create of an
+/// agent the selector gives would pass: the read errs toward refusing,
+/// and the create's own check decides. (The family's own read adds the
+/// right on the agent's record.)
+fn console_tools_change_refused(
+    can_mutate: bool,
+    speaks_for_composition: bool,
+    view: Option<&AccessView>,
+    launchs_own_family: bool,
+    method: &str,
+    params: &Value,
+) -> Option<&'static str> {
+    use crate::rpc::identity_methods::{
+        IDENTITY_TOOLS_READ, IDENTITY_UPDATE, SurfaceTools, TOOL_OVERRIDES_MEMBER,
+        TOOLS_CHANGE_ACCESS_DENIED, TOOLS_CHANGE_CANDIDATE_LAUNCH, TOOLS_CHANGE_READ_ONLY,
+    };
+    if !can_mutate {
+        return Some(TOOLS_CHANGE_READ_ONLY);
+    }
+    if !speaks_for_composition {
+        return Some(TOOLS_CHANGE_CANDIDATE_LAUNCH);
+    }
+    let refused = match console_surface_tools(view, launchs_own_family) {
+        SurfaceTools::Left => false,
+        SurfaceTools::Refused(_) | SurfaceTools::RefusedAlone(_) => true,
+        SurfaceTools::ByRight(_) => {
+            method == IDENTITY_TOOLS_READ
+                && view.is_some_and(|view| {
+                    match console_method_members(method, params).into_iter().next() {
+                        Some(agent) => console_rpc_access_violation(
+                            Some(view),
+                            IDENTITY_UPDATE,
+                            &json!({ "name": agent, "set": { (TOOL_OVERRIDES_MEMBER): {} } }),
+                        )
+                        .is_some(),
+                        None => {
+                            !view.allows(crate::access::ACTION_AGENT_IDENTITY_CREATE)
+                                || !view.allows(ACTION_AGENT_TOOL_GRANTS_MANAGE)
+                        }
+                    }
+                })
+        }
+    };
+    refused.then_some(TOOLS_CHANGE_ACCESS_DENIED)
+}
+
+/// What one access requirement of a console method is judged on
+/// ([`console_rpc_access_requirements`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConsoleRequirementTarget {
+    /// No agent: the caller needs the action by a rule with no resource
+    /// selector ([`AccessView::allows`]).
+    NoAgent,
+    /// The agent the request names: the caller needs the action on it
+    /// ([`AccessView::allows_agent`]).
+    Agent(String),
+    /// Some agent of the mob the request is for. The request names no
+    /// agent, and what its handler answers is cut to its caller: the
+    /// agents the caller views of that mob, or the caller's own change.
+    /// The caller needs the action by a rule with no selector, as a
+    /// requirement on no agent does, or on some agent of that mob as far
+    /// as the rules tell
+    /// ([`AccessView::may_perform_on_some_agent_of_its_mob`]).
+    SomeAgentOfTheMob,
+}
+
+/// The agent a request names where it names one, and no agent where it
+/// names none.
+impl From<Option<String>> for ConsoleRequirementTarget {
+    fn from(agent: Option<String>) -> Self {
+        agent.map_or(Self::NoAgent, Self::Agent)
+    }
+}
+
+/// The agent `name`.
+impl From<&str> for ConsoleRequirementTarget {
+    fn from(name: &str) -> Self {
+        Self::Agent(name.to_string())
+    }
+}
+
+/// One access requirement of a console method: the action, and what it is
+/// judged on.
+type ConsoleRequirement = (&'static str, ConsoleRequirementTarget);
+
+/// What an update of a long-term agent, or the plan of one, needs: its own
+/// `action` on `target`, and `agent.tool_grants.manage` on the same target
+/// when its params carry tool overrides
+/// ([`crate::rpc::identity_methods::carries_tool_overrides`]). No request
+/// gets the second action from anything but its own params, so a change
+/// that carries none needs exactly what it needed before. (A create names
+/// no agent to judge the second action on: the family asks the caller's
+/// view that right of each agent the create would make.)
+fn identity_change_requirements(
+    action: &'static str,
+    target: Option<String>,
+    params: &Value,
+) -> Option<Vec<ConsoleRequirement>> {
+    let target = ConsoleRequirementTarget::from(target);
+    let mut requirements = vec![(action, target.clone())];
+    if crate::rpc::identity_methods::carries_tool_overrides(params) {
+        requirements.push((ACTION_AGENT_TOOL_GRANTS_MANAGE, target));
+    }
+    Some(requirements)
+}
+
 /// Maps a console RPC method to the access actions it requires, each with
-/// the targeted agent (when the check is agent-scoped). Every listed action
-/// must be allowed (logical AND). Methods not listed are either pure read
-/// surfaces whose *results* are filtered per caller, or non-sensitive
-/// metadata.
+/// what it is judged on ([`ConsoleRequirementTarget`]): the agent the
+/// request names, no agent, or some agent of the request's mob. Every
+/// listed action must be allowed (logical AND). Methods not listed are
+/// either pure read surfaces whose *results* are filtered per caller, or
+/// non-sensitive metadata.
 fn console_rpc_access_requirements(
     method: &str,
     params: &Value,
-) -> Option<Vec<(&'static str, Option<String>)>> {
+) -> Option<Vec<ConsoleRequirement>> {
     let identity = normalized_console_rpc_string_param(params, "identity");
     // The member the method's agent-scoped actions target: the first member
     // its params name in a field of its entry in the one member field table
@@ -10122,7 +10963,19 @@ fn console_rpc_access_requirements(
     // too. Without the target the check would not fail closed: a `None`
     // target gates the ACTION while leaving the SUBJECT unscoped.
     let target = console_method_members(method, params).into_iter().next();
-    let one = |action: &'static str, target: Option<String>| Some(vec![(action, target)]);
+    // A requirement judged on the agent `target` names, or on no agent
+    // where it names none; and several such requirements.
+    let one = |action: &'static str, target: Option<String>| {
+        Some(vec![(action, ConsoleRequirementTarget::from(target))])
+    };
+    let each = |requirements: Vec<(&'static str, Option<String>)>| {
+        Some(
+            requirements
+                .into_iter()
+                .map(|(action, agent)| (action, ConsoleRequirementTarget::from(agent)))
+                .collect::<Vec<_>>(),
+        )
+    };
     match method {
         // Unmapped would mean ABAC NO-OP: a durable tool-policy mutation
         // reachable with only console auth. The read is scoped to its subject;
@@ -10153,11 +11006,25 @@ fn console_rpc_access_requirements(
         // names. A withdrawal and an operation read name an operation, and
         // their handler answers only the caller's own: they need what
         // viewing needs.
+        //
+        // An update that carries tool overrides (and its plan) changes
+        // which tools the agent mounts: beside its own action it needs
+        // `agent.tool_grants.manage` on the agent it names. An admin
+        // passes both, as every action; another caller passes where its
+        // rules give it both on that agent. A create names no existing
+        // agent, and a rule that selects agents matches no check without
+        // one: its own action is judged here, as before, and the family
+        // asks the caller's view the tools action of each agent the
+        // create would make with tool overrides.
         crate::rpc::identity_methods::IDENTITY_CREATE => {
             one(crate::access::ACTION_AGENT_IDENTITY_CREATE, None)
         }
-        crate::rpc::identity_methods::IDENTITY_UPDATE
-        | crate::rpc::identity_methods::IDENTITY_ARCHIVE
+        crate::rpc::identity_methods::IDENTITY_UPDATE => identity_change_requirements(
+            crate::access::ACTION_AGENT_IDENTITY_MANAGE,
+            target,
+            params,
+        ),
+        crate::rpc::identity_methods::IDENTITY_ARCHIVE
         | crate::rpc::identity_methods::IDENTITY_UNARCHIVE
         | crate::rpc::identity_methods::IDENTITY_ADOPT => {
             one(crate::access::ACTION_AGENT_IDENTITY_MANAGE, target)
@@ -10176,21 +11043,39 @@ fn console_rpc_access_requirements(
         // The reads: one agent is judged on that agent; a list and the
         // directory leave out the agents the caller may not view.
         crate::rpc::identity_methods::IDENTITY_GET => one(ACTION_AGENT_VIEW, target),
+        // The read of an agent's tools is judged on the agent it names; a
+        // read of a profile alone names none.
+        crate::rpc::identity_methods::IDENTITY_TOOLS_READ => one(ACTION_AGENT_VIEW, target),
+        // A plan is judged as the method that makes the change it names,
+        // which the family's own table of a plan's changes tells
+        // ([`crate::rpc::identity_methods::PlannedChange`]).
         crate::rpc::identity_methods::IDENTITY_PLAN => {
-            match params.get("change").and_then(Value::as_str) {
-                Some("create") => one(crate::access::ACTION_AGENT_IDENTITY_CREATE, None),
-                Some("remove") => one(crate::access::ACTION_AGENT_IDENTITY_REMOVE, target),
-                Some("update" | "archive" | "unarchive" | "adopt") => {
-                    one(crate::access::ACTION_AGENT_IDENTITY_MANAGE, target)
-                }
+            match crate::rpc::identity_methods::PlannedChange::of_params(params) {
+                Some(change) => console_rpc_access_requirements(change.method(), params),
                 // A plan that names no change is refused by its handler.
-                _ => one(ACTION_AGENT_VIEW, None),
+                None => one(ACTION_AGENT_VIEW, None),
             }
         }
+        // The list, the directory, the read of an operation and the
+        // withdrawal of a held change name no agent, and each answers what
+        // is its caller's: the agents the caller views of the request's
+        // mob (the handler cuts the list and the directory to them, and
+        // names the mob's profiles only to a caller whose rule has no
+        // selector), or the caller's own change. So they are for a caller
+        // who views some agent of that mob, by whatever rule.
         crate::rpc::identity_methods::IDENTITY_LIST
         | crate::rpc::identity_methods::IDENTITY_DIRECTORY
         | crate::rpc::identity_methods::IDENTITY_OPERATION
-        | crate::rpc::identity_methods::IDENTITY_WITHDRAW => one(ACTION_AGENT_VIEW, None),
+        | crate::rpc::identity_methods::IDENTITY_WITHDRAW => Some(vec![(
+            ACTION_AGENT_VIEW,
+            ConsoleRequirementTarget::SomeAgentOfTheMob,
+        )]),
+        // The preview of the mob's next start is a list too: it names no
+        // agent, and its handler answers the agents the caller may view. It
+        // is judged on no agent, as it was written: whether it follows the
+        // list to a caller who views some agents by a selector is not
+        // decided here.
+        crate::rpc::identity_methods::IDENTITY_LAUNCH_PREVIEW => one(ACTION_AGENT_VIEW, None),
         // Recovering a send answers only the caller's own sends to the
         // identity, so it needs exactly what sending there needs.
         "meta/console/send" | "meta/console/recover_send" => one(ACTION_AGENT_SEND, identity),
@@ -10205,7 +11090,7 @@ fn console_rpc_access_requirements(
         | "meta/schedule/update"
         | "meta/schedule/pause"
         | "meta/schedule/resume"
-        | "meta/schedule/delete" => Some(vec![
+        | "meta/schedule/delete" => each(vec![
             (ACTION_AGENT_SEND, identity.clone()),
             (ACTION_SCHEDULE_MANAGE, identity),
         ]),
@@ -10215,23 +11100,31 @@ fn console_rpc_access_requirements(
         | crate::console_voice::VOICE_READINESS_METHOD
         | crate::console_voice::VOICE_ANSWER_RECEIVED_METHOD
         | crate::console_voice::VOICE_REPLACEMENT_METHOD
-        | crate::console_voice::VOICE_ACTIVITY_METHOD => Some(vec![
+        | crate::console_voice::VOICE_ACTIVITY_METHOD => each(vec![
             (ACTION_AGENT_VIEW, identity.clone()),
             (ACTION_AGENT_SEND, identity),
         ]),
-        method if crate::console_voice::is_channel_method(method) => Some(vec![
+        method if crate::console_voice::is_channel_method(method) => each(vec![
             (ACTION_AGENT_VIEW, identity.clone()),
             (ACTION_AGENT_SEND, identity),
         ]),
+        // The purge of a retired record's content: `agent.memory.admin`,
+        // on the identity the request names or unscoped for a shared scope.
+        "meta/agent_memory/purge" => Some(memory_purge::purge_requirements(identity, params)),
         "meta/agent_memory/remember" => one(ACTION_AGENT_MEMORY_WRITE, identity),
         // Update is a supersede — a write within the record's lineage.
         "meta/agent_memory/update" => one(ACTION_AGENT_MEMORY_WRITE, identity),
         "meta/agent_memory/forget" => one(ACTION_AGENT_MEMORY_DELETE, identity),
+        // The removal of a record of a shared scope: `mob.memory.delete` for
+        // the mob's scope, the unscoped delete grant for the realm's.
+        "meta/agent_memory/forget_in_scope" => {
+            Some(scoped_memory::forget_in_scope_requirements(params))
+        }
         // §10.3 migration: memory reads moved from bare `agent.view` to the
         // per-scope read action, and the console keeps `agent.view` as a
         // prerequisite — both are required. Pre-migration configs are
         // covered by `normalize_access_config_for_memory_actions`.
-        "meta/agent_memory/recall" | "meta/agent_memory/manifest" => Some(vec![
+        "meta/agent_memory/recall" | "meta/agent_memory/manifest" => each(vec![
             (ACTION_AGENT_MEMORY_READ, identity.clone()),
             (ACTION_AGENT_VIEW, identity),
         ]),
@@ -10244,7 +11137,7 @@ fn console_rpc_access_requirements(
         "meta/memory/panel/records" => match memory_panel_scope_param(params) {
             Some(scope) if scope == "mob" => one(ACTION_MOB_MEMORY_READ, None),
             Some(scope) if scope == "operator" => one(ACTION_OPERATOR_MEMORY_READ, None),
-            _ if identity.is_some() => Some(vec![
+            _ if identity.is_some() => each(vec![
                 (ACTION_AGENT_MEMORY_READ, identity.clone()),
                 (ACTION_AGENT_VIEW, identity),
             ]),
@@ -10280,8 +11173,11 @@ fn console_rpc_access_requirements(
         // `mob.memory.commit` is reserved for a future direct-commit RPC —
         // steward promotions ride the existing gating flow (gating.decide),
         // so neither maps to a method yet.
+        // A member release is under the retire right, as Core's release
+        // is under its retire scope, on the member the request names.
         "meta/retire"
         | "meta/retire_member"
+        | "meta/release_member"
         | "meta/force_cancel_member"
         | "meta/stop_member_run"
         | "meta/delete_identity" => one(ACTION_AGENT_RETIRE, target),
@@ -10307,11 +11203,11 @@ fn console_rpc_access_requirements(
         // so each bound member also needs what sending to it needs. The
         // spawn check is the run's own, on no member.
         "meta/run_flow" => {
-            let mut requirements = vec![(ACTION_AGENT_SPAWN, None)];
+            let mut requirements = vec![(ACTION_AGENT_SPAWN, ConsoleRequirementTarget::NoAgent)];
             requirements.extend(
                 crate::flow_role_targets::role_target_members_for_access(params)
                     .into_iter()
-                    .map(|member| (ACTION_AGENT_SEND, Some(member))),
+                    .map(|member| (ACTION_AGENT_SEND, ConsoleRequirementTarget::Agent(member))),
             );
             Some(requirements)
         }
@@ -10321,9 +11217,10 @@ fn console_rpc_access_requirements(
             one(ACTION_AGENT_SPAWN, None)
         }
         "meta/gating/decide" => one(ACTION_GATING_DECIDE, None),
-        "meta/gating/pending" | "meta/gating/audit" | "meta/gating/questions" => {
-            one(ACTION_GATING_VIEW, None)
-        }
+        "meta/gating/pending"
+        | "meta/gating/audit"
+        | "meta/gating/questions"
+        | "meta/gating/alerts" => one(ACTION_GATING_VIEW, None),
         crate::rpc::CONSOLE_AUDIT_METHOD => one(ACTION_AUDIT_VIEW, None),
         "meta/mob_events/query" | "meta/mob_events/subscribe" => one(ACTION_MOB_OBSERVE, None),
         "meta/reconcile_edges"
@@ -10348,6 +11245,11 @@ fn console_rpc_access_requirements(
         | "meta/storage/doctor" => one(ACTION_RUNTIME_ADMIN, None),
         "meta/get_member"
         | "meta/member_status"
+        // What a member was sent and has not finished. The method's handler
+        // states the caller's sight of the mob's members from the same view
+        // this check reads, and a member the caller may not view is refused
+        // here as for `meta/member_status`.
+        | "meta/member_inbox"
         | "meta/member_health"
         | "meta/identity/resolved_tools"
         | "meta/identity/routing_status"
@@ -10357,6 +11259,7 @@ fn console_rpc_access_requirements(
         | "meta/status_identity"
         | "meta/registered_spec"
         | "meta/send_status"
+        | "meta/input_facts"
         | "meta/console/inspect_identity" => one(ACTION_AGENT_VIEW, target),
         // Mob announcements: every method needs the admin grant, the reads
         // too. They list subscriptions and deliveries across members with no
@@ -10364,16 +11267,31 @@ fn console_rpc_access_requirements(
         method if crate::mob_announcements::rpc::is_announcement_method(method) => {
             one(ACTION_RUNTIME_ADMIN, None)
         }
-        // The mobs of the host: every method needs the admin grant, the
-        // reads too. They list the mobs of the host and change which mobs
+        // A mob's standing is no administration of the host's mobs: it
+        // needs no grant at the entry, as the member list needs none. The
+        // mob it names is judged with the caller by the family's door, and
+        // what the caller reads of it follows what the caller is entitled
+        // to ([`crate::rpc::mob_hosting::StandingCaller`]).
+        crate::rpc::mob_hosting::MOBS_STANDING => None,
+        // The mobs of the host: every other method needs the admin grant,
+        // the reads too. They list the mobs of the host and change which mobs
         // it has, which no grant on an agent covers. The grant names no
         // mob: the mob a request names is judged with the caller by the
         // family's door ([`console_mob_hosting_rpc`]).
         method if crate::rpc::mob_hosting::is_mob_hosting_method(method) => {
             one(ACTION_RUNTIME_ADMIN, None)
         }
+        // The work order exchange is the host's own. Its read shows why a
+        // declared member takes no new offer, which no grant on an agent or
+        // on the WorkGraph covers; its apply is no console method, and is
+        // judged like the read before the door answers that. This arm stands
+        // before the WorkGraph's, whose mutating set names the apply.
+        method if crate::rpc::work_order_exchange_methods::is_exchange_method(method) => {
+            one(ACTION_RUNTIME_ADMIN, None)
+        }
         // WorkGraph spans the whole mob, so both actions are resource-less:
-        // reads need the view grant, every mutation the manage grant.
+        // reads need the view grant, every mutation the manage grant. The
+        // work order doors are among them.
         method if crate::rpc::workgraph_methods::is_workgraph_mutating_method(method) => {
             one(ACTION_WORKGRAPH_MANAGE, None)
         }
@@ -10456,10 +11374,14 @@ pub(crate) enum ConsoleMemberFieldKind {
     /// (a subscription, a goal, an edge). A name a member hidden from the
     /// caller holds is refused as an unknown member's: the name is taken,
     /// and nothing may be recorded for the hidden member. The refusal is
-    /// given once the access rules allowed the request (its access check,
-    /// or for a topology apply the handler's own), which judge the name
-    /// swapped for one no member holds: a caller the rules refuse reads
-    /// their refusal, as for a name no member holds.
+    /// given once the access rules allowed the request (its access check),
+    /// which judge the name as the caller spelled it, as a name no entry
+    /// describes ([`ConsoleAbsentNames::allows_agent`]): a caller the rules
+    /// refuse reads their refusal, as for a name no member holds. A
+    /// topology apply is given no refusal by the console: its handler asks
+    /// the rules, and the topology answers the swapped end itself, as it
+    /// answers any end no member holds
+    /// ([`crate::rpc::topology_methods::handle_apply_as_spelled`]).
     Recorded,
 }
 
@@ -10531,6 +11453,11 @@ const FORK_MEMBERS: &[ConsoleMemberField] = &[
 /// A role-targeted run's bound members.
 const ROLE_TARGET_MEMBERS: &[ConsoleMemberField] = &[subject(&["role_targets", "*", "*"])];
 
+/// The members a mob status read names, each read like the one member of a
+/// status read: a member hidden from the caller is answered as a name no
+/// member holds.
+const STATUS_MEMBERS: &[ConsoleMemberField] = &[subject(&["members", "*"])];
+
 /// The local member a cross-mob edge wires.
 const LOCAL_MEMBER: &[ConsoleMemberField] = &[subject(&["local_member_id"])];
 
@@ -10575,6 +11502,9 @@ pub(crate) fn console_method_member_fields(method: &str) -> Option<&'static [Con
         "meta/fork_member" | "meta/fork_helper" => FORK_MEMBERS,
         // A role-targeted run's bound members.
         "meta/run_flow" => ROLE_TARGET_MEMBERS,
+        // The members a mob status read names; with none named it lists
+        // the members its caller may view, row by row.
+        "meta/mob_status" => STATUS_MEMBERS,
         // The local member a cross-mob edge wires.
         "meta/cross_mob/wire_local" | "meta/cross_mob/unwire_local" => LOCAL_MEMBER,
         // A subscription names the member its deliveries go to.
@@ -10600,6 +11530,7 @@ pub(crate) fn console_method_member_fields(method: &str) -> Option<&'static [Con
         // Methods that read or act on one member, named by its identity.
         "meta/get_member"
         | "meta/member_status"
+        | "meta/member_inbox"
         | "meta/member_health"
         | "meta/status_identity"
         | "meta/inspect_identity"
@@ -10608,11 +11539,13 @@ pub(crate) fn console_method_member_fields(method: &str) -> Option<&'static [Con
         | "meta/identity/routing_status"
         | "meta/identity/warm"
         | "meta/send_status"
+        | "meta/input_facts"
         | "meta/registered_spec"
         | "meta/completion_cursor"
         | "meta/wait_for_completion"
         | "meta/retire"
         | "meta/retire_member"
+        | "meta/release_member"
         | "meta/respawn"
         | "meta/respawn_member"
         | "meta/reload_member"
@@ -10628,6 +11561,7 @@ pub(crate) fn console_method_member_fields(method: &str) -> Option<&'static [Con
         | "meta/schedule/pause"
         | "meta/schedule/resume"
         | "meta/schedule/delete"
+        | "meta/agent_memory/purge"
         | "meta/agent_memory/update"
         | "meta/agent_memory/forget"
         | "meta/agent_memory/recall"
@@ -10658,12 +11592,14 @@ pub(crate) fn console_method_member_fields(method: &str) -> Option<&'static [Con
         | crate::rpc::identity_methods::IDENTITY_ADOPT
         | crate::rpc::identity_methods::IDENTITY_GET
         | crate::rpc::identity_methods::IDENTITY_PLAN
-        | crate::rpc::identity_methods::IDENTITY_SETTLE_PREPARATION => NAMED_AGENT,
+        | crate::rpc::identity_methods::IDENTITY_SETTLE_PREPARATION
+        | crate::rpc::identity_methods::IDENTITY_TOOLS_READ => NAMED_AGENT,
         crate::rpc::identity_methods::IDENTITY_LIST
         | crate::rpc::identity_methods::IDENTITY_DIRECTORY
         | crate::rpc::identity_methods::IDENTITY_OPERATION
         | crate::rpc::identity_methods::IDENTITY_WITHDRAW
-        | crate::rpc::identity_methods::IDENTITY_CHANGES_HOLD => NO_MEMBER,
+        | crate::rpc::identity_methods::IDENTITY_CHANGES_HOLD
+        | crate::rpc::identity_methods::IDENTITY_LAUNCH_PREVIEW => NO_MEMBER,
         // The voice and live channel methods name the member they speak
         // for.
         method
@@ -10700,6 +11636,7 @@ pub(crate) fn console_method_member_fields(method: &str) -> Option<&'static [Con
         | "meta/routing/routes/list"
         | "meta/gating/pending"
         | "meta/gating/questions"
+        | "meta/gating/alerts"
         | "meta/gating/audit"
         | "meta/gating/decide"
         | "meta/storage/doctor"
@@ -10719,7 +11656,9 @@ pub(crate) fn console_method_member_fields(method: &str) -> Option<&'static [Con
         | "meta/memory/panel/overview"
         | "meta/memory/panel/proposals"
         | "meta/memory/panel/injections"
-        | "meta/memory/panel/harvests" => NO_MEMBER,
+        | "meta/memory/panel/harvests"
+        // A removal from a shared scope names a scope, never a member.
+        | "meta/agent_memory/forget_in_scope" => NO_MEMBER,
         method if method.starts_with("meta/access/") => NO_MEMBER,
         method if method.starts_with("meta/mob_announcements/") => NO_MEMBER,
         method if method.starts_with("meta/workgraph/") => NO_MEMBER,
@@ -10833,6 +11772,160 @@ pub(crate) fn console_method_members(method: &str, params: &Value) -> Vec<String
     members.into_iter().map(str::to_string).collect()
 }
 
+/// The name a probe of the method list writes where a request names an
+/// agent. No rule is asked about it: a probe only tells which of a method's
+/// access requirements are judged on an agent the request names.
+const CAPABILITY_PROBE_NAME: &str = "\u{0}cap-probe";
+
+/// `request` with `name` written where a member field at `path` names a
+/// member, the objects on the way made as needed; `*` is one entry of a
+/// list.
+fn write_member_field(request: &mut Value, path: &[&str], name: &str) {
+    let Some((head, rest)) = path.split_first() else {
+        *request = Value::String(name.to_string());
+        return;
+    };
+    if *head == "*" {
+        if !request.is_array() {
+            *request = Value::Array(vec![Value::Null]);
+        }
+        if let Some(entry) = request.get_mut(0) {
+            write_member_field(entry, rest, name);
+        }
+    } else {
+        if !request.is_object() {
+            *request = Value::Object(serde_json::Map::new());
+        }
+        if let Some(members) = request.as_object_mut() {
+            write_member_field(members.entry(*head).or_insert(Value::Null), rest, name);
+        }
+    }
+}
+
+/// The requests of `method` that name an agent: the probe name in every
+/// field of the method's entry in the member field table
+/// ([`console_method_member_fields`]), so the agent is named wherever the
+/// method reads one. A plan is judged as the change it plans, so it is one
+/// request for each change the family's table holds
+/// ([`crate::rpc::identity_methods::PlannedChange`]).
+fn console_requests_naming_an_agent(method: &str) -> Vec<Value> {
+    use crate::rpc::identity_methods::{IDENTITY_PLAN, PLAN_CHANGE_MEMBER, PlannedChange};
+    let naming_an_agent = |mut request: Value| {
+        for field in console_method_member_fields_or_subject(method) {
+            write_member_field(&mut request, field.path, CAPABILITY_PROBE_NAME);
+        }
+        request
+    };
+    if method == IDENTITY_PLAN {
+        PlannedChange::ALL
+            .into_iter()
+            .map(|change| naming_an_agent(json!({ PLAN_CHANGE_MEMBER: change.token() })))
+            .collect()
+    } else {
+        vec![naming_an_agent(json!({}))]
+    }
+}
+
+/// Whether `method` makes the member its request names: the first field of
+/// its entry in the member field table is one the method records under
+/// ([`ConsoleMemberFieldKind::Recorded`]), and the door asks `agent.spawn`
+/// on the member a request names there. That member does not exist when
+/// the door judges the request, so the rules judge it by its name alone.
+fn console_method_makes_the_member_it_names(method: &str) -> bool {
+    console_method_member_fields(method)
+        .and_then(|fields| fields.first())
+        .is_some_and(|field| field.kind == ConsoleMemberFieldKind::Recorded)
+        && console_requests_naming_an_agent(method)
+            .iter()
+            .any(|request| {
+                console_rpc_access_requirements(method, request).is_some_and(|requirements| {
+                    requirements.iter().any(|(action, target)| {
+                        *action == ACTION_AGENT_SPAWN
+                            && matches!(target, ConsoleRequirementTarget::Agent(_))
+                    })
+                })
+            })
+}
+
+/// Whether `method`, which makes the member it names, also answers a
+/// member that already holds the name. `meta/ensure_member` does: it
+/// answers that member and makes nothing, and the door judges such a
+/// request on that member's record, so a rule for the member's role or for
+/// a label it carries passes it. The list therefore asks it what it asks a
+/// method that acts on an agent that exists.
+fn console_method_also_answers_a_member_that_exists(method: &str) -> bool {
+    method == "meta/ensure_member"
+}
+
+/// Whether `meta/capabilities` lists `method` to the caller of `view`, whose
+/// rules are enforced. Two questions, and the method is listed when either
+/// passes; a method with no access requirements is always listed.
+///
+/// The first is the one the list has always asked, with a request that
+/// names an agent under `identity`: a requirement judged on that agent
+/// keeps the method, whoever the caller is (its calls are judged per agent),
+/// and a requirement judged on no agent needs the action by a rule with no
+/// selector ([`AccessView::allows`]).
+///
+/// A method that reads its agent from another field has no requirement on
+/// an agent under that request, so the first question alone asked a rule
+/// with no selector of a caller whose rule names agents, roles, labels or
+/// mobs, and dropped a method the door serves that caller. The second
+/// question names the agent wherever the method reads one
+/// ([`console_requests_naming_an_agent`]): a requirement judged on no agent
+/// still needs [`AccessView::allows`], and one judged on the agent needs the
+/// action on some agent ([`AccessView::may_perform_on_some_agent`]).
+///
+/// A requirement judged on some agent of the request's mob
+/// ([`ConsoleRequirementTarget::SomeAgentOfTheMob`]) is met, in either
+/// question, by a rule with no selector or by the action on some agent. The
+/// Console has one list for all its mobs, so the list asks the action on
+/// some agent of any mob, where a call asks it of the mob the request is
+/// for.
+///
+/// A method that makes the member it names
+/// ([`console_method_makes_the_member_it_names`]) is asked the second
+/// question alone, and its spawn is asked of the names a member could be
+/// made under ([`AccessView::may_spawn_under_some_name`]): the first
+/// question reads no deny with a selector, so it kept the method for a
+/// caller a deny keeps from every name, and the action on some agent is
+/// given by a role or a label, which no new member has. The one such
+/// method that also answers a member that exists
+/// ([`console_method_also_answers_a_member_that_exists`]) is asked the two
+/// questions like any other: a rule for a role or a label passes its call
+/// for such a member.
+fn console_method_listed_to(view: &AccessView, method: &str) -> bool {
+    let met = |request: &Value, on_an_agent: &dyn Fn(&str) -> bool| {
+        console_rpc_access_requirements(method, request).is_none_or(|requirements| {
+            requirements.iter().all(|(action, target)| match target {
+                ConsoleRequirementTarget::Agent(_) => on_an_agent(action),
+                ConsoleRequirementTarget::NoAgent => view.allows(action),
+                ConsoleRequirementTarget::SomeAgentOfTheMob => {
+                    view.allows(action) || view.may_perform_on_some_agent(action)
+                }
+            })
+        })
+    };
+    let named = console_requests_naming_an_agent(method);
+    if console_method_makes_the_member_it_names(method)
+        && !console_method_also_answers_a_member_that_exists(method)
+    {
+        return named.iter().any(|request| {
+            met(request, &|action| {
+                if action == ACTION_AGENT_SPAWN {
+                    view.may_spawn_under_some_name()
+                } else {
+                    view.may_perform_on_some_agent(action)
+                }
+            })
+        });
+    }
+    met(&json!({ "identity": CAPABILITY_PROBE_NAME }), &|_| true)
+        || named
+            .iter()
+            .any(|request| met(request, &|action| view.may_perform_on_some_agent(action)))
+}
+
 /// A name no member holds, spelled as `spelling` is: the identity part
 /// gains `-{nonce}`, so a runtime alias stays a runtime alias of the same
 /// generation and an encoded roster id stays encoded.
@@ -10850,7 +11943,7 @@ fn absent_member_spelling(spelling: &str, nonce: &str) -> String {
 
 /// The names [`console_rpc_resolve_members`] swapped in a request for the
 /// members hidden from its caller, and the refusal it owes for one of them.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct ConsoleAbsentNames {
     nonce: Option<String>,
     /// The caller's spelling of the first name a hidden member holds in a
@@ -10886,13 +11979,16 @@ impl ConsoleAbsentNames {
     /// answers a name no member holds in
     /// ([`hidden_recorded_member_refusal`]), with the name as the caller
     /// spelled it. It is given once the access rules allowed the request,
-    /// which judged the swapped name as they judge a name no member holds:
-    /// right after the request's access check and before any handler, so
-    /// that no handler receives a request with such a name swapped. A
-    /// topology apply is the one exception: that check asks nothing of it
-    /// and its handler asks the rules itself, so the refusal is handed to
-    /// the handler, which gives it once the rules allowed the request and
-    /// applies nothing ([`crate::rpc::topology_methods::handle_apply`]).
+    /// which judged the name as the caller spelled it, as they judge a name
+    /// no member holds ([`Self::allows_agent`]): right after the request's
+    /// access check and before any handler, so that no handler receives a
+    /// request with such a name swapped. A
+    /// topology apply is the one exception: that check asks nothing of it,
+    /// its handler asks the rules itself, and the request is applied with
+    /// the swapped end, which the topology answers as it answers any end no
+    /// member holds, at its own step and after its own refusals: the
+    /// console gives it no refusal of its own
+    /// ([`crate::rpc::topology_methods::handle_apply_as_spelled`]).
     pub(crate) fn recorded_refusal(&self, method: &str) -> Option<JsonRpcError> {
         self.refused
             .as_deref()
@@ -10907,6 +12003,57 @@ impl ConsoleAbsentNames {
         }
     }
 
+    /// The caller's spelling of `subject` where the request's member
+    /// resolution swapped it for a name no member holds: because a member
+    /// hidden from the caller holds it, or, in a read of an identity's
+    /// memory scope, in a read or a change of a member's console
+    /// schedules and in a read of one member or one identity by its name,
+    /// because the console does not know the name and withholds
+    /// it from the caller ([`AccessView::withholds_unknown_member`]). None
+    /// for any other name, the one swapped for two values that reached no
+    /// member included. The access rules judge such a name as the caller
+    /// spelled it ([`Self::allows_agent`]), so a name the console does not
+    /// know is judged by the rules as a name no member holds is, and each
+    /// of those methods then gives it its own answer for such a name.
+    fn spelled_by_the_caller(&self, subject: &str) -> Option<String> {
+        let suffix = format!("-{}", self.nonce.as_deref()?);
+        subject
+            .contains(&suffix)
+            .then(|| subject.replace(&suffix, ""))
+    }
+
+    /// Whether the access rules of `view` allow `action` on `subject`, a
+    /// member a request names after its member resolution. A name the
+    /// resolution swapped is judged as the caller spelled it, as a name no
+    /// entry describes ([`AccessView::decide_name_no_entry_describes`]): a
+    /// rule that names exactly that name decides the request as it decides
+    /// it where no member holds the name, and nothing of the hidden
+    /// member's entry is read. Any other name is judged by its entry
+    /// ([`AccessView::allows_agent`]). Every place that asks the rules
+    /// about a member of a resolved request asks here.
+    pub(crate) fn allows_agent(&self, view: &AccessView, action: &str, subject: &str) -> bool {
+        match self.spelled_by_the_caller(subject) {
+            Some(spelled) => view
+                .decide_name_no_entry_describes(action, &spelled)
+                .is_allow(),
+            None => view.allows_agent(action, subject),
+        }
+    }
+
+    /// Whether the access rules of `view` allow `action` on `subject`, a
+    /// name that need not be an agent of this console
+    /// ([`AccessView::allows_name`]: a topology endpoint), in a request
+    /// after its member resolution. A name the resolution swapped is judged
+    /// as the caller spelled it, as a name no entry describes
+    /// ([`AccessView::allows_name_no_entry_describes`]); any other name is
+    /// judged by [`AccessView::allows_name`].
+    pub(crate) fn allows_name(&self, view: &AccessView, action: &str, subject: &str) -> bool {
+        match self.spelled_by_the_caller(subject) {
+            Some(spelled) => view.allows_name_no_entry_describes(action, &spelled),
+            None => view.allows_name(action, subject),
+        }
+    }
+
     /// `response` with every swapped name restored to the caller's
     /// spelling, in every form the method spelled it: the answer names the
     /// member exactly as it names one that does not exist.
@@ -10916,6 +12063,17 @@ impl ConsoleAbsentNames {
             .flatten()
             .fold(response, |response, nonce| {
                 restore_absent_names(response, &format!("-{nonce}"))
+            })
+    }
+
+    /// `text` with every swapped name restored to the caller's spelling
+    /// ([`Self::restore`]).
+    fn spelled_back(&self, text: &str) -> String {
+        [self.nonce.as_deref(), self.unreached.as_deref()]
+            .into_iter()
+            .flatten()
+            .fold(text.to_string(), |text, nonce| {
+                text.replace(&format!("-{nonce}"), "")
             })
     }
 
@@ -10974,6 +12132,71 @@ pub(crate) fn scrub_hidden_peer_lists(view: &AccessView, value: &mut Value) {
         }
         _ => {}
     }
+}
+
+/// A member release's answer for its caller: `reporting_members` holds only
+/// the members the caller is answered for, by the door's own rule for a
+/// member a request names ([`caller_is_answered_for`]): the view holds a
+/// record of the member, does not hide it, and the caller may view it. A
+/// member the view holds no record of is not listed: a name alone grants
+/// nothing.
+/// `view` is the view of the request's own mob `served`. Each entry names a
+/// member by its mob and its name there. A member of `served` is judged by
+/// its name in `view`; a member of another mob by the one string of its mob
+/// and its name (`<mob id>/<name>`), in the view of that mob, as a request
+/// that names it is judged. An entry the door cannot spell is left out.
+/// Without a view (access control is not enforced) the list is the
+/// release's own.
+///
+/// `session_id`, the session of the released member, stays in the answer
+/// under the same rule, judged for the released member itself (the answer's
+/// `mob_id` and `agent_identity`): the release is under the retire right,
+/// which a caller can hold for a member it may not view, and the member's
+/// session is told only to a caller who may view the member.
+fn without_hidden_reporting_members(
+    view: Option<&AccessView>,
+    served: &meerkat_mob::MobId,
+    mut result: Value,
+) -> Value {
+    let Some(view) = view else {
+        return result;
+    };
+    let answered_for = |mob_id: &str, name: &str| {
+        if mob_id == served.as_str() {
+            return view.knows_own_agent(name)
+                && !view.hides_agent(name)
+                && view.can_view_agent(name);
+        }
+        let Some(spelled) = crate::console_member_ref::nested_member_identity(mob_id, name) else {
+            return false;
+        };
+        let of_its_mob = view.in_nested_mob(&meerkat_mob::MobId::from(mob_id));
+        of_its_mob.knows_own_agent(&spelled)
+            && !of_its_mob.hides_agent(&spelled)
+            && of_its_mob.can_view_agent(&spelled)
+    };
+    if let Some(Value::Array(entries)) = result.get_mut("reporting_members") {
+        entries.retain(|entry| {
+            let (Some(mob_id), Some(name)) = (
+                entry.get("mob_id").and_then(Value::as_str),
+                entry.get("agent_identity").and_then(Value::as_str),
+            ) else {
+                return false;
+            };
+            answered_for(mob_id, name)
+        });
+    }
+    let released_is_viewed = match (
+        result.get("mob_id").and_then(Value::as_str),
+        result.get("agent_identity").and_then(Value::as_str),
+    ) {
+        (Some(mob_id), Some(name)) => answered_for(mob_id, name),
+        _ => false,
+    };
+    if !released_is_viewed && let Some(answer) = result.as_object_mut() {
+        answer.remove("session_id");
+    }
+    result
 }
 
 fn restore_absent_names(value: Value, suffix: &str) -> Value {
@@ -11223,8 +12446,8 @@ fn member_mob_id_required(one_string: &str) -> JsonRpcError {
 /// ([`CONSOLE_METHODS_TAKING_MEMBER_MOB_ID`] without the roster reads),
 /// which name it in `identity`; `meta/console/recover_send`, which
 /// recovers a send to the member `identity` names; and
-/// `meta/retire_member`, which names it in `member_id`. The last two do
-/// not take the field. A string of the form
+/// `meta/retire_member` and `meta/release_member`, which name it in
+/// `member_id`. The last three do not take the field. A string of the form
 /// `<mob>/<name>` has two readings under one door: the member of the
 /// request's mob whose name is the whole string, and the member `<name>`
 /// of the mob `<mob>` nested under it. Each is read in its own mob
@@ -11249,7 +12472,7 @@ async fn member_named_by_one_string(
     let method = request.method.as_str();
     let takes_the_field = CONSOLE_METHODS_TAKING_MEMBER_MOB_ID.contains(&method);
     let field = match method {
-        "meta/retire_member" => "member_id",
+        "meta/retire_member" | "meta/release_member" => "member_id",
         "meta/console/recover_send" => "identity",
         _ if takes_the_field && !CONSOLE_ROSTER_READS.contains(&method) => "identity",
         _ => return Ok(MemberMobReading::AsNamed),
@@ -11307,16 +12530,51 @@ fn hidden_recorded_member_refusal(method: &str, spelling: &str) -> JsonRpcError 
     }
 }
 
+/// Whether `method` reads the member or the identity its request names by
+/// name: a read of one member's status, row, health, send status,
+/// completion cursor, next completion, inbox, tool declaration or peer
+/// info; a read of one identity's status, inspection, registered
+/// specification, resolved tools, routing status, tool grants or their
+/// audit; the console's own inspection of an identity; and a mob status read
+/// (which names members or lists them; a listed row is decided by the row
+/// itself). Such a read names a member under the console's rule for a
+/// member its records do not hold
+/// ([`AccessView::withholds_unknown_member`]).
+fn reads_named_member(method: &str) -> bool {
+    matches!(
+        method,
+        "meta/member_status"
+            | "meta/mob_status"
+            | "meta/get_member"
+            | "meta/member_health"
+            | "meta/member_inbox"
+            | "meta/send_status"
+            | "meta/completion_cursor"
+            | "meta/wait_for_completion"
+            | "meta/status_identity"
+            | "meta/inspect_identity"
+            | "meta/registered_spec"
+            | "meta/identity/resolved_tools"
+            | "meta/identity/routing_status"
+            | "meta/console/inspect_identity"
+            | "meta/cross_mob/peer_info"
+            | crate::rpc::tool_grant_methods::TOOL_GRANTS_LIST
+            | crate::rpc::tool_grant_methods::TOOL_GRANTS_AUDIT
+            | crate::rpc::mob_methods::MEMBER_TOOL_DECLARATION
+    )
+}
+
 /// Resolve every member a console request names through `view`, the
 /// caller's audience, in one place, before any rule or handler reads it
 /// (the table of the member fields of each method is
 /// [`console_method_member_fields`]; a method it does not list is read for
 /// the four subject spellings). A member hidden from the caller
 /// ([`AccessView::hides_agent`], which judges every spelling of a member as
-/// the member it names), and, for a read of an identity's memory scope and
+/// the member it names), and, for a read or purge of an identity's memory scope,
 /// for a read or a change of a member's console schedules
-/// ([`schedules::acts_on_member_schedules`]), a member the console withholds
-/// from the caller because it does not know it
+/// ([`schedules::acts_on_member_schedules`]) and for a read of one member
+/// or one identity by its name ([`reads_named_member`]), a member the console
+/// withholds from the caller because it does not know it
 /// ([`AccessView::withholds_unknown_member`]), is answered as a member that
 /// does not exist: in a field naming a member the method reads or acts on,
 /// it is swapped for a name no member holds, so the method takes its own
@@ -11340,8 +12598,8 @@ pub(crate) fn console_rpc_resolve_members(
 /// the store's bare identities when `withhold_unknown_scopes` is false (a
 /// shared console): those reads leave a member the console does not know to
 /// the panel, which judges each identity under the name the console gives
-/// it. The schedule methods name a member as the console names it on every
-/// console.
+/// it. The schedule methods and the reads of one member or one identity by
+/// its name name a member as the console names it on every console.
 fn console_rpc_resolve_members_with(
     view: Option<&AccessView>,
     method: &str,
@@ -11356,7 +12614,10 @@ fn console_rpc_resolve_members_with(
             method,
             "meta/agent_memory/recall" | "meta/agent_memory/manifest" | "meta/memory/panel/records"
         );
-    let withholds_unknown = reads_memory_scope || schedules::acts_on_member_schedules(method);
+    let withholds_unknown = reads_memory_scope
+        || schedules::acts_on_member_schedules(method)
+        || reads_named_member(method)
+        || memory_purge::names_an_identity_scope(method);
     let mut nonce: Option<String> = None;
     let mut refused: Option<String> = None;
     let fields = console_method_member_fields_or_subject(method);
@@ -11373,8 +12634,8 @@ fn console_rpc_resolve_members_with(
             }
             // A name in a field the method creates or records under is
             // noted for the refusal the request is owed after its access
-            // check; it is swapped like any other, so that check judges a
-            // name no member holds.
+            // check; it is swapped like any other, and that check judges it
+            // as the caller spelled it, as a name no entry describes.
             if field.kind == ConsoleMemberFieldKind::Recorded && refused.is_none() {
                 refused = Some(spelling.to_string());
             }
@@ -11388,8 +12649,9 @@ fn console_rpc_resolve_members_with(
     // ([`console_rpc_member_targets`]), one its method's entry does not
     // list included. For a method that names a member in any field, a
     // hidden member named under such a spelling is swapped too, under the
-    // same suffix, so the rules judge a name no member holds there as
-    // well. A value that is no string stays as it is.
+    // same suffix, so the rules judge it as the caller spelled it, as a
+    // name no entry describes, there as well. A value that is no string
+    // stays as it is.
     if !fields.is_empty() {
         for spelling in SUBJECT_MEMBER {
             let [key] = spelling.path else { continue };
@@ -11589,21 +12851,37 @@ fn console_announcement_member_refusal(method: &str, params: &Value) -> Option<J
 /// re-read.
 pub(crate) fn live_access_violation(
     view: Option<&AccessView>,
+    absent: &ConsoleAbsentNames,
     method: &str,
     params: &Value,
 ) -> Option<JsonRpcError> {
     let live = view.map(AccessView::refreshed)?;
-    console_rpc_access_violation(Some(&live), method, params)
+    console_rpc_access_violation_as_spelled(Some(&live), absent, method, params)
+}
+
+/// [`console_rpc_access_violation_as_spelled`] for a request whose member
+/// resolution swapped no name: one that was not resolved, or one that
+/// names no member hidden from its caller.
+pub(crate) fn console_rpc_access_violation(
+    view: Option<&AccessView>,
+    method: &str,
+    params: &Value,
+) -> Option<JsonRpcError> {
+    console_rpc_access_violation_as_spelled(view, &ConsoleAbsentNames::default(), method, params)
 }
 
 /// Returns the denial error when the caller's view forbids the method.
 /// Every mapped requirement must pass; the first failing one is reported.
 ///
 /// A member the caller may not know of ([`AccessView::hides_agent`]: it is
-/// private to another person) never reaches this check under its own name:
-/// the request's member resolution ([`console_rpc_resolve_members`])
-/// swapped it for a name no member holds before, in every field, so the
-/// check judges that name as it judges any name no member holds.
+/// private to another person) reaches the handlers under a name no member
+/// holds: the request's member resolution ([`console_rpc_resolve_members`])
+/// swapped it before, in every field, and `absent` holds what it swapped.
+/// This check judges such a name as the caller spelled it, as a name no
+/// entry describes ([`AccessView::decide_name_no_entry_describes`]): a rule
+/// that names exactly that name decides the request as it decides it where
+/// no member holds the name, and nothing of the hidden member's entry is
+/// read. The refusal names the member as the caller spelled it.
 ///
 /// A read, a plan or a change of one long-term agent that names an agent
 /// the caller may not view is not judged here either
@@ -11611,11 +12889,15 @@ pub(crate) fn live_access_violation(
 /// the family is handed the caller's view and answers such an agent
 /// exactly as a name no agent holds, at the same step of the same checks,
 /// where a denial here would tell the two apart.
-pub(crate) fn console_rpc_access_violation(
+pub(crate) fn console_rpc_access_violation_as_spelled(
     view: Option<&AccessView>,
+    absent: &ConsoleAbsentNames,
     method: &str,
     params: &Value,
 ) -> Option<JsonRpcError> {
+    if let Some(refusal) = tool_overrides_refused(view, method, params) {
+        return Some(refusal);
+    }
     let view = view.filter(|view| view.enforced())?;
     if console_method_member_fields_or_subject(method)
         .iter()
@@ -11623,10 +12905,14 @@ pub(crate) fn console_rpc_access_violation(
     {
         return Some(malformed_params_error());
     }
+    // Whether the rules allow `action` on `subject`: a name the member
+    // resolution swapped is judged under the caller's spelling, as a name
+    // no entry describes.
+    let allows = |action: &str, subject: &str| absent.allows_agent(view, action, subject);
     if crate::rpc::identity_methods::answers_an_unviewed_agent_itself(method)
         && console_method_members(method, params)
             .first()
-            .is_some_and(|agent| !view.can_view_agent(agent))
+            .is_some_and(|agent| !allows(crate::access::ACTION_AGENT_VIEW, agent))
     {
         return None;
     }
@@ -11636,11 +12922,23 @@ pub(crate) fn console_rpc_access_violation(
     // requirement picked: a handler may act on another target field.
     for (action, target) in requirements {
         let (allowed, target) = match target {
-            Some(target) => std::iter::once(target)
+            ConsoleRequirementTarget::Agent(target) => std::iter::once(target)
                 .chain(subjects.iter().map(|(_, subject)| subject.clone()))
-                .find(|subject| !view.allows_agent(action, subject))
-                .map_or((true, None), |denied| (false, Some(denied))),
-            None => (view.allows(action), None),
+                .find(|subject| !allows(action, subject))
+                .map_or((true, None), |denied| {
+                    let spelled = absent.spelled_by_the_caller(&denied);
+                    (false, Some(spelled.unwrap_or(denied)))
+                }),
+            ConsoleRequirementTarget::NoAgent => (view.allows(action), None),
+            // The request names no agent and its handler answers what is
+            // its caller's of the mob the request is for (`view` is the
+            // caller's view of that mob): the action by a rule with no
+            // selector, as before, or on some agent of that mob as far as
+            // the rules tell. The refusal names no agent, as before.
+            ConsoleRequirementTarget::SomeAgentOfTheMob => (
+                view.allows(action) || view.may_perform_on_some_agent_of_its_mob(action),
+                None,
+            ),
         };
         if !allowed {
             return Some(JsonRpcError {
@@ -12134,6 +13432,28 @@ fn memory_panel_identity_allowed(caller: MemoryPanelCaller<'_>, identity: &str) 
         .all(|action| view.allows_agent(action, &identity))
 }
 
+/// [`memory_panel_identity_allowed`] for an identity the caller may not
+/// know of, and for one the console withholds from the caller because it
+/// does not know it: the access rules judge its name, as the console names
+/// it, as a name no entry describes
+/// ([`AccessView::decide_name_no_entry_describes`]). The listing of such an
+/// identity is then refused by the rules where, and only where, the listing
+/// of a name no member holds is.
+fn memory_panel_unheld_identity_allowed(caller: MemoryPanelCaller<'_>, identity: &str) -> bool {
+    let Some(view) = caller.enforced() else {
+        return true;
+    };
+    let identity = namespace_console_identity(identity, caller.namespace);
+    [ACTION_AGENT_MEMORY_READ, ACTION_AGENT_VIEW]
+        .iter()
+        .all(|action| {
+            !view.has_deny_undecidable_by_identity(action, &identity)
+                && view
+                    .decide_name_no_entry_describes(action, &identity)
+                    .is_allow()
+        })
+}
+
 /// Keep the rows whose record the caller may read
 /// ([`memory_panel_record_visible`]), for panel rows that name a record
 /// instead of carrying it (injection-ledger rows, audit verdicts). The
@@ -12355,6 +13675,11 @@ fn memory_panel_record_json(
 ) -> Value {
     let mut value = serde_json::to_value(record).unwrap_or(Value::Null);
     if let Some(object) = value.as_object_mut() {
+        // A record whose content was purged says so: its empty text is a
+        // purge's doing, not a missing body.
+        if crate::memory::sqlite_store::purge::is_purged(record) {
+            object.insert("purged".to_string(), json!(true));
+        }
         if include_body {
             object.insert(
                 "content_hash".to_string(),
@@ -12642,6 +13967,7 @@ async fn handle_memory_panel_records(
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod memory_panel_records_paging_tests {
     use super::*;
     use crate::StagedMemoryStore as _;
@@ -13263,15 +14589,19 @@ async fn handle_memory_panel_quarantine(
 fn memory_quarantine_decide_requirements(
     params: &Value,
     identity: Option<String>,
-) -> Vec<(&'static str, Option<String>)> {
+) -> Vec<ConsoleRequirement> {
     let effect: &[&'static str] =
         match normalized_console_rpc_string_param(params, "verdict").as_deref() {
             Some("release") => &[ACTION_AGENT_MEMORY_WRITE],
             Some("tombstone") => &[ACTION_AGENT_MEMORY_DELETE],
             _ => &[ACTION_AGENT_MEMORY_WRITE, ACTION_AGENT_MEMORY_DELETE],
         };
+    let identity = ConsoleRequirementTarget::from(identity);
     let mut requirements = vec![
-        (ACTION_MEMORY_QUARANTINE_REVIEW, None),
+        (
+            ACTION_MEMORY_QUARANTINE_REVIEW,
+            ConsoleRequirementTarget::NoAgent,
+        ),
         (ACTION_AGENT_VIEW, identity.clone()),
         (ACTION_AGENT_MEMORY_READ, identity.clone()),
     ];
@@ -13633,12 +14963,20 @@ async fn handle_memory_panel_dream_runs(
 /// action ("memories you might want to correct"). A verdict judges one
 /// record and its rationale describes it, so it is kept only when the caller
 /// may read that record ([`memory_panel_retain_readable_records`]).
+///
+/// Beside the open ones (`verdicts`) the answer lists the kept ones
+/// (`kept`): the verdicts a keep settled on records that are still active,
+/// the newest keep first, each with who kept it, when and for what reason,
+/// under the same per-record rule. A verdict that a rewrite or a forget of
+/// its record settled is in neither list.
 async fn handle_memory_panel_audit_verdicts(
     store: Option<&dyn crate::memory::capabilities::MemoryPanelStore>,
     caller: MemoryPanelCaller<'_>,
     params: &Value,
     response_id: Value,
 ) -> Value {
+    use crate::memory::verdicts::{ReadResolution, VerdictResolution};
+
     let Some(store) = store else {
         return memory_panel_unavailable(response_id);
     };
@@ -13649,6 +14987,7 @@ async fn handle_memory_panel_audit_verdicts(
         Err(err) => return memory_panel_store_error(response_id, err),
     };
     let mut verdicts = Vec::new();
+    let mut kept = Vec::new();
     for realm in &realms {
         let mut rows = match store.open_dream_audit_verdicts(realm, limit).await {
             Ok(rows) => rows,
@@ -13662,9 +15001,37 @@ async fn handle_memory_panel_audit_verdicts(
             return memory_panel_store_error(response_id, err);
         }
         verdicts.extend(rows.into_iter().map(|row| (realm.clone(), row)));
+
+        let mut rows = match store.kept_dream_audit_verdicts(realm, limit).await {
+            Ok(rows) => rows,
+            Err(err) => return memory_panel_store_error(response_id, err),
+        };
+        let readable =
+            memory_panel_retain_readable_records(store, caller, realm, &mut rows, |row| {
+                row.record_id.as_str()
+            });
+        if let Err(err) = readable.await {
+            return memory_panel_store_error(response_id, err);
+        }
+        // A row is listed as kept only when its stored resolution reads as
+        // a keep and it carries the keep's time: whatever else a store
+        // answers is left out, never shown as a keep.
+        kept.extend(rows.into_iter().filter_map(|row| {
+            let Some(ReadResolution::Typed(VerdictResolution::Kept {
+                reason,
+                resolved_by,
+            })) = ReadResolution::of_verdict(&row)
+            else {
+                return None;
+            };
+            let kept_at_ms = row.resolved_at_ms?;
+            Some((realm.clone(), row, kept_at_ms, resolved_by, reason))
+        }));
     }
     verdicts.sort_by_key(|(_, row)| std::cmp::Reverse(row.created_at_ms));
     verdicts.truncate(limit);
+    kept.sort_by_key(|(_, _, kept_at_ms, _, _)| std::cmp::Reverse(*kept_at_ms));
+    kept.truncate(limit);
     let rows: Vec<Value> = verdicts
         .iter()
         .map(|(realm, row)| {
@@ -13678,9 +15045,25 @@ async fn handle_memory_panel_audit_verdicts(
             })
         })
         .collect();
+    let kept: Vec<Value> = kept
+        .iter()
+        .map(|(realm, row, kept_at_ms, kept_by, reason)| {
+            json!({
+                "realm": realm,
+                "run_id": row.run_id,
+                "record_id": row.record_id,
+                "verdict": row.verdict,
+                "rationale": row.rationale,
+                "created_at_ms": row.created_at_ms,
+                "kept_at_ms": kept_at_ms,
+                "kept_by": kept_by,
+                "reason": reason,
+            })
+        })
+        .collect();
     response_value(
         response_id,
-        Some(json!({ "verdicts": rows, "realms": realms })),
+        Some(json!({ "verdicts": rows, "kept": kept, "realms": realms })),
         None,
     )
 }
@@ -14432,6 +15815,20 @@ async fn console_rpc_multipart_with_resolver(
                     );
                 }
             };
+            // The JSON part is the request. The listener's walk does not
+            // read a multipart body, so the part is walked here, as soon as
+            // it is read and before it is parsed: a request that uses a key
+            // the JSON layer reserves for itself, or nests deeper than a
+            // value is kept, is refused under its own id.
+            if let Some(refused) = payload
+                .as_deref()
+                .and_then(meerkat::surface::RefusedJsonRpcLine::of)
+            {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json::<Value>(crate::reserved_json_keys::json_rpc_refusal(&refused)),
+                );
+            }
             continue;
         }
 
@@ -14751,8 +16148,9 @@ async fn console_rpc_multipart_answer(
                     invalid_params(response_id, "identity required"),
                 );
             };
-            if let Some(violation) = console_rpc_access_violation(
+            if let Some(violation) = console_rpc_access_violation_as_spelled(
                 Some(audience),
+                &absent,
                 "meta/console/send",
                 &parsed_request.params,
             ) {
@@ -14909,6 +16307,11 @@ async fn console_rpc_multipart_answer(
             },
         )
         .await;
+        // A send's `notice` parameter, read once at the door.
+        let send_notice = ConsoleSendNotice::of_method_params(
+            parsed_request.method.as_str(),
+            &parsed_request.params,
+        );
         Box::pin(handle_console_runtime_rpc_with_visibility(
             &request_mob.runtime,
             state.module_runtime.clone(),
@@ -14931,7 +16334,9 @@ async fn console_rpc_multipart_answer(
             request_mob.workgraph.as_ref(),
             request_mob.topology.as_ref(),
             state.mob_announcements.get(),
-            &ConsoleSendGovernance::for_request(state, auth_context).serving(&request_mob),
+            &ConsoleSendGovernance::for_request(state, auth_context)
+                .serving(&request_mob)
+                .noticing(send_notice),
             &console_topology_apply_scope(auth_context),
         ))
         .await
@@ -15874,11 +17279,27 @@ async fn member_entry_to_console_json(
     value
 }
 
+tokio::task_local! {
+    /// The names the request being answered swapped
+    /// ([`console_rpc_resolve_members`]), while its handler runs: a line the
+    /// handler writes spells them as the caller did
+    /// ([`ConsoleAbsentNames::spelled_back`]).
+    static NAMES_SWAPPED_IN_THE_REQUEST: ConsoleAbsentNames;
+}
+
+/// An internal-error answer (-32000) carrying `message`, and its warning
+/// line. The line spells every name the request swapped as the caller
+/// spelled it, as the answer does once it is restored
+/// ([`ConsoleAbsentNames::restore`]): it is the line a request naming no
+/// member writes.
 fn internal_error(id: Value, message: impl Into<String>) -> Value {
     let message = message.into();
+    let logged = NAMES_SWAPPED_IN_THE_REQUEST
+        .try_with(|absent| absent.spelled_back(&message))
+        .unwrap_or_else(|_| message.clone());
     tracing::warn!(
         target: "meta::console",
-        error = %message,
+        error = %logged,
         "console JSON-RPC internal error"
     );
     // The real failure reason goes on the wire. It used to be logged here
@@ -16153,14 +17574,22 @@ pub(crate) fn member_access_denied(action: &str, resource: Option<String>) -> Js
 /// member. Judged here rather than in the requirements map, which would
 /// also judge read access to the new helper's id. A source the caller may
 /// not know of ([`AccessView::hides_agent`]) is answered as an unknown
-/// member, enforced or not.
-fn fork_source_access_violation(view: Option<&AccessView>, source: &str) -> Option<JsonRpcError> {
+/// member, enforced or not. The request's member resolution swapped such a
+/// source before (`absent` holds what it swapped), and the rules judge it
+/// as the caller spelled it ([`ConsoleAbsentNames::allows_agent`]): a
+/// source they allow goes on to the fork, which answers it as a source no
+/// member holds.
+fn fork_source_access_violation(
+    view: Option<&AccessView>,
+    absent: &ConsoleAbsentNames,
+    source: &str,
+) -> Option<JsonRpcError> {
     let view = view?;
     if view.hides_agent(source) {
         return Some(unknown_identity_rpc_error(source));
     }
     let view = Some(view).filter(|view| view.enforced())?;
-    (!view.allows_agent(ACTION_AGENT_VIEW, source))
+    (!absent.allows_agent(view, ACTION_AGENT_VIEW, source))
         .then(|| member_access_denied(ACTION_AGENT_VIEW, Some(source.to_string())))
 }
 
@@ -16171,7 +17600,9 @@ fn fork_source_access_violation(view: Option<&AccessView>, source: &str) -> Opti
 /// drive its tools through a side chat. Judged here rather than in the
 /// requirements map, which judges `agent.spawn` on the side chat's own name.
 /// A source the caller may not know of ([`AccessView::hides_agent`]) is
-/// answered as an unknown member, enforced or not.
+/// answered as an unknown member, enforced or not, and one the request's
+/// member resolution swapped is judged as the caller spelled it, as
+/// [`fork_source_access_violation`] judges it.
 ///
 /// A side chat's lineage is its source's and one link more, so a source whose
 /// lineage already fills the access rules' walk (the agent and seven
@@ -16180,6 +17611,7 @@ fn fork_source_access_violation(view: Option<&AccessView>, source: &str) -> Opti
 /// an admin included: no fork makes a side chat past the walk.
 fn side_chat_source_access_violation(
     view: Option<&AccessView>,
+    absent: &ConsoleAbsentNames,
     source: &str,
 ) -> Option<JsonRpcError> {
     let view = view?;
@@ -16189,7 +17621,7 @@ fn side_chat_source_access_violation(
     let view = Some(view).filter(|view| view.enforced())?;
     if let Some(action) = [ACTION_AGENT_VIEW, ACTION_AGENT_SEND]
         .into_iter()
-        .find(|action| !view.allows_agent(action, source))
+        .find(|action| !absent.allows_agent(view, action, source))
     {
         return Some(member_access_denied(action, Some(source.to_string())));
     }
@@ -17862,8 +19294,12 @@ async fn handle_console_aggregator_rpc(
     // after its runtimes' access attributes are recorded; this check would
     // judge the store's bare name, before either.
     if shared_panels::identity_listing(request.method.as_str(), &request.params).is_none()
-        && let Some(error) =
-            console_rpc_access_violation(access_view, request.method.as_str(), &request.params)
+        && let Some(error) = console_rpc_access_violation_as_spelled(
+            access_view,
+            &absent,
+            request.method.as_str(),
+            &request.params,
+        )
     {
         // The refusal names the member as the caller spelled it.
         return absent.restore(response_value(response_id, None, Some(error)));
@@ -17879,7 +19315,7 @@ async fn handle_console_aggregator_rpc(
     {
         return response_value(response_id, None, Some(refusal));
     }
-    let response = Box::pin(async {
+    let response = Box::pin(NAMES_SWAPPED_IN_THE_REQUEST.scope(absent.clone(), async {
     // Each awaiting arm runs as its own boxed future, built in
     // `box_in_own_frame`'s frame. At opt-level 0 LLVM gives every local of
     // every arm its own stack slot, so with the arms inline this poll frame
@@ -17905,6 +19341,7 @@ async fn handle_console_aggregator_rpc(
                 aggregator,
                 request,
                 access_view,
+                &absent,
                 operator.as_deref(),
             ))
             .await
@@ -17959,14 +19396,7 @@ async fn handle_console_aggregator_rpc(
                 }
             }
             if let Some(view) = access_view.filter(|view| view.enforced()) {
-                let probe = json!({"identity": "\u{0}cap-probe"});
-                methods.retain(|method| {
-                    console_rpc_access_requirements(method, &probe).is_none_or(|requirements| {
-                        requirements
-                            .iter()
-                            .all(|(action, target)| target.is_some() || view.allows(action))
-                    })
-                });
+                methods.retain(|method| console_method_listed_to(view, method));
             }
             response_value(
                 response_id,
@@ -18062,10 +19492,28 @@ async fn handle_console_aggregator_rpc(
             if let Some(refusal) = reserved_origin_kind_refusal(&send_request) {
                 return invalid_params(response_id, refusal);
             }
+            let operator_notice = match crate::operator_notice::mark_of_param(
+                request.params.get(crate::operator_notice::NOTICE_PARAM),
+            ) {
+                Ok(mark) => mark,
+                Err(refusal) => return invalid_params(response_id, refusal),
+            };
             let Some(aggregator) = &console_aggregator else {
                 return console_aggregator_unavailable(response_id);
             };
-            match Box::pin(aggregator.send_scoped(send_request, send_scope, sender)).await {
+            let sent = match operator_notice {
+                Some(mark) => {
+                    Box::pin(aggregator.send_operator_notice_scoped(
+                        send_request,
+                        send_scope,
+                        sender,
+                        mark,
+                    ))
+                    .await
+                }
+                None => Box::pin(aggregator.send_scoped(send_request, send_scope, sender)).await,
+            };
+            match sent {
                 Ok(accepted) => response_value(
                     response_id,
                     Some(serde_json::to_value(accepted).unwrap_or(Value::Null)),
@@ -18145,7 +19593,7 @@ async fn handle_console_aggregator_rpc(
             }),
         ),
     }
-    })
+    }))
     .await;
     console_answer_for_audience(access_view, &absent, response)
 }
@@ -18172,6 +19620,9 @@ pub(crate) struct ConsoleApprovalDecider {
     /// The request's access view: its configuration is the one the request
     /// started under, re-read when the decision is handed to its owner.
     access: Option<AccessView>,
+    /// The names the request's member resolution swapped: the re-read
+    /// judges them as the request's own access check did.
+    absent: ConsoleAbsentNames,
 }
 
 impl std::fmt::Debug for ConsoleApprovalDecider {
@@ -18188,6 +19639,7 @@ impl ConsoleApprovalDecider {
         governance: &ConsoleSendGovernance,
         authenticated_principal: Option<&str>,
         access: Option<&AccessView>,
+        absent: &ConsoleAbsentNames,
     ) -> Option<Self> {
         let human = governance.human.clone()?;
         let principal = authenticated_principal
@@ -18197,6 +19649,7 @@ impl ConsoleApprovalDecider {
             human,
             principal: principal.to_string(),
             access: access.cloned(),
+            absent: absent.clone(),
         })
     }
 
@@ -18223,7 +19676,7 @@ impl ConsoleApprovalDecider {
         if !self.still_current() {
             return Err(approver_unauthenticated_error());
         }
-        match live_access_violation(self.access.as_ref(), method, params) {
+        match live_access_violation(self.access.as_ref(), &self.absent, method, params) {
             Some(error) => Err(error),
             None => Ok(()),
         }
@@ -18519,6 +19972,9 @@ async fn handle_console_runtime_rpc_with_visibility(
     // The view the request's member is read in, where that is the view
     // of a mob nested under the request's mob.
     let mut nested_view = None;
+    // The mob the request's member sits in, where the door read it in a
+    // mob nested under the request's mob and the caller is answered for it.
+    let mut nested_member_mob = None;
     let reading = match governance.served_mob.member_mob.as_ref() {
         Some(member_mob) => {
             Box::pin(member_named_by_two_values(
@@ -18562,11 +20018,16 @@ async fn handle_console_runtime_rpc_with_visibility(
             // And it is read in its mob's own entries: the hidden check,
             // the rules and the arms ask the view of that mob.
             nested_view = access_view.map(|view| view.in_nested_mob(&nested_mob));
+            nested_member_mob = Some(nested_mob);
         }
         Ok(MemberMobReading::NoMember(nonce)) => unreached = Some(nonce),
         Ok(MemberMobReading::AsNamed) => {}
         Err(refusal) => return response_value(response_id, None, Some(refusal)),
     }
+    // The view of the request's own mob, which names a member of a mob
+    // nested under it by its mob and its name: the members a release
+    // answers are read in it ([`without_hidden_reporting_members`]).
+    let door_view = access_view;
     let access_view = nested_view.as_ref().or(access_view);
     // Every member the request names is resolved through the caller's
     // audience before any rule or handler reads it: a member hidden from the
@@ -18580,9 +20041,12 @@ async fn handle_console_runtime_rpc_with_visibility(
         Ok(absent) => absent.with_unreached(unreached),
         Err(refusal) => return response_value(response_id, None, Some(refusal)),
     };
-    if let Some(error) =
-        console_rpc_access_violation(access_view, request.method.as_str(), &request.params)
-    {
+    if let Some(error) = console_rpc_access_violation_as_spelled(
+        access_view,
+        &absent,
+        request.method.as_str(),
+        &request.params,
+    ) {
         // The refusal names the member as the caller spelled it.
         return absent.restore(response_value(response_id, None, Some(error)));
     }
@@ -18590,19 +20054,21 @@ async fn handle_console_runtime_rpc_with_visibility(
     // creates or records under a name is refused here, as naming an unknown
     // member, before any handler ([`ConsoleAbsentNames::recorded_refusal`]).
     // A topology apply is not: the check above asks nothing of it and its
-    // handler asks the rules itself, so the refusal goes to its arm, which
-    // answers a console without topology control as for any other name and
-    // hands the refusal to the handler to give once the rules allowed the
-    // request.
-    let mut owed = absent.recorded_refusal(request.method.as_str());
+    // handler asks the rules itself. Its arm answers a console without
+    // topology control as for any other name, and the topology answers the
+    // end no member holds itself, at its own step and after its own
+    // refusals ([`crate::rpc::topology_methods::handle_apply_as_spelled`]).
     if request.method != crate::rpc::topology_methods::TOPOLOGY_APPLY_METHOD
-        && let Some(refusal) = owed.take()
+        && let Some(refusal) = absent.recorded_refusal(request.method.as_str())
     {
         return response_value(response_id, None, Some(refusal));
     }
     // The method arms answer in one boxed future, so the answer is spelled
     // back with the caller's names whichever arm answers.
-    let response = Box::pin(async {
+    let response = Box::pin(NAMES_SWAPPED_IN_THE_REQUEST.scope(absent.clone(), async {
+    // The names the member resolution swapped, by reference: an arm that
+    // decides as a person hands them to the re-read of its caller's grants.
+    let absent = &absent;
     // The member-declaration family, served by the SAME canonical handlers as the
     // stdin surface. After auth, read_only and ABAC gating so this plane adds no
     // privilege, and one family arm reading the registry rather than three
@@ -18660,16 +20126,23 @@ async fn handle_console_runtime_rpc_with_visibility(
     // that person by, or the host on its console surface when the caller is
     // no verified person; never the host's operator.
     if crate::rpc::identity_methods::is_identity_family_method(request.method.as_str())
-        && let Some(family) = identity_runtime.as_ref().and_then(|identity_runtime| {
+        && let Some(served) = identity_runtime.as_ref().and_then(|identity_runtime| {
             // A caller under access rules names only the peers it may view.
-            match access_view {
-                Some(view) => identity_runtime.identity_family_seen_by(Arc::new(
-                    crate::rpc::identity_methods::ViewedAgents(view.clone()),
-                )),
-                None => identity_runtime.identity_family(),
-            }
+            // The family and whether it is the launch's own are taken in
+            // one read of what is attached, for the whole request: only
+            // the launch's own family is handed the caller's view, so only
+            // for it a change of tools is judged by the caller's right on
+            // the agent.
+            identity_runtime.identity_family_for_a_caller(access_view.map(|view| {
+                Arc::new(crate::rpc::identity_methods::ViewedAgents(view.clone()))
+                    as Arc<dyn crate::identity_creation::PeerVisibility>
+            }))
         })
     {
+        let crate::identity_creation::ServedFamily {
+            family,
+            launchs_own: launchs_own_family,
+        } = served;
         let handle = runtime.handle();
         let person = governance
             .human
@@ -18710,6 +20183,15 @@ async fn handle_console_runtime_rpc_with_visibility(
                     .map(meerkat_core::approval::decision::DecisionPrincipalKey::as_str),
             ),
             access: access_view,
+            tools_change_refused: console_tools_change_refused(
+                can_mutate,
+                runtime.speaks_for_composition(),
+                access_view,
+                launchs_own_family,
+                request.method.as_str(),
+                &request.params,
+            ),
+            tools: console_surface_tools(access_view, launchs_own_family),
         };
         if let Some(response) = crate::rpc::identity_methods::handle_identity_family_rpc(
             &surface,
@@ -18744,7 +20226,9 @@ async fn handle_console_runtime_rpc_with_visibility(
                 "meta/get_member",
                 "meta/find_members",
                 "meta/member_status",
+                "meta/member_inbox",
                 "meta/member_health",
+                "meta/mob_status",
                 "meta/identity/resolved_tools",
                 "meta/identity/routing_status",
                 "meta/blob/get",
@@ -18808,6 +20292,8 @@ async fn handle_console_runtime_rpc_with_visibility(
                     "meta/status_identity",
                     "meta/inspect_identity",
                     "meta/send_status",
+                    "meta/input_facts",
+                    "meta/identity/launch_preview",
                 ]);
                 // The grant family, derived from its registry and split by its
                 // own classifier, as the member declarations are.
@@ -18832,8 +20318,18 @@ async fn handle_console_runtime_rpc_with_visibility(
                     if can_mutate && identity_runtime.agent_memory_supports_forget().await {
                         methods.push("meta/agent_memory/forget");
                     }
+                    if can_mutate
+                        && identity_runtime
+                            .agent_memory_supports_forget_in_scope()
+                            .await
+                    {
+                        methods.push("meta/agent_memory/forget_in_scope");
+                    }
                     if can_mutate && identity_runtime.agent_memory_supports_update().await {
                         methods.push("meta/agent_memory/update");
+                    }
+                    if can_mutate && identity_runtime.agent_memory_supports_purge().await {
+                        methods.push("meta/agent_memory/purge");
                     }
                     if identity_runtime.agent_memory_supports_manifest().await {
                         methods.push("meta/agent_memory/manifest");
@@ -18874,6 +20370,7 @@ async fn handle_console_runtime_rpc_with_visibility(
                     "meta/blob/upload",
                     "meta/ensure_member",
                     "meta/retire_member",
+                    "meta/release_member",
                     "meta/respawn_member",
                     "meta/reload_member",
                     "meta/force_cancel_member",
@@ -18970,6 +20467,22 @@ async fn handle_console_runtime_rpc_with_visibility(
             }
             if workgraph.is_some() {
                 methods.extend_from_slice(crate::rpc::workgraph_methods::WORKGRAPH_READ_METHODS);
+                // The work order doors are served beside the item methods,
+                // and the read of the host's exchange where the launch bound
+                // its host's part. The apply is never listed here: it is
+                // the host door's. The grant filter below strips what the
+                // caller may not call (workgraph.view, workgraph.manage,
+                // runtime.admin).
+                methods
+                    .extend_from_slice(crate::rpc::work_order_methods::WORK_ORDER_READ_METHODS);
+                if can_mutate {
+                    methods.extend_from_slice(
+                        crate::rpc::work_order_methods::WORK_ORDER_MUTATE_METHODS,
+                    );
+                }
+                if runtime.work_order_host().is_some() {
+                    methods.push(crate::rpc::work_order_exchange_methods::EXCHANGES_GET_METHOD);
+                }
                 if can_mutate {
                     methods.extend(
                         crate::rpc::workgraph_methods::WORKGRAPH_MUTATE_METHODS
@@ -18982,8 +20495,18 @@ async fn handle_console_runtime_rpc_with_visibility(
                             }),
                     );
                     if owns {
-                        methods.extend_from_slice(
-                            crate::rpc::workgraph_methods::WORKGRAPH_CONSOLE_MUTATE_METHODS,
+                        // The reconciliation of an attention record is an
+                        // access admin's: every other caller is always
+                        // refused it.
+                        let administers = access_view.is_some_and(AccessView::can_administer);
+                        methods.extend(
+                            crate::rpc::workgraph_methods::WORKGRAPH_CONSOLE_MUTATE_METHODS
+                                .iter()
+                                .copied()
+                                .filter(|method| match *method {
+                                    "meta/workgraph/attention/reconcile" => administers,
+                                    _ => true,
+                                }),
                         );
                     }
                 }
@@ -19014,23 +20537,33 @@ async fn handle_console_runtime_rpc_with_visibility(
                 methods.extend(topology_methods);
                 capabilities
             });
+            // The alerts members raise to a person, read beside their
+            // question sets: named last, after every method an earlier
+            // release named, and acknowledged through `meta/gating/decide`.
+            if module_runtime.is_some() {
+                methods.push("meta/gating/alerts");
+            }
             // Intersect the advertised methods with the caller's grants, the
             // same way `/console/experience` does, so a non-admin doesn't get
-            // a method list its panels act on only to hit `-32030`. A probe
-            // identity reveals which mapped requirements are resource-less
-            // (target `None` regardless of params): those are filtered by the
-            // action grant; agent-scoped methods stay advertised and are
-            // enforced per call.
+            // a method list its panels act on only to hit `-32030`. A method
+            // whose requirement is judged on no agent is listed to a caller
+            // who holds the action by a rule with no selector. A method
+            // judged on the agent its request names under `identity` stays
+            // listed to every caller, and one that reads its agent from
+            // another field (a change of one agent) is listed to a caller
+            // who holds its action on some agent; both are enforced per
+            // call. A method that makes the member it names is listed to a
+            // caller the door would make one for under some name; the one
+            // that also answers a member that exists is listed like a
+            // change of one agent ([`console_method_listed_to`]).
             if let Some(view) = access_view.filter(|view| view.enforced()) {
-                let probe = serde_json::json!({ "identity": "\u{0}cap-probe" });
-                methods.retain(
-                    |method| match console_rpc_access_requirements(method, &probe) {
-                        Some(requirements) => requirements
-                            .iter()
-                            .all(|(action, target)| target.is_some() || view.allows(action)),
-                        None => true,
-                    },
-                );
+                methods.retain(|method| console_method_listed_to(view, method));
+                // The purge is irreversible: it is offered only to a caller
+                // who holds its grant somewhere.
+                methods.retain(|method| {
+                    *method != crate::rpc::purge_methods::PURGE_METHOD
+                        || memory_purge::offered_to(view)
+                });
             }
             // Coarse capability flags, intersected with the caller's grants so
             // they agree with the per-agent affordances in `/console/experience`.
@@ -19040,6 +20573,15 @@ async fn handle_console_runtime_rpc_with_visibility(
                         .filter(|view| view.enforced())
                         .is_none_or(|view| view.may_perform_anywhere(action))
             };
+            // Whether the caller may make members under names of its own
+            // choosing (a side chat's): the door's own decision for a spawn
+            // under a name no rule lists, which the experience's flag of the
+            // same name reads too, so the two agree with what a fork is
+            // answered.
+            let can_spawn_members = can_mutate
+                && access_view
+                    .filter(|view| view.enforced())
+                    .is_none_or(AccessView::may_spawn_under_a_new_name);
             let announcement_capabilities =
                 crate::mob_announcements::rpc::capabilities_projection(mob_announcements).await;
             let mut feature_capabilities = if mob_announcements.is_some() {
@@ -19063,6 +20605,36 @@ async fn handle_console_runtime_rpc_with_visibility(
             // list of the host's mobs.
             if methods.contains(&crate::rpc::mob_hosting::MOBS_LIST) {
                 feature_capabilities.push(crate::rpc::mob_hosting::HOSTED_MOBS_FEATURE);
+            }
+            // And that the family it serves has `meta/mobs/standing`.
+            if methods.contains(&crate::rpc::mob_hosting::MOBS_STANDING) {
+                feature_capabilities.push(crate::rpc::mob_hosting::MOB_STANDING_FEATURE);
+            }
+            // This door serves work orders to this caller: the mob has a
+            // WorkGraph, the launch bound its host's part, and the caller
+            // may read its orders. A client checks for this before it shows
+            // them.
+            if runtime.work_order_host().is_some()
+                && methods.contains(&"meta/workgraph/orders/list")
+            {
+                feature_capabilities.push(crate::rpc::work_order_methods::WORK_ORDERS_FEATURE);
+                // And it lists every order of the mob to this caller, where
+                // the caller is an operator of the host: the door's own
+                // word for who is one, so the name and the list agree.
+                if crate::rpc::work_order_methods::console_operator(access_view) {
+                    feature_capabilities
+                        .push(crate::rpc::work_order_methods::WORK_ORDERS_ALL_FEATURE);
+                }
+            }
+            // The launch carries the applied exchange declaration: named to
+            // a caller that may read the exchange.
+            if methods.contains(&crate::rpc::work_order_exchange_methods::EXCHANGES_GET_METHOD)
+                && let Some(host) = runtime.work_order_host()
+                && crate::rpc::work_order_exchange_methods::launch_declaration_stands(host).await
+            {
+                feature_capabilities.push(
+                    crate::rpc::work_order_exchange_methods::WORK_ORDER_LAUNCH_DECLARATION_FEATURE,
+                );
             }
             response_value(
                 response_id,
@@ -19089,7 +20661,7 @@ async fn handle_console_runtime_rpc_with_visibility(
                     "runtime_capabilities": {
                         "can_send_messages": cap(ACTION_AGENT_SEND),
                         "can_retire_members": cap(ACTION_AGENT_RETIRE),
-                        "can_spawn_members": cap(ACTION_AGENT_SPAWN),
+                        "can_spawn_members": can_spawn_members,
                     },
                     "topology_control": topology_capabilities,
                 })),
@@ -19134,11 +20706,12 @@ async fn handle_console_runtime_rpc_with_visibility(
                 );
             };
             serde_json::to_value(
-                crate::rpc::topology_methods::handle_plan(
+                crate::rpc::topology_methods::handle_plan_as_spelled(
                     topology,
                     response_id,
                     &request.params,
                     access_view,
+                    absent,
                 )
                 .await,
             )
@@ -19158,14 +20731,14 @@ async fn handle_console_runtime_rpc_with_visibility(
                 );
             };
             serde_json::to_value(
-                crate::rpc::topology_methods::handle_apply(
+                crate::rpc::topology_methods::handle_apply_as_spelled(
                     topology,
                     response_id,
                     &request.params,
                     access_view,
                     authenticated_principal,
                     topology_apply_scope,
-                    owed,
+                    absent,
                 )
                 .await,
             )
@@ -19220,6 +20793,17 @@ async fn handle_console_runtime_rpc_with_visibility(
             .unwrap_or(Value::Null)
         })
         .await,
+        "meta/agent_memory/purge" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+            memory_purge::handle_console_purge(
+                identity_runtime.as_ref(),
+                MemoryPanelCaller::own(access_view),
+                authenticated_principal,
+                &request.params,
+                response_id,
+            )
+            .await
+        })
+        .await,
         "meta/agent_memory/remember" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
             let Some(identity_runtime) = &identity_runtime else {
                 return response_value(
@@ -19244,7 +20828,23 @@ async fn handle_console_runtime_rpc_with_visibility(
                 {
                     Ok(record) => response_value(
                         response_id,
-                        Some(serde_json::to_value(record).unwrap_or(Value::Null)),
+                        Some(
+                            with_review_by_applied(
+                                identity_runtime,
+                                &remember_request.realm,
+                                &remember_request.identity,
+                                &record.memory_id,
+                                remember_request.review_by,
+                                console_memory_author(authenticated_principal),
+                                agent_memory_remember_answer(
+                                    identity_runtime,
+                                    &remember_request.realm,
+                                    &record,
+                                )
+                                .await,
+                            )
+                            .await,
+                        ),
                         None,
                     ),
                     Err(err) => response_value(
@@ -19260,42 +20860,24 @@ async fn handle_console_runtime_rpc_with_visibility(
         })
         .await,
         "meta/agent_memory/forget" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
-            let Some(identity_runtime) = &identity_runtime else {
-                return response_value(
-                    response_id,
-                    None,
-                    Some(JsonRpcError {
-                        code: -32601,
-                        message: "agent memory is not configured".to_string(),
-                        data: None,
-                    }),
-                );
-            };
-            match parse_agent_memory_forget_params(&request.params) {
-                Ok(forget_request) => match identity_runtime
-                    .forget_agent_memory_by(
-                        &forget_request.realm,
-                        &forget_request.identity,
-                        &forget_request.memory_id,
-                        console_memory_author(authenticated_principal),
-                    )
-                    .await
-                {
-                    Ok(result) => response_value(
-                        response_id,
-                        Some(serde_json::to_value(result).unwrap_or(Value::Null)),
-                        None,
-                    ),
-                    Err(err) => response_value(
-                        response_id,
-                        None,
-                        Some(crate::rpc::agent_memory_rpc_error("forget", err)),
-                    ),
-                },
-                Err(err) => {
-                    invalid_params(response_id, format!("Invalid params: {}", err.message()))
-                }
-            }
+            memory_forget::handle_console_forget(
+                identity_runtime.as_ref(),
+                MemoryPanelCaller::own(access_view),
+                authenticated_principal,
+                &request.params,
+                response_id,
+            )
+            .await
+        })
+        .await,
+        "meta/agent_memory/forget_in_scope" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+            scoped_memory::handle_console_forget_in_scope(
+                identity_runtime.as_ref(),
+                authenticated_principal,
+                &request.params,
+                response_id,
+            )
+            .await
         })
         .await,
         "meta/agent_memory/recall" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
@@ -19311,19 +20893,16 @@ async fn handle_console_runtime_rpc_with_visibility(
                 );
             };
             match parse_agent_memory_recall_params(&request.params) {
-                Ok(recall_request) => match identity_runtime
-                    .recall_agent_memory(recall_request.request)
-                    .await
-                {
-                    Ok(records) => {
-                        response_value(response_id, Some(json!({ "records": records })), None)
+                Ok(recall_request) => {
+                    match agent_memory_recall_answer(identity_runtime, recall_request).await {
+                        Ok(answer) => response_value(response_id, Some(answer), None),
+                        Err(err) => response_value(
+                            response_id,
+                            None,
+                            Some(crate::rpc::agent_memory_rpc_error("recall", err)),
+                        ),
                     }
-                    Err(err) => response_value(
-                        response_id,
-                        None,
-                        Some(crate::rpc::agent_memory_rpc_error("recall", err)),
-                    ),
-                },
+                }
                 Err(err) => {
                     invalid_params(response_id, format!("Invalid params: {}", err.message()))
                 }
@@ -19344,27 +20923,35 @@ async fn handle_console_runtime_rpc_with_visibility(
             };
             match parse_agent_memory_update_params(&request.params) {
                 Ok(update_request) => match identity_runtime
-                    .update_agent_memory_by(
+                    .revise_agent_memory_by(
                         &update_request.realm,
                         &update_request.identity,
-                        &update_request.memory_id,
+                        &update_request.target,
                         update_request.memory,
                         console_memory_author(authenticated_principal),
                     )
                     .await
                 {
-                    Ok(new_id) => response_value(
+                    Ok(revised) => response_value(
                         response_id,
-                        Some(json!({
-                            "memory_id": new_id,
-                            "supersedes": update_request.memory_id,
-                        })),
+                        Some(
+                            with_review_by_applied(
+                                identity_runtime,
+                                &update_request.realm,
+                                &update_request.identity,
+                                &revised.memory_id,
+                                update_request.review_by,
+                                console_memory_author(authenticated_principal),
+                                agent_memory_update_answer(&revised),
+                            )
+                            .await,
+                        ),
                         None,
                     ),
                     Err(err) => response_value(
                         response_id,
                         None,
-                        Some(crate::rpc::agent_memory_rpc_error("update", err)),
+                        Some(agent_memory_target_rpc_error("update", err)),
                     ),
                 },
                 Err(err) => {
@@ -19386,23 +20973,16 @@ async fn handle_console_runtime_rpc_with_visibility(
                 );
             };
             match parse_agent_memory_manifest_params(&request.params) {
-                Ok(manifest_request) => match identity_runtime
-                    .manifest_agent_memory(
-                        &manifest_request.realm,
-                        &manifest_request.identity,
-                        manifest_request.tier,
-                    )
-                    .await
-                {
-                    Ok(records) => {
-                        response_value(response_id, Some(json!({ "records": records })), None)
+                Ok(manifest_request) => {
+                    match agent_memory_manifest_answer(identity_runtime, manifest_request).await {
+                        Ok(answer) => response_value(response_id, Some(answer), None),
+                        Err(err) => response_value(
+                            response_id,
+                            None,
+                            Some(crate::rpc::agent_memory_rpc_error("manifest", err)),
+                        ),
                     }
-                    Err(err) => response_value(
-                        response_id,
-                        None,
-                        Some(crate::rpc::agent_memory_rpc_error("manifest", err)),
-                    ),
-                },
+                }
                 Err(err) => {
                     invalid_params(response_id, format!("Invalid params: {}", err.message()))
                 }
@@ -19519,7 +21099,12 @@ async fn handle_console_runtime_rpc_with_visibility(
             handle_memory_quarantine_decide(
                 memory_panel,
                 MemoryPanelCaller::own(access_view),
-                ConsoleApprovalDecider::of(governance, authenticated_principal, access_view),
+                ConsoleApprovalDecider::of(
+                    governance,
+                    authenticated_principal,
+                    access_view,
+                    absent,
+                ),
                 &request.params,
                 response_id,
             )
@@ -19872,6 +21457,14 @@ async fn handle_console_runtime_rpc_with_visibility(
             if let Some(refusal) = governed_send_refused_for_a_hosted_mob(governance) {
                 return response_value(response_id, None, Some(refusal));
             }
+            // The send's notice is the one its door read: a request that
+            // names a notice its door did not hand on is refused, never
+            // sent as ordinary work.
+            if ConsoleSendNotice::of_method_params("meta/console/send", &request.params)
+                != governance.operator_notice
+            {
+                return invalid_params(response_id, "this door carries no urgent notice");
+            }
             let send_request: ConsoleSendRequest =
                 match serde_json::from_value(request.params.clone()) {
                     Ok(request) => request,
@@ -20018,6 +21611,133 @@ async fn handle_console_runtime_rpc_with_visibility(
             }
             retain_visible_member_rows(&mut members, runtime, &entries, access_view).await;
             response_value(response_id, Some(Value::Array(members)), None)
+        })
+        .await,
+        "meta/mob_status" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+            let named = match crate::mob_status_read::requested_members(&request.params) {
+                Ok(named) => named,
+                Err(message) => return invalid_params(response_id, message),
+            };
+            let handle = runtime.handle();
+            let entries = handle.list_members_including_retiring().await;
+            // One reading of the lane gauge for the whole answer.
+            let backlog = handle.member_admission_backlog();
+            // Only an administrator is entitled to every member. Every other
+            // caller can be kept out of one: by the access rules, or as the
+            // one operator of a console that identifies nobody is kept out
+            // of a member private to a person.
+            let administrator = access_view.is_some_and(AccessView::is_admin);
+            // How many rows a complete answer holds: one for each roster
+            // entry read, or one for each name the request names.
+            let owed = named.as_ref().map_or(entries.len(), Vec::len);
+            let members: Vec<crate::mob_status_read::MemberStatusRow> = match named {
+                // The members the caller may view: the rows `meta/list_members`
+                // answers, by the same rule.
+                None => {
+                    let mut listed = Vec::with_capacity(entries.len());
+                    for entry in &entries {
+                        let alias = crate::member_comms_id::runtime_alias_str(
+                            entry.agent_identity.as_str(),
+                        );
+                        if stale_runtime_alias_json_rpc_error(
+                            "mob_status",
+                            identity_runtime.as_ref(),
+                            alias.as_ref(),
+                        )
+                        .await
+                        .is_some()
+                        {
+                            // Left out: a generated runtime id that is not
+                            // its identity's current one, or an entry whose
+                            // binding could not be read. The answer then
+                            // holds fewer rows than the roster has entries.
+                            continue;
+                        }
+                        listed.push(crate::mob_handle_runtime::member_entry_to_json(entry));
+                    }
+                    retain_visible_member_rows(&mut listed, runtime, &entries, access_view).await;
+                    let shown: std::collections::BTreeSet<&str> = listed
+                        .iter()
+                        .filter_map(|row| row.get("agent_identity").and_then(Value::as_str))
+                        .collect();
+                    let mut rows = Vec::with_capacity(shown.len());
+                    for entry in &entries {
+                        let alias = crate::member_comms_id::runtime_alias_str(
+                            entry.agent_identity.as_str(),
+                        );
+                        if !shown.contains(alias.as_ref()) {
+                            continue;
+                        }
+                        rows.push(crate::mob_status_read::MemberStatusRow {
+                            identity: alias.into_owned(),
+                            answer: crate::mob_status_read::member_facts(
+                                &handle,
+                                &backlog,
+                                &entry.agent_identity,
+                            )
+                            .await,
+                        });
+                    }
+                    rows
+                }
+                // Each named member, judged under its name as a read of one
+                // member is (`meta/member_status`). A caller who is not an
+                // administrator reads one word, `hidden`, for every name it
+                // is shown no member under: a name the rules refuse it, a
+                // member private to another person (reached here under a
+                // name no member holds) and a name no member holds read
+                // alike. Only an administrator, who is shown every member,
+                // reads `unknown` for a name no member holds.
+                Some(names) => {
+                    let mut rows = Vec::with_capacity(names.len());
+                    for name in names {
+                        let refused = access_view
+                            .filter(|view| view.enforced())
+                            .is_some_and(|view| !view.allows_agent(ACTION_AGENT_VIEW, &name));
+                        let found = if refused {
+                            None
+                        } else {
+                            let identity =
+                                crate::member_comms_id::roster_member_id_for_supplied_id(&name);
+                            entries.iter().find(|entry| entry.agent_identity == identity)
+                        };
+                        let answer = match found {
+                            Some(entry) => {
+                                crate::mob_status_read::member_facts(
+                                    &handle,
+                                    &backlog,
+                                    &entry.agent_identity,
+                                )
+                                .await
+                            }
+                            None if administrator && !refused => {
+                                crate::mob_status_read::MemberStatusAnswer::Unknown
+                            }
+                            None => crate::mob_status_read::MemberStatusAnswer::Hidden,
+                        };
+                        rows.push(crate::mob_status_read::MemberStatusRow {
+                            identity: name,
+                            answer,
+                        });
+                    }
+                    rows
+                }
+            };
+            // Whether the answer can have left a member out is the caller's
+            // standing alone, never what the mob holds: every caller who is
+            // not an administrator reads `may_be_incomplete` whether or not
+            // a member was left out. An administrator's answer says
+            // `complete` only where it was counted: it holds a row for each
+            // roster entry read, or for each name the request names.
+            let answer = crate::mob_status_read::MobStatusAnswer {
+                view: crate::mob_status_read::view_of(administrator, members.len(), owed),
+                limits: crate::mob_status_read::limits_of(&handle),
+                members,
+            };
+            match serde_json::to_value(&answer) {
+                Ok(answer) => response_value(response_id, Some(answer), None),
+                Err(error) => internal_error(response_id, format!("mob_status failed: {error}")),
+            }
         })
         .await,
         "meta/get_member" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
@@ -20321,6 +22041,101 @@ async fn handle_console_runtime_rpc_with_visibility(
                     Err(error) => internal_error(
                         response_id,
                         format!("input state serialization failed: {error}"),
+                    ),
+                },
+                Err(err) => response_value(
+                    response_id,
+                    None,
+                    Some(crate::rpc::identity_json_rpc_error(&err)),
+                ),
+            }
+        })
+        .await,
+        // The facts of an input in a session the identity has had: the read
+        // beside `meta/send_status`, behind the same identity resolution and
+        // visibility, with the same checks in the same order, answering the
+        // unified plane's codes.
+        "meta/input_facts" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+            let Some(identity) = request.params.get("identity").and_then(Value::as_str) else {
+                return invalid_params(response_id, "identity required");
+            };
+            let Some(identity_runtime) = &identity_runtime else {
+                return response_value(
+                    response_id,
+                    None,
+                    Some(JsonRpcError {
+                        code: -32601,
+                        message: "Method not found".to_string(),
+                        data: None,
+                    }),
+                );
+            };
+            let handle = runtime.handle();
+            let (parsed_identity, _was_registered, live_alias) =
+                match resolve_console_identity_control_target(
+                    "input_facts",
+                    &handle,
+                    Some(identity_runtime),
+                    visibility_policy,
+                    identity,
+                )
+                .await
+                {
+                    Ok(Some(target)) => target,
+                    Ok(None) => {
+                        return invalid_params(response_id, format!("identity not found: {identity}"));
+                    }
+                    Err(err) => return response_value(response_id, None, Some(err)),
+                };
+            match identity_runtime.status(&parsed_identity).await {
+                Ok(status) if !identity_status_visible_to_console(visibility_policy, &status) => {
+                    return identity_hidden_by_policy_response(response_id, identity);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    return response_value(
+                        response_id,
+                        None,
+                        Some(crate::rpc::identity_json_rpc_error(&err)),
+                    );
+                }
+            }
+            if let Some(error) = stale_live_alias_json_rpc_error(
+                "input_facts",
+                identity_runtime,
+                &parsed_identity,
+                live_alias.as_ref(),
+            )
+            .await
+            {
+                return response_value(response_id, None, Some(error));
+            }
+            let Some(session_id) = request
+                .params
+                .get("session_id")
+                .and_then(Value::as_str)
+                .and_then(|raw| meerkat_core::types::SessionId::parse(raw).ok())
+            else {
+                return invalid_params(response_id, "invalid session_id: expected a session id");
+            };
+            let Some(input_id) = request
+                .params
+                .get("input_id")
+                .and_then(Value::as_str)
+                .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+                .map(meerkat_core::lifecycle::InputId::from_uuid)
+            else {
+                return invalid_params(response_id, "invalid input_id: expected an input id");
+            };
+            match identity_runtime
+                .input_facts(runtime, &parsed_identity, &session_id, &input_id)
+                .await
+            {
+                Ok(read) => match serde_json::to_value(&read) {
+                    Ok(result) => response_value(response_id, Some(result), None),
+                    Err(error) => internal_error(
+                        response_id,
+                        format!("input facts serialization failed: {error}"),
                     ),
                 },
                 Err(err) => response_value(
@@ -21358,6 +23173,24 @@ async fn handle_console_runtime_rpc_with_visibility(
             question_sets::list(runtime, access_view, response_id)
         })
         .await,
+        // A list of the host, by the rule of the question sets above: the
+        // door takes the selector on it, and this arm does not read it. An
+        // alert is a launch mob member's today, as a question set is.
+        "meta/gating/alerts" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+            if module_runtime.is_none() {
+                return response_value(
+                    response_id,
+                    None,
+                    Some(JsonRpcError {
+                        code: -32601,
+                        message: "Method not found".to_string(),
+                        data: None,
+                    }),
+                );
+            }
+            alerts::list(runtime, access_view, response_id)
+        })
+        .await,
         "meta/gating/audit" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
             let Some(module_runtime) = &module_runtime else {
                 return response_value(
@@ -21511,6 +23344,30 @@ async fn handle_console_runtime_rpc_with_visibility(
                     access_view,
                     governance,
                     authenticated_principal,
+                    absent,
+                )
+                .await
+            {
+                return answer;
+            }
+            // A pending id that names an alert a member raised
+            // (`crate::ask_user::alerts`) is acknowledged on a branch of
+            // its own, by the same person under the same checks. An alert
+            // the read does not list to this caller is not this branch's:
+            // it answers nothing for it, here or when its decision commits,
+            // and the request takes every later step as an id that is not
+            // pending.
+            if let Some((decisions, alert)) = alerts::named(runtime, pending_id)
+                && let Some(answer) = alerts::decide(
+                    decisions,
+                    alert,
+                    &request.params,
+                    response_id.clone(),
+                    access,
+                    access_view,
+                    governance,
+                    authenticated_principal,
+                    absent,
                 )
                 .await
             {
@@ -21525,9 +23382,12 @@ async fn handle_console_runtime_rpc_with_visibility(
             // held: every step up to there is the same for any id, and the
             // owner answers a withheld request as an id that is not pending,
             // so the caller cannot tell the two apart.
-            let Some(decider) =
-                ConsoleApprovalDecider::of(governance, authenticated_principal, access_view)
-            else {
+            let Some(decider) = ConsoleApprovalDecider::of(
+                governance,
+                authenticated_principal,
+                access_view,
+                absent,
+            ) else {
                 return approver_unauthenticated_rpc_error(response_id);
             };
             let Some(raw_decision) = request.params.get("decision").and_then(Value::as_str) else {
@@ -22056,6 +23916,128 @@ async fn handle_console_runtime_rpc_with_visibility(
             }
         })
         .await,
+        // The host releases a plain mob member's live session: Core's
+        // release, answered in Core's result shape, a refusal with Core's
+        // code and typed data. A long-term agent is released by
+        // `meta/retire`, so it is refused here typed.
+        "meta/release_member" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+            let Some(member_id) = request
+                .params
+                .get("member_id")
+                .and_then(Value::as_str)
+                .filter(|member_id| !member_id.is_empty())
+            else {
+                return invalid_params(response_id, "member_id required");
+            };
+            let member_id = crate::member_comms_id::runtime_alias_str(member_id).into_owned();
+            let expected_session_id =
+                match crate::rpc::mob_methods::expected_session_param(&request.params) {
+                    Ok(expected) => expected,
+                    Err(error) => return response_value(response_id, None, Some(error)),
+                };
+            // A member of a mob a member of the request's mob made is
+            // named by the one string of its mob and its name
+            // (`<mob id>/<name>`), as for `meta/retire_member`: the door
+            // read that string for the nested member where the caller is
+            // answered for it and not for a member of the request's mob of
+            // that whole name. It is released on Core's shared state of
+            // the launch's mobs, under the scope the stdio door applies
+            // (a mob a member of the request's mob made, by its creation
+            // records), and the answer names only reporting members the
+            // caller is not hidden from. Every other string is a name of
+            // the request's mob, released below. The parse here cannot
+            // disagree with the door's reading of a nested member: both
+            // read the same normalized `member_id` and split it the same
+            // way.
+            let nested = nested_member_mob.as_ref().and_then(|member_mob| {
+                let one_string = normalized_console_rpc_string_param(&request.params, "member_id")?;
+                let (mob, name) =
+                    crate::console_member_ref::parse_nested_member_identity(&one_string)?;
+                (mob == member_mob.as_str()).then(|| (member_mob, name.to_string()))
+            });
+            if let Some((member_mob, name)) = nested {
+                return match crate::rpc::mob_methods::release_member_of_a_member_made_mob(
+                    runtime,
+                    runtime.mob_id(),
+                    member_mob,
+                    &name,
+                    expected_session_id.as_deref(),
+                    crate::rpc::mob_addressing::mob_not_served(member_mob.as_str()),
+                )
+                .await
+                {
+                    Ok(result) => response_value(
+                        response_id,
+                        Some(without_hidden_reporting_members(
+                            door_view,
+                            runtime.mob_id(),
+                            result,
+                        )),
+                        None,
+                    ),
+                    Err(error) => response_value(response_id, None, Some(error)),
+                };
+            }
+            if let Some(error) = stale_runtime_alias_json_rpc_error(
+                "release_member",
+                identity_runtime.as_ref(),
+                &member_id,
+            )
+            .await
+            {
+                return response_value(response_id, None, Some(error));
+            }
+            let mutation_identity = match console_member_operation_identity(
+                identity_runtime.as_ref(),
+                &response_id,
+                &member_id,
+            )
+            .await
+            {
+                Ok(identity) => identity,
+                Err(response) => return response,
+            };
+            if let Some(identity) = mutation_identity {
+                return response_value(
+                    response_id,
+                    None,
+                    Some(
+                        crate::rpc::mob_methods::release_member_long_term_agent_refusal(
+                            &member_id, &identity,
+                        ),
+                    ),
+                );
+            }
+            if crate::member_comms_id::is_reserved_generated_alias(&member_id) {
+                return internal_error(
+                    response_id,
+                    format!(
+                        "generated member alias requires current identity authority: {member_id}"
+                    ),
+                );
+            }
+            let member = crate::member_comms_id::roster_member_id_for_supplied_id(&member_id);
+            match crate::rpc::mob_methods::release_plain_member(
+                runtime,
+                &runtime.handle(),
+                &member,
+                expected_session_id.as_deref(),
+            )
+            .await
+            {
+                Ok(result) => response_value(
+                    response_id,
+                    Some(without_hidden_reporting_members(
+                        door_view,
+                        runtime.mob_id(),
+                        result,
+                    )),
+                    None,
+                ),
+                Err(error) => response_value(response_id, None, Some(error)),
+            }
+        })
+        .await,
         "meta/respawn_member" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
             let Some(member_id) = request.params.get("member_id").and_then(Value::as_str) else {
                 return invalid_params(response_id, "member_id required");
@@ -22483,6 +24465,115 @@ async fn handle_console_runtime_rpc_with_visibility(
             }
         })
         .await,
+        // What the member was sent and has not finished, as this caller is
+        // shown the mob's members. The sight is stated from the caller's
+        // access view, the one the checks above read, and from nothing the
+        // request carries. A member the caller is not shown and a name no
+        // member holds are answered alike, as an unknown identity, before
+        // anything of a member is read, and with one line that names nobody.
+        // A member of a mob nested under the request's mob is read in that
+        // mob, where the door's reading of the request found it for this
+        // caller: by the mob's handle if the mob is loaded, and as a name no
+        // member holds if it is not. The read loads no mob.
+        "meta/member_inbox" => {
+            let nested_mob = console_aggregator
+                .as_ref()
+                .and_then(MetaConsoleAggregator::member_scope)
+                .and_then(|scope| scope.nested_mob.clone());
+            meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+            // A mob whose identity plane is owed answers no read that names
+            // a member by an id its identity runtime is to answer for: the
+            // caller asks again, and nothing of any member was read.
+            if let Some(held) =
+                member_action_held_for_an_owed_identity_plane(&governance.served_mob)
+            {
+                return response_value(response_id, None, Some(held));
+            }
+            let Some(identity) = request.params.get("identity").and_then(Value::as_str) else {
+                return invalid_params(response_id, "identity required");
+            };
+            if let Some(nested_mob) = nested_mob {
+                // The door names the member by its mob and its name there.
+                // A caller that named it by two values gave the name alone:
+                // an answer that names it is spelled as the caller spelled
+                // it.
+                let mobs = runtime.agent_mob_mcp_state();
+                return match Box::pin(member_inbox::of_a_nested_member(
+                    mobs.as_deref(),
+                    access_view,
+                    &nested_mob,
+                    identity,
+                    governance.served_mob.member_mob.is_some(),
+                ))
+                .await
+                {
+                    Ok(answer) => match serde_json::to_value(&answer) {
+                        Ok(answer) => response_value(response_id, Some(answer), None),
+                        Err(err) => {
+                            internal_error(response_id, format!("member_inbox failed: {err}"))
+                        }
+                    },
+                    Err(member_inbox::NestedMemberUnread::NoMember { spelled }) => {
+                        member_inbox::note_member_not_answered();
+                        response_value(
+                            response_id,
+                            None,
+                            Some(unknown_identity_rpc_error(spelled)),
+                        )
+                    }
+                    Err(member_inbox::NestedMemberUnread::Failed(words)) => {
+                        internal_error(response_id, format!("member_inbox failed: {words}"))
+                    }
+                };
+            }
+            let member_id = crate::member_comms_id::runtime_alias_str(identity).into_owned();
+            let target = crate::member_comms_id::roster_member_id_for_supplied_id(&member_id);
+            let sight = member_inbox::ViewerSight::of(access_view);
+            let read = match runtime
+                .handle()
+                .member_inbox_seen_by(&sight, &target, member_inbox::ENDED_TAIL)
+                .await
+            {
+                Ok(read) => read,
+                Err(meerkat_mob::MobError::MemberNotFound(_)) => {
+                    member_inbox::note_member_not_answered();
+                    return response_value(
+                        response_id,
+                        None,
+                        Some(unknown_identity_rpc_error(&member_id)),
+                    );
+                }
+                Err(err) => {
+                    return internal_error(response_id, format!("member_inbox failed: {err}"));
+                }
+            };
+            // The caller is shown the member: a runtime id that is not the
+            // member's registered one is refused as for its status.
+            if let Some(error) = stale_runtime_alias_json_rpc_error(
+                "member_inbox",
+                identity_runtime.as_ref(),
+                &member_id,
+            )
+            .await
+            {
+                return response_value(response_id, None, Some(error));
+            }
+            // A read with a part in a state this build does not name is
+            // refused whole: nothing of it is written in another state's
+            // place.
+            let answer = match member_inbox::MemberInbox::of(runtime.mob_id().as_ref(), &read) {
+                Ok(answer) => answer,
+                Err(refusal) => {
+                    return internal_error(response_id, format!("member_inbox failed: {refusal}"));
+                }
+            };
+            match serde_json::to_value(&answer) {
+                Ok(answer) => response_value(response_id, Some(answer), None),
+                Err(err) => internal_error(response_id, format!("member_inbox failed: {err}")),
+            }
+            })
+            .await
+        }
         "meta/identity/resolved_tools" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
             let Some(identity) = request
                 .params
@@ -22645,6 +24736,34 @@ async fn handle_console_runtime_rpc_with_visibility(
                     Some(crate::rpc::identity_json_rpc_error(&err)),
                 ),
             }
+        })
+        .await,
+        // What the next start of the mob would do with each of its agents
+        // the caller may view, and where each one's session stands: a read
+        // that starts nothing, served by a candidate launch too. Its handler
+        // decides the agents on the caller's view and answers no trace of
+        // one the view does not show.
+        "meta/identity/launch_preview" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+            let Some(identity_runtime) = &identity_runtime else {
+                return response_value(
+                    response_id,
+                    None,
+                    Some(JsonRpcError {
+                        code: -32601,
+                        message: "Method not found".to_string(),
+                        data: None,
+                    }),
+                );
+            };
+            let response = crate::rpc::identity_methods::handle_identity_launch_preview(
+                &runtime.handle(),
+                identity_runtime,
+                crate::rpc::identity_methods::LaunchPreviewCaller::Console(access_view),
+                response_id.clone(),
+                &request.params,
+            )
+            .await;
+            response_value(response_id, response.result, response.error)
         })
         .await,
         // The console plane carries its own dispatch; a method wired only in
@@ -23263,7 +25382,7 @@ async fn handle_console_runtime_rpc_with_visibility(
                 return invalid_params(response_id, "source_member_id required");
             };
             let source = crate::member_comms_id::runtime_alias_str(source).into_owned();
-            if let Some(error) = fork_source_access_violation(access_view, &source) {
+            if let Some(error) = fork_source_access_violation(access_view, absent, &source) {
                 return response_value(response_id, None, Some(error));
             }
             if let Some(error) =
@@ -23443,7 +25562,7 @@ async fn handle_console_runtime_rpc_with_visibility(
             };
             let source =
                 crate::member_comms_id::runtime_alias_str(&params.source_member_id).into_owned();
-            if let Some(error) = side_chat_source_access_violation(access_view, &source) {
+            if let Some(error) = side_chat_source_access_violation(access_view, absent, &source) {
                 return response_value(response_id, None, Some(error));
             }
             if let Some(error) =
@@ -23714,6 +25833,71 @@ async fn handle_console_runtime_rpc_with_visibility(
             .await
         })
         .await,
+        // The host's read of its work order exchange, after the read-only
+        // gate and the runtime.admin check above, through the stdin
+        // surface's own handler as a door that is not the host's: the apply
+        // is no method here. A runtime no launch bound a host's part to has
+        // no exchange to read. The caller's view goes with the read: a
+        // viewer reads a member's private state only where its view shows
+        // it the member.
+        method if crate::rpc::work_order_exchange_methods::is_exchange_method(method) => {
+            let outcome = match runtime.work_order_host() {
+                Some(host) => {
+                    crate::rpc::work_order_exchange_methods::handle_exchange_method_for(
+                        host,
+                        false,
+                        access_view,
+                        method,
+                        &request.params,
+                    )
+                    .await
+                }
+                None => Err(JsonRpcError {
+                    code: -32601,
+                    message: "Method not found".to_string(),
+                    data: None,
+                }),
+            };
+            match outcome {
+                Ok(result) => response_value(response_id, Some(result), None),
+                Err(error) => response_value(response_id, None, Some(error)),
+            }
+        }
+        // The work order doors, after the read-only gate and the
+        // workgraph.view/manage checks above: the caller is the
+        // authenticated console principal, the admission is the runtime's
+        // (as for every other WorkGraph method), and the host's answers
+        // about an offer's parties are the ones the launch bound to this
+        // runtime. Without them Core admits no offer that stands on one.
+        // The host's part itself is handed on too: the door asks it which
+        // pair a read names and whether this caller follows that pair.
+        method if crate::rpc::work_order_methods::is_work_order_method(method) => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+            let admission = runtime.workgraph_admission();
+            let facts = runtime
+                .work_order_host()
+                .map(|host| host.facts_of(runtime.handle()));
+            let person =
+                ConsoleApprovalDecider::of(governance, authenticated_principal, access_view, absent);
+            match crate::rpc::work_order_methods::handle_work_order_method(
+                workgraph,
+                &admission,
+                facts,
+                runtime.work_order_host(),
+                crate::rpc::workgraph_methods::WorkgraphSurface::Console {
+                    authenticated_principal,
+                    person: person.as_ref(),
+                    access: access_view,
+                },
+                method,
+                &request.params,
+            )
+            .await
+            {
+                Ok(result) => response_value(response_id, Some(result), None),
+                Err(error) => response_value(response_id, None, Some(error)),
+            }
+        })
+        .await,
         method if crate::rpc::workgraph_methods::is_workgraph_method(method) => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
             // The read-only gate and the workgraph.view/manage ABAC checks
             // already ran above; the surface carries the authenticated
@@ -23727,8 +25911,12 @@ async fn handle_console_runtime_rpc_with_visibility(
             // acquires the runtime's admission, so the console must acquire
             // that same one.
             let admission = runtime.workgraph_admission();
-            let person =
-                ConsoleApprovalDecider::of(governance, authenticated_principal, access_view);
+            let person = ConsoleApprovalDecider::of(
+                governance,
+                authenticated_principal,
+                access_view,
+                absent,
+            );
             match crate::rpc::workgraph_methods::handle_workgraph_method(
                 workgraph,
                 &admission,
@@ -23789,7 +25977,7 @@ async fn handle_console_runtime_rpc_with_visibility(
             }),
         ),
     }
-    })
+    }))
     .await;
     console_answer_for_audience(access_view, &absent, response)
 }
@@ -24139,6 +26327,9 @@ async fn handle_console_wire_local(
         crate::unified_runtime::cross_mob::SameProcessPeers::Unresolved
     };
     let local_alias = crate::member_comms_id::runtime_alias_str(local_id).into_owned();
+    // The gateway's record of a link ends with an unwire through this door
+    // as it does through the RPC door: the shared body removes it.
+    let links = runtime.cross_gateway_links().clone();
     let edge = move |handle: meerkat_mob::runtime::MobHandle,
                      member: meerkat_mob::AgentIdentity,
                      member_alias: String| async move {
@@ -24152,7 +26343,8 @@ async fn handle_console_wire_local(
             )
             .await
         } else {
-            crate::unified_runtime::cross_mob::unwire_local_edge(&handle, member, spec).await
+            crate::unified_runtime::cross_mob::unwire_local_edge(&handle, member, spec, &links)
+                .await
         };
         // The mob's own refusal reads as it always did here.
         result.map_err(|err| match err {
@@ -25986,7 +28178,9 @@ async fn unseated_agent_access_attributes(
     attributes
 }
 
-fn namespace_console_identity(identity: &str, namespace: &str) -> String {
+/// The name a console gives `identity`, an identity of a runtime it names
+/// under `namespace`: bare where the namespace is empty.
+pub(crate) fn namespace_console_identity(identity: &str, namespace: &str) -> String {
     let namespace = namespace.trim().trim_matches('/');
     if namespace.is_empty() || identity.starts_with(&format!("{namespace}/")) {
         identity.to_string()
@@ -26249,8 +28443,23 @@ async fn prime_access_cache_from_runtime_in_namespace(
     // The registry was taken before the rosters were read. It is settled
     // once more now that they are: a name seated anew by no rotation in
     // between has no entry any more, and what was read of it may be
-    // either member's.
-    let not_told = runtime.spawn_entries_not_told(&registered).await;
+    // either member's. Every row of a mob whose journal was not read is
+    // among them, a row the registry holds no entry of included: a member
+    // list decides each as not told, and the records hold each so.
+    let rows: Vec<(String, String)> = members
+        .iter()
+        .map(|member| {
+            (
+                member
+                    .labels
+                    .get("source_mob_id")
+                    .cloned()
+                    .unwrap_or_else(|| own_mob_id.clone()),
+                member.identity.clone(),
+            )
+        })
+        .collect();
+    let not_told = runtime.spawn_facts_not_told(&registered, &rows).await;
     let mut recorded = record_live_and_registered_attributes_of(
         access,
         members,
@@ -27199,6 +29408,7 @@ fn progress_with_preview_marker(
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod progress_preview_marker_tests {
     use super::*;
 
@@ -27459,12 +29669,20 @@ pub async fn console_frontend_app_css_handler() -> impl IntoResponse {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[path = "http_console_tests/query_faults.rs"]
 mod query_fault_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "http_console_tests/timeline_replay.rs"]
 mod timeline_replay_tests;
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+#[allow(clippy::expect_used, clippy::large_futures)]
+#[path = "http_console/tests/memory_router.rs"]
+mod memory_router_tests;
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::large_futures)]
@@ -27527,6 +29745,11 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    mod forget_access;
+    mod memory_access;
+    mod memory_fixture;
+    mod memory_guard_store;
+    mod purge;
     mod refusal_form;
 
     /// §10.3 fail-closed panel guard. Operator-scope rows are cross-mob
@@ -28153,6 +30376,9 @@ mod tests {
             ))
         }
     }
+
+    mod scoped_memory;
+    mod scoped_memory_access;
 
     pub(super) async fn build_empty_console_test_runtime(
         mob_id: &str,
@@ -29790,6 +32016,428 @@ comms = true
         Ok(())
     }
 
+    /// A shared Console's record listing answers an identity hidden from its
+    /// caller as it answers a name no member holds, for a caller the Console
+    /// keeps apart from nobody too: the caller with no subject of a Console
+    /// that identifies nobody, with the access rules on. Where the rules
+    /// refuse the name both read their refusal, and where they allow exactly
+    /// the two names both read the listing of an identity that holds
+    /// nothing, whether the Console names the runtime's identities under a
+    /// namespace or without one.
+    #[tokio::test]
+    async fn aggregator_identity_listing_answers_a_hidden_identity_as_a_name_no_member_holds()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        const PRIVATE: &str = "vault";
+        const FREE: &str = "nobody-here";
+        let shared = shared_memory_console("panel-hidden-listing").await?;
+        shared
+            .runtime
+            .mob_handle()
+            .spawn_spec(
+                SpawnMemberSpec::from_wire(
+                    "worker".to_string(),
+                    PRIVATE.to_string(),
+                    None,
+                    None,
+                    None,
+                )
+                .with_labels(BTreeMap::from([(
+                    crate::access::PRIVATE_TO_LABEL.to_string(),
+                    "person:dana".to_string(),
+                )])),
+            )
+            .await
+            .expect("spawn the private member");
+        // The same runtime, registered with a second Console that names its
+        // identities without a namespace.
+        let bare = MetaConsoleAggregator::in_memory();
+        bare.register_runtime(crate::console_aggregator::ConsoleRuntimeRegistration {
+            runtime_key: "repo".into(),
+            identity_namespace: String::new(),
+            runtime: shared.runtime.clone(),
+            visibility_policy: Arc::new(AllowAllConsoleVisibilityPolicy),
+        });
+        // The caller with no subject of a Console that identifies nobody.
+        let operator =
+            |controller: &AccessController| controller.view_for_subject(None).on_console(false);
+        let listing = async |aggregator: &MetaConsoleAggregator,
+                             controller: &AccessController,
+                             name: &str| {
+            let view = operator(controller);
+            handle_console_aggregator_rpc(
+                Some(aggregator.clone()),
+                rpc_request_with_params(
+                    "meta/memory/panel/records",
+                    json!({ "runtime_key": "repo", "identity": name }),
+                ),
+                true,
+                true,
+                Some(controller),
+                Some(&view),
+                &crate::console_aggregator::ConsoleSendScope::Anonymous,
+                None,
+            )
+            .await
+            .to_string()
+            .replace(name, "<identity>")
+        };
+        let mut wrong = Vec::new();
+        for (form, aggregator, prefix) in [
+            ("names under a namespace", &shared.aggregator, "repo/"),
+            ("names without a namespace", &bare, ""),
+        ] {
+            for (shape, agents, refused) in [
+                (
+                    "rules that name another identity",
+                    vec![format!("{prefix}router")],
+                    true,
+                ),
+                (
+                    "rules that name exactly the two",
+                    vec![format!("{prefix}{PRIVATE}"), format!("{prefix}{FREE}")],
+                    false,
+                ),
+            ] {
+                let controller = AccessController::new(crate::access::AccessControlConfig {
+                    enabled: true,
+                    admins: vec!["admin@example.test".into()],
+                    rules: vec![crate::access::AccessRule {
+                        id: "reads-named-memory".into(),
+                        actions: vec![ACTION_AGENT_VIEW.into(), ACTION_AGENT_MEMORY_READ.into()],
+                        agents,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })?;
+                // One read first: the Console records its runtime's members
+                // and who they are private to.
+                let _ = listing(aggregator, &controller, "router").await;
+                let view = operator(&controller);
+                if !view.hides_agent(&format!("{prefix}{PRIVATE}"))
+                    || view.withholds_unknown_member(&format!("{prefix}{FREE}"))
+                    || view.kept_apart_from_other_people()
+                {
+                    wrong.push(format!(
+                        "{form}, {shape}: control: the member is hidden from the caller ({}), \
+                         and the caller is kept apart from nobody ({})",
+                        view.hides_agent(&format!("{prefix}{PRIVATE}")),
+                        !view.kept_apart_from_other_people()
+                    ));
+                }
+                let hidden = listing(aggregator, &controller, PRIVATE).await;
+                let free = listing(aggregator, &controller, FREE).await;
+                println!("ROW: {form}, {shape}: hidden {hidden}");
+                println!("ROW: {form}, {shape}: free {free}");
+                if hidden != free {
+                    wrong.push(format!("{form}, {shape}:\n  {hidden}\n  {free}"));
+                }
+                if free.contains("access denied") != refused {
+                    wrong.push(format!(
+                        "{form}, {shape}: refused by the rules {}, expected {refused}: {free}",
+                        !refused
+                    ));
+                }
+            }
+        }
+        shared.runtime.mob_handle().stop().await?;
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        Ok(())
+    }
+
+    /// A shared Console's WorkGraph read answers its caller what that caller
+    /// may see: the lists of a runtime it reads are answered without the
+    /// entries that name an identity of that runtime hidden from the caller,
+    /// whether the Console names the runtime's identities under a namespace
+    /// or without one. What names a name no member holds is still read, and
+    /// a caller with no access view reads the entries that name the
+    /// identity.
+    #[tokio::test]
+    async fn aggregator_workgraph_reads_leave_out_what_names_an_identity_hidden_from_the_caller()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        const MOB: &str = "panel-hidden-workgraph";
+        const PRIVATE: &str = "vault";
+        const FREE: &str = "nobody-here";
+        let runtime = Arc::new(
+            crate::UnifiedRuntime::builder()
+                .definition(MobDefinition::from_toml(&format!(
+                    "[mob]\nid = '{MOB}'\n\
+                     [profiles.worker]\nmodel = 'gpt-5.5'\n\
+                     [profiles.worker.tools]\ncomms = true\n"
+                ))?)
+                .default_llm_client(Arc::new(TestClient::for_provider(
+                    meerkat_core::Provider::OpenAI,
+                )))
+                .build()
+                .await?,
+        );
+        runtime
+            .mob_handle()
+            .spawn_spec(
+                SpawnMemberSpec::from_wire(
+                    "worker".to_string(),
+                    PRIVATE.to_string(),
+                    None,
+                    None,
+                    None,
+                )
+                .with_labels(BTreeMap::from([(
+                    crate::access::PRIVATE_TO_LABEL.to_string(),
+                    "person:dana".to_string(),
+                )])),
+            )
+            .await
+            .expect("spawn the private member");
+        // The WorkGraph itself knows no private member: a binding written to
+        // it directly names one, as a store of an earlier release may. A
+        // second names a name no member holds.
+        let service = runtime.workgraph_service().ok_or("missing work graph")?;
+        for name in [PRIVATE, FREE] {
+            service
+                .create_goal(serde_json::from_value(json!({
+                    "title": "A goal bound past the host's methods",
+                    "target": {
+                        "kind": "owner",
+                        "owner_key": { "kind": "agent", "id": format!("mob/{MOB}/agent/{name}") },
+                    },
+                }))?)
+                .await?;
+        }
+        let names_private = format!("mob/{MOB}/agent/{PRIVATE}");
+        let names_free = format!("mob/{MOB}/agent/{FREE}");
+        let lists = [
+            "meta/workgraph/attention/list",
+            "meta/workgraph/snapshot",
+            "meta/workgraph/events",
+        ];
+        let mut wrong = Vec::new();
+        let mut compared = 0usize;
+        for (form, namespace, prefix) in [
+            ("names under a namespace", "repo", "repo/"),
+            ("names without a namespace", "", ""),
+        ] {
+            let aggregator = MetaConsoleAggregator::in_memory();
+            aggregator.register_runtime(crate::console_aggregator::ConsoleRuntimeRegistration {
+                runtime_key: "repo".into(),
+                identity_namespace: namespace.into(),
+                runtime: runtime.clone(),
+                visibility_policy: Arc::new(AllowAllConsoleVisibilityPolicy),
+            });
+            let controller = AccessController::audience_only();
+            // The caller with no subject of a Console that identifies nobody.
+            let view = controller.view_for_subject(None).on_console(false);
+            let read = async |access: Option<(&AccessController, &crate::access::AccessView)>,
+                              method: &str| {
+                handle_console_aggregator_rpc(
+                    Some(aggregator.clone()),
+                    rpc_request_with_params(method, json!({ "runtime_key": "repo" })),
+                    true,
+                    true,
+                    access.map(|(controller, _)| controller),
+                    access.map(|(_, view)| view),
+                    &crate::console_aggregator::ConsoleSendScope::Anonymous,
+                    None,
+                )
+                .await
+            };
+            // One read first: the Console records its runtime's members and
+            // who they are private to.
+            let _ = read(Some((&controller, &view)), "meta/workgraph/list").await;
+            if !view.hides_agent(&format!("{prefix}{PRIVATE}")) {
+                wrong.push(format!(
+                    "{form}: control: the member is not hidden from the caller"
+                ));
+                continue;
+            }
+            for method in lists {
+                let unviewed = read(None, method).await;
+                if !unviewed["error"].is_null()
+                    || !unviewed.to_string().contains(&names_private)
+                    || !unviewed.to_string().contains(&names_free)
+                {
+                    wrong.push(format!(
+                        "{form}, {method}: control: a caller with no access view does not read \
+                         both bindings: {unviewed}"
+                    ));
+                    continue;
+                }
+                let answer = read(Some((&controller, &view)), method).await;
+                compared += 1;
+                if !answer["error"].is_null() || !answer.to_string().contains(&names_free) {
+                    wrong.push(format!(
+                        "{form}, {method}: control: the caller does not read the binding onto a \
+                         name no member holds: {answer}"
+                    ));
+                    continue;
+                }
+                println!(
+                    "ROW: {form}, {method}: names the identity: {}",
+                    answer.to_string().contains(&names_private)
+                );
+                if answer.to_string().contains(&names_private) {
+                    wrong.push(format!(
+                        "{form}, {method}: the caller reads what names the identity"
+                    ));
+                }
+            }
+        }
+        runtime.mob_handle().stop().await?;
+        println!("ROW: {compared} answers compared, {} wrong", wrong.len());
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        Ok(())
+    }
+
+    /// A shared Console's attention list filtered by a target reads, for a
+    /// target that names an identity of the runtime hidden from the caller,
+    /// what it reads for a target no binding names, whether the Console
+    /// names the runtime's identities under a namespace or without one. A
+    /// caller with no access view reads the hidden identity's binding by
+    /// that filter, and the caller reads by its filter the binding onto a
+    /// name no member holds.
+    #[tokio::test]
+    async fn aggregator_attention_list_filtered_by_a_hidden_identity_reads_as_for_a_target_no_binding_names()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        const MOB: &str = "panel-hidden-attention-filter";
+        const PRIVATE: &str = "vault";
+        const FREE: &str = "nobody-here";
+        const UNBOUND: &str = "never-bound";
+        let runtime = Arc::new(
+            crate::UnifiedRuntime::builder()
+                .definition(MobDefinition::from_toml(&format!(
+                    "[mob]\nid = '{MOB}'\n\
+                     [profiles.worker]\nmodel = 'gpt-5.5'\n\
+                     [profiles.worker.tools]\ncomms = true\n"
+                ))?)
+                .default_llm_client(Arc::new(TestClient::for_provider(
+                    meerkat_core::Provider::OpenAI,
+                )))
+                .build()
+                .await?,
+        );
+        runtime
+            .mob_handle()
+            .spawn_spec(
+                SpawnMemberSpec::from_wire(
+                    "worker".to_string(),
+                    PRIVATE.to_string(),
+                    None,
+                    None,
+                    None,
+                )
+                .with_labels(BTreeMap::from([(
+                    crate::access::PRIVATE_TO_LABEL.to_string(),
+                    "person:dana".to_string(),
+                )])),
+            )
+            .await
+            .expect("spawn the private member");
+        let owner_key = |name: &str| format!("mob/{MOB}/agent/{name}");
+        // Bindings written to the WorkGraph directly, as a store of an
+        // earlier release may hold them: one names the private member, one a
+        // name no member holds.
+        let service = runtime.workgraph_service().ok_or("missing work graph")?;
+        for name in [PRIVATE, FREE] {
+            service
+                .create_goal(serde_json::from_value(json!({
+                    "title": "A goal bound past the host's methods",
+                    "target": {
+                        "kind": "owner",
+                        "owner_key": { "kind": "agent", "id": owner_key(name) },
+                    },
+                }))?)
+                .await?;
+        }
+        let filtered = |name: &str| {
+            json!({
+                "runtime_key": "repo",
+                "target": {
+                    "kind": "lowered_owner",
+                    "owner_key": { "kind": "agent", "id": owner_key(name) },
+                },
+            })
+        };
+        let mut wrong = Vec::new();
+        let mut compared = 0usize;
+        for (form, namespace, prefix) in [
+            ("names under a namespace", "repo", "repo/"),
+            ("names without a namespace", "", ""),
+        ] {
+            let aggregator = MetaConsoleAggregator::in_memory();
+            aggregator.register_runtime(crate::console_aggregator::ConsoleRuntimeRegistration {
+                runtime_key: "repo".into(),
+                identity_namespace: namespace.into(),
+                runtime: runtime.clone(),
+                visibility_policy: Arc::new(AllowAllConsoleVisibilityPolicy),
+            });
+            let controller = AccessController::audience_only();
+            // The caller with no subject of a Console that identifies nobody.
+            let view = controller.view_for_subject(None).on_console(false);
+            let read = async |access: Option<(&AccessController, &crate::access::AccessView)>,
+                              method: &str,
+                              params: Value| {
+                handle_console_aggregator_rpc(
+                    Some(aggregator.clone()),
+                    rpc_request_with_params(method, params),
+                    true,
+                    true,
+                    access.map(|(controller, _)| controller),
+                    access.map(|(_, view)| view),
+                    &crate::console_aggregator::ConsoleSendScope::Anonymous,
+                    None,
+                )
+                .await
+            };
+            // One read first: the Console records its runtime's members and
+            // who they are private to.
+            let _ = read(
+                Some((&controller, &view)),
+                "meta/workgraph/list",
+                json!({ "runtime_key": "repo" }),
+            )
+            .await;
+            if !view.hides_agent(&format!("{prefix}{PRIVATE}")) {
+                wrong.push(format!(
+                    "{form}: control: the member is not hidden from the caller"
+                ));
+                continue;
+            }
+            let list = "meta/workgraph/attention/list";
+            let unviewed = read(None, list, filtered(PRIVATE)).await;
+            if !unviewed["error"].is_null() || !unviewed.to_string().contains(&owner_key(PRIVATE)) {
+                wrong.push(format!(
+                    "{form}: control: a caller with no access view does not read the hidden \
+                     identity's binding by its filter: {unviewed}"
+                ));
+                continue;
+            }
+            let free = read(Some((&controller, &view)), list, filtered(FREE)).await;
+            if !free["error"].is_null() || !free.to_string().contains(&owner_key(FREE)) {
+                wrong.push(format!(
+                    "{form}: control: the caller does not read by its filter the binding onto a \
+                     name no member holds: {free}"
+                ));
+                continue;
+            }
+            let hidden = read(Some((&controller, &view)), list, filtered(PRIVATE)).await;
+            let unbound = read(Some((&controller, &view)), list, filtered(UNBOUND)).await;
+            compared += 1;
+            let same = hidden["error"].is_null() && hidden["result"] == unbound["result"];
+            println!(
+                "ROW: {form}: a list filtered by the hidden identity reads as one filtered by a \
+                 target no binding names: {same}"
+            );
+            if !same || hidden.to_string().contains(&owner_key(PRIVATE)) {
+                wrong.push(format!(
+                    "{form}: a list filtered by the hidden identity reads {hidden} where one \
+                     filtered by a target no binding names reads {unbound}"
+                ));
+            }
+        }
+        runtime.mob_handle().stop().await?;
+        println!("ROW: {compared} answers compared, {} wrong", wrong.len());
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn read_only_aggregator_capabilities_omit_mutating_methods() {
         let response = handle_console_aggregator_rpc(
@@ -29992,9 +32640,12 @@ comms = true
             ACTION_AGENT_MEMORY_DELETE, ACTION_AGENT_MEMORY_READ, ACTION_AGENT_MEMORY_WRITE,
             ACTION_AGENT_VIEW, ACTION_MEMORY_QUARANTINE_REVIEW,
         };
-        let identity = Some("lead:main".to_string());
+        let identity = super::ConsoleRequirementTarget::from("lead:main");
         let base = [
-            (ACTION_MEMORY_QUARANTINE_REVIEW, None),
+            (
+                ACTION_MEMORY_QUARANTINE_REVIEW,
+                super::ConsoleRequirementTarget::NoAgent,
+            ),
             (ACTION_AGENT_VIEW, identity.clone()),
             (ACTION_AGENT_MEMORY_READ, identity.clone()),
         ];
@@ -30043,11 +32694,11 @@ comms = true
             Some(vec![
                 (
                     crate::access::ACTION_AGENT_VIEW,
-                    Some("agent-a".to_string())
+                    super::ConsoleRequirementTarget::from("agent-a")
                 ),
                 (
                     crate::access::ACTION_AGENT_SEND,
-                    Some("agent-a".to_string())
+                    super::ConsoleRequirementTarget::from("agent-a")
                 ),
             ])
         );
@@ -30151,7 +32802,10 @@ comms = true
         let params = json!({ "identity": alias });
         assert_eq!(
             super::console_rpc_access_requirements("meta/identity/routing_status", &params),
-            Some(vec![(ACTION_AGENT_VIEW, Some(alias.to_string()))]),
+            Some(vec![(
+                ACTION_AGENT_VIEW,
+                super::ConsoleRequirementTarget::from(alias)
+            )]),
             "routing_status must not become an unmapped console read: an unmapped method is \
              exempt from the access gate AND advertised to every caller"
         );
@@ -30178,7 +32832,10 @@ comms = true
         });
         assert_eq!(
             super::console_rpc_access_requirements("meta/send_status", &params),
-            Some(vec![(ACTION_AGENT_VIEW, Some(identity.to_string()))]),
+            Some(vec![(
+                ACTION_AGENT_VIEW,
+                super::ConsoleRequirementTarget::from(identity)
+            )]),
         );
         assert_eq!(
             super::console_rpc_access_requirements("meta/send_status", &params),
@@ -30196,7 +32853,10 @@ comms = true
                 crate::rpc::mob_methods::MEMBER_TOOL_DECLARATION,
                 &params,
             ),
-            Some(vec![(ACTION_AGENT_VIEW, Some(alias.to_string()))])
+            Some(vec![(
+                ACTION_AGENT_VIEW,
+                super::ConsoleRequirementTarget::from(alias)
+            )])
         );
         for method in [
             crate::rpc::mob_methods::ADOPT_MEMBER_IDENTITY_DECLARATION,
@@ -30204,7 +32864,10 @@ comms = true
         ] {
             assert_eq!(
                 super::console_rpc_access_requirements(method, &params),
-                Some(vec![(ACTION_RUNTIME_ADMIN, None)]),
+                Some(vec![(
+                    ACTION_RUNTIME_ADMIN,
+                    super::ConsoleRequirementTarget::NoAgent
+                )]),
                 "{method} must not become an unmapped console write"
             );
         }
@@ -30215,13 +32878,14 @@ comms = true
     /// binding resolves it to. A role-wide run keeps the spawn grant alone.
     #[test]
     fn run_flow_role_targets_need_the_send_grant_on_every_bound_member() {
+        use super::ConsoleRequirementTarget as On;
         let spawn = crate::access::ACTION_AGENT_SPAWN;
         assert_eq!(
             super::console_rpc_access_requirements(
                 "meta/run_flow",
                 &json!({ "flow_id": "review" }),
             ),
-            Some(vec![(spawn, None)])
+            Some(vec![(spawn, On::NoAgent)])
         );
         let params = json!({
             "flow_id": "review",
@@ -30233,10 +32897,10 @@ comms = true
         assert_eq!(
             super::console_rpc_access_requirements("meta/run_flow", &params),
             Some(vec![
-                (spawn, None),
-                (ACTION_AGENT_SEND, Some("coder-a".to_string())),
-                (ACTION_AGENT_SEND, Some("rev-a1".to_string())),
-                (ACTION_AGENT_SEND, Some("rev-a2".to_string())),
+                (spawn, On::NoAgent),
+                (ACTION_AGENT_SEND, On::from("coder-a")),
+                (ACTION_AGENT_SEND, On::from("rev-a1")),
+                (ACTION_AGENT_SEND, On::from("rev-a2")),
             ])
         );
     }
@@ -40090,6 +42754,7 @@ comms = true
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod console_viewer_resolver_tests {
     use super::*;
@@ -40331,6 +42996,7 @@ mod console_viewer_resolver_tests {
                 expected_caller_scope: None,
                 mob_id: None,
                 member_mob_id: None,
+                notice: None,
             }),
         )
         .await
@@ -41068,6 +43734,7 @@ mod console_human_admission_tests {
                     expected_caller_scope: None,
                     mob_id: None,
                     member_mob_id: None,
+                    notice: None,
                 }),
             )
             .await
@@ -41484,6 +44151,7 @@ mod console_human_admission_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod console_identity_row_keys_tests {
     use super::*;
@@ -42657,6 +45325,7 @@ mod console_token_lapse_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod console_human_currentness_tests {
     //! Evidence that a Console human is current: observed under the
@@ -44022,6 +46691,7 @@ mod console_human_currentness_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod mob_announcement_console_access_tests {
     use super::*;
 
@@ -44072,7 +46742,10 @@ mod mob_announcement_console_access_tests {
         for (method, mutating) in CLASSIFIED {
             assert_eq!(
                 console_rpc_access_requirements(method, &json!({})),
-                Some(vec![(ACTION_RUNTIME_ADMIN, None)]),
+                Some(vec![(
+                    ACTION_RUNTIME_ADMIN,
+                    ConsoleRequirementTarget::NoAgent
+                )]),
                 "{method}"
             );
             assert_eq!(
@@ -44090,19 +46763,30 @@ mod mob_announcement_console_access_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod mob_hosting_console_access_tests {
     use super::*;
 
     /// The console takes the methods over the mobs of the host and their
     /// split into reads and changes from the family's own module, and
-    /// every method, the reads included, needs the runtime admin grant
-    /// with no resource.
+    /// every method but the standing, the other reads included, needs the
+    /// runtime admin grant with no resource. A mob's standing needs no
+    /// grant at the entry, as the member list needs none.
     #[test]
-    fn every_method_over_the_mobs_of_the_host_needs_runtime_admin_on_the_console() {
+    fn every_method_over_the_mobs_of_the_host_but_the_standing_needs_runtime_admin_on_the_console()
+    {
         for method in crate::rpc::mob_hosting::MOB_HOSTING_METHODS {
+            let required = if *method == crate::rpc::mob_hosting::MOBS_STANDING {
+                None
+            } else {
+                Some(vec![(
+                    ACTION_RUNTIME_ADMIN,
+                    ConsoleRequirementTarget::NoAgent,
+                )])
+            };
             assert_eq!(
                 console_rpc_access_requirements(method, &json!({"mob_id": "b"})),
-                Some(vec![(ACTION_RUNTIME_ADMIN, None)]),
+                required,
                 "{method}"
             );
             assert_eq!(
@@ -44123,6 +46807,7 @@ mod mob_hosting_console_access_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod tool_grant_console_access_tests {
     use super::*;
 
@@ -44133,17 +46818,15 @@ mod tool_grant_console_access_tests {
     #[test]
     fn the_console_gates_grant_writes_on_the_manage_action_and_reads_on_view() {
         let params = json!({ "identity": "agent-a" });
+        let agent_a = ConsoleRequirementTarget::from("agent-a");
         assert_eq!(
             console_rpc_access_requirements("meta/tool_grants/grant", &params),
-            Some(vec![(
-                "agent.tool_grants.manage",
-                Some("agent-a".to_string())
-            )])
+            Some(vec![("agent.tool_grants.manage", agent_a.clone())])
         );
         for method in ["meta/tool_grants/list", "meta/tool_grants/audit"] {
             assert_eq!(
                 console_rpc_access_requirements(method, &params),
-                Some(vec![(ACTION_AGENT_VIEW, Some("agent-a".to_string()))]),
+                Some(vec![(ACTION_AGENT_VIEW, agent_a.clone())]),
                 "{method}"
             );
             assert!(!is_console_mutating_rpc_method(method), "{method}");
@@ -44162,6 +46845,7 @@ mod tool_grant_console_access_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod identity_family_console_access_tests {
     use super::*;
     use crate::rpc::identity_methods::{
@@ -44172,23 +46856,25 @@ mod identity_family_console_access_tests {
     /// one agent `agent.identity.manage` on that agent, its removal
     /// `agent.identity.remove` on it and the hold of the mob's changes
     /// `runtime.admin`; the reads need `agent.view`, a get on the agent it
-    /// names. A read-only console refuses exactly the family's writers, and
-    /// every method names its members in the member field table, a create
-    /// the agents it creates.
+    /// names, and the four that name no agent on some agent of the mob the
+    /// request is for. A read-only console refuses exactly the family's
+    /// writers, and every method names its members in the member field
+    /// table, a create the agents it creates.
     #[test]
     fn the_console_gates_identity_changes_on_their_actions_and_reads_on_view() {
+        use ConsoleRequirementTarget as On;
         let named = json!({
             "request_id": "r-1",
             "name": "scout",
             "expected_spec_digest": "sha256:00",
         });
-        let scout = Some("scout".to_string());
+        let scout = On::from("scout");
         assert_eq!(
             console_rpc_access_requirements(
                 "meta/identity/create",
                 &json!({ "agents": [{ "name": "scout", "profile": "worker" }] })
             ),
-            Some(vec![("agent.identity.create", None)])
+            Some(vec![("agent.identity.create", On::NoAgent)])
         );
         for method in [
             "meta/identity/update",
@@ -44208,14 +46894,14 @@ mod identity_family_console_access_tests {
         );
         assert_eq!(
             console_rpc_access_requirements("meta/identity/changes_hold", &json!({ "held": true })),
-            Some(vec![(ACTION_RUNTIME_ADMIN, None)])
+            Some(vec![(ACTION_RUNTIME_ADMIN, On::NoAgent)])
         );
         assert_eq!(
             console_rpc_access_requirements(
                 "meta/identity/settle_preparation",
                 &json!({ "request_id": "r-1", "name": "scout" })
             ),
-            Some(vec![(ACTION_RUNTIME_ADMIN, None)])
+            Some(vec![(ACTION_RUNTIME_ADMIN, On::NoAgent)])
         );
         assert_eq!(
             console_method_members(
@@ -44226,7 +46912,7 @@ mod identity_family_console_access_tests {
         );
         assert_eq!(
             console_rpc_access_requirements("meta/identity/get", &json!({ "name": "scout" })),
-            Some(vec![(ACTION_AGENT_VIEW, scout)])
+            Some(vec![(ACTION_AGENT_VIEW, scout.clone())])
         );
         // A plan is judged as the change it plans, on the agent it names.
         let planned = |change: &str| {
@@ -44239,30 +46925,34 @@ mod identity_family_console_access_tests {
                 "meta/identity/plan",
                 &json!({"change": "create", "agents": [{"name": "scout", "profile": "worker"}]})
             ),
-            Some(vec![("agent.identity.create", None)])
+            Some(vec![("agent.identity.create", On::NoAgent)])
         );
         for change in ["update", "archive", "unarchive", "adopt"] {
             assert_eq!(
                 planned(change),
-                Some(vec![("agent.identity.manage", Some("scout".to_string()))]),
+                Some(vec![("agent.identity.manage", scout.clone())]),
                 "{change}"
             );
         }
         assert_eq!(
             planned("remove"),
-            Some(vec![("agent.identity.remove", Some("scout".to_string()))])
+            Some(vec![("agent.identity.remove", scout)])
         );
+        // The four that name no agent, whatever else a request of one
+        // names: each answers what is its caller's of the request's mob.
         for method in [
             "meta/identity/list",
             "meta/identity/directory",
             "meta/identity/operation",
             "meta/identity/withdraw",
         ] {
-            assert_eq!(
-                console_rpc_access_requirements(method, &json!({})),
-                Some(vec![(ACTION_AGENT_VIEW, None)]),
-                "{method}"
-            );
+            for params in [json!({}), json!({ "name": "scout", "identity": "scout" })] {
+                assert_eq!(
+                    console_rpc_access_requirements(method, &params),
+                    Some(vec![(ACTION_AGENT_VIEW, On::SomeAgentOfTheMob)]),
+                    "{method} {params}"
+                );
+            }
         }
         for method in IDENTITY_FAMILY_METHODS {
             assert_eq!(
@@ -44287,9 +46977,1477 @@ mod identity_family_console_access_tests {
             ["scout"]
         );
     }
+
+    /// The Console's check of a change that carries tool overrides does not
+    /// depend on how the request was spelled. The family reads `set` and
+    /// each agent of `agents` through a typed request, and a typed request
+    /// is also read from a JSON array, by position: such a `set` has no key
+    /// for a lookup to find and is a full member for the family. So a
+    /// `set`, an agent or a `tool_overrides` that is present and is no JSON
+    /// object counts as carrying the member. Where the access rules are not
+    /// enforced, every caller but an administrator is refused it exactly as
+    /// the object form, on an update, on the plan of one and on the plan of
+    /// a create; where they are enforced, an update that spells it any way
+    /// needs the tools action on the agent it names. A request that passes
+    /// this check is the family's to refuse as malformed.
+    #[test]
+    fn the_check_of_tool_overrides_holds_however_the_member_is_spelled()
+    -> Result<(), crate::access::AccessConfigError> {
+        const ADMIN: &str = "root@example.test";
+        const EDITS: &str = "edits@example.test";
+        const MANAGES: &str = "manages@example.test";
+        let overrides = json!({ "families": { "shell": "enable" } });
+        // `AgentSet` by position: its ninth member is `tool_overrides`.
+        let set_by_position = json!([null, null, null, null, [], null, null, null, overrides]);
+        // `AgentSpec` by position: its eleventh member is `tool_overrides`.
+        let agent_by_position = json!([
+            "pilot",
+            "worker",
+            null,
+            [],
+            null,
+            {},
+            null,
+            [],
+            null,
+            null,
+            overrides
+        ]);
+        let update = |set: Value| {
+            json!({
+                "request_id": "r-1",
+                "name": "scout",
+                "expected_spec_digest": "sha256:00",
+                "set": set,
+            })
+        };
+        let plan = |mut params: Value, change: &str| {
+            params["change"] = json!(change);
+            params
+        };
+        let denied = |agent: Value| {
+            Some((
+                ACCESS_DENIED_RPC_CODE,
+                json!("access_denied"),
+                json!("agent.tool_grants.manage"),
+                agent,
+            ))
+        };
+        let answered = |view: Option<&AccessView>, method: &str, params: &Value| {
+            console_rpc_access_violation(view, method, params).map(|error| {
+                let data = error.data.unwrap_or(Value::Null);
+                (
+                    error.code,
+                    data["kind"].clone(),
+                    data["action"].clone(),
+                    data["resource"].clone(),
+                )
+            })
+        };
+        // Each request with the agent its refusal names.
+        let spelled = [
+            (
+                "the object form",
+                "meta/identity/update",
+                update(json!({ "tool_overrides": overrides })),
+                json!("scout"),
+            ),
+            (
+                "set by position",
+                "meta/identity/update",
+                update(set_by_position.clone()),
+                json!("scout"),
+            ),
+            (
+                "set by position, planned",
+                "meta/identity/plan",
+                plan(update(set_by_position), "update"),
+                json!("scout"),
+            ),
+            (
+                "set that is a text",
+                "meta/identity/update",
+                update(json!("tool_overrides")),
+                json!("scout"),
+            ),
+            (
+                "the member by position",
+                "meta/identity/update",
+                update(json!({ "tool_overrides": [{ "shell": "enable" }] })),
+                json!("scout"),
+            ),
+            (
+                "an agent by position, planned",
+                "meta/identity/plan",
+                plan(
+                    json!({ "request_id": "r-1", "agents": [agent_by_position] }),
+                    "create",
+                ),
+                Value::Null,
+            ),
+            (
+                "agents that is no list, planned",
+                "meta/identity/plan",
+                plan(
+                    json!({ "request_id": "r-1", "agents": { "0": { "name": "pilot" } } }),
+                    "create",
+                ),
+                Value::Null,
+            ),
+        ];
+        let configured = |enabled: bool| {
+            let rule = |id: &str, subject: &str, actions: &[&str]| crate::access::AccessRule {
+                id: id.to_string(),
+                subjects: vec![subject.to_string()],
+                actions: actions.iter().map(ToString::to_string).collect(),
+                ..crate::access::AccessRule::default()
+            };
+            let changes = [
+                ACTION_AGENT_VIEW,
+                crate::access::ACTION_AGENT_IDENTITY_CREATE,
+                crate::access::ACTION_AGENT_IDENTITY_MANAGE,
+            ];
+            let controller =
+                crate::access::AccessController::new(crate::access::AccessControlConfig {
+                    enabled,
+                    admins: vec![ADMIN.to_string()],
+                    rules: vec![
+                        rule("changes-agents", EDITS, &changes),
+                        rule("changes-tools", EDITS, &[ACTION_AGENT_TOOL_GRANTS_MANAGE]),
+                        rule("manages-agents", MANAGES, &changes),
+                    ],
+                    ..crate::access::AccessControlConfig::default()
+                })?;
+            controller.record_agent_attributes(crate::access::AgentResourceAttributes {
+                identity: "scout".to_string(),
+                agent_id: Some("scout".to_string()),
+                role: Some("worker".to_string()),
+                labels: std::collections::BTreeMap::new(),
+            });
+            Ok::<_, crate::access::AccessConfigError>(controller)
+        };
+        // Rules not enforced: every caller but the administrator is
+        // refused, whatever the rules name and however the member is
+        // spelled.
+        let controller = configured(false)?;
+        for (form, method, params, agent) in &spelled {
+            for subject in [Some(EDITS), Some(MANAGES), None] {
+                let view = controller.view_for_subject(subject);
+                assert_eq!(
+                    answered(Some(&view), method, params),
+                    denied(agent.clone()),
+                    "{form}: rules not enforced, {subject:?}"
+                );
+            }
+            let admin = controller.view_for_subject(Some(ADMIN));
+            assert_eq!(
+                answered(Some(&admin), method, params),
+                None,
+                "{form}: rules not enforced, the administrator"
+            );
+        }
+        // Rules enforced. An update that spells the member any way needs
+        // the tools action on the agent it names: the person who only
+        // manages is refused for it exactly as for the object form, and
+        // the person the rules give the tools passes to the family, which
+        // refuses a spelling by position as malformed. A create names no
+        // agent to judge the tools action on, so no spelling of one is
+        // refused for it here: the family reads it, refuses a spelling by
+        // position, and asks the right of each agent it would make.
+        let controller = configured(true)?;
+        for (form, method, params, agent) in &spelled {
+            let manages = controller.view_for_subject(Some(MANAGES));
+            let edits = controller.view_for_subject(Some(EDITS));
+            let admin = controller.view_for_subject(Some(ADMIN));
+            if agent.is_null() {
+                // Both persons may create an agent, which is all the
+                // Console asks of a create: it refuses neither, and leaves
+                // the request to the family.
+                for (who, view) in [("manages", &manages), ("edits", &edits)] {
+                    assert_eq!(
+                        answered(Some(view), method, params),
+                        None,
+                        "{form}: rules enforced, {who}"
+                    );
+                }
+            } else {
+                assert_eq!(
+                    answered(Some(&manages), method, params),
+                    denied(agent.clone()),
+                    "{form}: rules enforced, the person who only manages"
+                );
+                assert_eq!(
+                    answered(Some(&edits), method, params),
+                    None,
+                    "{form}: rules enforced, the person the rules give the tools"
+                );
+            }
+            assert_eq!(
+                answered(Some(&admin), method, params),
+                None,
+                "{form}: rules enforced, the administrator"
+            );
+        }
+        // A Console with no access configuration has nobody.
+        for (form, method, params, agent) in &spelled {
+            assert_eq!(
+                answered(None, method, params),
+                denied(agent.clone()),
+                "{form}: no access configuration"
+            );
+        }
+        Ok(())
+    }
+
+    /// The read of an agent's tools needs `agent.view`, on the agent it
+    /// names and on no agent for a read of a profile alone; it changes
+    /// nothing, so a read-only Console serves it. What it says of who may
+    /// change the tools is what a change by the same caller would meet
+    /// before the family is asked, in that order: a Console that changes
+    /// nothing for the caller, a candidate launch, and the access check.
+    /// The last is the access check's own answer to an update of the agent
+    /// the read names that carries tool overrides. Where the rules are
+    /// enforced it is said per agent: a person the rules give the tools of
+    /// one agent may change that agent's and is told the refusal for
+    /// another's. A read of a profile alone names no agent: it says a
+    /// person may change the tools only where they may create an agent
+    /// and hold the tools action under a rule with no selector. Where the
+    /// rules are not enforced, and on a Console with no access
+    /// configuration, only an administrator is told they may.
+    #[test]
+    fn the_read_of_an_agents_tools_needs_view_and_says_what_a_change_would_meet()
+    -> Result<(), crate::access::AccessConfigError> {
+        use crate::rpc::identity_methods::{IDENTITY_TOOLS_READ, IDENTITY_UPDATE};
+        const ADMIN: &str = "root@example.test";
+        const OF_THE_SCOUT: &str = "scout-tools@example.test";
+        const MANAGES: &str = "manages@example.test";
+        const VIEWS: &str = "views@example.test";
+        const OF_EVERY_AGENT: &str = "every-tools@example.test";
+        const TOOLS_AND_NO_CREATE: &str = "tools-only@example.test";
+
+        assert_eq!(IDENTITY_TOOLS_READ, "meta/identity/tools");
+        assert_eq!(
+            console_rpc_access_requirements(IDENTITY_TOOLS_READ, &json!({ "name": "scout" })),
+            Some(vec![(
+                ACTION_AGENT_VIEW,
+                ConsoleRequirementTarget::from("scout")
+            )])
+        );
+        assert_eq!(
+            console_rpc_access_requirements(IDENTITY_TOOLS_READ, &json!({ "profile": "worker" })),
+            Some(vec![(ACTION_AGENT_VIEW, ConsoleRequirementTarget::NoAgent)])
+        );
+        assert!(!is_console_mutating_rpc_method(IDENTITY_TOOLS_READ));
+        assert!(console_method_is_served_per_mob(IDENTITY_TOOLS_READ));
+        assert_eq!(
+            console_method_members(IDENTITY_TOOLS_READ, &json!({ "name": "scout" })),
+            ["scout"]
+        );
+        assert!(
+            console_method_members(IDENTITY_TOOLS_READ, &json!({ "profile": "worker" })).is_empty()
+        );
+
+        let update = |name: &str| {
+            json!({
+                "request_id": "r-1",
+                "name": name,
+                "expected_spec_digest": "sha256:00",
+                "set": { "tool_overrides": { "families": { "memory": "disable" } } },
+            })
+        };
+        let read_of = |name: &str| json!({ "name": name });
+        let of_the_profile = json!({ "profile": "worker" });
+        let said = |view: Option<&AccessView>, read: &Value| {
+            console_tools_change_refused(true, true, view, true, IDENTITY_TOOLS_READ, read)
+        };
+        let configured = |enabled: bool| {
+            let rule = |id: &str, subject: &str, actions: &[&str], agents: &[&str]| {
+                crate::access::AccessRule {
+                    id: id.to_string(),
+                    subjects: vec![subject.to_string()],
+                    actions: actions.iter().map(ToString::to_string).collect(),
+                    agents: agents.iter().map(ToString::to_string).collect(),
+                    ..crate::access::AccessRule::default()
+                }
+            };
+            let controller =
+                crate::access::AccessController::new(crate::access::AccessControlConfig {
+                    enabled,
+                    admins: vec![ADMIN.to_string()],
+                    rules: vec![
+                        rule(
+                            "scout-person-changes-agents",
+                            OF_THE_SCOUT,
+                            &[
+                                ACTION_AGENT_VIEW,
+                                crate::access::ACTION_AGENT_IDENTITY_CREATE,
+                                crate::access::ACTION_AGENT_IDENTITY_MANAGE,
+                            ],
+                            &[],
+                        ),
+                        rule(
+                            "tools-of-the-scout",
+                            OF_THE_SCOUT,
+                            &[ACTION_AGENT_TOOL_GRANTS_MANAGE],
+                            &["scout"],
+                        ),
+                        rule(
+                            "manages-agents",
+                            MANAGES,
+                            &[
+                                ACTION_AGENT_VIEW,
+                                crate::access::ACTION_AGENT_IDENTITY_MANAGE,
+                            ],
+                            &[],
+                        ),
+                        rule("views-agents", VIEWS, &[ACTION_AGENT_VIEW], &[]),
+                        rule(
+                            "every-agents-person",
+                            OF_EVERY_AGENT,
+                            &[
+                                ACTION_AGENT_VIEW,
+                                crate::access::ACTION_AGENT_IDENTITY_CREATE,
+                                crate::access::ACTION_AGENT_IDENTITY_MANAGE,
+                                ACTION_AGENT_TOOL_GRANTS_MANAGE,
+                            ],
+                            &[],
+                        ),
+                        rule(
+                            "tools-and-no-create",
+                            TOOLS_AND_NO_CREATE,
+                            &[ACTION_AGENT_VIEW, ACTION_AGENT_TOOL_GRANTS_MANAGE],
+                            &[],
+                        ),
+                    ],
+                    ..crate::access::AccessControlConfig::default()
+                })?;
+            for identity in ["scout", "ledger"] {
+                controller.record_agent_attributes(crate::access::AgentResourceAttributes {
+                    identity: identity.to_string(),
+                    agent_id: Some(identity.to_string()),
+                    role: Some("worker".to_string()),
+                    labels: std::collections::BTreeMap::new(),
+                });
+            }
+            Ok::<_, crate::access::AccessConfigError>(controller)
+        };
+        for enabled in [true, false] {
+            let controller = configured(enabled)?;
+            for subject in [
+                Some(ADMIN),
+                Some(OF_THE_SCOUT),
+                Some(MANAGES),
+                Some(VIEWS),
+                None,
+            ] {
+                let view = controller.view_for_subject(subject);
+                for agent in ["scout", "ledger"] {
+                    // The read says exactly what the access check answers
+                    // the change, and names its kind.
+                    let refused =
+                        console_rpc_access_violation(Some(&view), IDENTITY_UPDATE, &update(agent));
+                    assert_eq!(
+                        said(Some(&view), &read_of(agent)).map(|kind| json!(kind)),
+                        refused
+                            .and_then(|error| error.data)
+                            .map(|data| data["kind"].clone()),
+                        "enforced {enabled}, {subject:?}, {agent}"
+                    );
+                }
+                // What comes before the access check comes before it here.
+                for (can_mutate, speaks, kind) in [
+                    (false, true, "read_only"),
+                    (false, false, "read_only"),
+                    (true, false, "candidate_launch"),
+                ] {
+                    assert_eq!(
+                        console_tools_change_refused(
+                            can_mutate,
+                            speaks,
+                            Some(&view),
+                            true,
+                            IDENTITY_TOOLS_READ,
+                            &read_of("scout"),
+                        ),
+                        Some(kind),
+                        "{subject:?}"
+                    );
+                }
+            }
+        }
+
+        // Rules enforced: per agent, and per person.
+        let controller = configured(true)?;
+        let scouts_person = controller.view_for_subject(Some(OF_THE_SCOUT));
+        assert_eq!(said(Some(&scouts_person), &read_of("scout")), None);
+        assert_eq!(
+            said(Some(&scouts_person), &read_of("ledger")),
+            Some("access_denied")
+        );
+        for subject in [MANAGES, VIEWS] {
+            let view = controller.view_for_subject(Some(subject));
+            for agent in ["scout", "ledger"] {
+                assert_eq!(
+                    said(Some(&view), &read_of(agent)),
+                    Some("access_denied"),
+                    "{subject}, {agent}"
+                );
+            }
+        }
+        let admin = controller.view_for_subject(Some(ADMIN));
+        for agent in ["scout", "ledger"] {
+            assert_eq!(said(Some(&admin), &read_of(agent)), None, "{agent}");
+        }
+        // A profile alone names no agent to ask the tools action of. The
+        // read says the caller may change the tools only where the caller
+        // may create an agent and holds the tools action whatever the
+        // agent: under a rule with no selector. The scout's person holds
+        // it for the scout alone, so the read refuses, though a create of
+        // an agent the rule gives would pass.
+        assert_eq!(
+            said(Some(&scouts_person), &of_the_profile),
+            Some("access_denied")
+        );
+        assert_eq!(
+            said(
+                Some(&controller.view_for_subject(Some(OF_EVERY_AGENT))),
+                &of_the_profile
+            ),
+            None
+        );
+        // The tools action with no selector, and no create.
+        assert_eq!(
+            said(
+                Some(&controller.view_for_subject(Some(TOOLS_AND_NO_CREATE))),
+                &of_the_profile
+            ),
+            Some("access_denied")
+        );
+        assert_eq!(
+            said(
+                Some(&controller.view_for_subject(Some(MANAGES))),
+                &of_the_profile
+            ),
+            Some("access_denied")
+        );
+        assert_eq!(said(Some(&admin), &of_the_profile), None);
+
+        // Rules not enforced: only the administrator, whatever the rules
+        // name.
+        let controller = configured(false)?;
+        for subject in [Some(OF_THE_SCOUT), Some(MANAGES), Some(VIEWS), None] {
+            let view = controller.view_for_subject(subject);
+            for read in [read_of("scout"), read_of("ledger"), of_the_profile.clone()] {
+                assert_eq!(
+                    said(Some(&view), &read),
+                    Some("access_denied"),
+                    "{subject:?}, {read}"
+                );
+            }
+        }
+        let admin = controller.view_for_subject(Some(ADMIN));
+        assert_eq!(said(Some(&admin), &read_of("scout")), None);
+        assert_eq!(said(Some(&admin), &of_the_profile), None);
+
+        // A Console with no access configuration has nobody who changes
+        // them.
+        assert_eq!(said(None, &read_of("scout")), Some("access_denied"));
+        assert_eq!(said(None, &of_the_profile), Some("access_denied"));
+
+        // A mob whose family is not the launch's own: nothing there could
+        // ask a caller's right on an agent, so the Console refuses every
+        // caller but an administrator, with rules enforced or not, and
+        // whatever the rules give the caller.
+        for enabled in [true, false] {
+            let controller = configured(enabled)?;
+            for subject in [Some(OF_THE_SCOUT), Some(MANAGES), Some(VIEWS), None] {
+                let view = controller.view_for_subject(subject);
+                for read in [read_of("scout"), read_of("ledger"), of_the_profile.clone()] {
+                    assert_eq!(
+                        console_tools_change_refused(
+                            true,
+                            true,
+                            Some(&view),
+                            false,
+                            IDENTITY_TOOLS_READ,
+                            &read,
+                        ),
+                        Some("access_denied"),
+                        "another family, enforced {enabled}, {subject:?}, {read}"
+                    );
+                }
+            }
+            let admin = controller.view_for_subject(Some(ADMIN));
+            assert_eq!(
+                console_tools_change_refused(
+                    true,
+                    true,
+                    Some(&admin),
+                    false,
+                    IDENTITY_TOOLS_READ,
+                    &read_of("scout"),
+                ),
+                None,
+                "another family, enforced {enabled}, the administrator"
+            );
+        }
+        Ok(())
+    }
+
+    /// The Console judges a change of tools by its caller's right only
+    /// where the mob's family is the launch's own, which alone is handed
+    /// the caller's view. An administrator is left to the family whichever
+    /// it is. Any other caller: by right where the rules are enforced and
+    /// the family is the launch's own; refused, and the launch's own
+    /// family told so, where the rules are not enforced; refused by the
+    /// Console alone where the family is another composition's, with rules
+    /// enforced or not, and on a Console with no access configuration.
+    #[test]
+    fn the_console_judges_by_right_only_for_the_launchs_own_family()
+    -> Result<(), crate::access::AccessConfigError> {
+        use crate::rpc::identity_methods::SurfaceTools;
+        const ADMIN: &str = "root@example.test";
+        const PERSON: &str = "person@example.test";
+        let configured = |enabled: bool| {
+            crate::access::AccessController::new(crate::access::AccessControlConfig {
+                enabled,
+                admins: vec![ADMIN.to_string()],
+                rules: vec![crate::access::AccessRule {
+                    id: "every-action".to_string(),
+                    subjects: vec![PERSON.to_string()],
+                    actions: vec!["*".to_string()],
+                    ..crate::access::AccessRule::default()
+                }],
+                ..crate::access::AccessControlConfig::default()
+            })
+        };
+        let judged =
+            |view: Option<&AccessView>, launchs_own_family: bool| match console_surface_tools(
+                view,
+                launchs_own_family,
+            ) {
+                SurfaceTools::Left => "left",
+                SurfaceTools::Refused(_) => "refused",
+                SurfaceTools::RefusedAlone(_) => "refused alone",
+                SurfaceTools::ByRight(_) => "by right",
+            };
+        let enforced = configured(true)?;
+        let open = configured(false)?;
+        for (controller, by_the_rules) in [(&enforced, "by right"), (&open, "refused")] {
+            let admin = controller.view_for_subject(Some(ADMIN));
+            for launchs_own_family in [true, false] {
+                assert_eq!(judged(Some(&admin), launchs_own_family), "left");
+            }
+            for subject in [Some(PERSON), None] {
+                let view = controller.view_for_subject(subject);
+                assert_eq!(judged(Some(&view), true), by_the_rules, "{subject:?}");
+                assert_eq!(judged(Some(&view), false), "refused alone", "{subject:?}");
+            }
+        }
+        assert_eq!(judged(None, true), "refused");
+        assert_eq!(judged(None, false), "refused alone");
+        Ok(())
+    }
+
+    /// An update that carries tool overrides, and its plan, needs
+    /// `agent.tool_grants.manage` beside its own action, on the agent it
+    /// names. An empty value carries them (it resets the agent's tools); a
+    /// null member and an absent one carry none, and the request then needs
+    /// what it needed before. No other change of an agent is given the
+    /// action. A create needs its own action alone here, with or without
+    /// tool overrides: it names no agent to judge the tools action on, and
+    /// the family asks it of each agent the create would make.
+    #[test]
+    fn an_update_that_carries_tool_overrides_also_needs_the_tool_grants_action() {
+        let scout = ConsoleRequirementTarget::from("scout");
+        let update = |set: Value| {
+            json!({
+                "request_id": "r-1",
+                "name": "scout",
+                "expected_spec_digest": "sha256:00",
+                "set": set,
+            })
+        };
+        let create = |agent: Value| json!({ "request_id": "r-1", "agents": [agent] });
+        let planned = |change: &str, mut params: Value| {
+            params["change"] = json!(change);
+            console_rpc_access_requirements("meta/identity/plan", &params)
+        };
+        let manage_and_tools = Some(vec![
+            ("agent.identity.manage", scout.clone()),
+            ("agent.tool_grants.manage", scout.clone()),
+        ]);
+        let manage_alone = Some(vec![("agent.identity.manage", scout)]);
+        let create_alone = Some(vec![(
+            "agent.identity.create",
+            ConsoleRequirementTarget::NoAgent,
+        )]);
+
+        let overridden = json!({ "tool_overrides": { "families": { "shell": "enable" } } });
+        let reset = json!({ "tool_overrides": {} });
+        for set in [overridden.clone(), reset] {
+            assert_eq!(
+                console_rpc_access_requirements("meta/identity/update", &update(set.clone())),
+                manage_and_tools,
+                "{set}"
+            );
+            assert_eq!(
+                planned("update", update(set.clone())),
+                manage_and_tools,
+                "{set}"
+            );
+        }
+        for set in [
+            json!({ "display_name": "Scout" }),
+            json!({ "tool_overrides": null }),
+            json!({}),
+        ] {
+            assert_eq!(
+                console_rpc_access_requirements("meta/identity/update", &update(set.clone())),
+                manage_alone,
+                "{set}"
+            );
+            assert_eq!(
+                planned("update", update(set.clone())),
+                manage_alone,
+                "{set}"
+            );
+        }
+
+        let with_tools = json!({
+            "name": "scout",
+            "profile": "worker",
+            "tool_overrides": { "families": { "memory": "disable" } },
+        });
+        let without = json!({ "name": "scout", "profile": "worker" });
+        assert_eq!(
+            console_rpc_access_requirements("meta/identity/create", &create(with_tools.clone())),
+            create_alone
+        );
+        assert_eq!(planned("create", create(with_tools.clone())), create_alone);
+        // A create needs its own action alone, whichever of its agents
+        // carries tool overrides.
+        assert_eq!(
+            console_rpc_access_requirements(
+                "meta/identity/create",
+                &json!({ "agents": [without, with_tools] })
+            ),
+            create_alone
+        );
+        assert_eq!(
+            console_rpc_access_requirements("meta/identity/create", &create(without.clone())),
+            create_alone
+        );
+        assert_eq!(planned("create", create(without)), create_alone);
+
+        // A change that sets nothing takes no second action from a member
+        // it does not read.
+        for method in [
+            "meta/identity/archive",
+            "meta/identity/unarchive",
+            "meta/identity/adopt",
+        ] {
+            assert_eq!(
+                console_rpc_access_requirements(method, &update(overridden.clone())),
+                manage_alone,
+                "{method}"
+            );
+        }
+    }
+
+    /// The access check of a change that carries tool overrides.
+    ///
+    /// Where the access rules are enforced, an update (and its plan) needs
+    /// its own action and `agent.tool_grants.manage` on the agent it names:
+    /// a person the rules give both on that agent passes to the family, a
+    /// person they give the tools of another agent only, or none, is
+    /// refused `access_denied` with `agent.tool_grants.manage` and the
+    /// agent, and a person with the tools action and without the update's
+    /// own is refused for that. A create needs its own action here; the
+    /// tools action is the family's to ask, of each agent the create would
+    /// make. An administrator passes everything.
+    ///
+    /// Where the rules are not enforced, only an administrator (a subject
+    /// the access configuration lists in `admins`) changes an agent's
+    /// tools, in both directions: every other caller is refused
+    /// `access_denied` with `agent.tool_grants.manage` and the agent an
+    /// update names, whatever the rules name, and so is every caller of a
+    /// Console with no access configuration. The same callers' changes that
+    /// carry no overrides are judged as before.
+    #[test]
+    fn the_console_judges_tool_overrides_by_the_callers_right_on_the_agent()
+    -> Result<(), crate::access::AccessConfigError> {
+        const ADMIN: &str = "root@example.test";
+        const EDITS: &str = "edits@example.test";
+        const SCOUT_TOOLS: &str = "scout-tools@example.test";
+        const ALL_TOOLS: &str = "all-tools@example.test";
+        const ONLY_TOOLS: &str = "only-tools@example.test";
+        const NO_RULE: &str = "no-rule@example.test";
+        let actions =
+            |actions: &[&str]| -> Vec<String> { actions.iter().map(ToString::to_string).collect() };
+        let changes = [
+            crate::access::ACTION_AGENT_VIEW,
+            crate::access::ACTION_AGENT_IDENTITY_CREATE,
+            crate::access::ACTION_AGENT_IDENTITY_MANAGE,
+        ];
+        let configured = |enabled: bool| {
+            let controller =
+                crate::access::AccessController::new(crate::access::AccessControlConfig {
+                    enabled,
+                    admins: vec![ADMIN.to_string()],
+                    rules: vec![
+                        crate::access::AccessRule {
+                            id: "changes-agents".to_string(),
+                            subjects: vec![
+                                EDITS.to_string(),
+                                SCOUT_TOOLS.to_string(),
+                                ALL_TOOLS.to_string(),
+                            ],
+                            actions: actions(&changes),
+                            ..crate::access::AccessRule::default()
+                        },
+                        crate::access::AccessRule {
+                            id: "tools-of-scout".to_string(),
+                            subjects: vec![SCOUT_TOOLS.to_string()],
+                            actions: actions(&[ACTION_AGENT_TOOL_GRANTS_MANAGE]),
+                            agents: vec!["scout".to_string()],
+                            ..crate::access::AccessRule::default()
+                        },
+                        crate::access::AccessRule {
+                            id: "tools-of-every-agent".to_string(),
+                            subjects: vec![ALL_TOOLS.to_string()],
+                            actions: actions(&[ACTION_AGENT_TOOL_GRANTS_MANAGE]),
+                            ..crate::access::AccessRule::default()
+                        },
+                        crate::access::AccessRule {
+                            id: "views-and-tools-and-no-change".to_string(),
+                            subjects: vec![ONLY_TOOLS.to_string()],
+                            actions: actions(&[
+                                crate::access::ACTION_AGENT_VIEW,
+                                ACTION_AGENT_TOOL_GRANTS_MANAGE,
+                            ]),
+                            ..crate::access::AccessRule::default()
+                        },
+                    ],
+                    ..crate::access::AccessControlConfig::default()
+                })?;
+            for identity in ["scout", "ledger"] {
+                controller.record_agent_attributes(crate::access::AgentResourceAttributes {
+                    identity: identity.to_string(),
+                    agent_id: Some(identity.to_string()),
+                    role: Some("worker".to_string()),
+                    labels: std::collections::BTreeMap::new(),
+                });
+            }
+            Ok::<_, crate::access::AccessConfigError>(controller)
+        };
+        // What the check answers: nothing, or the refusal's code with its
+        // typed kind, action and agent.
+        let answered = |view: Option<&AccessView>, method: &str, params: &Value| {
+            console_rpc_access_violation(view, method, params).map(|error| {
+                let data = error.data.unwrap_or(Value::Null);
+                (
+                    error.code,
+                    data["kind"].clone(),
+                    data["action"].clone(),
+                    data["resource"].clone(),
+                )
+            })
+        };
+        let denied = |action: &str, agent: Value| {
+            Some((
+                ACCESS_DENIED_RPC_CODE,
+                json!("access_denied"),
+                json!(action),
+                agent,
+            ))
+        };
+        let denied_tools = |agent: Value| denied("agent.tool_grants.manage", agent);
+        let update = |name: &str, set: Value| {
+            json!({
+                "request_id": "r-1",
+                "name": name,
+                "expected_spec_digest": "sha256:00",
+                "set": set,
+            })
+        };
+        let plan = |mut params: Value, change: &str| {
+            params["change"] = json!(change);
+            params
+        };
+        let create = |agent: Value| json!({ "request_id": "r-1", "agents": [agent] });
+        let enable = json!({ "tool_overrides": { "families": { "shell": "enable" } } });
+        let disable = json!({ "tool_overrides": { "families": { "memory": "disable" } } });
+        let reset = json!({ "tool_overrides": {} });
+        let rename = json!({ "display_name": "Scout" });
+        let new_agent = json!({ "name": "pilot", "profile": "worker" });
+        let new_agent_with_tools = json!({
+            "name": "pilot",
+            "profile": "worker",
+            "tool_overrides": { "families": { "memory": "disable" } },
+        });
+
+        // ---- Rules enforced: by the caller's right on the agent. ----
+        let controller = configured(true)?;
+        let refusal = |subject: Option<&str>, method: &str, params: &Value| {
+            let view = controller.view_for_subject(subject);
+            answered(Some(&view), method, params)
+        };
+        // Each person, and what an update of each agent that carries tool
+        // overrides is answered: `None` where it passes to the family.
+        let by_person = [
+            (
+                "manages, and holds no tools",
+                Some(EDITS),
+                [
+                    ("scout", Some("agent.tool_grants.manage")),
+                    ("ledger", Some("agent.tool_grants.manage")),
+                ],
+            ),
+            (
+                "holds the tools of the scout",
+                Some(SCOUT_TOOLS),
+                [
+                    ("scout", None),
+                    ("ledger", Some("agent.tool_grants.manage")),
+                ],
+            ),
+            (
+                "holds the tools of every agent",
+                Some(ALL_TOOLS),
+                [("scout", None), ("ledger", None)],
+            ),
+            (
+                "holds the tools and not the update's own action",
+                Some(ONLY_TOOLS),
+                [
+                    ("scout", Some("agent.identity.manage")),
+                    ("ledger", Some("agent.identity.manage")),
+                ],
+            ),
+            (
+                "the administrator",
+                Some(ADMIN),
+                [("scout", None), ("ledger", None)],
+            ),
+        ];
+        for (who, subject, agents) in by_person {
+            for (agent, action) in agents {
+                let expected = action.and_then(|action| denied(action, json!(agent)));
+                for set in [&enable, &disable, &reset] {
+                    assert_eq!(
+                        refusal(subject, "meta/identity/update", &update(agent, set.clone())),
+                        expected,
+                        "{who}, {agent}, {set}"
+                    );
+                }
+                assert_eq!(
+                    refusal(
+                        subject,
+                        "meta/identity/plan",
+                        &plan(update(agent, enable.clone()), "update")
+                    ),
+                    expected,
+                    "{who}, {agent}, the plan"
+                );
+            }
+        }
+        // A person the rules give nothing, and a caller the Console does
+        // not know, may not view the agent: an update of it is left to the
+        // family, which answers it as a name no agent holds.
+        for subject in [Some(NO_RULE), None] {
+            assert_eq!(
+                refusal(
+                    subject,
+                    "meta/identity/update",
+                    &update("scout", enable.clone())
+                ),
+                None,
+                "{subject:?}"
+            );
+        }
+        // A create needs its own action here, with tool overrides or
+        // without: the tools action is asked by the family, of the agent
+        // the create would make.
+        for params in [
+            create(new_agent_with_tools.clone()),
+            create(new_agent.clone()),
+        ] {
+            for subject in [EDITS, SCOUT_TOOLS, ALL_TOOLS, ADMIN] {
+                assert_eq!(
+                    refusal(Some(subject), "meta/identity/create", &params),
+                    None,
+                    "{subject}, {params}"
+                );
+                assert_eq!(
+                    refusal(
+                        Some(subject),
+                        "meta/identity/plan",
+                        &plan(params.clone(), "create")
+                    ),
+                    None,
+                    "{subject}, the plan of {params}"
+                );
+            }
+            for subject in [Some(ONLY_TOOLS), Some(NO_RULE), None] {
+                assert_eq!(
+                    refusal(subject, "meta/identity/create", &params),
+                    denied("agent.identity.create", Value::Null),
+                    "{subject:?}, {params}"
+                );
+            }
+        }
+        // A change that carries no overrides needs what it needed before.
+        for subject in [EDITS, SCOUT_TOOLS, ALL_TOOLS, ADMIN] {
+            assert_eq!(
+                refusal(
+                    Some(subject),
+                    "meta/identity/update",
+                    &update("scout", rename.clone())
+                ),
+                None,
+                "{subject}"
+            );
+        }
+
+        // ---- Rules not enforced: an administrator alone. ----
+        let controller = configured(false)?;
+        let refusal = |subject: Option<&str>, method: &str, params: &Value| {
+            let view = controller.view_for_subject(subject);
+            answered(Some(&view), method, params)
+        };
+        for subject in [
+            Some(EDITS),
+            Some(SCOUT_TOOLS),
+            Some(ALL_TOOLS),
+            Some(ONLY_TOOLS),
+            Some(NO_RULE),
+            None,
+        ] {
+            for set in [&enable, &disable, &reset] {
+                assert_eq!(
+                    refusal(
+                        subject,
+                        "meta/identity/update",
+                        &update("scout", set.clone())
+                    ),
+                    denied_tools(json!("scout")),
+                    "rules not enforced, {subject:?}, {set}"
+                );
+            }
+            assert_eq!(
+                refusal(
+                    subject,
+                    "meta/identity/plan",
+                    &plan(update("scout", enable.clone()), "update")
+                ),
+                denied_tools(json!("scout")),
+                "rules not enforced, {subject:?}"
+            );
+            for (method, params) in [
+                ("meta/identity/create", create(new_agent_with_tools.clone())),
+                (
+                    "meta/identity/plan",
+                    plan(create(new_agent_with_tools.clone()), "create"),
+                ),
+            ] {
+                assert_eq!(
+                    refusal(subject, method, &params),
+                    denied_tools(Value::Null),
+                    "rules not enforced, {subject:?}, {method}"
+                );
+            }
+            // A change that carries no overrides is not judged at all.
+            assert_eq!(
+                refusal(
+                    subject,
+                    "meta/identity/update",
+                    &update("scout", rename.clone())
+                ),
+                None,
+                "rules not enforced, {subject:?}"
+            );
+            assert_eq!(
+                refusal(subject, "meta/identity/create", &create(new_agent.clone())),
+                None,
+                "rules not enforced, {subject:?}"
+            );
+        }
+        for (method, params) in [
+            ("meta/identity/update", update("scout", enable.clone())),
+            ("meta/identity/update", update("ledger", disable)),
+            ("meta/identity/update", update("ledger", reset)),
+            (
+                "meta/identity/plan",
+                plan(update("scout", enable.clone()), "update"),
+            ),
+            ("meta/identity/create", create(new_agent_with_tools.clone())),
+        ] {
+            assert_eq!(
+                refusal(Some(ADMIN), method, &params),
+                None,
+                "rules not enforced, the administrator, {params}"
+            );
+        }
+
+        // A Console with no access configuration names no administrator:
+        // nobody changes an agent's tools there, and its other changes are
+        // not judged at all, as before.
+        assert_eq!(
+            answered(None, "meta/identity/update", &update("scout", enable)),
+            denied_tools(json!("scout"))
+        );
+        assert_eq!(
+            answered(None, "meta/identity/create", &create(new_agent_with_tools)),
+            denied_tools(Value::Null)
+        );
+        assert_eq!(
+            answered(None, "meta/identity/update", &update("scout", rename)),
+            None
+        );
+        assert_eq!(
+            answered(None, "meta/identity/create", &create(new_agent)),
+            None
+        );
+        Ok(())
+    }
+
+    /// The Console of a host with no runtime of its own lists its methods
+    /// that act on one agent to every caller, whatever the caller's rules
+    /// give: a caller whose rule names an agent and a caller no rule names
+    /// are listed the same methods, and an administrator those and the
+    /// administration of the access rules. Each of its methods names its
+    /// agent under `identity` or names none, so a rule that gives an action
+    /// on some agents adds no method to its list.
+    #[tokio::test]
+    async fn the_console_with_no_runtime_lists_its_methods_of_one_agent_to_every_caller()
+    -> Result<(), crate::access::AccessConfigError> {
+        const ADMIN: &str = "root@example.test";
+        const READER: &str = "reader@example.test";
+        const STRANGER: &str = "stranger@example.test";
+        let controller = AccessController::new(crate::access::AccessControlConfig {
+            enabled: true,
+            admins: vec![ADMIN.to_string()],
+            rules: vec![AccessRule {
+                id: "reader-of-the-scout".to_string(),
+                subjects: vec![READER.to_string()],
+                actions: vec![ACTION_AGENT_VIEW.to_string()],
+                agents: vec!["scout".to_string()],
+                ..AccessRule::default()
+            }],
+            ..crate::access::AccessControlConfig::default()
+        })?;
+        let mut listed = BTreeMap::new();
+        for subject in [ADMIN, READER, STRANGER] {
+            let view = controller.view_for_subject(Some(subject));
+            let answer = handle_console_aggregator_rpc(
+                None,
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: Some(json!(1)),
+                    method: "meta/capabilities".to_string(),
+                    params: json!({}),
+                },
+                true,
+                false,
+                Some(&controller),
+                Some(&view),
+                &ConsoleSendScope::Anonymous,
+                None,
+            )
+            .await;
+            let methods: Vec<String> = answer["result"]["methods"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect();
+            listed.insert(subject, methods);
+        }
+        let of_every_caller = [
+            "meta/capabilities",
+            crate::rpc::CONSOLE_WHOAMI_METHOD,
+            crate::rpc::CONSOLE_SIGN_OUT_METHOD,
+            "meta/console/list_identities",
+            "meta/console/inspect_identity",
+            "meta/console/query_timeline",
+            "meta/retire",
+            "meta/console/send",
+            "meta/console/recover_send",
+            "meta/access/status",
+        ];
+        assert_eq!(
+            listed.get(STRANGER),
+            Some(&of_every_caller.map(String::from).to_vec())
+        );
+        assert_eq!(listed.get(READER), listed.get(STRANGER));
+        let to_the_administrator = listed.get(ADMIN).cloned().unwrap_or_default();
+        assert_eq!(
+            to_the_administrator
+                .iter()
+                .filter(
+                    |method| !method.starts_with("meta/access/") || *method == "meta/access/status"
+                )
+                .cloned()
+                .collect::<Vec<_>>(),
+            of_every_caller.map(String::from).to_vec(),
+            "an administrator is listed the same methods beside the access administration"
+        );
+        assert!(
+            to_the_administrator.contains(&"meta/access/rules/upsert".to_string()),
+            "{to_the_administrator:?}"
+        );
+        Ok(())
+    }
+
+    /// The methods that read their agent from a field of their own: the
+    /// family's changes and reads of one agent under `name`, and the
+    /// methods that make a member under `agent_identity`.
+    const READ_THEIR_AGENT_FROM_THEIR_OWN_FIELD: [&str; 13] = [
+        "meta/identity/update",
+        "meta/identity/archive",
+        "meta/identity/unarchive",
+        "meta/identity/adopt",
+        "meta/identity/remove",
+        "meta/identity/get",
+        "meta/identity/tools",
+        "meta/identity/plan",
+        "meta/ensure_member",
+        "meta/spawn_helper",
+        "meta/attach_existing_session",
+        "meta/fork_member",
+        "meta/fork_helper",
+    ];
+
+    /// A request that names an agent names it in every field the member
+    /// field table reads for its method, nested fields and lists included,
+    /// and the table reads the name back from each. A plan is one such
+    /// request for each change the family's table of a plan's changes holds.
+    #[test]
+    fn a_request_that_names_an_agent_names_it_in_every_field_its_method_reads() {
+        use crate::rpc::identity_methods::PlannedChange;
+        use crate::rpc::topology_methods::TOPOLOGY_PLAN_METHOD;
+        let probe = CAPABILITY_PROBE_NAME;
+        let one = |method: &str| -> Value {
+            let requests = console_requests_naming_an_agent(method);
+            assert_eq!(requests.len(), 1, "{method} is asked with one request");
+            requests.into_iter().next().unwrap_or_default()
+        };
+        assert_eq!(one("meta/identity/get"), json!({ "name": probe }));
+        assert_eq!(
+            one("meta/ensure_member"),
+            json!({ "agent_identity": probe })
+        );
+        assert_eq!(
+            one("meta/fork_member"),
+            json!({ "agent_identity": probe, "source_member_id": probe })
+        );
+        assert_eq!(
+            one("meta/identity/create"),
+            json!({ "agents": [{ "name": probe }] })
+        );
+        assert_eq!(one("meta/run_flow"), json!({ "role_targets": [[probe]] }));
+        assert_eq!(
+            one(TOPOLOGY_PLAN_METHOD),
+            json!({ "operations": [{ "edge": {
+                "a": { "identity": probe },
+                "b": { "identity": probe },
+            } }] })
+        );
+        assert_eq!(
+            one("meta/access/status"),
+            json!({}),
+            "a method that names no member"
+        );
+        assert_eq!(
+            one("a/method_the_table_does_not_list"),
+            json!({
+                "identity": probe,
+                "member_id": probe,
+                "agent_id": probe,
+                "agent_identity": probe,
+            }),
+            "the four spellings of one subject member"
+        );
+        assert_eq!(
+            console_requests_naming_an_agent("meta/identity/plan"),
+            PlannedChange::ALL
+                .map(|change| json!({ "change": change.token(), "name": probe }))
+                .to_vec()
+        );
+
+        for method in READ_THEIR_AGENT_FROM_THEIR_OWN_FIELD.into_iter().chain([
+            "meta/identity/create",
+            "meta/run_flow",
+            TOPOLOGY_PLAN_METHOD,
+            "meta/console/send",
+            "meta/retire",
+        ]) {
+            let fields = console_method_member_fields_or_subject(method);
+            for request in console_requests_naming_an_agent(method) {
+                assert_eq!(
+                    console_method_members(method, &request),
+                    vec![probe.to_string(); fields.len()],
+                    "{method} reads the name from each of its fields: {request}"
+                );
+            }
+        }
+    }
+
+    /// The two questions `meta/capabilities` asks of a method for a caller
+    /// whose rules are enforced. A method that reads its agent from a field
+    /// of its own is listed to a caller who holds its action on some agent:
+    /// by a rule with a selector, by one with none, or as an administrator;
+    /// not to a caller no rule gives the action, and not to one a deny with
+    /// no selector takes it from, while a deny with a selector is not read.
+    /// (A method that makes the member it names is asked of the names a
+    /// member could be made under: here the rule that names the scout gives
+    /// the spawn of that name, and the deny for a role reaches no bare name.
+    /// The rows of `console_member_making_tests` ask the other shapes.)
+    /// A plan is listed where one of the changes it can plan would be. A
+    /// method judged on no agent still needs its action by a rule with no
+    /// selector, a method judged on some agent of the request's mob is
+    /// listed by the action on some agent too, and a method judged on the
+    /// agent a request names under `identity`, or on nothing, is listed to
+    /// every caller as before, a caller denied its action included.
+    #[test]
+    fn a_method_that_reads_its_agent_from_its_own_field_is_listed_by_the_action_on_some_agent()
+    -> Result<(), crate::access::AccessConfigError> {
+        use crate::access::AccessEffect::{self, Allow, Deny};
+        use crate::rpc::identity_methods::PlannedChange;
+        const ADMIN: &str = "root@example.test";
+        const BY_SELECTOR: &str = "by-selector@example.test";
+        const BY_NO_SELECTOR: &str = "by-no-selector@example.test";
+        const VIEWS_ONE: &str = "views-one@example.test";
+        const MAKER: &str = "maker@example.test";
+        const DENIED: &str = "denied@example.test";
+        const DENIED_FOR_A_ROLE: &str = "denied-for-a-role@example.test";
+        const STRANGER: &str = "stranger@example.test";
+        let rule =
+            |id: &str, effect: AccessEffect, subjects: &[&str], actions: &[&str]| AccessRule {
+                id: id.to_string(),
+                effect,
+                subjects: subjects.iter().map(ToString::to_string).collect(),
+                actions: actions.iter().map(ToString::to_string).collect(),
+                ..AccessRule::default()
+            };
+        let of_the_scout = |rule: AccessRule| AccessRule {
+            agents: vec!["scout".to_string()],
+            ..rule
+        };
+        let taken = [
+            crate::access::ACTION_AGENT_IDENTITY_MANAGE,
+            ACTION_AGENT_SPAWN,
+            ACTION_AGENT_RETIRE,
+        ];
+        let controller = AccessController::new(crate::access::AccessControlConfig {
+            enabled: true,
+            admins: vec![ADMIN.to_string()],
+            rules: vec![
+                of_the_scout(rule(
+                    "every-action-on-the-scout",
+                    Allow,
+                    &[BY_SELECTOR, DENIED, DENIED_FOR_A_ROLE],
+                    &["*"],
+                )),
+                rule("every-action", Allow, &[BY_NO_SELECTOR], &["*"]),
+                of_the_scout(rule(
+                    "views-the-scout",
+                    Allow,
+                    &[VIEWS_ONE],
+                    &[ACTION_AGENT_VIEW],
+                )),
+                rule(
+                    "creates",
+                    Allow,
+                    &[MAKER],
+                    &[crate::access::ACTION_AGENT_IDENTITY_CREATE],
+                ),
+                rule("taken-on-every-agent", Deny, &[DENIED], &taken),
+                AccessRule {
+                    roles: vec!["worker".to_string()],
+                    ..rule("taken-on-workers", Deny, &[DENIED_FOR_A_ROLE], &taken)
+                },
+            ],
+            ..crate::access::AccessControlConfig::default()
+        })?;
+        let listed = |subject: &str, methods: &[&'static str]| -> Vec<&'static str> {
+            let view = controller.view_for_subject(Some(subject));
+            methods
+                .iter()
+                .copied()
+                .filter(|method| console_method_listed_to(&view, method))
+                .collect()
+        };
+
+        let of_their_own_field = READ_THEIR_AGENT_FROM_THEIR_OWN_FIELD;
+        // The question the list has always asked finds each judged on no
+        // agent: a request that names its agent under `identity` names none
+        // to these methods.
+        for method in of_their_own_field {
+            assert!(
+                console_rpc_access_requirements(method, &json!({ "identity": "scout" }))
+                    .is_some_and(|requirements| requirements
+                        .iter()
+                        .all(|(_, target)| *target == ConsoleRequirementTarget::NoAgent)),
+                "{method}"
+            );
+        }
+        for subject in [BY_SELECTOR, BY_NO_SELECTOR, ADMIN] {
+            assert_eq!(
+                listed(subject, &of_their_own_field),
+                of_their_own_field,
+                "{subject}"
+            );
+        }
+        assert_eq!(
+            listed(DENIED_FOR_A_ROLE, &of_their_own_field),
+            of_their_own_field,
+            "a deny with a selector is not read"
+        );
+        assert_eq!(
+            listed(DENIED, &of_their_own_field),
+            [
+                "meta/identity/remove",
+                "meta/identity/get",
+                "meta/identity/tools",
+                "meta/identity/plan",
+            ],
+            "a deny with no selector takes the methods of its actions, and the plan stays for \
+             the removal it can plan"
+        );
+        assert_eq!(
+            listed(VIEWS_ONE, &of_their_own_field),
+            ["meta/identity/get", "meta/identity/tools"],
+            "a caller who views an agent is listed the reads, and no plan: it holds no change"
+        );
+        assert_eq!(
+            listed(MAKER, &of_their_own_field),
+            ["meta/identity/plan"],
+            "a caller who creates is listed the plan, for the create it can plan"
+        );
+        assert!(listed(STRANGER, &of_their_own_field).is_empty());
+
+        // Judged on no agent, whatever the request names: the action by a
+        // rule with no selector, as before.
+        let judged_on_no_agent = [
+            "meta/identity/create",
+            "meta/identity/changes_hold",
+            "meta/run_flow",
+            "meta/flow_status",
+        ];
+        assert_eq!(
+            listed(BY_NO_SELECTOR, &judged_on_no_agent),
+            judged_on_no_agent
+        );
+        assert!(listed(BY_SELECTOR, &judged_on_no_agent).is_empty());
+        assert_eq!(listed(MAKER, &judged_on_no_agent), ["meta/identity/create"]);
+        // Judged on some agent of the request's mob: the four methods of
+        // the long-term agents that name no agent. They are listed to a
+        // caller who holds `agent.view` on some agent, by a rule with a
+        // selector as by one with none and under a deny of other actions,
+        // and to no caller no rule gives the view.
+        let judged_on_some_agent_of_the_mob = [
+            "meta/identity/list",
+            "meta/identity/directory",
+            "meta/identity/operation",
+            "meta/identity/withdraw",
+        ];
+        for subject in [
+            BY_SELECTOR,
+            BY_NO_SELECTOR,
+            VIEWS_ONE,
+            DENIED,
+            DENIED_FOR_A_ROLE,
+            ADMIN,
+        ] {
+            assert_eq!(
+                listed(subject, &judged_on_some_agent_of_the_mob),
+                judged_on_some_agent_of_the_mob,
+                "{subject}"
+            );
+        }
+        for subject in [MAKER, STRANGER] {
+            assert!(
+                listed(subject, &judged_on_some_agent_of_the_mob).is_empty(),
+                "{subject}"
+            );
+        }
+        // Judged on the agent a request names under `identity`, or on
+        // nothing: listed to every caller, as before.
+        let of_every_caller = [
+            "meta/capabilities",
+            "meta/console/send",
+            "meta/retire",
+            "meta/schedule/list",
+            "meta/member_status",
+        ];
+        for subject in [STRANGER, VIEWS_ONE, BY_SELECTOR, DENIED] {
+            assert_eq!(
+                listed(subject, &of_every_caller),
+                of_every_caller,
+                "{subject}"
+            );
+        }
+
+        // A plan is judged as the method that makes the change it names,
+        // and a plan that names no change of the family's table as a read
+        // of no agent.
+        for change in PlannedChange::ALL {
+            let params = json!({
+                "change": change.token(),
+                "name": "scout",
+                "set": { "tool_overrides": {} },
+            });
+            assert_eq!(
+                console_rpc_access_requirements("meta/identity/plan", &params),
+                console_rpc_access_requirements(change.method(), &params),
+                "{change:?}"
+            );
+        }
+        for params in [
+            json!({ "name": "scout" }),
+            json!({ "change": "reset", "name": "scout" }),
+            json!({ "change": 7, "name": "scout" }),
+        ] {
+            assert_eq!(
+                console_rpc_access_requirements("meta/identity/plan", &params),
+                Some(vec![(ACTION_AGENT_VIEW, ConsoleRequirementTarget::NoAgent)]),
+                "{params}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The Console judges a plan as the method that makes the change it
+    /// names, and a method the access requirements do not map is asked
+    /// nothing. So the method of every change a plan can plan is asked an
+    /// action, and so is the plan of it, whether the request names an agent
+    /// or none: a change added to the family's table cannot be planned, or
+    /// made, unjudged.
+    #[test]
+    fn the_method_of_every_change_a_plan_can_plan_is_asked_an_action() {
+        use crate::rpc::identity_methods::PlannedChange;
+        for change in PlannedChange::ALL {
+            for params in [
+                json!({ "change": change.token(), "name": "scout" }),
+                json!({ "change": change.token() }),
+            ] {
+                for method in [change.method(), "meta/identity/plan"] {
+                    assert!(
+                        console_rpc_access_requirements(method, &params)
+                            .is_some_and(|requirements| !requirements.is_empty()),
+                        "{method} of {change:?} is asked no action: {params}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used)]
 mod console_access_priming_tests {
     //! Every route records one final access value per console identity, so
@@ -44863,6 +49021,7 @@ mod console_access_priming_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod console_list_lineage_access_tests {
     //! The list calls (`meta/list_members`, `meta/find_members`,

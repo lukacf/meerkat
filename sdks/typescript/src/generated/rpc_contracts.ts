@@ -182,6 +182,10 @@ import type {
   MobListResult,
   MobMemberHistoryParams,
   MobMemberHistoryResult,
+  MobMemberInboxParams,
+  MobMemberInboxResult,
+  MobMemberJobParams,
+  MobMemberJobResult,
   MobMemberLiveChannelParams,
   MobMemberLiveControlParams,
   MobMemberLiveOpenParams,
@@ -202,6 +206,8 @@ import type {
   MobProfileUpdateParams,
   MobReconcileParams,
   MobReconcileResult,
+  MobReleaseMemberParams,
+  MobReleaseMemberResult,
   MobResolveIdentityConvergenceBlockParams,
   MobResolveIdentityConvergenceBlockResult,
   MobRespawnParams,
@@ -225,6 +231,7 @@ import type {
   MobSpawnManyResult,
   MobSpawnParams,
   MobSpawnResult,
+  MobStandingResult,
   MobStatusResult,
   MobStopMemberRunParams,
   MobStopMemberRunResult,
@@ -276,11 +283,15 @@ import type {
   ServerCapabilities,
   SessionExternalEventParams,
   SessionForkResult,
+  SessionGuidanceStatusParams,
+  SessionGuidanceStatusResult,
   SessionInputStateParams,
   SessionInputStateResult,
   SessionInstructionStatusParams,
   SessionInstructionStatusResult,
   SessionInstructionWriteResult,
+  SessionNoActionRecordParams,
+  SessionNoActionRecordResult,
   SessionPeerResponseTerminalParams,
   SessionStreamCloseParams,
   SessionStreamCloseResult,
@@ -325,6 +336,14 @@ import type {
   WorkItem,
   WorkItemFilter,
   WorkItemsResult,
+  WorkOrderFilter,
+  WorkOrderIdParams,
+  WorkOrderRead,
+  WorkOrdersResult,
+  WorkRegisterReadParams,
+  WorkRegisterReadback,
+  WorkWaitStatusPage,
+  WorkWaitStatusRequest,
 } from "./types.js";
 
 export interface RpcMethodContracts {
@@ -1115,6 +1134,46 @@ export interface RpcMethodContracts {
   "comms/peers": {
     params: CommsPeersParams;
     result: (CommsPeersResult) & Record<string, unknown>;
+  };
+  "mob/member_inbox": {
+    params: MobMemberInboxParams;
+    result: (MobMemberInboxResult) & Record<string, unknown>;
+  };
+  "session/no_action_record": {
+    params: SessionNoActionRecordParams;
+    result: (SessionNoActionRecordResult) & Record<string, unknown>;
+  };
+  "mob/standing": {
+    params: MobIdParams;
+    result: (MobStandingResult) & Record<string, unknown>;
+  };
+  "mob/member_job": {
+    params: MobMemberJobParams;
+    result: (MobMemberJobResult) & Record<string, unknown>;
+  };
+  "workgraph/waits": {
+    params: WorkWaitStatusRequest;
+    result: (WorkWaitStatusPage) & Record<string, unknown>;
+  };
+  "mob/release_member": {
+    params: MobReleaseMemberParams;
+    result: (MobReleaseMemberResult) & Record<string, unknown>;
+  };
+  "workgraph/orders/get": {
+    params: WorkOrderIdParams;
+    result: (WorkOrderRead) & Record<string, unknown>;
+  };
+  "workgraph/orders/list": {
+    params: WorkOrderFilter;
+    result: (WorkOrdersResult) & Record<string, unknown>;
+  };
+  "workgraph/register/read": {
+    params: WorkRegisterReadParams;
+    result: (WorkRegisterReadback) & Record<string, unknown>;
+  };
+  "session/guidance_status": {
+    params: SessionGuidanceStatusParams;
+    result: (SessionGuidanceStatusResult) & Record<string, unknown>;
   };
 }
 

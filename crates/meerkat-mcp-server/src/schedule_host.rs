@@ -1,12 +1,13 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 
 use async_trait::async_trait;
 #[cfg(not(feature = "mob"))]
 use meerkat::surface::NoopScheduleMobHost;
 use meerkat::surface::{
     ScheduledEventDispatch, ScheduledPromptDispatch, SharedScheduleTargetAdapter,
-    SurfaceScheduleMobHost, SurfaceScheduleSessionHost,
-    accept_schedule_runtime_input_with_reconciliation,
+    SurfaceScheduleMobHost, SurfaceScheduleSessionHost, WakePromptDelivery,
+    accept_schedule_runtime_input_with_reconciliation, admit_wake_prompt,
     recover_mob_member_identity_from_session_target, schedule_host_supported,
     schedule_runtime_correlation_id, schedule_runtime_delivery_idempotency_key,
     spawn_schedule_host,
@@ -40,6 +41,425 @@ fn materialized_preload_skills(
     (!preload_skills.is_empty()).then(|| preload_skills.to_vec())
 }
 
+/// The gates of the stored sessions the schedule host makes live, one per
+/// session: two due deliveries for one stored session make one build, and
+/// the builds of different sessions do not wait for each other. An entry
+/// lives while a delivery holds or waits for its gate.
+type StoredSessionGates = Arc<StdMutex<HashMap<SessionId, Weak<tokio::sync::Mutex<()>>>>>;
+
+/// Whether `error` is the ingress's typed answer that the session has to be
+/// resumed before it takes an input (`kind` `session_resume_required`).
+fn session_resume_required(error: &meerkat_core::service::SessionError) -> bool {
+    matches!(
+        error,
+        meerkat_core::service::SessionError::FailedWithData { data, .. }
+            if data
+                .get("session_resume_required")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+    )
+}
+
+/// Why the session of a due delivery is not ready for it.
+enum ScheduledSessionUnready {
+    /// This server does not make the stored session live, and no later pass
+    /// of it mends that by itself: a help session, a mob member's session
+    /// that no mob here owns, a record with no session metadata, or a
+    /// session another runtime owner serves. The delivery fails as a target
+    /// that could not be materialized, with the reason in words, and no
+    /// input is admitted.
+    NotMadeLive { detail: String },
+    /// This server does not make the stored session live while its durable
+    /// run is withheld from resume. The hold is a fact of the stored session
+    /// that an operator lifts. A fired occurrence ends as it does for
+    /// [`Self::NotMadeLive`]; a wake no occurrence fired stays owed.
+    HeldFromResume { detail: String },
+    /// The session cannot be readied now and may be later: the occurrence
+    /// stays owed and is driven again with the same identity.
+    NotNow { detail: String },
+    /// Readying it failed in another way.
+    Failed(ScheduleDomainError),
+}
+
+impl From<ScheduleDomainError> for ScheduledSessionUnready {
+    fn from(error: ScheduleDomainError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl ScheduledSessionUnready {
+    /// What the fired occurrence ends as.
+    fn into_delivery(
+        self,
+        occurrence: &Occurrence,
+        identity: &ScheduleDeliveryIdentity,
+        materialized_session_id: Option<SessionId>,
+    ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+        match self {
+            Self::NotMadeLive { detail } | Self::HeldFromResume { detail } => {
+                Ok(meerkat::surface::immediate_delivery_failure(
+                    occurrence,
+                    detail,
+                    meerkat::DeliveryFailureReason::TargetMaterializationFailed,
+                    Some(identity.correlation_id.clone()),
+                    materialized_session_id,
+                ))
+            }
+            Self::NotNow { detail } => Err(ScheduleDomainError::DeliveryRepairDeferred { detail }),
+            Self::Failed(error) => Err(error),
+        }
+    }
+
+    /// What a wake no occurrence fired is answered where its session is not
+    /// ready: nothing was admitted. A cause no later pass of this server
+    /// mends is answered as a session this server does not deliver the wake
+    /// to, with the reason in words: the wait is told, and the wake ends as
+    /// undeliverable once the wait's deadline plus its fixed age has passed.
+    /// A cause that can be mended is answered as not deliverable now, so
+    /// the wake stays owed, is asked again under its key and does not age
+    /// out: a stored session whose durable run is withheld from resume
+    /// until an operator lifts the hold, and a session that cannot be
+    /// readied now. Any other failure is answered as it is.
+    fn into_wake_answer(self) -> Result<WakePromptDelivery, ScheduleDomainError> {
+        match self {
+            Self::NotMadeLive { detail } => Ok(WakePromptDelivery::never_delivered_here(detail)),
+            Self::HeldFromResume { detail } | Self::NotNow { detail } => {
+                Err(ScheduleDomainError::DeliveryRepairDeferred { detail })
+            }
+            Self::Failed(error) => Err(error),
+        }
+    }
+
+    /// What the reader of a wake's work items is told where the session
+    /// cannot be readied for it: this server's refusal to make the session
+    /// live now, in words. It fails no wake.
+    fn into_make_live_refusal(self) -> ScheduleDomainError {
+        match self {
+            Self::NotMadeLive { detail } | Self::HeldFromResume { detail } => {
+                ScheduleDomainError::Internal(detail)
+            }
+            Self::NotNow { detail } => ScheduleDomainError::DeliveryRepairDeferred { detail },
+            Self::Failed(error) => error,
+        }
+    }
+
+    /// An untyped failure of making `session_id` live.
+    fn internal(session_id: &SessionId, error: impl std::fmt::Display) -> Self {
+        Self::Failed(ScheduleDomainError::Internal(format!(
+            "failed to make the stored session {session_id} live for a scheduled delivery: {error}"
+        )))
+    }
+
+    /// A session error of the hosting claim, the cold attach, the admission
+    /// reserve or the build, by its typed class alone. An error with no
+    /// typed class stays an internal failure of the delivery.
+    fn from_session_error(
+        session_id: &SessionId,
+        error: &meerkat_core::service::SessionError,
+    ) -> Self {
+        use meerkat_core::service::SessionError;
+        if error.is_runtime_teardown_in_progress() {
+            return Self::NotNow {
+                detail: format!(
+                    "the runtime of session {session_id} is being torn down: the stored session is not made live for the delivery now"
+                ),
+            };
+        }
+        if error.durable_resume_hold().is_some() {
+            return Self::HeldFromResume {
+                detail: format!(
+                    "the stored session {session_id} is not made live for a scheduled delivery: its durable run is withheld from resume: {error}"
+                ),
+            };
+        }
+        match error.primary_error() {
+            SessionError::NotFound { .. } => Self::Failed(ScheduleDomainError::InvalidSchedule(
+                format!("session not found: {session_id}"),
+            )),
+            SessionError::ServedElsewhere { .. } => Self::NotMadeLive {
+                detail: format!(
+                    "session {session_id} is served by another runtime owner on this realm: this server makes no second live copy of it for a scheduled delivery"
+                ),
+            },
+            SessionError::HostingUnavailable { .. } => Self::NotNow {
+                detail: format!(
+                    "session {session_id} cannot be hosted now: its hosting claim is unavailable on this realm"
+                ),
+            },
+            SessionError::Busy { .. } | SessionError::RuntimeUnavailable { .. } => Self::NotNow {
+                detail: format!(
+                    "session {session_id} cannot be made live for the delivery now: {error}"
+                ),
+            },
+            _ => Self::internal(session_id, error),
+        }
+    }
+
+    /// A failed step of the rebuild's own transaction
+    /// ([`crate::materialize_mcp_actor_transaction_typed`]), by the typed
+    /// fact the runtime gave for it, read from the variant and never from
+    /// the error's text. A claim of the session that the runtime refuses as
+    /// owned (another materialization holds it, as a `meerkat_resume` that
+    /// is rebuilding the session does, or the claim is not vacant) and a
+    /// teardown of its runtime that is still in progress leave the
+    /// occurrence owed: nothing is admitted, and the schedule's rule for an
+    /// occurrence whose dispatch was started and not admitted decides its
+    /// next drive. The states of a refused claim are not told apart
+    /// here. A hosting refusal is classed as the session error it is. A step
+    /// that failed with no typed fact stays an internal failure of the
+    /// delivery.
+    fn from_materialization_error(
+        session_id: &SessionId,
+        error: crate::McpActorMaterializationError,
+    ) -> Self {
+        use crate::McpActorMaterializationRefusal as Refusal;
+        match error.refusal {
+            Some(Refusal::ClaimOwned) => Self::NotNow {
+                detail: format!(
+                    "the runtime's claim of session {session_id} is held by another materialization of it or is not vacant: the stored session is not made live for the delivery now"
+                ),
+            },
+            Some(Refusal::TeardownInProgress) => Self::NotNow {
+                detail: format!(
+                    "the runtime of session {session_id} is being torn down: the stored session is not made live for the delivery now"
+                ),
+            },
+            Some(Refusal::Hosting(cause)) => Self::from_session_error(session_id, &cause),
+            None => Self::internal(session_id, error.tool_error.message),
+        }
+    }
+
+    /// A refusal of the load every resume of this server begins with
+    /// ([`crate::load_session_for_mcp_resume`]), as a due delivery ends for
+    /// it. A session the store no longer holds, or holds archived, is not
+    /// found, as the presence check before the load answers it.
+    fn from_resume_refusal(session_id: &SessionId, refusal: crate::McpResumeRefusal) -> Self {
+        use crate::McpResumeRefusal as Refusal;
+        use meerkat_core::service::SessionError;
+        match refusal {
+            // A retryable refusal admitted nothing: the occurrence stays
+            // owed and is driven again with the same identity. A final one
+            // fails the delivery.
+            Refusal::OwnerWake(error @ SessionError::Busy { .. }) => Self::NotNow {
+                detail: format!(
+                    "the member owning session {session_id} could not be woken: {error}"
+                ),
+            },
+            Refusal::OwnerWake(error) => Self::Failed(ScheduleDomainError::Internal(format!(
+                "the member owning session {session_id} could not be woken: {error}"
+            ))),
+            Refusal::Prepare(error) => Self::from_session_error(session_id, &error),
+            // An unreadable record carries no typed class here: internal.
+            Refusal::RecordUnreadable(error) | Refusal::ArchiveStateUnreadable(error) => {
+                Self::internal(session_id, error)
+            }
+            Refusal::NotStored | Refusal::Archived => Self::Failed(
+                ScheduleDomainError::InvalidSchedule(format!("session not found: {session_id}")),
+            ),
+            Refusal::MemberOfAMobNotHostedHere(binding) => Self::NotMadeLive {
+                detail: format!(
+                    "session {session_id} belongs to member '{}' of mob '{}', which no mob of this server owns: a scheduled delivery does not build the member outside its mob",
+                    binding.member, binding.mob_id
+                ),
+            },
+            Refusal::HelpSession(refusal) => Self::NotMadeLive {
+                detail: format!(
+                    "the stored session is not made live for a scheduled delivery: {refusal}"
+                ),
+            },
+            Refusal::NoSessionMetadata => Self::NotMadeLive {
+                detail: format!(
+                    "the stored session {session_id} is not made live for a scheduled delivery: its record holds no session metadata to build from"
+                ),
+            },
+        }
+    }
+}
+
+/// How many stored sessions this process made live for a due delivery, by
+/// session (tests only).
+#[cfg(test)]
+static STORED_SESSION_BUILDS: StdMutex<Option<HashMap<SessionId, usize>>> = StdMutex::new(None);
+
+#[cfg(test)]
+fn note_stored_session_build(session_id: &SessionId) {
+    *STORED_SESSION_BUILDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .entry(session_id.clone())
+        .or_default() += 1;
+}
+
+/// How many times this process made the stored session `session_id` live for
+/// a due delivery (tests only).
+#[cfg(test)]
+pub(crate) fn stored_session_builds(session_id: &SessionId) -> usize {
+    STORED_SESSION_BUILDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|builds| builds.get(session_id).copied())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+pub(crate) enum DeliveryOverlap {
+    Together,
+    DuringAttachmentCommit,
+}
+
+/// Two prompt deliveries for the exact session `session_id`, run at once
+/// through one schedule context of `state`: each admission's runtime outcome
+/// in words, or the delivery's error (tests only).
+#[cfg(test)]
+pub(crate) async fn deliver_two_prompts_at_once(
+    state: &MeerkatMcpState,
+    session_id: &SessionId,
+    overlap: DeliveryOverlap,
+) -> (Result<String, String>, Result<String, String>) {
+    use meerkat::ScheduleTargetDelivery as _;
+
+    let session_host: Arc<dyn SurfaceScheduleSessionHost> = Arc::new(
+        McpScheduleTargetAdapter::new(McpScheduleContext::from_state(state)),
+    );
+    let adapter = SharedScheduleTargetAdapter::new(
+        state.schedule_service.clone(),
+        session_host,
+        mcp_schedule_mob_host(state),
+    );
+    let deliver = |ordinal: u64| {
+        let adapter = &adapter;
+        async move {
+            let occurrence = tests::exact_session_occurrence(session_id, ordinal);
+            adapter
+                .deliver_occurrence(
+                    &occurrence,
+                    &ScheduleDeliveryIdentity::for_occurrence(&occurrence),
+                )
+                .await
+                .map(|dispatch| format!("{:?}", dispatch.receipt.runtime_outcome))
+                .map_err(|error| error.to_string())
+        }
+    };
+    if let DeliveryOverlap::Together = overlap {
+        return tokio::join!(deliver(0), deliver(1));
+    }
+
+    // The first delivery owns the gate and its actor is live, but its
+    // attachment is not committed. Keep it there until the second delivery
+    // reaches that gate; the ordinary join does not guarantee this order.
+    let commit =
+        crate::hold_materialization_at(session_id, crate::MaterializationHoldPoint::BeforeCommit);
+    let first = deliver(0);
+    tokio::pin!(first);
+    tokio::select! {
+        () = commit.reached() => {}
+        ended = &mut first => panic!("the first delivery ended before attachment commit: {ended:?}"),
+    }
+    let gate = crate::hold_materialization_at(
+        session_id,
+        crate::MaterializationHoldPoint::BeforeStoredSessionGate,
+    );
+    let later = deliver(1);
+    tokio::pin!(later);
+    tokio::select! {
+        () = gate.reached() => {}
+        ended = &mut later => panic!("the second delivery ended before reaching the stored-session gate: {ended:?}"),
+    }
+    gate.release();
+    commit.release();
+    tokio::join!(first, later)
+}
+
+/// A planned first attempt whose target is the exact session `session_id`
+/// (tests only).
+#[cfg(test)]
+pub(crate) fn exact_session_occurrence_for_rows(
+    session_id: &SessionId,
+    ordinal: u64,
+) -> Occurrence {
+    tests::exact_session_occurrence(session_id, ordinal)
+}
+
+/// One prompt delivery of `occurrence` through a schedule context of
+/// `state`: the admission's runtime outcome in words, or the delivery's
+/// error (tests only).
+#[cfg(test)]
+pub(crate) async fn deliver_prompt_once(
+    state: &MeerkatMcpState,
+    occurrence: &Occurrence,
+) -> Result<String, ScheduleDomainError> {
+    use meerkat::ScheduleTargetDelivery as _;
+
+    let session_host: Arc<dyn SurfaceScheduleSessionHost> = Arc::new(
+        McpScheduleTargetAdapter::new(McpScheduleContext::from_state(state)),
+    );
+    let adapter = SharedScheduleTargetAdapter::new(
+        state.schedule_service.clone(),
+        session_host,
+        mcp_schedule_mob_host(state),
+    );
+    adapter
+        .deliver_occurrence(
+            occurrence,
+            &ScheduleDeliveryIdentity::for_occurrence(occurrence),
+        )
+        .await
+        .map(|dispatch| format!("{:?}", dispatch.receipt.runtime_outcome))
+}
+
+/// One delivery of a wake no occurrence fired, with the prompt `prompt` under
+/// the key `key`, through a schedule context of `state`: what the delivery
+/// answered, in a word, and the answer's detail (tests only).
+#[cfg(test)]
+pub(crate) async fn deliver_wake_prompt_once(
+    state: &MeerkatMcpState,
+    session_id: &SessionId,
+    key: &str,
+    prompt: &str,
+) -> (&'static str, String) {
+    let session_host = McpScheduleTargetAdapter::new(McpScheduleContext::from_state(state));
+    let identity = ScheduleDeliveryIdentity {
+        idempotency_key: key.to_string(),
+        correlation_id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes()).to_string(),
+    };
+    let dispatch = ScheduledPromptDispatch {
+        prompt: ContentInput::Text(prompt.to_string()),
+        transient_turn_context: None,
+        system_prompt: None,
+        render_metadata: None,
+        skill_refs: Vec::new(),
+        additional_instructions: Vec::new(),
+        materialized_session_id: None,
+    };
+    match session_host
+        .deliver_wake_prompt(session_id, &identity, dispatch)
+        .await
+    {
+        Ok(WakePromptDelivery::Admitted(outcome)) => ("admitted", format!("{outcome:?}")),
+        Ok(WakePromptDelivery::NeverDeliveredHere { detail }) => ("never delivered here", detail),
+        Ok(other) => ("another answer", format!("{other:?}")),
+        Err(ScheduleDomainError::DeliveryRepairDeferred { detail }) => ("deferred", detail),
+        Err(ScheduleDomainError::InvalidSchedule(detail)) => ("invalid schedule", detail),
+        Err(ScheduleDomainError::Internal(detail)) => ("internal", detail),
+        Err(other) => ("another error", other.to_string()),
+    }
+}
+
+/// What a schedule context of `state` states about the session of a wake
+/// before a delivery is asked, or the read's error (tests only).
+#[cfg(test)]
+pub(crate) async fn wake_session_standing_once(
+    state: &MeerkatMcpState,
+    session_id: &SessionId,
+) -> Result<meerkat::surface::WakeSessionStanding, String> {
+    McpScheduleTargetAdapter::new(McpScheduleContext::from_state(state))
+        .wake_session_standing(session_id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 #[derive(Clone)]
 struct McpScheduleContext {
     service: Arc<meerkat::PersistentSessionService<meerkat::FactoryAgentBuilder>>,
@@ -56,6 +476,9 @@ struct McpScheduleContext {
     mcp_stdio_launch_profile: meerkat_mcp::McpStdioLaunchProfile,
     /// The state's MCP attempt guards, installed by seeded routers.
     mcp_attempt_guards: Option<meerkat_mcp::McpAttemptGuards>,
+    /// The gates of the stored sessions this host makes live for a due
+    /// delivery, one per session.
+    stored_session_gates: StoredSessionGates,
     #[cfg(test)]
     test_llm_client_override: Option<Arc<dyn meerkat_client::LlmClient>>,
     #[cfg(test)]
@@ -77,6 +500,7 @@ impl McpScheduleContext {
             workgraph_service: state.workgraph_service.clone(),
             mcp_stdio_launch_profile: state.mcp_stdio_launch_profile.clone(),
             mcp_attempt_guards: state.mcp_attempt_guards.clone(),
+            stored_session_gates: Arc::new(StdMutex::new(HashMap::new())),
             #[cfg(test)]
             test_llm_client_override: None,
             #[cfg(test)]
@@ -146,6 +570,194 @@ impl McpScheduleContext {
                 "failed to read session target {session_id}: {error}"
             ))),
         }
+    }
+
+    /// Serialize scheduled readiness checks for this session. A delivery
+    /// that rebuilds it retains the guard through input admission.
+    async fn hold_stored_session_gate(
+        &self,
+        session_id: &SessionId,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = {
+            let mut gates = self
+                .stored_session_gates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            gates.retain(|_, gate| gate.strong_count() > 0);
+            match gates.get(session_id).and_then(Weak::upgrade) {
+                Some(gate) => gate,
+                None => {
+                    let gate = Arc::new(tokio::sync::Mutex::new(()));
+                    gates.insert(session_id.clone(), Arc::downgrade(&gate));
+                    gate
+                }
+            }
+        };
+        #[cfg(test)]
+        crate::wait_at_materialization_hold(
+            session_id,
+            crate::MaterializationHoldPoint::BeforeStoredSessionGate,
+        )
+        .await;
+        gate.lock_owned().await
+    }
+
+    /// Whether the ingress takes an input for `session_id` now: yes, or no
+    /// because this process holds no live actor of the session, which the
+    /// ingress answers with its typed `session_resume_required`. Every other
+    /// failure is the delivery's internal failure, as before: also that
+    /// typed answer for a session whose actor is live here (its actor, its
+    /// runtime attachment and its MCP sidecar are not one incarnation),
+    /// which a delivery does not replace.
+    async fn session_takes_input(
+        &self,
+        ingress: &runtime_ingress::McpRuntimeIngressContext,
+        session_id: &SessionId,
+    ) -> Result<bool, ScheduleDomainError> {
+        let error = match ingress.ensure_session(session_id).await {
+            Ok(_) => return Ok(true),
+            Err(error) => error,
+        };
+        if !session_resume_required(&error) {
+            return Err(ScheduleDomainError::Internal(error.to_string()));
+        }
+        match self.service.has_live_session(session_id).await {
+            Ok(false) => Ok(false),
+            Ok(true) => Err(ScheduleDomainError::Internal(error.to_string())),
+            Err(liveness) => Err(ScheduleDomainError::Internal(format!(
+                "failed to read whether session {session_id} is live: {liveness}"
+            ))),
+        }
+    }
+
+    /// Ready the session of a due delivery for its input.
+    ///
+    /// Check readiness under the session's gate: another delivery may have
+    /// created the actor without committing its MCP attachment or admitting
+    /// its input. An already-ready session needs no guard during admission.
+    /// A delivery that rebuilds a stored session runs no turn of its own;
+    /// its caller holds the returned guard through admission of the due input.
+    async fn ready_session_for_delivery(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, ScheduledSessionUnready> {
+        self.ensure_session_target_exists(session_id).await?;
+        let gate = self.hold_stored_session_gate(session_id).await;
+        let ingress = self.ingress_context();
+        if self.session_takes_input(&ingress, session_id).await? {
+            return Ok(None);
+        }
+        self.make_stored_session_live(&ingress, session_id).await?;
+        Ok(Some(gate))
+    }
+
+    /// Make a session this server only stores live for a due delivery, by
+    /// the composition `meerkat_resume` rebuilds a session with: the same
+    /// load and refusals ([`crate::load_session_for_mcp_resume`]), the same
+    /// plan ([`crate::mcp_resume_plan`]) from the stored record and a resume
+    /// that names nothing, inside the same transaction
+    /// ([`crate::materialize_mcp_actor_transaction_typed`], mode `Resume`),
+    /// whose refused steps are classed by their typed fact. The first turn
+    /// is deferred: the caller admits the due input.
+    async fn make_stored_session_live(
+        &self,
+        ingress: &runtime_ingress::McpRuntimeIngressContext,
+        session_id: &SessionId,
+    ) -> Result<(), ScheduledSessionUnready> {
+        let record = crate::load_session_for_mcp_resume(&self.service, session_id)
+            .await
+            .map_err(|refusal| ScheduledSessionUnready::from_resume_refusal(session_id, refusal))?;
+        // The load asks the owner of a dormant mob member's session to wake
+        // it. A session its owner made live is its owner's: it is not
+        // rebuilt here.
+        if self.session_takes_input(ingress, session_id).await? {
+            return Ok(());
+        }
+        #[cfg(test)]
+        crate::wait_at_materialization_hold(
+            session_id,
+            crate::MaterializationHoldPoint::FireBeforeRebuild,
+        )
+        .await;
+        let (session, stored_metadata) = record
+            .for_rebuild()
+            .map_err(|refusal| ScheduledSessionUnready::from_resume_refusal(session_id, refusal))?;
+
+        // What `meerkat_resume` resolves from its input and the stored
+        // record, for an input that names nothing: every setting is the
+        // stored one. A refusal here carries no typed class.
+        let input = crate::resume_input_naming_nothing(session_id);
+        let untyped = |error: crate::ToolCallError| {
+            ScheduledSessionUnready::internal(session_id, error.message)
+        };
+        let provider_params = crate::resume_build_provider_params(&input).map_err(untyped)?;
+        let (keep_alive, keep_alive_named) =
+            crate::resume_keep_alive(&input, &stored_metadata).map_err(untyped)?;
+        let llm_binding = meerkat_core::session_recovery::resolve_resume_llm_binding(
+            stored_metadata.provider,
+            stored_metadata.self_hosted_server_id.clone(),
+            None,
+            None,
+        )
+        .map_err(|error| ScheduledSessionUnready::internal(session_id, error))?;
+        let config_generation = self
+            .config_runtime
+            .get()
+            .await
+            .ok()
+            .map(|snapshot| snapshot.generation);
+
+        let admission = self
+            .service
+            .reserve_runtime_turn_admission(session_id)
+            .await
+            .map_err(|error| ScheduledSessionUnready::from_session_error(session_id, &error))?;
+        let plan_inputs = crate::McpResumePlanInputs {
+            host: crate::McpResumeHost {
+                realm_id: &self.realm_id,
+                instance_id: self.instance_id.as_ref(),
+                backend: &self.backend,
+                mcp_stdio_launch_profile: &self.mcp_stdio_launch_profile,
+                mcp_attempt_guards: self.mcp_attempt_guards.as_ref(),
+            },
+            session_id,
+            session: &session,
+            stored_metadata: &stored_metadata,
+            input: &input,
+            prompt: "",
+            model: &stored_metadata.model,
+            max_tokens: Some(stored_metadata.max_tokens),
+            keep_alive,
+            keep_alive_named: keep_alive_named.is_some(),
+            llm_binding: &llm_binding,
+            output_schema: None,
+            provider_params: provider_params.as_ref(),
+            skill_references: None,
+            config_generation,
+            callback_tools: crate::McpResumeCallbackTools::Keep,
+            event_tx: None,
+            initial_turn: InitialTurnPolicy::Defer,
+        };
+        let plan_inputs = &plan_inputs;
+        let materialization = crate::materialize_mcp_actor_transaction_typed(
+            &self.service,
+            &self.runtime_adapter,
+            ingress,
+            session_id,
+            crate::McpActorMaterializationMode::Resume,
+            Some(admission),
+            |resume_bindings, exact_config| async move {
+                crate::mcp_resume_plan(plan_inputs, resume_bindings, exact_config)
+            },
+        )
+        .await
+        .map_err(|error| ScheduledSessionUnready::from_materialization_error(session_id, error))?;
+        materialization
+            .result
+            .map_err(|error| ScheduledSessionUnready::from_session_error(session_id, &error))?;
+        #[cfg(test)]
+        note_stored_session_build(session_id);
+        Ok(())
     }
 
     async fn materialize_scheduled_session(
@@ -367,6 +979,8 @@ impl McpScheduleContext {
                     initial_tool_visibility_state: None,
                     tool_access_policy: None,
                     declared_tool_restriction: None,
+                    // No tool discovery choice: the build does what it did before.
+                    tool_discovery: Default::default(),
                     tool_dispatch_admission: None,
                     application_tool_policy: meerkat_core::ApplicationToolPolicyBinding::Unmanaged,
                     tool_consequence_policy_registry: None,
@@ -562,6 +1176,58 @@ impl SurfaceScheduleSessionHost for McpScheduleTargetAdapter {
         self.context.session_target_probe(binding).await
     }
 
+    /// The session service's own observation of the session's durable
+    /// source: a committed archive says the session is durably gone, so its
+    /// wake ends; a committed session is present; any other session gets no
+    /// such fact and is probed.
+    ///
+    /// Two committed sessions are never delivered a wake by this host, each
+    /// held only as a stored record that no resume of this server builds
+    /// from, and the standing states each from the committed record alone,
+    /// with this process holding no live session for it. Nothing is loaded
+    /// for a resume, woken or built for the statement. A help session: its
+    /// help tools exist only in the live session that ran it, and the record
+    /// carries the help marker. A record with no session metadata: a resume
+    /// has no settings to build it from.
+    async fn wake_session_standing(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<meerkat::surface::WakeSessionStanding, ScheduleDomainError> {
+        let service = &self.context.service;
+        let standing =
+            meerkat::surface::observed_wake_session_standing(service, session_id).await?;
+        if !matches!(standing, meerkat::surface::WakeSessionStanding::Present) {
+            return Ok(standing);
+        }
+        let live = service
+            .has_live_session(session_id)
+            .await
+            .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
+        if live {
+            return Ok(standing);
+        }
+        let committed = service
+            .load_committed_session_tolerating_tail(session_id)
+            .await
+            .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
+        let Some(committed) = committed else {
+            return Ok(standing);
+        };
+        if let Err(refusal) = meerkat::help::HelpSessionNotResumable::check(&committed) {
+            return Ok(meerkat::surface::WakeSessionStanding::NeverDeliveredHere {
+                detail: refusal.to_string(),
+            });
+        }
+        if committed.session_metadata().is_none() {
+            return Ok(meerkat::surface::WakeSessionStanding::NeverDeliveredHere {
+                detail: format!(
+                    "the stored session {session_id} is not made live for a wake: its record holds no session metadata to build from"
+                ),
+            });
+        }
+        Ok(standing)
+    }
+
     async fn recover_session_target_identity(
         &self,
         binding: &SessionTargetBinding,
@@ -619,6 +1285,57 @@ impl SurfaceScheduleSessionHost for McpScheduleTargetAdapter {
     ) -> Result<DeliveryDispatch, ScheduleDomainError> {
         deliver_scheduled_event(&self.context, session_id, occurrence, identity, dispatch).await
     }
+
+    /// The same session delivery as [`Self::deliver_prompt`], for a wake no
+    /// occurrence fired: the session is readied by the step a scheduled
+    /// prompt readies it by (a session this server only stores is made live
+    /// once, under the session's gate, which is held until the wake's input
+    /// is admitted) and the prompt is admitted under the wake's own key. A
+    /// wake delivered again under that key finds the first admission and
+    /// admits nothing. A session that is not ready is answered by its
+    /// cause: one no later pass of this server mends as a session it does
+    /// not deliver the wake to, one that can be mended as not deliverable
+    /// now.
+    async fn deliver_wake_prompt(
+        &self,
+        session_id: &SessionId,
+        identity: &ScheduleDeliveryIdentity,
+        dispatch: ScheduledPromptDispatch,
+    ) -> Result<WakePromptDelivery, ScheduleDomainError> {
+        let context = &self.context;
+        // If this delivery rebuilt the session, keep its guard
+        // until the input below is admitted.
+        let _gate = match context.ready_session_for_delivery(session_id).await {
+            Ok(gate) => gate,
+            Err(unready) => return unready.into_wake_answer(),
+        };
+        update_peer_ingress_context(context, session_id).await?;
+        admit_wake_prompt(identity, dispatch, |input| {
+            context
+                .runtime_adapter
+                .accept_input_with_completion(session_id, input)
+        })
+        .await
+        .map(WakePromptDelivery::admitted)
+    }
+
+    /// The session a wake's work item is read for is readied by the step
+    /// this server's own delivery runs
+    /// ([`McpScheduleContext::ready_session_for_delivery`]): a session the
+    /// server only stores is made live, with nothing authored for it. The
+    /// gate that step returns is let go here; the delivery that follows
+    /// finds the session live and takes its own. A session that cannot be
+    /// readied is this server's refusal: the item answers as unavailable,
+    /// and the delivery answers for itself.
+    async fn make_wake_target_live(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<(), ScheduleDomainError> {
+        match self.context.ready_session_for_delivery(session_id).await {
+            Ok(_gate) => Ok(()),
+            Err(unready) => Err(unready.into_make_live_refusal()),
+        }
+    }
 }
 
 impl MeerkatMcpState {
@@ -639,12 +1356,12 @@ impl MeerkatMcpState {
         let session_host: Arc<dyn SurfaceScheduleSessionHost> = Arc::new(
             McpScheduleTargetAdapter::new(McpScheduleContext::from_state(self)),
         );
-        let mob_host = mcp_schedule_mob_host(self);
-        let shared_adapter = Arc::new(SharedScheduleTargetAdapter::new(
-            self.schedule_service.clone(),
-            session_host,
-            mob_host,
-        ));
+        // The host serves the waits of the store its agents' WorkGraph
+        // tools write to: while it runs, it lends that store its timer.
+        let shared_adapter = Arc::new(
+            self.schedule_target_adapter(session_host)
+                .with_workgraph_waits(Arc::clone(self.workgraph_service.store())),
+        );
         *slot = Some(spawn_schedule_host(
             self.schedule_service.clone(),
             shared_adapter,
@@ -652,6 +1369,25 @@ impl MeerkatMcpState {
         ));
         drop(stale_handle);
         Ok(())
+    }
+
+    /// The delivery adapter of this server's schedule host over
+    /// `session_host`, with the server's mob host and the stock reader of
+    /// what a wake refers to: a work item is read through the WorkGraph
+    /// service the server's sessions' own tools read, as the wake's target.
+    fn schedule_target_adapter(
+        &self,
+        session_host: Arc<dyn SurfaceScheduleSessionHost>,
+    ) -> SharedScheduleTargetAdapter {
+        SharedScheduleTargetAdapter::new(
+            self.schedule_service.clone(),
+            session_host,
+            mcp_schedule_mob_host(self),
+        )
+        .with_wake_reader(meerkat::surface::workgraph_schedule_wake_reader(
+            self.workgraph_service.clone(),
+            Arc::clone(&self.service),
+        ))
     }
 
     fn schedule_owner_id(&self) -> String {
@@ -695,12 +1431,14 @@ async fn deliver_scheduled_prompt(
     identity: &ScheduleDeliveryIdentity,
     dispatch: ScheduledPromptDispatch,
 ) -> Result<DeliveryDispatch, ScheduleDomainError> {
-    context.ensure_session_target_exists(session_id).await?;
-    context
-        .ingress_context()
-        .ensure_session(session_id)
-        .await
-        .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
+    // If this delivery rebuilt the session, keep its guard
+    // until the input below is admitted.
+    let _gate = match context.ready_session_for_delivery(session_id).await {
+        Ok(gate) => gate,
+        Err(unready) => {
+            return unready.into_delivery(occurrence, identity, dispatch.materialized_session_id);
+        }
+    };
     update_peer_ingress_context(context, session_id).await?;
 
     let turn_metadata = meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata {
@@ -781,12 +1519,14 @@ async fn deliver_scheduled_event(
     identity: &ScheduleDeliveryIdentity,
     dispatch: ScheduledEventDispatch,
 ) -> Result<DeliveryDispatch, ScheduleDomainError> {
-    context.ensure_session_target_exists(session_id).await?;
-    context
-        .ingress_context()
-        .ensure_session(session_id)
-        .await
-        .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
+    // If this delivery rebuilt the session, keep its guard
+    // until the input below is admitted.
+    let _gate = match context.ready_session_for_delivery(session_id).await {
+        Ok(gate) => gate,
+        Err(unready) => {
+            return unready.into_delivery(occurrence, identity, dispatch.materialized_session_id);
+        }
+    };
     update_peer_ingress_context(context, session_id).await?;
 
     let input = Input::ExternalEvent(meerkat_runtime::ExternalEventInput {
@@ -821,6 +1561,8 @@ async fn deliver_scheduled_event(
         handling_mode: HandlingMode::Queue,
         render_metadata: dispatch.render_metadata,
     });
+    // The wake's typed facts, as a scheduled prompt's turn gets them.
+    let turn_context = meerkat::surface::scheduled_turn_context(occurrence)?;
     accept_schedule_runtime_input_with_reconciliation(
         context.runtime_adapter.as_ref(),
         session_id,
@@ -831,7 +1573,11 @@ async fn deliver_scheduled_event(
         |input| {
             context
                 .runtime_adapter
-                .accept_input_with_completion(session_id, input)
+                .accept_queued_external_event_with_turn_context(
+                    session_id,
+                    input,
+                    turn_context.clone(),
+                )
         },
     )
     .await
@@ -959,9 +1705,83 @@ mod tests {
         assert_eq!(materialized_preload_skills(&preload_skills), None);
     }
 
+    /// What a wake no occurrence fired is answered for a session that is
+    /// not ready, by the typed fact that says why. A stored session whose
+    /// durable run is withheld from resume is answered as the deferral: an
+    /// operator lifts the hold, so the wake stays owed, is asked again and
+    /// does not age out. A session another runtime owner serves and a
+    /// record with no session metadata are answered as a session this
+    /// server does not deliver the wake to: no later pass of it mends
+    /// either. A teardown in progress and a busy session are the deferral;
+    /// a session the store does not hold is not found.
+    #[test]
+    fn a_wake_for_a_session_that_is_not_ready_is_answered_by_its_cause() {
+        use meerkat_core::service::SessionError;
+
+        let session_id = SessionId::new();
+        let said = |unready: ScheduledSessionUnready| match unready.into_wake_answer() {
+            Ok(WakePromptDelivery::NeverDeliveredHere { .. }) => "never delivered here",
+            Ok(_) => "another answer",
+            Err(ScheduleDomainError::DeliveryRepairDeferred { .. }) => "deferred",
+            Err(ScheduleDomainError::InvalidSchedule(_)) => "invalid schedule",
+            Err(_) => "another error",
+        };
+        let of_the_error =
+            |error: SessionError| ScheduledSessionUnready::from_session_error(&session_id, &error);
+        let of_the_load = |refusal: crate::McpResumeRefusal| {
+            ScheduledSessionUnready::from_resume_refusal(&session_id, refusal)
+        };
+        assert_eq!(
+            [
+                said(of_the_error(SessionError::DurableTailHeldForRecovery {
+                    id: session_id.clone(),
+                })),
+                said(of_the_error(SessionError::DurableTailRecoveryRefused {
+                    id: session_id.clone(),
+                })),
+                said(of_the_error(SessionError::DurableEvidenceQuarantined {
+                    id: session_id.clone(),
+                })),
+                said(of_the_load(crate::McpResumeRefusal::Prepare(
+                    SessionError::DurableTailHeldForRecovery {
+                        id: session_id.clone(),
+                    },
+                ))),
+                said(of_the_error(SessionError::ServedElsewhere {
+                    id: session_id.clone(),
+                })),
+                said(of_the_load(crate::McpResumeRefusal::NoSessionMetadata)),
+                said(of_the_error(SessionError::runtime_teardown_in_progress(
+                    "runtime stop is still in progress",
+                    "runtime-of-the-row",
+                    "stop",
+                ))),
+                said(of_the_error(SessionError::Busy {
+                    id: session_id.clone(),
+                })),
+                said(of_the_load(crate::McpResumeRefusal::NotStored)),
+            ],
+            [
+                "deferred",
+                "deferred",
+                "deferred",
+                "deferred",
+                "never delivered here",
+                "never delivered here",
+                "deferred",
+                "deferred",
+                "invalid schedule",
+            ],
+            "a durable run held for recovery, one whose recovery was refused, quarantined \
+             evidence, a hold met by the resume's load, another runtime owner, a record with \
+             no session metadata, a teardown in progress, a busy session, a session the store \
+             does not hold"
+        );
+    }
+
     /// A planned first attempt (ordinal `ordinal`) whose target is the exact
     /// session `session_id`.
-    fn exact_session_occurrence(session_id: &SessionId, ordinal: u64) -> Occurrence {
+    pub(super) fn exact_session_occurrence(session_id: &SessionId, ordinal: u64) -> Occurrence {
         let schedule = meerkat::Schedule::new(meerkat::CreateScheduleRequest {
             name: Some("mcp-existing-admission".to_string()),
             description: None,
@@ -1136,6 +1956,339 @@ mod tests {
             durable_admission(&runtime_adapter, &session_id, &gone).await,
             None,
             "nothing is admitted for an input the runtime does not know"
+        );
+    }
+
+    /// A session host that keeps the request-only context of each
+    /// scheduled prompt it is handed and lets the host it wraps do
+    /// everything else, the delivery included.
+    struct KeepingWakeContexts<H> {
+        host: H,
+        contexts: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    }
+
+    #[async_trait]
+    impl<H: SurfaceScheduleSessionHost> SurfaceScheduleSessionHost for KeepingWakeContexts<H> {
+        async fn probe_session_target(
+            &self,
+            binding: &SessionTargetBinding,
+        ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
+            self.host.probe_session_target(binding).await
+        }
+
+        async fn probe_identity_target(
+            &self,
+            binding: &IdentityTargetBinding,
+        ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
+            self.host.probe_identity_target(binding).await
+        }
+
+        async fn resolve_identity_target(
+            &self,
+            binding: &IdentityTargetBinding,
+        ) -> Result<Option<SessionId>, ScheduleDomainError> {
+            self.host.resolve_identity_target(binding).await
+        }
+
+        async fn recover_session_target_identity(
+            &self,
+            binding: &SessionTargetBinding,
+        ) -> Result<Option<IdentityTargetBinding>, ScheduleDomainError> {
+            self.host.recover_session_target_identity(binding).await
+        }
+
+        async fn materialize_session(
+            &self,
+            occurrence: &Occurrence,
+            create: &SessionMaterializationSpec,
+        ) -> Result<SessionId, ScheduleDomainError> {
+            self.host.materialize_session(occurrence, create).await
+        }
+
+        fn decides_existing_admission(&self) -> bool {
+            self.host.decides_existing_admission()
+        }
+
+        async fn deliver_prompt(
+            &self,
+            session_id: &SessionId,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            dispatch: ScheduledPromptDispatch,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            self.contexts.lock().expect("contexts lock").push(
+                dispatch
+                    .transient_turn_context
+                    .as_ref()
+                    .map(|context| context.as_str().to_string()),
+            );
+            self.host
+                .deliver_prompt(session_id, occurrence, identity, dispatch)
+                .await
+        }
+
+        async fn deliver_event(
+            &self,
+            session_id: &SessionId,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            dispatch: ScheduledEventDispatch,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            self.host
+                .deliver_event(session_id, occurrence, identity, dispatch)
+                .await
+        }
+
+        async fn deliver_wake_prompt(
+            &self,
+            session_id: &SessionId,
+            identity: &ScheduleDeliveryIdentity,
+            dispatch: ScheduledPromptDispatch,
+        ) -> Result<meerkat::surface::WakePromptDelivery, ScheduleDomainError> {
+            self.host
+                .deliver_wake_prompt(session_id, identity, dispatch)
+                .await
+        }
+
+        async fn make_wake_target_live(
+            &self,
+            session_id: &SessionId,
+        ) -> Result<(), ScheduleDomainError> {
+            self.host.make_wake_target_live(session_id).await
+        }
+    }
+
+    /// The MCP server's schedule host reads the work item a wake refers to
+    /// as the wake's target. A session that is live in the server is
+    /// handed the item as its own `workgraph_get` answers it, through the
+    /// adapter the server composes and the server's own session host. A
+    /// session the server only stores is made live by the step the
+    /// server's own delivery runs, and is handed the item the same way.
+    #[tokio::test]
+    async fn the_mcp_host_reads_a_work_item_for_a_live_target_and_for_a_stored_one() {
+        use meerkat::ScheduleTargetDelivery as _;
+        let store: Arc<dyn meerkat::SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> =
+            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
+        // The server holds a model of its own: the stored arm below
+        // rebuilds the session from its record and binds that model.
+        let state = MeerkatMcpState::new_with_store_options_and_llm(
+            store,
+            runtime_store,
+            None,
+            Some(Arc::new(meerkat_client::TestClient::default()) as Arc<dyn meerkat::LlmClient>),
+        )
+        .await;
+        let context = McpScheduleContext::from_state(&state).with_deterministic_test_client();
+        let service = Arc::clone(&context.service);
+        let session_id = context
+            .materialize_scheduled_session(
+                &sample_occurrence(),
+                &materialization_spec("claude-sonnet-4-5"),
+            )
+            .await
+            .expect("scheduled materialization");
+        let created = meerkat::handle_unscoped_workgraph_tools_call(
+            &state.workgraph_service,
+            "workgraph_create",
+            &serde_json::json!({ "title": "the item a wake refers to" }),
+        )
+        .await
+        .expect("the item is created");
+        let id = created["item"]["id"].as_str().expect("the item's id");
+        let own_read = meerkat::handle_unscoped_workgraph_tools_call(
+            &state.workgraph_service,
+            "workgraph_get",
+            &serde_json::json!({ "id": id }),
+        )
+        .await
+        .expect("the item is read")
+        .to_string();
+
+        let schedule = state
+            .schedule_service
+            .create_with_options(
+                meerkat::CreateScheduleRequest {
+                    name: Some("mcp-wake-reads-the-item".to_string()),
+                    description: None,
+                    trigger: meerkat::TriggerSpec::Interval(meerkat::IntervalTriggerSpec {
+                        start_at_utc: chrono::Utc::now(),
+                        every_seconds: 60,
+                        end_at_utc: None,
+                    }),
+                    target: meerkat::TargetBinding::session(SessionTargetBinding::ExactSession {
+                        session_id: session_id.clone(),
+                        action: meerkat::ScheduledSessionAction::Prompt {
+                            prompt: ContentInput::Text("look at the item".to_string()),
+                            system_prompt: None,
+                            render_metadata: None,
+                            skill_refs: Vec::new(),
+                            additional_instructions: Vec::new(),
+                        },
+                    }),
+                    misfire_policy: meerkat::MisfirePolicy::Skip,
+                    overlap_policy: meerkat::OverlapPolicy::AllowConcurrent,
+                    missing_target_policy: meerkat::MissingTargetPolicy::Skip,
+                    labels: Default::default(),
+                    planning_horizon_days: Some(1),
+                    planning_horizon_occurrences: Some(2),
+                },
+                &meerkat::ScheduleDefinitionOptions::default()
+                    .with_read_at_wake(vec![meerkat::ScheduleWakeReference::work_item(id)]),
+            )
+            .await
+            .expect("schedule create");
+        let mut occurrences = state
+            .schedule_service
+            .list_occurrences(&schedule.schedule_id)
+            .await
+            .expect("list occurrences");
+        occurrences.sort_by_key(|occurrence| occurrence.due_at_utc);
+        assert_eq!(occurrences.len(), 2, "the create planned two occurrences");
+
+        let contexts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let adapter = state.schedule_target_adapter(Arc::new(KeepingWakeContexts {
+            host: McpScheduleTargetAdapter::new(context),
+            contexts: Arc::clone(&contexts),
+        }));
+
+        let identity = ScheduleDeliveryIdentity::for_occurrence(&occurrences[0]);
+        let dispatch = adapter
+            .deliver_occurrence(&occurrences[0], &identity)
+            .await
+            .expect("the wake is delivered to the live session");
+        dispatch.completion.await.expect("delivery completion");
+        let live = contexts.lock().expect("contexts lock")[0]
+            .clone()
+            .expect("a fired occurrence carries the host's context for the turn");
+        assert!(
+            live.contains(r#""outcome":"current""#),
+            "the item was read for the live session: {live}"
+        );
+        assert!(
+            live.ends_with(&own_read),
+            "the turn is handed the item as the session's own read answers it: {live}"
+        );
+
+        service
+            .discard_live_session(&session_id)
+            .await
+            .expect("the session is stored and no longer live");
+        assert!(
+            !service
+                .has_live_session(&session_id)
+                .await
+                .expect("read the session's liveness"),
+            "the server holds the session as a stored record only"
+        );
+        // The server's session host makes the stored session live for the
+        // read, by the step its delivery runs. While the runtime of the
+        // actor the row discarded is still being torn down that step
+        // refuses for now, as it does for a delivery: the row asks again
+        // until the session is taken.
+        let host = McpScheduleTargetAdapter::new(McpScheduleContext::from_state(&state));
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while host.make_wake_target_live(&session_id).await.is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the stored session is made live for the read");
+        assert!(
+            service
+                .has_live_session(&session_id)
+                .await
+                .expect("read the session's liveness"),
+            "the session host made the stored session live"
+        );
+        let identity = ScheduleDeliveryIdentity::for_occurrence(&occurrences[1]);
+        let dispatch = adapter
+            .deliver_occurrence(&occurrences[1], &identity)
+            .await
+            .expect("the wake is delivered to the session the server only stored");
+        dispatch.completion.await.expect("delivery completion");
+        let stored = contexts.lock().expect("contexts lock")[1]
+            .clone()
+            .expect("a fired occurrence carries the host's context for the turn");
+        assert!(
+            stored.contains(r#""outcome":"current""#),
+            "the item was read for the stored session the server made live: {stored}"
+        );
+        assert!(
+            stored.ends_with(&own_read),
+            "the turn is handed the item as the session's own read answers it: {stored}"
+        );
+    }
+
+    /// A rebuild whose claim of the session the runtime refuses because a
+    /// teardown of the session's runtime is still in progress leaves the
+    /// due delivery owed: the fact is read from the variant of the
+    /// runtime's bindings error, the tool error keeps the words this step
+    /// has always answered, and the occurrence ends as the typed deferral,
+    /// as it does for a claim another materialization holds. A refused
+    /// preparation that carries no typed fact stays an internal failure of
+    /// the delivery, whatever its text says.
+    #[test]
+    fn a_claim_refused_for_a_teardown_in_progress_leaves_the_delivery_owed() {
+        let session_id = SessionId::new();
+        let occurrence = sample_occurrence();
+        let identity = ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+        let teardown_text =
+            format!("Unregister teardown is still in progress for runtime rt:session:{session_id}");
+
+        let typed = crate::materialization_claim_refusal(
+            &session_id,
+            meerkat_runtime::RuntimeBindingsError::TeardownInProgress(
+                session_id.clone(),
+                meerkat_core::service::SessionError::runtime_teardown_in_progress(
+                    teardown_text.clone(),
+                    format!("rt:session:{session_id}"),
+                    "unregister",
+                ),
+            ),
+        );
+        assert!(
+            matches!(
+                typed.refusal,
+                Some(crate::McpActorMaterializationRefusal::TeardownInProgress)
+            ),
+            "the teardown in progress is read from the variant: {:?}",
+            typed.refusal
+        );
+        assert_eq!(
+            typed.tool_error.message,
+            format!(
+                "failed to prepare exact actor materialization for {session_id}: failed to prepare runtime bindings for session {session_id}: {teardown_text}"
+            ),
+            "the tool error keeps its words"
+        );
+        let owed = ScheduledSessionUnready::from_materialization_error(&session_id, typed)
+            .into_delivery(&occurrence, &identity, None)
+            .map(|_| ());
+        assert!(
+            matches!(
+                owed,
+                Err(ScheduleDomainError::DeliveryRepairDeferred { .. })
+            ),
+            "the occurrence stays owed: {owed:?}"
+        );
+
+        // The same words with no typed fact: nothing is read from text.
+        let untyped = crate::materialization_claim_refusal(
+            &session_id,
+            meerkat_runtime::RuntimeBindingsError::PrepareFailed(session_id.clone(), teardown_text),
+        );
+        assert!(
+            untyped.refusal.is_none(),
+            "a text-only preparation failure carries no typed fact: {:?}",
+            untyped.refusal
+        );
+        let failed = ScheduledSessionUnready::from_materialization_error(&session_id, untyped)
+            .into_delivery(&occurrence, &identity, None)
+            .map(|_| ());
+        assert!(
+            matches!(failed, Err(ScheduleDomainError::Internal(_))),
+            "a refusal with no typed fact is an internal failure of the delivery: {failed:?}"
         );
     }
 
@@ -1432,3 +2585,8 @@ mod tests {
         mcp_schedule_fire_into_a_running_session(false).await;
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[path = "schedule_host_wait_rows.rs"]
+mod wait_rows;

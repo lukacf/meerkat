@@ -1,0 +1,488 @@
+{
+  "explanation": "Diagnostics present in the files of the vitest pass when this check was added. Exact signatures and counts are allowed only to hold a gate against new errors; this is not a clean type check of the test files. An entry whose error is corrected must be removed in the same change: the check fails on an entry no diagnostic answers. The entries naming Node's modules and names stand for declarations (@types/node) the Console does not install.",
+  "compiler": "5.9.3",
+  "strict": false,
+  "sourceHead": "12adf142fd3cbb71a0911bf9c99b314b0fa79b47",
+  "diagnostics": [
+    {
+      "file": "console/src/dev/app-gallery.vitest.test.ts",
+      "code": 2304,
+      "message": "Cannot find name '__dirname'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/dev/app-gallery.vitest.test.ts",
+      "code": 2307,
+      "message": "Cannot find module 'node:child_process' or its corresponding type declarations.",
+      "count": 1
+    },
+    {
+      "file": "console/src/dev/app-gallery.vitest.test.ts",
+      "code": 2307,
+      "message": "Cannot find module 'node:path' or its corresponding type declarations.",
+      "count": 1
+    },
+    {
+      "file": "console/src/dev/app-gallery.vitest.test.ts",
+      "code": 2591,
+      "message": "Cannot find name 'process'. Do you need to install type definitions for node? Try `npm i --save-dev @types/node` and then add 'node' to the types field in your tsconfig.",
+      "count": 1
+    },
+    {
+      "file": "console/src/lib/caller-scope.vitest.test.ts",
+      "code": 2493,
+      "message": "Tuple type '[url: string]' of length '1' has no element at index '1'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/lib/caller-scope.vitest.test.ts",
+      "code": 2532,
+      "message": "Object is possibly 'undefined'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/lib/frame-classifier.vitest.test.ts",
+      "code": 2345,
+      "message": "Argument of type '{ identity: string; member_id: string; label: string; }[]' is not assignable to parameter of type 'readonly Pick<ConsoleAgent, \"label\" | \"identity\" | \"session_id\" | \"labels\" | \"member_id\" | \"agent_id\" | \"mob_id\">[]'.\n  Property 'agent_id' is missing in type '{ identity: string; member_id: string; label: string; }' but required in type 'Pick<ConsoleAgent, \"label\" | \"identity\" | \"session_id\" | \"labels\" | \"member_id\" | \"agent_id\" | \"mob_id\">'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/lib/hosted-mob-host-lists.vitest.test.tsx",
+      "code": 2345,
+      "message": "Argument of type 'TwoRootGateway' is not assignable to parameter of type '{ calls(method: string): { params: Record<string, unknown>; }[]; }'.\n  The types returned by 'calls(...)' are incompatible between these types.\n    Type 'RecordedRequest[]' is not assignable to type '{ params: Record<string, unknown>; }[]'.\n      Type 'RecordedRequest' is not assignable to type '{ params: Record<string, unknown>; }'.\n        Property 'params' is optional in type 'RecordedRequest' but required in type '{ params: Record<string, unknown>; }'.",
+      "count": 4
+    },
+    {
+      "file": "console/src/lib/identity-changes.vitest.test.ts",
+      "code": 2304,
+      "message": "Cannot find name '__dirname'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/lib/identity-changes.vitest.test.ts",
+      "code": 2307,
+      "message": "Cannot find module 'node:fs' or its corresponding type declarations.",
+      "count": 1
+    },
+    {
+      "file": "console/src/lib/identity-changes.vitest.test.ts",
+      "code": 2307,
+      "message": "Cannot find module 'node:path' or its corresponding type declarations.",
+      "count": 1
+    },
+    {
+      "file": "console/src/lib/identity-changes.vitest.test.ts",
+      "code": 2345,
+      "message": "Argument of type '{ displayName: string; instructions: string[]; context: string; labels: { key: string; value: string; }[]; profile: string; peers: string[]; }' is not assignable to parameter of type 'AgentEditDraft'.\n  Type '{ displayName: string; instructions: string[]; context: string; labels: { key: string; value: string; }[]; profile: string; peers: string[]; }' is missing the following properties from type 'AgentEditDraft': addressability, runtimeMode",
+      "count": 1
+    },
+    {
+      "file": "console/src/lib/identity-changes.vitest.test.ts",
+      "code": 2345,
+      "message": "Argument of type '{ profile: string; name: string; displayName: string; instructions: string; firstMessage: string; peers: string[]; }' is not assignable to parameter of type 'NewAgentDraft'.\n  Type '{ profile: string; name: string; displayName: string; instructions: string; firstMessage: string; peers: string[]; }' is missing the following properties from type 'NewAgentDraft': addressability, runtimeMode",
+      "count": 1
+    },
+    {
+      "file": "console/src/lib/identity-changes.vitest.test.ts",
+      "code": 2345,
+      "message": "Argument of type '{ profile: string; name: string; displayName: string; instructions: string; firstMessage: string; peers: undefined[]; }' is not assignable to parameter of type 'NewAgentDraft'.\n  Type '{ profile: string; name: string; displayName: string; instructions: string; firstMessage: string; peers: undefined[]; }' is missing the following properties from type 'NewAgentDraft': addressability, runtimeMode",
+      "count": 1
+    },
+    {
+      "file": "console/src/lib/identity-log.test.ts",
+      "code": 2322,
+      "message": "Type '{ id: string; event: string; identity?: string; mobId?: string; interactionId?: string; timestampMs: number; cursor: string; runtimeKey?: string; sessionId?: string; status?: string; sourceKind?: string; ... 5 more ...; data?: unknown; }' is not assignable to type 'ConsoleFrame'.\n  Property 'data' is optional in type '{ id: string; event: string; identity?: string; mobId?: string; interactionId?: string; timestampMs: number; cursor: string; runtimeKey?: string; sessionId?: string; status?: string; sourceKind?: string; ... 5 more ...; data?: unknown; }' but required in type 'ConsoleFrame'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/lib/markdown-url-policy-integration.test.tsx",
+      "code": 2769,
+      "message": "No overload matches this call.\n  Overload 1 of 2, '(role: any, options?: ByRoleOptions, waitForElementOptions?: waitForOptions): Promise<HTMLElement>', gave the following error.\n    Object literal may only specify known properties, and 'exact' does not exist in type 'ByRoleOptions'.\n  Overload 2 of 2, '(role: any, options?: ByRoleOptions, waitForElementOptions?: waitForOptions): Promise<HTMLElement>', gave the following error.\n    Object literal may only specify known properties, and 'exact' does not exist in type 'ByRoleOptions'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/lib/markdown-url-policy-integration.test.tsx",
+      "code": 2769,
+      "message": "No overload matches this call.\n  Overload 1 of 2, '(role: any, options?: ByRoleOptions): HTMLElement', gave the following error.\n    Object literal may only specify known properties, and 'exact' does not exist in type 'ByRoleOptions'.\n  Overload 2 of 2, '(role: any, options?: ByRoleOptions): HTMLElement', gave the following error.\n    Object literal may only specify known properties, and 'exact' does not exist in type 'ByRoleOptions'.",
+      "count": 8
+    },
+    {
+      "file": "console/src/lib/panel-refresh.test.tsx",
+      "code": 2353,
+      "message": "Object literal may only specify known properties, and 'exact' does not exist in type 'ByRoleOptions'.",
+      "count": 7
+    },
+    {
+      "file": "console/src/lib/pending-row-language.test.tsx",
+      "code": 2322,
+      "message": "Type 'Mock<() => Promise<unknown>>' is not assignable to type '(input: ConsoleTimelineQueryInput) => Promise<ConsoleTimelinePage>'.\n  Type 'Promise<unknown>' is not assignable to type 'Promise<ConsoleTimelinePage>'.\n    Type '{}' is missing the following properties from type 'ConsoleTimelinePage': frames, available",
+      "count": 1
+    },
+    {
+      "file": "console/src/lib/pending-row-language.test.tsx",
+      "code": 2493,
+      "message": "Tuple type '[]' of length '0' has no element at index '0'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/lib/private-replies-integration.vitest.test.tsx",
+      "code": 2339,
+      "message": "Property 'text' does not exist on type '{ redacted: boolean; }'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/lib/private-reply-entries.vitest.test.ts",
+      "code": 2352,
+      "message": "Conversion of type 'ConversationTimelineEntry' to type 'Record<string, unknown> & { identity: { role: string; label: string; }; }' may be a mistake because neither type sufficiently overlaps with the other. If this was intentional, convert the expression to 'unknown' first.\n  Type 'ConversationCouncilEntry' is not comparable to type 'Record<string, unknown> & { identity: { role: string; label: string; }; }'.\n    Type 'ConversationCouncilEntry' is not comparable to type 'Record<string, unknown>'.\n      Index signature for type 'string' is missing in type 'ConversationCouncilEntry'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/lib/schedule-runs.vitest.test.ts",
+      "code": 2322,
+      "message": "Type '{ scheduleId: string; identity: string; name: string | null; content: string; trigger: ConsoleScheduleTrigger | null; phase: string; pausedForTarget?: boolean; revision: number | null; ... 6 more ...; nextDueAt: string | null; }' is not assignable to type 'ConsoleSchedule'.\n  Property 'pausedForTarget' is optional in type '{ scheduleId: string; identity: string; name: string; content: string; trigger: ConsoleScheduleTrigger; phase: string; pausedForTarget?: boolean; revision: number; ... 6 more ...; nextDueAt: string; }' but required in type 'ConsoleSchedule'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/lib/send-queue-integration.test.tsx",
+      "code": 2322,
+      "message": "Type 'Mock<() => Promise<unknown>>' is not assignable to type '() => Promise<ConsoleCapabilities>'.\n  Type 'Promise<unknown>' is not assignable to type 'Promise<ConsoleCapabilities>'.\n    Property 'methods' is missing in type '{}' but required in type 'ConsoleCapabilities'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/lib/send-queue-integration.test.tsx",
+      "code": 2322,
+      "message": "Type 'Mock<(input: any) => Promise<unknown>>' is not assignable to type '(input: ConsoleCommandRequest) => Promise<ConsoleCommandResult>'.\n  Type 'Promise<unknown>' is not assignable to type 'Promise<ConsoleCommandResult>'.\n    Type '{}' is missing the following properties from type 'ConsoleCommandResult': command, accepted",
+      "count": 1
+    },
+    {
+      "file": "console/src/lib/send-queue-integration.test.tsx",
+      "code": 2322,
+      "message": "Type 'Mock<(input: any) => Promise<unknown>>' is not assignable to type '(input: ConsoleTimelineQueryInput) => Promise<ConsoleTimelinePage>'.\n  Type 'Promise<unknown>' is not assignable to type 'Promise<ConsoleTimelinePage>'.\n    Type '{}' is missing the following properties from type 'ConsoleTimelinePage': frames, available",
+      "count": 1
+    },
+    {
+      "file": "console/src/lib/send-queue-integration.test.tsx",
+      "code": 2741,
+      "message": "Property 'agentLabel' is missing in type '{ items: PendingItem[]; agentBusy: boolean; onSteer: Mock<Procedure>; onRetry: Mock<Procedure>; onReconcile: Mock<Procedure>; ... 8 more ...; onToggleExpand: Mock<...>; }' but required in type 'PendingStackProps'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/lib/send-queue-integration.test.tsx",
+      "code": 2769,
+      "message": "No overload matches this call.\n  Overload 1 of 2, '(role: any, options?: ByRoleOptions, waitForElementOptions?: waitForOptions): Promise<HTMLElement>', gave the following error.\n    Object literal may only specify known properties, and 'exact' does not exist in type 'ByRoleOptions'.\n  Overload 2 of 2, '(role: any, options?: ByRoleOptions, waitForElementOptions?: waitForOptions): Promise<HTMLElement>', gave the following error.\n    Object literal may only specify known properties, and 'exact' does not exist in type 'ByRoleOptions'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/lib/send-queue-integration.test.tsx",
+      "code": 2769,
+      "message": "No overload matches this call.\n  Overload 1 of 2, '(role: any, options?: ByRoleOptions): HTMLElement', gave the following error.\n    Object literal may only specify known properties, and 'exact' does not exist in type 'ByRoleOptions'.\n  Overload 2 of 2, '(role: any, options?: ByRoleOptions): HTMLElement', gave the following error.\n    Object literal may only specify known properties, and 'exact' does not exist in type 'ByRoleOptions'.",
+      "count": 14
+    },
+    {
+      "file": "console/src/lib/topology-relations.vitest.test.ts",
+      "code": 2307,
+      "message": "Cannot find module 'node:assert/strict' or its corresponding type declarations.",
+      "count": 1
+    },
+    {
+      "file": "console/src/lib/use-voice-controller.test.tsx",
+      "code": 2741,
+      "message": "Property 'liveSpeech' is missing in type '{ phase: \"idle\"; target: null; microphoneMuted: false; speakerMuted: false; error: null; notice: null; }' but required in type 'VoiceSessionSnapshot'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/lib/voice-session.test.ts",
+      "code": 2307,
+      "message": "Cannot find module 'node:assert/strict' or its corresponding type declarations.",
+      "count": 1
+    },
+    {
+      "file": "console/src/lib/voice-session.test.ts",
+      "code": 2352,
+      "message": "Conversion of type '() => Promise<void>' to type '(input: URL | RequestInfo, init?: RequestInit) => Promise<Response>' may be a mistake because neither type sufficiently overlaps with the other. If this was intentional, convert the expression to 'unknown' first.\n  Type 'Promise<void>' is not comparable to type 'Promise<Response>'.\n    Type 'void' is not comparable to type 'Response'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/lib/workgraph-release-offer.vitest.test.tsx",
+      "code": 2353,
+      "message": "Object literal may only specify known properties, and 'exact' does not exist in type 'ByRoleOptions'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/mcp-apps/host.test.tsx",
+      "code": 2322,
+      "message": "Type 'Mock<(_name: any, _args: any, signal: any) => Promise<unknown>>' is not assignable to type '(name: string, args: Record<string, unknown>, signal: AbortSignal) => Promise<{ [x: string]: unknown; content: ({ type: \"text\"; text: string; annotations?: { audience?: (\"user\" | \"assistant\")[]; priority?: number; lastModified?: string; }; _meta?: { ...; }; } | { ...; } | { ...; } | { ...; } | { ...; })[]; _meta?: {...'.\n  Type 'Promise<unknown>' is not assignable to type 'Promise<{ [x: string]: unknown; content: ({ type: \"text\"; text: string; annotations?: { audience?: (\"user\" | \"assistant\")[]; priority?: number; lastModified?: string; }; _meta?: { [x: string]: unknown; }; } | { type: \"image\"; data: string; mimeType: string; annotations?: { ...; }; _meta?: { ...; }; } | { ...; } | { ...'.\n    Property 'content' is missing in type '{}' but required in type '{ [x: string]: unknown; content: ({ type: \"text\"; text: string; annotations?: { audience?: (\"user\" | \"assistant\")[]; priority?: number; lastModified?: string; }; _meta?: { [x: string]: unknown; }; } | { type: \"image\"; data: string; mimeType: string; annotations?: { ...; }; _meta?: { ...; }; } | { ...; } | { ...; } |...'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/mcp-apps/host.test.tsx",
+      "code": 2322,
+      "message": "Type 'Mock<() => Promise<{ content: { type: string; text: string; }[]; }>>' is not assignable to type '(name: string, args: Record<string, unknown>, signal: AbortSignal) => Promise<{ [x: string]: unknown; content: ({ type: \"text\"; text: string; annotations?: { audience?: (\"user\" | \"assistant\")[]; priority?: number; lastModified?: string; }; _meta?: { ...; }; } | { ...; } | { ...; } | { ...; } | { ...; })[]; _meta?: {...'.\n  Type 'Promise<{ content: { type: string; text: string; }[]; }>' is not assignable to type 'Promise<{ [x: string]: unknown; content: ({ type: \"text\"; text: string; annotations?: { audience?: (\"user\" | \"assistant\")[]; priority?: number; lastModified?: string; }; _meta?: { [x: string]: unknown; }; } | { type: \"image\"; data: string; mimeType: string; annotations?: { ...; }; _meta?: { ...; }; } | { ...; } | { ...'.\n    Type '{ content: { type: string; text: string; }[]; }' is not assignable to type '{ [x: string]: unknown; content: ({ type: \"text\"; text: string; annotations?: { audience?: (\"user\" | \"assistant\")[]; priority?: number; lastModified?: string; }; _meta?: { [x: string]: unknown; }; } | { type: \"image\"; data: string; mimeType: string; annotations?: { ...; }; _meta?: { ...; }; } | { ...; } | { ...; } |...'.\n      Types of property 'content' are incompatible.\n        Type '{ type: string; text: string; }[]' is not assignable to type '({ type: \"text\"; text: string; annotations?: { audience?: (\"user\" | \"assistant\")[]; priority?: number; lastModified?: string; }; _meta?: { [x: string]: unknown; }; } | { type: \"image\"; data: string; mimeType: string; annotations?: { ...; }; _meta?: { ...; }; } | { ...; } | { ...; } | { ...; })[]'.\n          Type '{ type: string; text: string; }' is not assignable to type '{ type: \"text\"; text: string; annotations?: { audience?: (\"user\" | \"assistant\")[]; priority?: number; lastModified?: string; }; _meta?: { [x: string]: unknown; }; } | { type: \"image\"; data: string; mimeType: string; annotations?: { ...; }; _meta?: { ...; }; } | { ...; } | { ...; } | { ...; }'.\n            Type '{ type: string; text: string; }' is not assignable to type '{ type: \"text\"; text: string; annotations?: { audience?: (\"user\" | \"assistant\")[]; priority?: number; lastModified?: string; }; _meta?: { [x: string]: unknown; }; }'.\n              Types of property 'type' are incompatible.\n                Type 'string' is not assignable to type '\"text\"'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/mcp-apps/host.test.tsx",
+      "code": 2345,
+      "message": "Argument of type '{ jsonrpc: string; method: string; id: number; }' is not assignable to parameter of type 'JSONRPCMessage'.\n  Type '{ jsonrpc: string; method: string; id: number; }' is not assignable to type '{ method: string; jsonrpc: \"2.0\"; params?: { [x: string]: unknown; _meta?: { [x: string]: unknown; progressToken?: string | number; \"io.modelcontextprotocol/related-task\"?: { taskId: string; }; }; }; id?: string | number; }'.\n    Types of property 'jsonrpc' are incompatible.\n      Type 'string' is not assignable to type '\"2.0\"'.",
+      "count": 2
+    },
+    {
+      "file": "console/src/mcp-apps/host.test.tsx",
+      "code": 2493,
+      "message": "Tuple type '[]' of length '0' has no element at index '1'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/mcp-apps/host.test.tsx",
+      "code": 2532,
+      "message": "Object is possibly 'undefined'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/mcp-apps/native-host.test.ts",
+      "code": 2493,
+      "message": "Tuple type '[]' of length '0' has no element at index '1'.",
+      "count": 2
+    },
+    {
+      "file": "console/src/mcp-apps/native-host.test.ts",
+      "code": 2532,
+      "message": "Object is possibly 'undefined'.",
+      "count": 2
+    },
+    {
+      "file": "console/src/mcp-apps/projection.test.ts",
+      "code": 2339,
+      "message": "Property 'mcpApp' does not exist on type 'ConversationTimelineEntry'.\n  Property 'mcpApp' does not exist on type 'ConversationSummaryEntry'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/panels/AccessPanel.security.test.tsx",
+      "code": 2769,
+      "message": "No overload matches this call.\n  Overload 1 of 2, '(role: any, options?: ByRoleOptions): HTMLElement', gave the following error.\n    Object literal may only specify known properties, and 'exact' does not exist in type 'ByRoleOptions'.\n  Overload 2 of 2, '(role: any, options?: ByRoleOptions): HTMLElement', gave the following error.\n    Object literal may only specify known properties, and 'exact' does not exist in type 'ByRoleOptions'.",
+      "count": 4
+    },
+    {
+      "file": "console/src/panels/AccessPanel.v2.vitest.test.tsx",
+      "code": 2769,
+      "message": "No overload matches this call.\n  Overload 1 of 2, '(role: any, options?: ByRoleOptions): HTMLElement', gave the following error.\n    Object literal may only specify known properties, and 'exact' does not exist in type 'ByRoleOptions'.\n  Overload 2 of 2, '(role: any, options?: ByRoleOptions): HTMLElement', gave the following error.\n    Object literal may only specify known properties, and 'exact' does not exist in type 'ByRoleOptions'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/panels/AgentDetailsPanel.identity.vitest.test.tsx",
+      "code": 2741,
+      "message": "Property 'agent' is missing in type '{ identity: string; inspect: IdentityInspectViewState; stateLabel: string; actions: {}; identityChanges: { api: IdentityChangesApi; controls: { ...; }; }; }' but required in type '{ identity: string; inspect: IdentityInspectViewState | ConsoleInspectView; agent: ConsoleAgent; stateLabel: string; ... 12 more ...; children?: ReactNode; }'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/panels/GatingInboxPanel.test.tsx",
+      "code": 2353,
+      "message": "Object literal may only specify known properties, and 'exact' does not exist in type 'ByRoleOptions'.",
+      "count": 3
+    },
+    {
+      "file": "console/src/panels/memory/memory-console.vitest.test.tsx",
+      "code": 2353,
+      "message": "Object literal may only specify known properties, and 'exact' does not exist in type 'ByRoleOptions'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/panels/memory/memory-panel.vitest.test.tsx",
+      "code": 2322,
+      "message": "Type '{ record_id: string; identity: string; surface: string; session_key: string; at_ms: number; }[]' is not assignable to type 'MemoryInjectionEntry[]'.\n  Type '{ record_id: string; identity: string; surface: string; session_key: string; at_ms: number; }' is not assignable to type 'MemoryInjectionEntry'.\n    Types of property 'surface' are incompatible.\n      Type 'string' is not assignable to type '\"turn\" | \"build\"'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/panels/MemoryPanel.words.test.tsx",
+      "code": 2322,
+      "message": "Type '(params: Record<string, unknown>) => Promise<{ records: MemoryPanelRecord[]; realms: string[]; }>' is not assignable to type '(params: Record<string, unknown>) => Promise<MemoryPanelRecordsResult>'.\n  Type 'Promise<{ records: MemoryPanelRecord[]; realms: string[]; }>' is not assignable to type 'Promise<MemoryPanelRecordsResult>'.\n    Property 'next_cursor' is missing in type '{ records: MemoryPanelRecord[]; realms: string[]; }' but required in type 'MemoryPanelRecordsResult'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/panels/SchedulesPanel.vitest.test.tsx",
+      "code": 2493,
+      "message": "Tuple type '[identity: string]' of length '1' has no element at index '1'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/panels/Sidebar.activity.test.tsx",
+      "code": 2353,
+      "message": "Object literal may only specify known properties, and 'exact' does not exist in type 'ByRoleOptions'.",
+      "count": 2
+    },
+    {
+      "file": "console/src/panels/Sidebar.activity.test.tsx",
+      "code": 2741,
+      "message": "Property 'data' is missing in type '{ id: string; event: string; identity: string; timestampMs: number; }' but required in type 'ConsoleFrame'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/panels/Sidebar.order.test.tsx",
+      "code": 2353,
+      "message": "Object literal may only specify known properties, and 'exact' does not exist in type 'ByRoleOptions'.",
+      "count": 2
+    },
+    {
+      "file": "console/src/panels/Sidebar.order.test.tsx",
+      "code": 2741,
+      "message": "Property 'data' is missing in type '{ id: string; event: string; identity: string; timestampMs: number; }' but required in type 'ConsoleFrame'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/panels/Sidebar.view.vitest.test.tsx",
+      "code": 2322,
+      "message": "Type '{ pendingId: string; actionId: string; action: string; status: \"pending\"; actions: any[]; raw: {}; }[]' is not assignable to type 'readonly PendingApproval[]'.\n  Property 'escalation' is missing in type '{ pendingId: string; actionId: string; action: string; status: \"pending\"; actions: any[]; raw: {}; }' but required in type 'PendingApproval'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/panels/Sidebar.view.vitest.test.tsx",
+      "code": 2353,
+      "message": "Object literal may only specify known properties, and 'exact' does not exist in type 'ByRoleOptions'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/panels/transcript-window.test.ts",
+      "code": 2339,
+      "message": "Property 'from' does not exist on type '{ kind: \"parked\"; index: number; height: number; } | { kind: \"spacer\"; from: number; to: number; height: number; }'.\n  Property 'from' does not exist on type '{ kind: \"parked\"; index: number; height: number; }'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/panels/transcript-window.test.ts",
+      "code": 2339,
+      "message": "Property 'to' does not exist on type '{ kind: \"parked\"; index: number; height: number; } | { kind: \"spacer\"; from: number; to: number; height: number; }'.\n  Property 'to' does not exist on type '{ kind: \"parked\"; index: number; height: number; }'.",
+      "count": 1
+    },
+    {
+      "file": "console/src/panels/VoiceBar.test.tsx",
+      "code": 2741,
+      "message": "Property 'liveSpeech' is missing in type '{ phase: \"active\"; target: { identity: string; label: string; }; microphoneMuted: false; speakerMuted: false; error: null; notice: null; }' but required in type 'VoiceSessionSnapshot'.",
+      "count": 1
+    },
+    {
+      "file": "packages/console-components/src/conversation/assistant-render-identity.test.tsx",
+      "code": 2353,
+      "message": "Object literal may only specify known properties, and 'exact' does not exist in type 'ByRoleOptions'.",
+      "count": 1
+    },
+    {
+      "file": "packages/console-components/src/conversation/context-selection.test.tsx",
+      "code": 2352,
+      "message": "Conversion of type '{ target: HTMLElement; contentRect: { height: number; }; }' to type 'ResizeObserverEntry' may be a mistake because neither type sufficiently overlaps with the other. If this was intentional, convert the expression to 'unknown' first.\n  Type '{ target: HTMLElement; contentRect: { height: number; }; }' is missing the following properties from type 'ResizeObserverEntry': borderBoxSize, contentBoxSize, devicePixelContentBoxSize",
+      "count": 1
+    },
+    {
+      "file": "packages/console-components/src/conversation/context-selection.test.tsx",
+      "code": 2769,
+      "message": "No overload matches this call.\n  Overload 1 of 2, '(role: any, options?: ByRoleOptions): HTMLElement', gave the following error.\n    Object literal may only specify known properties, and 'exact' does not exist in type 'ByRoleOptions'.\n  Overload 2 of 2, '(role: any, options?: ByRoleOptions): HTMLElement', gave the following error.\n    Object literal may only specify known properties, and 'exact' does not exist in type 'ByRoleOptions'.",
+      "count": 3
+    },
+    {
+      "file": "packages/console-components/src/conversation/conversation-pane.test.tsx",
+      "code": 2352,
+      "message": "Conversion of type '{ target: HTMLElement; contentRect: { height: number; }; }' to type 'ResizeObserverEntry' may be a mistake because neither type sufficiently overlaps with the other. If this was intentional, convert the expression to 'unknown' first.\n  Type '{ target: HTMLElement; contentRect: { height: number; }; }' is missing the following properties from type 'ResizeObserverEntry': borderBoxSize, contentBoxSize, devicePixelContentBoxSize",
+      "count": 1
+    },
+    {
+      "file": "packages/console-components/src/conversation/presentation-policy.test.tsx",
+      "code": 2307,
+      "message": "Cannot find module 'node:fs' or its corresponding type declarations.",
+      "count": 1
+    },
+    {
+      "file": "packages/console-components/src/conversation/tool-render-identity.test.tsx",
+      "code": 2322,
+      "message": "Type '{ kind: \"message\"; id: string; identity: { role: \"assistant\"; label: string; }; variant: \"rich\"; blocks: { type: \"tool-call\"; toolCallId: string; name: string; arguments: string; status: \"success\"; }[]; }[]' is not assignable to type 'ConversationMessageEntry[]'.\n  Type '{ kind: \"message\"; id: string; identity: { role: \"assistant\"; label: string; }; variant: \"rich\"; blocks: { type: \"tool-call\"; toolCallId: string; name: string; arguments: string; status: \"success\"; }[]; }' is not assignable to type 'ConversationMessageEntry'.\n    Types of property 'identity' are incompatible.\n      Property 'id' is missing in type '{ role: \"assistant\"; label: string; }' but required in type 'ConversationIdentity'.",
+      "count": 1
+    },
+    {
+      "file": "packages/console-components/src/conversation/tool-render-identity.test.tsx",
+      "code": 2741,
+      "message": "Property 'id' is missing in type '{ role: \"assistant\"; label: string; }' but required in type 'ConversationIdentity'.",
+      "count": 3
+    },
+    {
+      "file": "packages/console-components/src/custom-panels.test.tsx",
+      "code": 2493,
+      "message": "Tuple type '[]' of length '0' has no element at index '1'.",
+      "count": 2
+    },
+    {
+      "file": "packages/console-components/src/custom-panels.test.tsx",
+      "code": 2493,
+      "message": "Tuple type '[]' of length '0' has no element at index '2'.",
+      "count": 1
+    },
+    {
+      "file": "packages/console-components/src/custom-panels.test.tsx",
+      "code": 2532,
+      "message": "Object is possibly 'undefined'.",
+      "count": 1
+    },
+    {
+      "file": "packages/console-components/src/panel-kit/kit-v2.vitest.test.tsx",
+      "code": 2304,
+      "message": "Cannot find name '__dirname'.",
+      "count": 5
+    },
+    {
+      "file": "packages/console-components/src/panel-kit/kit-v2.vitest.test.tsx",
+      "code": 2307,
+      "message": "Cannot find module 'node:fs' or its corresponding type declarations.",
+      "count": 5
+    },
+    {
+      "file": "packages/console-components/src/panel-kit/kit-v2.vitest.test.tsx",
+      "code": 2307,
+      "message": "Cannot find module 'node:path' or its corresponding type declarations.",
+      "count": 5
+    },
+    {
+      "file": "packages/console-components/src/topology/data.test.ts",
+      "code": 2307,
+      "message": "Cannot find module 'node:assert/strict' or its corresponding type declarations.",
+      "count": 1
+    },
+    {
+      "file": "packages/console-components/src/topology/view-model.vitest.test.ts",
+      "code": 2307,
+      "message": "Cannot find module 'node:assert/strict' or its corresponding type declarations.",
+      "count": 1
+    },
+    {
+      "file": "packages/console-core/src/member-ref.vitest.test.ts",
+      "code": 2307,
+      "message": "Cannot find module 'node:fs' or its corresponding type declarations.",
+      "count": 1
+    },
+    {
+      "file": "packages/console-core/src/member-ref.vitest.test.ts",
+      "code": 2307,
+      "message": "Cannot find module 'node:path' or its corresponding type declarations.",
+      "count": 1
+    },
+    {
+      "file": "packages/console-core/src/member-ref.vitest.test.ts",
+      "code": 2307,
+      "message": "Cannot find module 'node:url' or its corresponding type declarations.",
+      "count": 1
+    },
+    {
+      "file": "packages/console-core/src/mob-door.shared-cases.vitest.test.ts",
+      "code": 2307,
+      "message": "Cannot find module 'node:fs' or its corresponding type declarations.",
+      "count": 1
+    },
+    {
+      "file": "packages/console-core/src/mob-door.shared-cases.vitest.test.ts",
+      "code": 2307,
+      "message": "Cannot find module 'node:path' or its corresponding type declarations.",
+      "count": 1
+    },
+    {
+      "file": "packages/console-core/src/mob-door.shared-cases.vitest.test.ts",
+      "code": 2307,
+      "message": "Cannot find module 'node:url' or its corresponding type declarations.",
+      "count": 1
+    }
+  ]
+}

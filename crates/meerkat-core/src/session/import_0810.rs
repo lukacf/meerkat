@@ -921,7 +921,7 @@ fn released_session_from_serde(
         updated_at: serde_repr.updated_at,
         metadata,
         realtime_transcript: Box::new(realtime_transcript),
-        history_caches: Box::default(),
+        local_state: Box::default(),
         transcript_history_metadata_validation:
             TranscriptHistoryMetadataValidation::RequiresValidation,
         usage: serde_repr.usage,
@@ -967,10 +967,7 @@ fn install_imported_history(
     session
         .metadata
         .remove(SESSION_TRANSCRIPT_REWRITE_PREFIX_AUTHORITY_KEY);
-    session
-        .history_caches
-        .shared_state
-        .set(Arc::clone(&history));
+    session.local_state.shared_state.set(Arc::clone(&history));
     session.transcript_history_metadata_validation = TranscriptHistoryMetadataValidation::Validated;
     Ok(())
 }
@@ -986,7 +983,7 @@ fn strip_released_checkpoint_metadata(session: &mut Session) {
     session
         .metadata
         .remove(SESSION_TRANSCRIPT_REWRITE_PREFIX_AUTHORITY_KEY);
-    if session.history_caches.shared_state.get().is_none() {
+    if session.local_state.shared_state.get().is_none() {
         session.transcript_history_metadata_validation =
             TranscriptHistoryMetadataValidation::Validated;
     }

@@ -11,7 +11,8 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use futures::StreamExt;
 use meerkat::{AgentFactory, Config, build_ephemeral_service};
-use meerkat_client::TestClient;
+use meerkat_client::types::LlmStream;
+use meerkat_client::{LlmClient, LlmError, LlmRequest, TestClient};
 use meerkat_core::types::HandlingMode;
 // meerkat 0.7: the MeerkatId alias was deleted; member ids are AgentIdentity.
 use meerkat_meta::runtime::ConsoleMember;
@@ -713,6 +714,13 @@ fn disabled_controller_changes_nothing() {
 // ---------------------------------------------------------------------------
 
 async fn build_access_runtime_fixture() -> (tempfile::TempDir, UnifiedRuntime) {
+    build_access_runtime_fixture_with_model(Arc::new(TestClient::default())).await
+}
+
+/// [`build_access_runtime_fixture`] with `model` as its members' model.
+async fn build_access_runtime_fixture_with_model(
+    model: Arc<dyn LlmClient>,
+) -> (tempfile::TempDir, UnifiedRuntime) {
     let temp_dir = tempfile::tempdir().expect("temp dir");
     let session_path = temp_dir.path().join("sessions");
     std::fs::create_dir_all(&session_path).expect("session path");
@@ -740,7 +748,7 @@ comms = true
         .with_options(MobBootstrapOptions {
             allow_ephemeral_sessions: true,
             notify_orchestrator_on_resume: true,
-            default_llm_client: Some(Arc::new(TestClient::default())),
+            default_llm_client: Some(model),
         });
     let module_config = MetaConfig {
         modules: vec![],
@@ -949,6 +957,13 @@ async fn timeline_stream_frame(app: &axum::Router, kind: &str) -> Value {
     .expect("a timeline frame within the deadline")
 }
 
+/// How long a row waits for something that must happen before it calls the
+/// wait hung. Such a wait ends when the thing happens, so it lasts as long as
+/// the work does on the host it runs on. The bound only keeps a hang from
+/// running into the test runner's kill, and stands far above what a loaded
+/// host needs.
+const HANG_GUARD: Duration = Duration::from_secs(30);
+
 async fn retire_historical_secret_member(runtime: &UnifiedRuntime, identity: &str) -> u64 {
     let before_spawn = runtime
         .mob_handle()
@@ -970,7 +985,7 @@ async fn retire_historical_secret_member(runtime: &UnifiedRuntime, identity: &st
         .retire(MeerkatId::from(identity))
         .await
         .expect("retire historical member");
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(HANG_GUARD, async {
         loop {
             let still_present = runtime
                 .mob_handle()
@@ -1035,7 +1050,7 @@ async fn assert_structural_sse_excludes_and_includes_cursor(
     let mut stream = response.into_body().into_data_stream();
     let excluded = format!("id: mob-evt-{excluded_cursor}");
     let included = format!("id: mob-evt-{included_cursor}");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let deadline = tokio::time::Instant::now() + HANG_GUARD;
     let mut observed = String::new();
     while !observed.contains(&included) {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -2268,7 +2283,7 @@ async fn long_lived_sse_reauthorizes_stale_alias_when_new_generation_appears() {
         .send("emit a test event", HandlingMode::Queue)
         .await
         .expect("secret member turn");
-    tokio::time::timeout(Duration::from_secs(2), proof_stream.next())
+    tokio::time::timeout(HANG_GUARD, proof_stream.next())
         .await
         .expect("secret member should emit an event")
         .expect("proof stream should remain open");
@@ -2369,7 +2384,7 @@ async fn event_surfaces_do_not_reauthorize_secret_generation_as_public_same_alia
         .send("emit a secret event", HandlingMode::Queue)
         .await
         .expect("secret member turn");
-    tokio::time::timeout(Duration::from_secs(2), proof_stream.next())
+    tokio::time::timeout(HANG_GUARD, proof_stream.next())
         .await
         .expect("secret member should emit an event")
         .expect("proof stream should remain open");
@@ -3328,6 +3343,316 @@ async fn mob_observe_does_not_bypass_per_agent_view() {
             .iter()
             .any(|event| event["agent_identity"] == json!("router")),
         "router's own ledger entries should still be visible: {events:#?}"
+    );
+
+    let _ = runtime.mob_handle().stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// The mob status read: queue, health and limits per member
+// ---------------------------------------------------------------------------
+
+/// The rows of a `meta/mob_status` answer by member name.
+fn mob_status_rows(answer: &Value) -> BTreeMap<String, Value> {
+    answer["result"]["members"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a mob status answer lists members: {answer:#}"))
+        .iter()
+        .map(|row| {
+            let identity = row["identity"]
+                .as_str()
+                .unwrap_or_else(|| panic!("a mob status row names its member: {row:#}"));
+            (identity.to_string(), row.clone())
+        })
+        .collect()
+}
+
+/// Whether a mob status row carries the member's facts, each one observed:
+/// the work the mob holds in flight for it and the deliveries parked behind
+/// its admission as numbers, and its health as one of the mob's classes.
+fn mob_status_row_carries_observed_facts(row: &Value) -> bool {
+    let observed_number =
+        |fact: &Value| fact["state"] == json!("observed") && fact["value"].is_u64();
+    row["answer"] == json!("facts")
+        && observed_number(&row["in_flight_work"])
+        && observed_number(&row["admission_parked"])
+        && row["health"]["state"] == json!("observed")
+        && ["healthy", "degraded", "wedged", "unknown"]
+            .iter()
+            .any(|class| row["health"]["value"] == json!(class))
+}
+
+/// A model that holds every call until the row releases it, and then answers
+/// as the fixture's own model does. A member's first turn starts at its spawn
+/// and runs beside the row: while this model holds the turn's call, the member
+/// stays in that turn.
+struct HeldModel {
+    answers: TestClient,
+    /// One permit for each call that has reached the model.
+    reached: tokio::sync::Semaphore,
+    released: tokio::sync::watch::Sender<bool>,
+}
+
+impl HeldModel {
+    fn new() -> Self {
+        Self {
+            answers: TestClient::default(),
+            reached: tokio::sync::Semaphore::new(0),
+            released: tokio::sync::watch::channel(false).0,
+        }
+    }
+
+    /// Wait until `calls` calls have reached the model.
+    async fn holds(&self, calls: u32) {
+        tokio::time::timeout(Duration::from_secs(30), self.reached.acquire_many(calls))
+            .await
+            .unwrap_or_else(|_| panic!("{calls} calls reach the model within 30 seconds"))
+            .expect("the model's semaphore stays open")
+            .forget();
+    }
+
+    /// Let every held call answer, and every later one.
+    fn release(&self) {
+        self.released.send_replace(true);
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmClient for HeldModel {
+    fn project_replay_messages(
+        &self,
+        messages: &[meerkat_core::Message],
+    ) -> Result<Vec<meerkat_core::Message>, LlmError> {
+        self.answers.project_replay_messages(messages)
+    }
+
+    fn stream<'a>(&'a self, request: &'a LlmRequest) -> LlmStream<'a> {
+        let mut released = self.released.subscribe();
+        Box::pin(async_stream::stream! {
+            self.reached.add_permits(1);
+            // The sender lives as long as the model: the wait ends released.
+            let _ = released.wait_for(|released| *released).await;
+            let mut answer = self.answers.stream(request);
+            while let Some(event) = answer.next().await {
+                yield event;
+            }
+        })
+    }
+
+    fn provider(&self) -> meerkat_core::Provider {
+        self.answers.provider()
+    }
+
+    async fn health_check(&self) -> Result<(), LlmError> {
+        Ok(())
+    }
+}
+
+/// Wait until the mob has recorded an observation of `member`, as the caller
+/// `bearer` (none: a caller with no token), who may view it.
+///
+/// The mob records a member's work in flight and health from a status read
+/// (`meta/member_status`) that finds the member free to answer. A read that
+/// meets the member in a turn is answered all the same and records nothing,
+/// so a status read that answered does not show that the mob holds the
+/// member's facts. This asks `meta/mob_status` for them, and reads the
+/// member's status again for as long as they are not observed.
+async fn member_status_recorded(app: &axum::Router, bearer: Option<&str>, member: &str) {
+    let ask = |method: &'static str, params: Value| async move {
+        match bearer {
+            Some(bearer) => rpc_as(app, bearer, method, params).await,
+            None => rpc(app, method, params).await,
+        }
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let recorded = ask("meta/mob_status", json!({ "members": [member] })).await;
+        assert_eq!(recorded["error"], Value::Null, "{recorded:#}");
+        if mob_status_row_carries_observed_facts(&mob_status_rows(&recorded)[member]) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the mob records {member}'s facts within 30 seconds of status reads: {recorded:#}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let status = ask("meta/member_status", json!({ "member_id": member })).await;
+        assert_eq!(status["error"], Value::Null, "{status:#}");
+    }
+}
+
+/// One read answers, for each member its caller may view, the work in flight,
+/// the deliveries parked behind the member's admission and its health, beside
+/// the limit that bounds the parked deliveries. The work in flight and the
+/// health are the mob's record of the member: they read `not_observed`, and
+/// never as a zero, until a status read has found the member free to answer,
+/// and are observed from then on. A member the access rules
+/// refuse the caller reads `hidden` when the request names it: the row holds
+/// its name and that word and nothing else, so no fact of it reads as a zero,
+/// and a name no member holds reads the same for that caller. An
+/// administrator reads the refused member's facts, and reads a name no member
+/// holds as `unknown`. The answer tells every caller who is not entitled to
+/// all members that it may be incomplete, whether or not it left one out, and
+/// a member such a caller may not view changes no byte of it. A mob the
+/// gateway does not serve to the caller is refused as on every other request.
+#[tokio::test]
+async fn the_mob_status_read_answers_facts_per_member_and_hidden_for_a_refused_one() {
+    // A member's first turn, its kickoff, starts at its spawn and runs beside
+    // the row. The model holds both members' first turns open until the row
+    // has read each member's status once, so every run of the row reads them
+    // in a turn.
+    let model = Arc::new(HeldModel::new());
+    let (_temp_dir, mut runtime) = build_access_runtime_fixture_with_model(model.clone()).await;
+    model.holds(2).await;
+    // Callers with no token view "router" only; root is the administrator.
+    let controller = AccessController::new(anonymous_router_only_config()).expect("controller");
+    runtime.set_access_controller(controller);
+    let app = runtime.build_reference_app_router(decision_state(false));
+    let root = person_token("root@example.test");
+    const ABSENT: &str = "nobody-holds-this-name";
+    let named = json!({ "members": ["router", "delivery", ABSENT] });
+
+    // The mob records a member's work in flight and health from a status
+    // read that finds the member free to answer. Each of these two reads
+    // meets its member in a turn: it is answered, and records nothing.
+    let status = rpc(&app, "meta/member_status", json!({ "member_id": "router" })).await;
+    assert_eq!(status["error"], Value::Null, "{status:#}");
+    let status = rpc_as(
+        &app,
+        &root,
+        "meta/member_status",
+        json!({ "member_id": "delivery" }),
+    )
+    .await;
+    assert_eq!(status["error"], Value::Null, "{status:#}");
+    // So neither fact of either member is observed yet, and neither is read
+    // as a zero. This is how the recorded facts of a member in a turn read
+    // today; whether a status read that meets a member in a turn should
+    // record its open run is an open product question.
+    let unobserved = rpc_as(
+        &app,
+        &root,
+        "meta/mob_status",
+        json!({ "members": ["router", "delivery"] }),
+    )
+    .await;
+    assert_eq!(unobserved["error"], Value::Null, "{unobserved:#}");
+    let rows = mob_status_rows(&unobserved);
+    for member in ["router", "delivery"] {
+        for fact in ["in_flight_work", "health"] {
+            assert_eq!(
+                rows[member][fact],
+                json!({ "state": "not_observed", "cause": "never_observed" }),
+                "{member}'s {fact} is not observed while no status read has found it free: {unobserved:#}"
+            );
+        }
+    }
+    // The turns end, and each member's status is read, as a caller who may,
+    // until the mob has recorded it: the facts below are observations.
+    model.release();
+    member_status_recorded(&app, None, "router").await;
+    member_status_recorded(&app, Some(&root), "delivery").await;
+
+    // With no member named, the read lists the members the caller may view.
+    let listed = rpc(&app, "meta/mob_status", json!({})).await;
+    assert_eq!(listed["error"], Value::Null, "{listed:#}");
+    let rows = mob_status_rows(&listed);
+    assert_eq!(
+        rows.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["router"],
+        "a caller is listed the members it may view and no other: {listed:#}"
+    );
+    assert!(
+        mob_status_row_carries_observed_facts(&rows["router"]),
+        "the viewable member's facts are observed: {listed:#}"
+    );
+    // A depth is read beside the limit in force for it.
+    assert_eq!(
+        listed["result"]["limits"]["member_admission_lane_capacity"],
+        json!(meerkat_mob::MEMBER_ADMISSION_LANE_CAPACITY),
+        "{listed:#}"
+    );
+    // The answer says that it may leave members out to every caller who is
+    // not entitled to all of them, whether or not it left one out.
+    assert_eq!(
+        listed["result"]["view"],
+        json!("may_be_incomplete"),
+        "{listed:#}"
+    );
+    // A member the caller may not view changes nothing in that answer: with
+    // one more of them in the mob it reads byte for byte the same.
+    runtime
+        .spawn(SpawnMemberSpec::from_wire(
+            "lead".to_string(),
+            MeerkatId::from("archive").to_string(),
+            Some("You are archive.".to_string().into()),
+            None,
+            None,
+        ))
+        .await
+        .expect("spawn a member the caller may not view");
+    let with_one_more = rpc(&app, "meta/mob_status", json!({})).await;
+    assert_eq!(
+        with_one_more.to_string(),
+        listed.to_string(),
+        "a member the caller may not view shows in no part of the answer"
+    );
+
+    // Named, a member the rules refuse the caller reads hidden, as a name no
+    // member holds does, and neither row holds anything but its name and
+    // that word.
+    let answer = rpc(&app, "meta/mob_status", named.clone()).await;
+    assert_eq!(answer["error"], Value::Null, "{answer:#}");
+    let rows = mob_status_rows(&answer);
+    assert!(
+        mob_status_row_carries_observed_facts(&rows["router"]),
+        "{answer:#}"
+    );
+    assert_eq!(
+        rows["delivery"],
+        json!({ "identity": "delivery", "answer": "hidden" }),
+        "a refused member's row holds no fact: {answer:#}"
+    );
+    assert_eq!(
+        rows[ABSENT],
+        json!({ "identity": ABSENT, "answer": "hidden" }),
+        "a refused caller cannot tell a name no member holds from a member: {answer:#}"
+    );
+
+    // An administrator reads the refused member's facts, and a name no member
+    // holds as unknown.
+    let answer = rpc_as(&app, &root, "meta/mob_status", named).await;
+    assert_eq!(answer["error"], Value::Null, "{answer:#}");
+    let rows = mob_status_rows(&answer);
+    for member in ["router", "delivery"] {
+        assert!(
+            mob_status_row_carries_observed_facts(&rows[member]),
+            "an administrator reads {member}'s facts: {answer:#}"
+        );
+    }
+    assert_eq!(
+        rows[ABSENT],
+        json!({ "identity": ABSENT, "answer": "unknown" }),
+        "{answer:#}"
+    );
+    // A caller entitled to every member is told the answer is complete.
+    assert_eq!(answer["result"]["view"], json!("complete"), "{answer:#}");
+
+    // A mob the gateway does not serve to the caller is refused as on every
+    // other request, with the requested id and nothing else.
+    let foreign = rpc(
+        &app,
+        "meta/mob_status",
+        json!({ "mob_id": "a-mob-this-gateway-does-not-serve" }),
+    )
+    .await;
+    assert_eq!(
+        foreign["error"]["data"],
+        json!({
+            "kind": "foreign_mob_target",
+            "requested_mob_id": "a-mob-this-gateway-does-not-serve",
+        }),
+        "{foreign:#}"
     );
 
     let _ = runtime.mob_handle().stop().await;

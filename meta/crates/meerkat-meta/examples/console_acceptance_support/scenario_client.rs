@@ -233,7 +233,7 @@ fn barrier_turn(plan: &BarrierPlan, messages: &[Message]) -> Result<Turn, String
         {
             let value: Value =
                 serde_json::from_str(&result.text_content()).map_err(|error| error.to_string())?;
-            if result.is_error || !value.get("items").is_some_and(Value::is_array) {
+            if result.is_error || listed(&value).is_none() {
                 return Err(format!("barrier peer ready tool failed: {value}"));
             }
             return Ok(Turn::Text(plan.source.clone()));
@@ -508,13 +508,16 @@ impl RecordedTurn<'_> {
         }
     }
 
+    /// The item `step` answered about: a read answers the `item`, a write
+    /// its `receipt`. Both carry the id, the revision and the status.
     fn item(&self, step: &str, expected_id: Option<&str>) -> Result<ObservedItem, String> {
         let value = self
             .result(step)?
             .ok_or_else(|| format!("{step} has no recorded result"))?;
         let item = value
             .get("item")
-            .ok_or_else(|| format!("{step} has no item: {value}"))?;
+            .or_else(|| value.get("receipt"))
+            .ok_or_else(|| format!("{step} has no item and no receipt: {value}"))?;
         let id = item
             .get("id")
             .and_then(Value::as_str)
@@ -619,7 +622,7 @@ const ASSISTANT_IDENTITY_SOURCE: &str = "## Release evidence\n\nKeep A\u{030a}, 
 fn assistant_identity_turn(recorded: &RecordedTurn<'_>) -> Result<Turn, String> {
     for step in ["identity-first", "identity-second"] {
         match recorded.result(step)? {
-            Some(value) if value.get("items").is_some_and(Value::is_array) => {}
+            Some(value) if listed(&value).is_some() => {}
             Some(_) => return Err(format!("{step}: runtime ready result has no items array")),
             None => {
                 return Ok(Turn::TextAndTools {
@@ -991,10 +994,18 @@ fn workgraph_event_watermark(value: &Value, item_id: &str) -> Result<i64, String
         .ok_or_else(|| "first event poll has no watermark".into())
 }
 
-fn item_ids(value: &Value) -> Result<Vec<&str>, String> {
+/// The entries of a WorkGraph list tool's result: an agent's call answers
+/// one short row for each item as `rows`; a call that asked for the whole
+/// items answers `items`. Both carry each item's id.
+fn listed(value: &Value) -> Option<&Vec<Value>> {
     value
-        .get("items")
+        .get("rows")
+        .or_else(|| value.get("items"))
         .and_then(Value::as_array)
+}
+
+fn item_ids(value: &Value) -> Result<Vec<&str>, String> {
+    listed(value)
         .ok_or_else(|| format!("ready result has no items: {value}"))?
         .iter()
         .map(|item| {
@@ -1605,7 +1616,7 @@ mod tests {
             assert_eq!(calls[0].id, scenario.call_id(step));
             assert_eq!(calls[0].name, "workgraph_ready");
             assert_eq!(calls[0].args, json!({"labels": [scenario.label()]}));
-            messages.push(result(&scenario, step, json!({"items": []})));
+            messages.push(result(&scenario, step, json!({"rows": []})));
         }
         assert!(matches!(scenario_turn(&scenario, &messages).unwrap(),
             Turn::Text(text) if text == ASSISTANT_IDENTITY_SOURCE));
@@ -1651,8 +1662,9 @@ mod tests {
             messages.push(result(
                 scenario,
                 step,
-                json!({"item": {
+                json!({"receipt": {
                     "id": id, "revision": 1, "status": "open",
+                    "changed": {"kind": "created"},
                 }}),
             ));
         }
@@ -1666,7 +1678,7 @@ mod tests {
         messages.push(result(
             scenario,
             "ready-before",
-            json!({"items": [
+            json!({"rows": [
                 {"id": "review-id"}, {"id": "render-id"},
             ]}),
         ));
@@ -1705,9 +1717,9 @@ mod tests {
         messages.push(result(
             scenario,
             "create-event-item",
-            json!({"item": {
+            json!({"receipt": {
                 "id": "observed-event-item", "revision": 7, "status": "open",
-                "title": "Review WorkGraph activity",
+                "changed": {"kind": "created", "title": "Review WorkGraph activity"},
             }}),
         ));
         messages
@@ -1849,8 +1861,9 @@ mod tests {
             messages.push(result(
                 &scenario,
                 step,
-                json!({"item": {
+                json!({"receipt": {
                     "id": id, "revision": revision, "status": "in_progress",
+                    "changed": {"kind": "claimed"},
                 }}),
             ));
         }
@@ -1866,7 +1879,7 @@ mod tests {
         messages.push(result(
             &scenario,
             "ready-before",
-            json!({"items": [
+            json!({"rows": [
                 {"id": "review-id"}, {"id": "render-id"}, {"id": "publish-id"},
             ]}),
         ));
@@ -2027,24 +2040,25 @@ mod tests {
     fn complete_graph_checks_both_readiness_transition_and_final_snapshot() {
         let scenario = scenario(ScenarioKind::Workgraph);
         let mut messages = linked(&scenario);
-        for (step, id, revision, status) in [
-            ("claim-review", "review-id", 8, "in_progress"),
-            ("claim-render", "render-id", 12, "in_progress"),
-            ("close-review", "review-id", 9, "completed"),
-            ("close-render", "render-id", 13, "completed"),
+        for (step, id, revision, status, kind) in [
+            ("claim-review", "review-id", 8, "in_progress", "claimed"),
+            ("claim-render", "render-id", 12, "in_progress", "claimed"),
+            ("close-review", "review-id", 9, "completed", "closed"),
+            ("close-render", "render-id", 13, "completed", "closed"),
         ] {
             messages.push(result(
                 &scenario,
                 step,
-                json!({"item": {
+                json!({"receipt": {
                     "id": id, "revision": revision, "status": status,
+                    "changed": {"kind": kind},
                 }}),
             ));
         }
         messages.push(result(
             &scenario,
             "ready-after",
-            json!({"items": [{"id": "publish-id"}]}),
+            json!({"rows": [{"id": "publish-id"}]}),
         ));
         messages.push(result(
             &scenario,
@@ -2058,8 +2072,9 @@ mod tests {
         messages.push(result(
             &scenario,
             "claim-publish",
-            json!({"item": {
+            json!({"receipt": {
                 "id": "publish-id", "revision": 16, "status": "in_progress",
+                "changed": {"kind": "claimed"},
             }}),
         ));
         let close = calls(scenario_turn(&scenario, &messages).unwrap());
@@ -2067,8 +2082,9 @@ mod tests {
         messages.push(result(
             &scenario,
             "close-publish",
-            json!({"item": {
+            json!({"receipt": {
                 "id": "publish-id", "revision": 17, "status": "completed",
+                "changed": {"kind": "closed"},
             }}),
         ));
         assert_eq!(

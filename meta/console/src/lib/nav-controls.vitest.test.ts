@@ -32,6 +32,20 @@ describe("the views the console offers", () => {
     expect(consoleNavControls({ ...shared, emptyPanelRegistry: true })).toEqual(["topology", "timeline", "roster", "logs", "health", "memory", "workgraph"]);
   });
 
+  it("offers Work orders beside WorkGraph only where the gateway serves them to the caller", () => {
+    expect(consoleNavControls({ ...plainFixture, workOrdersOffered: true })).toEqual([...STOCK, "memory", "workgraph", "workorders"]);
+    expect(consoleNavControls({ ...plainFixture, workOrdersOffered: true, schedulesListed: true }).slice(-3)).toEqual(["workgraph", "workorders", "schedules"]);
+    // Only `true` offers it: no word, `false`, or any other value does not.
+    for (const offered of [undefined, false, "yes", 1, null]) {
+      expect(consoleNavControls({ ...plainFixture, workOrdersOffered: offered as unknown as boolean }), String(offered)).not.toContain("workorders");
+    }
+    // The configuration can hide it, and a list of visible stock views does not.
+    expect(consoleNavControls({ ...plainFixture, workOrdersOffered: true, sidebar: { hidden_controls: ["workorders"] } })).not.toContain("workorders");
+    expect(consoleNavControls({ ...plainFixture, workOrdersOffered: true, sidebar: { visible_controls: ["roster"] } })).toEqual(["roster", "memory", "workgraph", "workorders"]);
+    // It does not ride on the WorkGraph view: the gateway's word decides it.
+    expect(consoleNavControls({ ...plainFixture, workgraph: null, workOrdersOffered: true })).toEqual([...STOCK, "memory", "workorders"]);
+  });
+
   it("offers Schedules when the gateway lists them, and Access to administrators only", () => {
     expect(consoleNavControls({ ...plainFixture, schedulesListed: true }).at(-1)).toBe("schedules");
     expect(consoleNavControls({ ...plainFixture, access: { can_administer: true } })).toEqual([...STOCK, "access", "memory", "workgraph"]);

@@ -49,11 +49,13 @@ use crate::types::{
 
 mod bootstrap_completion;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod bootstrap_completion_tests;
 pub mod builder;
 pub mod continuity_mirror;
 pub mod continuity_mirror_bigquery;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 pub(crate) mod default_mob_methods_tests;
 /// Completes an application from a held identity bootstrap's held members,
 /// with the pass's [`crate::identity_first::HeldCompletion`]; see
@@ -67,40 +69,54 @@ pub type HeldIdentityCompletion = Box<
 >;
 
 pub(crate) mod console_events;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod console_log_retention_tests;
 pub mod cross_mob;
 mod cross_mob_routes;
 pub mod edge_reconcile;
 pub mod edge_types;
 pub mod event_log;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod held_identity_add_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod held_identity_race_tests;
 #[cfg(test)]
 pub(crate) mod held_identity_test_support;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod hosted_delivery_identity_tests;
 pub mod http;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod identity_install_phase_tests;
 pub(crate) mod implicit_delegate_retirement;
 pub mod in_flight_drain;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 pub(crate) mod in_flight_drain_tests;
 pub mod lifecycle;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod lifecycle_effect_restart_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod lifecycle_projection_off_tests;
 pub mod live_compose;
 #[cfg(all(test, feature = "openai-live"))]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod live_raw_session_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod mob_ask_user_tests;
 mod mob_console_log;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod mob_console_log_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod mob_door_access_tests;
 mod mob_entries;
 #[cfg(test)]
@@ -108,43 +124,70 @@ mod mob_entries_tests;
 mod mob_entry;
 pub mod mob_events;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod mob_identity_family_tests;
 mod mob_identity_plane;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod mob_identity_plane_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod mob_memory_engines_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod mob_memory_firewall_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod mob_memory_launch_admission_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod mob_memory_own_memory_only_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 pub(crate) mod mob_memory_release_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod mob_memory_tests;
 pub mod mob_ops;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod mob_schedules_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 pub(crate) mod mob_set_reads_tests;
 pub(crate) mod mob_stop;
 mod mob_topology;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod mob_topology_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod mob_topology_unload_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod mob_workgraph_tests;
 pub mod module_ops;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod retired_member_hook_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod second_mob_member_guards_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod shutdown_settlement_tests;
 pub mod types;
+mod work_order_carrier;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
+mod work_order_console_door_tests;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
+mod work_order_door_tests;
+pub(crate) mod work_order_exchange_host;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod work_register_host_tests;
 
 pub use crate::identity_first::{IdentityBootstrapMode, MemberRestore};
 pub use bootstrap_completion::{
@@ -392,6 +435,12 @@ pub struct UnifiedRuntimeCore {
     /// those are is the set's to say; the table holds none before a host
     /// builds such a mob.
     other_mobs: Arc<mob_entries::MobEntries>,
+    /// The host's part of work orders: its exchange, opened at its first
+    /// use, and the answers the order doors act through. The table of the
+    /// other mobs shares the exchange's slot and tells it of a mob's load,
+    /// and the mob runtime's process part carries a clone for the doors
+    /// that are handed a mob runtime only.
+    work_order_host: work_order_exchange_host::WorkOrderHost,
     /// Set when an explicit shutdown has run to its end; the drop path then
     /// has nothing to hand over.
     teardown_settled: AtomicBool,
@@ -416,10 +465,16 @@ pub struct UnifiedRuntimeCore {
     /// running publication of its bootstrap completion.
     close_gate: Arc<bootstrap_completion::RuntimeCloseGate>,
     mob_event_ingress: tokio::sync::Mutex<Option<MobEventIngress>>,
+    /// Where the host hands the forwarder its own events about a member.
+    host_member_events: HostMemberEvents,
     /// Optional observer for bootstrap phase transitions (set once).
     bootstrap_phase_observer: std::sync::OnceLock<UnifiedRuntimeBootstrapPhaseObserver>,
     event_log: Option<event_log::EventLogHandle>,
     console_log_store: Arc<dyn ConsoleLogStore>,
+    /// How long the console log keeps the frames retention removes, when
+    /// the host declared it ([`UnifiedRuntime::set_console_log_retention`]).
+    /// None: the log keeps every frame.
+    console_log_retention: Option<crate::console_aggregator::ConsoleLogRetention>,
     console_projection: std::sync::OnceLock<crate::console_aggregator::MetaConsoleAggregator>,
     /// What the builder asked the live doors to be (console voice and/or
     /// the external `meta/live/*` channel) plus the typed inputs retained
@@ -437,6 +492,10 @@ pub struct UnifiedRuntimeCore {
 
     // Cross-mob communication
     contact_directory: Option<crate::contact_directory::ContactDirectory>,
+    /// The contact directory as the control listener reads it: a host sets
+    /// its directory after the listener exists, so the listener reads this
+    /// slot when a delivery arrives.
+    control_contacts: crate::runtime::cross_mob_control::ContactDirectorySlot,
     peer_mob_handles: tokio::sync::RwLock<BTreeMap<String, cross_mob::PeerMobAuthority>>,
     /// Serve task of the cross-mob control listener, when one was started
     /// via [`UnifiedRuntime::start_control_listener`]. Aborted on shutdown
@@ -475,6 +534,12 @@ pub struct UnifiedRuntimeCore {
     /// Sole reconnect task. Probes are observations only and are aborted and
     /// joined before the control listener and mob authority shut down.
     remote_host_reconnect_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    /// What the gateway's start found of the trust it is missing, set once
+    /// by the gateway when it became ready and read by `meta/status` and by
+    /// the `/healthz` summary, which counts its entries. A report only:
+    /// nothing reads it to refuse, repair or send anything. Shared, because
+    /// the health route is built before the start reports.
+    start_missing_trust: Arc<std::sync::OnceLock<cross_mob::StartMissingTrust>>,
 
     // Optional ABAC enforcement shared by the console/SSE surfaces.
     access_controller: Option<crate::access::AccessController>,
@@ -549,16 +614,34 @@ pub struct UnifiedRuntimeCore {
     /// by every console router this runtime builds; `None` when that store
     /// keeps no realm documents.
     console_attention: Option<Arc<crate::console_replies::ConsoleAttention>>,
+    /// The host's record of the host facts of the responsibility register
+    /// ([`crate::work_register_declaration`]), kept in `persistent_metadata`:
+    /// one for all the mobs the host serves. What it holds for a mob is
+    /// declared on that mob at every load of it.
+    work_register: Arc<crate::work_register_declaration::WorkRegisterDeclarations>,
     /// The gating owner's state kept in `persistent_metadata`, once the
     /// composition keeps it (`keep_gating_state_in_realm`).
     gating_persistence: tokio::sync::Mutex<Option<GatingPersistence>>,
+    /// The writer of that state, from when the composition keeps it; empty
+    /// in a runtime that keeps its gating state in memory only, and in a
+    /// launch that does not speak for its composition. The gating owner
+    /// hands the ends of its gates over to be told once this writer has
+    /// stored them ([`crate::gating_persistence::EndsToldOnceStored`]).
+    gating_state_writer: crate::gating_persistence::GatingStateWriter,
 }
 
-/// The gating owner's state kept in the realm's metadata store, and the task
-/// that writes it after every gating change.
-struct GatingPersistence {
-    persistence: Arc<crate::gating_persistence::GatingStatePersistence>,
-    task: Option<JoinHandle<()>>,
+/// What the composition does with the gating owner's state, once it was asked
+/// to keep it (`keep_gating_state_in_realm`).
+enum GatingPersistence {
+    /// Kept in the realm's metadata store: the state's writer, and the task
+    /// that writes it after every gating change.
+    Kept {
+        persistence: Arc<crate::gating_persistence::GatingStatePersistence>,
+        task: Option<JoinHandle<()>>,
+    },
+    /// Read from the realm's metadata store and never written: the launch
+    /// does not speak for its composition.
+    ReadOnly,
 }
 
 enum MobEventIngress {
@@ -587,6 +670,77 @@ struct ForwardedMemberEvent {
     /// event that came from no member stream of a mob the forwarder holds
     /// (a test's ingress), and unread for an event of the launch selection.
     mob_incarnation: Option<meerkat_core::service::MobIncarnationId>,
+}
+
+/// An event the host itself writes for one member of a mob it serves, for
+/// every reader of that member's events: it takes the forwarder's way, so
+/// it is selected, logged and projected as the member's own events are.
+pub(crate) struct HostMemberEvent {
+    /// The mob the member is of.
+    pub(crate) mob_id: MobId,
+    /// That mob's incarnation as the host held it when it wrote the event.
+    pub(crate) mob_incarnation: meerkat_core::service::MobIncarnationId,
+    /// The member the event is about.
+    pub(crate) runtime_id: AgentRuntimeId,
+    pub(crate) event_type: &'static str,
+    pub(crate) payload: serde_json::Value,
+}
+
+/// Where the host hands its own member events to the forwarder.
+#[derive(Clone)]
+pub(crate) struct HostMemberEvents(Sender<HostMemberEvent>);
+
+impl HostMemberEvents {
+    /// How many host events wait for the forwarder at most.
+    const QUEUE: usize = 64;
+
+    /// Hand `event` to the forwarder. It never waits: on a host that drains
+    /// no events the queue fills, and an event that finds it full is
+    /// dropped and said so in the host's log. The event is a notice; the
+    /// fact it tells is delivered on its own way.
+    pub(crate) fn publish(&self, event: HostMemberEvent) {
+        if let Err(error) = self.0.try_send(event) {
+            let event = match &error {
+                tokio::sync::mpsc::error::TrySendError::Full(event)
+                | tokio::sync::mpsc::error::TrySendError::Closed(event) => event,
+            };
+            tracing::warn!(
+                event_type = event.event_type,
+                closed = matches!(error, tokio::sync::mpsc::error::TrySendError::Closed(_)),
+                "a host member event was not forwarded: the forwarder's queue is full or closed"
+            );
+        }
+    }
+}
+
+/// The forwarded form of a host member event, filed with `selection`, the
+/// selection of its mob's events.
+fn forwarded_host_member_event(
+    event: HostMemberEvent,
+    selection: EventSelection,
+) -> ForwardedMemberEvent {
+    let timestamp_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or_default();
+    ForwardedMemberEvent {
+        envelope: EventEnvelope {
+            event_id: format!("evt-host-{}", uuid::Uuid::new_v4().simple()),
+            // The envelope's source names the event's kind, not its author:
+            // an agent event's is `agent`, and the transport refuses any
+            // other word for it.
+            source: "agent".to_string(),
+            timestamp_ms,
+            event: UnifiedEvent::Agent {
+                agent_id: crate::member_comms_id::runtime_event_alias(&event.runtime_id),
+                event_type: event.event_type.to_string(),
+                payload: Some(event.payload),
+            },
+        },
+        alert: None,
+        selection,
+        mob_incarnation: Some(event.mob_incarnation),
+    }
 }
 
 /// Provider-free input to the real runtime drain for composition tests.
@@ -900,6 +1054,12 @@ impl UnifiedRuntime {
         // The given runtime is the mob's public owner and stays with the
         // returned value; everything built below holds the observer side.
         let public_owner = mob_runtime.clone();
+        // The gateway's link records are kept in its metadata store: the
+        // process's one slot is filled here, for this mob and every mob the
+        // process hosts beside it.
+        public_owner
+            .cross_gateway_links()
+            .attach(Arc::clone(&persistent_metadata));
         let mob_runtime = mob_runtime.observer();
         // Construct the metadata table first so the structural-events store
         // can be wired with it — every projected envelope picks up the
@@ -912,15 +1072,16 @@ impl UnifiedRuntime {
         let identity_completion_ledger = Arc::new(HealthCompletionLedger::default());
         // The forwarder of member events is the process's; the monitor of
         // the identity streams watches this mob's plane and is its entry's.
-        let (mob_event_ingress, identity_stream_health_task) = Self::create_event_ingress(
-            mob_runtime.handle(),
-            mob_runtime.agent_mob_mcp_state(),
-            mob_events_store.clone(),
-            identity_plane.clone(),
-            Arc::clone(&identity_completion_ledger),
-            identity_binding_wake.subscribe(),
-            Arc::downgrade(&other_mobs),
-        );
+        let (mob_event_ingress, identity_stream_health_task, host_member_events) =
+            Self::create_event_ingress(
+                mob_runtime.handle(),
+                mob_runtime.agent_mob_mcp_state(),
+                mob_events_store.clone(),
+                identity_plane.clone(),
+                Arc::clone(&identity_completion_ledger),
+                identity_binding_wake.subscribe(),
+                Arc::downgrade(&other_mobs),
+            );
         let mob_event_ingress = Some(mob_event_ingress);
         let mob_events_task = Self::spawn_mob_events_subscriber(
             mob_runtime.handle(),
@@ -929,6 +1090,7 @@ impl UnifiedRuntime {
             mob_runtime.implicit_delegate_retirement_overrides(),
             mob_runtime.private_owners().clone(),
             mob_runtime.speaks_for_composition(),
+            mob_runtime.work_order_host_slot(),
         );
         // The probe starts at construction while the error hook is installed
         // later (`set_error_hook`), so it holds the late-bound slot and reads
@@ -946,10 +1108,14 @@ impl UnifiedRuntime {
         console_events.bind_launch_mob(mob_runtime.handle().mob_id());
         if let Some(binary) = mob_runtime.binary_blob_store() {
             // The session store's own adapter: content-addressed image ids
-            // match the ones persisted history carries.
-            console_events.install_blob_store(Arc::new(
-                crate::blob_store::Base64BlobStoreAdapter::new(binary),
-            ));
+            // match the ones persisted history carries. Where the host
+            // keeps a mob's blobs apart it is the host's face of its
+            // stores, which answers each mob's own: an event's images go
+            // where that mob's sessions keep them.
+            console_events.install_blob_store(match mob_runtime.host_blob_stores() {
+                Some(stores) => stores.core(),
+                None => Arc::new(crate::blob_store::Base64BlobStoreAdapter::new(binary)),
+            });
         }
         // Agent-tool spawns (mob_spawn_member/delegate) project their members
         // into this runtime's console event store so spawned workers are
@@ -967,10 +1133,20 @@ impl UnifiedRuntime {
             )
             .map(|policy| Arc::new(policy) as Arc<dyn EdgeDiscovery>);
         let state_dir_claims = mob_runtime.state_dir_claim_refs();
+        // A candidate launch appends its own audit rows and prunes no page:
+        // the pages are the authoritative launch's.
+        let prunes_the_console_audit = mob_runtime.speaks_for_composition();
         let console_audit = crate::console_audit::ConsoleAuditLog::over(
             Arc::clone(&persistent_metadata),
             crate::console_audit::ConsoleAuditLimits::default(),
         )
+        .map(|log| {
+            if prunes_the_console_audit {
+                log
+            } else {
+                log.pruning_nothing()
+            }
+        })
         .map(Arc::new);
         let console_attention =
             crate::console_replies::ConsoleAttention::over(Arc::clone(&persistent_metadata))
@@ -980,8 +1156,42 @@ impl UnifiedRuntime {
         // the host's module runtime too: what that keeps under a mob's id is
         // released when a mob is created under the id.
         let console_log_store: Arc<dyn ConsoleLogStore> = Arc::new(InMemoryConsoleLogStore::new());
+        // A launch that does not speak for its composition gives and
+        // records no gating answer: its gating owner is frozen before
+        // anything can reach it. It shows the gating state it is restored
+        // from, where the composition keeps one, and changes none of it.
+        let mut module_runtime = module_runtime;
+        if !mob_runtime.speaks_for_composition() {
+            module_runtime.freeze_gating();
+        }
         let module_runtime = Arc::new(tokio::sync::Mutex::new(module_runtime));
+        // The host's record of the register's host facts: a candidate
+        // launch declares nothing and writes nothing. The record keeps the
+        // handle of the launch's mob and reads through it, in every call,
+        // whether the launch speaks; and it reads from the table of the
+        // host's other mobs what stands under a mob's id, without loading
+        // a mob. It holds the table weakly: the table holds the record.
+        let standings: Arc<dyn crate::work_register_declaration::HostedMobStandings> =
+            Arc::clone(&other_mobs) as _;
+        let work_register = Arc::new(
+            crate::work_register_declaration::WorkRegisterDeclarations::over(
+                Arc::clone(&persistent_metadata),
+                mob_runtime.handle(),
+                Arc::downgrade(&standings),
+            ),
+        );
+        drop(standings);
+        let work_order_exchange = work_order_exchange_host::WorkOrderExchangeSlot::default();
+        let work_order_host = work_order_exchange_host::WorkOrderHost::of_launch(
+            work_order_exchange.clone(),
+            Arc::clone(&persistent_metadata),
+            &mob_runtime.handle(),
+            mob_runtime.workgraph_service(),
+            &other_mobs,
+        );
+        mob_runtime.bind_work_order_host(work_order_host.clone());
         other_mobs.bind_host(mob_entries::HostOfEntries {
+            work_order_exchange,
             launch_mob: mob_runtime.clone(),
             persistent_metadata: Arc::clone(&persistent_metadata),
             metadata_table: Arc::clone(&metadata_table),
@@ -991,10 +1201,33 @@ impl UnifiedRuntime {
             console_log: mob_console_log::HostConsoleLog::new(Arc::clone(&console_log_store)),
             module_runtime: Arc::downgrade(&module_runtime),
             gating_state_writer: std::sync::OnceLock::new(),
+            work_register: Arc::clone(&work_register),
         });
+        // This is the launch mob's load: it is brought to the image of the
+        // host's record before the runtime answers a request. Every other
+        // mob of the host is brought to it when its entry is made. It is
+        // also the first read of the record in this run: the release of
+        // the rows of a mob incarnation that has ended since is asked here,
+        // before this load is brought to the image of that read.
+        work_register.bring_load(&mob_runtime.handle()).await;
+        // The gating owner hands the ends of its gates over to be told once
+        // the state that records them is written, from when this runtime
+        // keeps that state (`keep_gating_state_in_realm` fills the writer).
+        let gating_state_writer: crate::gating_persistence::GatingStateWriter =
+            Arc::new(std::sync::OnceLock::new());
+        module_runtime
+            .lock()
+            .await
+            .tell_gating_ends_once_stored(Arc::new(
+                crate::gating_persistence::EndsToldOnceStored::new(
+                    Arc::downgrade(&module_runtime),
+                    Arc::clone(&gating_state_writer),
+                ),
+            ));
         Self::assemble(
             UnifiedRuntimeCore {
                 other_mobs,
+                work_order_host,
                 default_mob: mob_entry::MobEntry {
                     mob_runtime,
                     bootstrap_completion: std::sync::Mutex::new(
@@ -1013,6 +1246,7 @@ impl UnifiedRuntime {
                     edge_discovery: definition_edge_discovery,
                     managed_dynamic_edges: Arc::new(tokio::sync::RwLock::new(BTreeSet::new())),
                     cross_mob_routes: std::sync::OnceLock::new(),
+                    recorded_wake_contacts_supplied: std::sync::atomic::AtomicBool::new(false),
                     mob_events_subscriber_task: tokio::sync::Mutex::new(mob_events_task),
                     actor_loop_probe_task: tokio::sync::Mutex::new(actor_loop_probe_task),
                     actor_loop_health,
@@ -1055,9 +1289,11 @@ impl UnifiedRuntime {
                 shutting_down: AtomicBool::new(false),
                 close_gate: bootstrap_completion::RuntimeCloseGate::new(),
                 mob_event_ingress: tokio::sync::Mutex::new(mob_event_ingress),
+                host_member_events,
                 bootstrap_phase_observer: std::sync::OnceLock::new(),
                 event_log: None,
                 console_log_store,
+                console_log_retention: None,
                 console_projection: std::sync::OnceLock::new(),
                 live_plan: None,
                 live_composition: tokio::sync::OnceCell::new(),
@@ -1066,6 +1302,7 @@ impl UnifiedRuntime {
                 agent_memory_observer_task: tokio::sync::Mutex::new(None),
                 agent_memory_steward_task: tokio::sync::Mutex::new(None),
                 contact_directory: None,
+                control_contacts: Default::default(),
                 peer_mob_handles: tokio::sync::RwLock::new(BTreeMap::new()),
                 cross_mob_control_task: tokio::sync::Mutex::new(None),
                 cross_mob_control_advertised: std::sync::RwLock::new(None),
@@ -1074,6 +1311,7 @@ impl UnifiedRuntime {
                 remote_host_lifecycle: std::sync::RwLock::new(None),
                 remote_host_lifecycle_error: std::sync::RwLock::new(None),
                 remote_host_reconnect_task: tokio::sync::Mutex::new(None),
+                start_missing_trust: Arc::new(std::sync::OnceLock::new()),
                 access_controller: None,
                 durable_decisions: crate::durable_decisions::RuntimeDecisions::unavailable(),
                 console_session_fences: crate::auth::session_fence::ConsoleSessionFences::detached(
@@ -1092,7 +1330,9 @@ impl UnifiedRuntime {
                 persistent_metadata,
                 console_audit,
                 console_attention,
+                work_register,
                 gating_persistence: tokio::sync::Mutex::new(None),
+                gating_state_writer,
             },
             public_owner,
         )
@@ -1108,6 +1348,10 @@ impl UnifiedRuntime {
     /// Returns `None` when there is no current tokio runtime (e.g. unit
     /// tests outside an async context); in that case the store is still
     /// usable via direct projection.
+    ///
+    /// `work_orders` is the slot the launch binds its part of work orders
+    /// in. The task reads it at each event that ends a member's seat, not
+    /// when it is made: the launch mob's task is made before the bind.
     fn spawn_mob_events_subscriber(
         handle: MobHandle,
         store: MobEventsStore,
@@ -1117,15 +1361,17 @@ impl UnifiedRuntime {
         >,
         private_owners: crate::private_owners::PrivateOwners,
         speaks_for_composition: bool,
+        work_orders: work_order_exchange_host::WorkOrderHostSlot,
     ) -> Option<JoinHandle<()>> {
         let runtime_handle = tokio::runtime::Handle::try_current().ok()?;
-        Some(runtime_handle.spawn(run_mob_events_subscription(
+        Some(runtime_handle.spawn(run_mob_events_subscription_of_a_host(
             handle,
             store,
             persistent_metadata,
             idle_retire_overrides,
             private_owners,
             speaks_for_composition,
+            work_orders,
         )))
     }
 
@@ -1362,10 +1608,18 @@ impl UnifiedRuntime {
         // `prepare`, not `bootstrap`: an identity-first resume of a persistent
         // log must stay Stopped until its continuity owners are registered,
         // because the lift is what triggers session revival.
-        let (mob_runtime, pending_mob_activation) =
-            crate::boxed_future::boxed(|| MobRuntime::prepare(mob_spec))
-                .await
-                .map_err(UnifiedRuntimeBootstrapError::Mob)?;
+        //
+        // Stated where the mob is prepared: this unified runtime binds its
+        // part of work orders to the mob runtime it builds here, so until
+        // it has, the answers the mob's members ask are not known.
+        let (mob_runtime, pending_mob_activation) = crate::boxed_future::boxed(|| {
+            MobRuntime::prepare(
+                mob_spec,
+                work_order_exchange_host::WorkOrderHostPart::WillBeBound,
+            )
+        })
+        .await
+        .map_err(UnifiedRuntimeBootstrapError::Mob)?;
         let runtime_options = options.clone();
         let module_start_result = std::thread::spawn(move || {
             start_meta_runtime_with_options(module_config, module_agent_events, timeout, options)
@@ -1415,6 +1669,9 @@ impl UnifiedRuntime {
                     // The mob runs: its links to members of other mobs of
                     // this process are read from its rows, once.
                     crate::boxed_future::boxed(|| runtime.restore_cross_mob_wake_routes()).await;
+                    // And the wake contacts the gateway recorded for its
+                    // members' links to other gateways are handed to it.
+                    crate::boxed_future::boxed(|| runtime.supply_recorded_wake_contacts()).await;
                 }
                 Ok(runtime)
             }
@@ -1516,23 +1773,50 @@ impl UnifiedRuntime {
             // never fails the activation: an agent Core could not seat
             // stays owed its seat, and Core's next start, or the next
             // change of the mob's identities, seats it.
-            let still_owed = self
-                .default_mob()
-                .mob_runtime
-                .handle()
-                .seat_owed_store_owned_identities()
-                .await;
-            if !still_owed.is_empty() {
-                tracing::warn!(
-                    identities = ?still_owed,
-                    "agents created at run time stay owed their seat after the activation \
-                     without an identity context asked Core to seat them"
+            //
+            // A candidate launch whose mob reads stopped does not ask: a
+            // stopped mob seats nothing, so its answer would say nothing of
+            // the seats owed, and the pass a start runs also carries out the
+            // endings the mob holds owed, which a candidate must not start.
+            // The seats owed stay owed, unweighed, for the authoritative
+            // launch, which lifts the mob.
+            if self.candidate_over_stopped_mob().await {
+                tracing::info!(
+                    "candidate launch: the stored mob reads stopped, so Core is not asked to \
+                     seat the agents owed their seat; the authoritative launch lifts the mob, \
+                     and its start seats them"
                 );
+            } else {
+                let still_owed = self
+                    .default_mob()
+                    .mob_runtime
+                    .handle()
+                    .seat_owed_store_owned_identities()
+                    .await;
+                if !still_owed.is_empty() {
+                    tracing::warn!(
+                        identities = ?still_owed,
+                        "agents created at run time stay owed their seat after the activation \
+                         without an identity context asked Core to seat them"
+                    );
+                }
             }
         }
         self.restore_cross_mob_wake_routes().await;
+        self.supply_recorded_wake_contacts().await;
         self.mint_bootstrap_completion();
         Ok(())
+    }
+
+    /// Whether this launch is a candidate whose mob reads stopped: the one
+    /// predicate the identity runtime asks too
+    /// (`identity_first::runtime::candidate_launch_over_stopped_mob`).
+    async fn candidate_over_stopped_mob(&self) -> bool {
+        crate::identity_first::runtime::candidate_launch_over_stopped_mob(
+            !self.speaks_for_composition(),
+            &self.default_mob().mob_runtime.handle(),
+        )
+        .await
     }
 
     /// Install the observer for [`UnifiedRuntimeBootstrapPhase`] transitions.
@@ -1608,14 +1892,47 @@ impl UnifiedRuntime {
     /// Register an observer for gating pending-entry resolutions
     /// (decisions and timeout fallbacks) — the seam the memory steward's
     /// gated promotions commit through (§10.2).
+    ///
+    /// Where this runtime keeps its gating state across restarts, the
+    /// observer is told of the end of a gate once that state, which holds
+    /// the record of the end, is written: from a task of the runtime, after
+    /// the call that ended the gate. One task tells the ends to every
+    /// observer of this runtime, in the order they were decided. While the
+    /// write fails nobody is told; the write is tried again, and the ends
+    /// are told once each, in their order, after the write that succeeds.
+    /// So no observer acts on an end, an approval included, whose record a
+    /// restart would not find, or before an end that was decided before
+    /// it. A runtime that keeps its gating state in memory only tells
+    /// the observer inside the call that ends the gate. So does a launch
+    /// that does not speak for its composition (a candidate): the stored
+    /// state is another launch's, no write of it is made for an observer
+    /// there, and the launch says so in a warning of its census when one is
+    /// registered.
+    ///
+    /// The first observer is also told of the timeouts the launch applied
+    /// when it restored its gating state: that restore runs before any
+    /// observer exists, and its notices are held for this one. They are
+    /// told as every end is: once the state that records them is written
+    /// where the runtime keeps it, and inside this call where it does not.
     pub async fn register_gating_resolution_observer(
         &self,
         observer: Arc<dyn crate::runtime::GatingResolutionObserver>,
     ) {
-        self.module_runtime
-            .lock()
-            .await
-            .register_gating_resolution_observer(observer);
+        if !self.speaks_for_composition() {
+            tracing::warn!(
+                "candidate launch census: an observer of the ends of gating requests is \
+                 registered; no write of the gating state is made for it in this launch, \
+                 before it is told or afterwards"
+            );
+        }
+        let due = {
+            let mut owner = self.module_runtime.lock().await;
+            owner.register_gating_resolution_observer(observer);
+            owner.gating_notices_due()
+        };
+        // Delivered after the owner's lock is released: an observer may
+        // take other owners.
+        due.deliver();
     }
 
     /// Test builds only: how many gating-resolution observers are
@@ -2012,6 +2329,7 @@ impl UnifiedRuntime {
                 // effects run before it answers.
                 context.runtime.settle_lifecycle_projection().await;
                 self.restore_cross_mob_wake_routes().await;
+                self.supply_recorded_wake_contacts().await;
                 self.mint_bootstrap_completion();
                 Ok(HeldBootstrapStart::Activated(result))
             }
@@ -2102,6 +2420,7 @@ impl UnifiedRuntime {
                 // bootstrap answers.
                 context.runtime.settle_lifecycle_projection().await;
                 self.restore_cross_mob_wake_routes().await;
+                self.supply_recorded_wake_contacts().await;
                 self.mint_bootstrap_completion();
                 Ok(result)
             }
@@ -2143,6 +2462,13 @@ impl UnifiedRuntime {
         &mut self,
         context: Arc<crate::identity_first::IdentityFirstRuntimeContext>,
     ) {
+        // The identity runtime serves a candidate launch exactly when this
+        // runtime does not speak for its composition: the mark follows the
+        // runtime's own authority, whoever built the context, so a host
+        // that builds its own cannot leave it out.
+        if !self.speaks_for_composition() {
+            context.runtime.mark_candidate_launch();
+        }
         self.install_identity_first_flow_target_provisioner(&context.runtime);
         // The probe's verdict reaches the identity delivery path through the
         // identity runtime (and from there its session bridge): a send issued
@@ -2434,6 +2760,25 @@ impl UnifiedRuntime {
         self.default_mob().mob_runtime.workgraph_realm_migration()
     }
 
+    /// How this runtime's start left the attention ledger of its WorkGraph
+    /// store: what the runtime obeys, as its start steps answered it, set
+    /// once at the start and never changed after. It is not what a
+    /// configuration document says: a document changed after the start is
+    /// obeyed at the next start. `None` without a WorkGraph service.
+    ///
+    /// A runtime built with
+    /// [`UnifiedRuntimeBuilder::workgraph_attention_host_keys`] answers what
+    /// that statement came to over the store it runs on (`not_taken` over a
+    /// store that keeps no attention ledger); one that was given no
+    /// statement answers `not_opted_in`.
+    pub fn workgraph_attention_ledger_start(
+        &self,
+    ) -> Option<crate::workgraph_wiring::WorkGraphAttentionLedgerStart> {
+        self.default_mob()
+            .mob_runtime
+            .workgraph_attention_ledger_start()
+    }
+
     /// Clone the runtime's lossy WorkGraph fact hub when WorkGraph is
     /// configured. Every subscriber must begin with a durable pull; the hub
     /// has no replay or state authority.
@@ -2520,13 +2865,16 @@ impl UnifiedRuntime {
             self.console_schedule_doors.served(),
             self.mob_id(),
         );
-        let driver = crate::ask_user::spawn_ask_user_driver(
+        // The composition's own handle of its mob: a back-edge, never its
+        // public owner. One sender carries the notices of both kinds: the
+        // questions the members ask and the alerts they raise.
+        let notices = Arc::new(crate::ask_user::MemberKeyedNotices::new(
+            self.default_mob().mob_runtime.clone(),
+        ));
+        let driver = crate::ask_user::spawn_member_decisions_driver(
             &self.durable_decisions,
-            // The composition's own handle of its mob: a back-edge, never
-            // its public owner.
-            Arc::new(crate::ask_user::MemberKeyedNotices::new(
-                self.default_mob().mob_runtime.clone(),
-            )),
+            notices.clone(),
+            notices,
             crate::durable_decisions::DecisionExecutorDriver::DEFAULT_TICK,
             surface.held_signal(),
         );
@@ -2632,6 +2980,16 @@ impl UnifiedRuntime {
         self.console_attention.clone()
     }
 
+    /// The host's record of the host facts of the responsibility register:
+    /// the decision grants and the successions its operator declared, one
+    /// record for all the mobs the host serves. The host's doors change
+    /// and read it for the mob a request names.
+    pub(crate) fn work_register_declarations(
+        &self,
+    ) -> Arc<crate::work_register_declaration::WorkRegisterDeclarations> {
+        Arc::clone(&self.work_register)
+    }
+
     /// Person-addressed delivery of replies to console requests
     /// ([`crate::console_replies::ConsoleReplies`]): what a host's reply route
     /// calls for a request made on the console. `None` until the runtime's
@@ -2728,6 +3086,57 @@ impl UnifiedRuntime {
         // The console schedules' send path holds the replaced projection;
         // the next console router build installs one over the new store.
         self.console_schedule_doors.clear();
+    }
+
+    /// The retention this runtime declares for its console log, if any.
+    pub fn console_log_retention(&self) -> Option<crate::console_aggregator::ConsoleLogRetention> {
+        self.console_log_retention
+    }
+
+    /// Declare how long this runtime's console log keeps the frames
+    /// retention removes (see
+    /// [`ConsoleLogRetention`](crate::console_aggregator::ConsoleLogRetention)):
+    /// the console projection removes older removable frames from the old
+    /// end of the log, at its start and then every hour. A runtime that
+    /// declares none keeps every frame. A candidate launch removes nothing:
+    /// it reads the old end of the log once and logs how many frames the
+    /// first step of the authoritative launch's run will remove.
+    ///
+    /// Refused when the console log store the runtime holds cannot remove
+    /// frames by age
+    /// ([`ConsoleLogStore::supports_removal_by_age`]), and when the console
+    /// projection is built and declares another retention. A host that sets
+    /// its own console log store ([`Self::set_console_log_store`]) sets it
+    /// first: a store set afterwards that cannot remove frames by age leaves
+    /// the declaration without effect, which the runtime logs as an error
+    /// when it builds the console projection.
+    pub fn set_console_log_retention(
+        &mut self,
+        retention: crate::console_aggregator::ConsoleLogRetention,
+    ) -> crate::console_aggregator::ConsoleLogResult<()> {
+        if !self.console_log_store.supports_removal_by_age() {
+            return Err(std::io::Error::other(
+                "the console log store does not remove frames by age: a retention cannot be \
+                 declared over it",
+            )
+            .into());
+        }
+        if let Some(projection) = self.console_projection.get() {
+            projection.declare_log_retention(retention, self.console_log_retention_mode())?;
+            projection.spawn_log_retention_runs();
+        }
+        self.console_log_retention = Some(retention);
+        Ok(())
+    }
+
+    /// Whether this launch's retention runs remove: a candidate launch
+    /// counts and removes nothing.
+    fn console_log_retention_mode(&self) -> crate::console_aggregator::ConsoleLogRetentionMode {
+        if self.speaks_for_composition() {
+            crate::console_aggregator::ConsoleLogRetentionMode::Remove
+        } else {
+            crate::console_aggregator::ConsoleLogRetentionMode::CensusOnly
+        }
     }
 
     /// Query structural mob events from the meerkat ledger.
@@ -2852,9 +3261,10 @@ impl UnifiedRuntime {
         completion_ledger: Arc<HealthCompletionLedger>,
         identity_binding_changes: tokio::sync::watch::Receiver<u64>,
         hosted_mobs: std::sync::Weak<mob_entries::MobEntries>,
-    ) -> (MobEventIngress, JoinHandle<()>) {
+    ) -> (MobEventIngress, JoinHandle<()>, HostMemberEvents) {
         // Keep forwarding bounded to avoid unbounded memory growth under sustained ingress.
         let (event_tx, event_rx) = tokio::sync::mpsc::channel(256);
+        let (host_event_tx, host_event_rx) = tokio::sync::mpsc::channel(HostMemberEvents::QUEUE);
         // Identity lifecycle repair must remain live even when an embedding
         // application does not drain the bounded console/event channel.
         // A dedicated subscription monitor drains its streams independently
@@ -2873,11 +3283,19 @@ impl UnifiedRuntime {
             event_tx,
             mob_events,
             hosted_mobs,
+            host_event_rx,
         ));
         (
             MobEventIngress::Forwarder(MobEventForwarder { event_rx, task }),
             identity_stream_health_task,
+            HostMemberEvents(host_event_tx),
         )
+    }
+
+    /// Where the host hands the forwarder its own events about a member of a
+    /// mob it serves.
+    pub(crate) fn host_member_events(&self) -> HostMemberEvents {
+        self.host_member_events.clone()
     }
 
     /// Test seam: replace the live ingress with a caller-owned channel so
@@ -4825,6 +5243,7 @@ async fn run_resilient_mob_agent_event_forwarder(
     event_tx: Sender<ForwardedMemberEvent>,
     mob_events: MobEventsStore,
     hosted_mobs: std::sync::Weak<mob_entries::MobEntries>,
+    mut host_events: Receiver<HostMemberEvent>,
 ) {
     let mut streams: SelectAll<TaggedAgentEventStream> = SelectAll::new();
     let mut tracked = AttachedStreams::default();
@@ -4899,6 +5318,18 @@ async fn run_resilient_mob_agent_event_forwarder(
                         selections.read(&handle, &handles, agent_mob_mcp_state.as_deref()).await;
                         cadence.rebind(&handles);
                     }
+                }
+            }
+            // The host's own event about a member takes the way the member's
+            // events take, with its mob's selection.
+            Some(event) = host_events.recv() => {
+                let selection = selections.of(event.mob_id.as_str());
+                if event_tx
+                    .send(forwarded_host_member_event(event, selection))
+                    .await
+                    .is_err()
+                {
+                    break;
                 }
             }
             () = cadence.wait(earliest_reconcile_deadline(&subscribe_failures, &tracked)) => {
@@ -5489,6 +5920,10 @@ async fn subscribe_agent_events_for_console_forwarder(
 /// holds its id now, and a row this task shows after a create was admitted
 /// under that id is an earlier mob's
 /// ([`crate::private_owners::PrivateOwners::observe_mob_event_since`]).
+///
+/// This form is given no part of work orders and is what rows of the
+/// reader call; a launch calls the form that takes that part.
+#[cfg(test)]
 pub(crate) fn run_mob_events_subscription(
     handle: MobHandle,
     store: MobEventsStore,
@@ -5496,6 +5931,33 @@ pub(crate) fn run_mob_events_subscription(
     idle_retire_overrides: Option<crate::mob_handle_runtime::ImplicitDelegateRetirementOverrides>,
     private_owners: crate::private_owners::PrivateOwners,
     speaks_for_composition: bool,
+) -> impl std::future::Future<Output = ()> + Send {
+    // No part of work orders is given: the end of a member's seat asks
+    // no carrier for a pass.
+    run_mob_events_subscription_of_a_host(
+        handle,
+        store,
+        persistent_metadata,
+        idle_retire_overrides,
+        private_owners,
+        speaks_for_composition,
+        work_order_exchange_host::WorkOrderHostSlot::default(),
+    )
+}
+
+/// The reader of a mob's events for a mob of a launch, which has a part of
+/// work orders, bound in the slot `work_orders` now or later: the end of a
+/// member's seat also asks that part's carrier for a pass
+/// ([`carry_for_an_ended_seat`]). The creates admitted so far are noted
+/// here, when the task is made and before it runs.
+fn run_mob_events_subscription_of_a_host(
+    handle: MobHandle,
+    store: MobEventsStore,
+    persistent_metadata: Arc<dyn PersistentMetadataStore>,
+    idle_retire_overrides: Option<crate::mob_handle_runtime::ImplicitDelegateRetirementOverrides>,
+    private_owners: crate::private_owners::PrivateOwners,
+    speaks_for_composition: bool,
+    work_orders: work_order_exchange_host::WorkOrderHostSlot,
 ) -> impl std::future::Future<Output = ()> + Send {
     let admitted_at_start = private_owners.creates_admitted();
     run_mob_events_subscription_since(
@@ -5506,11 +5968,13 @@ pub(crate) fn run_mob_events_subscription(
         private_owners,
         speaks_for_composition,
         admitted_at_start,
+        work_orders,
     )
 }
 
-/// [`run_mob_events_subscription`], with the creates noted when the task
-/// was made.
+/// [`run_mob_events_subscription_of_a_host`], with the creates noted when
+/// the task was made.
+#[allow(clippy::too_many_arguments)]
 async fn run_mob_events_subscription_since(
     handle: MobHandle,
     store: MobEventsStore,
@@ -5519,6 +5983,7 @@ async fn run_mob_events_subscription_since(
     private_owners: crate::private_owners::PrivateOwners,
     speaks_for_composition: bool,
     admitted_at_start: crate::private_owners::CreatesAdmitted,
+    work_orders: work_order_exchange_host::WorkOrderHostSlot,
 ) {
     let mob_id = handle.mob_id().as_str().to_string();
     let resume_cursor = match persistent_metadata.get_subscription_cursor(&mob_id).await {
@@ -5581,37 +6046,44 @@ async fn run_mob_events_subscription_since(
         },
     };
 
-    // A launch that does not speak for its composition installs no follower
-    // of the ends of private members: once it has only held one, it writes
-    // the cursor no further, so the launch that does speak is shown that
-    // event again at its next start.
-    let mut cursor_kept_for_a_held_end = false;
+    // A launch that does not speak for its composition (a candidate) is
+    // shown the mob's events and moves nothing with them in the metadata
+    // store, which is the store of the launch that does. It writes its
+    // event cursor for none of them, so that launch is shown each of them
+    // at its next start: the end of a member private to a person, which a
+    // candidate only holds, among them. And it releases no idle-retire
+    // opt-in: that launch's own pump releases it when it is shown the event.
+    let mut cursor_left_logged = false;
     while let Some(event) = subscription.event_rx.recv().await {
         let envelope = store.project_mob_event(&event).await;
         // Idle-retire opt-ins follow the members they were set for: a
         // retirement from ANY surface (hand retire, operator retire, reset,
         // destroy) releases the opt-in bound to exactly the retired session.
-        if let Some(overrides) = idle_retire_overrides.as_ref() {
+        if speaks_for_composition && let Some(overrides) = idle_retire_overrides.as_ref() {
             overrides.observe_mob_event(&mob_id, &event).await;
         }
+        // The end of a member's seat asks the carrier of work orders
+        // between two mobs for a pass: an order that names the seat ends
+        // then, and no timer looks for it.
+        carry_for_an_ended_seat(&handle, &work_orders, &event);
         // What follows the end of a member private to a person is done, or
         // held for the composition's follower, before the cursor moves past
         // the event: a durable cursor shows the event again after a stop in
         // between.
-        let held = private_owners
+        let _held = private_owners
             .observe_mob_event_since(&handle, &event, &admitted_at_start)
             .await;
-        if held && !speaks_for_composition && !cursor_kept_for_a_held_end {
-            cursor_kept_for_a_held_end = true;
-            tracing::info!(
-                mob_id = %mob_id,
-                cursor = envelope.cursor,
-                "mob_events subscription: this launch does not speak for its composition and \
-                 follows no end of a member private to a person; its cursor stays before the \
-                 first such end"
-            );
-        }
-        if cursor_kept_for_a_held_end {
+        if !speaks_for_composition {
+            if !cursor_left_logged {
+                cursor_left_logged = true;
+                tracing::warn!(
+                    mob_id = %mob_id,
+                    cursor = envelope.cursor,
+                    "candidate launch census: the mob event cursor is not written; the events \
+                     this launch is shown, from this one on, are shown again to the \
+                     authoritative launch at its next start"
+                );
+            }
             continue;
         }
         if let Err(err) = persistent_metadata
@@ -5624,6 +6096,124 @@ async fn run_mob_events_subscription_since(
                 error = %err,
                 "mob_events subscription: failed to persist cursor; continuing"
             );
+        }
+    }
+}
+
+/// How long the pass asked for at a seat's end waits for the mob to say
+/// that the seat ended. A mob writes the event of a seat's end first, then
+/// publishes its machine's state, and takes the member off its roster (or
+/// puts the next placement on it) after that; until its roster shows the
+/// end, the mob's own answer about the seat is that it stands, or nothing
+/// while the roster is being written. The wait is woken by each state the
+/// mob publishes, which it also does after a change of its roster, and
+/// polls nothing; a pass asked for at this bound is asked for all the same.
+const SEAT_END_PUBLICATION_WAIT: Duration = Duration::from_secs(30);
+
+/// Ask the carrier of work orders between two mobs for a pass where
+/// `event` says that a seat of `handle`'s mob ended: a member's retirement
+/// reached the mob's record (a plain retirement, that of the incarnation a
+/// new placement replaces, and that of a spawn that was undone), a member
+/// was reset to a new generation, or the mob was reset. Every other event
+/// asks for nothing: the start of a retirement ends no seat, and a new
+/// placement follows the retirement that did.
+///
+/// `work_orders` is read now: the launch binds its part of work orders
+/// after the launch mob's reader of events is made. A launch with no such
+/// part asks nobody. The pass is asked for off this call, once the mob
+/// itself says that the seat its event names ended
+/// ([`the_mob_says_the_seat_ended`]), and reads the seat's end itself from
+/// the host's answers: an event that is shown again after a restart, and
+/// one for a seat no order names, end nothing. A reset of the mob names no
+/// seat and is asked for at once: the mob retires each of its members
+/// first, each with an event of its own, so that pass is one more prompt.
+fn carry_for_an_ended_seat(
+    handle: &MobHandle,
+    work_orders: &work_order_exchange_host::WorkOrderHostSlot,
+    event: &meerkat_mob::MobEvent,
+) {
+    // The seat that ended: the member, and the generation it held (for a
+    // reset, the one it left).
+    let seat = match &event.kind {
+        meerkat_mob::MobEventKind::MemberRetired {
+            agent_identity,
+            generation,
+            ..
+        } => Some((agent_identity.clone(), *generation)),
+        meerkat_mob::MobEventKind::MemberReset {
+            agent_identity,
+            previous_generation,
+            ..
+        } => Some((agent_identity.clone(), *previous_generation)),
+        meerkat_mob::MobEventKind::MobReset => None,
+        _ => return,
+    };
+    let Some(host) = work_orders.get().cloned() else {
+        return;
+    };
+    let handle = handle.clone();
+    tokio::spawn(async move {
+        if let Some((member, generation)) = seat {
+            the_mob_says_the_seat_ended(&handle, &host, &member, generation).await;
+        }
+        host.carry_soon_for_an_ended_seat();
+    });
+}
+
+/// Wait until the mob of `handle` says that the seat `member` held at
+/// `generation` ended, for at most [`SEAT_END_PUBLICATION_WAIT`].
+///
+/// What is read is the mob's own answer for that seat
+/// ([`MobHandle::member_generation_ended`]), the one the host's answer to
+/// a pass is made of. It is read when this starts and again after each
+/// state the mob publishes: the answer turns to "ended" when the mob's
+/// roster shows the end, and the mob publishes after it changed its
+/// roster. The publications are watched from before the first read, so
+/// one that falls between a read and the wait wakes the wait. Nothing is
+/// polled, and no timer looks for a seat that ended.
+///
+/// It returns, and the pass is then asked for, where the seat ended; where
+/// the mob's record does not say, which a later read would answer the
+/// same; where the mob is gone; and at the bound. An answer of a kind this
+/// host does not know ends the wait no sooner than a seat that still
+/// stands: the next publication is waited for. A pass asked for at the
+/// bound that reads no end writes nothing, and the next pass any moved
+/// order or the operator's apply starts makes up for it.
+async fn the_mob_says_the_seat_ended(
+    handle: &MobHandle,
+    host: &work_order_exchange_host::WorkOrderHost,
+    member: &AgentIdentity,
+    generation: meerkat_mob::ids::Generation,
+) {
+    let mut published = handle.machine_state_changes();
+    let bound = tokio::time::Instant::now() + SEAT_END_PUBLICATION_WAIT;
+    loop {
+        match handle.member_generation_ended(member, generation) {
+            // Ended; or the mob's record does not say, which a later read
+            // would answer the same.
+            meerkat_mob::MemberGenerationEnd::Ended
+            | meerkat_mob::MemberGenerationEnd::CannotTell => return,
+            // The roster still holds the member in that seat, or is being
+            // written at this moment: wait for what the mob publishes next.
+            meerkat_mob::MemberGenerationEnd::Stands
+            | meerkat_mob::MemberGenerationEnd::RosterChanging => {
+                host.waits_for_a_seats_end();
+            }
+            // An answer of a kind this host does not know says neither
+            // that the seat ended nor that the mob's record does not say:
+            // wait for what the mob publishes next and read again, up to
+            // the bound.
+            _ => {
+                host.waits_for_a_seats_end();
+            }
+        }
+        tokio::select! {
+            changed = published.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            () = tokio::time::sleep_until(bound) => return,
         }
     }
 }
@@ -6105,6 +6695,7 @@ impl crate::memory::events::MemoryEventSink for ConsoleMemoryEventSink {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use std::sync::atomic::Ordering;
@@ -7641,6 +8232,197 @@ mod tests {
             .await
             .expect("worker session binding");
         (mob_runtime, session_id)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_plain_send_reports_once_for_its_uninterrupted_session() {
+        use crate::cross_mob_source::{CrossMobSource, REPORT_RECEIVED_EVENT, ReceivingReport};
+        use crate::identity_first::core_test_bridge::{CoreReadsBridge, bind_live};
+        use crate::identity_first::{BridgeDelivery, BridgeError};
+        use meerkat_core::types::HandlingMode;
+        use tokio::sync::mpsc::error::TryRecvError;
+
+        let directory = tempfile::tempdir().expect("temporary mob directory");
+        let (mob, session) = mob_with_idle_worker("legacy-source-event", &directory).await;
+        let handle = mob.handle();
+        let scope = handle
+            .capture_member_delivery_scope(&AgentIdentity::from(IDLE_WORKER))
+            .await
+            .expect("native worker scope");
+        let identity = crate::identity_first::AgentIdentity::parse(IDLE_WORKER).expect("identity");
+        let generation = scope.generation().get();
+        for (alias_generation, reported, expect_notice, addressed) in [
+            (generation, session.clone(), true, false),
+            (generation, session.clone(), true, true),
+            (generation, meerkat_core::SessionId::new(), false, true),
+            (generation + 1, session.clone(), false, false),
+        ] {
+            let bridge = CoreReadsBridge::with_deliveries();
+            let target = bind_live(
+                &bridge.core,
+                &identity,
+                &ProfileName::from("worker"),
+                alias_generation,
+                Some(reported.clone()),
+            )
+            .expect("legacy worker binding");
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let events = HostMemberEvents(tx);
+            let source = CrossMobSource::Mob;
+            let plain = ReceivingReport::new(Some(&events), &handle, source, None);
+            let delivery = BridgeDelivery::new(
+                meerkat_core::ContentInput::Text("ordinary message".into()),
+                HandlingMode::Queue,
+            );
+            let answer = if addressed {
+                plain
+                    .deliver_to_member(&bridge, &identity, &target, delivery.clone())
+                    .await
+                    .expect("addressed legacy session answer")
+            } else {
+                plain
+                    .deliver(&bridge, &target, delivery.clone())
+                    .await
+                    .expect("bridge session answer")
+            };
+            assert_eq!(answer, reported);
+            assert_eq!(bridge.delivered(), std::slice::from_ref(&target));
+            if expect_notice {
+                let event = rx
+                    .try_recv()
+                    .expect("ordinary legacy send publishes its source");
+                assert_eq!(event.event_type, REPORT_RECEIVED_EVENT);
+                assert_eq!(event.mob_id, *handle.mob_id());
+                assert_eq!(event.mob_incarnation, handle.incarnation());
+                assert_eq!(event.runtime_id, *scope.runtime_id());
+                assert_eq!(event.payload, source.event_payload());
+            }
+            assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+            let report = serde_json::from_value(serde_json::json!({"status":"blocked"}))
+                .expect("sender report");
+            let tagged = ReceivingReport::new(Some(&events), &handle, source, Some(report));
+            assert!(matches!(
+                tagged.deliver(&bridge, &target, delivery).await,
+                Err(BridgeError::Unsupported {
+                    operation: crate::identity_first::bridge::RECIPIENT_RECEIPT_DELIVERY
+                })
+            ));
+            assert_eq!(bridge.delivered(), [target]);
+            assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        }
+        handle.shutdown().await.expect("shut down mob");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_plain_forwarder_error_after_admission_never_reloads_or_resends() {
+        use crate::cross_mob_source::{CrossMobSource, REPORT_RECEIVED_EVENT, ReceivingReport};
+        use crate::identity_first::core_test_bridge::{CoreReadsBridge, register_live};
+        use crate::identity_first::{
+            DurabilityPolicy, IdentityRuntime, IdentityRuntimeConfig, IdentityRuntimeError,
+            LocalContinuityStore, LocalLeaseProvider,
+        };
+
+        let directory = tempfile::tempdir().expect("temporary mob directory");
+        let (mob, session) = mob_with_idle_worker("forwarded-source-event", &directory).await;
+        let handle = mob.handle();
+        let scope = handle
+            .capture_member_delivery_scope(&AgentIdentity::from(IDLE_WORKER))
+            .await
+            .expect("native worker scope");
+        let identity =
+            crate::identity_first::AgentIdentity::parse(IDLE_WORKER).expect("worker identity");
+        for (clone_target, expected_fate) in [(false, "was admitted"), (true, "admission unknown")]
+        {
+            let bridge = Arc::new(CoreReadsBridge::failing_forwarder(
+                handle.observer(),
+                clone_target,
+            ));
+            let runtime = Arc::new(IdentityRuntime::new(IdentityRuntimeConfig {
+                continuity_store: Arc::new(
+                    LocalContinuityStore::in_memory().expect("temporary continuity store"),
+                ),
+                lease_provider: Arc::new(LocalLeaseProvider::new()),
+                runtime_instance_id: "forwarded-source-event".into(),
+                has_runtime_store: true,
+                durability_policy: DurabilityPolicy::SyncWriteThrough,
+                bridge: Some(bridge.clone()),
+                default_timeout: None,
+            }));
+            let alias = register_live(
+                &runtime,
+                &bridge.core,
+                super::held_identity_test_support::member(&identity),
+                scope.generation().get(),
+                session.clone(),
+            )
+            .await
+            .expect("registered live identity");
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let events = HostMemberEvents(tx);
+            let source = CrossMobSource::Mob;
+            // Record an actual earlier refusal at this identity door. The plain
+            // call below is not known to have succeeded, so it must not clear it.
+            let report = serde_json::from_value(serde_json::json!({"status":"blocked"}))
+                .expect("sender report");
+            let tagged = ReceivingReport::new(Some(&events), &handle, source, Some(report));
+            let refused = runtime
+                .send_through_identity_door(
+                    &identity,
+                    alias.as_str(),
+                    &meerkat_core::ContentInput::Text("tagged message".into()),
+                    Some(tagged),
+                )
+                .await
+                .expect_err("tagged send requires a recipient receipt");
+            let previous = runtime
+                .member_health(&identity)
+                .await
+                .expect("health after refusal")
+                .last_delivery_error
+                .expect("tagged refusal recorded");
+            assert_eq!(previous.detail, refused.to_string());
+            assert!(bridge.delivered().is_empty());
+            let plain = ReceivingReport::new(Some(&events), &handle, source, None);
+            let err = runtime
+                .send_through_identity_door(
+                    &identity,
+                    alias.as_str(),
+                    &meerkat_core::ContentInput::Text("ordinary message".into()),
+                    Some(plain),
+                )
+                .await
+                .expect_err("wrapper has no session answer");
+            assert!(
+                matches!(err, IdentityRuntimeError::Internal(ref detail) if detail.contains(expected_fate) && detail.contains("turn outcome unknown; do not resend")),
+                "{err}"
+            );
+            assert_eq!(bridge.delivered(), [alias]);
+            let health = runtime
+                .member_health(&identity)
+                .await
+                .expect("member health");
+            assert!(health.last_reload.is_none());
+            assert_eq!(
+                health.last_delivery_error,
+                Some(previous),
+                "no successful delivery or new classified failure"
+            );
+            if !clone_target {
+                let event = rx
+                    .try_recv()
+                    .expect("event for the witnessed native admission");
+                assert_eq!(event.event_type, REPORT_RECEIVED_EVENT);
+                assert_eq!(event.mob_id, *handle.mob_id());
+                assert_eq!(event.mob_incarnation, handle.incarnation());
+                assert_eq!(event.runtime_id, *scope.runtime_id());
+                assert_eq!(event.payload, source.event_payload());
+            }
+            assert!(matches!(
+                rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ));
+        }
+        handle.shutdown().await.expect("shut down mob");
     }
 
     /// Run one worker turn and return meerkat's own events for it, observed
@@ -9511,6 +10293,118 @@ mod tests {
             "the restart restores the member on its session"
         );
         second.shutdown().await;
+    }
+
+    /// The trusted host's binder of the row below: it keeps the input each
+    /// bind is handed and refuses, so nothing is submitted.
+    #[derive(Default)]
+    struct InputKeepingRefusingBinder {
+        handed: std::sync::Mutex<Vec<meerkat_runtime::Input>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::identity_first::GovernedInputBinder for InputKeepingRefusingBinder {
+        async fn try_bind(
+            &self,
+            _context: &crate::identity_first::GovernedBindContext,
+            input: meerkat_runtime::Input,
+        ) -> Result<
+            crate::identity_first::BoundGovernedInput,
+            crate::identity_first::GovernedBindError,
+        > {
+            self.handed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(input);
+            Err(crate::identity_first::GovernedBindRefusal::denied(BIND_REFUSED).into())
+        }
+
+        fn retain_unresolved(
+            &self,
+            _settlement: Box<dyn crate::identity_first::GovernedSettlement>,
+            _detail: &str,
+        ) {
+        }
+    }
+
+    /// A governed Console send hands the host's binder a prompt a person
+    /// waits on: a prompt of the operator origin whose own turn metadata
+    /// says nothing of host work. That is what the runtime reads where it
+    /// decides whether a turn may end by declaring no action: a turn that
+    /// starts with such a prompt answers it in prose.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_governed_console_send_hands_its_binder_a_prompt_a_person_waits_on() {
+        use crate::identity_first::{GovernedInputError, IdentityRuntimeError};
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (runtime, identity_runtime) = boot_pinnable(
+            "governed-console-send-prompt",
+            &temp.path().join("mob.sqlite3"),
+            &temp.path().join("state"),
+        )
+        .await;
+        let identity =
+            crate::identity_first::AgentIdentity::parse(RESTART_MEMBER).expect("identity");
+        let accepted = crate::console_aggregator::ConsoleInteractionAccepted {
+            interaction_id: "7f0f6c0e-4c55-4b62-9f4d-2a1f0e6f9b01".to_string(),
+            identity: RESTART_MEMBER.to_string(),
+            conversation_id: None,
+            session_id: None,
+            input_frame_id: "frame-governed-console-send".to_string(),
+            cursor: crate::console_aggregator::ConsoleCursor::from_seq(1),
+            status: crate::console_aggregator::ConsoleFrameStatus::Accepted,
+        };
+
+        let binder = Arc::new(InputKeepingRefusingBinder::default());
+        let sent = identity_runtime
+            .send_console_human_input_tracked(
+                &identity,
+                None,
+                &meerkat_core::ContentInput::Text("a governed chat message".to_string()),
+                meerkat_core::types::HandlingMode::Queue,
+                &[],
+                &accepted,
+                &crate::console_aggregator::ConsoleHumanAttribution::default(),
+                Some(binder.clone()),
+            )
+            .await;
+        assert!(
+            matches!(
+                &sent,
+                Err(IdentityRuntimeError::GovernedInput(GovernedInputError::Refused(refusal)))
+                    if refusal.detail == BIND_REFUSED
+            ),
+            "the send reaches the host's bind: {sent:?}"
+        );
+
+        let handed = binder
+            .handed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(handed.len(), 1, "one bind, one input: {handed:?}");
+        let meerkat_runtime::Input::Prompt(prompt) = &handed[0] else {
+            panic!("the governed Console send is a prompt: {handed:?}");
+        };
+        assert_eq!(
+            prompt.header.source,
+            meerkat_runtime::InputOrigin::Operator,
+            "the prompt is of the operator origin"
+        );
+        let says_host_work = prompt
+            .turn_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.turn_tool_overlay.as_ref())
+            .and_then(|overlay| {
+                overlay
+                    .dispatch_context
+                    .get(meerkat_core::service::OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY)
+            });
+        assert_eq!(
+            says_host_work, None,
+            "the prompt does not say it is host work: a person waits on it"
+        );
+        runtime.shutdown().await;
     }
 
     /// A host's own controller read of a fresh seat, through a mob session

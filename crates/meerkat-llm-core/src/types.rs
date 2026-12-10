@@ -121,6 +121,26 @@ pub trait LlmClient: Send + Sync {
         None
     }
 
+    /// Held diagnostics for a strict reasoning-effort refusal whose reason is
+    /// `supported_levels_unavailable`. The answer can itself make that
+    /// refusal not retryable.
+    /// This returns immediately. A provider reports what it holds and must
+    /// not acquire a new credential, send the refused inference request or
+    /// change its level.
+    /// Wrappers forward to the same selected client; the default does nothing.
+    fn on_reasoning_effort_unavailable(&self) -> meerkat_core::ReasoningEffortUnavailable {
+        meerkat_core::ReasoningEffortUnavailable::default()
+    }
+
+    /// Bring the source of this client's reasoning levels up to date, once,
+    /// before a run is refused because that source cannot be read now
+    /// ([`meerkat_core::AgentLlmClient::refresh_reasoning_effort_source`]).
+    /// A provider whose levels come from account state does what preparing
+    /// a request does for its credential and its account's list, and nothing
+    /// more: no inference request. It reports nothing.
+    /// Wrappers forward to the same selected client; the default does nothing.
+    async fn refresh_reasoning_effort_source(&self) {}
+
     /// The route observation of the route `projection` is bound to: what
     /// [`Self::reasoning_route`] reported for the route this client
     /// projected the request on. A client whose route can change between
@@ -222,6 +242,14 @@ pub trait LlmClient: Send + Sync {
         canonical_messages: &[Message],
     ) -> Result<Vec<meerkat_core::ProviderCacheBreakpointClaim>, LlmError> {
         self.authored_cache_breakpoints(request.request(), canonical_messages)
+    }
+
+    /// Whether this exact prepared route accounts for every inference send in
+    /// its request-local counter. An opaque client defaults to unobserved;
+    /// decorators answer for the child bound to this request, not a mutable
+    /// client-wide selection. This observation performs no I/O.
+    fn counts_model_requests(&self, _request: &PreparedLlmRequest) -> bool {
+        false
     }
 
     /// Stream a completion request
@@ -342,6 +370,7 @@ impl LlmReplayProjection {
 #[derive(Debug, Clone)]
 pub struct PreparedLlmRequest {
     request: Arc<LlmRequest>,
+    model_request_counter: Option<meerkat_core::ModelRequestCounter>,
     route_witness: Option<LlmRequestRouteWitness>,
     replay_witness: Option<LlmRequestRouteWitness>,
     authorization: Option<meerkat_core::LlmRequestAuthorization>,
@@ -357,6 +386,7 @@ impl PreparedLlmRequest {
         request.messages = projection.messages;
         Self {
             request: Arc::new(request),
+            model_request_counter: None,
             route_witness: projection.route_witness,
             replay_witness: projection.replay_witness,
             authorization: None,
@@ -367,6 +397,22 @@ impl PreparedLlmRequest {
 
     pub fn request(&self) -> &LlmRequest {
         &self.request
+    }
+
+    /// Attach this run's counter to the immutable request (never to the
+    /// shared client). Its wire body and authorization facts are unchanged.
+    #[must_use]
+    pub fn with_model_request_counter(
+        mut self,
+        counter: meerkat_core::ModelRequestCounter,
+    ) -> Self {
+        self.model_request_counter = Some(counter);
+        self
+    }
+
+    /// Counter for the concrete inference transport to advance, if requested.
+    pub fn model_request_counter(&self) -> Option<&meerkat_core::ModelRequestCounter> {
+        self.model_request_counter.as_ref()
     }
 
     /// Mark this request as the agent's own work whatever its messages are:
@@ -417,6 +463,7 @@ impl PreparedLlmRequest {
     pub fn with_lowered_request(&self, request: LlmRequest) -> Self {
         Self {
             request: Arc::new(request),
+            model_request_counter: self.model_request_counter.clone(),
             route_witness: self.route_witness.clone(),
             replay_witness: self.replay_witness.clone(),
             authorization: self.authorization.clone(),
@@ -1007,6 +1054,16 @@ impl ToolCallBuffer {
     /// `Err(LlmError::StreamParseError)` only when non-empty accumulated args
     /// fail to parse as JSON — a malformed/truncated tool call must surface as a
     /// typed fault rather than silently vanishing.
+    ///
+    /// The value goes to the stream adapter, which refuses arguments in
+    /// which an object uses a key the JSON layer reserves for itself
+    /// (`meerkat_core::ToolArgumentsRefusal`): such a key stays a key of the
+    /// value. The layer's own token as the first key of an object never
+    /// reaches the value: read as a value, the layer would put the JSON
+    /// that key's string holds in the object's place, so the text is also
+    /// read as text to carry, which the layer refuses for such an object,
+    /// and those arguments are a `StreamParseError` like any that are not
+    /// JSON.
     pub fn try_complete(&self) -> Result<Option<meerkat_core::ToolCall>, LlmError> {
         let Some(name) = self.name.as_ref() else {
             return Ok(None);
@@ -1017,9 +1074,13 @@ impl ToolCallBuffer {
         let args: Value = if self.args_json.is_empty() {
             serde_json::json!({})
         } else {
-            serde_json::from_str(&self.args_json).map_err(|error| LlmError::StreamParseError {
+            let invalid = |error: serde_json::Error| LlmError::StreamParseError {
                 message: format!("invalid tool call arguments JSON for {}: {error}", self.id),
-            })?
+            };
+            let args = serde_json::from_str(&self.args_json).map_err(invalid)?;
+            serde_json::from_str::<&serde_json::value::RawValue>(&self.args_json)
+                .map_err(invalid)?;
+            args
         };
 
         Ok(Some(meerkat_core::ToolCall::new(
@@ -1235,6 +1296,36 @@ mod tests {
             buffer.try_complete(),
             Err(LlmError::StreamParseError { .. })
         ));
+    }
+
+    /// Where a buffered call's arguments go: the value this buffer reads of
+    /// them keeps a key the JSON layer reserves for itself, and the stream
+    /// adapter's check refuses that value. Arguments in which the layer's
+    /// own token is the first key of an object never reach the value: they
+    /// are a parse fault, like any that are not JSON.
+    #[test]
+    fn a_completed_buffer_hands_a_reserved_key_on_to_the_adapters_check()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut buffer = ToolCallBuffer::new("tc_1".to_string());
+        buffer.name = Some("probe".to_string());
+        buffer.args_json =
+            r#"{"path":"notes.txt","$serde_json::private::RawValue":"{}"}"#.to_string();
+        let completed = buffer.try_complete()?.ok_or("incomplete")?;
+        assert_eq!(
+            meerkat_core::ToolArgumentsRefusal::of_value(&completed.args),
+            Some(meerkat_core::ToolArgumentsRefusal::ReservedKey)
+        );
+
+        let mut buffer = ToolCallBuffer::new("tc_2".to_string());
+        buffer.name = Some("probe".to_string());
+        buffer.args_json =
+            r#"{"$serde_json::private::RawValue":"{\"path\":\"notes.txt\"}"}"#.to_string();
+        assert!(matches!(
+            buffer.try_complete(),
+            Err(LlmError::StreamParseError { message })
+                if message.contains("invalid tool call arguments JSON for tc_2")
+        ));
+        Ok(())
     }
 
     #[test]

@@ -192,6 +192,8 @@ describe.each(COPIES)("a command sent for the row a person acted on, through %s"
       [CONSOLE_COMMAND_NAMES.withdrawAgentChange, "meta/identity/withdraw", { request_id: "request-1" }],
       [CONSOLE_COMMAND_NAMES.getAgentChange, "meta/identity/operation", { request_id: "request-1" }],
       [CONSOLE_COMMAND_NAMES.listAgentDirectory, "meta/identity/directory", {}],
+      // mock: the read of a profile alone names no agent, and goes where the row it was asked from is.
+      [CONSOLE_COMMAND_NAMES.getAgentTools, "meta/identity/tools", { profile: "worker" }],
     ] as const) {
       await run(transport, command, { ...params }, "support/reviewer").catch(() => undefined);
       const sent = last(gateway.calls(method));
@@ -235,6 +237,27 @@ describe.each(COPIES)("a command that names its member by another word, through 
     });
     expect(last(gateway.calls("meta/stop_member_run"))?.params).toEqual({
       member_id: "reviewer", run_id: "run-1", reason: "Stopped from the console", mob_id: HOSTED_MOB, expected_caller_scope: "caller-operator",
+    });
+  });
+
+  it("reads the inbox of a hosted root's member by its door, and of a launch member with no mob named", async () => {
+    const gateway = createTwoRootGateway();
+    const transport = await connected(gateway, create);
+    await transport.executeCommand!({
+      command: CONSOLE_COMMAND_NAMES.readMemberInbox,
+      target: inspectTarget("support/reviewer") as never,
+      params: { identity: "support/reviewer" },
+    });
+    expect(last(gateway.calls("meta/member_inbox"))?.params).toEqual({
+      identity: "reviewer", mob_id: HOSTED_MOB, expected_caller_scope: "caller-operator",
+    });
+    await transport.executeCommand!({
+      command: CONSOLE_COMMAND_NAMES.readMemberInbox,
+      target: inspectTarget("reviewer") as never,
+      params: { identity: "reviewer" },
+    });
+    expect(last(gateway.calls("meta/member_inbox"))?.params).toEqual({
+      identity: "reviewer", expected_caller_scope: "caller-operator",
     });
   });
 

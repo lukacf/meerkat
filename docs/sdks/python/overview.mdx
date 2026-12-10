@@ -9,7 +9,7 @@ and automation. Create and resume sessions, stream results, use tools, schedule
 work or coordinate teams through async Python APIs. The SDK connects through
 `rkat-rpc` to the same runtime used by the CLI and other service surfaces.
 
-- **Contract version:** `0.9.18`
+- **Contract version:** `0.9.22`
 - **Python:** `>=3.10`
 - **Runtime dependencies:** `websockets>=12,<16`, plus `typing_extensions>=4.1` on Python 3.10
 
@@ -150,6 +150,49 @@ turn context is not durable transcript history.
 
 All config APIs return an **envelope** (`config`, `generation`, realm metadata), not a bare config object; writes additionally carry `live_propagation`.
 
+#### Skill resources
+
+A realm's `skills.resources` configuration states which filesystem skills
+serve resources to the realm's sessions through `skill_list_resources` and
+`skill_read_resource`. The SDK has no method of its own for it: write the
+declaration with `patch_config` (or `set_config`) as a plain mapping.
+
+```python
+import dataclasses
+
+keys = {
+    entry.key.skill_name: dataclasses.asdict(entry.key)
+    for entry in await client.list_skills()
+}
+await client.patch_config(
+    {
+        "skills": {
+            "resources": {
+                # The skills whose own references/*.md are served.
+                "skills": [keys["release-notes"]],
+                # One Markdown document of a plugin, for the skills it names.
+                "shared_documents": [
+                    {
+                        "plugin_root": "/opt/plugins/team",
+                        "document": "docs/conventions.md",
+                        "skills": [keys["release-notes"], keys["changelog"]],
+                    }
+                ],
+            }
+        }
+    }
+)
+```
+
+A skill is named by its key, `{"source_uuid": ..., "skill_name": ...}`. The
+declaration is in force for the next session, with no restart. The two tools
+are builtin tools, which `rkat-rpc` offers a session unless it is created
+with `enable_builtins=False`. See the
+[reference](/sdks/python/reference#skill-resources) for the key's form and
+for what a refused declaration raises, and
+[Filesystem skill resources](/guides/skills#filesystem-skill-resources) for
+what a session is then served.
+
 ### Additional runtime surfaces
 
 - `await client.get_models_catalog()`
@@ -174,8 +217,42 @@ inspect the graph and its goal/attention projections:
 - `await client.list_ready_workgraph_items(...)`
 - `await client.get_workgraph_snapshot(...)`
 - `await client.list_workgraph_events(...)`
+- `await client.list_workgraph_event_records(...)`
 - `await client.get_workgraph_goal_status(...)`
 - `await client.list_workgraph_attention(...)`
+- `await client.get_workgraph_order(order_id)`
+- `await client.list_workgraph_orders(filter=None)`
+- `await client.read_workgraph_register(responsibility_id=None, work_id=None)`
+
+The two work order methods read the orders of the party the host bound on the
+server's WorkGraph service, each as a `WorkOrderRead`. They return orders
+where a host binds a party (a gateway's own authenticated door, a mob host);
+a plain `rkat-rpc` binds none and refuses both `actor_required`. Offering,
+accepting, declining, withdrawing and closing an order are not RPC methods.
+An order's `state` and `kind`, a party's `kind` and a refusal's `code` are
+closed: a value the SDK does not know fails the read (`INVALID_RESPONSE`).
+`work_order_refusal(error)` reads the typed refusal of a refused call from the
+raised `MeerkatError`. The kind of an order ledger entry is tolerant:
+`parse_work_order_event_kind` reads a kind the SDK does not know as
+`{"unknown": <the kind>}`. An order's `carried` (whether the other side of
+an exchange has an offer yet: `carried`, `not_yet`, `not_known`; `None`
+where nothing was asked) is tolerant too: a value the SDK does not know
+reads as `not_known`, never as a failure.
+
+`read_workgraph_register` reads one responsibility of the
+[responsibility register](/reference/workgraph-reference#responsibility-register)
+as a `WorkRegisterReadback`, for the party the host bound on the server: the
+responsibility with its parties, the reader's role, what was delegated, the
+operative and the superseded rulings, and the proposals. Name it by exactly
+one of `responsibility_id` and `work_id` (`ValueError` otherwise). A plain
+`rkat-rpc` binds no party and refuses `actor_required`; a responsibility the
+party takes no part in is refused `responsibility_not_found`, as one that
+does not exist. No register input is an RPC method. The roles, the states, a
+ruling's `verdict`, a party's `kind` and a refusal's `code` are closed: a
+value the SDK does not know fails the read (`INVALID_RESPONSE`).
+`work_register_refusal(error)` reads the typed refusal of a refused call. The
+source of a decision grant is kept as the server sent it. The register is
+unstable: its names and shapes may change in any release.
 
 ### Jobs, approvals, artifacts, and projected event replay
 
@@ -312,7 +389,23 @@ degraded continuity. Zero is rejected by the server.
   `mob.revoke_scopes(...)`, `mob.grants()`
 - remote member control: `mob.hard_cancel(...)`,
   `mob.stop_member_run(agent_identity, run_id, reason=...)`,
-  `mob.compact_member(agent_identity)`, member history, member live
+  `mob.compact_member(agent_identity)`,
+  `mob.release_member(agent_identity, expected_session_id=None)` (release an
+  idle member's live session in the host process; [its next delivery wakes
+  it](/guides/mobs#releasing-a-member) on the same session; with
+  `expected_session_id` the member is released only while it is on that
+  session, and otherwise `release` is `"stale"` and nothing is done; like
+  `mob.retire_with_result(agent_identity)` it answers a result whose
+  `reporting_members` names the members that reported their work to it
+  (`mob.retire(agent_identity)` makes the same retire and returns nothing);
+  its `release` says what
+  the call did to the member (`"released"`, `"nothing_to_release"`,
+  `"stale"`), its `mob_kept` is true when the release recorded that the
+  member's mob stands although the session of the member that created it is
+  archived, and its `keep_not_recorded` says why when the call went on to
+  the keep and did not record it; the words are passed on as the host sent
+  them), member history,
+  member live
   open/status/control/close, and member/mob event subscriptions
 
 Multi-host placement and host/grant mutations are trusted operator APIs on the

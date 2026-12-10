@@ -1735,10 +1735,10 @@ fn is_phase_field_expr(expr: &ExprDef, phase_field_name: &str) -> bool {
 /// are handled by the `from` list, not by schema guards. This function removes
 /// those comparisons, returning `None` if the entire guard was phase-only.
 ///
-/// A guard that is a CALL taking the phase as an argument is removed too, and
-/// a phase predicate inside `||` is dropped from the disjunction: both make the
-/// lowered model differ from production, so new arms split per phase instead
-/// (the self-tests pin both through `guard_mentions_phase`).
+/// A call taking the phase as an argument is removed too, as are phase
+/// predicates inside `||`. `phase_guard_fidelity` validates that this residual
+/// AND the extracted source phases equal the original guard before generation;
+/// a mixed guard that loses correlation must be factored or split per phase.
 pub(crate) fn strip_phase_guards(def: &MachineDef, expr: &ExprDef) -> Option<ExprDef> {
     if !def.is_stored_phase() {
         return Some(expr.clone());

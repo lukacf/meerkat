@@ -106,7 +106,8 @@ The tool call appears in the event stream like any other tool invocation:
 
 Results are returned as a JSON array with similarity scores and the typed
 source handle (the half-open offset range of the source message(s) the entry
-was indexed from). Memory is scoped to a single session; results do not carry
+was indexed from, counted in the transcript of the compaction that indexed
+it, and that compaction's time). Memory is scoped to a single session; results do not carry
 a `session_id`, and there is no cross-session recall:
 
 ```json
@@ -114,7 +115,8 @@ a `session_id`, and there is no cross-session recall:
   {
     "content": "We agreed to use sequential migrations with...",
     "score": 0.87,
-    "source_range": { "start": 3, "end": 4 }
+    "source_range": { "start": 3, "end": 4 },
+    "indexed_at": "2026-11-30T18:02:36.123456789+00:00"
   }
 ]
 ```

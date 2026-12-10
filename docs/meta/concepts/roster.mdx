@@ -4,7 +4,7 @@ description: "Understand Meta's lightweight roster projection, deep member statu
 icon: "users"
 ---
 
-*Mirrored from Meerkat Meta main at [70db4ab7b685](https://github.com/lukacf/meerkat/commit/70db4ab7b68552c8cbf6d1314502d656e70af071) on 2026-11-25; Meta version 0.9.18 at that commit.*
+*Mirrored from Meerkat Meta main at [2626efda51ba](https://github.com/lukacf/meerkat/commit/2626efda51ba7188621d8d6440d51aaedc1bf970) on 2026-12-10; Meta version 0.9.22 at that commit.*
 
 The mob roster is the operational view of the members known to a mob. Roster
 reads return lightweight `MobMemberListEntry` projections. Deep execution
@@ -144,6 +144,7 @@ All operations are available through the gateway's JSON-RPC interface.
 | `meta/ensure_member` | Gateway-profile dependent | Ensure a durable identity or an ephemeral worker as described below |
 | `meta/member_status` | `MobMemberSnapshot` | Inspect one member's deep execution and connectivity state |
 | `meta/retire_member` | Acceptance acknowledgement | Retire a member |
+| `meta/release_member` | `{mob_id, agent_identity, reporting_members}` | Release a plain mob member's live session while it is idle (on the stdio gateway with `member_mob_id`: a member of a mob a member made); it stays seated on its session and its next delivery wakes it (see [the RPC reference](/meta/api/rpc#meta/release_member)) |
 | `meta/respawn_member` | Acceptance acknowledgement | Replace a member with a fresh runtime incarnation (identity-first: resets the identity onto a fresh session at a new generation) |
 | `meta/reload_member` | `{reloaded, disposition, session_id, generation}` | Non-destructive cold reload: same identity, same durable session, same generation (identity-first only) |
 | `meta/member_health` | `MemberHealthReport` | Lifecycle and delivery health from in-process reads; answers while the mob actor loop is stalled |
@@ -221,11 +222,17 @@ the roster and on every send:
   nothing is dropped, but the member answers in order.
 - Autonomous inbox delivery carries no user-channel work boundary, so meerkat
   refuses injected context and completion-bearing sends on that path. Meta
-  therefore skips ambient per-turn agent-memory recall for `autonomous_host`
-  members with the typed reason `runtime_mode_autonomous_host` (the turn still
-  runs, without memory). Ambient per-turn memory requires
-  `runtime_mode = "turn_driven"` until meerkat's carrier change lands; the
-  Unreleased entry in the repository `CHANGELOG.md` records this.
+  therefore skips ambient per-turn agent-memory recall for generic SDK/work
+  delivery to `autonomous_host` members with the typed reason
+  `runtime_mode_autonomous_host` (the turn still runs, without memory); use
+  `runtime_mode = "turn_driven"` when those turns need it. Non-steer local
+  canonical console-human input follows a separate preparation path and can
+  carry configured typed injected context for `autonomous_host` too. This
+  exception does not cover arbitrary external bindings, and steer input
+  bypasses injection in either mode (see
+  [Agent memory injection](/meta/reference/configuration#agent-memory-injection)).
+  Meta's changelog records the skip under 0.8.31, in the entry
+  "Autonomous-host members no longer lose the whole turn to memory injection".
 - `turn_driven` members run exactly one turn per delivered input and sit idle
   between inputs. It is the mode meerkat's tracked, completion-bearing turn
   carriers support; on `autonomous_host` those are refused with `tracked turn
@@ -305,21 +312,33 @@ answers the check from that WorkGraph:
   claimed again, and every later attempt of the same resume answers
   superseded too.
 - When the WorkGraph cannot be read, or the run's attention projection does
-  not decode, the check answers unavailable. It also answers unavailable when
-  the list of the mob's open work items is too slow: a run that named no item
-  is checked against that list, and the check stops reading it after seven
-  eighths of one attempt. The reason says which of these it was. Meerkat asks
-  again, up to three attempts. When none of them decides, the run is neither
-  resumed nor ended: it stays held, and Meerkat asks again the next time the
-  worker's runtime wakes or its session registers.
+  not decode, the check answers unavailable, and the reason says which it
+  was. A run that named no item is checked against the list of the mob's
+  open work items. When that list does not answer inside one attempt,
+  Meerkat ends the attempt and reports that the check did not answer in
+  time; what the check had read is in the log, in a warning it writes as
+  it is dropped. The warning goes by the check's own clock.
+  `durable resume gate: a claim scan was dropped at the attempt's limit`
+  says that the scan was unfinished after a whole attempt.
+  `durable resume gate: a claim scan was dropped before the attempt's limit`
+  is written when the scan was dropped earlier on that clock, and says
+  that the check does not know why. It may be that a caller gave the check
+  up, that the runtime shut down, or that Meerkat's attempt had begun more
+  than a millisecond before the check did.
+  Meerkat asks again, up to three attempts. When none of them decides, the
+  run is neither resumed nor ended: it stays held, and Meerkat asks again
+  the next time the worker's runtime wakes or its session registers.
 
 A mob runtime composed without a WorkGraph service has no check, and
 neither has one whose storage provider has no WorkGraph: there is no item
 and no claim to check, and its durable workers continue unchecked.
 
 The check knows the worker by its member owner key
-(`agent:mob/<mob_id>/agent/<identity>`) and by its session (`session:<id>`);
-a claim under any other key belongs to another owner. Two limits apply. A
+(`agent:mob/<mob_id>/agent/<member_id>`) and by its session (`session:<id>`);
+a claim under any other key belongs to another owner. The key's last segment
+is the worker's member id in the mob: the identity's name where the name is a
+valid member id, and its encoded form where it is not (`team:helper` is
+`mk--team_chelper`; see the member id codec below). Two limits apply. A
 run that named no item, whose lapsed claim another worker took while it was
 down, holds no claim any more, so the check cannot see the move and the run
 continues; its later WorkGraph writes are revision-checked and conflict. And
@@ -384,10 +403,9 @@ Available from Meerkat Meta 0.9.15.
 An agent's instructions (`additional_instructions` in its spec) are part of
 the first prompt of its conversation, and a restart resumes that
 conversation as it stands. When the text changes afterwards, the change
-reaches the agent at its next run, or later on a model that takes a system
-instruction only ahead of the conversation (see "What to know" below); a
-run that starts within moments of the
-change may still use the earlier instructions; earlier instructions are never
+reaches the agent at its next fresh run if the route accepts an additional
+system instruction, even when it must come before the conversation. A
+run that starts within moments of the change may still use the earlier instructions; earlier instructions are never
 rewritten. The agent keeps its conversation: the whole current text arrives
 as one appended system entry that says it replaces the earlier version of
 the agent's standing instructions and that the rest of its system prompt is
@@ -441,14 +459,17 @@ What to know:
   record of every removed agent is revoked then. Archiving an
   agent keeps the record. An archive or a removal of an agent that still owns
   mobs it created is refused `owns_mobs`, and nothing is changed: have the
-  agent destroy its mobs first, or keep the agent. The refusal is Meta's: a
+  agent destroy its mobs first, or keep the agent (a mob a member release
+  recorded as kept does not count). The refusal is Meta's: a
   Rust host that calls Core's `archive_identity` or `remove_identity`
   itself is not refused, and there the mobs the agent created are removed
   with their stores when the host next starts, and unarchiving the agent
   does not bring them back. Nor is a configured agent refused when the
   roster no longer lists it: its member is retired, and the mobs it
   created end no later than the gateway's next start after that, so have
-  it destroy its mobs before you take it out of the roster. An archive,
+  it destroy its mobs before you take it out of the roster. In both cases
+  a mob a member release recorded as kept before that start stands. An
+  archive,
   like a removal, owes the agent's last
   conversation its harvest and distillation and an exit interview, as
   leaving the roster does for a configured agent (they start right after
@@ -471,7 +492,11 @@ What to know:
   that fails or is not answered in time leaves the member owed: the mob
   tries again at once when the member is Live again and then on its own
   retry, at most 30 seconds after its previous attempt ended, and the entry
-  reaches the first run that starts after a write succeeded. A write an
+  reaches the first run that starts after a write succeeded. One case is on
+  no clock: a member that is not loaded and whose conversation answers that
+  it is not there (it stays archived until the member's wake) is asked
+  once, and again when the member is Live, is seated on another
+  conversation or is owed a later change. A write an
   owner refuses, or a session service that keeps no durable session
   document, blocks the member: the record is not tried again until a write
   selects the member again, the member is seated again, or the mob
@@ -479,33 +504,24 @@ What to know:
   lift with work already queued may start that run before the write is
   tried; a lift, a start, a warm reload and a placed member do not pass
   this step; and the wake only tries the write, it does not guarantee it.
-- **Models that take a system instruction only ahead of the conversation**
-  apply the change once a compaction at a run's first request carries it,
-  or with a fresh conversation. The update's result says
-  `applies_after_compaction`, and `meta/instruction_status` reports such a
-  member's slot with `leading_prefix_only_lowering`. A model whose wire
-  carries no system row besides its prompt applies it only with a fresh
-  conversation. That compaction may never come by itself: a conversation is
-  compacted only when it reaches its compaction threshold (see `compaction`
-  in [SDK and gateway runtime options](/meta/reference/configuration#sdk-and-gateway-runtime-options)),
-  never after a time or a number of turns, and until then the agent goes on
-  following its earlier instructions. `meta/reset` is available for every
-  agent that is not archived: it
-  starts the agent on a fresh conversation, built from the current text,
-  and gives the earlier conversation up. A respawn (`meta/respawn`) and an
-  archive followed by an unarchive keep the conversation and do not bring
-  the change into effect. In the catalog of this release these models are
-  every Gemini model, the Anthropic models up to and including
-  `claude-opus-4-7`, `claude-sonnet-5` and `claude-haiku-4-5`, and the
-  OpenAI models `gpt-live-1` and `gpt-live-1-codex`; a model the catalog
-  does not know is treated the same way. Newer Anthropic models and the
-  other OpenAI models take the change at the agent's next run, except an
-  OpenAI model served through the ChatGPT backend (`chatgpt_backend`): its
-  wire is the one that carries no system row besides the prompt. A binding
-  the configuration does not resolve, or an OpenAI backend kind this
-  version does not know, is not taken to carry a system row after
-  conversation rows either. `meta/instruction_status` tells for a given
-  agent.
+- **Models that take system instructions only ahead of the conversation**
+  follow the change on the next fresh run. The session appends its own entry
+  after the conversation. For each request, Meerkat places that entry at the
+  end of the leading System rows, without moving any stored row. A model
+  that accepts System rows anywhere receives the entry in its original
+  position. Neither route needs compaction, reset or respawn. A changed
+  prefix can cause a cache miss; subsequent cache hits are not guaranteed.
+- **A route that accepts no additional System row**, such as the ChatGPT
+  backend, can apply the change only in a new conversation. The update says
+  `applies_at_next_session` with reason `lowering_unavailable`. The same
+  reason applies when the gateway cannot establish how the route takes
+  instructions. Reset starts a new conversation and gives the old one up;
+  respawn and archive followed by unarchive keep the conversation.
+- An already open voice channel keeps the instructions it opened with.
+  The next channel reads the current instructions when it opens.
+- An older gateway can answer `applies_after_compaction` and report
+  `leading_prefix_only_lowering` for a leading-prefix-only model. On this
+  gateway a change that was waiting applies at the next fresh run.
 - **A change made while the gateway was down** (the usual way to edit a
   configuration) is recorded after the gateway starts. For a configured
   agent: when the gateway registers it, at its start for the agents its
@@ -548,17 +564,15 @@ answer; a retry of the same request states none. The kinds:
   instructions). For an agent that has no conversation yet,
   nothing is recorded: its first run starts from the current text, unless
   that run was already being started when the update arrived.
-- `applies_after_compaction`: the change is recorded; the agent's model
-  takes a system instruction only ahead of the conversation, so the change
-  waits for a compaction at the start of a run, which a short conversation
-  may never reach. It is also the answer when how the agent's model takes
-  one could not be read: an update never answers `applies_at_next_run` for
-  an agent with a conversation without having read it.
+- `applies_after_compaction`: an older gateway's answer for a model that
+  accepts instructions only before the conversation. The value is retained
+  for compatibility, but this gateway answers `applies_at_next_run` there.
 - `applies_at_next_session`, with a `reason`: the change is not recorded,
   or cannot reach this conversation, and applies from the agent's next
   fresh conversation. The reasons are `prepared_authorization_required`,
   `slot_limit_exceeded`, `active_set_budget_exceeded`, `body_too_large`,
-  `lowering_unavailable` and `record_unavailable` (the mob's record could
+  `lowering_unavailable` (the route takes no additional System row, or its
+  lowering could not be established) and `record_unavailable` (the mob's record could
   not be read or written now; the change is recorded by the agent's next
   update of its instructions, or at its first delivery or change after
   the gateway's next start).
@@ -575,18 +589,12 @@ there itself, as a rule within moments, without a run and without waking
 the agent; while the agent is in a run, the write waits until that run has
 ended; what happens when that write fails is under "What to know"
 above. The slot then reads one of:
-`{"state": "pending", "reason": "awaiting_run_start"}`, a change that the
-agent's next run puts in effect, on a model that takes a system instruction
-after conversation rows;
-`{"state": "pending", "reason": "leading_prefix_only_lowering"}`, a change
-that is recorded and not yet in effect, on a model that takes a system
-instruction only ahead of the conversation; `{"state": "effective"}`, in
-effect. These are not all the values: Meerkat has more reasons
-(`session_unborn` for an agent that has no conversation yet (its first run
-starts from the current instructions),
-`lowering_unavailable` for a model whose wire carries no system row besides
-its prompt), a slot can read `blocked` with a reason of its own, and the
-list of reasons can grow, so keep a reason you do not know as it is.
+`{"state": "pending", "reason": "awaiting_run_start"}` means the next fresh
+run will apply the change. `{"state": "effective"}` means it is in effect.
+Other reasons include `session_unborn` (there is no conversation yet) and
+`lowering_unavailable` (no additional System row can be promised). An older
+gateway can return `leading_prefix_only_lowering`. A slot may also be
+`blocked`; preserve reasons you do not recognize.
 
 The update of the spec itself always stands.
 

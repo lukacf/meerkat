@@ -23,6 +23,52 @@ const MOB_COMMAND_CHANNEL_CAPACITY: usize = 4096;
 pub(super) const RECOVERED_PHASE_INTENT_FIRST_ATTEMPT_WAIT: std::time::Duration =
     std::time::Duration::from_secs(5);
 
+/// The pause after the first failed try of a host revoke that a restart
+/// found unfinished and took up again.
+#[cfg(feature = "runtime-adapter")]
+const RECOVERED_HOST_REVOCATION_FIRST_PAUSE: std::time::Duration =
+    std::time::Duration::from_millis(25);
+
+/// The longest pause between two tries of such a revoke, for every failure
+/// but the one below.
+#[cfg(feature = "runtime-adapter")]
+const RECOVERED_HOST_REVOCATION_PAUSE_CAP: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The longest pause between two tries of such a revoke while the host's
+/// address takes no connection. Each try holds the mob's actor for as long
+/// as its dial lasts: a refused dial returns at once, and a dial that hangs
+/// is cut by the send's wait (30 seconds, the default `ack_timeout_secs`,
+/// which the bridge's own comms runtime is always built with). At a minute
+/// a host whose dials hang holds the actor at most a third of the time, and
+/// a host that came back is revoked within a minute with nobody asking; a
+/// `revoke_host` call revokes it at once.
+#[cfg(feature = "runtime-adapter")]
+const RECOVERED_HOST_REVOCATION_UNREACHABLE_PAUSE_CAP: std::time::Duration =
+    std::time::Duration::from_mins(1);
+
+/// The pause after a failed try of a recovered host revoke. The first
+/// failure waits [`RECOVERED_HOST_REVOCATION_FIRST_PAUSE`], and each later
+/// one twice the pause before it, up to the cap of the failure it follows:
+/// a host whose address takes no connection is tried less and less often,
+/// down to once a minute, and any other failure is back at the two-second
+/// cap at once.
+#[cfg(feature = "runtime-adapter")]
+fn recovered_host_revocation_pause(
+    previous: Option<std::time::Duration>,
+    error: &MobError,
+) -> std::time::Duration {
+    let cap = if matches!(error, MobError::HostUnreachable { .. }) {
+        RECOVERED_HOST_REVOCATION_UNREACHABLE_PAUSE_CAP
+    } else {
+        RECOVERED_HOST_REVOCATION_PAUSE_CAP
+    };
+    previous
+        .map_or(RECOVERED_HOST_REVOCATION_FIRST_PAUSE, |previous| {
+            previous.saturating_mul(2)
+        })
+        .min(cap)
+}
+
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 type RuntimeStartFuture = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<MobHandle, MobError>> + Send + 'static>,
@@ -395,6 +441,12 @@ impl OrchestratorResumeNotification {
     pub(super) fn realizes_without_a_turn(&self) -> bool {
         self.placed_turn_context.is_none()
             && self.runtime_mode == crate::MobRuntimeMode::AutonomousHost
+    }
+
+    /// The orchestrator's session the notification is injected into or run
+    /// on.
+    pub(super) fn session_id(&self) -> &meerkat_core::SessionId {
+        &self.bridge_session_id
     }
 }
 
@@ -872,6 +924,130 @@ pub fn start_admitted_destroy_custody() -> (
         StartAdmittedDestroyCustody { _release: release },
         StartAdmittedDestroyCustodyWatch { released },
     )
+}
+
+/// How a create that destroys what it created ended without a mob
+/// ([`MobBuilder::create_or_destroy`]).
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct MobCreateFailure {
+    /// Why the create failed.
+    pub error: MobError,
+    /// `None`: the storage holds no mob of this create. Either the create
+    /// failed before it wrote the mob's creation, or it destroyed the mob it
+    /// had created. `Some`: the create wrote the mob's creation and could
+    /// not destroy the mob again, for the reason given. The storage then
+    /// still holds the mob, exactly as after a failed
+    /// [`MobBuilder::create`]: [`MobBuilder::resume`] starts it, and it
+    /// resumes at the next start of a host that restores its stores.
+    pub creation_kept: Option<MobError>,
+}
+
+/// What a teardown of a mob needs whose create failed after it wrote the
+/// mob's creation: the storage the mob is in and the services its resume is
+/// built with, as the create held them.
+#[cfg(feature = "runtime-adapter")]
+struct UnstartedCreation {
+    mob_id: MobId,
+    storage: MobStorage,
+    session_service: Arc<dyn MobSessionService>,
+    runtime_adapter: RuntimeAdapterOption,
+    allow_ephemeral_sessions: bool,
+    controlling_acceptor: Option<ControllingAcceptorConfig>,
+}
+
+/// Where a create leaves its [`UnstartedCreation`], in the step that writes
+/// the mob's creation.
+#[cfg(feature = "runtime-adapter")]
+type UnstartedCreationSlot = Arc<std::sync::Mutex<Option<UnstartedCreation>>>;
+
+#[cfg(feature = "runtime-adapter")]
+impl UnstartedCreation {
+    /// Destroy the mob: resume it only to tear it down, with its destroy
+    /// admitted before anything of it starts, run that destroy, and wait
+    /// for its actor to end. The host's activation hook is not asked: the
+    /// mob is not activated. `Ok` says the storage holds no mob any more
+    /// (an empty log and a finalized creation record, as after any
+    /// destroy).
+    async fn destroy(self) -> Result<(), MobError> {
+        let Self {
+            mob_id,
+            storage,
+            session_service,
+            runtime_adapter,
+            allow_ephemeral_sessions,
+            controlling_acceptor,
+        } = self;
+        let (custody, custody_watch) = start_admitted_destroy_custody();
+        let mut builder = MobBuilder::for_resume(storage)
+            .with_session_service(session_service)
+            .allow_ephemeral_sessions(allow_ephemeral_sessions)
+            .admit_destroy_before_start(
+                crate::control_policy::CommandAuthority::principal(
+                    crate::control_policy::MobControlPrincipal::Owner,
+                ),
+                custody_watch,
+            );
+        if let Some(adapter) = runtime_adapter {
+            builder = builder.with_runtime_adapter(adapter);
+        }
+        if let Some(acceptor) = controlling_acceptor {
+            builder = builder.with_controlling_acceptor(acceptor);
+        }
+        let handle = builder.resume().await?;
+        let destroyed = handle.destroy().await;
+        // Released on every path: what a destroy left undone is the
+        // resumed actor's own retry's from here.
+        drop(custody);
+        let mut actor_task = handle.actor_task_watch();
+        drop(handle);
+        match destroyed {
+            Ok(_) => {
+                // The actor answers first and drops its stores afterwards:
+                // the caller may remove the store's files once this returns.
+                let ended = actor_task.wait().await;
+                if ended != super::handle::MobActorTaskWait::Returned {
+                    tracing::warn!(
+                        mob_id = %mob_id,
+                        ?ended,
+                        "the actor of a destroyed mob, whose create failed, did not end in time"
+                    );
+                }
+                Ok(())
+            }
+            Err(super::handle::MobDestroyError::Mob(error)) => Err(error),
+            Err(other) => Err(MobError::Internal(format!(
+                "the destroy of mob '{mob_id}', whose create failed, did not complete: {other}"
+            ))),
+        }
+    }
+}
+
+/// The supervisor authority of a create, settled before the create writes
+/// anything ([`MobBuilder::prepare_supervisor_authority_for_create`]).
+#[cfg(feature = "runtime-adapter")]
+enum CreateSupervisorAuthority {
+    /// The store already holds the mob id's record (a store kept from an
+    /// earlier mob): it is recovered into the create's authority.
+    Stored(crate::store::SupervisorAuthorityRecord),
+    /// A record generated for this create, with the copy of the create's
+    /// authority that provisions it. Neither is written or adopted before
+    /// the mob's creation is.
+    Prepared {
+        record: crate::store::SupervisorAuthorityRecord,
+        provisioned: Box<crate::machines::mob_machine::MobMachineAuthority>,
+        persistence_authority: crate::store::SupervisorAuthorityPersistenceAuthority,
+    },
+}
+
+#[cfg(feature = "runtime-adapter")]
+impl CreateSupervisorAuthority {
+    /// The record the create's supervisor bridge runs under.
+    fn record(&self) -> &crate::store::SupervisorAuthorityRecord {
+        match self {
+            Self::Stored(record) | Self::Prepared { record, .. } => record,
+        }
+    }
 }
 
 /// Builder for creating or resuming a mob.
@@ -2838,6 +3014,24 @@ async fn resolve_seeded_member_runtime_restoration(
     agent_identity: &AgentIdentity,
     composition_binding: &super::composition::MobCompositionBinding,
 ) -> Result<(), MobError> {
+    // The body is built in a frame of its own: a caller holds this
+    // function's arguments and a pointer, not the body's whole future.
+    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+        resolve_seeded_member_runtime_restoration_body(
+            authority,
+            agent_identity,
+            composition_binding,
+        )
+    })
+    .await
+}
+
+/// [`resolve_seeded_member_runtime_restoration`]'s body, built in a frame of its own.
+async fn resolve_seeded_member_runtime_restoration_body(
+    authority: &mut crate::machines::mob_machine::MobMachineAuthority,
+    agent_identity: &AgentIdentity,
+    composition_binding: &super::composition::MobCompositionBinding,
+) -> Result<(), MobError> {
     let dsl_identity = mob_dsl::AgentIdentity::from_domain(agent_identity);
     let attempt = open_member_wake_attempt(authority.state(), &dsl_identity)?;
     let transition = apply_seeded_mob_signal_transition(
@@ -2899,6 +3093,21 @@ async fn resolve_restored_member_bound(
 /// fails and its rollback archives the session.
 #[cfg(feature = "runtime-adapter")]
 async fn resolve_member_seat_session_created(
+    commit: &mut MemberRestoreCommit<'_>,
+    entry: &RosterEntry,
+    session_id: &SessionId,
+) -> Result<(), MobError> {
+    // The body is built in a frame of its own: a caller holds this
+    // function's arguments and a pointer, not the body's whole future.
+    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+        resolve_member_seat_session_created_body(commit, entry, session_id)
+    })
+    .await
+}
+
+/// [`resolve_member_seat_session_created`]'s body, built in a frame of its own.
+#[cfg(feature = "runtime-adapter")]
+async fn resolve_member_seat_session_created_body(
     commit: &mut MemberRestoreCommit<'_>,
     entry: &RosterEntry,
     session_id: &SessionId,
@@ -2990,7 +3199,7 @@ async fn resolve_member_seat_session_created(
         })?;
     // The roster takes the born row as a replay does: the seat's build
     // inputs are dropped with it.
-    commit.roster.apply(&born);
+    commit.roster.apply(&born).await;
     for effect in transition.effects().iter().cloned() {
         if let Some(effect) = super::composition::MobSeamEffect::routed(effect) {
             super::composition::dispatch_routed_effect(commit.composition_binding, effect)
@@ -3273,13 +3482,19 @@ fn persisted_session_member_match_rank(
         .then_some(1)
 }
 
-fn authorize_seeded_session_provision_operation_owner(
+/// Recover `agent_identity`'s session binding on the seeded authority and
+/// answer what MobMachine says of the member's operation owner on that
+/// session: authorized, or ended (the member is marked as one whose
+/// operation owner ended and its host has not released it: the binding is
+/// recorded, the member is seated Dormant, and no operation owner is
+/// authorized for it). Read by the reader every session provision uses.
+fn seeded_session_provision_operation_owner(
     authority: &mut crate::machines::mob_machine::MobMachineAuthority,
     agent_identity: &crate::ids::AgentIdentity,
     agent_runtime_id: &crate::ids::AgentRuntimeId,
     bridge_session_id: &meerkat_core::types::SessionId,
     context: &'static str,
-) -> Result<meerkat_core::types::SessionId, MobError> {
+) -> Result<super::actor::operation_owner::SessionProvisionOperationOwner, MobError> {
     use crate::machines::mob_machine as mob_dsl;
 
     let dsl_identity = mob_dsl::AgentIdentity::from_domain(agent_identity);
@@ -3299,21 +3514,42 @@ fn authorize_seeded_session_provision_operation_owner(
         },
         context,
     )?;
-    let authorized = transition.effects().iter().any(|effect| {
-        matches!(
-            effect,
-            mob_dsl::MobMachineEffect::SessionProvisionOperationOwnerAuthorized {
-                agent_identity: effect_identity,
-                session_id,
-            } if effect_identity == &dsl_identity && session_id == &dsl_session_id
-        )
-    });
-    if !authorized {
-        return Err(MobError::Internal(format!(
+    super::actor::operation_owner::session_provision_operation_owner(
+        transition.effects(),
+        &dsl_identity,
+        &dsl_session_id,
+    )
+    .ok_or_else(|| {
+        MobError::Internal(format!(
             "MobMachine seeded authority ({context}) produced no session provision operation owner for '{agent_identity}'"
-        )));
+        ))
+    })
+}
+
+/// The seeded authorization for a site that builds the member under its
+/// session: a member whose operation owner ended is not built, and the
+/// site is answered the typed refusal.
+fn authorize_seeded_session_provision_operation_owner(
+    authority: &mut crate::machines::mob_machine::MobMachineAuthority,
+    agent_identity: &crate::ids::AgentIdentity,
+    agent_runtime_id: &crate::ids::AgentRuntimeId,
+    bridge_session_id: &meerkat_core::types::SessionId,
+    context: &'static str,
+) -> Result<meerkat_core::types::SessionId, MobError> {
+    match seeded_session_provision_operation_owner(
+        authority,
+        agent_identity,
+        agent_runtime_id,
+        bridge_session_id,
+        context,
+    )? {
+        super::actor::operation_owner::SessionProvisionOperationOwner::Authorized => {
+            Ok(bridge_session_id.clone())
+        }
+        super::actor::operation_owner::SessionProvisionOperationOwner::Ended => {
+            Err(MobError::MemberOperationOwnerEnded)
+        }
     }
-    Ok(bridge_session_id.clone())
 }
 
 #[cfg(feature = "runtime-adapter")]
@@ -3325,13 +3561,31 @@ async fn bind_seeded_session_operation_owner_context(
     bridge_session_id: &meerkat_core::types::SessionId,
     context: &'static str,
 ) -> Result<(), MobError> {
-    let generated_owner_session_id = authorize_seeded_session_provision_operation_owner(
+    // A member whose operation owner ended is held: MobMachine has recorded
+    // its binding and seated it Dormant, and no operation owner is bound for
+    // it under its session, live or not. The load goes on; the member stays
+    // seated, bound and held until its host releases it.
+    let generated_owner_session_id = match seeded_session_provision_operation_owner(
         authority,
         &entry.agent_identity,
         &entry.agent_runtime_id,
         bridge_session_id,
         context,
-    )?;
+    )? {
+        super::actor::operation_owner::SessionProvisionOperationOwner::Authorized => {
+            bridge_session_id.clone()
+        }
+        super::actor::operation_owner::SessionProvisionOperationOwner::Ended => {
+            tracing::info!(
+                agent_identity = %entry.agent_identity,
+                %bridge_session_id,
+                context,
+                "the load binds no operation owner for a member whose operation owner ended; \
+                 the member is held until its host releases it"
+            );
+            return Ok(());
+        }
+    };
     if &generated_owner_session_id != bridge_session_id {
         return Err(MobError::Internal(format!(
             "MobMachine seeded authority ({context}) authorized operation owner '{generated_owner_session_id}' for '{}' but restore bridge session is '{bridge_session_id}'",
@@ -3609,11 +3863,46 @@ fn recover_owner_bridge_session_authority(
     )
 }
 
+/// The owner bridge-session authority of a mob's history: every
+/// `MobOwnerBridgeSessionBound` event and every record of the host's keep
+/// (`records`, the mob's, in cursor order), each at its place in the
+/// journal's order. A record of a member's operation owner is not replayed
+/// here: its replay is guarded by the seat rows around it, which only the
+/// whole fold replays.
 fn recover_owner_bridge_session_authority_from_history(
     authority: &mut crate::machines::mob_machine::MobMachineAuthority,
     events: &[crate::event::MobEvent],
+    records: &[crate::event::MobJournalRecord],
 ) -> Result<(), MobError> {
+    // The keep's kind alone. This pass replays no seat row, and a record of
+    // a member's operation owner is read against the seat rows around it: a
+    // recorded release, then a seat row that wrote a new seat record, then
+    // a mark would meet the mark here without the seat row between them, so
+    // the release would still hold and the mark would not be taken (and a
+    // record whose word this build does not know would refuse a journal the
+    // whole fold loads). The whole fold replays those records, each with
+    // every seat row at its place.
+    let mut records = records
+        .iter()
+        .filter(|record| {
+            matches!(
+                record.kind,
+                crate::event::MobJournalRecordKind::MobOwnerArchiveCleanupCleared
+            )
+        })
+        .peekable();
+    // This pass replays no record of a member's operation owner, so the
+    // members held by an unknown word are nobody here.
+    let mut held_by_unknown_word = BTreeSet::new();
     for event in events {
+        while let Some(record) = records.next_if(|record| record.cursor < event.cursor) {
+            recover_journal_record(
+                authority,
+                record,
+                &mut held_by_unknown_word,
+                "recover_owner_archive_cleanup_cleared_history",
+            )?;
+        }
         if let MobEventKind::MobOwnerBridgeSessionBound {
             bridge_session_id,
             destroy_on_owner_archive,
@@ -3629,20 +3918,186 @@ fn recover_owner_bridge_session_authority_from_history(
             )?;
         }
     }
+    for record in records {
+        recover_journal_record(
+            authority,
+            record,
+            &mut held_by_unknown_word,
+            "recover_owner_archive_cleanup_cleared_history",
+        )?;
+    }
     Ok(())
+}
+
+/// Replay of one host record of the journal ([`crate::event::MobJournalRecord`]).
+/// The caller applies it at its place among the mob's events: a record's
+/// replay is guarded by the machine state the events before it left.
+///
+/// `held_by_unknown_word` is the fold's own note of the members a record
+/// whose word this build does not know was read about, while MobMachine
+/// holds them marked. That a mark is of this kind is no machine state and is
+/// stored nowhere: it lives in the fold of one load, which starts it empty
+/// and reads its epoch's records from the first.
+fn recover_journal_record(
+    authority: &mut crate::machines::mob_machine::MobMachineAuthority,
+    record: &crate::event::MobJournalRecord,
+    held_by_unknown_word: &mut BTreeSet<AgentIdentity>,
+    context: &'static str,
+) -> Result<(), MobError> {
+    match &record.kind {
+        crate::event::MobJournalRecordKind::MobOwnerArchiveCleanupCleared => {
+            recover_owner_archive_cleanup_cleared(authority, context)
+        }
+        crate::event::MobJournalRecordKind::MemberOperationOwnerRecorded(recorded) => {
+            let member =
+                crate::machines::mob_machine::AgentIdentity::from_domain(&recorded.agent_identity);
+            let marked = |authority: &crate::machines::mob_machine::MobMachineAuthority| {
+                authority
+                    .state()
+                    .member_operation_owner_ended
+                    .contains(&member)
+            };
+            // A hold of the unknown kind stands while MobMachine holds the
+            // member marked, and no longer: a release, the end of the
+            // identity's life and the mob's clear take the mark, and the
+            // kind goes with it, so a later mark of the same name starts
+            // without it.
+            if !marked(&*authority) {
+                held_by_unknown_word.remove(&recorded.agent_identity);
+            }
+            // A not-applied end answers an end this build recorded. It does
+            // not lift a hold that came from a word this build does not
+            // know, because this build cannot say that word was an end:
+            // only a release lifts that hold.
+            if recorded.unknown_word().is_none()
+                && matches!(
+                    recorded.record,
+                    crate::event::MemberOperationOwnerRecord::OwnerEndNotApplied
+                )
+                && held_by_unknown_word.contains(&recorded.agent_identity)
+            {
+                return Ok(());
+            }
+            recover_member_operation_owner_record(
+                authority,
+                recorded,
+                "recover_member_operation_owner_record",
+            )?;
+            // A record whose word this build does not know (a later
+            // release's) replayed as a mark of the member it is about. The
+            // load holds that member or does not load: the mark's replay
+            // does not mark a member that holds a recorded release, and a
+            // word that could not hold its member is a row this build cannot
+            // read, so the journal is refused as one, as a payload that does
+            // not parse is.
+            if let Some(word) = recorded.unknown_word() {
+                if !marked(&*authority) {
+                    return Err(MobError::from(crate::store::MobStoreError::Serialization(
+                        format!(
+                            "the journal's record at cursor {} about the operation owner of \
+                             member '{}' holds the word `{word}`, which this build does not \
+                             know, and the member holds a recorded release, so the member \
+                             cannot be held",
+                            record.cursor, recorded.agent_identity
+                        ),
+                    )));
+                }
+                held_by_unknown_word.insert(recorded.agent_identity.clone());
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Replay of the host's keep of a mob past the archive of its owner session
+/// (`MobJournalRecordKind::MobOwnerArchiveCleanupCleared`).
+fn recover_owner_archive_cleanup_cleared(
+    authority: &mut crate::machines::mob_machine::MobMachineAuthority,
+    context: &'static str,
+) -> Result<(), MobError> {
+    apply_seeded_mob_signal(
+        authority,
+        crate::machines::mob_machine::MobMachineSignal::RecoverOwnerArchiveCleanupCleared,
+        context,
+    )
+}
+
+/// Replay of a record of a member's operation owner
+/// (`MobJournalRecordKind::MemberOperationOwnerRecorded`), in journal order
+/// with the mob's events: the
+/// member and the recorded word. The session a row stores is the session the
+/// member sat on when the fact was recorded. It is information, not a key:
+/// MobMachine holds both facts by identity, the mark until the member's host
+/// releases it or the identity's life ends, the release for as long as the
+/// member's seat record lives; and the rows that end them (the end of the
+/// identity, a seat that writes a new seat record) replay in the same
+/// journal order.
+///
+/// Journal order is enough; no pass ahead of the replay is needed. Every
+/// path that binds an existing member under its own session asks MobMachine
+/// for the binding's operation owner (the signal
+/// `RecoverMemberSessionBinding`) after the whole journal is folded: the
+/// seeded bind of a start (`bind_seeded_session_operation_owner_context`,
+/// called from the restore of the recovered roster once the replay is
+/// done), and, on the running actor, the startup restore, the revival of a
+/// member (its wake, its boot wake, a missing runtime) and the explicit
+/// resume, each of which reads the actor's machine state, which starts from
+/// the folded one. The binding recoveries the replay itself applies bind
+/// nothing: their effects are not realized.
+fn recover_member_operation_owner_record(
+    authority: &mut crate::machines::mob_machine::MobMachineAuthority,
+    recorded: &crate::event::MemberOperationOwnerJournalRecord,
+    context: &'static str,
+) -> Result<(), MobError> {
+    use crate::event::MemberOperationOwnerRecord as Record;
+    use crate::machines::mob_machine as mob_dsl;
+    let agent_identity = mob_dsl::AgentIdentity::from_domain(&recorded.agent_identity);
+    let signal = match recorded.record {
+        Record::OwnerEnded => {
+            mob_dsl::MobMachineSignal::RecoverMemberOperationOwnerEnded { agent_identity }
+        }
+        Record::Released => {
+            mob_dsl::MobMachineSignal::RecoverMemberReleasedFromOperationOwner { agent_identity }
+        }
+        Record::OwnerEndNotApplied => {
+            mob_dsl::MobMachineSignal::RecoverMemberOperationOwnerEndNotApplied { agent_identity }
+        }
+    };
+    apply_seeded_mob_signal(authority, signal, context)
+}
+
+/// Whether a seat row wrote a new seat record: every seat row but a
+/// rotation's successor, which carries the seat record of the incarnation it
+/// follows. The live seat arms of MobMachine keep a mark and end the release
+/// of the seat before, in their own step, for a member MobMachine holds an
+/// identity entry for; the replay sends `RecoverMemberSeatBegan` for the row,
+/// and its arm reads the same record of entries, so the replay does not
+/// depend on what the row stores about its entry. For a member no entry
+/// holds the signal changes nothing: its seat is the first of a life, whose
+/// predecessor's end removed the facts, or a respawn's successor, which
+/// keeps its seat record (an entry's member is never respawned).
+fn seat_row_wrote_a_new_seat_record(member_spawned: &crate::event::MemberSpawnedEvent) -> bool {
+    !matches!(
+        member_spawned.seat_rotation(),
+        Some(crate::runtime::SeatRotation::Successor { .. })
+    )
 }
 
 /// The owner bridge-session binding cold resume recovers from `events`, one
 /// mob's whole history, validated exactly as resume validates it: definition
 /// epochs, then every `MobOwnerBridgeSessionBound` in order, applied to fresh
 /// machine authority, so a binding survives `MobReset` and a conflicting
-/// duplicate is refused. Reads only; nothing is built or written.
-pub(crate) fn owner_bridge_binding_from_history(
+/// duplicate is refused; with it, whether the history clears the
+/// owner-archive cleanup the binding owes, which is a host record of the
+/// journal (`records`, the mob's, in cursor order). Reads only; nothing is
+/// built or written.
+pub(crate) fn owner_bridge_lifecycle_from_history(
     events: &[crate::event::MobEvent],
-) -> Result<Option<super::handle::OwnerBridgeSessionLifecycleAuthority>, MobError> {
+    records: &[crate::event::MobJournalRecord],
+) -> Result<Option<super::handle::OwnerBridgeSessionLifecycle>, MobError> {
     let mut authority = seed_mob_authority();
     recover_definition_epoch_from_history(&mut authority, events)?;
-    recover_owner_bridge_session_authority_from_history(&mut authority, events)?;
+    recover_owner_bridge_session_authority_from_history(&mut authority, events, records)?;
     let state = authority.state();
     let Some(bridge_session_id) = state.owner_bridge_session_id.as_ref() else {
         return Ok(None);
@@ -3653,10 +4108,13 @@ pub(crate) fn owner_bridge_binding_from_history(
             bridge_session_id.0
         ))
     })?;
-    Ok(Some(super::handle::OwnerBridgeSessionLifecycleAuthority {
-        bridge_session_id,
-        destroy_on_owner_archive: state.owner_bridge_destroy_on_archive,
-        implicit_delegation_mob: state.implicit_delegation_mob,
+    Ok(Some(super::handle::OwnerBridgeSessionLifecycle {
+        authority: super::handle::OwnerBridgeSessionLifecycleAuthority {
+            bridge_session_id,
+            destroy_on_owner_archive: state.owner_bridge_destroy_on_archive,
+            implicit_delegation_mob: state.implicit_delegation_mob,
+        },
+        owner_archive_cleanup_cleared: state.owner_archive_cleanup_cleared,
     }))
 }
 
@@ -3940,6 +4398,10 @@ fn repaired_placed_spawn_event(
     .with_seat_session(Some(committed.member_session_id.clone()));
     spawned.runtime_mode = domain_runtime_mode_from_portable(record.spec.profile.runtime_mode);
     spawned.labels = record.spec.overlay.labels.clone().unwrap_or_default();
+    // No council source restriction can sit in this profile: it is read back
+    // from the carrier's portable profile, whose deny list was handed out of
+    // the definition when it was compiled (the plain `council` deny in the
+    // restriction's place), so no `member_record_of` is needed here.
     spawned.effective_profile_override = record.rehydrated_effective_profile_override()?;
     spawned.effective_model_override = record.rehydrated_effective_model_override();
     spawned.continuity_intent =
@@ -4276,6 +4738,23 @@ async fn prepare_placed_spawn_recovery(
     classify_placed_spawn_recovery(mob_id, &mob_events[epoch_start..], &carriers)
 }
 
+/// How many seat rows a start of the mob would first write into its journal
+/// from the placed-spawn carriers (a committed placed member whose seat row
+/// a crash lost): the start's own classification
+/// ([`prepare_placed_spawn_recovery`]), read and not applied. An error is
+/// the one a start would stop on. A cold read of the stored roster asks
+/// this, so that it never answers the journal's shorter roster as the
+/// mob's.
+#[cfg(feature = "runtime-adapter")]
+pub(crate) async fn placed_seat_rows_a_start_would_repair(
+    runtime_metadata: &Arc<dyn crate::store::MobRuntimeMetadataStore>,
+    mob_id: &MobId,
+    mob_events: &[crate::event::MobEvent],
+) -> Result<usize, MobError> {
+    let (_, repairs) = prepare_placed_spawn_recovery(runtime_metadata, mob_id, mob_events).await?;
+    Ok(repairs.len())
+}
+
 #[cfg(feature = "runtime-adapter")]
 fn validate_repaired_placed_spawn_machine_authority(
     authority: &crate::machines::mob_machine::MobMachineAuthority,
@@ -4594,9 +5073,36 @@ fn seed_mob_authority_sync_from_events(
 /// another member holds its transport key. Such a member is recorded a
 /// restore failure in `authority`; a later row of the journal may still
 /// retire or replace it.
+///
+/// This form replays events only: a caller that holds the journal's host
+/// records uses [`seed_mob_authority_sync_from_journal_reporting`].
 fn seed_mob_authority_sync_from_events_reporting(
     authority: &mut crate::machines::mob_machine::MobMachineAuthority,
     events: &[crate::event::MobEvent],
+    definition: &MobDefinition,
+    defer_completed_phase: bool,
+    committed_placed_recovery_keys: &BTreeSet<PlacedMemberRecoveryKey>,
+    endpoint_key_held: &mut Vec<ReplayedEndpointKeyHeld>,
+) -> Result<(), MobError> {
+    seed_mob_authority_sync_from_journal_reporting(
+        authority,
+        events,
+        &[],
+        definition,
+        defer_completed_phase,
+        committed_placed_recovery_keys,
+        endpoint_key_held,
+    )
+}
+
+/// The main replay over a mob's journal: its events, and its host records
+/// (`records`, the mob's, in cursor order), each replayed at its place in
+/// the journal's order. A record's replay is guarded by the machine state
+/// the events before it left, so it is not applied before or after them.
+fn seed_mob_authority_sync_from_journal_reporting(
+    authority: &mut crate::machines::mob_machine::MobMachineAuthority,
+    events: &[crate::event::MobEvent],
+    records: &[crate::event::MobJournalRecord],
     definition: &MobDefinition,
     defer_completed_phase: bool,
     committed_placed_recovery_keys: &BTreeSet<PlacedMemberRecoveryKey>,
@@ -4608,8 +5114,20 @@ fn seed_mob_authority_sync_from_events_reporting(
     let unlisted_starts = unlisted_retirement_starts(events);
     let host_adopted_starts = host_adopted_retirement_starts(events);
     let hosted_incarnations = hosted_incarnations(events);
+    let mut records = records.iter().peekable();
+    // The members held by a word this build does not know, as this fold
+    // read them (see `recover_journal_record`).
+    let mut held_by_unknown_word = BTreeSet::new();
 
     for event in events {
+        while let Some(record) = records.next_if(|record| record.cursor < event.cursor) {
+            recover_journal_record(
+                authority,
+                record,
+                &mut held_by_unknown_word,
+                "recover_owner_archive_cleanup_cleared",
+            )?;
+        }
         match &event.kind {
             MobEventKind::MobCreated { .. } => {}
             MobEventKind::MobDefinitionUpdated { epoch, .. } => {
@@ -4753,6 +5271,22 @@ fn seed_mob_authority_sync_from_events_reporting(
                         },
                         "recover_placed_member_spawned_kickoff_clear",
                     )?;
+                    // The live seat this row records ended the release of
+                    // the seat before it, as every seat of an identity
+                    // entry's member does: the replay does so here, at the
+                    // row's place in the journal, although the carrier seats
+                    // the member after the fold.
+                    if seat_row_wrote_a_new_seat_record(member_spawned) {
+                        apply_seeded_mob_signal(
+                            authority,
+                            mob_dsl::MobMachineSignal::RecoverMemberSeatBegan {
+                                agent_identity: mob_dsl::AgentIdentity::from_domain(
+                                    &member_spawned.agent_identity,
+                                ),
+                            },
+                            "recover_placed_member_seat_began",
+                        )?;
+                    }
                     continue;
                 }
                 apply_seeded_mob_signal(
@@ -4852,6 +5386,17 @@ fn seed_mob_authority_sync_from_events_reporting(
                             origin: origin.to_machine(),
                         },
                         "recover_member_identity_entry",
+                    )?;
+                }
+                if seat_row_wrote_a_new_seat_record(member_spawned) {
+                    apply_seeded_mob_signal(
+                        authority,
+                        mob_dsl::MobMachineSignal::RecoverMemberSeatBegan {
+                            agent_identity: mob_dsl::AgentIdentity::from_domain(
+                                &member_spawned.agent_identity,
+                            ),
+                        },
+                        "recover_member_seat_began",
                     )?;
                 }
                 // A row whose origin token this build does not know (a later
@@ -5301,6 +5846,15 @@ fn seed_mob_authority_sync_from_events_reporting(
             _ => {}
         }
     }
+    // The host records after the mob's last event.
+    for record in records {
+        recover_journal_record(
+            authority,
+            record,
+            &mut held_by_unknown_word,
+            "recover_owner_archive_cleanup_cleared",
+        )?;
+    }
     seed_mob_definition_spawn_policy(authority, definition, "recover_definition_spawn_policy")?;
     Ok(())
 }
@@ -5335,6 +5889,10 @@ fn recover_definition_epoch_from_history(
     Ok(())
 }
 
+/// The machine authority a definition epoch advance is applied to: the
+/// current epoch's events replayed. The journal's host records are not
+/// replayed here: the advance reads the definition epoch, which no record
+/// changes.
 pub(crate) fn recover_definition_epoch_authority(
     events: &[crate::event::MobEvent],
     definition: &MobDefinition,
@@ -5934,19 +6492,11 @@ fn recover_pending_member_retirements(
     let ledger = respawn_topology_ledger(events)?;
     let mut ended = Vec::new();
 
-    let completed = events
-        .iter()
-        .filter_map(|event| match &event.kind {
-            MobEventKind::MemberRetired {
-                agent_identity,
-                generation,
-                ..
-            } => Some((agent_identity.as_str().to_string(), generation.get())),
-            _ => None,
-        })
-        .collect::<BTreeSet<_>>();
-    let mut recovered_starts = BTreeSet::new();
-    for event in events {
+    // The pairing of started and ended retirements is the roster module's:
+    // a cold read of the stored roster marks the same retirements.
+    let completed = crate::roster::completed_retirements(events);
+    let pending_starts = crate::roster::pending_retirement_starts(events);
+    for (at, event) in events.iter().enumerate() {
         match &event.kind {
             MobEventKind::MemberRetirementStarted {
                 agent_identity,
@@ -5958,8 +6508,7 @@ fn recover_pending_member_retirements(
                 preserve_machine_topology,
                 ..
             } => {
-                let key = (agent_identity.as_str().to_string(), generation.get());
-                if completed.contains(&key) || !recovered_starts.insert(key) {
+                if !pending_starts.contains(&at) {
                     continue;
                 }
                 apply_seeded_mob_signal(
@@ -8454,6 +9003,13 @@ struct RuntimeWiring {
     /// by the handles ([`MobHandle::boot_set_basis`]) and the actor (the
     /// clean-stop lift plans again).
     boot_set_basis: super::boot_plan::MobBootSetBasisCell,
+    /// The actor's shared work guard (see `work_guard`), made before the
+    /// provisioner and the signal receiver so both count into the one the
+    /// actor reads.
+    work_guards: super::work_guard::WorkGuardCounter,
+    /// The actor's marks for the idle scan, shared by the handles and the
+    /// actor (see `idle_marks`).
+    idle_marks: Arc<super::idle_marks::IdleScanMarks>,
 }
 
 /// Owns the supervisor bridge until actor publication succeeds. Builder
@@ -8688,7 +9244,9 @@ impl MobBuilder {
     }
 
     /// Bind create-time owner bridge-session lifecycle through generated
-    /// `MobMachine` authority.
+    /// `MobMachine` authority. The create writes the binding with the mob's
+    /// creation, in one step of the storage: it leaves the creation with
+    /// its owner binding, or neither.
     #[doc(hidden)]
     pub fn with_owner_bridge_session_create_authority(
         mut self,
@@ -9019,6 +9577,124 @@ impl MobBuilder {
         self
     }
 
+    /// The host's supply of the work order answers that each member's bound
+    /// WorkGraph service asks ([`meerkat::WorkOrderHostFacts`]).
+    ///
+    /// The mob runtime binds every member's WorkGraph service to that member
+    /// and installs answers about the parties of an order on it. Without
+    /// this option they are the mob's own
+    /// ([`crate::MobWorkOrderHostFacts`]): its members' seats, no
+    /// declaration (a member it places is "not declared", which admits an
+    /// offer made inside the graph) and no exchange. With it, `supply` is
+    /// called once, as soon as a handle of the mob exists and before any
+    /// member is built, with the mob's own answers, and what it returns is
+    /// installed instead on every member service this mob binds.
+    ///
+    /// A host wraps the mob's answers or replaces them. A wrap may hand a
+    /// member's seat, a seat's end and the member hold
+    /// ([`crate::MobWorkOrderHostFacts::commit_while_member_answers`]) to
+    /// the mob's answers, and adds what only the host knows. A host that
+    /// holds exchange declarations answers the apply
+    /// (`WorkOrderHostFacts::offer_apply`) from its OWN record of the
+    /// operator's applies and never delegates that answer to the mob's:
+    /// the mob holds no declaration, so its answer for a member it places
+    /// is "not declared", which is not true of a member the host's
+    /// declaration names. The answers `supply` returns are the host's own:
+    /// the mob checks nothing of them.
+    pub fn with_work_order_host_facts(
+        mut self,
+        supply: impl Fn(crate::MobWorkOrderHostFacts) -> Arc<dyn meerkat::WorkOrderHostFacts>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.member_residency.work_order_host_facts = Some(Arc::new(supply));
+        self
+    }
+
+    /// Offer the work order tools on every member tool surface this mob
+    /// builds (`workgraph_order_offer`, `accept`, `decline`, `withdraw`,
+    /// `close`, `sever`, `get`, `list` and `pending`).
+    ///
+    /// Off by default: a mob built without this call offers no order tool on
+    /// any member surface, whatever else the host set. It is the host's own
+    /// choice and nothing implies it: supplying the answers
+    /// ([`MobBuilder::with_work_order_host_facts`]) does not turn the tools
+    /// on, and turning the tools on supplies no answers. A member's call
+    /// through these tools reaches the service the mob bound to that member,
+    /// so it is admitted on the same answers as any other input of the
+    /// member.
+    ///
+    /// The choice is this builder's, and it is kept nowhere else: a host
+    /// that resumes the mob makes it again on the resuming builder, and a
+    /// member a resume without it builds is offered none.
+    pub fn with_member_work_order_tools(mut self) -> Self {
+        self.member_residency.member_work_order_tools = true;
+        self
+    }
+
+    /// Offer the responsibility register's tools (`workgraph_register_*`)
+    /// on every member tool surface this mob builds, over `store`: the
+    /// register store of the WorkGraph this mob's members use
+    /// ([`MobBuilder::with_workgraph_service`]). The register is unstable,
+    /// as it is in `meerkat-workgraph`.
+    ///
+    /// `store` must be the register store of that very WorkGraph: the one
+    /// made beside its in-memory store, or its SQLite store itself. The mob
+    /// cannot check it. A store beside another graph reads the work an
+    /// open or a delegation stands on from that other graph, inside the
+    /// commit: inputs about this mob's items are then refused
+    /// (`work_not_held`), or admitted on an item of the other graph that
+    /// happens to carry the same id.
+    ///
+    /// Off by default: a mob built without this call builds no register
+    /// service and offers no register tool on any member surface, whatever
+    /// else the host set. It is the host's own choice and nothing implies
+    /// it: supplying the answers
+    /// ([`MobBuilder::with_work_register_host_facts`]), bringing the
+    /// mob's table of declared rows to a record's image
+    /// ([`MobHandle::work_declared_rows_writer`]) and
+    /// offering the work order tools do not turn these tools on.
+    ///
+    /// Each member's register tools act through that member's own register
+    /// service: bound to the member in its seat, and admitted and held on
+    /// this mob's answers ([`crate::MobWorkRegisterHostFacts`]) or the ones
+    /// the host supplied. A mob with no WorkGraph service builds no member
+    /// tool surface, so it offers none of these either.
+    ///
+    /// The choice is this builder's, and it is kept nowhere else: a host
+    /// that resumes the mob makes it again on the resuming builder.
+    pub fn with_member_work_register_tools(
+        mut self,
+        store: Arc<dyn meerkat::WorkRegisterStore>,
+    ) -> Self {
+        self.member_residency.member_work_register_tools = Some(store);
+        self
+    }
+
+    /// Supply the register answers every member's register service asks
+    /// ([`meerkat::WorkRegisterHostFacts`]).
+    ///
+    /// Without this the mob installs its own answers
+    /// ([`crate::MobWorkRegisterHostFacts`]). With it, `supply` is called
+    /// once with the mob's own answers, where the register tools are
+    /// offered on member surfaces
+    /// ([`MobBuilder::with_member_work_register_tools`]) and before any
+    /// member is built, and what it returns is installed instead. A host
+    /// wraps the mob's answers or replaces them; the answers `supply`
+    /// returns are the host's own, and the mob checks nothing of them.
+    /// Supplying answers offers no tool.
+    pub fn with_work_register_host_facts(
+        mut self,
+        supply: impl Fn(crate::MobWorkRegisterHostFacts) -> Arc<dyn meerkat::WorkRegisterHostFacts>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.member_residency.work_register_host_facts = Some(Arc::new(supply));
+        self
+    }
+
     /// Bound on one member wake: the cold restore of a dormant member through
     /// its readiness and topology. Past it MobMachine resolves the attempt
     /// retryable (the member is Dormant again and the next delivery wakes it
@@ -9259,11 +9935,83 @@ impl MobBuilder {
     }
 
     /// Create the mob: emit MobCreated event, start the actor, return handle.
+    ///
+    /// What a failed create leaves in the storage depends on how far it
+    /// came. Everything that can refuse the create without the mob's store
+    /// is asked first: the definition, the host's services, and the
+    /// supervisor's participant name, which a live mob under the same id
+    /// holds. A create refused there has written nothing. Once the mob's
+    /// creation is written (its first event, its creation record and, for a
+    /// mob bound to an owner session, that binding, all in one step), the
+    /// mob exists in the storage. A create that fails after that
+    /// step (the host's activation hook refuses, a store write fails) is
+    /// answered its error and leaves the mob created and not started: a
+    /// retry of `create` over the same storage is refused because the
+    /// storage holds a mob, [`Self::resume`] starts that mob, and a host
+    /// that restores its stores at start resumes it. A caller that wants a
+    /// failed create to leave no mob behind uses
+    /// [`Self::create_or_destroy`].
     #[cfg(feature = "runtime-adapter")]
     pub async fn create(self) -> Result<MobHandle, MobError> {
         #[cfg(test)]
         self.bind_member_comms_identity_root_for_test();
-        Self::create_boxed(self).await
+        Self::create_boxed(self, UnstartedCreationSlot::default()).await
+    }
+
+    /// [`Self::create`], except that a create which fails after it wrote
+    /// the mob's creation destroys that mob again before it answers: the
+    /// mob is resumed only to be torn down, with its destroy admitted before
+    /// anything of it starts, through the same destroy a running mob takes.
+    /// The host's activation hook is not asked for that teardown. Afterwards
+    /// the storage holds no mob, a later create over it succeeds, and
+    /// nothing resumes from it.
+    ///
+    /// The failure says which of the two it left
+    /// ([`MobCreateFailure::creation_kept`]). When the destroy itself could
+    /// not complete, the mob is still in the storage, as after a failed
+    /// [`Self::create`], and the caller decides what to do with that
+    /// storage.
+    ///
+    /// A process that ends between the write of the creation and the answer
+    /// destroys nothing: the mob is in the storage, as it is for
+    /// [`Self::create`].
+    #[cfg(feature = "runtime-adapter")]
+    pub async fn create_or_destroy(self) -> Result<MobHandle, MobCreateFailure> {
+        #[cfg(test)]
+        self.bind_member_comms_identity_root_for_test();
+        let unstarted = UnstartedCreationSlot::default();
+        let error = match Self::create_boxed(self, Arc::clone(&unstarted)).await {
+            Ok(handle) => return Ok(handle),
+            Err(error) => error,
+        };
+        let unstarted = unstarted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let creation_kept = match unstarted {
+            // The create failed before it wrote the mob's creation.
+            None => None,
+            Some(unstarted) => {
+                let mob_id = unstarted.mob_id.clone();
+                let kept = meerkat_runtime::stack_relief::box_in_own_frame(|| unstarted.destroy())
+                    .await
+                    .err();
+                if let Some(kept) = &kept {
+                    tracing::error!(
+                        mob_id = %mob_id,
+                        create_error = %error,
+                        error = %kept,
+                        "a failed mob create could not destroy the mob it had created; the \
+                         storage still holds the mob"
+                    );
+                }
+                kept
+            }
+        };
+        Err(MobCreateFailure {
+            error,
+            creation_kept,
+        })
     }
 
     /// Test seam: hand the members' session-scoped comms identity root to
@@ -9288,9 +10036,13 @@ impl MobBuilder {
     // dispatch. The generated machine authority and runtime bootstrap make the
     // un-erased debug future large enough to exhaust a production-size worker
     // stack before its first suspension point.
+    //
+    // `unstarted` is filled in the step that writes the mob's creation: a
+    // create that fails after it leaves there what a teardown of the mob it
+    // created needs ([`Self::create_or_destroy`]).
     #[cfg(feature = "runtime-adapter")]
     #[inline(never)]
-    fn create_boxed(builder: Self) -> RuntimeStartFuture {
+    fn create_boxed(builder: Self, unstarted: UnstartedCreationSlot) -> RuntimeStartFuture {
         Box::pin(async move {
             let MobBuilder {
                 mode,
@@ -9436,36 +10188,74 @@ impl MobBuilder {
                 "create_seal_generation_highwater",
             )?;
 
-            // The creator's claim verifier before anything else durable: a
-            // store that already holds one for the id (an earlier mob's,
-            // whose store was kept) refuses the create before it writes an
-            // event. A create that fails after writing it deletes it again
-            // (below), so a retry of the id on this store records its own.
-            let mut claim_verifier_cleanup = None;
-            if let Some(verifier) = callback_claim_verifier.as_ref() {
-                if !storage
-                    .runtime_metadata
-                    .put_callback_claim_verifier_if_absent(&definition.id, verifier)
-                    .await?
-                {
-                    return Err(MobError::Internal(format!(
-                        "the store of mob '{}' already holds a callback claim verifier, from an \
-                         earlier mob under this id",
-                        definition.id
-                    )));
-                }
-                claim_verifier_cleanup =
-                    Some((storage.runtime_metadata.clone(), definition.id.clone()));
-            }
+            // What can refuse the create without the mob's store is asked
+            // before the create writes anything. The supervisor's
+            // participant name is the last of it: a live mob under the same
+            // id holds that name, and the create is then refused with
+            // nothing written. The bridge that claims the name runs under
+            // the supervisor authority the mob will have: the record a kept
+            // store already holds, or one generated here and written only
+            // once the mob's creation is.
+            let supervisor = Self::prepare_supervisor_authority_for_create(
+                &storage.runtime_metadata,
+                &definition.id,
+                &mut dsl_authority,
+            )
+            .await?;
+            let supervisor_bridge = Arc::new(
+                MobSupervisorBridge::new_with_controlling_acceptor(
+                    &definition.id,
+                    supervisor.record().clone(),
+                    definition
+                        .backend
+                        .external
+                        .as_ref()
+                        .and_then(|external| external.supervisor_bridge.clone()),
+                    controlling_acceptor.clone(),
+                )
+                .await?,
+            );
+            // From here every failure gives the name up again before the
+            // create answers it.
+            #[cfg(not(target_arch = "wasm32"))]
+            let supervisor_startup_guard =
+                SupervisorBridgeStartupGuard::new(Arc::clone(&supervisor_bridge));
+
+            // The creator's claim verifier is the first thing the create
+            // writes: a store that already holds one for the id (an earlier
+            // mob's, whose store was kept) refuses the create before it
+            // writes an event. A create that fails after writing it deletes
+            // it again (below), so a retry of the id on this store records
+            // its own.
+            let claim_verifier_written = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let claim_verifier_store = storage.runtime_metadata.clone();
+            let claim_verifier_mob_id = definition.id.clone();
 
             // The incarnation this create starts, minted once here: the mob's
             // creation record keeps it, and every resume of the mob reads it
             // back instead of minting another.
             let incarnation = meerkat_core::service::MobIncarnationId::mint();
             let provenance = provenance.unwrap_or(crate::MobProvenance::Host);
+            let wrote_claim_verifier = Arc::clone(&claim_verifier_written);
             let created = Box::pin(async move {
-                // The mob's first event, MobCreated, and its creation record
-                // commit together.
+                if let Some(verifier) = callback_claim_verifier.as_ref() {
+                    if !storage
+                        .runtime_metadata
+                        .put_callback_claim_verifier_if_absent(&definition.id, verifier)
+                        .await?
+                    {
+                        return Err(MobError::Internal(format!(
+                            "the store of mob '{}' already holds a callback claim verifier, from \
+                             an earlier mob under this id",
+                            definition.id
+                        )));
+                    }
+                    wrote_claim_verifier.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                // The mob's first event, MobCreated, its creation record and,
+                // for a mob bound to an owner session, that binding commit
+                // together: the storage holds the creation with its owner
+                // binding or neither.
                 let definition_for_event = (*definition).clone();
                 storage
                     .events
@@ -9477,24 +10267,32 @@ impl MobBuilder {
                                 definition: Box::new(definition_for_event),
                             },
                         },
+                        owner_bridge_event.map(|kind| NewMobEvent {
+                            mob_id: definition.id.clone(),
+                            timestamp: None,
+                            kind,
+                        }),
                         incarnation,
                         &provenance,
                     )
                     .await?;
-                if let Some(owner_bridge_event) = owner_bridge_event {
-                    storage
-                        .events
-                        .append(NewMobEvent {
-                            mob_id: definition.id.clone(),
-                            timestamp: None,
-                            kind: owner_bridge_event,
-                        })
-                        .await?;
-                }
+                // The mob exists in the storage from here on. A create that
+                // fails later leaves here what a teardown of that mob needs.
+                *unstarted
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(UnstartedCreation {
+                    mob_id: definition.id.clone(),
+                    storage: storage.clone(),
+                    session_service: Arc::clone(&session_service),
+                    runtime_adapter: runtime_adapter.clone(),
+                    allow_ephemeral_sessions,
+                    controlling_acceptor: controlling_acceptor.clone(),
+                });
                 Self::sync_definition_with_spec_store(&storage, definition.as_ref(), 1).await?;
-                Self::ensure_supervisor_authority(
-                    storage.runtime_metadata.clone(),
-                    definition.id.clone(),
+                Self::commit_supervisor_authority_for_create(
+                    &storage.runtime_metadata,
+                    &definition.id,
+                    supervisor,
                     &mut dsl_authority,
                 )
                 .await?;
@@ -9505,35 +10303,8 @@ impl MobBuilder {
                     "create_after_insert_race",
                 )
                 .await?;
-                let supervisor_authority = storage
-                    .runtime_metadata
-                    .load_supervisor_authority(&definition.id)
-                    .await?
-                    .ok_or_else(|| {
-                        MobError::Internal(format!(
-                            "missing supervisor runtime metadata for newly created mob '{}'",
-                            definition.id
-                        ))
-                    })?;
-                let supervisor_bridge = Arc::new(
-                    MobSupervisorBridge::new_with_controlling_acceptor(
-                        &definition.id,
-                        supervisor_authority.clone(),
-                        definition
-                            .backend
-                            .external
-                            .as_ref()
-                            .and_then(|external| external.supervisor_bridge.clone()),
-                        controlling_acceptor.clone(),
-                    )
-                    .await?,
-                );
 
-                #[cfg(not(target_arch = "wasm32"))]
-                let supervisor_startup_guard =
-                    SupervisorBridgeStartupGuard::new(Arc::clone(&supervisor_bridge));
-
-                let start_result = Self::start_runtime(
+                Self::start_runtime(
                     definition,
                     incarnation,
                     Roster::new(),
@@ -9569,25 +10340,22 @@ impl MobBuilder {
                     before_activation,
                     member_residency,
                 )
-                .await;
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    supervisor_startup_guard.settle(start_result).await
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    start_result
-                }
+                .await
             })
             .await;
+            // The name is given up before the failure is answered: the
+            // answer's remedy (create again once the holder has ended) and a
+            // teardown of the mob this create wrote both find it free.
+            #[cfg(not(target_arch = "wasm32"))]
+            let created = supervisor_startup_guard.settle(created).await;
             if created.is_err()
-                && let Some((runtime_metadata, mob_id)) = claim_verifier_cleanup
-                && let Err(error) = runtime_metadata
-                    .delete_callback_claim_verifier(&mob_id)
+                && claim_verifier_written.load(std::sync::atomic::Ordering::SeqCst)
+                && let Err(error) = claim_verifier_store
+                    .delete_callback_claim_verifier(&claim_verifier_mob_id)
                     .await
             {
                 tracing::warn!(
-                    mob_id = %mob_id,
+                    mob_id = %claim_verifier_mob_id,
                     error = %error,
                     "a failed mob create could not delete the callback claim verifier it wrote"
                 );
@@ -9653,6 +10421,14 @@ impl MobBuilder {
     /// startup task.
     #[cfg(feature = "runtime-adapter")]
     pub async fn resume(self) -> Result<MobHandle, MobError> {
+        // The body is built in a frame of its own: a caller holds this
+        // function's arguments and a pointer, not the body's whole future.
+        meerkat_runtime::stack_relief::box_in_own_frame(|| self.resume_body()).await
+    }
+
+    /// [`Self::resume`]'s body, built in a frame of its own.
+    #[cfg(feature = "runtime-adapter")]
+    async fn resume_body(self) -> Result<MobHandle, MobError> {
         #[cfg(test)]
         self.bind_member_comms_identity_root_for_test();
         let MobBuilder {
@@ -9731,7 +10507,8 @@ impl MobBuilder {
             canonical_runtime_adapter_for_session_service(&session_service, runtime_adapter)?;
         // §8 check deferred until after definition recovery — the definition
         // comes from the event log, so we can't check profiles before replay.
-        let (all_events, definition) = storage.replay_with_created_definition().await?;
+        let (all_events, all_records, definition) =
+            storage.replay_with_created_definition().await?;
         let actual_definition = MobStorage::current_definition_snapshot_for_log(&all_events)?;
         if let Some(expected) = expected_definition.as_ref()
             && actual_definition.as_ref().is_none_or(|actual| {
@@ -9782,6 +10559,13 @@ impl MobBuilder {
         #[allow(unused_mut)]
         let (resume_log, mut mob_events) =
             ResumeEventLog::of_first_read(all_events, &definition.id);
+        // The mob's host records, from the same whole read. Only a running
+        // mob's actor writes one, so none is appended while this start
+        // holds the store: the later reads below are of events.
+        let mob_records: Vec<crate::event::MobJournalRecord> = all_records
+            .into_iter()
+            .filter(|record| record.mob_id == definition.id)
+            .collect();
         // Validate authority-operation journals before definition/spec sync
         // or any other recovery mutation/repair write.
         super::actor::validate_host_authority_anchor_epoch_boundaries(&mob_events)?;
@@ -9828,6 +10612,7 @@ impl MobBuilder {
         recover_owner_bridge_session_authority_from_history(
             &mut initial_dsl_authority,
             &mob_events,
+            &mob_records,
         )?;
         Self::prepare_recovered_host_binds(
             storage.runtime_metadata.clone(),
@@ -10001,8 +10786,15 @@ impl MobBuilder {
                 &placed_recovery,
             )?;
             let (command_tx, command_rx) = mpsc::channel(MOB_COMMAND_CHANNEL_CAPACITY);
+            // The actor's shared work guard: one counter, handed to the
+            // signal receiver, the provisioner, the handles and the actor.
+            let work_guards = super::work_guard::WorkGuardCounter::new();
             let (composition_binding, composition_signal_dispatcher) =
-                super::composition::binding_for_actor(&runtime_adapter, command_tx.clone());
+                super::composition::binding_for_actor(
+                    &runtime_adapter,
+                    command_tx.clone(),
+                    work_guards.clone(),
+                );
             // One provisioner owns the exact attachment sidecars for the whole
             // recovered runtime. Placed-carrier cleanup, Running reconciliation,
             // and the eventual actor must never materialize through temporary
@@ -10015,7 +10807,8 @@ impl MobBuilder {
                 Arc::clone(&supervisor_bridge),
             )
             .with_binding_persistence(definition.id.clone(), storage.runtime_metadata.clone())
-            .with_composition_signal_dispatcher(composition_signal_dispatcher);
+            .with_composition_signal_dispatcher(composition_signal_dispatcher)
+            .with_work_guards(work_guards.clone());
             let runtime_provisioner = match member_runtime_registration_hook.clone() {
                 Some(hook) => runtime_provisioner.with_member_runtime_registration_hook(hook),
                 None => runtime_provisioner,
@@ -10024,14 +10817,19 @@ impl MobBuilder {
                 Some(gate) => runtime_provisioner.with_durable_resume_gate(gate),
                 None => runtime_provisioner,
             });
-            drive_recovered_placed_carrier_cleanup(
-                initial_dsl_authority.as_mut(),
-                &storage.runtime_metadata,
-                &definition.id,
-                &placed_recovery,
-                runtime_provisioner.as_ref(),
-                Arc::clone(&supervisor_bridge),
-            )
+            // Built in a frame of its own: awaited in place, this future was
+            // held by value in the frame of this block, which lies beneath
+            // every member the resume restores.
+            meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                drive_recovered_placed_carrier_cleanup(
+                    initial_dsl_authority.as_mut(),
+                    &storage.runtime_metadata,
+                    &definition.id,
+                    &placed_recovery,
+                    runtime_provisioner.as_ref(),
+                    Arc::clone(&supervisor_bridge),
+                )
+            })
             .await?;
 
             // The epoch replay below sees only the events after the last
@@ -10045,9 +10843,22 @@ impl MobBuilder {
             // the canonical committed carrier installs that incarnation in one
             // recovery signal after historical generations establish high-water.
             let mut replayed_endpoint_key_held = Vec::new();
-            seed_mob_authority_sync_from_events_reporting(
+            // The epoch's host records: those after the last `MobReset`,
+            // as the epoch's events are.
+            let epoch_records = match post_bridge_epoch_start
+                .checked_sub(1)
+                .and_then(|reset| mob_events.get(reset))
+            {
+                Some(reset) => {
+                    &mob_records
+                        [mob_records.partition_point(|record| record.cursor <= reset.cursor)..]
+                }
+                None => &mob_records[..],
+            };
+            seed_mob_authority_sync_from_journal_reporting(
                 &mut initial_dsl_authority,
                 &mob_events[post_bridge_epoch_start..],
+                epoch_records,
                 &definition,
                 resumed_state == MobState::Completed,
                 &placed_recovery.current_committed_event_keys,
@@ -10088,10 +10899,7 @@ impl MobBuilder {
                 &mut mob_events,
             )
             .await?;
-            let repaired_epoch_start = mob_events
-                .iter()
-                .rposition(|event| matches!(event.kind, MobEventKind::MobReset))
-                .map_or(0, |pos| pos + 1);
+            let repaired_epoch_start = crate::roster::last_epoch_start(&mob_events);
             // The identities the replayed respawn abandonments ended: their
             // grants end once the preview handle below exists.
             let recovered_ends = if matches!(
@@ -10142,16 +10950,18 @@ impl MobBuilder {
             // created also takes its descriptive inputs from the row: an
             // update after the seat applies at the first build.
             for (identity, spec) in &recovered_created_rows.specs {
-                if recovered_created_rows
-                    .label_restamps_owed
-                    .contains(identity)
-                    || (recovered_created_rows
-                        .adopted_from_roster
-                        .contains(identity)
-                        && roster.seat_is_as_adopted(identity))
-                {
-                    roster.set_store_owned_seat_labels(identity, &spec.labels);
-                }
+                roster.follow_identity_row_labels(
+                    identity,
+                    &crate::identity::SeatLabelRow {
+                        labels: &spec.labels,
+                        label_restamp_owed: recovered_created_rows
+                            .label_restamps_owed
+                            .contains(identity),
+                        adopted_from_roster: recovered_created_rows
+                            .adopted_from_roster
+                            .contains(identity),
+                    },
+                );
                 if super::boot_plan::domain_member_seat_session_unborn(
                     initial_dsl_authority.state(),
                     identity,
@@ -10282,6 +11092,8 @@ impl MobBuilder {
                 member_residency,
                 boot_plan: super::boot_plan::BootPlanOutcome::none(),
                 boot_set_basis: super::boot_plan::MobBootSetBasisCell::default(),
+                work_guards,
+                idle_marks: Arc::default(),
             };
             let per_spawn_external_tools: super::handle::PerSpawnExternalTools = Arc::default();
             let preview_handle = MobHandle {
@@ -10302,6 +11114,7 @@ impl MobBuilder {
                 flow_streams: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
                 session_service: session_service.clone(),
                 runtime_adapter: runtime_adapter.clone(),
+                session_ops_adapter: runtime_provisioner.session_ops_adapter(),
                 restore_diagnostics,
                 supervisor_bridge: supervisor_bridge.clone(),
                 machine_state_watch_rx,
@@ -10339,7 +11152,45 @@ impl MobBuilder {
                 member_grant_mint: wiring.member_residency.member_grant_mint.clone(),
                 member_tool_audience: wiring.member_residency.member_tool_audience.clone(),
                 member_build_preparer: wiring.member_residency.build_preparer.clone(),
+                // The preview's own tasks count into the actor's guard too.
+                work_guards: wiring.work_guards.clone(),
+                idle_marks: Arc::clone(&wiring.idle_marks),
+                work_register_records: Arc::clone(&wiring.member_residency.work_register_records),
             };
+            // The mob's answers for work orders, installed before
+            // reconciliation builds any member, so every restored member's
+            // bound WorkGraph service carries them. They read the roster and
+            // the published machine state the launched handle reads. A host
+            // that supplies its own answers is handed the mob's
+            // (`MobBuilder::with_work_order_host_facts`).
+            runtime_provisioner.ensure_work_order_host_facts(|| {
+                crate::work_order_host::supplied_host_facts(
+                    wiring.member_residency.work_order_host_facts.as_ref(),
+                    preview_handle.work_order_host_facts(),
+                )
+            });
+            // The work order tools on member surfaces are the host's own
+            // choice, not implied by the answers above
+            // (`MobBuilder::with_member_work_order_tools`).
+            if wiring.member_residency.member_work_order_tools {
+                runtime_provisioner.offer_member_work_order_tools();
+            }
+            // The register tools on member surfaces are a choice of their
+            // own (`MobBuilder::with_member_work_register_tools`): made from
+            // the host's register store and this mob's register answers, or
+            // the ones the host supplied
+            // (`MobBuilder::with_work_register_host_facts`).
+            if let Some(store) = wiring.member_residency.member_work_register_tools.clone() {
+                runtime_provisioner.offer_member_work_register_tools(|| {
+                    crate::work_register_host::MemberWorkRegisterTools {
+                        store,
+                        facts: crate::work_register_host::supplied_host_facts(
+                            wiring.member_residency.work_register_host_facts.as_ref(),
+                            preview_handle.work_register_host_facts(),
+                        ),
+                    }
+                });
+            }
             // An identity a replayed respawn abandonment ended loses its
             // scoped tool grants, and those of the sessions MobMachine held
             // for it, before the mob serves: before the pre-activation read,
@@ -10429,7 +11280,7 @@ impl MobBuilder {
                     recovered_direct_member_adoption_pending,
                     deferred_orchestrator_resume_notifications,
                     boot_plan_outcome,
-                ) = Self::reconcile_resume(
+                ) = meerkat_runtime::stack_relief::box_in_own_frame(|| Self::reconcile_resume(
                     &definition,
                     repaired_epoch_events,
                     &mut roster,
@@ -10453,7 +11304,7 @@ impl MobBuilder {
                     resume_restore_concurrency,
                     &wiring.member_residency,
                     wiring.incarnation,
-                )
+                ))
                 .await?;
                 // T3 (ADJ-P4-1): re-derive cross-host route-install obligations
                 // from the recovered durable graph facts. RECORD only — the
@@ -10536,14 +11387,19 @@ impl MobBuilder {
             // Persisted flow seeds are recovery facts, not fresh origin. Rebuild
             // them while the authority is still in its open seed phase, before a
             // recovered lifecycle intent closes every fresh RunFlow/Create* arm.
-            seed_mob_authority_sync_from_flow_runs(
-                &mut wiring.dsl_authority,
-                storage.runs.clone(),
-                storage.events.clone(),
-                &definition.id,
-                repaired_epoch_events,
-                &deferred_remote_intent_runs,
-            )
+            // Built in a frame of its own, as the placed carrier cleanup above
+            // is: this block's frame lies beneath every member the resume
+            // restores.
+            meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                seed_mob_authority_sync_from_flow_runs(
+                    &mut wiring.dsl_authority,
+                    storage.runs.clone(),
+                    storage.events.clone(),
+                    &definition.id,
+                    repaired_epoch_events,
+                    &deferred_remote_intent_runs,
+                )
+            })
             .await?;
             if resumed_state == MobState::Running {
                 apply_recovered_placed_completion_lifecycle_intent(
@@ -10738,6 +11594,101 @@ impl MobBuilder {
             .converge_definition_projection(definition, definition_epoch)
             .await
             .map(|_| ())
+    }
+
+    /// The supervisor authority a create runs under, settled before the
+    /// create writes anything. A store that already holds the mob id's
+    /// record (a store kept from an earlier mob) answers that record,
+    /// recovered into `authority`. Otherwise a record is generated and the
+    /// machine transition that provisions it is applied to a copy of
+    /// `authority`: nothing is written here, and `authority` is unchanged
+    /// until [`Self::commit_supervisor_authority_for_create`] adopts the
+    /// copy.
+    #[cfg(feature = "runtime-adapter")]
+    async fn prepare_supervisor_authority_for_create(
+        runtime_metadata: &Arc<dyn crate::store::MobRuntimeMetadataStore>,
+        mob_id: &MobId,
+        authority: &mut crate::machines::mob_machine::MobMachineAuthority,
+    ) -> Result<CreateSupervisorAuthority, MobError> {
+        let default_protocol_version =
+            super::bridge_protocol::supervisor_bridge_default_protocol_version();
+        match runtime_metadata.load_supervisor_authority(mob_id).await? {
+            None => {
+                let record =
+                    crate::store::SupervisorAuthorityRecord::generate(default_protocol_version);
+                let mut provisioned =
+                    crate::machines::mob_machine::MobMachineAuthority::recover_from_state(
+                        authority.state().clone(),
+                    )
+                    .map_err(|error| {
+                        MobError::Internal(format!(
+                            "could not prepare supervisor authority provision: {error}"
+                        ))
+                    })?;
+                let transition = crate::machines::mob_machine::MobMachineMutator::apply(
+                    &mut provisioned,
+                    record.dsl_provision_input(),
+                )
+                .map_err(|error| {
+                    MobError::Internal(format!(
+                        "generated supervisor authority rejected provision: {error}"
+                    ))
+                })?;
+                let persistence_authority =
+                    crate::store::SupervisorAuthorityPersistenceAuthority::from_transition(
+                        &record,
+                        &transition,
+                    )?;
+                Ok(CreateSupervisorAuthority::Prepared {
+                    record,
+                    provisioned: Box::new(provisioned),
+                    persistence_authority,
+                })
+            }
+            Some(record) if record.protocol_version.is_supported() => {
+                Self::recover_supervisor_authority(authority, &record, "create")?;
+                Ok(CreateSupervisorAuthority::Stored(record))
+            }
+            Some(record) => Err(MobError::WiringError(format!(
+                "unsupported supervisor bridge protocol version {} (supported {:?}; default {})",
+                record.protocol_version,
+                super::bridge_protocol::supervisor_bridge_supported_protocol_versions(),
+                default_protocol_version
+            ))),
+        }
+    }
+
+    /// Write and adopt the supervisor authority a create prepared, once the
+    /// mob's creation is written. A record another writer put under the mob
+    /// id in between refuses the create: its supervisor bridge already runs
+    /// under the record it prepared.
+    #[cfg(feature = "runtime-adapter")]
+    async fn commit_supervisor_authority_for_create(
+        runtime_metadata: &Arc<dyn crate::store::MobRuntimeMetadataStore>,
+        mob_id: &MobId,
+        supervisor: CreateSupervisorAuthority,
+        authority: &mut crate::machines::mob_machine::MobMachineAuthority,
+    ) -> Result<(), MobError> {
+        let CreateSupervisorAuthority::Prepared {
+            record,
+            provisioned,
+            persistence_authority,
+        } = supervisor
+        else {
+            return Ok(());
+        };
+        if runtime_metadata
+            .put_supervisor_authority_if_absent(mob_id, &record, &persistence_authority)
+            .await?
+        {
+            *authority = *provisioned;
+            Ok(())
+        } else {
+            Err(MobError::Internal(format!(
+                "another writer recorded a supervisor authority for mob '{mob_id}' while its \
+                 create ran: the create is refused"
+            )))
+        }
     }
 
     async fn ensure_supervisor_authority(
@@ -11361,7 +12312,9 @@ impl MobBuilder {
         // Recreate the sessions of the boot set: each member's reads and
         // provision running alongside other members' (at most
         // `restore_concurrency` at a time) and every write applied in roster
-        // order. See `restore_resumed_members`.
+        // order. See `restore_resumed_members`. The members with a born
+        // session are restored and applied first, the seats that built
+        // nothing after them: see `unborn_seats_after_born_members`.
         let restore_set = resume_restore_set(
             &roster_entries,
             roster,
@@ -11369,13 +12322,21 @@ impl MobBuilder {
             &definition.id,
             &boot_plan.materialize,
         );
+        let (restore_set, unborn_seats) =
+            unborn_seats_after_born_members(restore_set, dsl_authority.state());
         // The host's build preparer reads through this restore's own handle,
         // the launch's owner authority, as every wake's preparation does.
         let host_read_handle = tool_handle.read_handle();
+        // The restored sessions are built with the accept of their comms
+        // listeners held. Each restore hands this guard the member's comms
+        // runtime; the listeners are released once the trust batch below has
+        // run, and on every earlier way out of this start.
+        let held_member_listeners = RestoredMemberListeners::default();
         let restore_context = ResumeMemberRestoreContext {
             definition,
             session_service,
             provisioner,
+            restored_listeners: Some(&held_member_listeners),
             active_ids: &active_ids,
             recorded_continuity: &recorded_continuity,
             spawn_member_customizer,
@@ -11386,32 +12347,58 @@ impl MobBuilder {
             default_llm_client: default_llm_client.as_ref(),
             tool_consequence_policy_registry,
             member_build_preparer: member_residency.build_preparer.as_ref(),
+            host_build_preparation_bound: member_residency.wake_timeout,
             host_read_handle: &host_read_handle,
             unreadable_view_is_retryable: false,
+            // A start records a member past the session limit Broken.
+            session_limit_is_retryable: false,
             operator_instruction_bodies: &operator_instruction_bodies,
             operator_instruction_journal: Some(epoch_events),
             operator_instruction_member_rows: None,
         };
-        restore_resumed_members(
-            &restore_context,
-            restore_set,
-            restore_concurrency,
-            &mut MemberRestoreCommit {
-                authority: &mut *dsl_authority,
-                roster: &mut *roster,
-                per_spawn_external_tools_seed: &mut *per_spawn_external_tools_seed,
-                restored_overlays: &mut restored_overlays,
-                tool_handle,
-                composition_binding,
-            },
-            &mut MemberSuccessorSearch {
-                listed_sessions: &listed_sessions,
-                member_bound_sessions: &member_bound_sessions,
-                index: &mut successor_index,
-                recovered_without_endpoint: &mut new_recovered_session_bindings_without_endpoint,
-            },
-        )
+        // The restore pass is built in a frame of its own; what it writes
+        // through is named first, so the pass borrows values this frame owns.
+        let mut restore_commit = MemberRestoreCommit {
+            authority: &mut *dsl_authority,
+            roster: RestoreRoster::Building(&mut *roster),
+            per_spawn_external_tools_seed: RestoreOverlays::Building(
+                &mut *per_spawn_external_tools_seed,
+            ),
+            restored_overlays: &mut restored_overlays,
+            tool_handle,
+            composition_binding,
+        };
+        let mut successor_search = MemberSuccessorSearch {
+            listed_sessions: &listed_sessions,
+            member_bound_sessions: &member_bound_sessions,
+            index: &mut successor_index,
+            recovered_without_endpoint: &mut new_recovered_session_bindings_without_endpoint,
+        };
+        meerkat_runtime::stack_relief::box_in_own_frame(|| {
+            restore_resumed_members(
+                &restore_context,
+                restore_set,
+                restore_concurrency,
+                &mut restore_commit,
+                &mut successor_search,
+            )
+        })
         .await?;
+        if !unborn_seats.is_empty() {
+            // Every member with a born session is applied: its session is
+            // built, with its comms listener held. Only now is a seat's
+            // session created. The same pass, in a frame of its own again.
+            meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                restore_resumed_members(
+                    &restore_context,
+                    unborn_seats,
+                    restore_concurrency,
+                    &mut restore_commit,
+                    &mut successor_search,
+                )
+            })
+            .await?;
+        }
         // `on_demand_verified`: one read-only durable verdict for each member
         // the plan leaves Dormant, before the mob reports ready. A member whose
         // durable session cannot be resumed is Broken through the machine, as
@@ -11586,17 +12573,23 @@ impl MobBuilder {
                     // key, that breaks this member alone, as a refused
                     // registration below does; every other refusal fails
                     // the start, as before.
-                    let recovered_event = match append_recovered_session_binding(
-                        dsl_authority,
-                        &tool_handle.events,
-                        &definition.id,
-                        entry,
-                        bridge_session_id,
-                        Some(spec.clone()),
-                        "resume_upgrade_recovered_member_peer_endpoint",
-                    )
-                    .await
-                    {
+                    // The append is built in a frame of its own: awaited in
+                    // place, its future was held by value in this function's
+                    // frame, which lies beneath every member the resume
+                    // restores.
+                    let appended = meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                        append_recovered_session_binding(
+                            dsl_authority,
+                            &tool_handle.events,
+                            &definition.id,
+                            entry,
+                            bridge_session_id,
+                            Some(spec.clone()),
+                            "resume_upgrade_recovered_member_peer_endpoint",
+                        )
+                    })
+                    .await;
+                    let recovered_event = match appended {
                         Ok(event) => event,
                         Err(error) => {
                             let Some(reason) = seeded_member_endpoint_key_held_reason(
@@ -11658,14 +12651,17 @@ impl MobBuilder {
                         .await?;
                         continue;
                     }
-                } else if let Err(detail) = record_first_seeded_member_endpoint(
-                    dsl_authority,
-                    roster,
-                    tool_handle,
-                    &definition.id,
-                    entry,
-                    &spec,
-                )
+                } else if let Err(detail) = meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                    // Built in a frame of its own, as the append above is.
+                    record_first_seeded_member_endpoint(
+                        dsl_authority,
+                        roster,
+                        tool_handle,
+                        &definition.id,
+                        entry,
+                        &spec,
+                    )
+                })
                 .await
                 {
                     let reason = seeded_member_endpoint_refused_reason(
@@ -11734,6 +12730,9 @@ impl MobBuilder {
             &tool_handle.restore_diagnostics,
         )
         .await?;
+        // The trust batch restored the rows of the edges MobMachine holds:
+        // the restored members' listeners begin to accept.
+        drop(held_member_listeners);
         // The boot set settled (each member is bound or Broken) and every
         // legacy member's endpoint is recovered: seal the plan. From here on
         // every Dormant or Waking member has a durable endpoint or owes one,
@@ -11786,12 +12785,34 @@ impl MobBuilder {
                     continue;
                 };
                 if plan.realizes_without_a_turn() {
-                    realize_planned_orchestrator_resume_notification(
+                    // The notification is injected into the orchestrator's
+                    // inbox before the actor exists. The marks this build
+                    // hands to its actor are already made (the preview
+                    // handle carries them): the session's object is marked
+                    // for the idle scan before and after, as the actor's own
+                    // resume step marks it (see `idle_marks`).
+                    let notified_session = plan.session_id().clone();
+                    super::idle_marks::note_session_inbox_handover(
+                        &tool_handle.idle_marks,
+                        provisioner,
+                        &notified_session,
+                        super::idle_marks::HandoverSite::ResumeNotification,
+                    )
+                    .await;
+                    let realized = realize_planned_orchestrator_resume_notification(
                         plan,
                         session_service.as_ref(),
                         provisioner,
                     )
-                    .await?;
+                    .await;
+                    super::idle_marks::note_session_inbox_handover(
+                        &tool_handle.idle_marks,
+                        provisioner,
+                        &notified_session,
+                        super::idle_marks::HandoverSite::ResumeNotification,
+                    )
+                    .await;
+                    realized?;
                 } else {
                     deferred_orchestrator_resume_notifications.push(plan);
                 }
@@ -11873,8 +12894,15 @@ impl MobBuilder {
             let (phase_watch_tx, _) =
                 tokio::sync::watch::channel(seeded_mob_public_phase(dsl_authority.state()));
             let (command_tx, command_rx) = mpsc::channel(MOB_COMMAND_CHANNEL_CAPACITY);
+            // The actor's shared work guard: one counter, handed to the
+            // signal receiver, the provisioner, the handles and the actor.
+            let work_guards = super::work_guard::WorkGuardCounter::new();
             let (composition_binding, composition_signal_dispatcher) =
-                super::composition::binding_for_actor(&runtime_adapter, command_tx.clone());
+                super::composition::binding_for_actor(
+                    &runtime_adapter,
+                    command_tx.clone(),
+                    work_guards.clone(),
+                );
             let provisioner = MultiBackendProvisioner::new(
                 session_service.clone(),
                 runtime_adapter.clone(),
@@ -11883,7 +12911,8 @@ impl MobBuilder {
                 Arc::clone(&supervisor_bridge),
             )
             .with_binding_persistence(definition.id.clone(), runtime_metadata.clone())
-            .with_composition_signal_dispatcher(composition_signal_dispatcher);
+            .with_composition_signal_dispatcher(composition_signal_dispatcher)
+            .with_work_guards(work_guards.clone());
             let provisioner = match member_runtime_registration_hook {
                 Some(hook) => provisioner.with_member_runtime_registration_hook(hook),
                 None => provisioner,
@@ -11919,6 +12948,8 @@ impl MobBuilder {
                 // A created mob has no member to plan.
                 boot_plan: super::boot_plan::BootPlanOutcome::none(),
                 boot_set_basis: super::boot_plan::MobBootSetBasisCell::default(),
+                work_guards,
+                idle_marks: Arc::default(),
             };
             let flow_target_provisioner = Arc::new(std::sync::RwLock::new(None));
             let explicit_resume_operations =
@@ -12039,6 +13070,14 @@ impl MobBuilder {
             // Recover the actor-local idempotency index from durable public events
             // before spawning any runtime-owned tasks. Private remote-turn custody
             // is then overlaid below from the validated recovery material.
+            //
+            // Whether this start recovered remote turn rows: read here,
+            // before the two recovered values are handed on.
+            let start_recovered_remote_turns =
+                super::remote_turn_reconciler::start_recovered_remote_turns(
+                    &recovered_remote_intent_runs,
+                    &recovered_private_remote_turns,
+                );
             let durable_events = match boot_replay {
                 Some(replayed) => replayed,
                 None => events.replay_all().await?,
@@ -12077,6 +13116,8 @@ impl MobBuilder {
                 member_residency,
                 boot_plan,
                 boot_set_basis,
+                work_guards,
+                idle_marks,
             } = wiring;
             let handle_session_service = session_service.clone();
             let wiring_public_phase = seeded_mob_public_phase(dsl_authority.state());
@@ -12126,6 +13167,7 @@ impl MobBuilder {
                 flow_streams: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
                 session_service: handle_session_service.clone(),
                 runtime_adapter: runtime_adapter.clone(),
+                session_ops_adapter: Arc::clone(&session_ops_adapter),
                 restore_diagnostics: restore_diagnostics.clone(),
                 supervisor_bridge: supervisor_bridge.clone(),
                 machine_state_watch_rx: machine_state_watch_tx.subscribe(),
@@ -12152,7 +13194,44 @@ impl MobBuilder {
                 member_grant_mint: member_residency.member_grant_mint.clone(),
                 member_tool_audience: member_residency.member_tool_audience.clone(),
                 member_build_preparer: member_residency.build_preparer.clone(),
+                work_guards: work_guards.clone(),
+                idle_marks: Arc::clone(&idle_marks),
+                work_register_records: Arc::clone(&member_residency.work_register_records),
             };
+            // The mob's answers for work orders: every member's bound
+            // WorkGraph service carries them. A resume installed them from
+            // its preview handle before it restored any member; a create
+            // installs them here, before its actor builds one. The session
+            // backend that binds members is the concrete provisioner's. A
+            // host that supplies its own answers is handed the mob's
+            // (`MobBuilder::with_work_order_host_facts`).
+            member_wake_provisioner.ensure_work_order_host_facts(|| {
+                crate::work_order_host::supplied_host_facts(
+                    member_residency.work_order_host_facts.as_ref(),
+                    handle.work_order_host_facts(),
+                )
+            });
+            // The work order tools on member surfaces are the host's own
+            // choice, not implied by the answers above
+            // (`MobBuilder::with_member_work_order_tools`).
+            if member_residency.member_work_order_tools {
+                member_wake_provisioner.offer_member_work_order_tools();
+            }
+            // The register tools on member surfaces are a choice of their
+            // own (`MobBuilder::with_member_work_register_tools`). A resume
+            // installed them from its preview handle; a create installs
+            // them here, before its actor builds a member.
+            if let Some(store) = member_residency.member_work_register_tools.clone() {
+                member_wake_provisioner.offer_member_work_register_tools(|| {
+                    crate::work_register_host::MemberWorkRegisterTools {
+                        store,
+                        facts: crate::work_register_host::supplied_host_facts(
+                            member_residency.work_register_host_facts.as_ref(),
+                            handle.work_register_host_facts(),
+                        ),
+                    }
+                });
+            }
             if let Some(hook) = before_activation {
                 hook(handle.read_handle()).await?;
             }
@@ -12296,6 +13375,7 @@ impl MobBuilder {
                 // a boot restore do.
                 handle.read_handle(),
             )?;
+            let actor_task_sets_mob_id = definition.id.clone();
             let mut actor = MobActor {
                 definition,
                 incarnation: handle.live_incarnation(),
@@ -12374,7 +13454,11 @@ impl MobBuilder {
                 edge_locks: Arc::new(super::edge_locks::EdgeLockRegistry::new()),
                 lifecycle_tasks: tokio::task::JoinSet::new(),
                 pending_lifecycle_delivery_error: None,
-                actor_io_tasks: tokio::task::JoinSet::new(),
+                actor_tasks: super::actor_task_sets::ActorTaskSets::new(actor_task_sets_mob_id),
+                work_guards,
+                #[cfg(feature = "runtime-adapter")]
+                idle_scan_state: Default::default(),
+                idle_marks,
                 member_status_observations: BTreeMap::new(),
                 member_status_observation_capacity: Arc::new(tokio::sync::Semaphore::new(
                     super::actor::member_status_lane::MAX_CONCURRENT_MEMBER_STATUS_OBSERVATIONS,
@@ -12418,6 +13502,7 @@ impl MobBuilder {
                 external_peer_reciprocal_trust_targets: BTreeMap::new(),
                 host_binding_incarnations,
                 host_runtime_incarnations: BTreeMap::new(),
+                deferred_host_facts_refreshes: Default::default(),
                 next_peer_delivery_ticket: 0,
                 peer_delivery_tasks: tokio::task::JoinSet::new(),
                 peer_delivery_inflight: BTreeMap::new(),
@@ -12443,6 +13528,8 @@ impl MobBuilder {
                 inline_step_watchdog: super::actor::ActorInlineStepWatchdog::new(),
                 pending_resume_lifecycle: None,
                 explicit_resume_boot_dispatch: None,
+                #[cfg(feature = "runtime-adapter")]
+                explicit_resume_held_listeners: RestoredMemberListeners::default(),
                 pending_resume_controls: std::collections::VecDeque::new(),
                 retained_resume_cleanup: Vec::new(),
                 unproven_resume_cleanup: Vec::new(),
@@ -12465,6 +13552,7 @@ impl MobBuilder {
                 identity_admission_closed: BTreeSet::new(),
                 identity_active_intent_revisions: BTreeMap::new(),
                 identity_reconcile_safety_cursor: None,
+                identity_reconcile_withheld_census: Default::default(),
                 identity_reconcile_failures: Arc::new(RwLock::new(BTreeMap::new())),
                 identity_reconcile_backoff: BTreeMap::new(),
                 deferred_member_custody: super::actor::DeferredMemberCustodyRegistry::default(),
@@ -12490,6 +13578,7 @@ impl MobBuilder {
                 dsl_authority: *dsl_authority,
                 dsl_topology_epoch,
                 dsl_authority_owner_token,
+                external_peer_wake_contacts: std::collections::BTreeMap::new(),
                 machine_state_watch_tx,
                 published_roster_revision: std::sync::atomic::AtomicU64::new(u64::MAX),
                 phase_watch_tx: phase_watch_tx_actor,
@@ -12648,7 +13737,7 @@ impl MobBuilder {
             // terminal path can abort and join them before command-channel closure.
             if !recovered_obligations.is_empty() {
                 let pump_handle = handle.non_owning();
-                actor.actor_io_tasks.spawn(async move {
+                actor.spawn_work("recovered_remote_turn_obligation_pumps", async move {
                     #[cfg(test)]
                     let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
                     for identity in recovered_obligations {
@@ -12666,15 +13755,21 @@ impl MobBuilder {
             if !resume_destroy_cleanup {
                 for host_id in recovered_host_revocations {
                     let revoke_handle = handle.non_owning();
-                    actor.actor_io_tasks.spawn(async move {
+                    actor.spawn_work("recovered_host_revocation", async move {
                     #[cfg(test)]
                     let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
-                    let mut retry_delay = std::time::Duration::from_millis(25);
+                    let mut last_pause = None;
                     loop {
                         match revoke_handle.revoke_host(&host_id).await {
                             Ok(_) => break,
                             Err(MobError::ActorCommandChannelClosed) => break,
                             Err(error) => {
+                                // A host whose address takes no connection
+                                // is tried less and less often, so that its
+                                // tries do not keep the actor busy; see the
+                                // pause's caps.
+                                let retry_delay =
+                                    recovered_host_revocation_pause(last_pause, &error);
                                 tracing::warn!(
                                     mob_id = %revoke_handle.mob_id(),
                                     host_id = %host_id,
@@ -12683,9 +13778,7 @@ impl MobBuilder {
                                     "automatic recovery of durable host revoke remains incomplete"
                                 );
                                 tokio::time::sleep(retry_delay).await;
-                                retry_delay = retry_delay
-                                    .saturating_mul(2)
-                                    .min(std::time::Duration::from_secs(2));
+                                last_pause = Some(retry_delay);
                             }
                         }
                     }
@@ -12694,7 +13787,7 @@ impl MobBuilder {
             }
             for identity in recovered_retirements {
                 let retire_handle = handle.non_owning();
-                actor.actor_io_tasks.spawn(async move {
+                actor.spawn_work("recovered_member_retirement", async move {
                     #[cfg(test)]
                     let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
                     recover_durable_member_retirement(&retire_handle, identity).await;
@@ -12702,7 +13795,7 @@ impl MobBuilder {
             }
             if resume_destroy_cleanup {
                 let destroy_handle = handle.non_owning();
-                actor.actor_io_tasks.spawn(async move {
+                actor.spawn_work("recovered_destroy_cleanup", async move {
                 #[cfg(test)]
                 let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
                 // A destroy admitted before start is driven by its caller
@@ -12746,7 +13839,7 @@ impl MobBuilder {
                 } else {
                     None
                 };
-                actor.actor_io_tasks.spawn(async move {
+                actor.spawn_work("recovered_placed_lifecycle_intent", async move {
                     #[cfg(test)]
                     let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
                     drive_recovered_placed_lifecycle_intent(
@@ -12770,7 +13863,7 @@ impl MobBuilder {
                         handle.non_owning(),
                         Arc::clone(&operator_instruction_delivery),
                     );
-                actor.actor_io_tasks.spawn(async move {
+                actor.spawn_service("operator_instruction_delivery_loop", async move {
                     #[cfg(test)]
                     let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
                     delivery_task.await;
@@ -12783,7 +13876,7 @@ impl MobBuilder {
                         handle.non_owning(),
                         completion_reconciler_provisioner,
                     );
-                actor.actor_io_tasks.spawn(async move {
+                actor.spawn_service("placed_completion_reconciler_loop", async move {
                     #[cfg(test)]
                     let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
                     completion_reconciler_task.await;
@@ -12795,7 +13888,7 @@ impl MobBuilder {
                         kickoff_reconciler_provisioner,
                         kickoff_reconciler_metadata,
                     );
-                actor.actor_io_tasks.spawn(async move {
+                actor.spawn_service("placed_kickoff_reconciler_loop", async move {
                     #[cfg(test)]
                     let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
                     kickoff_reconciler_task.await;
@@ -12819,8 +13912,17 @@ impl MobBuilder {
                         intent_reconciler_tickets,
                         recovered_remote_intent_runs,
                         remote_turn_event_seed,
+                        // The loop's first-scan guard, taken here, before
+                        // the loop is handed to its task, and only by a
+                        // start that recovered remote turn rows: the mob
+                        // is not closed idle before the first scan has
+                        // read them. A create, and a resume whose stores
+                        // held no such row, hold none.
+                        start_recovered_remote_turns
+                            .then(|| actor.work_guards.take("remote_turn_intent_reconciler")),
+                        Arc::clone(&actor.idle_marks),
                     );
-                actor.actor_io_tasks.spawn(async move {
+                actor.spawn_service("remote_turn_intent_reconciler_loop", async move {
                     #[cfg(test)]
                     let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
                     reconciler_task.await;
@@ -12963,6 +14065,50 @@ fn resume_restore_set(
         .collect()
 }
 
+/// Split a start's restore set into the members restored first and the
+/// seats restored after them, each in the set's order.
+///
+/// A seat whose session is unborn is restored after every member of the boot
+/// set that has a born session was restored and applied. Its first build
+/// creates its session at once, and so could take a place (a comms key, an
+/// address) that a member holds by its record before that member is
+/// restored. The lift of a stopped mob holds such a seat back for the same
+/// reason (`boot_lift`).
+///
+/// A member bound to the session such a seat is bound to goes with the seat:
+/// it is restored in its own turn after the seat, as before, and the two
+/// share one session, so neither takes a place from the other. No other
+/// member waits. A fork-derived member with a born session is not held back
+/// for its source. It follows its source's overlay only while the source is
+/// still bound to the session it was forked from: a source that was seated
+/// again on a session no build has created is not, and a source the start
+/// has not restored yet gives no overlay to follow, so the member is
+/// restored with the overlay for its own identity, as a fork whose source is
+/// not rebuilt always was. A start whose boot set holds no unborn seat
+/// restores the one set it restored before.
+#[cfg(feature = "runtime-adapter")]
+fn unborn_seats_after_born_members(
+    restore_set: Vec<ResumeRestoreCandidate>,
+    machine_state: &crate::machines::mob_machine::MobMachineState,
+) -> (Vec<ResumeRestoreCandidate>, Vec<ResumeRestoreCandidate>) {
+    let mut first = Vec::with_capacity(restore_set.len());
+    let mut after = Vec::new();
+    let mut after_sessions = BTreeSet::new();
+    for candidate in restore_set {
+        let unborn = super::boot_plan::domain_member_seat_session_unborn(
+            machine_state,
+            &candidate.entry.agent_identity,
+        );
+        if unborn || after_sessions.contains(&candidate.machine_session_id.0) {
+            after_sessions.insert(candidate.machine_session_id.0.clone());
+            after.push(candidate);
+        } else {
+            first.push(candidate);
+        }
+    }
+    (first, after)
+}
+
 /// The `on_demand_verified` pass of one start: the read-only durable verdict
 /// of every member the plan verified (`VerifyMember`), applied to the mob's
 /// authority in roster order. A member whose durable session cannot be
@@ -13019,6 +14165,11 @@ pub(super) struct ResumeMemberRestoreContext<'a> {
     pub(super) definition: &'a Arc<MobDefinition>,
     pub(super) session_service: &'a Arc<dyn MobSessionService>,
     pub(super) provisioner: &'a MultiBackendProvisioner,
+    /// A cold resume's guard over the listeners of the members it restores
+    /// ([`RestoredMemberListeners`]): each restore hands it the member's
+    /// comms runtime as soon as its provision returns. `None` on a wake,
+    /// whose own steps release the member's listeners.
+    pub(super) restored_listeners: Option<&'a RestoredMemberListeners>,
     /// The sessions with a live actor when the resume began.
     pub(super) active_ids: &'a HashSet<SessionId>,
     pub(super) recorded_continuity: &'a RecordedContinuity,
@@ -13033,6 +14184,12 @@ pub(super) struct ResumeMemberRestoreContext<'a> {
     /// The host's build preparation, asked once per member restore before
     /// its provision (every boot-set restore and every wake).
     pub(super) member_build_preparer: Option<&'a Arc<dyn super::MemberBuildPreparer>>,
+    /// How long one call of the host's build preparer is awaited: the mob's
+    /// wake bound ([`super::MobBuilder::with_member_wake_timeout`]). A call
+    /// the host has not answered by then is dropped, and the member's
+    /// restore ends retryable with nothing built
+    /// ([`RetryableRestoreCause::RestoreUnavailable`]).
+    pub(super) host_build_preparation_bound: std::time::Duration,
     /// The read-only view the host's build preparer receives: the mob's own
     /// handle as its launch minted it (the owner's authority), on a boot
     /// restore and on a wake alike. Never `tool_handle` on a wake, whose
@@ -13044,6 +14201,17 @@ pub(super) struct ResumeMemberRestoreContext<'a> {
     /// then ends retryable. A start's restore pass fails only that member
     /// with the read failure as its diagnostic (the boot rule).
     pub(super) unreadable_view_is_retryable: bool,
+    /// Whether a session the service refuses for its limit on sessions with
+    /// live work ([`session_limit_refused`]) ends the restore retryable: a
+    /// wake that answers a caller, for a member the mob owes no boot work
+    /// (the wake's own decision, made from its cause when its restore is
+    /// dispatched). Its member stays Dormant, not Broken, and the caller
+    /// asks again once such work has ended. Every other restore records
+    /// such a member Broken: a start's restore pass, and a wake the mob
+    /// opens or owes itself, which the mob would otherwise repeat for as
+    /// long as the limit held. Every member a start builds keeps its place
+    /// until its first run, so there the limit need not clear at all.
+    pub(super) session_limit_is_retryable: bool,
     /// The bodies of the mob's Active operator-instruction records: a member
     /// whose restore mints its session carries its snapshot in it. A wake
     /// hands the shared records' bodies and where the woken member's own
@@ -13070,14 +14238,136 @@ pub(super) struct ResumeMemberRestoreContext<'a> {
 #[cfg(feature = "runtime-adapter")]
 pub(super) struct MemberRestoreCommit<'a> {
     pub(super) authority: &'a mut crate::machines::mob_machine::MobMachineAuthority,
-    pub(super) roster: &'a mut Roster,
-    pub(super) per_spawn_external_tools_seed: &'a mut super::fork_build::RetainedOverlays,
+    pub(super) roster: RestoreRoster<'a>,
+    pub(super) per_spawn_external_tools_seed: RestoreOverlays<'a>,
     /// The per-spawn overlay each member was restored with in this pass,
     /// keyed by member: what a fork of that member is restored with.
     pub(super) restored_overlays:
         &'a mut BTreeMap<AgentIdentity, Option<Arc<dyn AgentToolDispatcher>>>,
     pub(super) tool_handle: &'a MobHandle,
     pub(super) composition_binding: &'a super::composition::MobCompositionBinding,
+}
+
+/// The roster a member restore's turn writes.
+///
+/// A turn awaits between its writes (the routed runtime binding request
+/// above all, which waits until the runtime takes it), so the form says
+/// whether anyone else can read the roster meanwhile.
+#[cfg(feature = "runtime-adapter")]
+pub(super) enum RestoreRoster<'a> {
+    /// A boot's own roster: no reader holds it yet, and the turn writes it
+    /// directly.
+    Building(&'a mut Roster),
+    /// The actor's published roster, which the mob's handles read: every
+    /// write takes its guard for that write alone, so no guard of it stands
+    /// across an await of the turn.
+    Published(&'a RwLock<RosterAuthority>),
+}
+
+#[cfg(feature = "runtime-adapter")]
+impl RestoreRoster<'_> {
+    /// A boot's own roster, for the read only a boot's in-turn restore
+    /// makes; `None` for the published roster.
+    fn building(&self) -> Option<&Roster> {
+        match self {
+            Self::Building(roster) => Some(roster),
+            Self::Published(_) => None,
+        }
+    }
+
+    /// Record the overrides `identity` is restored with on its entry.
+    async fn set_effective_overrides(
+        &mut self,
+        identity: &AgentIdentity,
+        profile_override: Option<crate::profile::Profile>,
+        model_override: Option<String>,
+    ) {
+        let set = |roster: &mut Roster| {
+            if let Some(entry) = roster.get_by_identity_mut(identity) {
+                entry.effective_profile_override = profile_override;
+                entry.effective_model_override = model_override;
+            }
+        };
+        match self {
+            Self::Building(roster) => set(roster),
+            Self::Published(roster) => set(roster.write().await.restore_projection_mut()),
+        }
+    }
+
+    /// Apply a journaled row as a replay does.
+    async fn apply(&mut self, event: &crate::event::MobEvent) {
+        match self {
+            Self::Building(roster) => roster.apply(event),
+            Self::Published(roster) => roster.write().await.apply_event(event),
+        }
+    }
+
+    /// Apply the row that repoints a member to its successor session, to
+    /// this roster and to the one `handle_roster` publishes: once where the
+    /// two are one lock, as they are for the actor's published roster.
+    async fn apply_recovered_binding(
+        &mut self,
+        handle_roster: &RwLock<RosterAuthority>,
+        event: &crate::event::MobEvent,
+    ) {
+        match self {
+            Self::Building(roster) => {
+                roster.apply(event);
+                handle_roster.write().await.apply_event(event);
+            }
+            Self::Published(roster) => {
+                roster.write().await.apply_event(event);
+                if !std::ptr::eq(*roster, handle_roster) {
+                    handle_roster.write().await.apply_event(event);
+                }
+            }
+        }
+    }
+
+    /// Record the session `identity` was restored on.
+    async fn set_bridge_session_id(&mut self, identity: &AgentIdentity, session_id: SessionId) {
+        let _ = match self {
+            Self::Building(roster) => roster.set_bridge_session_id(identity, session_id),
+            Self::Published(roster) => roster
+                .write()
+                .await
+                .restore_projection_mut()
+                .set_bridge_session_id(identity, session_id),
+        };
+    }
+}
+
+/// The retained per-spawn overlays a member restore's turn writes, in the
+/// two forms of [`RestoreRoster`].
+#[cfg(feature = "runtime-adapter")]
+pub(super) enum RestoreOverlays<'a> {
+    /// A boot's own seed: no reader holds it yet.
+    Building(&'a mut super::fork_build::RetainedOverlays),
+    /// The actor's retained overlays, which the mob's handles read: the
+    /// write takes its guard for that write alone.
+    Published(&'a RwLock<super::fork_build::RetainedOverlays>),
+}
+
+#[cfg(feature = "runtime-adapter")]
+impl RestoreOverlays<'_> {
+    /// Record the overlay `identity` is restored with, where it came from,
+    /// and whether the member is restored under a tool dispatch admission.
+    async fn retain_seating(
+        &mut self,
+        identity: &AgentIdentity,
+        overlay: Option<Arc<dyn AgentToolDispatcher>>,
+        origin: super::fork_build::RetainedOverlayOrigin,
+        dispatch_admission: bool,
+    ) {
+        let retain = |overlays: &mut super::fork_build::RetainedOverlays| {
+            overlays.retain(identity, overlay, origin);
+            overlays.retain_dispatch_admission(identity, dispatch_admission);
+        };
+        match self {
+            Self::Building(overlays) => retain(overlays),
+            Self::Published(overlays) => retain(&mut *overlays.write().await),
+        }
+    }
 }
 
 /// The successor search for members whose bound session is absent, run in
@@ -13110,6 +14400,16 @@ pub(super) struct SeatedMemberRestore {
     /// that cannot serve the member now, before its host is asked and
     /// before anything is built.
     pub(super) row_unavailable: Option<String>,
+    /// The host did not answer the composition of a store-owned identity's
+    /// seat within the mob's wake bound: the call was dropped with the
+    /// request left as it was, and the member's provision ends retryable
+    /// with this reason, before its host is asked to prepare the build and
+    /// before anything is built.
+    pub(super) host_unanswered: Option<String>,
+    /// The tool families the row of a store-owned identity switches for
+    /// it, read for this build: applied to the profile the build resolves
+    /// and recorded nowhere. None for any other member.
+    pub(super) row_tool_overrides: Option<crate::identity::IdentityToolOverrides>,
 }
 
 /// What a member's restore writes once its request is settled, whatever
@@ -13143,6 +14443,14 @@ pub(super) enum MemberRestorePlan {
 pub(super) enum SeatedMemberRestoreOutcome {
     /// The member's bound session refused its resume without being absent.
     Refused(super::handle::RestoreFailureDiagnostic),
+    /// The member's bound session could not be resumed now, before
+    /// MobMachine authorized anything for it (`cause`): nothing was
+    /// provisioned, the member is left dormant, and its restore is retried
+    /// later.
+    Retryable {
+        reason: String,
+        cause: RetryableRestoreCause,
+    },
     /// The member's bound session is absent: its turn searches for a
     /// successor.
     SuccessorNeeded {
@@ -13209,16 +14517,39 @@ pub(super) enum RetryableRestoreCause {
     BuildPreparation,
     /// A seat's first create met a session store, runtime authority, hosting
     /// claim or provider credential that is unavailable for now
-    /// ([`seat_create_failure_is_retryable`]): the member stays Dormant
-    /// with its session unborn, and a later delivery wakes it again.
+    /// ([`seat_create_failure_is_retryable`]), or, at a wake that answers a
+    /// caller for a member that owes no boot work, a session service with
+    /// every place under its limit taken ([`session_limit_refused`]): the
+    /// member stays Dormant with its session unborn, and a later delivery
+    /// wakes it again.
     SeatCreateUnavailable,
     /// The restore met work still in flight on the member's session, or a
     /// store that could not serve it now ([`restore_error_is_retryable`];
     /// the identity store that could not serve a store-owned member's row
-    /// for this build, or holds a row of it this build cannot read):
-    /// the member stays Dormant with its boot obligation owed, and its retry
-    /// joins the work still in flight.
+    /// for this build, or holds a row of it this build cannot read; a
+    /// durable provision whose session service could not serve it now: the
+    /// session answered busy, or its store, its runtime authority, its
+    /// external write authority or its provider credential could not be
+    /// had now, see [`retryable_durable_provision_failure`]; the session
+    /// actor that a release, a retirement or a stop of the member removed,
+    /// still ending at the bound of the restore's wait for it, see
+    /// [`previous_session_actor_still_ending`]; the session's identity still
+    /// held in the process with no live session of it; at a wake that
+    /// answers a caller for a member that owes no boot work, a session the
+    /// service refused for its limit on sessions with live work,
+    /// [`session_limit_refused`]):
+    /// the member stays Dormant. A member that owes boot work keeps that
+    /// obligation, and its retry joins the work still in flight; a member
+    /// refused for the limit owes none, and its next caller wakes it.
     RestoreUnavailable,
+    /// The durable authority of the member's session moved while the member
+    /// was resumed: a store-only write of the session (an operator
+    /// instruction record, say) committed between the reads of its resume
+    /// verdict, or between that verdict and the provision that checks it
+    /// again. It went on moving under every verdict this restore took
+    /// ([`RESUME_AUTHORITY_VERDICTS`]): nothing was provisioned, the member
+    /// stays Dormant, and its next wake starts from a fresh verdict.
+    ResumeAuthorityMoved,
 }
 
 #[cfg(feature = "runtime-adapter")]
@@ -13227,7 +14558,7 @@ impl RetryableRestoreCause {
     pub(super) fn wake_kind(self) -> mob_dsl::MemberWakeRetryableKind {
         match self {
             Self::BuildPreparation => mob_dsl::MemberWakeRetryableKind::BuildPreparationRefused,
-            Self::SeatCreateUnavailable | Self::RestoreUnavailable => {
+            Self::SeatCreateUnavailable | Self::RestoreUnavailable | Self::ResumeAuthorityMoved => {
                 mob_dsl::MemberWakeRetryableKind::ResumeGateUnavailable
             }
         }
@@ -13237,28 +14568,150 @@ impl RetryableRestoreCause {
     pub(super) fn wake_refusal(self) -> crate::MemberWakeRefusal {
         match self {
             Self::BuildPreparation => crate::MemberWakeRefusal::BuildPreparationRetry,
-            Self::SeatCreateUnavailable | Self::RestoreUnavailable => {
+            Self::SeatCreateUnavailable | Self::RestoreUnavailable | Self::ResumeAuthorityMoved => {
                 crate::MemberWakeRefusal::ResumeGateUnavailable
             }
         }
     }
 }
 
+/// How many resume verdicts one restore of a member takes, the first
+/// included, while its session's durable authority keeps moving under them.
+/// A store-only write of a dormant session commits once and is absorbed by
+/// the next verdict; a restore that meets a write under every one of these
+/// ends for a retry ([`RetryableRestoreCause::ResumeAuthorityMoved`]).
+#[cfg(feature = "runtime-adapter")]
+pub(super) const RESUME_AUTHORITY_VERDICTS: usize = 4;
+
+/// Why the failed provision of a member's durable session is to be retried,
+/// if it is: nothing was provisioned, and the cause clears on its own. The
+/// session's durable authority moved under the resume verdict the provision
+/// carried (the owner's typed reason: a fresh verdict reads the session as
+/// it then stands), or the member's session service could not serve the
+/// build now for a cause [`session_error_is_retryable`] names: the session
+/// answered busy, its store could not serve the build
+/// ([`super::actor::SessionStoreFailureClass::Unavailable`], a transcript
+/// revision conflict with a concurrent writer included), its external write
+/// authority could not be checked without waiting, or the build could not
+/// get its provider credential now.
+///
+/// Two things are read more narrowly here than that classifier reads them.
+/// A session another runtime owner hosts, and a hosting claim that cannot be
+/// taken, clear only when that owner lets go: they fail the member's
+/// restore. Runtime authority that could not be acquired is read by its
+/// reason ([`runtime_authority_reason_clears`]): only a reason that passes
+/// with nothing changed by a person is retried. Every other cause fails the
+/// member's restore, as before, and so does every other resume refusal.
+#[cfg(feature = "runtime-adapter")]
+fn retryable_durable_provision_failure(error: &MobError) -> Option<RetryableRestoreCause> {
+    use crate::error::SessionResumeUnavailableReason;
+    use meerkat_core::service::SessionError;
+
+    fn session_error_clears(error: &SessionError) -> bool {
+        match error {
+            SessionError::WithSettlementFailures { error, .. } => session_error_clears(error),
+            SessionError::ServedElsewhere { .. } | SessionError::HostingUnavailable { .. } => false,
+            SessionError::RuntimeUnavailable { reason } => runtime_authority_reason_clears(*reason),
+            other => session_error_is_retryable(other),
+        }
+    }
+
+    match error {
+        MobError::SharedLifecycleFailure(inner) => retryable_durable_provision_failure(inner),
+        MobError::SessionUnavailableForResume {
+            reason: SessionResumeUnavailableReason::AuthorityChangedDuringMaterialization,
+            ..
+        } => Some(RetryableRestoreCause::ResumeAuthorityMoved),
+        MobError::SessionError(error) if session_error_clears(error) => {
+            Some(RetryableRestoreCause::RestoreUnavailable)
+        }
+        _ => None,
+    }
+}
+
+/// Whether runtime authority that could not be acquired for `reason` can be
+/// acquired by asking again, with nothing changed by a person. It can when
+/// something holds it now (the custody of the controller's credential, the
+/// session's turn boundary, the input's source), when what was observed or
+/// prepared is stale (the authority or the policy changed, the preparation
+/// names another incarnation), when an original's admission is not settled
+/// yet, and when the controller's credential could not be prepared for a
+/// kind that clears on its own
+/// ([`meerkat_core::AuthErrorKind::clears_on_its_own`]).
+///
+/// Every other reason fails the member's restore and is the member's
+/// recorded failure: a policy or an authority that is not there (among
+/// their producers are an owner that is gone and a governed input with no
+/// host, which no waiting changes), an executor or a scope that is not
+/// supported, model facts the client cannot report, a replacement owner that
+/// is not empty, a controller credential that is not usable (it needs a
+/// refresh, a new authorization or a lease; the provider credential path
+/// reads the same facts as not clearing on their own), a credential
+/// preparation that failed for any other kind (a missing key among them),
+/// and a reason this build does not know. The reason's type is
+/// non-exhaustive in another crate, so a reason added later is the member's
+/// recorded failure here until it is named in this function.
+#[cfg(feature = "runtime-adapter")]
+fn runtime_authority_reason_clears(
+    reason: meerkat_core::authorization::ControllerReadinessFailure,
+) -> bool {
+    use meerkat_core::authorization::ControllerReadinessFailure as Reason;
+
+    match reason {
+        Reason::Busy
+        | Reason::AuthorityChanged
+        | Reason::PolicyChanged
+        | Reason::OriginalAdmissionPending
+        | Reason::TurnBoundaryHeld
+        | Reason::SourceHeld
+        | Reason::PreparationStale => true,
+        Reason::CredentialPreparationFailed { kind } => kind.clears_on_its_own(),
+        _ => false,
+    }
+}
+
 /// Whether a member's restore failed for a cause that clears on its own,
 /// with its authority kept: a lifecycle operation on the member's session
 /// (the takeover of its exact attachment) still in flight past the caller's
-/// budget or not yet admitted, whose retry joins it, or a session service
-/// that cannot serve the member now ([`session_error_is_retryable`]). Such a
-/// restore never breaks the member: it ends retryable, and the member stays
-/// Dormant with its boot obligation owed. Any other cause breaks only that
-/// member, with its typed reason.
+/// budget or not yet admitted, whose retry joins it, a session service
+/// that cannot serve the member now ([`session_error_is_retryable`]), or a
+/// resume the session's owner refused because the session's durable
+/// authority moved while its body was read (the next verdict reads it
+/// again). Such a restore never breaks the member: it ends retryable, and
+/// the member stays Dormant with its boot obligation owed. Any other cause
+/// breaks only that member, with its typed reason: every other resume
+/// refusal is one, an archived session that cannot be revived yet included,
+/// although its owner issues that refusal as one that may change.
 pub(super) fn restore_error_is_retryable(error: &MobError) -> bool {
+    use crate::error::SessionResumeUnavailableReason;
+
     match error {
         MobError::LifecycleOperationPending { .. }
         | MobError::LifecycleOperationAdmissionPending { .. } => true,
         MobError::SharedLifecycleFailure(inner) => restore_error_is_retryable(inner),
         MobError::SessionError(error) => session_error_is_retryable(error),
+        MobError::SessionUnavailableForResume { reason, .. } => {
+            *reason == SessionResumeUnavailableReason::AuthorityChangedDuringMaterialization
+        }
         _ => false,
+    }
+}
+
+/// The name of the cause a retryable restore error
+/// ([`restore_error_is_retryable`]) ends its member's restore for: the name
+/// a wake and a start write for a provision that ends the same way
+/// (`RetryableRestoreCause`). The member is not recorded broken for such an
+/// error, so the warning that carries this name is where its host reads it.
+pub(super) fn retryable_restore_cause_name(error: &MobError) -> &'static str {
+    use crate::error::SessionResumeUnavailableReason;
+
+    match error {
+        MobError::SharedLifecycleFailure(inner) => retryable_restore_cause_name(inner),
+        MobError::SessionUnavailableForResume {
+            reason: SessionResumeUnavailableReason::AuthorityChangedDuringMaterialization,
+            ..
+        } => "ResumeAuthorityMoved",
+        _ => "RestoreUnavailable",
     }
 }
 
@@ -13314,6 +14767,23 @@ pub(super) fn session_error_is_retryable(error: &meerkat_core::service::SessionE
     }
 }
 
+/// Whether `error` is the session service's refusal for its limit on
+/// sessions with live work
+/// ([`meerkat_core::service::SessionError::is_session_limit_reached`]), read
+/// from the refusal's typed data and never from its message. The limit
+/// clears when such work ends. [`session_error_is_retryable`] does not name
+/// it: a start's restore pass, and every wake the mob opens or owes itself,
+/// records a member past the limit Broken, and only a wake that answers a
+/// caller for a member that owes no boot work ends retryable for it (the
+/// restore context's `session_limit_is_retryable`).
+pub(super) fn session_limit_refused(error: &MobError) -> bool {
+    match error {
+        MobError::SharedLifecycleFailure(inner) => session_limit_refused(inner),
+        MobError::SessionError(error) => error.is_session_limit_reached(),
+        _ => false,
+    }
+}
+
 /// Whether a seat's first create failed for a cause that clears on its own
 /// ([`session_error_is_retryable`]): the store could not serve the write
 /// now, the session was busy, its runtime authority was unavailable, another
@@ -13324,6 +14794,60 @@ pub(super) fn session_error_is_retryable(error: &meerkat_core::service::SessionE
 #[cfg(feature = "runtime-adapter")]
 fn seat_create_failure_is_retryable(error: &MobError) -> bool {
     matches!(error, MobError::SessionError(error) if session_error_is_retryable(error))
+}
+
+/// Whether `rejection` is what a failed first create left of a seat's
+/// session: the store holds no session authority for it and no catalog
+/// entry of it, so no session document stands for it now, and what the
+/// store does hold is the lifecycle row of the session's runtime, in a
+/// state that is neither retired nor destroyed.
+///
+/// A seat's first create comes after the seat's runtime registration was
+/// prepared. When the create fails, for whatever cause, its rollback
+/// unregisters that registration, and the unregister writes the runtime's
+/// lifecycle row, which is never deleted. The session's owner then answers
+/// a resume verdict for the session with a contradiction: durable rows and
+/// no body.
+///
+/// This is read from the rejection's typed authority and runtime state,
+/// never from its kind alone and never from its text. The owner issues the
+/// same kind for a loaded body that disagrees with its lifecycle: a
+/// committed document has a session authority, and an archived one a
+/// catalog entry or a retired or destroyed runtime. A document the store
+/// never issued an authority for is not told apart from no document here;
+/// under a seat that is still unborn it can only be what this seat's own
+/// unfinished create wrote.
+///
+/// These rows cannot say that no document was ever committed: a committed
+/// snapshot can be removed again (a quarantine clears it). That is what
+/// MobMachine's record says, and only the restore of a seat it records as
+/// unborn asks. By that record no build has created the seat's session, so
+/// these rows are no lost session, and the seat's first create goes on over
+/// them. For a born session the same rows are a session whose body is gone,
+/// and its restore stays refused.
+#[cfg(feature = "runtime-adapter")]
+fn rejection_is_failed_first_create_leftover(
+    rejection: &super::session_service::SessionResumeRejection,
+) -> bool {
+    use super::session_service::ResumeRejectionKind;
+
+    rejection.kind == ResumeRejectionKind::ContradictoryDurableAuthority
+        && !matches!(
+            rejection.runtime_state,
+            Some(meerkat_runtime::RuntimeState::Retired | meerkat_runtime::RuntimeState::Destroyed)
+        )
+        && rejection
+            .authority
+            .observation
+            .as_ref()
+            .is_some_and(|observation| {
+                observation.session_authority().is_none()
+                    && observation.catalog_entry().is_none()
+                    && matches!(
+                        observation.lifecycle(),
+                        meerkat_runtime::store::MachineLifecycleObservation::Decoded { .. }
+                    )
+            })
 }
 
 #[cfg(feature = "runtime-adapter")]
@@ -13444,6 +14968,78 @@ fn member_restore_reapplied<T>(
             entry.agent_identity
         ))
     })
+}
+
+/// The comms runtimes of the members a cold resume restored. Their sessions
+/// were built with the accept of their comms listeners held
+/// (`RuntimeRevivalIntent::ColdRestore`), because the resume restores their
+/// trust rows afterwards, in its trust batch. Dropping this releases them
+/// (`CommsRuntime::release_held_listeners`). The resume makes it before its
+/// first restore and each restore hands it the member's comms runtime as
+/// soon as its provision returns; the resume drops it once the trust batch
+/// has run, and a resume that fails or is dropped before that drops it on
+/// its way out, so a member whose restore handed its runtime over is not
+/// left with listeners that are bound and never accept. (A member whose
+/// provision is still in flight when the resume is dropped has not been
+/// handed over.) A runtime with no held listener is left as it is.
+///
+/// The actor's rebuilds use the same guard where the step that restores a
+/// rebuilt member's trust rows is not the one that built its session: an
+/// explicit Resume holds one for its attempt, a registration reload one for
+/// its revival, and a spawn's activation one for the session its spawn
+/// built. Each releases it by name ([`Self::release`]) once the rows are in,
+/// and drops it on every other way out.
+///
+/// The guard does not keep a runtime alive. A session's comms runtime ends
+/// its listeners when the session drops it, and a later session of the same
+/// member binds the same address: a guard that held the runtime itself
+/// would keep a dead session's listener bound until the guard went. It holds
+/// a weak reference, and a runtime that is gone by the release has nothing
+/// left to release.
+#[cfg(feature = "runtime-adapter")]
+#[derive(Default)]
+pub(super) struct RestoredMemberListeners(
+    std::sync::Mutex<Vec<std::sync::Weak<dyn meerkat_core::agent::CommsRuntime>>>,
+);
+
+#[cfg(feature = "runtime-adapter")]
+impl RestoredMemberListeners {
+    /// Take the comms runtime of the member a restore just provisioned.
+    pub(super) async fn take(&self, provisioner: &dyn MobProvisioner, member_ref: &MemberRef) {
+        if let Some(comms) = provisioner.comms_runtime(member_ref).await {
+            self.hold(comms);
+        }
+    }
+
+    /// Remember `comms` until this guard is released or dropped.
+    pub(super) fn hold(&self, comms: Arc<dyn meerkat_core::agent::CommsRuntime>) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Arc::downgrade(&comms));
+    }
+
+    /// Release the listeners of every runtime taken so far that still
+    /// lives. The guard remembers none of them afterwards and can take
+    /// others.
+    pub(super) fn release(&self) {
+        let runtimes = std::mem::take(
+            &mut *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for comms in runtimes.iter().filter_map(std::sync::Weak::upgrade) {
+            comms.release_held_listeners();
+        }
+    }
+}
+
+#[cfg(feature = "runtime-adapter")]
+impl Drop for RestoredMemberListeners {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 /// Restore `restore_set` (see [`resume_restore_set`]) in a cold resume.
@@ -13920,10 +15516,16 @@ async fn apply_member_restore_step(
         }
         MemberRestoreStep::Planned(plan) => plan,
         MemberRestoreStep::InTurn => {
+            let Some(roster) = commit.roster.building() else {
+                return Err(MobError::Internal(format!(
+                    "the restore of '{}' was left to its turn, which only a boot's own roster serves",
+                    candidate.entry.agent_identity
+                )));
+            };
             let fork_rule = super::fork_build::fork_overlay_rule(
                 &candidate.entry,
                 &ctx.definition.id,
-                |identity| commit.roster.get(identity),
+                |identity| roster.get(identity),
                 commit.authority.state(),
             );
             Box::pin(restore_resumed_member(
@@ -13938,6 +15540,45 @@ async fn apply_member_restore_step(
         }
     };
     apply_member_restore_plan(ctx, commit, successors, &candidate.entry, plan).await
+}
+
+/// Join the exit of the session actor that a release, a retirement or a stop
+/// of the member removed in this process, before the member's durable
+/// session `bridge_session_id` is resumed. In a process that removed no
+/// actor of the session (a boot) the service retains none and the join
+/// returns at once, as it does on a service that retains no removed actor.
+///
+/// The join is bounded by a retirement's whole budget
+/// ([`super::provisioner::MEMBER_RETIRE_TOTAL_TIMEOUT`]), the time the
+/// removal itself was given. `Some(reason)` says the actor was still ending
+/// at the bound: the member's restore ends retryable
+/// ([`RetryableRestoreCause::RestoreUnavailable`]) with no resume verdict
+/// read and nothing provisioned, and the member's next wake joins the exit
+/// again. A wake holds its member's effect slot while it waits here, and
+/// nothing of the mob's actor. A start waits here in its restore pass: the
+/// member's plan keeps one of the pass's places
+/// ([`MobBuilder::with_resume_restore_concurrency`]) and the members after
+/// it in roster order are applied only after it, so the start answers later
+/// by up to one bound for each member that waits here; members that wait
+/// at the same time share it.
+#[cfg(feature = "runtime-adapter")]
+async fn previous_session_actor_still_ending(
+    session_service: &dyn MobSessionService,
+    bridge_session_id: &SessionId,
+) -> Option<String> {
+    let bound = super::provisioner::MEMBER_RETIRE_TOTAL_TIMEOUT;
+    tokio::time::timeout(
+        bound,
+        session_service.await_removed_actor_exit(bridge_session_id),
+    )
+    .await
+    .is_err()
+    .then(|| {
+        format!(
+            "the previous session actor of durable session '{bridge_session_id}' was still \
+             ending after {bound:?}; the session is resumed once it has ended"
+        )
+    })
 }
 
 /// Restore one member up to and including its provision, writing nothing
@@ -13956,6 +15597,24 @@ async fn apply_member_restore_step(
 /// never built passes `None`.
 #[cfg(feature = "runtime-adapter")]
 pub(super) async fn restore_resumed_member(
+    ctx: &ResumeMemberRestoreContext<'_>,
+    candidate: &ResumeRestoreCandidate,
+    base: &crate::machines::mob_machine::MobMachineAuthority,
+    fork_rule: super::fork_build::ForkOverlayRule,
+    restored_overlays: &BTreeMap<AgentIdentity, Option<Arc<dyn AgentToolDispatcher>>>,
+    retained: Option<&super::fork_build::RetainedMemberOverlay>,
+) -> Result<MemberRestorePlan, MobError> {
+    // The body is built in a frame of its own: a caller holds this
+    // function's arguments and a pointer, not the body's whole future.
+    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+        restore_resumed_member_body(ctx, candidate, base, fork_rule, restored_overlays, retained)
+    })
+    .await
+}
+
+/// [`restore_resumed_member`]'s body, built in a frame of its own.
+#[cfg(feature = "runtime-adapter")]
+async fn restore_resumed_member_body(
     ctx: &ResumeMemberRestoreContext<'_>,
     candidate: &ResumeRestoreCandidate,
     base: &crate::machines::mob_machine::MobMachineAuthority,
@@ -14077,6 +15736,11 @@ pub(super) async fn restore_resumed_member(
     // for good, on labels its row may not hold, and its host is not asked.
     let mut row_unavailable = None;
     let mut owed_row_labels = None;
+    // The same read gives the tool families the row switches for the
+    // identity: this build applies them to the profile it resolves, after
+    // the host's answer below, and records them nowhere, so a family the
+    // row does not name follows the profile at the next build.
+    let mut row_tool_overrides = None;
     if store_owned_seat && let Some(store) = ctx.tool_handle.identity_member.as_ref() {
         use super::identity_change::StoreOwnedSeatRow;
         match super::identity_change::store_owned_seat_row(
@@ -14090,10 +15754,16 @@ pub(super) async fn restore_resumed_member(
                 labels,
                 label_restamp_owed,
                 adopted_from_roster,
-            }) if label_restamp_owed || (adopted_from_roster && candidate.seat_as_adopted) => {
-                owed_row_labels = Some(labels);
+                tool_overrides,
+            }) => {
+                row_tool_overrides = Some(tool_overrides);
+                if label_restamp_owed || (adopted_from_roster && candidate.seat_as_adopted) {
+                    owed_row_labels = Some(labels);
+                }
             }
-            Ok(StoreOwnedSeatRow::Row { .. } | StoreOwnedSeatRow::Absent) => {}
+            Ok(StoreOwnedSeatRow::Absent) => {
+                row_tool_overrides = Some(crate::identity::IdentityToolOverrides::default());
+            }
             Ok(StoreOwnedSeatRow::Unreadable) => {
                 row_unavailable = Some(format!(
                     "the identity store holds a row of store-owned '{}' that this build cannot \
@@ -14114,18 +15784,38 @@ pub(super) async fn restore_resumed_member(
     if owed_row_labels.is_some() {
         restore_request.labels = Some(seat_labels.clone());
     }
+    // The host's answer is awaited for the mob's wake bound and no longer: a
+    // composition it has not answered by then is dropped (it changes the
+    // request only once the host answered), and this build ends for a retry
+    // that asks it again.
+    let mut host_unanswered = None;
     if store_owned_seat
         && row_unavailable.is_none()
         && let Some(preparer) = ctx.member_build_preparer
-        && let Err(refusal) = Box::pin(super::member_build_preparer::compose_store_owned_seat(
-            preparer.as_ref(),
-            ctx.host_read_handle.clone(),
-            &mut restore_request,
-            seat_session_unborn,
-        ))
-        .await
     {
-        seat_refusal = Some(refusal);
+        match tokio::time::timeout(
+            ctx.host_build_preparation_bound,
+            meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                super::member_build_preparer::compose_store_owned_seat(
+                    preparer.as_ref(),
+                    ctx.host_read_handle.clone(),
+                    &mut restore_request,
+                    seat_session_unborn,
+                )
+            }),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(refusal)) => seat_refusal = Some(refusal),
+            Err(_elapsed) => {
+                host_unanswered = Some(super::member_build_preparer::host_unanswered_reason(
+                    &entry.agent_identity,
+                    "the composition of its seat",
+                    ctx.host_build_preparation_bound,
+                ));
+            }
+        }
     }
     // A customizer refusal (a host policy that is not configured, say) fails
     // this member's restore with the refusal as its diagnostic; the rest of
@@ -14333,7 +16023,12 @@ pub(super) async fn restore_resumed_member(
         overlay: restore_overlay.clone(),
         overlay_origin: restore_overlay_origin,
         dispatch_admission: restore_spec.tool_dispatch_admission.is_some(),
-        profile_override: restore_spec.override_profile.clone(),
+        // The roster entry keeps no copy of a council source restriction,
+        // whoever supplied the profile (see `member_record_of`).
+        profile_override: restore_spec
+            .override_profile
+            .as_ref()
+            .map(crate::council_restriction::member_record_of),
         model_override: restore_spec.model_override.clone(),
     };
     let seated = SeatedMemberRestore {
@@ -14342,45 +16037,82 @@ pub(super) async fn restore_resumed_member(
         restore_overlay,
         seat_refusal,
         row_unavailable,
+        host_unanswered,
+        row_tool_overrides,
     };
 
-    let outcome = if matches!(entry.member_ref, MemberRef::Session { .. })
-        && session_service.supports_persistent_sessions()
-    {
+    let persistent_session = matches!(entry.member_ref, MemberRef::Session { .. })
+        && session_service.supports_persistent_sessions();
+    // A release, a retirement and a stop of the member answer once its
+    // registration is closed. The session actor they removed ends afterwards,
+    // and until its task has ended its agent still holds the session's
+    // identity claim: a restore that built the session in that stretch (the
+    // wake of a member released a moment earlier) was refused the identity
+    // with no live session to adopt. The restore joins that exit first, before
+    // it reads the session's resume verdict.
+    let previous_actor_still_ending = if persistent_session {
+        previous_session_actor_still_ending(session_service.as_ref(), &bridge_session_id).await
+    } else {
+        None
+    };
+    let outcome = if let Some(reason) = previous_actor_still_ending {
+        SeatedMemberRestoreOutcome::Retryable {
+            reason,
+            cause: RetryableRestoreCause::RestoreUnavailable,
+        }
+    } else if persistent_session {
+        use super::session_service::ResumeRejectionKind;
+
         // Typed observation FIRST: Active and Revivable both flow into the
         // resumed provisioning/revival transaction below; only a genuinely
-        // ABSENT session may trigger the replacement search, or the create
-        // of a seat's unborn session;
+        // ABSENT session may trigger the replacement search, and only a
+        // seat's unborn session is created: where the session is absent, or
+        // where nothing stands for it but what a failed first create of the
+        // seat left;
         // archived-but-not-revivable is a typed refusal (the transcript is
         // intact on disk; rotating to a replacement session would silently
         // abandon it).
-        match session_service
-            .materialize_session_resume_verdict(&bridge_session_id)
-            .await
-            .inspect_err(|error| {
-                // #1813: the start refuses, typed, rather than recover a
-                // session another runtime owner hosts. The error names the
-                // session; this names the member and the remedy.
-                if matches!(
-                    error,
-                    meerkat_core::service::SessionError::ServedElsewhere { .. }
-                        | meerkat_core::service::SessionError::HostingUnavailable { .. }
-                ) {
-                    tracing::error!(
-                        member = %entry.agent_identity,
-                        session_id = %bridge_session_id,
-                        %error,
-                        "this runtime owner cannot host an active member's session; the \
-                         mob start refuses rather than recover it. Stop the runtime owner \
-                         that hosts the session, or wait until it releases it, then start \
-                         the mob again"
-                    );
-                }
-            })? {
-            verdict @ super::session_service::SessionResumeVerdict::ResumeAuthorized { .. } => {
-                let authorized_resume = verdict.into_authorized().expect("authorized verdict");
-                SeatedMemberRestoreOutcome::Provision(Box::new(
-                    provision_durable_member_restore(
+        //
+        // The session's durable authority can move under a verdict: a
+        // store-only write of the dormant session (an operator-instruction
+        // record, say) commits between the verdict's own reads, or between
+        // the verdict and the provision, which checks it again. Such a write
+        // commits once. The restore then takes a fresh verdict, which reads
+        // the session as it then stands, and provisions from that one. A
+        // session whose authority moves under every verdict the restore
+        // takes ends it for a retry, with nothing provisioned.
+        let mut verdicts = 0;
+        loop {
+            verdicts += 1;
+            let takes_another_verdict = verdicts < RESUME_AUTHORITY_VERDICTS;
+            match session_service
+                .materialize_session_resume_verdict(&bridge_session_id)
+                .await
+                .inspect_err(|error| {
+                    // #1813: the start refuses, typed, rather than recover a
+                    // session another runtime owner hosts. The error names the
+                    // session; this names the member and the remedy.
+                    if matches!(
+                        error,
+                        meerkat_core::service::SessionError::ServedElsewhere { .. }
+                            | meerkat_core::service::SessionError::HostingUnavailable { .. }
+                    ) {
+                        tracing::error!(
+                            member = %entry.agent_identity,
+                            session_id = %bridge_session_id,
+                            %error,
+                            "this runtime owner cannot host an active member's session; the \
+                             mob start refuses rather than recover it. Stop the runtime owner \
+                             that hosts the session, or wait until it releases it, then start \
+                             the mob again"
+                        );
+                    }
+                })? {
+                verdict @ super::session_service::SessionResumeVerdict::ResumeAuthorized {
+                    ..
+                } => {
+                    let authorized_resume = verdict.into_authorized().expect("authorized verdict");
+                    let provision = provision_durable_member_restore(
                         ctx,
                         entry,
                         &seated,
@@ -14388,35 +16120,90 @@ pub(super) async fn restore_resumed_member(
                         authorized_resume,
                         base,
                     )
-                    .await?,
-                ))
-            }
-            super::session_service::SessionResumeVerdict::Rejected(rejection)
-                if rejection.kind != super::session_service::ResumeRejectionKind::Absent =>
-            {
-                let hold = rejection.durable_resume_hold();
-                SeatedMemberRestoreOutcome::Refused(super::handle::RestoreFailureDiagnostic {
-                    hold,
-                    ..member_restore_failure(&bridge_session_id, rejection.detail)
-                })
-            }
-            super::session_service::SessionResumeVerdict::Rejected(_) if seat_session_unborn => {
-                SeatedMemberRestoreOutcome::Provision(Box::new(
-                    provision_fresh_member_restore(
-                        ctx,
-                        entry,
-                        &seated,
-                        &bridge_session_id,
-                        base,
-                        FreshRestoreSession::UnbornSeat,
-                    )
-                    .await?,
-                ))
-            }
-            super::session_service::SessionResumeVerdict::Rejected(_) => {
-                SeatedMemberRestoreOutcome::SuccessorNeeded {
-                    bridge_session_id: bridge_session_id.clone(),
-                    seated: Box::new(seated),
+                    .await?;
+                    if takes_another_verdict
+                        && matches!(
+                            provision.outcome,
+                            MemberRestoreProvisionOutcome::Retryable {
+                                cause: RetryableRestoreCause::ResumeAuthorityMoved,
+                                ..
+                            }
+                        )
+                    {
+                        tracing::debug!(
+                            member = %entry.agent_identity,
+                            session_id = %bridge_session_id,
+                            verdicts,
+                            "the session's durable authority moved under its resume verdict; \
+                             the restore takes a fresh verdict"
+                        );
+                        continue;
+                    }
+                    break SeatedMemberRestoreOutcome::Provision(Box::new(provision));
+                }
+                // Only this refusal is read again. Every other one is recorded
+                // at its first verdict, an archived session that cannot be
+                // revived yet included, although its owner issues that
+                // refusal as one that may change too.
+                super::session_service::SessionResumeVerdict::Rejected(rejection)
+                    if rejection.kind
+                        == ResumeRejectionKind::AuthorityChangedDuringMaterialization =>
+                {
+                    if takes_another_verdict {
+                        tracing::debug!(
+                            member = %entry.agent_identity,
+                            session_id = %bridge_session_id,
+                            verdicts,
+                            "the session's durable authority moved while its resume verdict \
+                             was read; the restore takes a fresh verdict"
+                        );
+                        continue;
+                    }
+                    break SeatedMemberRestoreOutcome::Retryable {
+                        reason: rejection.detail,
+                        cause: RetryableRestoreCause::ResumeAuthorityMoved,
+                    };
+                }
+                // An unborn seat's session is created by the seat's first
+                // materialization, under the id the seat named. There is no
+                // session to resume: its owner answers that none exists, or
+                // that it holds only what a failed first create of the seat
+                // left ([`rejection_is_failed_first_create_leftover`]), which
+                // is no session either. A seat that finds a session an
+                // earlier create left is authorized above and adopts it.
+                super::session_service::SessionResumeVerdict::Rejected(rejection)
+                    if seat_session_unborn
+                        && (rejection.kind == ResumeRejectionKind::Absent
+                            || rejection_is_failed_first_create_leftover(&rejection)) =>
+                {
+                    break SeatedMemberRestoreOutcome::Provision(Box::new(
+                        provision_fresh_member_restore(
+                            ctx,
+                            entry,
+                            &seated,
+                            &bridge_session_id,
+                            base,
+                            FreshRestoreSession::UnbornSeat,
+                        )
+                        .await?,
+                    ));
+                }
+                super::session_service::SessionResumeVerdict::Rejected(rejection)
+                    if rejection.kind != ResumeRejectionKind::Absent =>
+                {
+                    let hold = rejection.durable_resume_hold();
+                    break SeatedMemberRestoreOutcome::Refused(
+                        super::handle::RestoreFailureDiagnostic {
+                            hold,
+                            ..member_restore_failure(&bridge_session_id, rejection.detail)
+                        },
+                    );
+                }
+                super::session_service::SessionResumeVerdict::Rejected(_) => {
+                    break SeatedMemberRestoreOutcome::SuccessorNeeded {
+                        bridge_session_id: bridge_session_id.clone(),
+                        seated: Box::new(seated),
+                    };
                 }
             }
         }
@@ -14472,6 +16259,13 @@ async fn unstage_member_build_hold(ctx: &ResumeMemberRestoreContext<'_>, session
 /// restore retryable first, as a store that cannot serve the member now
 /// ([`RetryableRestoreCause::RestoreUnavailable`]): the host was asked
 /// nothing and is asked nothing.
+///
+/// The host's answer is awaited for the mob's wake bound
+/// (`ctx.host_build_preparation_bound`) and no longer. A preparation it has
+/// not answered by then is dropped, and so is `host_unanswered`, a
+/// composition of the seat it did not answer: the restore ends retryable the
+/// same way, with nothing provisioned, and the host's own retry is not
+/// recorded, since it asked for none. The member's next wake asks it again.
 #[cfg(feature = "runtime-adapter")]
 async fn prepare_member_build_before_provision(
     ctx: &ResumeMemberRestoreContext<'_>,
@@ -14480,7 +16274,11 @@ async fn prepare_member_build_before_provision(
     authority: &crate::machines::mob_machine::MobMachineAuthority,
     seated: &SeatedMemberRestore,
 ) -> Result<Option<MemberRestoreProvisionOutcome>, MobError> {
-    if let Some(reason) = &seated.row_unavailable {
+    if let Some(reason) = seated
+        .row_unavailable
+        .as_ref()
+        .or(seated.host_unanswered.as_ref())
+    {
         return Ok(Some(MemberRestoreProvisionOutcome::Retryable {
             reason: reason.clone(),
             cause: RetryableRestoreCause::RestoreUnavailable,
@@ -14516,7 +16314,22 @@ async fn prepare_member_build_before_provision(
             &entry.agent_identity,
         ),
     };
-    match preparer.prepare_member_build(request).await {
+    let Ok(answer) = tokio::time::timeout(
+        ctx.host_build_preparation_bound,
+        preparer.prepare_member_build(request),
+    )
+    .await
+    else {
+        return Ok(Some(MemberRestoreProvisionOutcome::Retryable {
+            reason: super::member_build_preparer::host_unanswered_reason(
+                &entry.agent_identity,
+                "the preparation of its build",
+                ctx.host_build_preparation_bound,
+            ),
+            cause: RetryableRestoreCause::RestoreUnavailable,
+        }));
+    };
+    match answer {
         Ok(super::MemberBuildPrepared::Prepared) => Ok(None),
         Ok(super::MemberBuildPrepared::HoldUntilReleased) => {
             ctx.provisioner
@@ -14535,6 +16348,31 @@ async fn prepare_member_build_before_provision(
 /// `authorized_resume` admits it, on the member's own fork of `base`.
 #[cfg(feature = "runtime-adapter")]
 pub(super) async fn provision_durable_member_restore(
+    ctx: &ResumeMemberRestoreContext<'_>,
+    entry: &RosterEntry,
+    seated: &SeatedMemberRestore,
+    bridge_session_id: &SessionId,
+    authorized_resume: super::session_service::AuthorizedSessionResume,
+    base: &crate::machines::mob_machine::MobMachineAuthority,
+) -> Result<MemberRestoreProvision, MobError> {
+    // The body is built in a frame of its own: a caller holds this
+    // function's arguments and a pointer, not the body's whole future.
+    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+        provision_durable_member_restore_body(
+            ctx,
+            entry,
+            seated,
+            bridge_session_id,
+            authorized_resume,
+            base,
+        )
+    })
+    .await
+}
+
+/// [`provision_durable_member_restore`]'s body, built in a frame of its own.
+#[cfg(feature = "runtime-adapter")]
+async fn provision_durable_member_restore_body(
     ctx: &ResumeMemberRestoreContext<'_>,
     entry: &RosterEntry,
     seated: &SeatedMemberRestore,
@@ -14567,9 +16405,31 @@ pub(super) async fn provision_durable_member_restore(
         &mut profile,
         restore_spec.resume_provider_params.as_ref(),
     );
-    if restore_spec.inherited_tool_filter.is_some() && restore_profile_override.is_none() {
-        build::open_profile_tool_categories_for_inherited_filter(&mut profile);
-    }
+    let ceiling = if seated.row_tool_overrides.is_some() {
+        match super::identity_change::committed_rebuild_ceiling(
+            &stored_session,
+            bridge_session_id,
+            restore_spec.inherited_tool_filter.as_ref(),
+        ) {
+            Ok(ceiling) => ceiling,
+            Err(error) => {
+                return Ok(MemberRestoreProvision::failed(
+                    profile,
+                    PROFILE_CONTEXT,
+                    member_restore_failure(bridge_session_id, error.to_string()),
+                ));
+            }
+        }
+    } else {
+        restore_spec.inherited_tool_filter.clone()
+    };
+    super::identity_change::compose_build_tools(
+        &mut profile,
+        seated.row_tool_overrides.as_ref(),
+        definition,
+        ceiling.as_ref(),
+        restore_profile_override.is_some(),
+    );
     // The member's own fork of the recovered authority stands in for the
     // provision authority: its turn applies the same inputs to the mob's.
     let mut authority = base.fork();
@@ -14594,37 +16454,62 @@ pub(super) async fn provision_durable_member_restore(
         &profile,
     )
     .await?;
-    let resumed_config = build::build_resumed_agent_config(build::BuildResumedAgentConfigParams {
-        base: build::BuildAgentConfigParams {
-            mob_id: &definition.id,
-            profile_name: &entry.role,
-            agent_identity: &entry.agent_identity,
-            profile: &build_profile,
-            definition,
-            realm_profile_store: ctx.realm_profile_store,
-            external_tools: compose_external_tools_for_profile(
-                &profile,
-                ctx.tool_bundles,
-                ctx.tool_handle.clone(),
-                default_ext,
-                seated.restore_overlay.clone(),
-                None,
-            )?,
-            compaction_curator_override: restore_spec.compaction_curator_override.clone(),
-            context: restore_spec.context.clone(),
-            labels: Some(restore_labels.clone()),
-            additional_instructions: restore_spec.additional_instructions.clone(),
-            shell_env: restore_spec.shell_env.clone(),
-            mob_tool_authority_context: None,
-            mob_incarnation: Some(ctx.tool_handle.live_incarnation()),
-            inherited_tool_filter: restore_spec.inherited_tool_filter.clone(),
-            tool_access_policy: restore_spec.tool_access_policy.clone(),
-            system_prompt_override: restore_spec.system_prompt_override.clone(),
+    // The tool discovery choice the member's build carries: resolved once,
+    // for the composition of its local tool sources and for the build. A
+    // failure to read the role's realm profile here is the failure the
+    // build itself would meet.
+    let tool_discovery = match build::member_tool_discovery(
+        definition,
+        &entry.role,
+        &build_profile,
+        ctx.realm_profile_store,
+    )
+    .await
+    {
+        Ok(tool_discovery) => tool_discovery,
+        Err(error) => {
+            return Ok(MemberRestoreProvision::failed(
+                profile,
+                PROFILE_CONTEXT,
+                member_restore_failure(bridge_session_id, error.to_string()),
+            ));
+        }
+    };
+    let resumed_config = build::build_resumed_agent_config_under(
+        build::BuildResumedAgentConfigParams {
+            base: build::BuildAgentConfigParams {
+                mob_id: &definition.id,
+                profile_name: &entry.role,
+                agent_identity: &entry.agent_identity,
+                profile: &build_profile,
+                definition,
+                realm_profile_store: ctx.realm_profile_store,
+                external_tools: compose_external_tools_for_profile(
+                    &profile,
+                    &tool_discovery,
+                    ctx.tool_bundles,
+                    ctx.tool_handle.clone(),
+                    default_ext,
+                    seated.restore_overlay.clone(),
+                    None,
+                )?,
+                compaction_curator_override: restore_spec.compaction_curator_override.clone(),
+                context: restore_spec.context.clone(),
+                labels: Some(restore_labels.clone()),
+                additional_instructions: restore_spec.additional_instructions.clone(),
+                shell_env: restore_spec.shell_env.clone(),
+                mob_tool_authority_context: None,
+                mob_incarnation: Some(ctx.tool_handle.live_incarnation()),
+                inherited_tool_filter: ceiling,
+                tool_access_policy: restore_spec.tool_access_policy.clone(),
+                system_prompt_override: restore_spec.system_prompt_override.clone(),
+            },
+            expected_session_id: bridge_session_id,
+            resume_from_role: seated.restore_resume_from_role.as_ref(),
+            resumed_session: stored_session,
         },
-        expected_session_id: bridge_session_id,
-        resume_from_role: seated.restore_resume_from_role.as_ref(),
-        resumed_session: stored_session,
-    })
+        &tool_discovery,
+    )
     .await;
     let mut resumed_config = match resumed_config {
         Ok(config) => config,
@@ -14757,10 +16642,15 @@ pub(super) async fn provision_durable_member_restore(
             runtime_revival_intent: super::provisioner::RuntimeRevivalIntent::ColdRestore,
             held_bound: None,
             continuity_intent,
+            // A restore rebuilds the roster's own incarnation of the member.
+            member_generation: Some(entry.generation),
         })
         .await
     {
         Ok(receipt) => {
+            if let Some(held) = ctx.restored_listeners {
+                held.take(ctx.provisioner, &receipt.member_ref).await;
+            }
             let created_bridge_session_id = receipt
                 .member_ref
                 .bridge_session_id()
@@ -14828,6 +16718,44 @@ pub(super) async fn provision_durable_member_restore(
                     None => MemberRestoreProvisionOutcome::AlreadyLive {
                         bridge_session_id: bridge_session_id.clone(),
                     },
+                }
+            } else if identity_in_use {
+                // The build was refused this session's identity and no
+                // session of it is live to adopt: another holder in this
+                // process still has the identity, and the restore had nothing
+                // to wait for (a session actor that is still ending on a
+                // service that retains no removed actor, so the join before
+                // the resume verdict returned at once). Nothing was
+                // provisioned, and a holder that is ending gives the identity
+                // back: the member is not broken for it, and its next wake
+                // asks again. A holder that keeps the identity keeps the
+                // member Dormant; each wake is then refused with this cause
+                // and written as a warning that names the session.
+                MemberRestoreProvisionOutcome::Retryable {
+                    reason: format!(
+                        "the identity of durable session '{bridge_session_id}' is still held in \
+                         this process and the session is not live: {error}"
+                    ),
+                    cause: RetryableRestoreCause::RestoreUnavailable,
+                }
+            } else if let Some(cause) = retryable_durable_provision_failure(&error).or_else(|| {
+                // The session limit is such a cause only for a wake that
+                // answers a caller, of a member that owes no boot work:
+                // every other restore records a member past it Broken.
+                (ctx.session_limit_is_retryable && session_limit_refused(&error))
+                    .then_some(RetryableRestoreCause::RestoreUnavailable)
+            }) {
+                // Nothing was provisioned (the provision's own transaction
+                // rolled its preparation back), and the cause clears on its
+                // own: the member is not broken for it. Its restore takes a
+                // fresh verdict now, or is retried at the member's next
+                // wake.
+                MemberRestoreProvisionOutcome::Retryable {
+                    reason: format!(
+                        "the restore of durable session '{bridge_session_id}' could not finish \
+                         now: {error}"
+                    ),
+                    cause,
                 }
             } else {
                 // The provision's refusal slot is the only source of this
@@ -14924,6 +16852,24 @@ async fn provision_fresh_member_restore(
     base: &crate::machines::mob_machine::MobMachineAuthority,
     session: FreshRestoreSession,
 ) -> Result<MemberRestoreProvision, MobError> {
+    // The body is built in a frame of its own: a caller holds this
+    // function's arguments and a pointer, not the body's whole future.
+    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+        provision_fresh_member_restore_body(ctx, entry, seated, bridge_session_id, base, session)
+    })
+    .await
+}
+
+/// [`provision_fresh_member_restore`]'s body, built in a frame of its own.
+#[cfg(feature = "runtime-adapter")]
+async fn provision_fresh_member_restore_body(
+    ctx: &ResumeMemberRestoreContext<'_>,
+    entry: &RosterEntry,
+    seated: &SeatedMemberRestore,
+    bridge_session_id: &SessionId,
+    base: &crate::machines::mob_machine::MobMachineAuthority,
+    session: FreshRestoreSession,
+) -> Result<MemberRestoreProvision, MobError> {
     const PROFILE_CONTEXT: &str = RESUME_RECREATE_MEMBER_PROFILE_AUTHORITY;
     let definition = ctx.definition;
     let restore_spec = &seated.restore_spec;
@@ -14947,9 +16893,13 @@ async fn provision_fresh_member_restore(
         &mut profile,
         restore_spec.resume_provider_params.as_ref(),
     );
-    if restore_spec.inherited_tool_filter.is_some() && restore_profile_override.is_none() {
-        build::open_profile_tool_categories_for_inherited_filter(&mut profile);
-    }
+    super::identity_change::compose_build_tools(
+        &mut profile,
+        seated.row_tool_overrides.as_ref(),
+        definition,
+        restore_spec.inherited_tool_filter.as_ref(),
+        restore_profile_override.is_some(),
+    );
     let outcome = match provision_fresh_member_session(
         ctx,
         entry,
@@ -14967,12 +16917,16 @@ async fn provision_fresh_member_restore(
         // refused it: a start or a wake goes on with every other member. A
         // cause that clears on its own leaves the member Dormant with its
         // session unborn, for a later delivery to wake; any other breaks it.
+        // The session limit is such a cause only for a wake that answers a
+        // caller, of a member that owes no boot work.
         Err(error) if session == FreshRestoreSession::UnbornSeat => {
             let reason = format!(
                 "failed to create the session of member '{}': {error}",
                 entry.agent_identity
             );
-            if seat_create_failure_is_retryable(&error) {
+            if seat_create_failure_is_retryable(&error)
+                || (ctx.session_limit_is_retryable && session_limit_refused(&error))
+            {
                 MemberRestoreProvisionOutcome::Retryable {
                     reason,
                     cause: RetryableRestoreCause::SeatCreateUnavailable,
@@ -15036,32 +16990,45 @@ async fn provision_fresh_member_session(
         profile,
     )
     .await?;
-    let mut config = build::build_agent_config(build::BuildAgentConfigParams {
-        mob_id: &definition.id,
-        profile_name: &entry.role,
-        agent_identity: &entry.agent_identity,
-        profile: &build_profile,
+    // The tool discovery choice the member's build carries: resolved once,
+    // for the composition of its local tool sources and for the build.
+    let tool_discovery = build::member_tool_discovery(
         definition,
-        realm_profile_store: ctx.realm_profile_store,
-        external_tools: compose_external_tools_for_profile(
-            profile,
-            ctx.tool_bundles,
-            ctx.tool_handle.clone(),
-            default_ext_fresh,
-            seated.restore_overlay.clone(),
-            None,
-        )?,
-        compaction_curator_override: restore_spec.compaction_curator_override.clone(),
-        context: restore_spec.context.clone(),
-        labels: Some(restore_labels),
-        additional_instructions: restore_spec.additional_instructions.clone(),
-        shell_env: restore_spec.shell_env.clone(),
-        mob_tool_authority_context: None,
-        mob_incarnation: Some(ctx.tool_handle.live_incarnation()),
-        inherited_tool_filter: restore_spec.inherited_tool_filter.clone(),
-        tool_access_policy: restore_spec.tool_access_policy.clone(),
-        system_prompt_override: restore_spec.system_prompt_override.clone(),
-    })
+        &entry.role,
+        &build_profile,
+        ctx.realm_profile_store,
+    )
+    .await?;
+    let mut config = build::build_agent_config_under(
+        build::BuildAgentConfigParams {
+            mob_id: &definition.id,
+            profile_name: &entry.role,
+            agent_identity: &entry.agent_identity,
+            profile: &build_profile,
+            definition,
+            realm_profile_store: ctx.realm_profile_store,
+            external_tools: compose_external_tools_for_profile(
+                profile,
+                &tool_discovery,
+                ctx.tool_bundles,
+                ctx.tool_handle.clone(),
+                default_ext_fresh,
+                seated.restore_overlay.clone(),
+                None,
+            )?,
+            compaction_curator_override: restore_spec.compaction_curator_override.clone(),
+            context: restore_spec.context.clone(),
+            labels: Some(restore_labels),
+            additional_instructions: restore_spec.additional_instructions.clone(),
+            shell_env: restore_spec.shell_env.clone(),
+            mob_tool_authority_context: None,
+            mob_incarnation: Some(ctx.tool_handle.live_incarnation()),
+            inherited_tool_filter: restore_spec.inherited_tool_filter.clone(),
+            tool_access_policy: restore_spec.tool_access_policy.clone(),
+            system_prompt_override: restore_spec.system_prompt_override.clone(),
+        },
+        &tool_discovery,
+    )
     .await?;
     super::tools::attach_declared_bundle_tools(
         &mut config,
@@ -15119,6 +17086,8 @@ async fn provision_fresh_member_session(
         runtime_revival_intent: super::provisioner::RuntimeRevivalIntent::ColdRestore,
         held_bound: None,
         continuity_intent,
+        // A restore rebuilds the roster's own incarnation of the member.
+        member_generation: Some(entry.generation),
     };
     if session == FreshRestoreSession::UnbornSeat {
         provision_request
@@ -15186,7 +17155,12 @@ async fn provision_fresh_member_session(
         return Ok(outcome);
     }
     let receipt = match ctx.provisioner.provision_member(provision_request).await {
-        Ok(receipt) => receipt,
+        Ok(receipt) => {
+            if let Some(held) = ctx.restored_listeners {
+                held.take(ctx.provisioner, &receipt.member_ref).await;
+            }
+            receipt
+        }
         Err(error) => {
             unstage_member_build_hold(ctx, &admitted_bridge_session_id).await;
             // A host refusal of this member's registration breaks only this
@@ -15245,6 +17219,23 @@ pub(super) async fn apply_member_restore_plan(
     entry: &RosterEntry,
     plan: MemberRestorePlan,
 ) -> Result<(), MobError> {
+    // The body is built in a frame of its own: a caller holds this
+    // function's arguments and a pointer, not the body's whole future.
+    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+        apply_member_restore_plan_body(ctx, commit, successors, entry, plan)
+    })
+    .await
+}
+
+/// [`apply_member_restore_plan`]'s body, built in a frame of its own.
+#[cfg(feature = "runtime-adapter")]
+async fn apply_member_restore_plan_body(
+    ctx: &ResumeMemberRestoreContext<'_>,
+    commit: &mut MemberRestoreCommit<'_>,
+    successors: &mut MemberSuccessorSearch<'_>,
+    entry: &RosterEntry,
+    plan: MemberRestorePlan,
+) -> Result<(), MobError> {
     let (seating, outcome) = match plan {
         // The member's live actor serves its bound session: nothing is
         // provisioned, and the attempt that authorized this materialization
@@ -15269,42 +17260,51 @@ pub(super) async fn apply_member_restore_plan(
     // Seed the actor's retention map with the overlay the member is
     // actually restored with: a later machine-authorized revival recomposes
     // it, and a fork of the member inherits it (and persists whether it was
-    // the member's own).
-    commit.per_spawn_external_tools_seed.retain(
-        &entry.agent_identity,
-        seating.overlay.clone(),
-        seating.overlay_origin,
-    );
-    // And whether it is restored under a tool dispatch admission: what a
-    // fork of it observes of its lineage.
+    // the member's own). And whether it is restored under a tool dispatch
+    // admission: what a fork of it observes of its lineage.
     commit
         .per_spawn_external_tools_seed
-        .retain_dispatch_admission(&entry.agent_identity, seating.dispatch_admission);
+        .retain_seating(
+            &entry.agent_identity,
+            seating.overlay.clone(),
+            seating.overlay_origin,
+            seating.dispatch_admission,
+        )
+        .await;
     commit
         .restored_overlays
         .insert(entry.agent_identity.clone(), seating.overlay);
-    if let Some(roster_entry) = commit.roster.get_by_identity_mut(&entry.agent_identity) {
-        roster_entry.effective_profile_override = seating.profile_override;
-        roster_entry.effective_model_override = seating.model_override;
-    }
+    commit
+        .roster
+        .set_effective_overrides(
+            &entry.agent_identity,
+            seating.profile_override,
+            seating.model_override,
+        )
+        .await;
     let provision = match outcome {
         SeatedMemberRestoreOutcome::Refused(diagnostic) => {
             record_member_restore_failure(commit.tool_handle, entry, diagnostic).await;
             return Ok(());
+        }
+        SeatedMemberRestoreOutcome::Retryable { reason, cause } => {
+            return end_member_restore_retryable(commit, entry, &reason, cause);
         }
         SeatedMemberRestoreOutcome::Provision(provision) => *provision,
         SeatedMemberRestoreOutcome::SuccessorNeeded {
             bridge_session_id,
             seated,
         } => {
-            let restored = Box::pin(restore_member_on_successor(
-                ctx,
-                commit,
-                successors,
-                entry,
-                bridge_session_id,
-                *seated,
-            ))
+            let restored = meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                restore_member_on_successor(
+                    ctx,
+                    commit,
+                    successors,
+                    entry,
+                    bridge_session_id,
+                    *seated,
+                )
+            })
             .await?;
             let Some(provision) = restored else {
                 return Ok(());
@@ -15312,7 +17312,10 @@ pub(super) async fn apply_member_restore_plan(
             provision
         }
     };
-    apply_member_restore_provision(commit, entry, provision).await
+    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+        apply_member_restore_provision(commit, entry, provision)
+    })
+    .await
 }
 
 /// The successor search of a member whose bound session is absent, in the
@@ -15452,13 +17455,10 @@ async fn restore_member_on_successor(
             return Ok(None);
         }
     };
-    commit.roster.apply(&recovered_event);
     commit
-        .tool_handle
         .roster
-        .write()
-        .await
-        .apply_event(&recovered_event);
+        .apply_recovered_binding(&commit.tool_handle.roster, &recovered_event)
+        .await;
     if recovered_endpoint_missing {
         successors
             .recovered_without_endpoint
@@ -15521,6 +17521,59 @@ async fn restore_member_on_successor(
     Ok(Some(provision))
 }
 
+/// End, in `entry`'s turn, a restore that is to be retried (`cause`), with
+/// nothing provisioned: the member's open wake attempt ends retryable
+/// (Waking -> Dormant), and a later delivery, or the owed-boot retry, wakes
+/// it again.
+///
+/// The member is not recorded broken for such a cause, so the line written
+/// here is where its host reads it: a warning each time, with the member,
+/// the cause and the error's text. The host's own request to prepare the
+/// build later is its decision, not a fault, and stays at INFO.
+#[cfg(feature = "runtime-adapter")]
+fn end_member_restore_retryable(
+    commit: &mut MemberRestoreCommit<'_>,
+    entry: &RosterEntry,
+    reason: &str,
+    cause: RetryableRestoreCause,
+) -> Result<(), MobError> {
+    let dsl_identity = mob_dsl::AgentIdentity::from_domain(&entry.agent_identity);
+    if let Some(attempt) = commit
+        .authority
+        .state()
+        .member_wake_attempts
+        .get(&dsl_identity)
+        .copied()
+    {
+        apply_seeded_mob_signal(
+            commit.authority,
+            mob_dsl::MobMachineSignal::ResolveMemberRevivalRetryable {
+                agent_identity: dsl_identity,
+                attempt,
+                kind: cause.wake_kind(),
+            },
+            "resume_member_restore_retryable",
+        )?;
+    }
+    if cause == RetryableRestoreCause::BuildPreparation {
+        tracing::info!(
+            member = %entry.agent_identity,
+            ?cause,
+            %reason,
+            "the member's restore is to be retried; the member stays dormant"
+        );
+    } else {
+        tracing::warn!(
+            member = %entry.agent_identity,
+            ?cause,
+            %reason,
+            "the member's restore could not finish now: it is to be retried and the member \
+             stays dormant, not broken"
+        );
+    }
+    Ok(())
+}
+
 /// Apply, in `entry`'s turn, what its restore wrote on its own fork of the
 /// authority and what its provision left: the same inputs, in the same
 /// order, on the mob's authority, then the restored member's session
@@ -15574,33 +17627,7 @@ async fn apply_member_restore_provision(
                 .remove(&entry.agent_identity);
         }
         MemberRestoreProvisionOutcome::Retryable { reason, cause } => {
-            // Nothing was provisioned: the member's open wake attempt ends
-            // retryable (Waking -> Dormant), and a later delivery, or the
-            // owed-boot retry, wakes it again.
-            let dsl_identity = mob_dsl::AgentIdentity::from_domain(&entry.agent_identity);
-            if let Some(attempt) = commit
-                .authority
-                .state()
-                .member_wake_attempts
-                .get(&dsl_identity)
-                .copied()
-            {
-                apply_seeded_mob_signal(
-                    commit.authority,
-                    mob_dsl::MobMachineSignal::ResolveMemberRevivalRetryable {
-                        agent_identity: dsl_identity,
-                        attempt,
-                        kind: cause.wake_kind(),
-                    },
-                    "resume_member_restore_retryable",
-                )?;
-            }
-            tracing::info!(
-                member = %entry.agent_identity,
-                ?cause,
-                %reason,
-                "the member's restore is to be retried; the member stays dormant"
-            );
+            end_member_restore_retryable(commit, entry, &reason, cause)?;
         }
         MemberRestoreProvisionOutcome::Durable {
             bridge_session_id,
@@ -15659,9 +17686,10 @@ async fn apply_member_restore_provision(
                 .await;
                 return Ok(());
             }
-            let _ = commit
+            commit
                 .roster
-                .set_bridge_session_id(&entry.agent_identity, created_bridge_session_id.clone());
+                .set_bridge_session_id(&entry.agent_identity, created_bridge_session_id.clone())
+                .await;
             commit
                 .tool_handle
                 .restore_diagnostics
@@ -15750,18 +17778,21 @@ async fn apply_member_restore_provision(
                 )?;
                 for effect in transition.effects().iter().cloned() {
                     if let Some(effect) = super::composition::MobSeamEffect::routed(effect) {
-                        super::composition::dispatch_routed_effect(
-                            commit.composition_binding,
-                            effect,
-                        )
+                        meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                            super::composition::dispatch_routed_effect(
+                                commit.composition_binding,
+                                effect,
+                            )
+                        })
                         .await
                         .map_err(super::composition::dispatch_refusal_to_mob_error)?;
                     }
                 }
             }
-            let _ = commit
+            commit
                 .roster
-                .set_bridge_session_id(&entry.agent_identity, created_bridge_session_id.clone());
+                .set_bridge_session_id(&entry.agent_identity, created_bridge_session_id.clone())
+                .await;
             commit
                 .tool_handle
                 .restore_diagnostics
@@ -15893,6 +17924,162 @@ mod tests {
         let mut unrecorded = entries[0].clone();
         unrecorded.generation = Generation::new(2);
         assert!(entry_continuity_intent(&recorded, &unrecorded).is_err());
+    }
+
+    /// The published form of the roster and the overlays a member restore's
+    /// turn writes (a runtime wake's): once a write returned, no guard of
+    /// the lock stands, and it counted as one mutation of the projection.
+    /// The row that repoints a member to its successor session is applied
+    /// once where the handle publishes the same lock, and to both where it
+    /// publishes another, as a boot's own roster and its handle take it.
+    #[cfg(feature = "runtime-adapter")]
+    #[tokio::test]
+    async fn the_published_restore_forms_hold_no_guard_once_a_write_returned() {
+        fn free(
+            roster: &RwLock<RosterAuthority>,
+            identity: &AgentIdentity,
+        ) -> (u64, crate::roster::RosterEntry) {
+            let roster = roster
+                .try_write()
+                .expect("no guard of the roster stands once a write returned");
+            let entry = roster.get(identity).cloned().expect("the member's entry");
+            (roster.revision(), entry)
+        }
+        fn session(entry: &crate::roster::RosterEntry) -> Option<SessionId> {
+            entry.member_ref.bridge_session_id().cloned()
+        }
+
+        let identity = AgentIdentity::from("worker-1");
+        let runtime_id = crate::ids::AgentRuntimeId::new(identity.clone(), Generation::new(0));
+        let bound = SessionId::new();
+        let event = |cursor: u64, kind: MobEventKind| MobEvent {
+            cursor,
+            timestamp: Utc::now(),
+            mob_id: MobId::from("restore-mob"),
+            kind,
+        };
+        let recovered = |cursor: u64, session: &SessionId| {
+            event(
+                cursor,
+                MobEventKind::MemberSessionBindingRecovered(
+                    crate::event::MemberSessionBindingRecoveredEvent::new(
+                        identity.clone(),
+                        runtime_id.clone(),
+                        session.clone(),
+                    ),
+                ),
+            )
+        };
+        let seeded = Roster::project(&[event(
+            1,
+            MobEventKind::MemberSpawned(
+                MemberSpawnedEvent::new(
+                    identity.clone(),
+                    Generation::new(0),
+                    crate::ids::FenceToken::new(1),
+                    runtime_id.clone(),
+                    ProfileName::from("worker"),
+                )
+                .with_bridge_member_ref(Some(
+                    crate::event::MemberRef::from_bridge_session_id(bound.clone()),
+                )),
+            ),
+        )]);
+        let published = RwLock::new(RosterAuthority::from_roster(seeded.clone()));
+        let (start, entry) = free(&published, &identity);
+        assert_eq!(session(&entry), Some(bound.clone()));
+        let mut roster = RestoreRoster::Published(&published);
+        assert!(
+            roster.building().is_none(),
+            "the published roster is never read as a boot's own"
+        );
+
+        roster
+            .set_effective_overrides(&identity, None, Some("gpt-5.5".to_string()))
+            .await;
+        let (revision, entry) = free(&published, &identity);
+        assert_eq!(revision, start + 1, "the overrides are one mutation");
+        assert_eq!(entry.effective_model_override.as_deref(), Some("gpt-5.5"));
+
+        let born = event(
+            2,
+            MobEventKind::MemberSessionBindingRecovered(
+                crate::event::MemberSessionBindingRecoveredEvent::seat_session_born(
+                    identity.clone(),
+                    runtime_id.clone(),
+                    bound.clone(),
+                ),
+            ),
+        );
+        roster.apply(&born).await;
+        let (revision, entry) = free(&published, &identity);
+        assert_eq!(revision, start + 2, "a journaled row is one mutation");
+        assert_eq!(session(&entry), Some(bound));
+
+        // The handle publishes the same lock (a wake's): the successor's row
+        // is applied once.
+        let successor = SessionId::new();
+        roster
+            .apply_recovered_binding(&published, &recovered(3, &successor))
+            .await;
+        let (revision, entry) = free(&published, &identity);
+        assert_eq!(
+            revision,
+            start + 3,
+            "the successor's row is applied once to the one published roster"
+        );
+        assert_eq!(session(&entry), Some(successor));
+
+        // The handle publishes another lock: both take the row.
+        let handle_roster = RwLock::new(RosterAuthority::from_roster(seeded.clone()));
+        let (handle_start, _) = free(&handle_roster, &identity);
+        let later_successor = SessionId::new();
+        roster
+            .apply_recovered_binding(&handle_roster, &recovered(4, &later_successor))
+            .await;
+        let (revision, entry) = free(&published, &identity);
+        assert_eq!(revision, start + 4);
+        assert_eq!(session(&entry), Some(later_successor.clone()));
+        let (handle_revision, handle_entry) = free(&handle_roster, &identity);
+        assert_eq!(handle_revision, handle_start + 1);
+        assert_eq!(session(&handle_entry), Some(later_successor));
+
+        let restored = SessionId::new();
+        roster
+            .set_bridge_session_id(&identity, restored.clone())
+            .await;
+        let (revision, entry) = free(&published, &identity);
+        assert_eq!(revision, start + 5, "the restored session is one mutation");
+        assert_eq!(session(&entry), Some(restored));
+
+        // A boot's own roster and the roster its handle publishes both take
+        // the successor's row.
+        let mut own = seeded;
+        let boot_successor = SessionId::new();
+        RestoreRoster::Building(&mut own)
+            .apply_recovered_binding(&handle_roster, &recovered(5, &boot_successor))
+            .await;
+        assert_eq!(
+            own.get(&identity).and_then(session),
+            Some(boot_successor.clone())
+        );
+        let (handle_revision, handle_entry) = free(&handle_roster, &identity);
+        assert_eq!(handle_revision, handle_start + 2);
+        assert_eq!(session(&handle_entry), Some(boot_successor));
+
+        let retained = RwLock::new(crate::runtime::fork_build::RetainedOverlays::default());
+        RestoreOverlays::Published(&retained)
+            .retain_seating(
+                &identity,
+                None,
+                crate::runtime::fork_build::RetainedOverlayOrigin::Own,
+                true,
+            )
+            .await;
+        let retained = retained
+            .try_write()
+            .expect("no guard of the overlays stands once the write returned");
+        assert_eq!(retained.dispatch_admission(&identity), Some(true));
     }
 
     /// The seeded restore inputs of six durable members, each admitted on
@@ -16240,6 +18427,7 @@ mod tests {
                 &super::super::composition::binding_for_actor(
                     &Some(runtime.clone()),
                     mpsc::channel(MOB_COMMAND_CHANNEL_CAPACITY).0,
+                    crate::runtime::work_guard::WorkGuardCounter::new(),
                 )
                 .0,
             )
@@ -16281,6 +18469,7 @@ mod tests {
                 &super::super::composition::binding_for_actor(
                     &Some(runtime.clone()),
                     mpsc::channel(MOB_COMMAND_CHANNEL_CAPACITY).0,
+                    crate::runtime::work_guard::WorkGuardCounter::new(),
                 )
                 .0,
             )
@@ -16307,6 +18496,7 @@ mod tests {
                 &super::super::composition::binding_for_actor(
                     &Some(runtime.clone()),
                     mpsc::channel(MOB_COMMAND_CHANNEL_CAPACITY).0,
+                    crate::runtime::work_guard::WorkGuardCounter::new(),
                 )
                 .0,
             )
@@ -18728,6 +20918,131 @@ mod tests {
         );
     }
 
+    /// A host's record is replayed at its place among the mob's events.
+    ///
+    /// The keep's replay is guarded: the binding owes the cleanup, and the
+    /// mob is running. A journal that holds the binding, then the keep's
+    /// record, then the mob's completion replays to the state the live
+    /// sequence leaves: the cleanup cleared, the mob completed. The same
+    /// record placed after the completion, or before the binding, is refused
+    /// by its guard: which is what a replay of the records after all the
+    /// events, or before them, would meet.
+    #[test]
+    fn a_host_record_is_replayed_at_its_place_among_the_events() {
+        use crate::machines::mob_machine as mob_dsl;
+
+        let definition = MobDefinition::explicit("kept-then-completed");
+        let owner = meerkat_core::SessionId::new();
+        let bound = |cursor: u64| MobEvent {
+            cursor,
+            timestamp: Utc::now(),
+            mob_id: definition.id.clone(),
+            kind: MobEventKind::MobOwnerBridgeSessionBound {
+                bridge_session_id: owner.clone(),
+                destroy_on_owner_archive: true,
+                implicit_delegation_mob: false,
+            },
+        };
+        let completed = |cursor: u64| MobEvent {
+            cursor,
+            timestamp: Utc::now(),
+            mob_id: definition.id.clone(),
+            kind: MobEventKind::MobCompleted,
+        };
+        let keep = |cursor: u64| crate::event::MobJournalRecord {
+            cursor,
+            timestamp: Utc::now(),
+            mob_id: definition.id.clone(),
+            kind: crate::event::MobJournalRecordKind::MobOwnerArchiveCleanupCleared,
+        };
+        // What the rows compare of a machine state.
+        let read = |authority: &mob_dsl::MobMachineAuthority| {
+            let state = authority.state();
+            format!(
+                "owner bound={} | cleanup owed={} | cleanup cleared={} | phase {:?}",
+                state.owner_bridge_session_id.is_some(),
+                state.owner_bridge_destroy_on_archive,
+                state.owner_archive_cleanup_cleared,
+                state.lifecycle_phase,
+            )
+        };
+        let replay = |events: &[MobEvent], records: &[crate::event::MobJournalRecord]| {
+            let mut authority = seed_mob_authority();
+            seed_mob_authority_sync_from_journal_reporting(
+                &mut authority,
+                events,
+                records,
+                &definition,
+                false,
+                &BTreeSet::new(),
+                &mut Vec::new(),
+            )
+            .map(|()| read(&authority))
+            .map_err(|error| error.to_string())
+        };
+
+        // The live sequence, at the machine: the binding, the keep, the
+        // completion.
+        let mut live = seed_mob_authority();
+        for (input, context) in [
+            (
+                mob_dsl::MobMachineInput::BindOwnerBridgeSession {
+                    bridge_session_id: mob_dsl::SessionId::from_domain(&owner),
+                    destroy_on_owner_archive: true,
+                    implicit_delegation_mob: false,
+                },
+                "live_bind_owner",
+            ),
+            (
+                mob_dsl::MobMachineInput::ClearOwnerArchiveCleanup,
+                "live_keep",
+            ),
+            (
+                mob_dsl::MobMachineInput::BeginPlacedCompletionLifecycleQuiesce {
+                    intent: mob_dsl::PlacedCompletionLifecycleIntentKind::Complete,
+                },
+                "live_complete_quiesce",
+            ),
+            (mob_dsl::MobMachineInput::Complete, "live_complete"),
+        ] {
+            apply_seeded_mob_input(&mut live, input, context).expect("the live sequence is taken");
+        }
+        let live = read(&live);
+
+        let in_order = replay(&[bound(1), completed(3)], &[keep(2)]);
+        let after_the_completion = replay(&[bound(1), completed(2)], &[keep(3)]);
+        let before_the_binding = replay(&[bound(2), completed(3)], &[keep(1)]);
+        println!(
+            "LIVE (binding, keep, completion): {live} | REPLAY binding@1 record@2 completion@3: \
+             {in_order:?} | REPLAY binding@1 completion@2 record@3: {after_the_completion:?} | \
+             REPLAY record@1 binding@2 completion@3: {before_the_binding:?}"
+        );
+        assert_eq!(
+            in_order,
+            Ok(live.clone()),
+            "the journal's order replays to the live sequence's state"
+        );
+        assert!(
+            live.contains("cleanup cleared=true"),
+            "setup: the live sequence clears the cleanup: {live}"
+        );
+        let refused = |answer: &Result<String, String>| {
+            answer
+                .as_ref()
+                .is_err_and(|error| error.contains("RecoverOwnerArchiveCleanupCleared"))
+        };
+        assert!(
+            refused(&after_the_completion),
+            "a record after the completion is refused by the guard on the running phase: \
+             {after_the_completion:?}"
+        );
+        assert!(
+            refused(&before_the_binding),
+            "a record before the binding is refused by the guard on the owed cleanup: \
+             {before_the_binding:?}"
+        );
+    }
+
     #[test]
     fn committed_later_placed_spawn_defers_only_current_incarnation() {
         let definition = MobDefinition::explicit("placed-later-generation");
@@ -19169,6 +21484,223 @@ mod tests {
         assert!(repairs.is_empty());
     }
 
+    /// A metadata store written by hand for one row: it lists the
+    /// placed-spawn carriers it was given and holds nothing else.
+    struct CarrierListingStore(Vec<crate::store::MobPlacedSpawnCarrierRecord>);
+
+    #[async_trait::async_trait]
+    impl crate::store::MobRuntimeMetadataStore for CarrierListingStore {
+        async fn load_supervisor_authority(
+            &self,
+            _mob_id: &MobId,
+        ) -> Result<Option<crate::store::SupervisorAuthorityRecord>, crate::store::MobStoreError>
+        {
+            Ok(None)
+        }
+
+        async fn put_supervisor_authority(
+            &self,
+            _mob_id: &MobId,
+            _record: &crate::store::SupervisorAuthorityRecord,
+            _authority: &crate::store::SupervisorAuthorityPersistenceAuthority,
+        ) -> Result<(), crate::store::MobStoreError> {
+            Ok(())
+        }
+
+        async fn compare_and_put_supervisor_authority(
+            &self,
+            _mob_id: &MobId,
+            _expected: &crate::store::SupervisorAuthorityRecord,
+            _record: &crate::store::SupervisorAuthorityRecord,
+            _authority: &crate::store::SupervisorAuthorityPersistenceAuthority,
+        ) -> Result<bool, crate::store::MobStoreError> {
+            Ok(false)
+        }
+
+        async fn put_supervisor_authority_if_absent(
+            &self,
+            _mob_id: &MobId,
+            _record: &crate::store::SupervisorAuthorityRecord,
+            _authority: &crate::store::SupervisorAuthorityPersistenceAuthority,
+        ) -> Result<bool, crate::store::MobStoreError> {
+            Ok(false)
+        }
+
+        async fn delete_supervisor_authority(
+            &self,
+            _mob_id: &MobId,
+            _expected: &crate::store::SupervisorAuthorityRecord,
+            _authority: &crate::store::SupervisorAuthorityDeletionAuthority,
+        ) -> Result<bool, crate::store::MobStoreError> {
+            Ok(false)
+        }
+
+        async fn list_external_binding_overlays(
+            &self,
+            _mob_id: &MobId,
+        ) -> Result<Vec<crate::store::ExternalBindingOverlayRecord>, crate::store::MobStoreError>
+        {
+            Ok(Vec::new())
+        }
+
+        async fn put_external_binding_overlay_if_absent(
+            &self,
+            _mob_id: &MobId,
+            _record: &crate::store::ExternalBindingOverlayRecord,
+        ) -> Result<bool, crate::store::MobStoreError> {
+            Ok(false)
+        }
+
+        async fn upsert_external_binding_overlay(
+            &self,
+            _mob_id: &MobId,
+            _record: &crate::store::ExternalBindingOverlayRecord,
+        ) -> Result<(), crate::store::MobStoreError> {
+            Ok(())
+        }
+
+        async fn delete_external_binding_overlay(
+            &self,
+            _mob_id: &MobId,
+            _agent_identity: &AgentIdentity,
+            _generation: Generation,
+        ) -> Result<(), crate::store::MobStoreError> {
+            Ok(())
+        }
+
+        async fn delete_external_binding_overlays(
+            &self,
+            _mob_id: &MobId,
+        ) -> Result<(), crate::store::MobStoreError> {
+            Ok(())
+        }
+
+        async fn list_placed_spawns(
+            &self,
+            _mob_id: &MobId,
+        ) -> Result<Vec<crate::store::MobPlacedSpawnCarrierRecord>, crate::store::MobStoreError>
+        {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// THE COLD READ OF A STORED ROSTER NEVER ANSWERS A SHORTER ROSTER THAN
+    /// THE MOB'S. A start first writes the seat row of a committed placed
+    /// member whose row a crash lost, from the member's carrier. The cold
+    /// read (`MobStorage::stored_roster`) asks the start's own
+    /// classification of the carriers and writes nothing:
+    ///
+    /// - no carrier: the journal's roster is answered (here, empty);
+    /// - a committed carrier and no seat row: an error that says a seat
+    ///   row is owed, where the journal alone would answer no member;
+    /// - the seat row a start writes is in the journal: the member is
+    ///   answered.
+    #[tokio::test]
+    async fn a_stored_roster_refuses_a_journal_that_owes_a_placed_members_seat_row() {
+        let definition = MobDefinition::explicit("stored-roster-placed-repair");
+        let identity = AgentIdentity::from("placed-worker");
+        let record = test_placed_carrier(
+            &definition.id,
+            &identity,
+            Generation::INITIAL,
+            FenceToken::new(41),
+            crate::ids::PlacedSpawnId::new(),
+            true,
+        );
+        let events = Arc::new(InMemoryMobEventStore::new());
+        let storage = |carriers: Vec<crate::store::MobPlacedSpawnCarrierRecord>| {
+            crate::MobStorage::custom_with_runtime_metadata(
+                events.clone(),
+                Arc::new(crate::store::InMemoryMobRunStore::new()),
+                Arc::new(crate::store::InMemoryMobSpecStore::new()),
+                Arc::new(CarrierListingStore(carriers)),
+                Arc::new(crate::store::InMemoryMobIdentityStore::new()),
+                Arc::new(crate::store::InMemoryMobIdentityStatusStore::new()),
+            )
+        };
+
+        let no_carrier = storage(Vec::new())
+            .stored_roster(&definition.id)
+            .await
+            .expect("a journal with no carrier is read");
+        assert!(no_carrier.is_empty(), "{no_carrier:?}");
+
+        let owed = storage(vec![record.clone()])
+            .stored_roster(&definition.id)
+            .await;
+        println!("ROW a committed carrier with no seat row: {owed:?}");
+        let refused = owed.expect_err("a journal that owes a seat row is not a roster");
+        assert!(
+            refused
+                .to_string()
+                .contains("lacks the seat row of 1 placed member"),
+            "{refused}"
+        );
+
+        let seat_row = repaired_placed_spawn_event(&definition.id, &record)
+            .expect("the seat row a start writes from the carrier");
+        events
+            .append(seat_row)
+            .await
+            .expect("the seat row is appended");
+        let repaired = storage(vec![record.clone()])
+            .stored_roster(&definition.id)
+            .await
+            .expect("the repaired journal is read");
+        println!("ROW the seat row is in the journal: {repaired:?}");
+        assert_eq!(
+            repaired
+                .iter()
+                .map(|member| member.agent_identity.clone())
+                .collect::<Vec<_>>(),
+            vec![identity.clone()]
+        );
+
+        // ANOTHER MOB'S ROWS IN THE SAME JOURNAL take no part, as in a
+        // start: its seat row is no member of this mob, and this mob's
+        // rows are no members of it.
+        let other_mob = MobDefinition::explicit("stored-roster-other-mob").id;
+        let stranger = AgentIdentity::from("stranger");
+        events
+            .append(NewMobEvent {
+                mob_id: other_mob.clone(),
+                timestamp: None,
+                kind: MobEventKind::MemberSpawned(
+                    crate::event::MemberSpawnedEvent::new(
+                        stranger.clone(),
+                        Generation::INITIAL,
+                        FenceToken::new(1),
+                        AgentRuntimeId::initial(stranger.clone()),
+                        ProfileName::from("worker"),
+                    )
+                    .with_bridge_member_ref(Some(
+                        crate::event::MemberRef::from_bridge_session_id(
+                            meerkat_core::SessionId::new(),
+                        ),
+                    )),
+                ),
+            })
+            .await
+            .expect("another mob's seat row is appended");
+        let identities = |members: Vec<crate::StoredRosterMember>| {
+            members
+                .into_iter()
+                .map(|member| member.agent_identity)
+                .collect::<Vec<_>>()
+        };
+        let own = storage(vec![record.clone()])
+            .stored_roster(&definition.id)
+            .await
+            .expect("the mob's own rows are read");
+        let others = storage(Vec::new())
+            .stored_roster(&other_mob)
+            .await
+            .expect("the other mob's rows are read");
+        println!("ROW two mobs in one journal: {own:?} and {others:?}");
+        assert_eq!(identities(own), vec![identity]);
+        assert_eq!(identities(others), vec![stranger]);
+    }
+
     #[test]
     fn committed_missing_event_repairs_deterministically_and_reseeds_fence() {
         let definition = MobDefinition::explicit("placed-event-repair");
@@ -19560,6 +22092,141 @@ mod tests {
         assert!(authority.state().member_kickoff_pending.contains(
             &crate::machines::mob_machine::AgentIdentity::from_domain(&identity,)
         ));
+    }
+
+    /// THE KICKOFF MARK OF A COLD ROW IS THE START'S OWN FACT. Each journal
+    /// is replayed into MobMachine as a start replays it, and read cold.
+    /// The journals end at each kickoff phase, and two go on to a reset row
+    /// of an older store, at which a start drops the kickoff it held.
+    /// The cold row says a kickoff is owed exactly when the machine then
+    /// holds the member's kickoff pending or starting: the two it counts as
+    /// work of the mob and wakes the member for.
+    #[test]
+    fn a_cold_row_marks_a_kickoff_owed_exactly_where_a_start_holds_it() {
+        use MobMemberKickoffPhase as Phase;
+        let definition = MobDefinition::explicit("test-mob");
+        let identity = AgentIdentity::from("worker");
+        let session = meerkat_core::types::SessionId::new();
+        let seat = MobEventKind::MemberSpawned(
+            MemberSpawnedEvent::new(
+                identity.clone(),
+                Generation::INITIAL,
+                FenceToken::new(1),
+                AgentRuntimeId::initial(identity.clone()),
+                ProfileName::from("worker"),
+            )
+            .with_bridge_member_ref(Some(
+                crate::event::MemberRef::from_bridge_session_id(session),
+            )),
+        );
+        let kickoff = |phase: Phase| MobEventKind::MemberKickoffUpdated {
+            member: identity.clone(),
+            kickoff: MobMemberKickoffSnapshot {
+                objective_id: None,
+                phase,
+                error: (phase == Phase::Failed).then(|| "refused".to_string()),
+                updated_at: UNIX_EPOCH,
+            },
+        };
+        let reset = MobEventKind::MemberReset {
+            agent_identity: identity.clone(),
+            previous_generation: Generation::INITIAL,
+            new_generation: Generation::new(1),
+            fence_token: FenceToken::new(2),
+            agent_runtime_id: AgentRuntimeId::new(identity.clone(), Generation::new(1)),
+        };
+        let journals: Vec<(&str, Vec<MobEventKind>)> = vec![
+            ("no kickoff row", vec![]),
+            ("pending", vec![kickoff(Phase::Pending)]),
+            (
+                "starting",
+                vec![kickoff(Phase::Pending), kickoff(Phase::Starting)],
+            ),
+            (
+                "started",
+                vec![
+                    kickoff(Phase::Pending),
+                    kickoff(Phase::Starting),
+                    kickoff(Phase::Started),
+                ],
+            ),
+            (
+                "callback pending",
+                vec![
+                    kickoff(Phase::Pending),
+                    kickoff(Phase::Starting),
+                    kickoff(Phase::CallbackPending),
+                ],
+            ),
+            (
+                "failed",
+                vec![
+                    kickoff(Phase::Pending),
+                    kickoff(Phase::Starting),
+                    kickoff(Phase::Failed),
+                ],
+            ),
+            (
+                "cancelled",
+                vec![kickoff(Phase::Pending), kickoff(Phase::Cancelled)],
+            ),
+            // A reset row of an older store (no path writes it now): a
+            // start's replay of it clears every kickoff it held for the
+            // member.
+            (
+                "pending, then a reset",
+                vec![kickoff(Phase::Pending), reset.clone()],
+            ),
+            (
+                "starting, then a reset",
+                vec![
+                    kickoff(Phase::Pending),
+                    kickoff(Phase::Starting),
+                    reset.clone(),
+                ],
+            ),
+        ];
+        let dsl_identity = crate::machines::mob_machine::AgentIdentity::from_domain(&identity);
+        let mut readings = Vec::new();
+        for (journal, tail) in journals {
+            let events: Vec<MobEvent> = std::iter::once(seat.clone())
+                .chain(tail)
+                .zip(1..)
+                .map(|(kind, cursor)| MobEvent {
+                    cursor,
+                    timestamp: Utc::now(),
+                    mob_id: definition.id.clone(),
+                    kind,
+                })
+                .collect();
+            let mut authority = seed_mob_authority();
+            seed_mob_authority_sync_from_events(
+                &mut authority,
+                &events,
+                &definition,
+                false,
+                &BTreeSet::new(),
+            )
+            .unwrap_or_else(|error| panic!("{journal}: a start replays the journal: {error}"));
+            let state = authority.state();
+            let held = state.member_kickoff_pending.contains(&dsl_identity)
+                || state.member_kickoff_starting.contains(&dsl_identity);
+            let rows = crate::roster::Roster::stored_members(&events, &[]);
+            assert_eq!(rows.len(), 1, "{journal}: {rows:?}");
+            readings.push((journal, held, rows[0].kickoff_owed));
+        }
+        println!("ROW journal, the start holds the kickoff owed, the cold row: {readings:?}");
+        for (journal, held, cold) in &readings {
+            assert_eq!(cold, held, "{journal}: {readings:?}");
+        }
+        assert_eq!(
+            readings
+                .iter()
+                .map(|(_, held, _)| *held)
+                .collect::<Vec<_>>(),
+            [false, true, true, false, false, false, false, false, false],
+            "what a start holds, the control: {readings:?}"
+        );
     }
 
     /// The endpoint of `identity` that carries the key `key` under the
@@ -20377,6 +23044,274 @@ mod tests {
                     } if completed == &operation_id && host_id == "host-peer"
                 )),
             "recovery closes the exact op before a later same-epoch rebind can be exposed"
+        );
+    }
+
+    /// The retry of a revoke that a restart took up again waits longer and
+    /// longer while the host's address takes no connection, up to a minute,
+    /// so that its tries do not keep the actor busy. Every other failure
+    /// keeps the pauses it had (25 ms doubling to two seconds), and returns
+    /// to them at once after a host that was unreachable.
+    #[cfg(feature = "runtime-adapter")]
+    #[test]
+    fn recovered_host_revocation_pause_grows_to_a_minute_only_while_the_host_is_unreachable() {
+        use std::time::Duration;
+
+        let unreachable = MobError::HostUnreachable {
+            host_id: "host-peer".to_string(),
+            address: "tcp://127.0.0.1:4311".to_string(),
+            detail: "no connection was made".to_string(),
+        };
+        let other = MobError::Internal("the host answered a refusal".to_string());
+        let pauses_of = |error: &MobError, tries: usize| {
+            let mut last_pause = None;
+            (0..tries)
+                .map(|_| {
+                    let pause = recovered_host_revocation_pause(last_pause, error);
+                    last_pause = Some(pause);
+                    pause.as_millis()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            pauses_of(&other, 10),
+            [25, 50, 100, 200, 400, 800, 1600, 2000, 2000, 2000],
+            "every other failure keeps the pauses it had"
+        );
+        assert_eq!(
+            pauses_of(&unreachable, 14),
+            [
+                25, 50, 100, 200, 400, 800, 1600, 3200, 6400, 12800, 25600, 51200, 60000, 60000
+            ],
+            "an unreachable host is tried less and less often, down to once a minute"
+        );
+
+        let back = recovered_host_revocation_pause(
+            Some(RECOVERED_HOST_REVOCATION_UNREACHABLE_PAUSE_CAP),
+            &other,
+        );
+        assert_eq!(
+            back,
+            Duration::from_secs(2),
+            "another failure after the long pauses is back at two seconds at once"
+        );
+        assert_eq!(
+            recovered_host_revocation_pause(Some(back), &unreachable),
+            Duration::from_secs(4),
+            "and the pauses of an unreachable host grow again from there"
+        );
+    }
+
+    /// Which failures of the provision of a durable member's restore end it
+    /// for a retry. A failure of the member's session service that clears on
+    /// its own does: what `session_error_is_retryable` names, except a
+    /// session another runtime owner hosts and a hosting claim that cannot
+    /// be taken (they clear only when that owner lets go), and with runtime
+    /// authority read by its reason. Runtime authority that is held or
+    /// stale now is asked for again; runtime authority that is missing for
+    /// a reason nobody's waiting changes (a policy or an authority that is
+    /// not there, a scope or an executor that is not supported, a
+    /// credential that needs a refresh, a new sign-in or a key) fails the
+    /// restore, and so does a reason this build does not know.
+    #[cfg(feature = "runtime-adapter")]
+    #[test]
+    fn a_durable_provision_is_retried_for_the_self_clearing_session_failures_only() {
+        use meerkat_core::AuthErrorKind;
+        use meerkat_core::handles::CredentialUseDisposition;
+        use meerkat_core::service::{SessionError, SessionProviderAuthFailure};
+        use meerkat_runtime::traits::ControllerReadinessFailure as Reason;
+
+        fn credential(kind: AuthErrorKind) -> SessionError {
+            SessionError::provider_auth_failure(SessionProviderAuthFailure {
+                kind,
+                provider: meerkat_core::Provider::OpenAI,
+                realm_id: None,
+                binding_id: None,
+            })
+        }
+        fn runtime_authority(reason: Reason) -> SessionError {
+            SessionError::RuntimeUnavailable { reason }
+        }
+        fn write_fence_backoff() -> SessionError {
+            SessionError::ExternalWriteFenceBackoff {
+                reason: "the write authority could not be checked without waiting".to_string(),
+            }
+        }
+        let answer = |error: SessionError| {
+            retryable_durable_provision_failure(&MobError::SessionError(error))
+        };
+
+        let clearing = vec![
+            (
+                "busy".to_string(),
+                SessionError::Busy {
+                    id: SessionId::new(),
+                },
+            ),
+            (
+                "store failure of unknown kind".to_string(),
+                SessionError::Store(Box::new(std::io::Error::other(
+                    "the store cannot serve the build now",
+                ))),
+            ),
+            ("write fence backoff".to_string(), write_fence_backoff()),
+            (
+                "credential source unavailable".to_string(),
+                credential(AuthErrorKind::SourceUnavailable),
+            ),
+            (
+                "credential store unavailable".to_string(),
+                credential(AuthErrorKind::CredentialStoreUnavailable),
+            ),
+            (
+                "credential lookup pending".to_string(),
+                credential(AuthErrorKind::CredentialAccessPending),
+            ),
+            (
+                "runtime authority busy, with settlement failures".to_string(),
+                SessionError::WithSettlementFailures {
+                    error: Box::new(runtime_authority(Reason::Busy)),
+                    failures: Vec::new(),
+                },
+            ),
+        ]
+        .into_iter()
+        .chain(
+            [
+                Reason::Busy,
+                Reason::AuthorityChanged,
+                Reason::PolicyChanged,
+                Reason::OriginalAdmissionPending,
+                Reason::TurnBoundaryHeld,
+                Reason::SourceHeld,
+                Reason::PreparationStale,
+                Reason::CredentialPreparationFailed {
+                    kind: AuthErrorKind::SourceUnavailable,
+                },
+                Reason::CredentialPreparationFailed {
+                    kind: AuthErrorKind::CredentialStoreUnavailable,
+                },
+                Reason::CredentialPreparationFailed {
+                    kind: AuthErrorKind::CredentialAccessPending,
+                },
+            ]
+            .into_iter()
+            .map(|reason| {
+                (
+                    format!("runtime authority: {reason:?}"),
+                    runtime_authority(reason),
+                )
+            }),
+        );
+        let mut not_retried = Vec::new();
+        for (name, error) in clearing {
+            if answer(error) != Some(RetryableRestoreCause::RestoreUnavailable) {
+                not_retried.push(name);
+            }
+        }
+        assert!(
+            not_retried.is_empty(),
+            "a provision that failed for a cause that clears on its own ends for a retry \
+             (RestoreUnavailable); recorded as the member's failure instead: {not_retried:?}"
+        );
+
+        let lasting = vec![
+            (
+                "served elsewhere".to_string(),
+                SessionError::ServedElsewhere {
+                    id: SessionId::new(),
+                },
+            ),
+            (
+                "hosting claim unavailable".to_string(),
+                SessionError::HostingUnavailable {
+                    id: SessionId::new(),
+                },
+            ),
+            (
+                "credential needs a new sign-in".to_string(),
+                credential(AuthErrorKind::UserReauthRequired),
+            ),
+            (
+                "credential missing".to_string(),
+                credential(AuthErrorKind::MissingSecret),
+            ),
+            (
+                "credential needs a refresh".to_string(),
+                credential(AuthErrorKind::RefreshRequired),
+            ),
+            (
+                "write fence conflict".to_string(),
+                SessionError::ExternalWriteFenceConflict {
+                    reason: "the write authority was superseded".to_string(),
+                },
+            ),
+            (
+                "session not found".to_string(),
+                SessionError::NotFound {
+                    id: SessionId::new(),
+                },
+            ),
+        ]
+        .into_iter()
+        .chain(
+            [
+                Reason::PolicyUnavailable,
+                Reason::AuthorityUnavailable,
+                Reason::ExecutorUnavailable,
+                Reason::FactsUnavailable,
+                Reason::UnsupportedScope,
+                Reason::ReplacementNotEmpty,
+                Reason::CredentialUnusable {
+                    disposition: CredentialUseDisposition::ReauthRequired,
+                },
+                Reason::CredentialUnusable {
+                    disposition: CredentialUseDisposition::LeaseAbsent,
+                },
+                Reason::CredentialUnusable {
+                    disposition: CredentialUseDisposition::RefreshDisallowed,
+                },
+                Reason::CredentialUnusable {
+                    disposition: CredentialUseDisposition::RefreshRequired,
+                },
+                Reason::CredentialUnusable {
+                    disposition: CredentialUseDisposition::AlreadyRefreshing,
+                },
+                Reason::CredentialPreparationFailed {
+                    kind: AuthErrorKind::MissingSecret,
+                },
+                Reason::CredentialPreparationFailed {
+                    kind: AuthErrorKind::UserReauthRequired,
+                },
+            ]
+            .into_iter()
+            .map(|reason| {
+                (
+                    format!("runtime authority: {reason:?}"),
+                    runtime_authority(reason),
+                )
+            }),
+        );
+        let mut retried = Vec::new();
+        for (name, error) in lasting {
+            if answer(error).is_some() {
+                retried.push(name);
+            }
+        }
+        assert!(
+            retried.is_empty(),
+            "a provision that failed for a cause that does not clear on its own fails the \
+             member's restore; retried instead: {retried:?}"
+        );
+
+        let shared = MobError::SharedLifecycleFailure(Arc::new(MobError::SessionError(
+            write_fence_backoff(),
+        )));
+        assert_eq!(
+            retryable_durable_provision_failure(&shared),
+            Some(RetryableRestoreCause::RestoreUnavailable),
+            "the cause is read through the shared lifecycle envelope"
         );
     }
 
@@ -21762,6 +24697,1219 @@ mod tests {
         )
         .expect("revoked remote terminal proof should clear the runtime checkpoint");
         assert!(authority.state().remote_runtime_retired_ids.is_empty());
+    }
+
+    /// A seat row of `identity` at `generation`, on a session of its own,
+    /// that stores `entry` as its identity entry.
+    fn seat_row_on_a_session(
+        definition: &MobDefinition,
+        cursor: u64,
+        identity: &AgentIdentity,
+        generation: Generation,
+        entry: Option<crate::runtime::IdentityEntryOrigin>,
+    ) -> MobEvent {
+        test_event(
+            &definition.id,
+            cursor,
+            MobEventKind::MemberSpawned(
+                MemberSpawnedEvent::new(
+                    identity.clone(),
+                    generation,
+                    FenceToken::new(cursor),
+                    AgentRuntimeId::new(identity.clone(), generation),
+                    ProfileName::from("worker"),
+                )
+                .with_bridge_member_ref(Some(crate::event::MemberRef::from_bridge_session_id(
+                    meerkat_core::SessionId::new(),
+                )))
+                .with_identity_entry(entry),
+            ),
+        )
+    }
+
+    /// A record of `identity`'s operation owner, as the journal holds it: a
+    /// host's record at `cursor`, among the mob's events.
+    fn operation_owner_row(
+        definition: &MobDefinition,
+        cursor: u64,
+        identity: &AgentIdentity,
+        record: crate::event::MemberOperationOwnerRecord,
+    ) -> crate::event::MobJournalRecord {
+        crate::event::MobJournalRecord {
+            cursor,
+            timestamp: Utc::now(),
+            mob_id: definition.id.clone(),
+            kind: crate::event::MobJournalRecordKind::MemberOperationOwnerRecorded(
+                crate::event::MemberOperationOwnerJournalRecord::new(
+                    identity.clone(),
+                    record,
+                    meerkat_core::SessionId::new(),
+                ),
+            ),
+        }
+    }
+
+    /// Fold a journal as a load folds it: the events and the host's records
+    /// whose cursor is at most `through`, each at its place in the journal's
+    /// order.
+    fn fold_owner_journal(
+        authority: &mut mob_dsl::MobMachineAuthority,
+        events: &[MobEvent],
+        records: &[crate::event::MobJournalRecord],
+        through: u64,
+        definition: &MobDefinition,
+        defer_completed_phase: bool,
+        committed_placed_recovery_keys: &BTreeSet<PlacedMemberRecoveryKey>,
+    ) -> Result<(), MobError> {
+        let events: Vec<MobEvent> = events
+            .iter()
+            .filter(|event| event.cursor <= through)
+            .cloned()
+            .collect();
+        let records: Vec<crate::event::MobJournalRecord> = records
+            .iter()
+            .filter(|record| record.cursor <= through)
+            .cloned()
+            .collect();
+        let mut endpoint_key_held = Vec::new();
+        seed_mob_authority_sync_from_journal_reporting(
+            authority,
+            &events,
+            &records,
+            definition,
+            defer_completed_phase,
+            committed_placed_recovery_keys,
+            &mut endpoint_key_held,
+        )
+    }
+
+    /// The members MobMachine holds marked as ones whose operation owner
+    /// ended, and the members it holds released from their owner.
+    fn operation_owner_facts(
+        authority: &mob_dsl::MobMachineAuthority,
+    ) -> (Vec<String>, Vec<String>) {
+        fn names<'a>(set: impl IntoIterator<Item = &'a mob_dsl::AgentIdentity>) -> Vec<String> {
+            let mut names: Vec<String> =
+                set.into_iter().map(|identity| identity.0.clone()).collect();
+            names.sort_unstable();
+            names
+        }
+        let state = authority.state();
+        (
+            names(&state.member_operation_owner_ended),
+            names(&state.member_released_from_owner),
+        )
+    }
+
+    /// The live half of the operation owner rows below: three members are
+    /// seated, the mob leaves Running for `phase` by its own verb, and the
+    /// three inputs are taken there. Returns the live machine and the
+    /// journal: its events (the seat rows and the row of the phase) and its
+    /// records, one for every effect an input emitted, in order after the
+    /// events (the mark's effect is the `owner_ended` record, the unmark's
+    /// the `owner_end_not_applied` one and the release's the `released`
+    /// one).
+    fn operation_owner_journal_recorded_in(
+        definition: &MobDefinition,
+        phase: MobState,
+    ) -> (
+        mob_dsl::MobMachineAuthority,
+        Vec<MobEvent>,
+        Vec<crate::event::MobJournalRecord>,
+    ) {
+        use crate::event::MemberOperationOwnerRecord as Record;
+        let members = ["marked", "unmarked", "released"].map(AgentIdentity::from);
+        let mut journal: Vec<MobEvent> = members
+            .iter()
+            .zip(1u64..)
+            .map(|(member, cursor)| {
+                seat_row_on_a_session(definition, cursor, member, Generation::INITIAL, None)
+            })
+            .collect();
+        let mut live = seed_mob_authority();
+        seed_mob_authority_sync_from_events(
+            &mut live,
+            &journal,
+            definition,
+            false,
+            &BTreeSet::new(),
+        )
+        .expect("the seat rows replay");
+        finish_seeded_mob_authority_phase(&mut live, phase).expect("the mob leaves Running");
+        let mut cursor = 4;
+        let mut records = Vec::new();
+        journal.push(test_event(
+            &definition.id,
+            cursor,
+            match phase {
+                MobState::Stopped => MobEventKind::MobStopped,
+                MobState::Completed => MobEventKind::MobCompleted,
+                other => panic!("{other:?} is not a phase of these rows"),
+            },
+        ));
+        let dsl = |member: &AgentIdentity| mob_dsl::AgentIdentity::from_domain(member);
+        let mark =
+            |member: &AgentIdentity| mob_dsl::MobMachineInput::MarkMemberOperationOwnerEnded {
+                agent_identity: dsl(member),
+            };
+        // Each lift is aimed at the member as it sits: its runtime id, its
+        // fence token and the session it is on, read from the machine the
+        // journal's first rows built.
+        let scope = |member: &AgentIdentity| {
+            let state = live.state();
+            let identity = dsl(member);
+            (
+                state
+                    .identity_to_runtime
+                    .get(&identity)
+                    .cloned()
+                    .expect("a seated member has a runtime id"),
+                state
+                    .identity_runtime_fence_tokens
+                    .get(&identity)
+                    .copied()
+                    .expect("a seated member has a fence token"),
+                state
+                    .member_session_bindings
+                    .get(&identity)
+                    .cloned()
+                    .expect("the member is seated on a session"),
+            )
+        };
+        let release = |member: &AgentIdentity| {
+            let (agent_runtime_id, fence_token, session_id) = scope(member);
+            mob_dsl::MobMachineInput::ReleaseMemberOperationOwner {
+                agent_identity: dsl(member),
+                conditioned: false,
+                closed_live_registration: false,
+                reports_to_owner: true,
+                agent_runtime_id,
+                fence_token,
+                session_id,
+            }
+        };
+        let unmark = |member: &AgentIdentity| {
+            let (agent_runtime_id, fence_token, session_id) = scope(member);
+            mob_dsl::MobMachineInput::UnmarkMemberOperationOwnerEnded {
+                agent_identity: dsl(member),
+                agent_runtime_id,
+                fence_token,
+                session_id: Some(session_id),
+            }
+        };
+        let [marked, unmarked, released] = &members;
+        let inputs = [
+            mark(marked),
+            mark(unmarked),
+            unmark(unmarked),
+            mark(released),
+            release(released),
+        ];
+        for input in inputs {
+            let taken =
+                apply_seeded_mob_input_transition(&mut live, input, "live_operation_owner_input")
+                    .unwrap_or_else(|error| {
+                        panic!("a mob that is {phase:?} takes the input: {error}")
+                    });
+            for effect in taken.effects() {
+                let (member, record) = match effect {
+                    mob_dsl::MobMachineEffect::MemberOperationOwnerEndedMarked {
+                        agent_identity,
+                    } => (agent_identity, Record::OwnerEnded),
+                    mob_dsl::MobMachineEffect::MemberOperationOwnerEndedUnmarked {
+                        agent_identity,
+                    } => (agent_identity, Record::OwnerEndNotApplied),
+                    mob_dsl::MobMachineEffect::MemberReleasedFromOperationOwner {
+                        agent_identity,
+                    } => (agent_identity, Record::Released),
+                    _ => continue,
+                };
+                cursor += 1;
+                records.push(operation_owner_row(
+                    definition,
+                    cursor,
+                    &AgentIdentity::from(member.0.as_str()),
+                    record,
+                ));
+            }
+        }
+        (live, journal, records)
+    }
+
+    /// A mark, an unmark and a release made in a stopped mob are journaled
+    /// after the stop's row. The load folds the whole journal in a Running
+    /// machine (the stop's row moves no phase in the fold) and seeds the
+    /// phase after it, so the records replay through the Running arms: the
+    /// folded machine holds the same two facts as the live one, and is
+    /// Stopped like it.
+    #[test]
+    fn operation_owner_records_made_in_a_stopped_mob_fold_to_the_live_facts() {
+        let definition = MobDefinition::explicit("test-owner-records-stopped-mob");
+        let (live, journal, records) =
+            operation_owner_journal_recorded_in(&definition, MobState::Stopped);
+
+        let resumed = recovered_public_phase_from_events(&journal);
+        let mut folded = seed_mob_authority();
+        fold_owner_journal(
+            &mut folded,
+            &journal,
+            &records,
+            u64::MAX,
+            &definition,
+            resumed == MobState::Completed,
+            &BTreeSet::new(),
+        )
+        .expect("the journal folds");
+        let phase_of_the_fold = folded.state().lifecycle_phase;
+        finish_seeded_mob_authority_phase(&mut folded, resumed)
+            .expect("the phase is seeded after the fold");
+
+        println!(
+            "OPERATION OWNER RECORDS OF A STOPPED MOB | events {} records {} | phase of the fold \
+             {phase_of_the_fold:?} | live {:?} {:?} | folded {:?} {:?}",
+            journal.len(),
+            records.len(),
+            live.state().lifecycle_phase,
+            operation_owner_facts(&live),
+            folded.state().lifecycle_phase,
+            operation_owner_facts(&folded)
+        );
+        assert_eq!(resumed, MobState::Stopped, "the journal says Stopped");
+        assert_eq!(
+            phase_of_the_fold,
+            mob_dsl::MobPhase::Running,
+            "the fold runs in a Running machine"
+        );
+        assert_eq!(
+            operation_owner_facts(&live),
+            (vec!["marked".to_string()], vec!["released".to_string()]),
+            "the stopped mob recorded a mark and a release, and unmarked the third member"
+        );
+        assert_eq!(
+            operation_owner_facts(&folded),
+            operation_owner_facts(&live),
+            "the folded facts are the live ones"
+        );
+        assert_eq!(
+            folded.state().lifecycle_phase,
+            live.state().lifecycle_phase,
+            "and the folded mob is Stopped like the live one"
+        );
+    }
+
+    /// The same in a completed mob, where the phase does move during a
+    /// fold: a fold that is not the load of a mob whose last phase is
+    /// Completed applies the completion at its row, so the records journaled
+    /// after that row replay in a Completed machine. They fold to the live
+    /// facts there, and also where the load defers the completion to the
+    /// end.
+    #[test]
+    fn operation_owner_records_made_in_a_completed_mob_fold_in_a_completed_machine() {
+        let definition = MobDefinition::explicit("test-owner-records-completed-mob");
+        let (live, journal, records) =
+            operation_owner_journal_recorded_in(&definition, MobState::Completed);
+
+        let mut at_the_row = seed_mob_authority();
+        fold_owner_journal(
+            &mut at_the_row,
+            &journal,
+            &records,
+            u64::MAX,
+            &definition,
+            false,
+            &BTreeSet::new(),
+        )
+        .expect("the records after the completion's row fold in a Completed machine");
+
+        let resumed = recovered_public_phase_from_events(&journal);
+        let mut deferred = seed_mob_authority();
+        fold_owner_journal(
+            &mut deferred,
+            &journal,
+            &records,
+            u64::MAX,
+            &definition,
+            resumed == MobState::Completed,
+            &BTreeSet::new(),
+        )
+        .expect("the journal folds with the completion deferred");
+        finish_seeded_mob_authority_phase(&mut deferred, resumed)
+            .expect("the phase is seeded after the fold");
+
+        println!(
+            "OPERATION OWNER RECORDS OF A COMPLETED MOB | events {} records {} | live {:?} {:?} | \
+             folded at the row {:?} {:?} | folded deferred {:?} {:?}",
+            journal.len(),
+            records.len(),
+            live.state().lifecycle_phase,
+            operation_owner_facts(&live),
+            at_the_row.state().lifecycle_phase,
+            operation_owner_facts(&at_the_row),
+            deferred.state().lifecycle_phase,
+            operation_owner_facts(&deferred)
+        );
+        assert_eq!(
+            operation_owner_facts(&live),
+            (vec!["marked".to_string()], vec!["released".to_string()]),
+            "the completed mob recorded a mark and a release, and unmarked the third member"
+        );
+        for (label, folded) in [("at the row", &at_the_row), ("deferred", &deferred)] {
+            assert_eq!(
+                folded.state().lifecycle_phase,
+                mob_dsl::MobPhase::Completed,
+                "{label}: the folded mob is Completed"
+            );
+            assert_eq!(
+                operation_owner_facts(folded),
+                operation_owner_facts(&live),
+                "{label}: the folded facts are the live ones"
+            );
+        }
+    }
+
+    /// Every word a record of a member's operation owner can say replays in
+    /// a Running and in a Completed mob, for a name a member is seated under
+    /// and for a name nobody is seated under: the replay asks the mob's
+    /// phase and nothing of the member. A mark marks the name unless it
+    /// holds a recorded release; a not-applied end takes the mark back, and
+    /// changes nothing where no mark stands; a release records the release
+    /// and lifts a mark. Seven orders of words, in the two phases and for
+    /// the two names: 28 journals.
+    ///
+    /// Guard: a replay arm that came to ask anything of the member would
+    /// refuse one of these journals, and a load that refuses a record
+    /// refuses the mob's start.
+    #[test]
+    fn every_operation_owner_word_replays_in_a_running_and_a_completed_mob_for_any_name() {
+        use crate::event::MemberOperationOwnerRecord as Record;
+        let definition = MobDefinition::explicit("test-owner-words-replay-for-any-name");
+        let seated = AgentIdentity::from("seated");
+        let names = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| (*name).to_string()).collect()
+        };
+        let mut shown = Vec::new();
+        for completed in [false, true] {
+            for name in ["seated", "a-name-nobody-is-seated-under"] {
+                let about = AgentIdentity::from(name);
+                let cases: [(&[Record], (Vec<String>, Vec<String>)); 7] = [
+                    (&[Record::OwnerEnded], (names(&[name]), names(&[]))),
+                    (
+                        &[Record::OwnerEnded, Record::OwnerEndNotApplied],
+                        (names(&[]), names(&[])),
+                    ),
+                    (&[Record::Released], (names(&[]), names(&[name]))),
+                    (
+                        &[Record::OwnerEnded, Record::Released],
+                        (names(&[]), names(&[name])),
+                    ),
+                    (
+                        &[Record::Released, Record::OwnerEnded],
+                        (names(&[]), names(&[name])),
+                    ),
+                    // A not-applied end with no mark before it.
+                    (&[Record::OwnerEndNotApplied], (names(&[]), names(&[]))),
+                    // A not-applied end after a release: the release stands.
+                    (
+                        &[Record::Released, Record::OwnerEndNotApplied],
+                        (names(&[]), names(&[name])),
+                    ),
+                ];
+                for (words, expected) in cases {
+                    let mut journal = vec![seat_row_on_a_session(
+                        &definition,
+                        1,
+                        &seated,
+                        Generation::INITIAL,
+                        None,
+                    )];
+                    if completed {
+                        journal.push(test_event(&definition.id, 2, MobEventKind::MobCompleted));
+                    }
+                    let records: Vec<crate::event::MobJournalRecord> = words
+                        .iter()
+                        .zip(3u64..)
+                        .map(|(word, cursor)| {
+                            operation_owner_row(&definition, cursor, &about, *word)
+                        })
+                        .collect();
+                    let mut folded = seed_mob_authority();
+                    fold_owner_journal(
+                        &mut folded,
+                        &journal,
+                        &records,
+                        u64::MAX,
+                        &definition,
+                        false,
+                        &BTreeSet::new(),
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "completed={completed}, about {name}, words {words:?}: the journal \
+                             folds: {error}"
+                        )
+                    });
+                    let phase = folded.state().lifecycle_phase;
+                    assert_eq!(
+                        phase,
+                        if completed {
+                            mob_dsl::MobPhase::Completed
+                        } else {
+                            mob_dsl::MobPhase::Running
+                        },
+                        "the records replay in the phase the events before them left"
+                    );
+                    assert_eq!(
+                        operation_owner_facts(&folded),
+                        expected,
+                        "completed={completed}, about {name}, words {words:?}: (marked, released)"
+                    );
+                    shown.push(format!("{phase:?}/{name}/{words:?}"));
+                }
+            }
+        }
+        println!(
+            "EVERY OPERATION OWNER WORD REPLAYS | {} journals folded: {}",
+            shown.len(),
+            shown.join(" ")
+        );
+    }
+
+    /// A record of `identity`'s operation owner whose word this build does
+    /// not know, as the journal's read answers it: the stored word kept, the
+    /// public word reading as an ended owner.
+    fn operation_owner_row_of_an_unknown_word(
+        definition: &MobDefinition,
+        cursor: u64,
+        identity: &AgentIdentity,
+    ) -> crate::event::MobJournalRecord {
+        let mut row = operation_owner_row(
+            definition,
+            cursor,
+            identity,
+            crate::event::MemberOperationOwnerRecord::OwnerEnded,
+        );
+        let crate::event::MobJournalRecordKind::MemberOperationOwnerRecorded(recorded) =
+            &mut row.kind
+        else {
+            panic!("the row is a record of a member's operation owner");
+        };
+        recorded.unknown_word = Some("a_word_this_build_does_not_know".to_string());
+        row
+    }
+
+    /// A record whose word this build does not know names the member it is
+    /// about. The fold replays it as a mark of that member and then reads
+    /// whether the member is marked. Marked: the member is held and the
+    /// journal folds, the members beside it untouched. Not marked (the
+    /// member holds a recorded release, which a mark's replay does not
+    /// lift): the fold refuses the journal as a store this build cannot
+    /// read, the class of a row that does not decode.
+    #[test]
+    fn a_word_this_build_does_not_know_holds_its_member_or_refuses_the_journal_as_unreadable() {
+        use crate::event::MemberOperationOwnerRecord as Record;
+        let definition = MobDefinition::explicit("test-owner-record-unknown-word");
+        let members = ["about", "beside-one", "beside-two"].map(AgentIdentity::from);
+        let journal: Vec<MobEvent> = members
+            .iter()
+            .zip(1u64..)
+            .map(|(member, cursor)| {
+                seat_row_on_a_session(&definition, cursor, member, Generation::INITIAL, None)
+            })
+            .collect();
+        let about = &members[0];
+        let fold = |records: &[crate::event::MobJournalRecord]| {
+            let mut authority = seed_mob_authority();
+            fold_owner_journal(
+                &mut authority,
+                &journal,
+                records,
+                u64::MAX,
+                &definition,
+                false,
+                &BTreeSet::new(),
+            )
+            .map(|()| authority)
+        };
+
+        let held = fold(&[operation_owner_row_of_an_unknown_word(
+            &definition,
+            4,
+            about,
+        )])
+        .expect("an unknown word about a member that holds no release folds");
+        let refused = fold(&[
+            operation_owner_row(&definition, 4, about, Record::Released),
+            operation_owner_row_of_an_unknown_word(&definition, 5, about),
+        ])
+        .err();
+        println!(
+            "UNKNOWN WORD OF AN OPERATION OWNER RECORD | member not released: (marked, released) \
+             {:?} | member released: {}",
+            operation_owner_facts(&held),
+            match &refused {
+                Some(error) =>
+                    format!("REFUSED as {:?}: {error}", error.restore_quarantine_class()),
+                None => "FOLDED".to_string(),
+            }
+        );
+        assert_eq!(
+            operation_owner_facts(&held),
+            (vec!["about".to_string()], Vec::new()),
+            "the member the record is about is held, and nobody else"
+        );
+        let refused = refused.expect("an unknown word about a released member refuses the fold");
+        assert_eq!(
+            refused.restore_quarantine_class(),
+            crate::error::MobQuarantineClass::StoreUnreadable,
+            "the refusal is the class of a row that does not decode: {refused}"
+        );
+    }
+
+    /// The fold of a journal that seats `member` once and then holds
+    /// `records`, in order from cursor 2: the folded machine, or the fold's
+    /// refusal.
+    fn fold_records_about_a_seated_member(
+        definition: &MobDefinition,
+        member: &AgentIdentity,
+        records: &[crate::event::MobJournalRecord],
+    ) -> Result<mob_dsl::MobMachineAuthority, MobError> {
+        let journal = [seat_row_on_a_session(
+            definition,
+            1,
+            member,
+            Generation::INITIAL,
+            None,
+        )];
+        let mut authority = seed_mob_authority();
+        fold_owner_journal(
+            &mut authority,
+            &journal,
+            records,
+            u64::MAX,
+            definition,
+            false,
+            &BTreeSet::new(),
+        )
+        .map(|()| authority)
+    }
+
+    /// The hold that comes from a word this build does not know is lifted by
+    /// a later release of the member: the journal loads and the member is
+    /// released, not held.
+    #[test]
+    fn a_release_lifts_the_hold_of_a_word_this_build_does_not_know() {
+        use crate::event::MemberOperationOwnerRecord as Record;
+        let definition = MobDefinition::explicit("test-unknown-word-then-release");
+        let member = AgentIdentity::from("member");
+        let folded = fold_records_about_a_seated_member(
+            &definition,
+            &member,
+            &[
+                operation_owner_row_of_an_unknown_word(&definition, 2, &member),
+                operation_owner_row(&definition, 3, &member, Record::Released),
+            ],
+        )
+        .expect("an unknown word, then a release, folds");
+        println!(
+            "UNKNOWN WORD, THEN RELEASED | (marked, released) {:?}",
+            operation_owner_facts(&folded)
+        );
+        assert_eq!(
+            operation_owner_facts(&folded),
+            (Vec::new(), vec!["member".to_string()]),
+            "the release lifts the hold"
+        );
+    }
+
+    /// A not-applied end does not lift it. That record answers an end this
+    /// build recorded, and this build cannot say the unknown word was one:
+    /// the journal loads and the member is still held.
+    ///
+    /// RED (before the fold remembered which members an unknown word was
+    /// read about): the not-applied end took the mark, and the member was
+    /// not held.
+    #[test]
+    fn a_not_applied_end_does_not_lift_the_hold_of_a_word_this_build_does_not_know() {
+        use crate::event::MemberOperationOwnerRecord as Record;
+        let definition = MobDefinition::explicit("test-unknown-word-then-not-applied");
+        let member = AgentIdentity::from("member");
+        let folded = fold_records_about_a_seated_member(
+            &definition,
+            &member,
+            &[
+                operation_owner_row_of_an_unknown_word(&definition, 2, &member),
+                operation_owner_row(&definition, 3, &member, Record::OwnerEndNotApplied),
+            ],
+        )
+        .expect("an unknown word, then a not-applied end, folds");
+        println!(
+            "UNKNOWN WORD, THEN NOT APPLIED | (marked, released) {:?}",
+            operation_owner_facts(&folded)
+        );
+        assert_eq!(
+            operation_owner_facts(&folded),
+            (vec!["member".to_string()], Vec::new()),
+            "the member is still held"
+        );
+    }
+
+    /// The hold stands through a later end this build knows: after an
+    /// unknown word, a recorded end and its not-applied end leave the member
+    /// held. Only a release lifts a hold that came from an unknown word.
+    ///
+    /// RED (before the fold remembered which members an unknown word was
+    /// read about): the not-applied end took the mark.
+    #[test]
+    fn the_hold_of_an_unknown_word_stands_through_a_later_end_and_its_not_applied_end() {
+        use crate::event::MemberOperationOwnerRecord as Record;
+        let definition = MobDefinition::explicit("test-unknown-word-end-not-applied");
+        let member = AgentIdentity::from("member");
+        let folded = fold_records_about_a_seated_member(
+            &definition,
+            &member,
+            &[
+                operation_owner_row_of_an_unknown_word(&definition, 2, &member),
+                operation_owner_row(&definition, 3, &member, Record::OwnerEnded),
+                operation_owner_row(&definition, 4, &member, Record::OwnerEndNotApplied),
+            ],
+        )
+        .expect("an unknown word, an end and its not-applied end fold");
+        println!(
+            "UNKNOWN WORD, THEN AN END AND ITS NOT APPLIED | (marked, released) {:?}",
+            operation_owner_facts(&folded)
+        );
+        assert_eq!(
+            operation_owner_facts(&folded),
+            (vec!["member".to_string()], Vec::new()),
+            "the member is still held"
+        );
+    }
+
+    /// The same for the other order: an end this build recorded stands
+    /// first, then an unknown word about the same member, then a
+    /// not-applied end. The not-applied end answers the recorded end, but
+    /// the mark has since become a hold of the unknown kind, which only a
+    /// release lifts: the member is still held.
+    ///
+    /// Guard: green from its first run; it holds the not-applied end's
+    /// branch for a mark that stood before the unknown word.
+    #[test]
+    fn the_hold_of_an_unknown_word_stands_when_an_end_was_recorded_before_it() {
+        use crate::event::MemberOperationOwnerRecord as Record;
+        let definition = MobDefinition::explicit("test-end-unknown-word-not-applied");
+        let member = AgentIdentity::from("member");
+        let folded = fold_records_about_a_seated_member(
+            &definition,
+            &member,
+            &[
+                operation_owner_row(&definition, 2, &member, Record::OwnerEnded),
+                operation_owner_row_of_an_unknown_word(&definition, 3, &member),
+                operation_owner_row(&definition, 4, &member, Record::OwnerEndNotApplied),
+            ],
+        )
+        .expect("an end, an unknown word and a not-applied end fold");
+        println!(
+            "AN END, THEN AN UNKNOWN WORD, THEN NOT APPLIED | (marked, released) {:?}",
+            operation_owner_facts(&folded)
+        );
+        assert_eq!(
+            operation_owner_facts(&folded),
+            (vec!["member".to_string()], Vec::new()),
+            "the member is still held"
+        );
+    }
+
+    /// The hold of an unknown word ends with the life of the identity it was
+    /// read about: the end of that life takes the mark, and a later member
+    /// of the same name starts without the hold. An end recorded about that
+    /// later member, and its not-applied end, leave it not held, as they do
+    /// in a journal that holds no unknown word.
+    ///
+    /// Guard: the fold drops a member it remembered once MobMachine no
+    /// longer holds it marked. Without that step the name remembered from
+    /// the ended life would keep the later member held.
+    #[test]
+    fn the_hold_of_an_unknown_word_ends_with_the_life_of_its_identity() {
+        use crate::event::MemberOperationOwnerRecord as Record;
+        let definition = MobDefinition::explicit("test-unknown-word-ends-with-the-life");
+        let member = AgentIdentity::from("member");
+        let journal = vec![
+            seat_row_on_a_session(&definition, 1, &member, Generation::INITIAL, None),
+            test_event(
+                &definition.id,
+                3,
+                MobEventKind::MemberRetired {
+                    agent_identity: member.clone(),
+                    generation: Generation::INITIAL,
+                    role: ProfileName::from("worker"),
+                    session_archived: false,
+                    facts: crate::event::MemberRetiredFacts {
+                        identity_ended: true,
+                        ..Default::default()
+                    },
+                },
+            ),
+            seat_row_on_a_session(&definition, 4, &member, Generation::new(1), None),
+        ];
+        let records = vec![
+            operation_owner_row_of_an_unknown_word(&definition, 2, &member),
+            operation_owner_row(&definition, 5, &member, Record::OwnerEnded),
+            operation_owner_row(&definition, 6, &member, Record::OwnerEndNotApplied),
+        ];
+        let fold = |through: u64| {
+            let mut authority = seed_mob_authority();
+            fold_owner_journal(
+                &mut authority,
+                &journal,
+                &records,
+                through,
+                &definition,
+                false,
+                &BTreeSet::new(),
+            )
+            .unwrap_or_else(|error| panic!("the journal folds through {through}: {error}"));
+            operation_owner_facts(&authority)
+        };
+        let (held, life_ended, marked_again, at_the_end) = (fold(2), fold(3), fold(5), fold(6));
+        println!(
+            "UNKNOWN WORD, THE LIFE ENDS, A LATER LIFE'S END AND NOT APPLIED | after the unknown \
+             word {held:?} | after the life's end {life_ended:?} | after the later end \
+             {marked_again:?} | after its not-applied end {at_the_end:?}"
+        );
+        let names = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| (*name).to_string()).collect()
+        };
+        assert_eq!(held, (names(&["member"]), names(&[])));
+        assert_eq!(
+            life_ended,
+            (names(&[]), names(&[])),
+            "the life's end takes the mark"
+        );
+        assert_eq!(marked_again, (names(&["member"]), names(&[])));
+        assert_eq!(
+            at_the_end,
+            (names(&[]), names(&[])),
+            "the later member's not-applied end lifts its own end: it is not held"
+        );
+    }
+
+    /// The journal order a pass that replays no seat row would misread: a
+    /// recorded release of a member, later a seat row that writes the member
+    /// a new seat record, later a mark. The seat row ended the release, so
+    /// the mark is taken: the load folds the journal and holds the member
+    /// marked, for a mark by the known word and for a mark by a word this
+    /// build does not know. The load is composed as a resume composes it:
+    /// the pass over the history that recovers the owner binding, then the
+    /// whole fold, on one machine.
+    ///
+    /// Guard: the pass over the history replays the keep's records alone.
+    /// Were it to replay a record of a member's operation owner, it would
+    /// meet the mark with the release still held: for the unknown word it
+    /// would refuse this journal, which the whole fold loads. (For the
+    /// known word the whole fold, which follows on the same machine, would
+    /// still arrive at the mark.)
+    #[test]
+    fn a_mark_after_a_release_and_a_later_seat_row_is_taken_and_the_journal_loads() {
+        use crate::event::MemberOperationOwnerRecord as Record;
+        let definition = MobDefinition::explicit("test-owner-record-release-seat-mark");
+        let member = AgentIdentity::from("member");
+        let declared = Some(crate::runtime::IdentityEntryOrigin::Declared);
+        let journal = vec![
+            seat_row_on_a_session(&definition, 1, &member, Generation::INITIAL, declared),
+            test_event(
+                &definition.id,
+                3,
+                MobEventKind::MemberRetired {
+                    agent_identity: member.clone(),
+                    generation: Generation::INITIAL,
+                    role: ProfileName::from("worker"),
+                    session_archived: false,
+                    facts: crate::event::MemberRetiredFacts::default(),
+                },
+            ),
+            seat_row_on_a_session(&definition, 4, &member, Generation::new(1), declared),
+        ];
+        let release = operation_owner_row(&definition, 2, &member, Record::Released);
+        let marks = [
+            (
+                "the known word",
+                operation_owner_row(&definition, 5, &member, Record::OwnerEnded),
+            ),
+            (
+                "a word this build does not know",
+                operation_owner_row_of_an_unknown_word(&definition, 5, &member),
+            ),
+        ];
+        for (label, mark) in marks {
+            let records = vec![release.clone(), mark];
+            let load = || -> Result<mob_dsl::MobMachineAuthority, MobError> {
+                let mut authority = seed_mob_authority();
+                recover_definition_epoch_from_history(&mut authority, &journal)?;
+                recover_owner_bridge_session_authority_from_history(
+                    &mut authority,
+                    &journal,
+                    &records,
+                )?;
+                fold_owner_journal(
+                    &mut authority,
+                    &journal,
+                    &records,
+                    u64::MAX,
+                    &definition,
+                    false,
+                    &BTreeSet::new(),
+                )?;
+                Ok(authority)
+            };
+            let loaded = load();
+            println!(
+                "A RELEASE, A LATER SEAT ROW, A LATER MARK | {label}: {}",
+                match &loaded {
+                    Ok(authority) => format!(
+                        "LOADED (marked, released) {:?}",
+                        operation_owner_facts(authority)
+                    ),
+                    Err(error) => format!("REFUSED: {error}"),
+                }
+            );
+            let loaded = loaded.unwrap_or_else(|error| panic!("{label}: the mob starts: {error}"));
+            assert_eq!(
+                operation_owner_facts(&loaded),
+                (vec!["member".to_string()], Vec::new()),
+                "{label}: the member is marked and holds no release"
+            );
+        }
+    }
+
+    /// A seat never ends a mark: a marked member of an identity entry that
+    /// is seated again is still marked, until its host releases it. A seat
+    /// of an entry's member does end the release of the seat before it (a
+    /// new seat record is a new owner relation), and the live seat arms
+    /// read MobMachine's own record of entries for that. The fold reads
+    /// the same record, not the seat row: a seat row that stores no entry,
+    /// of a name MobMachine holds an entry for, ends the release as the
+    /// live seat did; and the seat row of a respawn's successor, a member
+    /// no entry holds, keeps it.
+    #[test]
+    fn a_seat_row_keeps_the_mark_and_ends_the_release_by_the_machines_record_of_entries() {
+        use crate::event::MemberOperationOwnerRecord as Record;
+        let definition = MobDefinition::explicit("test-seat-row-without-entry");
+        let [desk, clerk, scout, respawned] =
+            ["desk", "clerk", "scout", "respawned"].map(AgentIdentity::from);
+        let retired = |cursor: u64, identity: &AgentIdentity| {
+            test_event(
+                &definition.id,
+                cursor,
+                MobEventKind::MemberRetired {
+                    agent_identity: identity.clone(),
+                    generation: Generation::INITIAL,
+                    role: ProfileName::from("worker"),
+                    session_archived: false,
+                    facts: crate::event::MemberRetiredFacts::default(),
+                },
+            )
+        };
+        let declared = Some(crate::runtime::IdentityEntryOrigin::Declared);
+        let first = Generation::INITIAL;
+        let second = Generation::new(1);
+        // The journal's records, each at its cursor among the events below.
+        let records = vec![
+            operation_owner_row(&definition, 5, &desk, Record::OwnerEnded),
+            operation_owner_row(&definition, 6, &clerk, Record::Released),
+            operation_owner_row(&definition, 7, &scout, Record::Released),
+            operation_owner_row(&definition, 8, &respawned, Record::Released),
+        ];
+        let journal = vec![
+            seat_row_on_a_session(&definition, 1, &desk, first, declared),
+            seat_row_on_a_session(&definition, 2, &clerk, first, declared),
+            seat_row_on_a_session(&definition, 3, &scout, first, declared),
+            seat_row_on_a_session(&definition, 4, &respawned, first, None),
+            retired(9, &desk),
+            retired(10, &clerk),
+            retired(11, &scout),
+            retired(12, &respawned),
+            // The later seats: the desk's and the scout's rows store their
+            // entry, the clerk's row stores none, the respawned member has
+            // none.
+            seat_row_on_a_session(&definition, 13, &desk, second, declared),
+            seat_row_on_a_session(&definition, 14, &clerk, second, None),
+            seat_row_on_a_session(&definition, 15, &scout, second, declared),
+            seat_row_on_a_session(&definition, 16, &respawned, second, None),
+        ];
+        let fold = |through: u64| {
+            let mut authority = seed_mob_authority();
+            fold_owner_journal(
+                &mut authority,
+                &journal,
+                &records,
+                through,
+                &definition,
+                false,
+                &BTreeSet::new(),
+            )
+            .expect("the journal folds");
+            authority
+        };
+        let before = fold(12);
+        let mut entries_before: Vec<String> = before
+            .state()
+            .identity_entry_origins
+            .keys()
+            .map(|identity| identity.0.clone())
+            .collect();
+        entries_before.sort_unstable();
+        let after = fold(u64::MAX);
+        println!(
+            "SEAT ROWS THAT STORE NO ENTRY | entries MobMachine holds before the seats \
+             {entries_before:?} | facts before {:?} | facts after {:?}",
+            operation_owner_facts(&before),
+            operation_owner_facts(&after)
+        );
+        assert_eq!(
+            entries_before,
+            ["clerk", "desk", "scout"],
+            "MobMachine holds the three entries while their members are retired"
+        );
+        let names = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| (*name).to_string()).collect()
+        };
+        assert_eq!(
+            operation_owner_facts(&before),
+            (names(&["desk"]), names(&["clerk", "respawned", "scout"])),
+            "the facts of the seats before"
+        );
+        assert_eq!(
+            operation_owner_facts(&after),
+            (names(&["desk"]), names(&["respawned"])),
+            "the seat keeps the mark; the seat of an entry's member ends the release, whatever \
+             its row stores; the seat of a respawn's successor keeps it"
+        );
+    }
+
+    /// The seat row of the current incarnation of a placed member is not
+    /// replayed as a seat (its committed carrier seats it after the fold),
+    /// but the live seat it records ended the release of the seat before
+    /// it like every other seat of an entry's member, and kept a mark: the
+    /// fold does the same at the row's place in the journal.
+    #[test]
+    fn the_seat_row_of_a_committed_placed_member_ends_the_release_of_the_seat_before_it() {
+        use crate::event::MemberOperationOwnerRecord as Record;
+        let definition = MobDefinition::explicit("test-placed-seat-row-ends-release");
+        let [desk, clerk] = ["desk", "clerk"].map(AgentIdentity::from);
+        let declared = Some(crate::runtime::IdentityEntryOrigin::Declared);
+        let retired = |cursor: u64, identity: &AgentIdentity| {
+            test_event(
+                &definition.id,
+                cursor,
+                MobEventKind::MemberRetired {
+                    agent_identity: identity.clone(),
+                    generation: Generation::INITIAL,
+                    role: ProfileName::from("worker"),
+                    session_archived: false,
+                    facts: crate::event::MemberRetiredFacts::default(),
+                },
+            )
+        };
+        let (desk_spawn, clerk_spawn) = (
+            crate::ids::PlacedSpawnId::new(),
+            crate::ids::PlacedSpawnId::new(),
+        );
+        let second = Generation::new(1);
+        // The journal's records, each at its cursor among the events below.
+        let records = vec![
+            operation_owner_row(&definition, 3, &desk, Record::Released),
+            operation_owner_row(&definition, 4, &clerk, Record::OwnerEnded),
+        ];
+        let journal = vec![
+            seat_row_on_a_session(&definition, 1, &desk, Generation::INITIAL, declared),
+            seat_row_on_a_session(&definition, 2, &clerk, Generation::INITIAL, declared),
+            retired(5, &desk),
+            retired(6, &clerk),
+            placed_spawned_event(
+                &definition.id,
+                7,
+                &desk,
+                second,
+                FenceToken::new(8),
+                &desk_spawn,
+            ),
+            placed_spawned_event(
+                &definition.id,
+                8,
+                &clerk,
+                second,
+                FenceToken::new(9),
+                &clerk_spawn,
+            ),
+        ];
+        let committed_keys = BTreeSet::from([
+            (desk.as_str().to_string(), second.get(), desk_spawn),
+            (clerk.as_str().to_string(), second.get(), clerk_spawn),
+        ]);
+        let fold = |through: u64| {
+            let mut authority = seed_mob_authority();
+            fold_owner_journal(
+                &mut authority,
+                &journal,
+                &records,
+                through,
+                &definition,
+                false,
+                &committed_keys,
+            )
+            .expect("the journal folds");
+            authority
+        };
+        let before = fold(6);
+        let after = fold(u64::MAX);
+        println!(
+            "SEAT ROWS OF COMMITTED PLACED MEMBERS | facts before {:?} | facts after {:?} | \
+             seated by the fold {}",
+            operation_owner_facts(&before),
+            operation_owner_facts(&after),
+            after
+                .state()
+                .identity_to_runtime
+                .contains_key(&mob_dsl::AgentIdentity::from_domain(&desk))
+        );
+        assert_eq!(
+            operation_owner_facts(&before),
+            (vec!["clerk".to_string()], vec!["desk".to_string()]),
+            "the facts of the seats before"
+        );
+        assert_eq!(
+            operation_owner_facts(&after),
+            (vec!["clerk".to_string()], Vec::new()),
+            "the placed seat's row ends the release and keeps the mark"
+        );
+    }
+
+    /// A fold that applies a completion at its row (the fold of the
+    /// definition's epoch does so always; the load defers it only for a mob
+    /// whose last phase is Completed) meets the rows journaled after that
+    /// row in a Completed machine. The seat row of a committed placed member
+    /// is not replayed as a seat, so the signal the fold sends for the
+    /// seat's two facts is the first one a Completed machine must take: the
+    /// fold takes it there, ends the release of the seat before it and keeps
+    /// a mark, exactly as it does with the completion deferred to the end.
+    #[test]
+    fn the_seat_row_of_a_committed_placed_member_folds_after_a_completion_row() {
+        use crate::event::MemberOperationOwnerRecord as Record;
+        let definition = MobDefinition::explicit("test-placed-seat-row-after-completion");
+        let [desk, clerk] = ["desk", "clerk"].map(AgentIdentity::from);
+        let declared = Some(crate::runtime::IdentityEntryOrigin::Declared);
+        let retired = |cursor: u64, identity: &AgentIdentity| {
+            test_event(
+                &definition.id,
+                cursor,
+                MobEventKind::MemberRetired {
+                    agent_identity: identity.clone(),
+                    generation: Generation::INITIAL,
+                    role: ProfileName::from("worker"),
+                    session_archived: false,
+                    facts: crate::event::MemberRetiredFacts::default(),
+                },
+            )
+        };
+        let (desk_spawn, clerk_spawn) = (
+            crate::ids::PlacedSpawnId::new(),
+            crate::ids::PlacedSpawnId::new(),
+        );
+        let second = Generation::new(1);
+        // The journal's records, each at its cursor among the events below.
+        let records = vec![
+            operation_owner_row(&definition, 3, &desk, Record::Released),
+            operation_owner_row(&definition, 4, &clerk, Record::OwnerEnded),
+        ];
+        let journal = vec![
+            seat_row_on_a_session(&definition, 1, &desk, Generation::INITIAL, declared),
+            seat_row_on_a_session(&definition, 2, &clerk, Generation::INITIAL, declared),
+            retired(5, &desk),
+            retired(6, &clerk),
+            test_event(&definition.id, 7, MobEventKind::MobCompleted),
+            placed_spawned_event(
+                &definition.id,
+                8,
+                &desk,
+                second,
+                FenceToken::new(8),
+                &desk_spawn,
+            ),
+            placed_spawned_event(
+                &definition.id,
+                9,
+                &clerk,
+                second,
+                FenceToken::new(9),
+                &clerk_spawn,
+            ),
+        ];
+        let committed_keys = BTreeSet::from([
+            (desk.as_str().to_string(), second.get(), desk_spawn),
+            (clerk.as_str().to_string(), second.get(), clerk_spawn),
+        ]);
+        let fold = |through: u64, defer_completed_phase: bool| {
+            let mut authority = seed_mob_authority();
+            fold_owner_journal(
+                &mut authority,
+                &journal,
+                &records,
+                through,
+                &definition,
+                defer_completed_phase,
+                &committed_keys,
+            )
+            .map(|()| authority)
+        };
+        let through_the_completion =
+            fold(7, false).expect("the journal folds through the completion's row");
+        assert_eq!(
+            through_the_completion.state().lifecycle_phase,
+            mob_dsl::MobPhase::Completed,
+            "the completion's row is applied at its row"
+        );
+        let at_the_row = fold(u64::MAX, false);
+        let mut deferred =
+            fold(u64::MAX, true).expect("the journal folds with the completion deferred");
+        finish_seeded_mob_authority_phase(&mut deferred, MobState::Completed)
+            .expect("the phase is seeded after the fold");
+        println!(
+            "SEAT ROWS OF COMMITTED PLACED MEMBERS AFTER A COMPLETION | facts at the completion \
+             {:?} | folded at the row {:?} | folded deferred {:?} {:?}",
+            operation_owner_facts(&through_the_completion),
+            at_the_row
+                .as_ref()
+                .map(|folded| (
+                    folded.state().lifecycle_phase,
+                    operation_owner_facts(folded)
+                ))
+                .map_err(ToString::to_string),
+            deferred.state().lifecycle_phase,
+            operation_owner_facts(&deferred)
+        );
+        assert_eq!(
+            operation_owner_facts(&through_the_completion),
+            (vec!["clerk".to_string()], vec!["desk".to_string()]),
+            "the facts of the seats before"
+        );
+        assert_eq!(
+            operation_owner_facts(&deferred),
+            (vec!["clerk".to_string()], Vec::new()),
+            "deferred: the placed seat's row ends the release and keeps the mark"
+        );
+        let at_the_row = at_the_row.unwrap_or_else(|error| {
+            panic!("a Completed machine takes the placed seat's row: {error}")
+        });
+        assert_eq!(
+            at_the_row.state().lifecycle_phase,
+            mob_dsl::MobPhase::Completed,
+            "at the row: the folded mob is Completed"
+        );
+        assert_eq!(
+            operation_owner_facts(&at_the_row),
+            operation_owner_facts(&deferred),
+            "at the row: the folded facts are the deferred fold's"
+        );
     }
 }
 

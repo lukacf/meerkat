@@ -21,6 +21,8 @@
 //! Only owned I/O material leaves the actor; generated admission and
 //! publication remain actor commits.
 
+use super::super::handle::SpawnMemberSpec;
+use super::super::identity_change::{RebuildToolInputs, RebuildToolProfile};
 use super::member_effect_lane::{
     MemberEffectAck, MemberEffectCommit, MemberEffectCommitFuture, MemberEffectRequest,
     MemberEffectRetention, MemberEffectSend, MemberEffectSettlement, MemberFence,
@@ -51,6 +53,48 @@ pub(in crate::runtime) fn pause_before_readiness_for_test(
     (entered_rx, release_tx)
 }
 
+/// Test seam: sessions whose next warm reload ends its construction step
+/// without the step's result (the step panics) once its provision has built
+/// the session, so a row can reach the step's declared unsettled commit with
+/// that session standing.
+#[cfg(test)]
+static CONSTRUCTION_WITHOUT_RESULT_FOR_TEST: std::sync::Mutex<Vec<SessionId>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// End the construction step of the next warm reload of `session_id`
+/// without its result, after its provision built the session.
+#[cfg(test)]
+pub(in crate::runtime) fn end_construction_without_result_for_test(session_id: SessionId) {
+    CONSTRUCTION_WITHOUT_RESULT_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(session_id);
+}
+
+/// Whether [`end_construction_without_result_for_test`] is still armed for
+/// `session_id`: no construction step has ended by it yet.
+#[cfg(test)]
+pub(in crate::runtime) fn construction_without_result_armed_for_test(
+    session_id: &SessionId,
+) -> bool {
+    CONSTRUCTION_WITHOUT_RESULT_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(session_id)
+}
+
+#[cfg(test)]
+fn take_construction_without_result_for_test(session_id: &SessionId) -> bool {
+    let mut armed = CONSTRUCTION_WITHOUT_RESULT_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(index) = armed.iter().position(|armed| armed == session_id) else {
+        return false;
+    };
+    armed.swap_remove(index);
+    true
+}
+
 struct RevivalWork {
     entry: RosterEntry,
     member_ref: MemberRef,
@@ -65,6 +109,14 @@ struct RevivalWork {
     /// verdict, until its Ready verdict: a later stale or failed step rolls
     /// it back, so no materialization outlives the attempt that made it.
     committed: std::sync::Mutex<Option<WarmRollback>>,
+    /// The listeners of the session this revival built. The build binds
+    /// them with their accept held; the revival restores the member's trust
+    /// rows in its topology step and releases them once that step has
+    /// drained. A revival that ends otherwise drops its work, and the guard
+    /// with it, so the listeners of a session it leaves standing accept as a
+    /// session built without the hold does.
+    #[cfg(feature = "runtime-adapter")]
+    held_listeners: super::super::builder::RestoredMemberListeners,
 }
 
 impl RevivalWork {
@@ -138,18 +190,11 @@ struct RevivalResources {
     claim: Option<meerkat_runtime::PreparedSessionMaterialization>,
 }
 
-/// What the host gives a warm revival's rebuild of one member now
-/// (`MobActor::warm_revival_host_build`).
-struct WarmRevivalHostBuild {
-    auth_binding: Option<meerkat_core::AuthBindingRef>,
-    tool_dispatch_admission: Option<Arc<dyn meerkat_core::ToolDispatchAdmission>>,
-}
-
 enum RevivalObservation {
     Inert(MemberLiveRevivalOutcome),
     Missing(RevivalResources),
     Present {
-        profile: Result<Box<crate::profile::Profile>, MobError>,
+        inputs: Result<Box<RebuildToolInputs>, MobError>,
         resources: RevivalResources,
     },
 }
@@ -271,6 +316,8 @@ impl MobActor {
             reply: std::sync::Mutex::new(Some(reply_tx)),
             attempt: std::sync::OnceLock::new(),
             committed: std::sync::Mutex::new(None),
+            #[cfg(feature = "runtime-adapter")]
+            held_listeners: super::super::builder::RestoredMemberListeners::default(),
         });
         #[cfg(feature = "runtime-adapter")]
         if let Some(publication) = work.scope.publication.clone() {
@@ -280,6 +327,9 @@ impl MobActor {
         let service = Arc::clone(&self.session_service);
         let definition = Arc::clone(&self.definition);
         let profiles = self.realm_profile_store.clone();
+        // A store-owned member's rebuild reads its row's tool overrides, as
+        // every build of it does.
+        let row_store = self.store_owned_row_store(&work.entry.agent_identity, false);
         #[cfg(feature = "runtime-adapter")]
         let adapter = self.runtime_adapter.clone();
         let observed_work = Arc::clone(&work);
@@ -295,16 +345,24 @@ impl MobActor {
                         service.observe_session_resume_authority(&observed_work.session_id).await?.lifecycle(),
                         super::super::session_service::SessionResumeLifecycle::NoCurrentDurableAuthority
                     );
-                let profile = if present {
-                    Some(match observed_work.entry.effective_profile_override.clone() {
-                        Some(profile) => Ok(profile),
-                        None => definition.resolve_profile(&observed_work.entry.role, profiles.as_ref()).await,
-                    }.map(|mut profile| {
-                        if let Some(model) = &observed_work.entry.effective_model_override {
+                let inputs = if present {
+                    // The row's tool overrides, read for this rebuild: a
+                    // read that fails fails the rebuild, and the member is
+                    // never rebuilt on its bare profile.
+                    Some(async {
+                        let entry = &observed_work.entry;
+                        let mut profile = match entry.effective_profile_override.clone() {
+                            Some(profile) => profile,
+                            None => definition.resolve_profile(&entry.role, profiles.as_ref()).await?,
+                        };
+                        if let Some(model) = &entry.effective_model_override {
                             profile.model.clone_from(model);
                         }
-                        Box::new(profile)
-                    }))
+                        RebuildToolInputs::read(
+                            profile, &definition, row_store.as_ref(), entry, service.as_ref(),
+                            &observed_work.session_id,
+                        ).await.map(Box::new)
+                    }.await)
                 } else {
                     None
                 };
@@ -334,8 +392,8 @@ impl MobActor {
                         }),
                     });
                 }
-                Ok(match profile {
-                    Some(profile) => RevivalObservation::Present { profile, resources },
+                Ok(match inputs {
+                    Some(inputs) => RevivalObservation::Present { inputs, resources },
                     None => RevivalObservation::Missing(resources),
                 })
             }.await;
@@ -378,6 +436,17 @@ impl MobActor {
             // Whether the effects took place is unknown, so the mob
             // fail-stops; the revival's attempt is closed first, explicitly,
             // so no caller waits on it.
+            // A session the revival built stays with the fail-stopped mob:
+            // its listeners are not left bound with their accept held. The
+            // session is found by the member's ref (the work's guard holds
+            // nothing when the build itself is the step that did not
+            // settle).
+            #[cfg(feature = "runtime-adapter")]
+            super::member_wake_turn::release_listeners_of(
+                self.provisioner.as_ref(),
+                &work.member_ref,
+            )
+            .await;
             self.abandon_warm_revival(
                 &work,
                 mob_dsl::MemberWakeAbandonKind::Unsettled,
@@ -411,10 +480,8 @@ impl MobActor {
             }
             RevivalStep::Inert(outcome) => self.finish_warm_revival_inert(&work, outcome).await,
             RevivalStep::Observed(Ok(observation)) => {
-                let (profile, resources) = match observation {
-                    RevivalObservation::Present { profile, resources } => {
-                        (Some(profile.map(|profile| *profile)), resources)
-                    }
+                let (inputs, resources) = match observation {
+                    RevivalObservation::Present { inputs, resources } => (Some(inputs), resources),
                     RevivalObservation::Missing(resources) => (None, resources),
                     RevivalObservation::Inert(_) => return,
                 };
@@ -422,7 +489,7 @@ impl MobActor {
                     self.cleanup_warm_claim(work, resources, None);
                     return;
                 }
-                let recipe = match self.prepare_warm_revival_recipe(&work, profile).await {
+                let recipe = match self.prepare_warm_revival_recipe(&work, inputs).await {
                     Ok(Some(recipe)) => recipe,
                     // Another wake holds the member: it materializes the
                     // member, this reload does not.
@@ -474,6 +541,14 @@ impl MobActor {
                     };
                     #[cfg(not(feature = "runtime-adapter"))]
                     let receipt = provisioner.provision_member(request).await;
+                    // Test seam: the step ends here without its result, with
+                    // the session its provision built standing.
+                    #[cfg(test)]
+                    assert!(
+                        receipt.is_err()
+                            || !take_construction_without_result_for_test(&worker_work.session_id),
+                        "test seam: the warm reload's construction step ends without its result"
+                    );
                     if let Err(error) = &receipt
                         && revival_error_means_session_already_live(error, &worker_work.session_id)
                     {
@@ -559,6 +634,16 @@ impl MobActor {
             }
             RevivalStep::Built(Err(error)) => self.finish_warm_revival_failure(&work, error).await,
             RevivalStep::Built(Ok(built)) => {
+                // The build bound the session's listeners with their accept
+                // held. The revival's work holds them from here on: they are
+                // released when its topology step has drained, or with the
+                // work on any other way out.
+                #[cfg(feature = "runtime-adapter")]
+                if let Ok(member_ref) = built.provision.member_ref() {
+                    work.held_listeners
+                        .take(self.provisioner.as_ref(), member_ref)
+                        .await;
+                }
                 let matches_session = built
                     .provision
                     .member_ref()
@@ -986,15 +1071,15 @@ impl MobActor {
     async fn prepare_warm_revival_recipe(
         &mut self,
         work: &RevivalWork,
-        profile: Option<Result<crate::profile::Profile, MobError>>,
+        inputs: Option<Result<Box<RebuildToolInputs>, MobError>>,
     ) -> Result<Option<Box<DeferredResumeProvision>>, MobError> {
         let identity = mob_dsl::AgentIdentity::from_domain(&work.entry.agent_identity);
-        let observation = if profile.is_some() {
+        let observation = if inputs.is_some() {
             mob_dsl::MemberLiveMaterializationObservationKind::DurableSnapshotPresent
         } else {
             mob_dsl::MemberLiveMaterializationObservationKind::DurableSnapshotMissing
         };
-        let reason = if profile.is_some() {
+        let reason = if inputs.is_some() {
             format!(
                 "live session materialization missing for '{}'",
                 work.session_id
@@ -1034,6 +1119,12 @@ impl MobActor {
                 return Err(error);
             }
         };
+        // The member is marked as one whose operation owner ended:
+        // MobMachine opened no revival and minted no attempt, so nothing is
+        // rebuilt and nothing is left to close.
+        if Self::live_materialization_operation_owner_ended(transition.effects(), &identity) {
+            return Err(MobError::MemberOperationOwnerEnded);
+        }
         let classified = transition.effects().iter().find_map(|effect| match effect {
             mob_dsl::MobMachineEffect::MemberLiveMaterializationClassified {
                 agent_identity,
@@ -1070,13 +1161,18 @@ impl MobActor {
                 ));
             }
         }
-        let profile = profile.ok_or_else(|| MobError::MemberRestoreFailed {
+        let inputs = inputs.ok_or_else(|| MobError::MemberRestoreFailed {
             member_id: work.entry.agent_identity.clone(),
             session_id: Some(work.session_id.clone()),
             reason: "durable profile material is unavailable".to_string(),
             hold: None,
             cause_data: None,
         })??;
+        let spec = self
+            .warm_revival_resume_spec(&work.entry, &work.session_id)
+            .await?;
+        let RebuildToolProfile { profile, handoff } =
+            inputs.compose(&self.definition, spec.inherited_tool_filter.as_ref())?;
         self.authorize_spawn_profile_material(
             &work.entry.agent_identity,
             &work.entry.role,
@@ -1088,7 +1184,10 @@ impl MobActor {
         let overlay = self
             .warm_revival_overlay(&work.entry, &work.session_id)
             .await?;
-        let external_tools = self.external_tools_for_profile(&profile, overlay)?;
+        let tool_discovery = self
+            .member_tool_discovery(&work.entry.role, &profile)
+            .await?;
+        let external_tools = self.external_tools_for_profile(&profile, &tool_discovery, overlay)?;
         // The continuity intent the member's incarnation was spawned with, read
         // before the provision owner is taken: a durable worker is revived
         // with its resume gate.
@@ -1125,23 +1224,26 @@ impl MobActor {
         }
         let bundle_tools =
             super::super::tools::resolve_profile_bundle_tools(&profile, &self.tool_bundles);
-        // The rebuild runs on the binding the host's customizer gives the
-        // member now (its resume hook, which every rebuild asks), never on the
-        // binding its session recorded: a reload can rebuild a member built
-        // under an earlier launch (a start's recovery of a member it left
-        // out). A fork-derived member keeps its own records. It runs under
-        // the tool dispatch admission the host derives for it now, which
-        // MobMachine decides from its recorded lineage: a member whose
-        // lineage runs under one is never revived without one.
-        let host_build = self
-            .warm_revival_host_build(&work.entry, &work.session_id)
-            .await?;
+        // With the generated provision owner in hand, resolve dispatch from
+        // lineage and the same host answer used for the tool ceiling.
+        let mob_id = self.definition.id.clone();
+        let customizer = self.spawn_member_customizer.clone();
+        let tool_dispatch_admission = super::super::fork_build::rebuild_dispatch_admission(
+            &mob_id,
+            customizer.as_ref(),
+            &work.entry,
+            &work.session_id,
+            &spec,
+            |identity, lineage, host_answer| {
+                self.resolve_member_dispatch_admission_verdict(identity, lineage, host_answer)
+            },
+        )?;
         self.per_spawn_external_tools
             .write()
             .await
             .retain_dispatch_admission(
                 &work.entry.agent_identity,
-                host_build.tool_dispatch_admission.is_some(),
+                tool_dispatch_admission.is_some(),
             );
         Ok(Some(Box::new(DeferredResumeProvision {
             definition: Arc::clone(&self.definition),
@@ -1151,6 +1253,7 @@ impl MobActor {
             agent_identity: work.entry.agent_identity.clone(),
             profile,
             external_tools,
+            tool_discovery,
             bundle_tools,
             compaction_curator_override: None,
             // No context: the rebuild carries the session's persisted one
@@ -1161,9 +1264,9 @@ impl MobActor {
             labels: Some(work.entry.labels.clone()),
             additional_instructions: None,
             shell_env: None,
-            inherited_tool_filter: None,
+            tool_handoff: handoff,
             tool_access_policy: None,
-            tool_dispatch_admission: host_build.tool_dispatch_admission,
+            tool_dispatch_admission,
             web_search_override: Default::default(),
             // No policy choice: the member keeps its durable binding, which
             // the current registry realizes.
@@ -1188,26 +1291,21 @@ impl MobActor {
             ops_registry: None,
             generated_self_owned_operation_owner: Some(work.session_id.clone()),
             direct_member_incarnation: None,
+            // A revival rebuilds the roster's own incarnation of the member.
+            member_generation: Some(work.entry.generation),
             continuity_intent,
-            auth_binding: host_build.auth_binding,
+            auth_binding: spec.auth_binding,
         })))
     }
 
-    /// What the host gives `entry`'s rebuild on `session_id` now: the auth
-    /// binding its spawn customizer names (`customize_resume`, with what the
-    /// session holds; `None` when no customizer is configured, the member is
-    /// fork-derived, or the customizer names none: the session's recorded
-    /// binding then stays), and the tool dispatch admission the rebuild runs
-    /// under, which MobMachine decides from the member's recorded lineage
-    /// (`fork_build::rebuild_dispatch_admission`): the customizer's answer
-    /// for a member whose lineage needs none, and for a member whose lineage
-    /// runs under one, the admission the host derives now, or a refusal
-    /// ([`MobError::DispatchAdmissionRequired`]).
-    async fn warm_revival_host_build(
+    /// Ask an ordinary member's resume customizer once for this attempt.
+    /// A fork-derived member keeps its own records and skips that callback;
+    /// its fork dispatch-admission rule still runs at the provision boundary.
+    async fn warm_revival_resume_spec(
         &mut self,
         entry: &RosterEntry,
         session_id: &SessionId,
-    ) -> Result<WarmRevivalHostBuild, MobError> {
+    ) -> Result<Box<SpawnMemberSpec>, MobError> {
         let spec = if entry.fork_source.is_none() && self.spawn_member_customizer.is_some() {
             let durable = super::super::fork_build::load_resumed_member_view(
                 self.session_service.as_ref(),
@@ -1223,22 +1321,7 @@ impl MobActor {
         } else {
             super::super::fork_build::member_resume_spec(entry, session_id)
         };
-        let mob_id = self.definition.id.clone();
-        let customizer = self.spawn_member_customizer.clone();
-        let tool_dispatch_admission = super::super::fork_build::rebuild_dispatch_admission(
-            &mob_id,
-            customizer.as_ref(),
-            entry,
-            session_id,
-            &spec,
-            |identity, lineage, host_answer| {
-                self.resolve_member_dispatch_admission_verdict(identity, lineage, host_answer)
-            },
-        )?;
-        Ok(WarmRevivalHostBuild {
-            auth_binding: spec.auth_binding,
-            tool_dispatch_admission,
-        })
+        Ok(Box::new(spec))
     }
 
     fn cleanup_warm_claim(
@@ -1384,6 +1467,11 @@ impl MobActor {
                 Err(_) => topology.failed.push(peer),
             }
         }
+        // The topology step drained: the trust rows of the member's edges
+        // are restored (or their restore failed, and the revival rolls back
+        // below). The rebuilt session's listeners begin to accept.
+        #[cfg(feature = "runtime-adapter")]
+        work.held_listeners.release();
         if let Err(error) = self
             .resolve_respawn_topology_restore_result(&work.entry.agent_identity, topology.failed)
         {
@@ -1424,6 +1512,11 @@ impl MobActor {
         ) == mob_dsl::MemberWakeFeedbackVerdict::Applied
         {
             let _ = work.take_committed();
+            // Every end that makes a local member Live opens the inproc
+            // route a retryable end may have closed, before its callers hear
+            // of it ([`Self::resolve_member_wake_retryable`]).
+            self.reopen_member_peer_route(&work.entry.agent_identity)
+                .await;
             self.finish_closed_member_wake(&work.entry.agent_identity, attempt)
                 .await;
             work.reply(Ok(outcome));

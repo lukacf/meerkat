@@ -1,0 +1,68 @@
+#[derive(Serialize, Deserialize)]
+struct InputStateSerde {
+    #[serde(
+        default,
+        skip_serializing_if = "crate::input_audit::InputAuthorizationAudit::is_empty"
+    )]
+    authorization_audit: crate::input_audit::InputAuthorizationAudit,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    authority_contributors: Vec<crate::input_authority::RetainedInputAuthority>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retained_resume: Option<crate::retained_work::RetainedResumeRecord>,
+    stored_input_state_version: u32,
+    input_id: InputId,
+    current_state: InputLifecycleState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy: Option<PolicySnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_semantics: Option<RuntimeInputSemantics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    directed_run_started_attribution: Option<DirectedRunStartedAttribution>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    terminal_outcome: Option<InputTerminalOutcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    durability: Option<crate::input::InputDurability>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    idempotency_key: Option<crate::identifiers::IdempotencyKey>,
+    /// The ungoverned row's host-supplied requester (an older reader drops
+    /// it, which leaves the row without one: no requester grants nothing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requester: Option<meerkat_core::PrincipalRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt_replay_identity: Option<PromptReplayIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_event_replay_identity: Option<ExternalEventReplayIdentity>,
+    #[serde(default)]
+    attempt_count: u32,
+    #[serde(default)]
+    recovery_count: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    history: Vec<InputStateHistoryEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reconstruction_source: Option<ReconstructionSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal_completion: Option<InputTerminalCompletion>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    terminal_completion_unavailable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    interaction_terminal_outbox: Option<InteractionTerminalOutbox>,
+    #[serde(
+        default,
+        skip_serializing_if = "ScopedDestinationWitness::is_unrecorded"
+    )]
+    scoped_destination: ScopedDestinationWitness,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    persisted_input: Option<Input>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stop_requeue: Option<StopRequeueMark>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_run_id: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_boundary_sequence: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission_sequence: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery_lane: Option<HandlingMode>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}

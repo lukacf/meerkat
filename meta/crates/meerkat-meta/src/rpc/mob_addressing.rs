@@ -185,6 +185,7 @@ pub(crate) const HOST_SCOPED_CONSOLE_METHODS: &[&str] = &[
     "meta/mobs/lifecycle",
     "meta/mobs/list",
     "meta/mobs/redefine",
+    "meta/mobs/standing",
     "meta/peer_pubkey",
     "meta/schedule/tools",
     "meta/storage/doctor",
@@ -667,6 +668,7 @@ pub(crate) fn refuse_unless_default<C: DoorCaller>(
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used)]
 mod tests {
     use serde_json::json;

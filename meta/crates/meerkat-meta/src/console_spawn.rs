@@ -122,6 +122,28 @@ pub(crate) struct SpawnRegistryEntry {
     pub(crate) labels: BTreeMap<String, String>,
 }
 
+/// What a reading of a mob's members knows of one fact a spawn registered
+/// for a roster row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpawnEvidence<T> {
+    /// The reading holds the fact: its value, or that there is none.
+    Told(T),
+    /// The reading cannot tell the fact. That is never read as "there is
+    /// none": a judgment that decides by it decides closed whatever the
+    /// fact could decide.
+    NotTold,
+}
+
+impl<T> SpawnEvidence<Option<T>> {
+    /// This evidence, borrowing the fact it holds.
+    pub(crate) fn as_ref(&self) -> SpawnEvidence<Option<&T>> {
+        match self {
+            Self::Told(fact) => SpawnEvidence::Told(fact.as_ref()),
+            Self::NotTold => SpawnEvidence::NotTold,
+        }
+    }
+}
+
 /// The Console's spawn registry: the entries the agent-tool spawn path
 /// registered, keyed by the mob a spawn seated its member in and the
 /// member's console identity. A member's name is its mob's own: the same
@@ -160,6 +182,23 @@ impl SpawnRegistry {
     ) -> Option<&BTreeMap<String, String>> {
         self.entry_of_row(mob_id, identity)
             .map(|entry| &entry.labels)
+    }
+
+    /// What this copy tells of the labels a spawn registered for a roster
+    /// row: the row's registered labels, or that no spawn registered any
+    /// ([`Self::labels_of_row`]), and for a row of a mob this copy notes as
+    /// not read ([`Self::note_unread_mob`]) that it cannot tell. A reader
+    /// that decides who is shown a row asks here: "cannot tell" is not "no
+    /// spawn registered any".
+    pub(crate) fn evidence_of_row(
+        &self,
+        mob_id: &str,
+        identity: &str,
+    ) -> SpawnEvidence<Option<&BTreeMap<String, String>>> {
+        if self.unread_mobs.contains(mob_id) {
+            return SpawnEvidence::NotTold;
+        }
+        SpawnEvidence::Told(self.labels_of_row(mob_id, identity))
     }
 
     /// The console identities the registry holds an entry of, each once,
@@ -248,6 +287,36 @@ impl SpawnRegistry {
     /// of the registry serves.
     pub(crate) fn note_unread_mob(&mut self, mob_id: &str) {
         self.unread_mobs.insert(mob_id.to_string());
+    }
+
+    /// Whether this copy notes `mob_id` as not read
+    /// ([`Self::note_unread_mob`]): it cannot tell what a spawn registered
+    /// for any roster row of that mob ([`Self::evidence_of_row`]), a row it
+    /// holds no entry of included.
+    pub(crate) fn notes_unread_mob(&self, mob_id: &str) -> bool {
+        self.unread_mobs.contains(mob_id)
+    }
+
+    /// The console identities of the roster rows `rows` (each the row's mob
+    /// and its console identity) whose spawn facts this copy cannot tell
+    /// for its request: the identities of [`Self::identities_not_told`],
+    /// and every row of a mob that this copy or `now`, a later copy, notes
+    /// as not read, whether or not an entry is held of the row. They are
+    /// the rows [`Self::evidence_of_row`] answers as not told, so a reader
+    /// that records the rows for the access rules and a reader that decides
+    /// them one by one hold the same rows as not told.
+    pub(crate) fn rows_not_told(
+        &self,
+        now: &Self,
+        rows: &[(String, String)],
+    ) -> std::collections::BTreeSet<String> {
+        let mut not_told = self.identities_not_told(now);
+        not_told.extend(
+            rows.iter()
+                .filter(|(mob_id, _)| self.notes_unread_mob(mob_id) || now.notes_unread_mob(mob_id))
+                .map(|(_, identity)| identity.clone()),
+        );
+        not_told
     }
 
     /// The console identities whose entry this copy cannot tell for its
@@ -1532,6 +1601,7 @@ fn current_time_ms() -> u64 {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
@@ -2801,6 +2871,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod spawn_registry_settle_tests {
     use super::*;
 
@@ -2879,5 +2950,568 @@ mod spawn_registry_settle_tests {
                 .and_then(|entry| entry.seat_generation),
             Some(4)
         );
+    }
+}
+
+/// Rows of what a registry copy tells a reader of a roster row, and of the
+/// Console's member judgment over it
+/// ([`crate::http_console::listed_member_visible`]). They hold made-up
+/// members and rules only: no runtime, no mob, no store.
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod spawn_evidence_rows {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::{SPAWNED_BY_LABEL, SpawnEvidence, SpawnRegistry};
+    use crate::access::{
+        AccessControlConfig, AccessController, AccessEffect, AccessResource, AccessResourceMob,
+        AccessRule, AgentResourceAttributes, PRIVATE_TO_LABEL,
+    };
+    use crate::http_console::listed_member_visible;
+
+    /// An access administrator.
+    const ROOT: &str = "root@example.test";
+    /// Allowed every agent, and refused every agent that carries
+    /// `tier: closed`.
+    const ALICE: &str = "alice@example.test";
+    /// Allowed every agent, and refused the agent `lead` (and so what it
+    /// spawned).
+    const BOB: &str = "bob@example.test";
+    /// Allowed every agent; no rule refuses this person anything.
+    const CAROL: &str = "carol@example.test";
+    /// The person the private member is private to.
+    const DAVE: &str = "dave@example.test";
+    const PEOPLE: [&str; 4] = [ROOT, ALICE, BOB, CAROL];
+
+    /// The mob the rows' member sits in.
+    const MOB: &str = "launch";
+    /// The member the rows decide.
+    const MEMBER: &str = "worker-1";
+    /// The agent one rule names.
+    const LEAD: &str = "lead";
+
+    /// The key a person owns its private members under.
+    fn own_key(person: &str) -> String {
+        format!("person:{person}")
+    }
+
+    fn every_agent(person: &str) -> AccessRule {
+        AccessRule {
+            id: format!("every-agent-{person}"),
+            subjects: vec![person.to_string()],
+            actions: vec!["agent.*".to_string()],
+            agents: vec!["*".to_string()],
+            ..AccessRule::default()
+        }
+    }
+
+    /// The rules of the rows, and `lead` recorded as the roster of its mob
+    /// records a member.
+    fn access() -> AccessController {
+        let mut rules: Vec<AccessRule> = [ALICE, BOB, CAROL].into_iter().map(every_agent).collect();
+        rules.push(AccessRule {
+            id: "no-closed-tier".to_string(),
+            effect: AccessEffect::Deny,
+            subjects: vec![ALICE.to_string()],
+            actions: vec!["agent.*".to_string()],
+            match_labels: BTreeMap::from([("tier".to_string(), "closed".to_string())]),
+            ..AccessRule::default()
+        });
+        rules.push(AccessRule {
+            id: "not-the-lead".to_string(),
+            effect: AccessEffect::Deny,
+            subjects: vec![BOB.to_string()],
+            actions: vec!["agent.*".to_string()],
+            agents: vec![LEAD.to_string()],
+            ..AccessRule::default()
+        });
+        let access = AccessController::new(AccessControlConfig {
+            enabled: true,
+            admins: vec![ROOT.to_string()],
+            rules,
+            ..AccessControlConfig::default()
+        })
+        .expect("the rules are valid");
+        access.record_agent_attributes(AgentResourceAttributes {
+            identity: LEAD.to_string(),
+            agent_id: Some(LEAD.to_string()),
+            role: Some("lead".to_string()),
+            labels: BTreeMap::new(),
+        });
+        access
+    }
+
+    fn labels(held: &[(&str, &str)]) -> BTreeMap<String, String> {
+        held.iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect()
+    }
+
+    /// The people of [`PEOPLE`], in that order, who are shown the member
+    /// whose roster row carries `row`, with `registered` as what the reading
+    /// tells of what a spawn registered for it.
+    fn shown_to(
+        access: &AccessController,
+        row: &BTreeMap<String, String>,
+        registered: SpawnEvidence<Option<&BTreeMap<String, String>>>,
+    ) -> Vec<&'static str> {
+        shown_among(access, &PEOPLE, row, registered)
+    }
+
+    /// The people of `people`, in that order, who are shown the member, of
+    /// the role `worker`, whose roster row carries `row`, with `registered`
+    /// as what the reading tells of what a spawn registered for it.
+    fn shown_among(
+        access: &AccessController,
+        people: &[&'static str],
+        row: &BTreeMap<String, String>,
+        registered: SpawnEvidence<Option<&BTreeMap<String, String>>>,
+    ) -> Vec<&'static str> {
+        people
+            .iter()
+            .copied()
+            .filter(|person| {
+                let view = access.view_for_caller(Some(*person), Some(&own_key(person)));
+                let held = view.over_held_attributes();
+                listed_member_visible(
+                    &held,
+                    &AccessResource {
+                        identity: Some(MEMBER),
+                        agent_id: Some(MEMBER),
+                        role: Some("worker"),
+                        labels: Some(row),
+                        mob: AccessResourceMob::default(),
+                    },
+                    registered,
+                    None,
+                    "",
+                )
+            })
+            .collect()
+    }
+
+    /// A registry copy tells a reader a row's registered labels, or that no
+    /// spawn registered any; of a row of a mob it notes as not read it tells
+    /// neither.
+    #[test]
+    fn a_copy_tells_a_rows_labels_or_none_and_cannot_tell_a_mob_it_did_not_read() {
+        let by_the_lead = labels(&[(SPAWNED_BY_LABEL, LEAD)]);
+        let mut registry = SpawnRegistry::default();
+        registry.register(MOB, MEMBER, MEMBER, by_the_lead.clone());
+
+        assert_eq!(
+            registry.evidence_of_row(MOB, MEMBER),
+            SpawnEvidence::Told(Some(&by_the_lead)),
+            "a row with an entry"
+        );
+        assert_eq!(
+            registry.evidence_of_row(MOB, "worker-2"),
+            SpawnEvidence::Told(None),
+            "a row no spawn registered anything for"
+        );
+        assert_eq!(
+            registry.evidence_of_row("side", MEMBER),
+            SpawnEvidence::Told(None),
+            "a row of a mob the registry holds no entry of"
+        );
+
+        let mut unread = registry.clone();
+        unread.note_unread_mob(MOB);
+        for identity in [MEMBER, "worker-2"] {
+            assert_eq!(
+                unread.evidence_of_row(MOB, identity),
+                SpawnEvidence::NotTold,
+                "{identity}, a row of a mob the copy notes as not read"
+            );
+        }
+        assert_eq!(
+            unread.evidence_of_row("side", MEMBER),
+            SpawnEvidence::Told(None),
+            "a row of another mob is told as before"
+        );
+    }
+
+    /// A reading that cannot tell what a spawn registered for a member
+    /// never shows the member to a person a rule could keep out of it. The
+    /// member is decided by what its own row holds, and every rule keyed on
+    /// what is not told (a label the row does not carry, another agent) is
+    /// decided closed: the deny applies. A reading that can tell decides the
+    /// member by what it tells.
+    #[test]
+    fn a_member_whose_spawn_facts_are_not_told_is_shown_to_nobody_a_rule_could_keep_out() {
+        let access = access();
+        let row = labels(&[("team", "blue")]);
+        let by_the_lead = labels(&[(SPAWNED_BY_LABEL, LEAD)]);
+        let mut registry = SpawnRegistry::default();
+
+        // Told, and no spawn registered anything: its own row decides, and
+        // no deny matches it.
+        assert_eq!(
+            shown_to(&access, &row, registry.evidence_of_row(MOB, MEMBER)),
+            [ROOT, ALICE, BOB, CAROL],
+            "told that no spawn registered anything"
+        );
+        // Told, and a spawn of the lead registered it: the deny on the lead
+        // refuses its child.
+        registry.register(MOB, MEMBER, MEMBER, by_the_lead);
+        assert_eq!(
+            shown_to(&access, &row, registry.evidence_of_row(MOB, MEMBER)),
+            [ROOT, ALICE, CAROL],
+            "told that the lead spawned it"
+        );
+        // Not told: it may carry the closed tier, and the lead may have
+        // spawned it. Neither person a deny could keep out is shown it; the
+        // person no rule refuses anything, and the administrator, are.
+        registry.note_unread_mob(MOB);
+        assert_eq!(
+            shown_to(&access, &row, registry.evidence_of_row(MOB, MEMBER)),
+            [ROOT, CAROL],
+            "not told what a spawn registered"
+        );
+
+        // A member private to a person is that person's and the
+        // administrator's, told or not.
+        let private = labels(&[("team", "blue"), (PRIVATE_TO_LABEL, own_key(DAVE).as_str())]);
+        for registered in [SpawnEvidence::Told(None), SpawnEvidence::NotTold] {
+            assert_eq!(
+                shown_to(&access, &private, registered),
+                [ROOT],
+                "a member private to another person, {registered:?}"
+            );
+        }
+    }
+
+    /// The same facts decide the same whether or not the access records
+    /// hold the member's own entry: they hold it after a reading of the
+    /// member's loaded mob recorded it, and hold nothing of it before one.
+    /// Each evidence of the row above is decided for every person over both.
+    #[test]
+    fn the_same_facts_decide_the_same_with_and_without_the_members_own_entry() {
+        let by_the_lead = labels(&[(SPAWNED_BY_LABEL, LEAD)]);
+        let rows = [
+            labels(&[("team", "blue")]),
+            labels(&[("team", "blue"), ("tier", "closed")]),
+            labels(&[("team", "blue"), (PRIVATE_TO_LABEL, own_key(DAVE).as_str())]),
+        ];
+        for row in &rows {
+            for registered in [
+                SpawnEvidence::Told(None),
+                SpawnEvidence::Told(Some(&by_the_lead)),
+                SpawnEvidence::NotTold,
+            ] {
+                let not_held = access();
+                let held = access();
+                held.record_agent_attributes(AgentResourceAttributes {
+                    identity: MEMBER.to_string(),
+                    agent_id: Some(MEMBER.to_string()),
+                    role: Some("worker".to_string()),
+                    labels: row.clone(),
+                });
+                assert_eq!(
+                    shown_to(&held, row, registered),
+                    shown_to(&not_held, row, registered),
+                    "row {row:?}, {registered:?}"
+                );
+            }
+        }
+    }
+
+    /// Allowed every agent, and refused every agent of the role `lead`.
+    const ERIN: &str = "erin@example.test";
+    /// Allowed every agent, and refused every agent that carries
+    /// `tier: closed`.
+    const FRANK: &str = "frank@example.test";
+    /// Allowed every agent; no rule refuses this person anything.
+    const GRACE: &str = "grace@example.test";
+    /// Allowed the agents that carry `tier: closed`, and no other.
+    const HEIDI: &str = "heidi@example.test";
+    /// Allowed the agent `lead`, and no other.
+    const IVAN: &str = "ivan@example.test";
+    /// Allowed the agents of the role `lead`, and no other.
+    const JUDY: &str = "judy@example.test";
+    /// Allowed the agents that carry `org: payments`, and no other.
+    const KIM: &str = "kim@example.test";
+    /// The people a deny could keep out, and the two no deny concerns.
+    const REFUSED_BY_SELECTOR: [&str; 4] = [ROOT, ERIN, FRANK, GRACE];
+    /// The people only an allow on what the lead is could let in.
+    const ALLOWED_BY_SELECTOR: [&str; 4] = [HEIDI, IVAN, JUDY, KIM];
+
+    /// What the member's own roster row carries in the rows below: its
+    /// role is `worker`, and its tier is not the closed one.
+    fn open_row() -> BTreeMap<String, String> {
+        labels(&[("team", "blue"), ("tier", "open")])
+    }
+
+    /// The rules of the rows below, each keyed on what the lead is and the
+    /// member's own row is not (a role, a label the row carries with
+    /// another value, a label the row does not carry, the lead's name), and
+    /// `lead` recorded as the roster of its mob records a member.
+    fn selector_access() -> AccessController {
+        let rule = |id: &str, person: &str| AccessRule {
+            id: id.to_string(),
+            subjects: vec![person.to_string()],
+            actions: vec!["agent.*".to_string()],
+            ..AccessRule::default()
+        };
+        let label = |key: &str, value: &str| BTreeMap::from([(key.to_string(), value.to_string())]);
+        let mut rules: Vec<AccessRule> =
+            [ERIN, FRANK, GRACE].into_iter().map(every_agent).collect();
+        rules.push(AccessRule {
+            effect: AccessEffect::Deny,
+            roles: vec!["lead".to_string()],
+            ..rule("no-lead-role", ERIN)
+        });
+        rules.push(AccessRule {
+            effect: AccessEffect::Deny,
+            match_labels: label("tier", "closed"),
+            ..rule("no-closed-tier", FRANK)
+        });
+        rules.push(AccessRule {
+            match_labels: label("tier", "closed"),
+            ..rule("the-closed-tier", HEIDI)
+        });
+        rules.push(AccessRule {
+            agents: vec![LEAD.to_string()],
+            ..rule("the-lead", IVAN)
+        });
+        rules.push(AccessRule {
+            roles: vec!["lead".to_string()],
+            ..rule("the-lead-role", JUDY)
+        });
+        rules.push(AccessRule {
+            match_labels: label("org", "payments"),
+            ..rule("the-payments-org", KIM)
+        });
+        let access = AccessController::new(AccessControlConfig {
+            enabled: true,
+            admins: vec![ROOT.to_string()],
+            rules,
+            ..AccessControlConfig::default()
+        })
+        .expect("the rules are valid");
+        access.record_agent_attributes(AgentResourceAttributes {
+            identity: LEAD.to_string(),
+            agent_id: Some(LEAD.to_string()),
+            role: Some("lead".to_string()),
+            labels: labels(&[("tier", "closed"), ("org", "payments")]),
+        });
+        access
+    }
+
+    /// A deny keyed on a role or on a label applies to a member whose spawn
+    /// facts are not told also where the member's own row would rule it
+    /// out: the row's role is another one, and the row carries the label
+    /// with another value. Its spawner may be what the rule selects, as it
+    /// is when the reading tells that the lead spawned it. A reading that
+    /// tells no spawn registered anything decides the member by its row.
+    #[test]
+    fn a_deny_on_a_role_or_a_held_label_applies_to_a_member_whose_spawn_facts_are_not_told() {
+        let access = selector_access();
+        let row = open_row();
+        let by_the_lead = labels(&[(SPAWNED_BY_LABEL, LEAD)]);
+        let mut registry = SpawnRegistry::default();
+
+        assert_eq!(
+            shown_among(
+                &access,
+                &REFUSED_BY_SELECTOR,
+                &row,
+                registry.evidence_of_row(MOB, MEMBER)
+            ),
+            [ROOT, ERIN, FRANK, GRACE],
+            "told that no spawn registered anything: neither deny selects the row"
+        );
+        registry.register(MOB, MEMBER, MEMBER, by_the_lead);
+        assert_eq!(
+            shown_among(
+                &access,
+                &REFUSED_BY_SELECTOR,
+                &row,
+                registry.evidence_of_row(MOB, MEMBER)
+            ),
+            [ROOT, GRACE],
+            "told that the lead spawned it: both denies select the lead"
+        );
+        registry.note_unread_mob(MOB);
+        assert_eq!(
+            shown_among(
+                &access,
+                &REFUSED_BY_SELECTOR,
+                &row,
+                registry.evidence_of_row(MOB, MEMBER)
+            ),
+            [ROOT, GRACE],
+            "not told what a spawn registered: neither deny can be ruled out"
+        );
+    }
+
+    /// An allow keyed on what the lead is (its role, a label it carries,
+    /// its name) reaches what the lead spawned when the reading tells so,
+    /// and reaches no member whose spawn facts are not told: an allow
+    /// applies only where what is known decides every selector.
+    #[test]
+    fn an_allow_on_what_a_spawner_may_be_does_not_reach_a_member_whose_spawn_facts_are_not_told() {
+        let access = selector_access();
+        let row = open_row();
+        let by_the_lead = labels(&[(SPAWNED_BY_LABEL, LEAD)]);
+        let mut registry = SpawnRegistry::default();
+
+        assert!(
+            shown_among(
+                &access,
+                &ALLOWED_BY_SELECTOR,
+                &row,
+                registry.evidence_of_row(MOB, MEMBER)
+            )
+            .is_empty(),
+            "told that no spawn registered anything: no allow selects the row"
+        );
+        registry.register(MOB, MEMBER, MEMBER, by_the_lead);
+        assert_eq!(
+            shown_among(
+                &access,
+                &ALLOWED_BY_SELECTOR,
+                &row,
+                registry.evidence_of_row(MOB, MEMBER)
+            ),
+            [HEIDI, IVAN, JUDY, KIM],
+            "told that the lead spawned it: each allow selects the lead"
+        );
+        registry.note_unread_mob(MOB);
+        assert!(
+            shown_among(
+                &access,
+                &ALLOWED_BY_SELECTOR,
+                &row,
+                registry.evidence_of_row(MOB, MEMBER)
+            )
+            .is_empty(),
+            "not told what a spawn registered: no allow is decided"
+        );
+    }
+
+    /// The access records decide a live agent recorded without its spawn
+    /// facts as the member lists decide a member that is not told: by the
+    /// same rules, on every surface that asks the records by the agent's
+    /// name.
+    #[test]
+    fn the_access_records_decide_an_agent_recorded_without_spawn_facts_the_same() {
+        let people: Vec<&'static str> = REFUSED_BY_SELECTOR
+            .into_iter()
+            .chain(ALLOWED_BY_SELECTOR)
+            .collect();
+        let member = |labels: BTreeMap<String, String>| AgentResourceAttributes {
+            identity: MEMBER.to_string(),
+            agent_id: Some(MEMBER.to_string()),
+            role: Some("worker".to_string()),
+            labels,
+        };
+        let viewers = |access: &AccessController| -> Vec<&'static str> {
+            people
+                .iter()
+                .copied()
+                .filter(|person| {
+                    access
+                        .view_for_caller(Some(*person), Some(&own_key(person)))
+                        .can_view_agent(MEMBER)
+                })
+                .collect()
+        };
+
+        let whole = selector_access();
+        whole.record_agent_attributes(member(open_row()));
+        assert_eq!(
+            viewers(&whole),
+            [ROOT, ERIN, FRANK, GRACE],
+            "recorded whole, spawned by nobody"
+        );
+
+        let spawned = selector_access();
+        let mut by_the_lead = open_row();
+        by_the_lead.insert(SPAWNED_BY_LABEL.to_string(), LEAD.to_string());
+        spawned.record_agent_attributes(member(by_the_lead));
+        assert_eq!(
+            viewers(&spawned),
+            [ROOT, GRACE, HEIDI, IVAN, JUDY, KIM],
+            "recorded whole, spawned by the lead"
+        );
+
+        let not_known = selector_access();
+        not_known.record_agent_spawn_facts_not_known(member(open_row()));
+        assert_eq!(
+            viewers(&not_known),
+            [ROOT, GRACE],
+            "recorded without its spawn facts"
+        );
+    }
+
+    /// A reader that records a mob's roster rows for the access rules holds
+    /// every row of a mob that was not read as not told, a row no spawn
+    /// registered anything for included, and the records then decide such
+    /// a row as the member lists decide it.
+    #[test]
+    fn a_row_with_no_entry_of_a_mob_that_was_not_read_is_recorded_as_the_lists_decide_it() {
+        let people: Vec<&'static str> = REFUSED_BY_SELECTOR
+            .into_iter()
+            .chain(ALLOWED_BY_SELECTOR)
+            .collect();
+        let row = open_row();
+        // The member the rows decide, of which the registry holds no entry,
+        // a member of the same mob with an entry, and one of another mob.
+        let rows = [
+            (MOB.to_string(), MEMBER.to_string()),
+            (MOB.to_string(), "worker-2".to_string()),
+            ("side".to_string(), "helper".to_string()),
+        ];
+        let mut read = SpawnRegistry::default();
+        read.register(
+            MOB,
+            "worker-2",
+            "worker-2",
+            labels(&[(SPAWNED_BY_LABEL, LEAD)]),
+        );
+        let mut unread = read.clone();
+        unread.note_unread_mob(MOB);
+
+        assert!(
+            read.rows_not_told(&read.clone(), &rows).is_empty(),
+            "every row of a mob that was read is told"
+        );
+        let of_the_unread_mob = BTreeSet::from([MEMBER.to_string(), "worker-2".to_string()]);
+        for (earlier, now) in [(&read, &unread), (&unread, &read), (&unread, &unread)] {
+            assert_eq!(
+                earlier.rows_not_told(now, &rows),
+                of_the_unread_mob,
+                "the rows of the mob either copy notes as not read, with or without an entry"
+            );
+        }
+
+        // Recorded as that reader records a row that is not told, the
+        // member is shown to the people the member lists show it to.
+        let listed = shown_among(
+            &selector_access(),
+            &people,
+            &row,
+            unread.evidence_of_row(MOB, MEMBER),
+        );
+        let access = selector_access();
+        access.record_agent_spawn_facts_not_known(AgentResourceAttributes {
+            identity: MEMBER.to_string(),
+            agent_id: Some(MEMBER.to_string()),
+            role: Some("worker".to_string()),
+            labels: row,
+        });
+        let recorded: Vec<&'static str> = people
+            .iter()
+            .copied()
+            .filter(|person| {
+                access
+                    .view_for_caller(Some(*person), Some(&own_key(person)))
+                    .can_view_agent(MEMBER)
+            })
+            .collect();
+        assert_eq!(listed, [ROOT, GRACE], "the member lists");
+        assert_eq!(recorded, listed, "the access records");
     }
 }

@@ -995,6 +995,14 @@ pub enum OccurrenceLifecycleInputVariant {
     ResolveUnprovenLateNotAdmitted,
     #[serde(rename = "ReleaseClaimBeforeDispatch")]
     ReleaseClaimBeforeDispatch,
+    #[serde(rename = "SupersedeByLaterDue")]
+    SupersedeByLaterDue,
+    #[serde(rename = "PlanStandsFor")]
+    PlanStandsFor,
+    #[serde(rename = "RecordReplacedDueTimes")]
+    RecordReplacedDueTimes,
+    #[serde(rename = "ResolveCondition")]
+    ResolveCondition,
 }
 impl OccurrenceLifecycleInputVariant {
     pub fn as_str(&self) -> &'static str {
@@ -1025,6 +1033,10 @@ impl OccurrenceLifecycleInputVariant {
             Self::ResolveReclaimExhausted => "ResolveReclaimExhausted",
             Self::ResolveUnprovenLateNotAdmitted => "ResolveUnprovenLateNotAdmitted",
             Self::ReleaseClaimBeforeDispatch => "ReleaseClaimBeforeDispatch",
+            Self::SupersedeByLaterDue => "SupersedeByLaterDue",
+            Self::PlanStandsFor => "PlanStandsFor",
+            Self::RecordReplacedDueTimes => "RecordReplacedDueTimes",
+            Self::ResolveCondition => "ResolveCondition",
         }
     }
 }
@@ -1058,6 +1070,10 @@ impl std::convert::TryFrom<&str> for OccurrenceLifecycleInputVariant {
             "ResolveReclaimExhausted" => Ok(Self::ResolveReclaimExhausted),
             "ResolveUnprovenLateNotAdmitted" => Ok(Self::ResolveUnprovenLateNotAdmitted),
             "ReleaseClaimBeforeDispatch" => Ok(Self::ReleaseClaimBeforeDispatch),
+            "SupersedeByLaterDue" => Ok(Self::SupersedeByLaterDue),
+            "PlanStandsFor" => Ok(Self::PlanStandsFor),
+            "RecordReplacedDueTimes" => Ok(Self::RecordReplacedDueTimes),
+            "ResolveCondition" => Ok(Self::ResolveCondition),
             other => Err(format!(
                 "invalid OccurrenceLifecycleInputVariant value `{other}`"
             )),
@@ -1687,6 +1703,10 @@ pub struct State {
     pub late_completion_resolution: Option<LateCompletionResolutionClass>,
     pub late_completion_detail: Option<String>,
     pub stale_completion_arrivals: u64,
+    pub overdue_latest_only: bool,
+    pub superseded_by_occurrence: Option<OccurrenceId>,
+    pub missed_due_times: Option<u64>,
+    pub condition_not_met: bool,
 }
 impl Default for State {
     fn default() -> Self {
@@ -1845,6 +1865,29 @@ pub mod inputs {
         pub admission_evidence: AdmissionEvidence,
         pub at_utc_ms: u64,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct SupersedeByLaterDue {
+        pub later_occurrence_id: OccurrenceId,
+        pub later_schedule_id: ScheduleId,
+        pub later_schedule_revision: u64,
+        pub later_due_at_utc_ms: u64,
+        pub at_utc_ms: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct PlanStandsFor {
+        pub overdue_latest_only: bool,
+        pub missed_due_times: Option<u64>,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RecordReplacedDueTimes {
+        pub replaced_due_times: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ResolveCondition {
+        pub met: bool,
+        pub detail: Option<String>,
+        pub at_utc_ms: u64,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1875,6 +1918,10 @@ pub enum Input {
     ResolveReclaimExhausted(inputs::ResolveReclaimExhausted),
     ResolveUnprovenLateNotAdmitted(inputs::ResolveUnprovenLateNotAdmitted),
     ReleaseClaimBeforeDispatch(inputs::ReleaseClaimBeforeDispatch),
+    SupersedeByLaterDue(inputs::SupersedeByLaterDue),
+    PlanStandsFor(inputs::PlanStandsFor),
+    RecordReplacedDueTimes(inputs::RecordReplacedDueTimes),
+    ResolveCondition(inputs::ResolveCondition),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -1909,6 +1956,10 @@ impl Input {
             Self::ResolveReclaimExhausted(_) => InputKind::ResolveReclaimExhausted,
             Self::ResolveUnprovenLateNotAdmitted(_) => InputKind::ResolveUnprovenLateNotAdmitted,
             Self::ReleaseClaimBeforeDispatch(_) => InputKind::ReleaseClaimBeforeDispatch,
+            Self::SupersedeByLaterDue(_) => InputKind::SupersedeByLaterDue,
+            Self::PlanStandsFor(_) => InputKind::PlanStandsFor,
+            Self::RecordReplacedDueTimes(_) => InputKind::RecordReplacedDueTimes,
+            Self::ResolveCondition(_) => InputKind::ResolveCondition,
         }
     }
 }
@@ -1940,6 +1991,10 @@ pub enum InputKind {
     ResolveReclaimExhausted,
     ResolveUnprovenLateNotAdmitted,
     ReleaseClaimBeforeDispatch,
+    SupersedeByLaterDue,
+    PlanStandsFor,
+    RecordReplacedDueTimes,
+    ResolveCondition,
 }
 
 pub mod effects {
@@ -2295,6 +2350,11 @@ pub enum TransitionId {
     UnprovenLateNotAdmittedFromDispatching,
     ReleaseClaimBeforeDispatchFromClaimed,
     ReleaseClaimBeforeDispatchAfterSupersession,
+    SupersedeByLaterDueFromPending,
+    PlanStandsForFromPending,
+    RecordReplacedDueTimesFromClaimed,
+    ConditionMetFromClaimed,
+    ConditionNotMetSkipsFromClaimed,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2409,5 +2469,9 @@ pub fn initial_state() -> State {
         late_completion_resolution: None,
         late_completion_detail: None,
         stale_completion_arrivals: 0,
+        overdue_latest_only: false,
+        superseded_by_occurrence: None,
+        missed_due_times: None,
+        condition_not_met: false,
     }
 }

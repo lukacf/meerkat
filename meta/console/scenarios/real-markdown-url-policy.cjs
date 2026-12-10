@@ -5,6 +5,7 @@ const path = require("node:path");
 const { randomUUID, createHash } = require("node:crypto");
 const { chromium } = require("playwright");
 const { startFixture, eventually, rpc } = require("../acceptance-runtime.cjs");
+const { untilLastInitializingStart } = require("./browser-failure-monitor.cjs");
 
 const evidence = process.env.META_BROWSER_EVIDENCE || path.join(__dirname, "../../output/playwright/console-acceptance");
 const identity = "router:main";
@@ -88,9 +89,14 @@ async function urlPolicy(host) {
       try {
         const options = new URLSearchParams(mode === "custom" ? { markdownPolicy: "custom", approvedImage: image.blobId } : {});
         const hostPath = host === "stock" ? "/scoped" : "/shared";
-        await page.goto(`${fixture.baseUrl}${hostPath}?${options}`);
-        if (host === "stock") await page.locator('.agent[role="button"], .cc-sidebar-row').filter({ hasText: /router:main|Router main/ }).first().click();
-        await page.locator('[data-testid="console-transport-status"][data-phase="live"]').waitFor();
+        // The allowance ends on the console's last initializing start, not
+        // on the first "live": the console still replaces the start the
+        // page reads "live" on, and cancels its stream.
+        await untilLastInitializingStart(page, { origin: fixture.baseUrl, reason: "initial host authority initialization" }, async () => {
+          await page.goto(`${fixture.baseUrl}${hostPath}?${options}`);
+          if (host === "stock") await page.locator('.agent[role="button"], .cc-sidebar-row').filter({ hasText: /router:main|Router main/ }).first().click();
+          await page.locator('[data-testid="console-transport-status"][data-phase="live"]').waitFor();
+        });
         initializing = false;
         const viewport = page.locator(host === "stock" ? ".conv__body" : '[data-testid="shared-pane-0"] .cc-conversation-pane__scroll').first();
         const document = viewport.locator(".cc-markdown-document").filter({ hasText: "Policy review complete." });

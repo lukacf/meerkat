@@ -849,6 +849,12 @@ impl SessionRuntime {
             AcceptOutcome::Deduplicated { existing_id, .. } => Some(existing_id.clone()),
             _ => None,
         };
+        // Only the request that admitted the input takes the record of the
+        // input's first failed apply.
+        let admitted_input_id = match &outcome {
+            AcceptOutcome::Accepted { input_id, .. } => Some(input_id.clone()),
+            _ => None,
+        };
         let outcome = match handle.try_wait().await {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -861,7 +867,7 @@ impl SessionRuntime {
                     .await);
             }
         };
-        completion_outcome_to_rpc_result(outcome, session_id)
+        self.turn_completion_to_rpc_result(outcome, session_id, admitted_input_id.as_ref())
     }
 }
 

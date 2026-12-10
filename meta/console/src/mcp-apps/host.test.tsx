@@ -1,6 +1,6 @@
 import React from 'react';
 import { act, render, screen, waitFor } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConsoleMcpAppView, ConsoleMcpAppsProvider, McpAppTransport, mcpSandboxUrl, type ConsoleMcpAppSession } from '../../../packages/console-components/src/mcp-apps';
 
 const locator = { identity: 'member:one', sessionId: 'session:one', toolCallId: 'call:one' };
@@ -27,8 +27,47 @@ async function initialize(frame: HTMLIFrameElement, sent) {
   await waitFor(() => expect(sent.mock.calls.some(([m]) => m.id === 1 && m.result)).toBe(true));
   await act(async () => message(frame, 'ui/notifications/initialized', {}));
 }
+/**
+ * Stays until the transport of a view that was taken down has closed. The
+ * view has asked its app to acknowledge the teardown and keeps the frame for
+ * the answer: the app's answer is given here, as an app gives it, so nothing
+ * waits out the half second. `app` is the frame's window as it was while the
+ * view was up: a frame that has left the document has none.
+ */
+async function closed(frame: HTMLIFrameElement, app: Window, sent) {
+  const teardown = sent.mock.calls.find(([m]) => m.method === 'ui/resource-teardown')?.[0];
+  expect(teardown).toBeDefined();
+  await act(async () => {
+    window.dispatchEvent(new MessageEvent('message', { source: app, origin: 'https://sandbox.test', data: { jsonrpc: '2.0', id: teardown.id, result: {} } }));
+  });
+  // The view drops the frame in the step in which it closes the transport, and
+  // the answer alone brings that step: nothing here waits for the view's half
+  // second, so an answer that was not taken fails the row.
+  // That holds by order, not by time: only promise steps lie between the
+  // answer and that step, and the awaited act lets them run. Should a change
+  // of a dependency add steps, this fails every time, never sometimes; the
+  // cure then is a bounded wait well under the half second, never the default
+  // wait, which is longer than the view's own timer.
+  expect(frame.parentNode).toBeNull();
+}
 
 describe('standard MCP Apps host', () => {
+  // A transport listens on the window from its start to its close. A view that
+  // was initialized closes its transport only after its app has acknowledged
+  // the teardown, or half a second later: left to that timer, the close runs
+  // after the test, and can run after the environment the test ran in is gone.
+  // So no test ends with a transport still listening.
+  let listening: () => unknown[];
+  beforeEach(() => {
+    const added = vi.spyOn(window, 'addEventListener');
+    const removed = vi.spyOn(window, 'removeEventListener');
+    const of = (calls: unknown[][]) => calls.filter(([type]) => type === 'message').map(([, listener]) => listener);
+    listening = () => of(added.mock.calls).filter(listener => !of(removed.mock.calls).includes(listener));
+  });
+  afterEach(() => {
+    expect(listening().length, 'message listeners left on the window when the test ends: a transport that has not closed').toBe(0);
+  });
+
   it('replays the original input and full result after the real SDK handshake, then proxies actions once', async () => {
     const binding = session();
     const resolve = vi.fn(async () => binding);
@@ -47,8 +86,10 @@ describe('standard MCP Apps host', () => {
     await waitFor(() => expect(sent.mock.calls.find(([m]) => m.id === 2)?.[0]).toMatchObject({ result: { content: [{ type: 'text', text: 'Updated' }] } }));
     expect(binding.callTool).toHaveBeenCalledTimes(1);
     expect(binding.callTool).toHaveBeenCalledWith('refresh', { page: 2 }, expect.any(AbortSignal));
+    const app = frame.contentWindow!;
     view.unmount();
     expect(binding.dispose).toHaveBeenCalledTimes(1);
+    await closed(frame, app, sent);
   });
 
   it('keeps text fallback for missing UI resources without invoking a tool', async () => {
@@ -62,7 +103,7 @@ describe('standard MCP Apps host', () => {
 
   it('rejects app actions when the console is view-only', async () => {
     const binding = session();
-    render(show(async () => binding, true));
+    const view = render(show(async () => binding, true));
     const frame = screen.getByTitle('Interactive tool result') as HTMLIFrameElement;
     await waitFor(() => expect(frame.src).toContain('sandbox.test'));
     const sent = vi.spyOn(frame.contentWindow!, 'postMessage');
@@ -70,6 +111,9 @@ describe('standard MCP Apps host', () => {
     await act(async () => message(frame, 'tools/call', { name: 'refresh', arguments: {} }, 2));
     await waitFor(() => expect(sent.mock.calls.some(([m]) => m.id === 2 && m.error)).toBe(true));
     expect(binding.callTool).not.toHaveBeenCalled();
+    const app = frame.contentWindow!;
+    view.unmount();
+    await closed(frame, app, sent);
   });
 
   it('disposes late resolved bindings after unmount', async () => {
@@ -106,7 +150,9 @@ describe('standard MCP Apps host', () => {
     expect(binding.callTool).not.toHaveBeenCalled();
     expect(screen.getByRole('status')).toHaveTextContent('Seven results');
     expect(frame).not.toBeVisible();
+    const app = frame.contentWindow!;
     view.unmount();
+    await closed(frame, app, sent);
   });
 
   it('aborts an in-flight widget action on unmount and never replays it', async () => {
@@ -124,11 +170,13 @@ describe('standard MCP Apps host', () => {
     await initialize(frame, sent);
     await act(async () => message(frame, 'tools/call', { name: 'refresh', arguments: {} }, 2));
     await waitFor(() => expect(binding.callTool).toHaveBeenCalledTimes(1));
+    const app = frame.contentWindow!;
     view.unmount();
     expect(actionSignal!.aborted).toBe(true);
     await act(async () => finish!({ content: [{ type: 'text', text: 'Late private value' }] }));
     expect(binding.callTool).toHaveBeenCalledTimes(1);
     expect(sent.mock.calls.some(([m]) => m.id === 2 && m.result)).toBe(false);
+    await closed(frame, app, sent);
   });
 
   it('isolates a new authority from the retiring app until teardown is acknowledged', async () => {
@@ -177,7 +225,9 @@ describe('standard MCP Apps host', () => {
     });
     expect(oldFrame.isConnected).toBe(false);
     expect(first.dispose).toHaveBeenCalledTimes(1);
+    const app = newFrame.contentWindow!;
     view.unmount();
+    await closed(newFrame, app, newSent);
   });
 
   it.each(['resolve', 'readResource'])('times out a stalled %s and aborts its lifetime', async (stage) => {
@@ -208,6 +258,8 @@ describe('standard MCP Apps host', () => {
     const target = document.createElement('iframe'); document.body.append(target);
     const transport = new McpAppTransport(target.contentWindow!, 'https://sandbox.test');
     transport.onmessage = vi.fn(); await transport.start();
+    // What the check at the end of every row counts: a transport, from its start to its close.
+    expect(listening()).toHaveLength(1);
     const data = { jsonrpc: '2.0', method: 'ping', id: 1 };
     for (const event of [
       { source: window, origin: 'https://sandbox.test' },
@@ -227,6 +279,7 @@ describe('standard MCP Apps host', () => {
     window.dispatchEvent(new MessageEvent('message', { source: target.contentWindow, origin: 'https://sandbox.test', data: { jsonrpc: '2.0', id: 2, result: {} } }));
     expect(transport.onmessage).toHaveBeenCalledTimes(2);
     await transport.close(); target.remove();
+    expect(listening()).toHaveLength(0);
     await transport.send(data);
     expect(sent).toHaveBeenCalledTimes(1);
   });

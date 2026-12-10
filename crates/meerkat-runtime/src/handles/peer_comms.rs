@@ -695,7 +695,12 @@ impl PeerCommsHandle for RuntimePeerCommsHandle {
             )
             .to_string()
         })?;
-        mm_dsl::MeerkatMachineMutator::apply(&mut *guard, publish_input).map_err(|error| {
+        crate::session_quiescence::doors::counted_apply(
+            &mut guard,
+            &self.dsl.quiescence,
+            publish_input,
+        )
+        .map_err(|error| {
             super::map_kernel_error(
                 error,
                 "PeerCommsHandle::install_generated_peer_comms_on_target",
@@ -721,14 +726,15 @@ impl PeerCommsHandle for RuntimePeerCommsHandle {
             approved_peer_id,
         )?;
         if !install.owner_token().same_owner(expected_owner) {
-            restore_local_endpoint(&mut guard, previous_endpoint)?;
+            restore_local_endpoint(&mut guard, &self.dsl.quiescence, previous_endpoint)?;
             return Err(
                 "generated peer-comms install came from a different MeerkatMachine owner"
                     .to_string(),
             );
         }
         if let Err(error) = target.install_generated_peer_comms_handle(install) {
-            let rollback = restore_local_endpoint(&mut guard, previous_endpoint);
+            let rollback =
+                restore_local_endpoint(&mut guard, &self.dsl.quiescence, previous_endpoint);
             if let Err(rollback_error) = rollback {
                 return Err(format!(
                     "{error}; generated local endpoint rollback failed: {rollback_error}"
@@ -742,6 +748,7 @@ impl PeerCommsHandle for RuntimePeerCommsHandle {
 
 fn restore_local_endpoint(
     guard: &mut mm_dsl::MeerkatMachineAuthority,
+    quiescence: &crate::session_quiescence::SessionQuiescenceCounter,
     previous_endpoint: Option<mm_dsl::PeerEndpoint>,
 ) -> Result<(), String> {
     let input = match previous_endpoint {
@@ -755,7 +762,7 @@ fn restore_local_endpoint(
         DslTransitionError::no_matching("PeerCommsHandle::restore_local_endpoint", reason)
             .to_string()
     })?;
-    mm_dsl::MeerkatMachineMutator::apply(guard, input)
+    crate::session_quiescence::doors::counted_apply(guard, quiescence, input)
         .map(|_| ())
         .map_err(|error| {
             super::map_kernel_error(error, "PeerCommsHandle::restore_local_endpoint").to_string()

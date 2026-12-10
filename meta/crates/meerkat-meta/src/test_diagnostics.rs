@@ -115,6 +115,13 @@ impl LlmClient for ObservationClient {
         Box::pin(futures::stream::iter(self.events.clone()))
     }
 
+    fn project_replay_messages(
+        &self,
+        messages: &[meerkat_core::Message],
+    ) -> Result<Vec<meerkat_core::Message>, LlmError> {
+        Ok(messages.to_vec())
+    }
+
     fn provider(&self) -> meerkat_core::Provider {
         meerkat_core::Provider::Other
     }
@@ -149,19 +156,32 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureWriter {
     }
 }
 
+/// Hold this second registered Dispatch for the entire capture. Otherwise a
+/// thread without a subscriber can rebuild callsite interest from its empty
+/// default and cache `never`, even while the capture is active on another thread.
+pub(crate) fn capture_anchor() -> tracing::Dispatch {
+    tracing::Dispatch::new(tracing_subscriber::Registry::default())
+}
+
 pub(crate) async fn capture_warnings<T>(future: impl Future<Output = T>) -> (T, String) {
+    capture_at(tracing::Level::WARN, future).await
+}
+
+/// What `future` logs at `level` and above, beside its output.
+pub(crate) async fn capture_at<T>(
+    level: tracing::Level,
+    future: impl Future<Output = T>,
+) -> (T, String) {
     use tracing::instrument::WithSubscriber;
 
     let writer = CaptureWriter::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(writer.clone())
-        .with_max_level(tracing::Level::WARN)
+        .with_max_level(level)
         .with_ansi(false)
         .without_time()
         .finish();
-    // A second registered Dispatch keeps callsite interest from being cached
-    // `never` by threads without a subscriber.
-    let _anchor = tracing::Dispatch::new(tracing_subscriber::Registry::default());
+    let _anchor = capture_anchor();
     let result = future.with_subscriber(subscriber).await;
     let log = String::from_utf8_lossy(
         &writer

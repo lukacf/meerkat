@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
 
@@ -872,6 +872,80 @@ class MemberSnapshot:
 
 
 @dataclass(frozen=True)
+class MemberReleaseResult:
+    """Result of ``meta/release_member``: the plain mob member the release
+    was asked for, by its mob and its member name.
+
+    The call answers what it did to the member (``release``): the member's
+    live session in the host process was released, nothing was closed, or,
+    for a call that named an expected session the member is not on, nobody
+    was released. A released member stays seated on its session at its
+    generation and its next delivery wakes it. A refusal is an
+    :class:`RpcError` whose ``data`` holds the host's typed reason (see
+    :meth:`MobHandle.release_member`).
+    """
+    mob_id: str
+    agent_identity: str
+    #: The members whose dispatched work reported to the released member's
+    #: session when the call was made (members it seated with its own
+    #: tools, in its own mob or in a mob it made), each as
+    #: ``(mob_id, agent_identity)``. Work sent
+    #: to each is refused from now on (``member_operation_owner_ended``)
+    #: until the host releases that member too; this release released none
+    #: of them. Empty when nobody reports to the member.
+    reporting_members: tuple[tuple[str, str], ...] = ()
+    #: True when this release recorded that the member's mob stands although
+    #: the member that created it was retired: without it such a mob ends at
+    #: its next load, at the latest the host's next start. False otherwise
+    #: (a member of the served mob,
+    #: a mob whose creator still stands, a keep an earlier release already
+    #: recorded), and when the host's answer does not carry this field.
+    mob_kept: bool = False
+    #: What the call did to the member, in the host's own word, kept as it
+    #: was sent: ``"released"`` (its live session in the host process was
+    #: closed), ``"nothing_to_release"`` (nothing was closed: it held no live
+    #: session, or the host keeps no durable sessions) or ``"stale"`` (a
+    #: call that named ``expected_session_id`` and the member is not on that
+    #: session: nobody was released and nothing else was done). A word this
+    #: SDK does not list is kept too. Empty when the host's answer does not
+    #: carry the field.
+    release: str = ""
+    #: The session of the member the call addressed. ``None`` for a stale
+    #: call and when the host's answer does not carry the field.
+    session_id: str | None = None
+    #: Why this release did not record that the host keeps the member's mob,
+    #: when that record was owed (the member that created the mob is
+    #: retired) and this call did not make it: the host's word, kept as it
+    #: was sent (``"record_failed"``, ``"record_outcome_unknown"``,
+    #: ``"lifecycle_quiesce_open"``, ``"mob_not_running"``, or a later
+    #: one). ``mob_kept`` is then False. ``None`` in every other answer: it
+    #: says what this call did not record, and nothing of what a later start
+    #: of the host does with the mob.
+    keep_not_recorded: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> MemberReleaseResult:
+        reporting = data.get("reporting_members")
+        release = data.get("release")
+        session_id = data.get("session_id")
+        not_recorded = data.get("keep_not_recorded")
+        reason = not_recorded.get("reason") if isinstance(not_recorded, dict) else None
+        return cls(
+            mob_id=str(data.get("mob_id", "")),
+            agent_identity=str(data.get("agent_identity", "")),
+            mob_kept=data.get("mob_kept") is True,
+            release=release if isinstance(release, str) else "",
+            session_id=session_id if isinstance(session_id, str) else None,
+            keep_not_recorded=reason if isinstance(reason, str) else None,
+            reporting_members=tuple(
+                (str(member.get("mob_id", "")), str(member.get("agent_identity", "")))
+                for member in (reporting if isinstance(reporting, list) else [])
+                if isinstance(member, dict)
+            ),
+        )
+
+
+@dataclass(frozen=True)
 class MemberReloadResult:
     """Result of ``meta/reload_member`` (non-destructive cold reload).
 
@@ -1301,6 +1375,65 @@ class GatingQuestionSetResult:
 
 
 @dataclass(frozen=True)
+class GatingAlert:
+    """An open alert an agent raised with ``alert_user``
+    (``meta/gating/alerts``).
+
+    ``pending_id`` is the id the acknowledgement takes (the id the agent's
+    tool answered) and ``subject_digest`` the digest it sends back as
+    ``presented_digest``; ``origin`` names the agent that raised the alert
+    and ``text`` is what it says.
+    """
+    pending_id: str
+    text: str
+    subject_digest: str
+    origin: GatingOrigin | None = None
+    created_at_ms: int | None = None
+    deadline_at_ms: int | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> GatingAlert:
+        def millis(value: Any) -> int | None:
+            return value if type(value) is int and value >= 0 else None
+
+        return cls(
+            pending_id=data["pending_id"],
+            text=data["text"],
+            subject_digest=data["subject_digest"],
+            origin=GatingOrigin.from_dict(data.get("origin")),
+            created_at_ms=millis(data.get("created_at_ms")),
+            deadline_at_ms=millis(data.get("deadline_at_ms")),
+        )
+
+
+@dataclass(frozen=True)
+class GatingAlertResult:
+    """The recorded end of an alert a person acknowledged: ``kind`` is
+    ``alert`` and ``outcome`` is ``acknowledged``, with the time of the
+    acknowledgement. :attr:`acknowledged` says whether the answer is that
+    one; an answer of another kind or outcome is kept as the gateway wrote
+    it and is not an acknowledgement."""
+    pending_id: str
+    kind: str
+    outcome: str
+    decided_at_ms: int | None = None
+
+    @property
+    def acknowledged(self) -> bool:
+        return self.kind == "alert" and self.outcome == "acknowledged"
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> GatingAlertResult:
+        decided = data.get("decided_at_ms")
+        return cls(
+            pending_id=data["pending_id"],
+            kind=data["kind"],
+            outcome=data["outcome"],
+            decided_at_ms=decided if type(decided) is int and decided >= 0 else None,
+        )
+
+
+@dataclass(frozen=True)
 class MemoryStoreInfo:
     """Information about a memory store."""
     store: str
@@ -1334,6 +1467,49 @@ class MemoryIndexResult:
         )
 
 
+def _optional_record_id(data: dict[str, Any], context: str) -> str | None:
+    """The optional `record_id` of an agent memory answer."""
+    record_id = data.get("record_id")
+    if record_id is not None and not isinstance(record_id, str):
+        raise ValueError(f"{context}.record_id must be a string")
+    return record_id
+
+
+def _optional_review_by_ms(data: dict[str, Any], context: str) -> int | None:
+    """The optional `review_by_ms` of an agent memory answer: the record's
+    review-by time in milliseconds since the Unix epoch."""
+    review_by_ms = data.get("review_by_ms")
+    if review_by_ms is None:
+        return None
+    if (
+        isinstance(review_by_ms, bool)
+        or not isinstance(review_by_ms, int)
+        or review_by_ms < 0
+    ):
+        raise ValueError(f"{context}.review_by_ms must be a non-negative integer")
+    return review_by_ms
+
+
+def _optional_review_by_not_stored(data: dict[str, Any], context: str) -> str | None:
+    """The optional `review_by_not_stored` of an agent memory answer: why a
+    review-by time the call named was not stored."""
+    reason = data.get("review_by_not_stored")
+    if reason is not None and not isinstance(reason, str):
+        raise ValueError(f"{context}.review_by_not_stored must be a string")
+    return reason
+
+
+def _optional_review_by_not_stored_kind(
+    data: dict[str, Any], context: str
+) -> str | None:
+    """The optional `review_by_not_stored_kind` of an agent memory answer:
+    the reason of `review_by_not_stored` as a token."""
+    kind = data.get("review_by_not_stored_kind")
+    if kind is not None and not isinstance(kind, str):
+        raise ValueError(f"{context}.review_by_not_stored_kind must be a string")
+    return kind
+
+
 @dataclass(frozen=True)
 class AgentMemoryRecord:
     """Identity-scoped durable agent memory record."""
@@ -1343,6 +1519,22 @@ class AgentMemoryRecord:
     tags: list[str]
     created_at_ms: int | float
     updated_at_ms: int | float
+    # The record's id: it stays the same across updates, while `memory_id`
+    # names one version. Absent with a provider that keeps no record ids.
+    record_id: str | None = None
+    # The record's review-by time, in milliseconds since the Unix epoch: the
+    # time after which it is due for a second look. `None` for a record that
+    # holds none.
+    review_by_ms: int | None = None
+    # Why the review-by time a remember named was not stored. The record was
+    # written all the same. `None` when the time was stored or none was named.
+    review_by_not_stored: str | None = None
+    # The same reason as a token: `held` (the write gate holds what the
+    # author writes), `storage_of_a_later_version` (the realm's storage of
+    # the times is of a later version than the gateway knows),
+    # `not_supported` (the memory provider keeps no times), `refused` or
+    # `failed`. A token of a gateway newer than this SDK is kept as it is.
+    review_by_not_stored_kind: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AgentMemoryRecord:
@@ -1369,6 +1561,14 @@ class AgentMemoryRecord:
             tags=list(tags),
             created_at_ms=created_at_ms,
             updated_at_ms=updated_at_ms,
+            record_id=_optional_record_id(data, "agent_memory_record"),
+            review_by_ms=_optional_review_by_ms(data, "agent_memory_record"),
+            review_by_not_stored=_optional_review_by_not_stored(
+                data, "agent_memory_record"
+            ),
+            review_by_not_stored_kind=_optional_review_by_not_stored_kind(
+                data, "agent_memory_record"
+            ),
         )
 
 
@@ -1392,6 +1592,9 @@ class AgentMemoryForgetResult:
     """Result of deleting an identity-scoped durable memory record."""
     memory_id: str
     deleted: bool
+    # The id of the record the withdrawn version belongs to, when one was
+    # withdrawn and the provider keeps record ids.
+    record_id: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AgentMemoryForgetResult:
@@ -1406,6 +1609,278 @@ class AgentMemoryForgetResult:
         return cls(
             memory_id=memory_id,
             deleted=deleted,
+            record_id=_optional_record_id(data, "agent_memory_forget_result"),
+        )
+
+
+@dataclass(frozen=True)
+class AgentMemoryPurgeResult:
+    """Result of purging the content of a tombstoned memory record.
+
+    ``purged`` is false when nothing was purged: the id is unknown, is a
+    record of another scope, or was purged before. ``purged_ids`` names
+    every record whose content was blanked: the record and the earlier
+    versions it replaced.
+    """
+    memory_id: str
+    purged: bool
+    purged_ids: tuple[str, ...]
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AgentMemoryPurgeResult:
+        if not isinstance(data, dict):
+            raise ValueError("agent_memory_purge_result must be an object")
+        memory_id = _require_non_empty_string(
+            data, "memory_id", "agent_memory_purge_result"
+        )
+        purged = data.get("purged")
+        if not isinstance(purged, bool):
+            raise ValueError("agent_memory_purge_result.purged must be a boolean")
+        purged_ids = data.get("purged_ids", [])
+        if not isinstance(purged_ids, list) or not all(
+            isinstance(item, str) for item in purged_ids
+        ):
+            raise ValueError(
+                "agent_memory_purge_result.purged_ids must be an array of strings"
+            )
+        return cls(
+            memory_id=memory_id,
+            purged=purged,
+            purged_ids=tuple(purged_ids),
+        )
+
+
+def _optional_number(data: dict[str, Any], field: str, context: str) -> int | float | None:
+    value = data.get(field)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{context}.{field} must be a number or null")
+    return value
+
+
+def _require_count(data: dict[str, Any], field: str, context: str) -> int:
+    value = data.get(field)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{context}.{field} must be a count")
+    return value
+
+
+def _require_string(data: dict[str, Any], field: str, context: str) -> str:
+    value = data.get(field)
+    if not isinstance(value, str):
+        raise ValueError(f"{context}.{field} must be a string")
+    return value
+
+
+@dataclass(frozen=True)
+class AgentMemoryVerdict:
+    """One open usage-audit verdict on a memory record's current version.
+
+    ``rationale`` is text the memory steward's model wrote over session
+    transcripts, which can hold untrusted content: treat it as untrusted
+    wherever it is shown to an agent.
+    """
+    run_id: str
+    verdict: str
+    rationale: str
+    created_at_ms: int | float
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AgentMemoryVerdict:
+        if not isinstance(data, dict):
+            raise ValueError("agent_memory_verdict must be an object")
+        return cls(
+            run_id=_require_non_empty_string(data, "run_id", "agent_memory_verdict"),
+            verdict=_require_non_empty_string(data, "verdict", "agent_memory_verdict"),
+            rationale=_require_string(data, "rationale", "agent_memory_verdict"),
+            created_at_ms=_require_number(
+                data, "created_at_ms", "agent_memory_verdict"
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class AgentMemoryRecordUsage:
+    """How the current version of a memory record was used.
+
+    ``injected_count`` counts every injection and ``turn_injections`` the
+    ones into a turn; ``explicit_recall_count`` counts recalls an agent
+    made on purpose and ``judged_useful_count`` the usage audits that
+    judged the record load-bearing.
+    """
+    injected_count: int
+    turn_injections: int
+    explicit_recall_count: int
+    judged_useful_count: int
+    last_injected_at_ms: int | float | None = None
+    last_recalled_at_ms: int | float | None = None
+    last_useful_at_ms: int | float | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AgentMemoryRecordUsage:
+        if not isinstance(data, dict):
+            raise ValueError("agent_memory_record_usage must be an object")
+        context = "agent_memory_record_usage"
+        return cls(
+            injected_count=_require_count(data, "injected_count", context),
+            turn_injections=_require_count(data, "turn_injections", context),
+            explicit_recall_count=_require_count(
+                data, "explicit_recall_count", context
+            ),
+            judged_useful_count=_require_count(data, "judged_useful_count", context),
+            last_injected_at_ms=_optional_number(data, "last_injected_at_ms", context),
+            last_recalled_at_ms=_optional_number(data, "last_recalled_at_ms", context),
+            last_useful_at_ms=_optional_number(data, "last_useful_at_ms", context),
+        )
+
+
+@dataclass(frozen=True)
+class AgentMemoryRecordUnderVerdict:
+    """A memory record that an open usage-audit verdict stands against.
+
+    ``record_id`` names the record and stays the same across its updates;
+    ``memory_id`` names its current version, which the verdicts judge and
+    whose usage ``usage`` counts. ``created_at_ms`` is when the record was
+    first written.
+    """
+    record_id: str
+    memory_id: str
+    kind: str
+    title: str
+    description: str
+    body: str
+    tags: tuple[str, ...]
+    trust: str
+    created_at_ms: int | float
+    updated_at_ms: int | float
+    usage: AgentMemoryRecordUsage
+    verdicts: tuple[AgentMemoryVerdict, ...]
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AgentMemoryRecordUnderVerdict:
+        if not isinstance(data, dict):
+            raise ValueError("agent_memory_record_under_verdict must be an object")
+        context = "agent_memory_record_under_verdict"
+        tags = data.get("tags")
+        if not isinstance(tags, list) or any(not isinstance(tag, str) for tag in tags):
+            raise ValueError(f"{context}.tags must be an array of strings")
+        verdicts = data.get("verdicts")
+        if not isinstance(verdicts, list):
+            raise ValueError(f"{context}.verdicts must be an array")
+        return cls(
+            record_id=_require_non_empty_string(data, "record_id", context),
+            memory_id=_require_non_empty_string(data, "memory_id", context),
+            kind=_require_non_empty_string(data, "kind", context),
+            title=_require_string(data, "title", context),
+            description=_require_string(data, "description", context),
+            body=_require_string(data, "body", context),
+            tags=tuple(tags),
+            trust=_require_non_empty_string(data, "trust", context),
+            created_at_ms=_require_number(data, "created_at_ms", context),
+            updated_at_ms=_require_number(data, "updated_at_ms", context),
+            usage=AgentMemoryRecordUsage.from_dict(data.get("usage")),
+            verdicts=tuple(AgentMemoryVerdict.from_dict(row) for row in verdicts),
+        )
+
+
+@dataclass(frozen=True)
+class AgentMemoryVerdictsPage:
+    """One page of ``meta/agent_memory/verdicts``.
+
+    ``next_cursor`` is passed back as ``cursor`` to read the next page;
+    it is ``None`` when no record follows.
+    """
+    records: tuple[AgentMemoryRecordUnderVerdict, ...]
+    next_cursor: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AgentMemoryVerdictsPage:
+        if not isinstance(data, dict):
+            raise ValueError("agent_memory_verdicts_page must be an object")
+        records = data.get("records")
+        if not isinstance(records, list):
+            raise ValueError("agent_memory_verdicts_page.records must be an array")
+        next_cursor = data.get("next_cursor")
+        if next_cursor is not None and not isinstance(next_cursor, str):
+            raise ValueError(
+                "agent_memory_verdicts_page.next_cursor must be a string or null"
+            )
+        return cls(
+            records=tuple(
+                AgentMemoryRecordUnderVerdict.from_dict(record) for record in records
+            ),
+            next_cursor=next_cursor,
+        )
+
+
+@dataclass(frozen=True)
+class AgentMemoryKeepNotApplied:
+    """Why a keep was not applied.
+
+    ``kind`` is ``"writes_held"`` when what the identity writes is held
+    for review, and ``reason`` then says why they are held. The kinds may
+    grow: a ``kind`` this SDK does not know is kept as it came, and the
+    keep it belongs to was not applied either.
+    """
+    kind: str
+    reason: str
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AgentMemoryKeepNotApplied:
+        if not isinstance(data, dict):
+            raise ValueError("agent_memory_keep_result.not_applied must be an object")
+        context = "agent_memory_keep_result.not_applied"
+        return cls(
+            kind=_require_non_empty_string(data, "kind", context),
+            reason=_require_string(data, "reason", context),
+        )
+
+
+@dataclass(frozen=True)
+class AgentMemoryKeepResult:
+    """Result of ``meta/agent_memory/keep``.
+
+    ``kept`` is true when the keep was applied. It is false when the id
+    names no record of the identity with a current version (an unknown
+    id, a record of another identity, or a forgotten record) and when the
+    keep was not applied, which ``not_applied`` then explains: a keep
+    recorded as the member's is not applied while what that identity
+    writes is held for review. ``settled`` counts the open verdicts the
+    keep settled; it is 0 for a record no open verdict stood against and
+    for a keep that was not applied. ``memory_id`` names the record's
+    current version.
+    """
+    record_id: str
+    kept: bool
+    settled: int
+    memory_id: str | None = None
+    not_applied: AgentMemoryKeepNotApplied | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AgentMemoryKeepResult:
+        if not isinstance(data, dict):
+            raise ValueError("agent_memory_keep_result must be an object")
+        context = "agent_memory_keep_result"
+        kept = data.get("kept")
+        if not isinstance(kept, bool):
+            raise ValueError(f"{context}.kept must be a boolean")
+        memory_id = data.get("memory_id")
+        if memory_id is not None and not isinstance(memory_id, str):
+            raise ValueError(f"{context}.memory_id must be a string or null")
+        not_applied = data.get("not_applied")
+        if not_applied is not None:
+            if kept:
+                raise ValueError(
+                    f"{context}.not_applied must be absent when kept is true"
+                )
+            not_applied = AgentMemoryKeepNotApplied.from_dict(not_applied)
+        return cls(
+            record_id=_require_non_empty_string(data, "record_id", context),
+            kept=kept,
+            settled=_require_count(data, "settled", context),
+            memory_id=memory_id,
+            not_applied=not_applied,
         )
 
 
@@ -1414,6 +1889,20 @@ class AgentMemoryUpdateResult:
     """Result of meta/agent_memory/update: the superseding record's id."""
     memory_id: str
     supersedes: str
+    # The record's id, which the update leaves as it was. Absent with a
+    # provider that keeps no record ids.
+    record_id: str | None = None
+    # The record's review-by time after an update that set or moved it, in
+    # milliseconds since the Unix epoch. `None` after an update that cleared
+    # it, and after one that named no time, which leaves the record's time
+    # as it was.
+    review_by_ms: int | None = None
+    # Why the review-by change an update named was not stored. The update
+    # stands all the same. `None` when the change was stored or none was
+    # named.
+    review_by_not_stored: str | None = None
+    # The same reason as a token (see `AgentMemoryRecord`).
+    review_by_not_stored_kind: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AgentMemoryUpdateResult:
@@ -1425,7 +1914,18 @@ class AgentMemoryUpdateResult:
         supersedes = _require_non_empty_string(
             data, "supersedes", "agent_memory_update_result"
         )
-        return cls(memory_id=memory_id, supersedes=supersedes)
+        return cls(
+            memory_id=memory_id,
+            supersedes=supersedes,
+            record_id=_optional_record_id(data, "agent_memory_update_result"),
+            review_by_ms=_optional_review_by_ms(data, "agent_memory_update_result"),
+            review_by_not_stored=_optional_review_by_not_stored(
+                data, "agent_memory_update_result"
+            ),
+            review_by_not_stored_kind=_optional_review_by_not_stored_kind(
+                data, "agent_memory_update_result"
+            ),
+        )
 
 
 @dataclass(frozen=True)
@@ -1437,6 +1937,11 @@ class AgentMemoryRecordMeta:
     description: str
     age_days: int | float
     rank: int | None
+    # The record's id: `id` names the record's active version.
+    record_id: str | None = None
+    # The record's review-by time, in milliseconds since the Unix epoch.
+    # `None` for a record that holds none.
+    review_by_ms: int | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AgentMemoryRecordMeta:
@@ -1459,6 +1964,8 @@ class AgentMemoryRecordMeta:
             description=description,
             age_days=age_days,
             rank=rank,
+            record_id=_optional_record_id(data, "agent_memory_record_meta"),
+            review_by_ms=_optional_review_by_ms(data, "agent_memory_record_meta"),
         )
 
 
@@ -1476,6 +1983,146 @@ class AgentMemoryManifestResult:
             raise ValueError("agent_memory_manifest_result.records must be an array")
         return cls(
             records=[AgentMemoryRecordMeta.from_dict(record) for record in records]
+        )
+
+
+def _optional_string(data: dict[str, Any], field: str, context: str) -> str | None:
+    value = data.get(field)
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"{context}.{field} must be a string or null")
+    return value
+
+
+@dataclass(frozen=True)
+class PendingPromotionGate:
+    """The open gate a promotion into shared memory waits on."""
+    # The approver the gate names: the one id whose decision it takes.
+    # ``None`` names none.
+    requested_approver: str | None
+    # When the gate ends undecided. A timeout approves nothing.
+    deadline_at_ms: int | float
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PendingPromotionGate:
+        if not isinstance(data, dict):
+            raise ValueError("pending_promotion_gate must be an object")
+        return cls(
+            requested_approver=_optional_string(
+                data, "requested_approver", "pending_promotion_gate"
+            ),
+            deadline_at_ms=_require_number(
+                data, "deadline_at_ms", "pending_promotion_gate"
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class PendingPromotionSource:
+    """What a promotion would publish, whole.
+
+    ``form`` is ``"record"`` (a note that waits for a review in its own
+    scope) or ``"proposal"`` (a proposal an agent filed for a shared scope).
+    ``owner`` is the agent the source belongs to, where one is named.
+    The title, description and body are content an agent wrote, possibly
+    from a session that read untrusted material: show them as data and do
+    not paste them into an agent's ordinary input.
+    """
+    form: str
+    scope_kind: str
+    scope_key: str
+    owner: str | None
+    kind: str
+    title: str
+    description: str
+    body: str
+    # Why the source was set aside, where a reason is kept.
+    quarantine_reason: str | None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PendingPromotionSource:
+        context = "pending_promotion_source"
+        if not isinstance(data, dict):
+            raise ValueError(f"{context} must be an object")
+        texts = {}
+        for field in ("scope_key", "title", "description", "body"):
+            value = data.get(field)
+            if not isinstance(value, str):
+                raise ValueError(f"{context}.{field} must be a string")
+            texts[field] = value
+        return cls(
+            form=_require_non_empty_string(data, "form", context),
+            scope_kind=_require_non_empty_string(data, "scope_kind", context),
+            scope_key=texts["scope_key"],
+            owner=_optional_string(data, "owner", context),
+            kind=_require_non_empty_string(data, "kind", context),
+            title=texts["title"],
+            description=texts["description"],
+            body=texts["body"],
+            quarantine_reason=_optional_string(data, "quarantine_reason", context),
+        )
+
+
+@dataclass(frozen=True)
+class PendingMemoryPromotion:
+    """One promotion into shared memory that waits on a gating decision.
+
+    ``pending_id`` is the gate's id: what a decision names. ``record_id``
+    is the id of the source, and ``scope_kind``/``scope_key`` name the scope
+    the promotion would publish into. ``gate`` is ``None`` once the gate
+    has ended and the promotion is not settled: nothing decides it then.
+    ``source`` is ``None`` when the store no longer holds the source.
+    The rationale is the steward model's text: data, like the source.
+    """
+    pending_id: str
+    record_id: str
+    scope_kind: str
+    scope_key: str
+    rationale: str | None
+    created_at_ms: int | float
+    gate: PendingPromotionGate | None
+    source: PendingPromotionSource | None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PendingMemoryPromotion:
+        context = "pending_memory_promotion"
+        if not isinstance(data, dict):
+            raise ValueError(f"{context} must be an object")
+        scope_key = data.get("scope_key")
+        if not isinstance(scope_key, str):
+            raise ValueError(f"{context}.scope_key must be a string")
+        gate = data.get("gate")
+        source = data.get("source")
+        return cls(
+            pending_id=_require_non_empty_string(data, "pending_id", context),
+            record_id=_require_non_empty_string(data, "record_id", context),
+            scope_kind=_require_non_empty_string(data, "scope_kind", context),
+            scope_key=scope_key,
+            rationale=_optional_string(data, "rationale", context),
+            created_at_ms=_require_number(data, "created_at_ms", context),
+            gate=None if gate is None else PendingPromotionGate.from_dict(gate),
+            source=None if source is None else PendingPromotionSource.from_dict(source),
+        )
+
+
+@dataclass(frozen=True)
+class PendingMemoryPromotionsResult:
+    """Envelope returned by meta/agent_memory/pending_promotions."""
+    realm: str
+    promotions: list[PendingMemoryPromotion]
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PendingMemoryPromotionsResult:
+        context = "pending_memory_promotions_result"
+        if not isinstance(data, dict):
+            raise ValueError(f"{context} must be an object")
+        promotions = data.get("promotions")
+        if not isinstance(promotions, list):
+            raise ValueError(f"{context}.promotions must be an array")
+        return cls(
+            realm=_require_non_empty_string(data, "realm", context),
+            promotions=[
+                PendingMemoryPromotion.from_dict(promotion) for promotion in promotions
+            ],
         )
 
 
@@ -2658,8 +3305,41 @@ class ErrorEvent:
 
 
 @dataclass(frozen=True)
+class WorkGraphTargetsNotRead:
+    """Stands beside the item a WorkGraph write returns when the write
+    committed and the item's targets could not be read after it.
+
+    The item then names no ``finish_by``, and that does not say the item has
+    none: read the item with ``workgraph_get``, and do not repeat the write.
+    ``cause`` is one word (``read_failed_after_write``); the presence of this
+    value is the fact, and a ``cause`` you do not know is read past.
+    """
+    cause: str
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> WorkGraphTargetsNotRead:
+        return cls(cause=str(data.get("cause", "")))
+
+
+def _targets_not_read(raw: Any) -> WorkGraphTargetsNotRead | None:
+    """The ``targets_not_read`` member of a write's answer, when it is there."""
+    if not isinstance(raw, dict):
+        return None
+    member = raw.get("targets_not_read")
+    if not isinstance(member, dict):
+        return None
+    return WorkGraphTargetsNotRead.from_dict(member)
+
+
+@dataclass(frozen=True)
 class WorkGraphItem:
-    """A WorkGraph work item (verbatim serde of upstream `WorkItem`)."""
+    """A WorkGraph work item (verbatim serde of upstream `WorkItem`).
+
+    ``targets_not_read`` is not a member of the item: it is set only on the
+    item a write returns (claim, release, close, block, add evidence, policy
+    escalation), when that write committed and the item's targets could not be
+    read after it. See :class:`WorkGraphTargetsNotRead`.
+    """
     id: str
     realm_id: str
     namespace: str
@@ -2681,6 +3361,19 @@ class WorkGraphItem:
     terminal_at: str | None
     external_refs: list[Any]
     evidence_refs: list[Any]
+    finish_by: str | None = None
+    targets_not_read: WorkGraphTargetsNotRead | None = None
+
+    @classmethod
+    def written(cls, raw: Any) -> WorkGraphItem:
+        """The item of a write's answer ``{"item": ..., "targets_not_read"?}``,
+        with ``targets_not_read`` carried onto it when the answer has it."""
+        item_data = raw.get("item", raw) if isinstance(raw, dict) else raw
+        item = cls.from_dict(item_data)
+        not_read = _targets_not_read(raw)
+        if not_read is None:
+            return item
+        return replace(item, targets_not_read=not_read)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> WorkGraphItem:
@@ -2699,6 +3392,7 @@ class WorkGraphItem:
             machine_state=dict(data.get("machine_state") or {}),
             revision=_coerce_int(data.get("revision")),
             due_at=data.get("due_at"),
+            finish_by=data.get("finish_by"),
             not_before=data.get("not_before"),
             snoozed_until=data.get("snoozed_until"),
             created_at=str(data.get("created_at", "")),
@@ -2806,15 +3500,23 @@ class WorkGraphItemsResult:
 
 @dataclass(frozen=True)
 class WorkGraphGoalResult:
-    """Result of a goal mutation: the goal work item + its attention binding."""
+    """Result of a goal mutation: the goal work item + its attention binding.
+
+    ``targets_not_read`` is set when the goal's write committed and its item's
+    targets could not be read after it (a confirmation, a close request): the
+    item and the binding are whole, the item names no ``finish_by``, and the
+    goal is read again for it. See :class:`WorkGraphTargetsNotRead`.
+    """
     item: WorkGraphItem
     attention: WorkGraphAttentionBinding
+    targets_not_read: WorkGraphTargetsNotRead | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> WorkGraphGoalResult:
         return cls(
             item=WorkGraphItem.from_dict(data.get("item") or {}),
             attention=WorkGraphAttentionBinding.from_dict(data.get("attention") or {}),
+            targets_not_read=_targets_not_read(data),
         )
 
 
@@ -4218,6 +4920,56 @@ def supports_hosted_mobs(capabilities: CapabilitiesResult | list[str] | tuple[st
     return HOSTED_MOBS in features
 
 
+WORK_ORDERS_V1 = "work_orders.v1"
+
+
+def supports_work_orders(capabilities: CapabilitiesResult | list[str] | tuple[str, ...]) -> bool:
+    """Whether this gateway serves work orders for the mob to this caller
+    (``meta/workgraph/orders/*``): its ``feature_capabilities`` name
+    ``"work_orders.v1"``.
+
+    Takes a :class:`CapabilitiesResult` or its ``feature_capabilities``.
+    The gateway lists the name where the mob has a WorkGraph, the launch
+    bound the host's part of work orders, and the caller may read its
+    orders. Check it before using the order calls of a handle: they send
+    their request either way, and a gateway without work orders answers
+    method not found.
+    """
+    features = (
+        capabilities.feature_capabilities
+        if isinstance(capabilities, CapabilitiesResult)
+        else capabilities
+    )
+    return WORK_ORDERS_V1 in features
+
+
+WORK_ORDERS_LAUNCH_DECLARATION_V1 = "work_orders.launch_declaration.v1"
+
+
+def supports_work_order_launch_declaration(
+    capabilities: CapabilitiesResult | list[str] | tuple[str, ...],
+) -> bool:
+    """Whether the launch carries the exchange declaration that is applied:
+    the gateway's ``feature_capabilities`` name
+    ``"work_orders.launch_declaration.v1"``.
+
+    Takes a :class:`CapabilitiesResult` or its ``feature_capabilities``.
+    The name says where the applied declaration came from: the launch's
+    options, and it stands. It is listed no more once another declaration
+    is applied at run time. It pins no member: every load of a mob begins
+    with no declared member pinned, and a member takes a new offer only
+    after a ``workgraph_exchanges_apply`` in that load (the same revision
+    again is such an apply). Listed to a caller that may read the
+    exchange.
+    """
+    features = (
+        capabilities.feature_capabilities
+        if isinstance(capabilities, CapabilitiesResult)
+        else capabilities
+    )
+    return WORK_ORDERS_LAUNCH_DECLARATION_V1 in features
+
+
 # The states a hosted mob is listed with. The lifecycle of a loaded mob:
 # ``creating``, ``running``, ``completed``, ``destroyed``. ``stopped``: the
 # mob's own stop, which holds whether the host has the mob loaded or not.
@@ -4345,6 +5097,348 @@ def _hosting_report(value: Any, owner: str) -> dict[str, Any] | None:
     return dict(value)
 
 
+# A gateway whose hosting calls include ``meta/mobs/standing`` names this
+# beside ``hosted_mobs``. A gateway that serves the hosting calls without it
+# does not know the method.
+MOB_STANDING = "mob_standing"
+
+
+def supports_mob_standing(capabilities: CapabilitiesResult | list[str] | tuple[str, ...]) -> bool:
+    """Whether this gateway answers a mob's standing
+    (``meta/mobs/standing``): its ``feature_capabilities`` name
+    ``"mob_standing"``.
+
+    Takes a :class:`CapabilitiesResult` or its ``feature_capabilities``.
+    ``MetaRuntime.mobs.standing`` checks it before each call.
+    """
+    features = (
+        capabilities.feature_capabilities
+        if isinstance(capabilities, CapabilitiesResult)
+        else capabilities
+    )
+    return MOB_STANDING in features
+
+
+# Where a mob stands. The first six are a loaded mob's, from what its actor
+# observed: ``busy`` (work is in flight or owed), ``idle`` (nothing is in
+# flight and every piece of evidence was read), ``finished``, ``closed``,
+# ``stopped``, ``unknown`` (nothing was counted in flight, and the read
+# cannot say that the mob is idle: ``causes`` says why). The others say why
+# the mob has no actor to ask: ``unloading``, ``held``, ``quarantined``,
+# ``dormant``, ``loading``, ``changed``, ``set_incomplete``, ``absent``; a
+# mob that is not loaded reads ``stopped`` when the host's record keeps its
+# stop. Only ``idle`` means idle. An open list: a word newer than this SDK
+# is kept as its text and never means idle.
+MOB_STANDINGS: frozenset[str] = frozenset(
+    {
+        "busy",
+        "idle",
+        "finished",
+        "closed",
+        "stopped",
+        "unknown",
+        "unloading",
+        "held",
+        "quarantined",
+        "dormant",
+        "loading",
+        "changed",
+        "set_incomplete",
+        "absent",
+    }
+)
+
+# How a mob finished (``completed``, ``destroyed``) or why its admission is
+# closed (the others). An open list.
+MOB_STANDING_REASONS: frozenset[str] = frozenset(
+    {
+        "completed",
+        "destroyed",
+        "idle_close",
+        "last_owner_released",
+        "stand_down",
+        "shutdown",
+        "durability_fail_stop",
+        "actor_lost",
+        "dispatch_failed",
+    }
+)
+
+# What an ``unknown`` standing could not read, could not validate or found
+# lost, one word per piece of evidence. ``observation_timed_out`` and
+# ``observation_failed`` say that the mob's actor did not answer in time or
+# could not be asked. ``members_not_visible`` is the one cause of the answer
+# a Console gives, for a loaded mob, a caller who is no administrator of its
+# access configuration; that answer has no counts. An open list.
+MOB_UNKNOWN_CAUSES: frozenset[str] = frozenset(
+    {
+        "no_runtime_adapter",
+        "members_placed",
+        "sessions_not_readable",
+        "member_inbox_unread",
+        "peer_delivery_unconfirmed",
+        "unstable",
+        "member_work_unvalidated",
+        "detached_work_lost",
+        "aborted_task_left_work",
+        "session_exit_unread",
+        "live_channel_unread",
+        "remote_turn_intents_unread",
+        "previous_attachment_cleanup",
+        "inputs_owed_to_no_registration",
+        "scan_not_run",
+        "owned_mob_members_unread",
+        "member_operation_missing",
+        "observation_timed_out",
+        "observation_failed",
+        "members_not_visible",
+    }
+)
+
+
+def _standing_count(counts: dict[str, Any], name: str) -> int:
+    value = counts.get(name)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ContractMismatchError(
+            f"MobStandingCounts.{name} must be a whole number, got {value!r}"
+        )
+    return value
+
+
+@dataclass(frozen=True)
+class MobStandingCounts:
+    """The four counts a mob's actor read with its standing, as diagnostics:
+    roster changes in flight, member turns and flow runs in flight or
+    accepted, commands parked before their admission, and foreground owners.
+    All four at zero is not by itself idle: :attr:`MobStanding.standing`
+    says."""
+
+    roster_transitions: int
+    runs: int
+    parked_admission: int
+    foreground_owners: int
+
+    @classmethod
+    def from_dict(cls, data: Any) -> MobStandingCounts:
+        counts = _hosting_answer(data, "MobStandingCounts")
+        return cls(
+            roster_transitions=_standing_count(counts, "roster_transitions"),
+            runs=_standing_count(counts, "runs"),
+            parked_admission=_standing_count(counts, "parked_admission"),
+            foreground_owners=_standing_count(counts, "foreground_owners"),
+        )
+
+
+@dataclass(frozen=True)
+class MobStandingComposed:
+    """The mark of a standing the host composed over the mobs the mob's
+    members own, with what the mob said by itself: ``own_standing`` and
+    ``own_causes``. It stands beside a composed ``idle`` or ``busy`` and
+    beside no other answer. ``own_causes`` are the causes of the mob's own
+    answer, not of the answer that carries the mark: a composed answer has
+    no causes. Both keep a word this SDK does not know as its text."""
+
+    own_standing: str
+    own_causes: tuple[str, ...] = ()
+
+    @classmethod
+    def from_dict(cls, data: Any) -> MobStandingComposed:
+        mark = _hosting_answer(data, "MobStandingComposed")
+        own_standing = mark.get("own_standing")
+        if not isinstance(own_standing, str):
+            raise ContractMismatchError(
+                "MobStandingComposed.own_standing must be a string, got "
+                f"{type(own_standing).__name__}: {own_standing!r}"
+            )
+        own_causes = mark.get("own_causes")
+        if own_causes is None:
+            own_causes = []
+        if not isinstance(own_causes, list) or not all(
+            isinstance(cause, str) for cause in own_causes
+        ):
+            raise ContractMismatchError(
+                f"MobStandingComposed.own_causes must be a list of strings, got {own_causes!r}"
+            )
+        return cls(own_standing=own_standing, own_causes=tuple(own_causes))
+
+
+@dataclass(frozen=True)
+class MobMembersStanding:
+    """The standing of the members of a mob that its caller's rules show it
+    by the roster's own record (:attr:`MobStanding.members_standing`): read
+    from those members' own sessions, one after another and once each, and
+    from nothing else.
+
+    ``standing`` is ``busy`` when one of them has work of its own (an entry
+    waiting in its inbox, an input it accepted, a run in flight or another
+    open operation: one fact, which the answer does not divide), ``idle``
+    when each of them was read quiet in turn, and ``unknown`` when one could
+    not be read, with ``causes`` saying why (:data:`MOB_UNKNOWN_CAUSES`);
+    ``unknown`` with no cause when none of them was read. ``idle`` does not
+    say that all were quiet at one instant. ``members_read`` is how many of
+    the members shown were read. Read :attr:`is_idle` to decide: it is true
+    for the word ``idle`` and for no other.
+
+    Nothing of any other member, of a mob those members own or of the mob's
+    own work is part of it, and it is the same whether the mob is loaded or
+    not, within the limits the RPC reference names (after a restart of the
+    host a mob beside the launch mob is read for such a caller only once it
+    has been loaded). The members are judged on the
+    roster's record alone (identity, role, the row's labels and who seated
+    the member): a member of which the record does not say who seated it is
+    decided closed, so a caller under a deny keyed on a role, a label or an
+    agent is not given its standing, and the Console's member list, which
+    also reads what the Console holds in memory, can show a member this
+    does not count or the reverse. A member's inbox entry counts as its work
+    whoever sent it, so a viewer of a member learns that it has work
+    slightly before the member's status would show the run. One answer can
+    take two five second bounds in turn."""
+
+    standing: str
+    causes: tuple[str, ...] = ()
+    members_read: int = 0
+
+    @property
+    def is_idle(self) -> bool:
+        """Whether every member shown was read quiet in turn: the word
+        ``idle``, and no other."""
+        return self.standing == "idle"
+
+    @classmethod
+    def from_dict(cls, data: Any) -> MobMembersStanding:
+        answer = _hosting_answer(data, "MobMembersStanding")
+        standing = answer.get("standing")
+        if not isinstance(standing, str):
+            raise ContractMismatchError(
+                "MobMembersStanding.standing must be a string, got "
+                f"{type(standing).__name__}: {standing!r}"
+            )
+        causes = answer.get("causes")
+        if causes is None:
+            causes = []
+        if not isinstance(causes, list) or not all(isinstance(cause, str) for cause in causes):
+            raise ContractMismatchError(
+                f"MobMembersStanding.causes must be a list of strings, got {causes!r}"
+            )
+        members_read = answer.get("members_read")
+        if isinstance(members_read, bool) or not isinstance(members_read, int) or members_read < 0:
+            raise ContractMismatchError(
+                f"MobMembersStanding.members_read must be a whole number, got {members_read!r}"
+            )
+        return cls(standing=standing, causes=tuple(causes), members_read=members_read)
+
+
+@dataclass(frozen=True)
+class MobStanding:
+    """Where one mob of a host stands, as ``meta/mobs/standing`` answers it:
+    Meerkat's own answer for the mob, handed on by the gateway unchanged.
+    The stdio gateway this SDK starts answers its host so, and a Console an
+    administrator of its access configuration. Every other caller of a
+    Console reads, for a loaded mob, ``unknown`` with the one cause
+    ``members_not_visible`` and no counts, whatever the mob holds and
+    whatever its members are doing or own; beside the mob's word such a
+    caller reads :attr:`members_standing`, the standing of the members its
+    rules show it by the roster's own record, when it is shown any, for a
+    mob that is loaded and for one that is not.
+
+    ``standing`` is one of :data:`MOB_STANDINGS`; a gateway newer than this
+    SDK may send another word, which is kept as its text with
+    :attr:`known_standing` false. Read :attr:`is_idle` to decide that a mob
+    is idle: it is true for the word ``idle`` and for no other, so a word
+    this SDK does not know never reads as idle. ``reason`` says how a
+    ``finished`` mob finished or why a ``closed`` mob's admission is closed
+    (:data:`MOB_STANDING_REASONS`). ``causes`` is not empty exactly when the
+    standing is ``unknown``: each names one piece of evidence the read did
+    not have (:data:`MOB_UNKNOWN_CAUSES`). ``counts`` is present when the
+    mob's actor answered, and ``None`` for a mob that has none to ask.
+
+    ``idle`` covers the mob's own admission and the mobs its members own,
+    and nothing outside them: a schedule that is due and a delivery another
+    owner holds for a member are not part of the answer. A mob whose member
+    owns a mob with members says ``unknown`` with
+    ``owned_mob_members_unread`` by itself: its own read does not read the
+    members of a mob its members own. A mob that a member created stays
+    below this mob after that member was retired, for as long as it exists.
+    The host serves those mobs too and
+    reads them together: when it could read them all it answers ``idle``
+    when all are quiet, or ``busy`` when one of them is working, and the
+    answer then carries :attr:`composed`, with what the mob's own
+    observation said (``unknown`` with that cause, or ``idle`` where its
+    own read named none: a mob that was loaded again, or one whose member
+    that created the mob below was retired). ``counts`` stay the asked
+    mob's own, also in a
+    composed answer. When the host could not read them all, the answer is
+    ``unknown`` with ``owned_mob_members_unread``, without
+    :attr:`composed`. Read the causes of an answer
+    from :attr:`causes` alone: ``composed.own_causes`` are not causes of
+    the answer.
+
+    It is what the gateway said when it was asked: the mob may be busy
+    again at the next call.
+    """
+
+    mob_id: str
+    standing: str
+    reason: str | None = None
+    causes: tuple[str, ...] = ()
+    counts: MobStandingCounts | None = None
+    composed: MobStandingComposed | None = None
+    members_standing: MobMembersStanding | None = None
+
+    @property
+    def is_idle(self) -> bool:
+        """Whether the mob stood idle: the word ``idle``, and no other."""
+        return self.standing == "idle"
+
+    @property
+    def known_standing(self) -> bool:
+        """Whether ``standing`` is one of :data:`MOB_STANDINGS`."""
+        return self.standing in MOB_STANDINGS
+
+    @classmethod
+    def from_dict(cls, data: Any) -> MobStanding:
+        answer = _hosting_answer(data, "MobStanding")
+        mob_id = answer.get("mob_id")
+        if not isinstance(mob_id, str):
+            raise ContractMismatchError(
+                f"MobStanding.mob_id must be a string, got {type(mob_id).__name__}: {mob_id!r}"
+            )
+        standing = answer.get("standing")
+        if not isinstance(standing, str):
+            raise ContractMismatchError(
+                "MobStanding.standing must be a string, got "
+                f"{type(standing).__name__}: {standing!r}"
+            )
+        reason = answer.get("reason")
+        if reason is not None and not isinstance(reason, str):
+            raise ContractMismatchError(
+                f"MobStanding.reason must be a string, got {type(reason).__name__}: {reason!r}"
+            )
+        causes = answer.get("causes")
+        if causes is None:
+            causes = []
+        if not isinstance(causes, list) or not all(isinstance(cause, str) for cause in causes):
+            raise ContractMismatchError(
+                f"MobStanding.causes must be a list of strings, got {causes!r}"
+            )
+        counts = answer.get("counts")
+        composed = answer.get("composed")
+        members_standing = answer.get("members_standing")
+        return cls(
+            mob_id=mob_id,
+            standing=standing,
+            reason=reason,
+            causes=tuple(causes),
+            counts=None if counts is None else MobStandingCounts.from_dict(counts),
+            composed=None if composed is None else MobStandingComposed.from_dict(composed),
+            members_standing=(
+                None
+                if members_standing is None
+                else MobMembersStanding.from_dict(members_standing)
+            ),
+        )
+
+
 @dataclass(frozen=True)
 class MobLifecycleResult:
     """What ``meta/mobs/lifecycle`` answers: the mob's entry after the stop
@@ -4443,4 +5537,248 @@ class MobDestroyResult:
             destroy_report=_hosting_report(
                 answer.get("destroy_report"), "MobDestroyResult.destroy_report"
             ),
+        )
+
+
+# -- A mob's member hosts (``meta/mob_hosts/*``) -----------------------------
+
+# The bind phases this SDK knows: a host whose bind is open or failed
+# (``requested``: nothing is committed for it) and a bound host. The mob may
+# gain phases; a word this SDK does not know is kept as it came.
+MOB_HOST_BIND_PHASE_REQUESTED = "requested"
+MOB_HOST_BIND_PHASE_BOUND = "bound"
+
+
+def _host_answer(data: Any, owner: str) -> dict[str, Any]:
+    """An answer of a member host call, or a part of one, as an object.
+
+    The request left and the gateway acted on it, so an answer that cannot
+    be read is a ``ContractMismatchError``, never a ``TypeError`` (that is
+    for the caller's arguments, refused before anything is sent).
+    """
+    if not isinstance(data, dict):
+        raise ContractMismatchError(f"{owner} must be an object, got {type(data).__name__}")
+    return data
+
+
+def _host_text(data: dict[str, Any], name: str, owner: str) -> str:
+    value = data.get(name)
+    if not isinstance(value, str) or value == "":
+        raise ContractMismatchError(f"{owner}.{name} must be a non-empty string")
+    return value
+
+
+def _host_string(data: dict[str, Any], name: str, owner: str) -> str:
+    """A member that is a string and may be empty: the wire states no more
+    of it (a host's engine version, for one)."""
+    value = data.get(name)
+    if not isinstance(value, str):
+        raise ContractMismatchError(f"{owner}.{name} must be a string")
+    return value
+
+
+def _host_optional_text(data: dict[str, Any], name: str, owner: str) -> str | None:
+    value = data.get(name)
+    if value is not None and not isinstance(value, str):
+        raise ContractMismatchError(f"{owner}.{name} must be a string")
+    return value
+
+
+def _host_count(data: dict[str, Any], name: str, owner: str) -> int:
+    value = data.get(name)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ContractMismatchError(f"{owner}.{name} must be a non-negative integer")
+    return value
+
+
+def _host_optional_count(data: dict[str, Any], name: str, owner: str) -> int | None:
+    if data.get(name) is None:
+        return None
+    return _host_count(data, name, owner)
+
+
+def _host_flag(data: dict[str, Any], name: str, owner: str) -> bool:
+    value = data.get(name)
+    if not isinstance(value, bool):
+        raise ContractMismatchError(f"{owner}.{name} must be a boolean")
+    return value
+
+
+@dataclass(frozen=True)
+class MobHostCapabilities:
+    """What a bound member host declared it can do, as the mob recorded it
+    at the bind.
+
+    ``resolvable_providers`` names the providers the host can build a
+    member for; the vocabulary is open, and a name this SDK does not know
+    is kept. ``live_endpoint`` is the host's live base URL, and ``None``
+    for a host that serves no live channel. ``tracked_input_cancel`` is
+    false for a host that did not state it.
+    """
+
+    protocol_min: int
+    protocol_max: int
+    engine_version: str
+    durable_sessions: bool
+    autonomous_members: bool
+    hard_cancel_member: bool
+    memory_store: bool
+    mcp: bool
+    approval_forwarding: bool
+    tracked_input_cancel: bool = False
+    resolvable_providers: tuple[str, ...] = ()
+    live_endpoint: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: Any, owner: str = "MobHostCapabilities") -> MobHostCapabilities:
+        answer = _host_answer(data, owner)
+        providers = answer.get("resolvable_providers", [])
+        if not isinstance(providers, list) or not all(
+            isinstance(provider, str) for provider in providers
+        ):
+            raise ContractMismatchError(
+                f"{owner}.resolvable_providers must be a list of strings"
+            )
+        return cls(
+            protocol_min=_host_count(answer, "protocol_min", owner),
+            protocol_max=_host_count(answer, "protocol_max", owner),
+            engine_version=_host_string(answer, "engine_version", owner),
+            durable_sessions=_host_flag(answer, "durable_sessions", owner),
+            autonomous_members=_host_flag(answer, "autonomous_members", owner),
+            hard_cancel_member=_host_flag(answer, "hard_cancel_member", owner),
+            memory_store=_host_flag(answer, "memory_store", owner),
+            mcp=_host_flag(answer, "mcp", owner),
+            approval_forwarding=_host_flag(answer, "approval_forwarding", owner),
+            tracked_input_cancel=(
+                False
+                if answer.get("tracked_input_cancel") is None
+                else _host_flag(answer, "tracked_input_cancel", owner)
+            ),
+            resolvable_providers=tuple(providers),
+            live_endpoint=_host_optional_text(answer, "live_endpoint", owner),
+        )
+
+
+@dataclass(frozen=True)
+class MobHostStatus:
+    """One member host a mob tracks, as ``meta/mob_hosts/list`` answers it.
+
+    ``host_id`` is the host's id: the value a bind answers, a revoke takes
+    and an agent's ``placement`` names. ``bind_phase`` is ``"bound"`` or
+    ``"requested"`` (a bind that is open, was refused or is unfinished: the
+    mob committed nothing for the host. A revoke clears the entry of a
+    refused bind; an unfinished bind, one whose outcome is not known, is
+    settled by binding again); a word this SDK does not know is kept as it
+    came.
+
+    ``endpoint``, ``authority_epoch`` and ``capabilities`` are the facts a
+    bind commits. They are ``None`` for a host that is not bound: nothing
+    is known of them, which is not an empty endpoint or a host without
+    capabilities.
+
+    ``control_reachability`` (``"reachable"``, ``"stale"``,
+    ``"unreachable"`` or ``"unknown"``), ``last_seen_ms`` and
+    ``freshness_reason`` are what this gateway observed of the host since
+    it started; ``None`` until it has observed the host once. They are an
+    observation, never a fact of the binding.
+
+    ``materialized_member_count`` counts the members the mob placed on the
+    host.
+    """
+
+    host_id: str
+    bind_phase: str
+    materialized_member_count: int
+    endpoint: str | None = None
+    authority_epoch: int | None = None
+    capabilities: MobHostCapabilities | None = None
+    control_reachability: str | None = None
+    last_seen_ms: int | None = None
+    freshness_reason: str | None = None
+
+    @property
+    def bound(self) -> bool:
+        """Whether the mob holds a committed binding of the host."""
+        return self.bind_phase == MOB_HOST_BIND_PHASE_BOUND
+
+    @classmethod
+    def from_dict(cls, data: Any, owner: str = "MobHostStatus") -> MobHostStatus:
+        answer = _host_answer(data, owner)
+        capabilities = answer.get("capabilities")
+        return cls(
+            host_id=_host_text(answer, "host_id", owner),
+            bind_phase=_host_text(answer, "bind_phase", owner),
+            materialized_member_count=_host_count(answer, "materialized_member_count", owner),
+            endpoint=_host_optional_text(answer, "endpoint", owner),
+            authority_epoch=_host_optional_count(answer, "authority_epoch", owner),
+            capabilities=(
+                None
+                if capabilities is None
+                else MobHostCapabilities.from_dict(capabilities, f"{owner}.capabilities")
+            ),
+            control_reachability=_host_optional_text(answer, "control_reachability", owner),
+            last_seen_ms=_host_optional_count(answer, "last_seen_ms", owner),
+            freshness_reason=_host_optional_text(answer, "freshness_reason", owner),
+        )
+
+
+def mob_hosts_from_dict(data: Any) -> list[MobHostStatus]:
+    """The hosts of a ``meta/mob_hosts/list`` answer, in the order it gave
+    them. An answer without its ``hosts`` is not read as a mob without
+    hosts."""
+    answer = _host_answer(data, "meta/mob_hosts/list")
+    hosts = answer.get("hosts")
+    if not isinstance(hosts, list):
+        raise ContractMismatchError("meta/mob_hosts/list.hosts must be a list")
+    return [
+        MobHostStatus.from_dict(host, f"meta/mob_hosts/list.hosts[{index}]")
+        for index, host in enumerate(hosts)
+    ]
+
+
+@dataclass(frozen=True)
+class MobBindHostResult:
+    """What ``meta/mob_hosts/bind`` answers for a committed bind: the host's
+    id (the ``placement`` of an agent to be placed on it), the capabilities
+    it declared and the authority epoch the mob recorded for the binding."""
+
+    host_id: str
+    capabilities: MobHostCapabilities
+    authority_epoch: int
+
+    @classmethod
+    def from_dict(cls, data: Any) -> MobBindHostResult:
+        owner = "MobBindHostResult"
+        answer = _host_answer(data, owner)
+        return cls(
+            host_id=_host_text(answer, "host_id", owner),
+            capabilities=MobHostCapabilities.from_dict(
+                answer.get("capabilities"), f"{owner}.capabilities"
+            ),
+            authority_epoch=_host_count(answer, "authority_epoch", owner),
+        )
+
+
+@dataclass(frozen=True)
+class MobRevokeHostResult:
+    """What ``meta/mob_hosts/revoke`` answers: the id of the revoked host
+    and the members that were placed on it, whose materializations the
+    revoke ended. Their placement stays recorded: the mob does not move
+    them to another host."""
+
+    host_id: str
+    released_members: tuple[str, ...]
+
+    @classmethod
+    def from_dict(cls, data: Any) -> MobRevokeHostResult:
+        owner = "MobRevokeHostResult"
+        answer = _host_answer(data, owner)
+        released = answer.get("released_members")
+        if not isinstance(released, list) or not all(
+            isinstance(member, str) for member in released
+        ):
+            raise ContractMismatchError(f"{owner}.released_members must be a list of strings")
+        return cls(
+            host_id=_host_text(answer, "host_id", owner),
+            released_members=tuple(released),
         )

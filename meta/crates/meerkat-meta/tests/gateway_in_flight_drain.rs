@@ -166,16 +166,70 @@ fn roster_spec() -> Value {
     })
 }
 
-/// Probe a free loopback port. The port is released before the gateway
-/// binds it, so another process could race onto it: the caveat
-/// `cross_mob_two_process.rs` accepts, since both contact directories must
-/// be written before either gateway boots.
-fn probe_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("probe port")
-        .local_addr()
-        .expect("probe addr")
-        .port()
+/// How many times the two-gateway row is run before a taken control port is
+/// its failure.
+const PORT_ATTEMPTS: usize = 3;
+
+/// Two free loopback ports. Both probes are held until both ports are read,
+/// so the two are never one port.
+///
+/// The ports are released before the gateways bind them (both contact
+/// directories must be written before either gateway boots, so `:0` cannot
+/// be used), and any process of the host can take one in between. A gateway
+/// whose port was taken refuses its init with [`control_port_taken`], and
+/// [`on_two_control_ports`] then runs the row again.
+fn probe_two_ports() -> (u16, u16) {
+    let first = std::net::TcpListener::bind("127.0.0.1:0").expect("probe port");
+    let second = std::net::TcpListener::bind("127.0.0.1:0").expect("probe port");
+    (
+        first.local_addr().expect("probe addr").port(),
+        second.local_addr().expect("probe addr").port(),
+    )
+}
+
+/// What `meta/init` answers when another socket holds the address of the
+/// gateway's control listener.
+fn control_port_taken(control_listen: &str) -> String {
+    format!(
+        "--control-listen {control_listen}: cross-mob control listener error: \
+         bind {control_listen}: Address already in use"
+    )
+}
+
+/// A gateway found its control port taken: the init answer that says so. It
+/// is the one outcome of the row that says nothing about the gateways.
+#[derive(Debug)]
+struct PortTaken(String);
+
+/// Runs `row` on the control addresses of two free loopback ports.
+///
+/// A row that returns [`PortTaken`] is run again from the start, on two new
+/// ports (and, in the row, on a new model, new state directories and new
+/// keys), at most [`PORT_ATTEMPTS`] times; nothing else is tried again. Each
+/// attempt that found a port taken prints one line, so a row that passed
+/// after one leaves a trace. Returns the init answers of those attempts.
+fn on_two_control_ports(row: impl Fn(&str, &str) -> Result<(), PortTaken>) -> Vec<String> {
+    let mut taken = Vec::new();
+    while taken.len() < PORT_ATTEMPTS {
+        let (port, peer_port) = probe_two_ports();
+        let control = format!("tcp://127.0.0.1:{port}");
+        let peer_control = format!("tcp://127.0.0.1:{peer_port}");
+        match row(&control, &peer_control) {
+            Ok(()) => return taken,
+            Err(PortTaken(answer)) => {
+                eprintln!(
+                    "[{}] attempt {} of {PORT_ATTEMPTS} on {control} and {peer_control}: a \
+                     gateway found its control port in use, the row is run again: {answer}",
+                    thread::current().name().unwrap_or("two-gateway row"),
+                    taken.len() + 1
+                );
+                taken.push(answer);
+            }
+        }
+    }
+    panic!(
+        "a gateway found its control port in use on each of {PORT_ATTEMPTS} attempts: {taken:#?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -433,6 +487,31 @@ impl Gateway {
     fn init(&mut self, params: Value) {
         self.send_request("init", "meta/init", params);
         let response = self.response("init", INIT_TIMEOUT);
+        self.initialized(response);
+    }
+
+    /// [`Self::init`] for a gateway started with `--control-listen
+    /// control_listen`, whose init binds that address: [`PortTaken`] when
+    /// the init is refused because another socket holds it. Every other
+    /// init error fails the row.
+    fn init_on_a_control_port(
+        &mut self,
+        control_listen: &str,
+        params: Value,
+    ) -> Result<(), PortTaken> {
+        self.send_request("init", "meta/init", params);
+        let response = self.response("init", INIT_TIMEOUT);
+        if let Some(answer) = response["error"]["message"].as_str()
+            && answer.contains(&control_port_taken(control_listen))
+        {
+            return Err(PortTaken(answer.to_string()));
+        }
+        self.initialized(response);
+        Ok(())
+    }
+
+    /// The init answer, which must not be an error.
+    fn initialized(&mut self, response: Value) {
         assert!(
             response.get("error").is_none(),
             "[{}] init failed: {response}\n{}",
@@ -947,11 +1026,52 @@ fn a_sigterm_drain_answers_a_drained_turns_host_callback() {
 #[cfg(unix)]
 #[test]
 fn a_cross_mob_inject_while_the_drain_waits_is_refused_at_the_peer() {
+    on_two_control_ports(inject_while_the_drain_waits);
+}
+
+/// The fixture's own answer to a taken port, on the real gateways: the
+/// first attempt's peer control port is held here before the peer gateway
+/// binds it, as another process of the host can hold it. That gateway's
+/// init must give the answer [`control_port_taken`] pins, and the whole row
+/// must then pass on two other ports.
+#[cfg(unix)]
+#[test]
+fn a_control_port_taken_before_its_gateway_binds_it_is_tried_again_on_other_ports() {
+    let held: Mutex<Vec<(String, Option<std::net::TcpListener>)>> = Mutex::new(Vec::new());
+    let taken = on_two_control_ports(|control, peer_control| {
+        {
+            let mut held = held.lock().expect("held ports");
+            if held.is_empty() {
+                let address = peer_control
+                    .strip_prefix("tcp://")
+                    .expect("a tcp control address");
+                // A bind refused here means another process already took
+                // the port, which holds it just as well.
+                let holder = std::net::TcpListener::bind(address).ok();
+                held.push((peer_control.to_string(), holder));
+            }
+        }
+        inject_while_the_drain_waits(control, peer_control)
+    });
+    let held = held.into_inner().expect("held ports");
+    let (held_address, _holder) = held.first().expect("the first attempt's port was held");
+    let first = taken
+        .first()
+        .expect("the attempt whose port was held must report its port taken");
+    assert!(
+        first.contains(&control_port_taken(held_address)),
+        "the first attempt's answer names the held address {held_address}: {first}"
+    );
+}
+
+/// The row on two control addresses: every assertion of the drain's
+/// cross-mob story, on a new model, new state directories and new gateway
+/// keys.
+#[cfg(unix)]
+fn inject_while_the_drain_waits(control: &str, peer_control: &str) -> Result<(), PortTaken> {
     let model = Model::start();
     let scratch = scratch(&model);
     let peer_state = tempfile::tempdir().expect("peer state dir");
-    let control = format!("tcp://127.0.0.1:{}", probe_port());
-    let peer_control = format!("tcp://127.0.0.1:{}", probe_port());
     let keys = GatewayPeerKeys::load_or_create(&scratch.state).expect("drained gateway keys");
     let peer_keys = GatewayPeerKeys::load_or_create(peer_state.path()).expect("peer gateway keys");
     let contacts = |mob: &str, control: &str, keys: &GatewayPeerKeys| {
@@ -969,29 +1089,35 @@ fn a_cross_mob_inject_while_the_drain_waits_is_refused_at_the_peer() {
         )
     };
 
-    let mut drained = Gateway::spawn("drained", &["--control-listen", &control]);
-    drained.init(json!({
-        "persistent_state": &scratch.state,
-        "mob_config": mob_config(),
-        "shutdown_in_flight_drain_ms": WINDOW_MS,
-        "runtime_options": {
-            "meerkat_config_path": &scratch.host_config,
-            "member_comms_address": "127.0.0.1:0",
-            "contacts_toml": contacts(PEER_MOB_ID, &peer_control, &peer_keys),
-            "control_grants_toml": grants("peer", &peer_keys, INJECTED_MEMBER),
-        }
-    }));
-    let mut peer = Gateway::spawn("peer", &["--control-listen", &peer_control]);
-    peer.init(json!({
-        "persistent_state": peer_state.path(),
-        "mob_config": peer_mob_config(),
-        "runtime_options": {
-            "demo_llm": true,
-            "member_comms_address": "127.0.0.1:0",
-            "contacts_toml": contacts(MOB_ID, &control, &keys),
-            "control_grants_toml": grants("drained", &keys, PEER_MEMBER),
-        }
-    }));
+    let mut drained = Gateway::spawn("drained", &["--control-listen", control]);
+    drained.init_on_a_control_port(
+        control,
+        json!({
+            "persistent_state": &scratch.state,
+            "mob_config": mob_config(),
+            "shutdown_in_flight_drain_ms": WINDOW_MS,
+            "runtime_options": {
+                "meerkat_config_path": &scratch.host_config,
+                "member_comms_address": "127.0.0.1:0",
+                "contacts_toml": contacts(PEER_MOB_ID, peer_control, &peer_keys),
+                "control_grants_toml": grants("peer", &peer_keys, INJECTED_MEMBER),
+            }
+        }),
+    )?;
+    let mut peer = Gateway::spawn("peer", &["--control-listen", peer_control]);
+    peer.init_on_a_control_port(
+        peer_control,
+        json!({
+            "persistent_state": peer_state.path(),
+            "mob_config": peer_mob_config(),
+            "runtime_options": {
+                "demo_llm": true,
+                "member_comms_address": "127.0.0.1:0",
+                "contacts_toml": contacts(MOB_ID, control, &keys),
+                "control_grants_toml": grants("drained", &keys, PEER_MEMBER),
+            }
+        }),
+    )?;
     drained.spawn_member("specialist", INJECTED_MEMBER);
     peer.spawn_member("worker", PEER_MEMBER);
     peer.call(
@@ -1052,6 +1178,7 @@ fn a_cross_mob_inject_while_the_drain_waits_is_refused_at_the_peer() {
         "the refused inject never reaches the model"
     );
     peer.shutdown_and_reap();
+    Ok(())
 }
 
 /// Without a window the init advertises the plain horizon, and the shutdown

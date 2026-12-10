@@ -146,23 +146,27 @@ async function graphEvidence(fixture, runId) {
   assert.deepEqual(calls.map(call => call.id.slice(`fixture-${runId}-`.length)).sort(), [...graphSteps].sort(), "exact requested operation set");
   assert.deepEqual([...results.keys()].sort(), [...graphSteps].sort(), "every requested operation has an actual result");
   const owner = await canonicalSenderOwner(fixture);
-  const item = step => results.get(step)?.item;
-  const review = item("create-review"), render = item("create-render"), publish = item("create-publish");
+  // What an agent's WorkGraph tools answer: a read (workgraph_get) the
+  // `item`, a write the `receipt` of the write (the item's id, revision and
+  // status after it), and a list one short row for each item, as `rows`.
+  const read = step => results.get(step)?.item;
+  const written = step => results.get(step)?.receipt;
+  const review = written("create-review"), render = written("create-render"), publish = written("create-publish");
   assert(review?.id && render?.id && publish?.id);
   assert.equal(new Set([review.id, render.id, publish.id]).size, 3);
-  const beforeIds = results.get("ready-before").items.map(value => value.id);
-  const afterIds = results.get("ready-after").items.map(value => value.id);
+  const beforeIds = results.get("ready-before").rows.map(value => value.id);
+  const afterIds = results.get("ready-after").rows.map(value => value.id);
   assert(beforeIds.includes(review.id) && beforeIds.includes(render.id));
   assert(!beforeIds.includes(publish.id), "dependent is blocked by both prerequisites");
   assert(afterIds.includes(publish.id), "dependent becomes ready after prerequisite closure");
   for (const part of ["review", "render", "publish"]) {
     const claim = calls.find(call => call.id === `fixture-${runId}-claim-${part}`);
     const close = calls.find(call => call.id === `fixture-${runId}-close-${part}`);
-    assert.equal(claim.args.expected_revision, item(`get-${part}`).revision);
+    assert.equal(claim.args.expected_revision, read(`get-${part}`).revision);
     assert.deepEqual(claim.args.owner.key, owner, "claim addresses the runtime's canonical roster owner");
-    assert.equal(close.args.expected_revision, item(`claim-${part}`).revision);
-    assert.equal(item(`claim-${part}`).status, "in_progress");
-    assert.equal(item(`close-${part}`).status, "completed");
+    assert.equal(close.args.expected_revision, written(`claim-${part}`).revision);
+    assert.equal(written(`claim-${part}`).status, "in_progress");
+    assert.equal(written(`close-${part}`).status, "completed");
   }
   const snapshot = await ownerRpc(fixture, "meta/workgraph/snapshot", { labels: [`fixture-${runId}`], include_terminal: true });
   assert.equal(snapshot.items.length, 3);
@@ -367,6 +371,16 @@ async function composedGraphAndPeer(host) {
     if (host === "stock") {
       await page.getByTestId("nav:workgraph").click();
       await page.getByTestId("workgraph-view-toggle:graph").click();
+      // Every item of this graph is finished and the panel opens on open
+      // work: it says there is none, counts what it hides, and draws the
+      // finished items when asked.
+      await page.getByTestId("workgraph-nothing-shown").waitFor();
+      assert.equal(await page.getByTestId("workgraph-graph-node").count(), 0, "finished items are hidden until asked for");
+      await eventually(
+        async () => ((await page.getByTestId("workgraph-scope").textContent()) ?? "").includes("3 finished items hidden"),
+        "the panel counts the finished items it hides",
+      );
+      await page.getByTestId("workgraph-show-finished").click();
       await eventually(async () => await page.getByTestId("workgraph-graph-node").count() === 3, "three real completed graph nodes");
       assert.equal(await page.locator('[data-testid="workgraph-graph-node"][data-status="completed"]').count(), 3);
       assert.equal(await page.locator('[data-testid="workgraph-graph-edge"][data-kind="blocks"]').count(), 2);
@@ -477,8 +491,13 @@ async function graphEventPolls() {
     const { calls, results } = requestTools(request, runId);
     assert.deepEqual(calls.map(call => call.id.slice(`fixture-${runId}-`.length)), steps);
     assert.deepEqual([...results.keys()], steps);
-    const item = results.get("create-event-item").item;
-    assert(item?.id && item.title, "a real runtime mutation creates the represented work item");
+    // To an agent the create answers the receipt of its write: the item's
+    // id, revision, status and time after it, and the new title under
+    // `changed`.
+    const receipt = results.get("create-event-item").receipt;
+    assert.equal(receipt?.changed?.kind, "created", "the create answers the receipt of a created item");
+    const item = { id: receipt.id, title: receipt.changed.title };
+    assert(item.id && item.title, "a real runtime mutation creates the represented work item");
     const first = results.get("events-first");
     const repeated = results.get("events-repeat");
     const empty = results.get("events-empty");
@@ -500,7 +519,14 @@ async function graphEventPolls() {
     }
     assert.equal(calls.at(-1).args.after_seq, lastSeq, "the empty query starts after the actual observed watermark");
     evidence.ownerItem = await ownerRpc(fixture, "meta/workgraph/get", { id: item.id });
-    assert.deepEqual(evidence.ownerItem.item, item, "event polling does not mutate the item");
+    // Every write of an item moves its revision and its update time, so the
+    // owner's read equal to the create's receipt in both is an item no poll
+    // wrote.
+    const owned = evidence.ownerItem.item;
+    assert.deepEqual(
+      { id: owned.id, title: owned.title, status: owned.status, revision: owned.revision, updated_at: owned.updated_at },
+      { id: receipt.id, title: receipt.changed.title, status: receipt.status, revision: receipt.revision, updated_at: receipt.updated_at },
+      "event polling does not mutate the item");
     evidence.eventClocks = await page.evaluate(events => ({
       timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       values: events.map(event => ({

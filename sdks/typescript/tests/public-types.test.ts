@@ -101,6 +101,7 @@ import type {
   MobHostsResult,
   MobMemberHistoryParams,
   MobMemberHistoryResult,
+  MobMemberJobParams,
   MobMemberLiveChannelParams,
   MobMemberLiveControlParams,
   MobMemberLiveOpenOptions,
@@ -467,6 +468,7 @@ type PublicMultiHostContractSurface = [
   MobHostsResult,
   MobMemberHistoryParams,
   MobMemberHistoryResult,
+  MobMemberJobParams,
   MobMemberLiveChannelParams,
   MobMemberLiveControlParams,
   MobMemberLiveOpenParams,
@@ -587,6 +589,30 @@ void clientGrantResult;
 void clientGrantList;
 void mobGrantResult;
 void mobGrantList;
+
+// `mob/member_job` reads one job of a member. Its answer reads as the
+// `jobs/get` wrapper's own result type, and holds one optional member more:
+// why the job's cancel was requested, a vocabulary that keeps any word.
+const publicMemberJobParams: MobMemberJobParams = {
+  member_ref: "member-ref-1",
+  job_id: "job-1",
+};
+// @ts-expect-error the job id is required beside the member ref.
+const invalidMemberJobParams: MobMemberJobParams = { member_ref: "member-ref-1" };
+const clientMemberJobResult: ReturnType<MeerkatClient["jobsGet"]> =
+  publicClient.mobMemberJob("member-ref-1", "job-1");
+const mobMemberJobResult: ReturnType<MeerkatClient["jobsGet"]> =
+  publicMob.memberJob("member-ref-1", "job-1");
+void publicMemberJobParams;
+void invalidMemberJobParams;
+const memberJobCause: Awaited<ReturnType<Mob["memberJob"]>>["cancel_cause"] =
+  "origin_session_archived";
+const memberJobLaterCause: Awaited<ReturnType<Mob["memberJob"]>>["cancel_cause"] =
+  "a_later_cause";
+void clientMemberJobResult;
+void mobMemberJobResult;
+void memberJobCause;
+void memberJobLaterCause;
 
 const memberLiveOpenOptions: MobMemberLiveOpenOptions = {
   turningMode: "explicit_commit",

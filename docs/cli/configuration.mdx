@@ -128,6 +128,8 @@ mob_enabled = false
 schedule_enabled = true
 workgraph_enabled = false
 agent_schedules_may_create_sessions = false
+workgraph_attention_ledger_enabled = false
+# workgraph_attention_continuity_witness_dir = "/var/lib/meerkat-witness"  # no default
 default_timeout = "10m"
 max_concurrent = 10
 
@@ -154,12 +156,122 @@ write is refused (`schedule_session_creation_not_allowed`). On, every agent
 that holds the schedule tools may. The host reads it when it starts. See
 [scheduling](/guides/scheduling).
 
+`workgraph_attention_ledger_enabled` says whether this host opted in to the
+WorkGraph attention ledger: a durable record, kept beside a WorkGraph store's
+attention bindings, of the attention turns the host started for each binding.
+It is a boolean and nothing else is read as on or off. Off, the default, and
+with the key absent, the host opens and starts on its WorkGraph store as
+every earlier release does, the store file gains nothing, and no host starts
+a turn on account of an attention binding, as before. It is a key of its
+own: `workgraph_enabled` does not set it.
+The key is read once, when a host starts: by the Meta gateways
+(`meta_gateway` and `rpc_gateway`), for the durable store they open
+themselves in their state directory, and by `rkat-rpc`, `rkat-rest`,
+`rkat-mcp` and the CLI's mob host, for the WorkGraph store of the realm they
+serve. A host that is running obeys what it read at its start: a change to
+the key, by patch or by editing the document, takes effect at that host's
+next start. The command line is the same: one `rkat run` or `rkat resume`
+process reads the key once, and every WorkGraph service that process builds
+takes that one read. Turning the key off and on again is not a pause: a host
+that runs with the key off writes past the ledger, and one such write closes
+the store's attention turns until an operator declares a restore and
+reconciles the bindings. Turning it on for a
+store that already holds goals closes every one of them until an operator
+reconciles it (on a Core realm with `rkat workgraph attention-reconcile`,
+after `rkat workgraph attention-declare-restore` where the witness does not
+carry the ledger): read
+[the WorkGraph reference](/reference/workgraph-reference#attention-ledger-opt-in)
+first, for that, for what an opted-in host does, for restoring a store from a
+copy and for turning the key off again. What an earlier release does with a
+document that holds the key is in the upgrade notes of the release that adds
+the key.
+
+`workgraph_attention_continuity_witness_dir` names the directory in which an
+opted-in host keeps the continuity witness of its attention ledger: a small
+file, owned by the host, that records how far the ledger had come. It is what
+notices that the state directory was put back from an older copy. The value
+is an absolute path and there is no default. Nobody creates the directory: it
+must exist when the host starts (a missing one may be a volume that is not
+mounted), and it must not be the host's state directory or lie inside it.
+Keep it out of whatever you back up and restore together with the state
+directory: a copy of both taken at one moment and put back together is not
+noticed. One witness directory serves one state directory. The key is read by
+the same hosts as the opt-in, when they start. A host that opted in and names
+no directory, or a directory that is refused (not absolute, not there, the
+state directory or inside it, or held by another process), does not start:
+it fails with the reason before any member is revived, and makes no ledger:
+see [the continuity witness](/reference/workgraph-reference#attention-ledger-opt-in).
+A start also fails when the store's commit call for the ledger failed and it
+is not known whether it was written; for that one answer no ledger "made" or
+"not made" is claimed, and the next start reads what the store holds.
+A host that names the directory and did not opt in does not touch it.
+
+These two keys are read from the configuration document itself. They are
+not part of the configuration the `config` commands and methods exchange, so
+the configuration surfaces treat them differently from every other key
+here:
+
+- **Read.** `config get` (CLI, `config/get`, `GET /config`, `meerkat_config`
+  with `action = "get"`) does not show them, whether or not the document
+  holds them, and neither do the config schema and the SDK configuration
+  types. To see what a realm's document states, read the document.
+- **Patch.** `config patch` writes them into the realm's document and a
+  `null` removes them, as for any other key. The answer shows the
+  configuration without them. A host that is running goes on as it started:
+  what a patch wrote is obeyed at the host's next start, and the answer does
+  not say so. `rkat config patch` prints one line that does, and a host
+  that takes the patch logs the same line where it writes. A configuration
+  store that holds no document (a host with no
+  realm document behind its configuration) refuses a patch that names either
+  key, and the preview of that patch, with the key's name: it has nowhere to
+  keep it.
+- **Full replace.** `config set` keeps what the realm's document states for
+  the two keys and cannot state them. A payload that names neither key is
+  the replace it always was. A payload that names either key, on or off, is
+  refused with the key's name and nothing is written: `config/set` and
+  `meerkat_config` with `action = "set"` answer invalid params, `PUT /config`
+  answers 400, and `rkat config set` fails. The refusal is read by its
+  message; it carries no typed data. Set, change and remove the keys by
+  patch, or edit the document.
+- **Realms.** A realm that states neither key takes them from its parent
+  chain, key by key, as it takes the other `[tools]` keys; a key a realm
+  states wins, an explicit `false` included.
+- **Hosts without documents.** A program that embeds Meerkat and builds its
+  runtime from a configuration held in memory reads no document. It states
+  the two keys itself, as a value (`WorkGraphAttentionHostKeys`), where it
+  builds its host: `SessionRuntime::new_with_config_store_and_workgraph_attention`
+  for an RPC session runtime, `surface::host_workgraph_service` for a
+  WorkGraph service of its own, and the runtime builder's
+  `workgraph_attention_host_keys` for a Meta library runtime. A host built
+  without that statement runs opted out whatever a document says.
+- **Mobpack deploys.** `rkat mob deploy`, on either surface, states nothing
+  about the ledger whatever the realm's document says: a deploy starts no
+  attention turns. Run the mob under `rkat run` or a stock host for that.
+- **Hosts without a WorkGraph.** A host that serves a governed realm as
+  governed JSONL has no WorkGraph: it refuses a configuration that enables
+  the WorkGraph tools, serves no WorkGraph method and starts no attention
+  turn, so the two keys mean nothing to it. The same holds for `rkat-mob-mcp`
+  and for the browser runtime.
+
 `default_timeout` and each per-tool timeout in `[tools.tool_timeouts]` accept
 humantime strings such as `"30s"`, `"2m"` or `"1h 2m"`. A per-tool timeout
 also accepts Serde's duration table, `shell = { secs = 120, nanos = 0 }`,
 which is the form Meerkat writes when it saves a config, a `config patch` that
 sets a string included. Releases before 0.9.10 read only that table form: on
 them, a per-tool timeout string written by hand fails the config load.
+
+A tool call's deadline is the narrowest of `default_timeout`, the tool's
+entry in `[tools.tool_timeouts]`, and a shorter deadline of the tool itself
+or of the caller the session runs for. It counts from one start for all the
+tool calls of one answer of the model: the moment the agent loop dispatches
+them. `max_concurrent` is how many of them run at once; a call beyond that
+waits for a dispatch slot, and the wait counts against its deadline. A call
+whose deadline passes while it waits is answered with the tool `timeout` and
+is not started. So is a call that gets its slot with less than one second of
+its deadline left, or less than a tenth of a deadline shorter than ten
+seconds: what it would start would be cut a moment later. For an agent that
+calls more slow tools in one answer than `max_concurrent` allows, raise
+`max_concurrent`, or give the tool a deadline that covers the wait.
 
 `tools.mcp_servers` is also accepted in runtime config, although the CLI's
 user/project MCP convention files are managed separately as described below.
@@ -679,7 +791,12 @@ session another runtime owner hosts, one whose hosting claim is unavailable
 and one whose runtime teardown is still running carry their `kind`
 (`session_served_elsewhere`, `session_hosting_unavailable`,
 `runtime_teardown_in_progress`), and a help session that cannot be resumed
-carries `kind` `help_session_not_resumable`.
+carries `kind` `help_session_not_resumable`. A model the account behind the
+route does not serve (a GitHub Copilot account that does not list the model,
+for one) is the caller's choice of model: `INVALID_PARAMS`, exit status 2,
+with `kind` `account_model_refused`, `retryable` `false` and the account's
+statement in `account_model_refusal` (see
+[Choosing a model](/guides/auth#an-account-that-does-not-serve-the-model)).
 
 The exit status of a failed turn stays 1 and is not the exit status of the
 document's code. One turn's code differs from JSON-RPC: a turn abandoned
@@ -735,10 +852,19 @@ the failure document, whose `details` is the typed refusal:
 ```
 
 Read `details.kind` and `reasoning_effort_refusal.reason`, never the message.
-`details.retryable` tells the one transient refusal from the permanent ones:
-it is `true` only for `supported_levels_unavailable` (the account's model
-list is not loaded yet), where the same command can succeed later with no
-change; the exit status is 2 for it too. A word that is not a level
+`details.retryable` is the server's decision for this refusal. Only
+`supported_levels_unavailable` can be retryable; a known
+`new_sign_in_required` cause makes it false. An absent cause means **cause
+unknown** and keeps the released reason-based answer; it says nothing about
+sign-in. Unknown cause strings also keep that answer. The built-in Copilot
+backend reports `new_sign_in_required` for a device sign-in, and, while the
+account's token exchange left it no token, `token_exchange_unavailable` (an
+outage) or `token_exchange_refused` (a 403 that names neither a rate limit
+nor an account action: the message says to try again and, if it is refused
+again, to sign in again or check the account's access); both stay
+retryable. An optional `not_before` is an absolute
+eligibility time, not a recovery promise; without it no time was reported. The
+exit status is 2 for these refusals too. A word that is not a level
 (`--reasoning-effort x_high`) is an argument error: exit status 2 with the
 argument parser's text on stderr and nothing on stdout.
 
@@ -755,6 +881,99 @@ a refusal inside the turn, check `rkat session list` before a fresh run.
 Do not infer the decision
 from the message or from `supported`: both unreadable and unstated levels
 give `null`, while an empty list means the model or route accepts no level.
+
+#### A Copilot account that needs a new sign-in
+
+When a GitHub Copilot device sign-in has to be renewed, `rkat run` tells you
+to sign in again in one of two ways. `rkat run` builds its session's client
+in its own process, before any level is judged, so which one you see depends
+on when the sign-in is found to need renewing.
+
+**At the build** (a new command resolves the sign-in here first, with or
+without `--resume` and with or without `--reasoning-effort`): the command
+fails with the provider-auth failure, not with a level refusal. The exit
+status is 1 and stderr shows, for example:
+
+```text
+Error: Session service error: provider authentication failed: provider=openai kind=user_reauth_required binding=global/copilot_openai
+```
+
+With `--output json` the failure document is:
+
+```json
+{
+  "error": {
+    "code": "INTERNAL_ERROR",
+    "category": "internal",
+    "message": "Session service error: provider authentication failed: provider=openai kind=user_reauth_required binding=global/copilot_openai",
+    "details": {
+      "kind": "user_reauth_required",
+      "provider": "openai",
+      "realm_id": "global",
+      "binding_id": "copilot_openai",
+      "agent_build_failure_cause": "LlmIdentityUnresolvable",
+      "cause": "provider_auth"
+    }
+  }
+}
+```
+
+Read `details.cause` (`provider_auth`) and `details.kind`
+(`user_reauth_required`). No `reasoning_effort_refusal` is present.
+
+**After the build, inside the run**: a request's level is judged again
+before it is sent. Where it is judged while the account holds no model list
+and the device sign-in requires a new sign-in, the level refusal names the
+cause. The exit status is 2, as for every level refusal, the `Error:` line
+ends "Sign in again before making a new request.", and the document is:
+
+```json
+{
+  "error": {
+    "code": "INVALID_PARAMS",
+    "category": "validation",
+    "message": "reasoning effort 'high' cannot be checked for openai model 'gpt-5.4' on copilot/responses: the account's model list is not loaded. Sign in again before making a new request.",
+    "details": {
+      "kind": "reasoning_effort_refused",
+      "retryable": false,
+      "reasoning_effort_refusal": {
+        "requested": "high",
+        "provider": "openai",
+        "model": "gpt-5.4",
+        "route": { "backend": "copilot", "api": "responses" },
+        "reason": "supported_levels_unavailable",
+        "supported": null,
+        "facts": null,
+        "cause": "new_sign_in_required"
+      }
+    }
+  }
+}
+```
+
+A request of such a run that is sent fails on authentication instead, and
+the command exits 1. As a failed turn its document is `PROVIDER_ERROR`, with
+`details.error.reason.reason_type` `llm_auth_error` and
+`details.error.retryable` `false`; a turn that ends abandoned for it prints
+`INTERNAL_ERROR` with no details.
+
+**Every other state names no cause.** A level refused while the list is only
+not loaded yet, or on a route that uses an operator token
+(`github_copilot_token`) and not the device sign-in, comes without `cause`,
+and `details.retryable` keeps the released answer (`true` for
+`supported_levels_unavailable`).
+
+**What to do.** Sign in again with `rkat auth login copilot`, then run the
+command again. Do not repeat it before the sign-in: `details.retryable` is
+`false`, and Meerkat does not retry a refused level. The new command builds
+its client again and is judged from the account's state at that moment, so
+read its own answer: the earlier `cause` and `retryable` do not carry over.
+A run refused inside its turn may have left a session behind (check
+`rkat session list`, as above).
+
+A `cause` this page does not name is not a request to sign in. Only
+`new_sign_in_required` is; any other value is kept as sent and leaves
+`details.retryable` as the reason decides it.
 
 ## See also
 

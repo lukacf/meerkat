@@ -92,6 +92,8 @@ You have access to tools for executing shell commands. Use these carefully and r
 - Always quote file paths that may contain spaces
 - Use absolute paths when possible to avoid ambiguity
 - Check command exit codes in the response to verify success
+- Pass a multi-line script as `stdin` to an interpreter (`sh -s`, `python3 -`) instead of quoting it into `command`
+- Without `working_dir`, a relative path names the same file for the command and for the file tools
 
 ### Background Jobs
 - `background: true` requires a persistent realm job/blob runtime and commits a durable receipt before returning

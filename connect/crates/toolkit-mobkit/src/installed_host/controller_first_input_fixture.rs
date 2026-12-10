@@ -7,6 +7,41 @@ use meerkat_runtime::meerkat_machine::NativeGrantWorkConfiguration;
 use meerkat_toolkit::host_lifetime::policy::CompiledLocalPolicy;
 use toolkit_package::Id;
 
+/// The five comms tools the fixture records for its installed member.
+const RECORDED_COMMS_TOOLS: &[&str] = &[
+    "send_message",
+    "reply_to_peer",
+    "send_request",
+    "send_response",
+    "peers",
+];
+
+/// The identity an installed host records for the native comms tool `name`.
+pub(crate) fn recorded_comms_tool(name: &str) -> meerkat_core::ToolIdentity {
+    meerkat_core::ToolIdentity {
+        name: name.into(),
+        provenance: Some(meerkat_core::ToolProvenance {
+            kind: meerkat_core::ToolSourceKind::Comms,
+            source_id: "comms".into(),
+            artifact: None,
+        }),
+    }
+}
+
+tokio::task_local! {
+    /// The native tool identities a row records for the installed member in
+    /// place of the five of [`RECORDED_COMMS_TOOLS`]: the record of a host
+    /// whose runtime mounted other native tools than this one does. It is
+    /// read where the member's initial surface is provisioned, on the task
+    /// that opens the host.
+    pub(crate) static RECORDED_NATIVE_TOOLS_OF_THIS_HOST: Vec<meerkat_core::ToolIdentity>;
+    /// The record a row writes for the installed member leaves out the
+    /// deferred catalog's two control tools, where the fixture writes them:
+    /// the record of a host whose runtime did not compose them for the
+    /// member. Read where the member's initial surface is provisioned.
+    pub(crate) static RECORD_OMITS_THE_CATALOG_CONTROLS: bool;
+}
+
 pub(crate) struct Host {
     pub selection: HostBootstrapSelection,
     pub store: Arc<SqliteStore>,
@@ -925,25 +960,17 @@ fn provision_selected_source_with_workflow_members(
         assert!(native.routes[0].application_parent.is_none());
     }
     // The host explicitly selects the native comms package's five tool
-    // identities for its initial artifact surface. Visibility is not an
-    // operation grant, and the real registration hook checks built tools.
-    let mut surface: Vec<_> = [
-        "send_message",
-        "reply_to_peer",
-        "send_request",
-        "send_response",
-        "peers",
-    ]
-    .into_iter()
-    .map(|name| meerkat_core::ToolIdentity {
-        name: name.into(),
-        provenance: Some(meerkat_core::ToolProvenance {
-            kind: meerkat_core::ToolSourceKind::Comms,
-            source_id: "comms".into(),
-            artifact: None,
-        }),
-    })
-    .collect();
+    // identities for its initial artifact surface, or the ones the row that
+    // opens it names. Visibility is not an operation grant, and the real
+    // registration hook checks built tools.
+    let mut surface: Vec<meerkat_core::ToolIdentity> = RECORDED_NATIVE_TOOLS_OF_THIS_HOST
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| {
+            RECORDED_COMMS_TOOLS
+                .iter()
+                .map(|name| recorded_comms_tool(name))
+                .collect()
+        });
     if probe {
         surface.push(super::acquisition::ContextProbe::definition().identity());
     }
@@ -979,7 +1006,11 @@ fn provision_selected_source_with_workflow_members(
             Arc::new(meerkat_tools::CatalogControlVisibilityProvider::new()),
         );
         surface.extend(catalog.tools().iter().map(|tool| tool.identity()));
-    } else if !probe || human_policy || catalog_probe {
+    } else if (!probe || human_policy || catalog_probe)
+        && !RECORD_OMITS_THE_CATALOG_CONTROLS
+            .try_with(|omits| *omits)
+            .unwrap_or(false)
+    {
         // Plain, configured and exact catalog/human-policy fixtures compose native
         // catalog controls from their initially empty MCP router. Select the native
         // definitions in the artifact without granting operation authority.

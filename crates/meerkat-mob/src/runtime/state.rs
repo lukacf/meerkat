@@ -105,6 +105,7 @@ pub(crate) struct MobDslT2Snapshot {
     pub flow_authority_schema_version: u64,
     pub owner_bridge_session_id: Option<crate::machines::mob_machine::SessionId>,
     pub owner_bridge_destroy_on_archive: bool,
+    pub owner_archive_cleanup_cleared: bool,
     pub implicit_delegation_mob: bool,
     pub supervisor_authority_peer_id: Option<crate::machines::mob_machine::PeerId>,
     pub supervisor_authority_signing_key: Option<crate::machines::mob_machine::PeerSigningKey>,
@@ -427,6 +428,12 @@ pub(super) struct SubmitWorkPayload {
     /// input back to the caller, sent before the delivery answers when the
     /// member's runtime admitted the input. Shell dispatch carrier only.
     pub admission_tx: Option<super::handle::MemberInputAdmissionSender>,
+    /// Told, before the delivery answers, when the actor refuses this work
+    /// because an autonomous member's inbox lane carries no turn context
+    /// (`validate_member_turn_carriers`). Shell dispatch carrier only: a
+    /// scheduled wake's submitter reads the fact here, typed, and never
+    /// from the words of the refusal it is answered with.
+    pub turn_context_refusal_tx: Option<super::handle::TurnContextRefusalSender>,
     pub ack_mode: crate::mob_machine::SubmitWorkAckMode,
     pub content_attribution: crate::mob_machine::WorkContentAttribution,
     /// The original requester the host authenticated for this work
@@ -437,12 +444,64 @@ pub(super) struct SubmitWorkPayload {
     /// model (`WorkSpec::with_sender_label`). Shell dispatch carrier only:
     /// only host human input carries it.
     pub sender_label: Option<crate::ids::SenderLabel>,
+    /// The host operator's notice mark on this work
+    /// (`WorkSpec::with_operator_notice`). Shell dispatch carrier only:
+    /// only host human input to a member this host serves may carry one.
+    pub operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
     /// A caller-bound governed input realized for this work exactly as
     /// bound, in place of a turn built from `content`. Shell dispatch
     /// carrier only: the MobMachine admits the same identity facts as for
     /// any external work, and the member's native admission alone decides
     /// the input.
     pub governed_input: Option<Box<GovernedInputDelivery>>,
+    /// A WorkGraph attention continuation realized for this work in place
+    /// of a turn built from `content`. Shell dispatch carrier only: the
+    /// MobMachine admits the same identity facts as for any internal work,
+    /// and the member's native admission alone decides the input. It is
+    /// never stored and never sent to another host.
+    pub attention_continuation: Option<Box<AttentionContinuationDelivery>>,
+}
+
+/// A WorkGraph attention continuation and the channel that forwards the
+/// member session's canonical admission of it back to the one who handed it
+/// over.
+#[derive(Debug)]
+pub(super) struct AttentionContinuationDelivery {
+    pub(super) input: meerkat_runtime::ContinuationInput,
+    pub(super) admission_tx: super::handle::MemberInputAdmissionSender,
+}
+
+/// Why a WorkGraph attention continuation is refused for a member that is
+/// hosted elsewhere or has no session binding.
+pub(super) const ATTENTION_CONTINUATION_NEEDS_LOCAL_SESSION: &str =
+    "a WorkGraph attention continuation requires a local session-backed member";
+
+/// Whether `input` is the hand-over of a started attention turn: its
+/// overlay carries a start the attention ledger recorded, readable by this
+/// build, and its idempotency key is that start's attempt key.
+///
+/// It is what both doors of an attention continuation (the handle's and
+/// the provisioner's) require before they admit anything. The executor
+/// that runs the turn keys its check before dispatch on the carried start:
+/// a turn that carries one and is not on its first dispatch is not run
+/// again. An attention continuation without it would reach an executor as
+/// an ordinary input and could be sent again after a restart, so it is
+/// refused here ([`crate::MobError::AttentionContinuationUnbound`]). The
+/// key is compared too: the session takes one input per key once, and only
+/// the attempt's key makes a second hand-over of the same start the same
+/// input.
+#[cfg(feature = "runtime-adapter")]
+pub(super) fn attention_continuation_carries_its_start(
+    input: &meerkat_runtime::ContinuationInput,
+) -> bool {
+    let Ok(Some(turn)) =
+        meerkat::workgraph_attention_started_turn_from_overlay(input.turn_tool_overlay.as_ref())
+    else {
+        return false;
+    };
+    input.header.idempotency_key.as_ref().is_some_and(|key| {
+        key.0 == meerkat::workgraph_attention_attempt_continuation_key(turn.attempt())
+    })
 }
 
 /// A caller-bound governed input and the channel that forwards the member
@@ -802,6 +861,19 @@ pub(super) enum ScopeAdmissionSubject {
     ExternalWork(crate::ids::AgentIdentity),
 }
 
+/// Which release of a member a [`MobCommand::ReleaseMember`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum MemberReleaseKind {
+    /// The member is put to rest: its live materialization is released and
+    /// nothing is recorded about the owner its dispatched work reports to.
+    Resting,
+    /// The host releases the member from an operation owner that ended
+    /// ([`super::handle::MobHandle::release_member_from_operation_owner`]):
+    /// what a resting release does, and the release is recorded for the
+    /// member incarnation it is aimed at.
+    FromOperationOwner,
+}
+
 pub(super) enum MobCommand {
     Spawn {
         spec: Box<super::handle::SpawnMemberSpec>,
@@ -1046,15 +1118,40 @@ pub(super) enum MobCommand {
         agent_identity: AgentIdentity,
         session_id: SessionId,
     },
+    /// The host keeps the mob past the archive of its owner session
+    /// ([`super::handle::MobHandle::clear_owner_archive_cleanup`]).
+    ClearOwnerArchiveCleanup {
+        reply_tx: oneshot::Sender<Result<super::handle::OwnerArchiveCleanupClear, MobError>>,
+    },
     /// Release a live member's materialization, keeping it seated
     /// ([`super::handle::MobHandle::release_member`]). With a scope
     /// ([`super::handle::MobHandle::release_member_at_scope`]) only the
     /// scope's incarnation is released: MobMachine answers any other one
-    /// Stale, and nothing is released.
+    /// Stale, and nothing is released. `kind` says whether the release is
+    /// also the host's release of the member from an operation owner that
+    /// ended.
     ReleaseMember {
         agent_identity: AgentIdentity,
         scope: Option<Box<super::MemberDeliveryScope>>,
-        reply_tx: oneshot::Sender<Result<super::ReleaseOutcome, MobError>>,
+        kind: MemberReleaseKind,
+        reply_tx: oneshot::Sender<Result<super::handle::MemberReleaseDetail, MobError>>,
+    },
+    /// Internal: a member's release that closes nothing (the session
+    /// service keeps no durable sessions, so the member stays materialized)
+    /// answered. The actor records a release from an operation owner and
+    /// answers the caller.
+    MemberReleaseSettled {
+        settled: Box<super::actor::member_wake::MemberReleaseSettled>,
+        reply_tx: oneshot::Sender<Result<super::handle::MemberReleaseDetail, MobError>>,
+    },
+    /// Internal: a dispatch of the member was refused because the registry
+    /// its dispatched work reports to is retired. The actor marks the member
+    /// as one whose operation owner ended, when its binding still holds that
+    /// registry and it is not marked yet, and answers when it has: the
+    /// dispatch's caller is answered after that.
+    MarkMemberRefusedByEndedOwner {
+        agent_identity: AgentIdentity,
+        reply_tx: oneshot::Sender<()>,
     },
     /// Internal re-entry carrying the settled recovery, and the readiness
     /// step, of one member a Running start left out (a stopped registration
@@ -1243,7 +1340,7 @@ pub(super) enum MobCommand {
     },
     #[cfg(feature = "runtime-adapter")]
     KickoffOutcomeResolved {
-        agent_identity: AgentIdentity,
+        runtime_id: crate::ids::AgentRuntimeId,
         outcome: Result<
             meerkat_runtime::completion::CompletionOutcome,
             meerkat_runtime::completion::CompletionWaitError,
@@ -1457,6 +1554,13 @@ pub(super) enum MobCommand {
         peer: meerkat_core::comms::TrustedPeerDescriptor,
         reply_tx: oneshot::Sender<Result<(), MobError>>,
     },
+    /// Record, or clear with `None`, the wake contact of an external peer
+    /// of a member.
+    RecordExternalPeerWakeContact {
+        key: mob_dsl::ExternalPeerKey,
+        contact: Option<meerkat_core::comms::TrustedPeerDescriptor>,
+        reply_tx: oneshot::Sender<Result<(), MobError>>,
+    },
     ProjectMachineSignal {
         signal: mob_dsl::MobMachineSignal,
     },
@@ -1522,12 +1626,13 @@ pub(super) enum MobCommand {
         release_rx: oneshot::Receiver<()>,
         reply_tx: oneshot::Sender<Result<(), MobError>>,
     },
-    /// Test-only: whether `agent_identity`'s owed-boot wake retry timer is
-    /// armed now.
+    /// Test-only: `agent_identity`'s owed-boot wake retry state now: whether
+    /// its retry timer is armed and the backoff step it has reached, or
+    /// `None` when the owner holds no retry state for the member.
     #[cfg(test)]
     OwedMemberWakeRetryArmedForTest {
         agent_identity: AgentIdentity,
-        reply_tx: oneshot::Sender<Result<bool, MobError>>,
+        reply_tx: oneshot::Sender<Result<Option<(bool, u32)>, MobError>>,
     },
     /// Test-only: realize one kickoff notice of `agent_identity`, as the
     /// actor does for MobMachine's `EmitKickoffLifecycleNotice`. It stands
@@ -1690,6 +1795,15 @@ pub(super) enum MobCommand {
     /// refused.
     CloseDeclaredApply {
         reply_tx: oneshot::Sender<Result<(), crate::MobError>>,
+    },
+    /// Decide a declared roster's identities without applying it
+    /// (`MobHandle::preview_declared_roster`): each identity's verdict, on a
+    /// copy of the machine authority that is dropped with the step. Nothing
+    /// is committed, journaled or opened.
+    PreviewDeclaredEntries {
+        declarations: Vec<super::declared_apply::PreviewedDeclaration>,
+        reply_tx:
+            oneshot::Sender<Result<super::declared_apply::DeclarationPreview, crate::MobError>>,
     },
     /// An off-actor member-status observation returning to the actor, with
     /// every caller that joined it.
@@ -2465,7 +2579,12 @@ impl MobCommand {
             | Self::RetryOwedMemberWake { .. }
             | Self::RetryMemberBuildPreparation { .. }
             | Self::RepairOwedEdge { .. }
+            | Self::MemberReleaseSettled { .. }
             | Self::ReleaseHeldMember { .. } => ShutdownAnswerClass::ActorCompletion,
+            // A member's admission task waits for this command's reply: it
+            // is refused at once (its reply dropped), never retained behind
+            // the step that may be joining the task's own work.
+            Self::MarkMemberRefusedByEndedOwner { .. } => ShutdownAnswerClass::CallerRequest,
             Self::ReloadMemberRegistration { .. } => ShutdownAnswerClass::CallerRequest,
             #[cfg(feature = "openai-live")]
             Self::StartLiveBridgeOperation { .. } => ShutdownAnswerClass::CallerRequest,
@@ -2515,6 +2634,7 @@ impl MobCommand {
             #[cfg(test)]
             Self::StagePendingSpawnForRetireTest { .. } => ShutdownAnswerClass::CallerRequest,
             Self::ApplyExternalPeerReciprocalTrust { .. } => ShutdownAnswerClass::CallerRequest,
+            Self::RecordExternalPeerWakeContact { .. } => ShutdownAnswerClass::CallerRequest,
             #[cfg(test)]
             Self::FlowTrackerCounts { .. } => ShutdownAnswerClass::CallerRequest,
             #[cfg(test)]
@@ -2556,6 +2676,7 @@ impl MobCommand {
             Self::ProjectMemberStatus { .. } => ShutdownAnswerClass::CallerRequest,
             Self::ReleaseMemberRunStarts { .. } => ShutdownAnswerClass::CallerRequest,
             Self::ResolveMemberBuildPreparation { .. } => ShutdownAnswerClass::CallerRequest,
+            Self::ClearOwnerArchiveCleanup { .. } => ShutdownAnswerClass::CallerRequest,
             Self::PlanDormantSeats { .. } => ShutdownAnswerClass::CallerRequest,
             Self::PlanMemberRotation { .. } => ShutdownAnswerClass::CallerRequest,
             Self::StartMemberRotation { .. } => ShutdownAnswerClass::CallerRequest,
@@ -2569,6 +2690,7 @@ impl MobCommand {
             // close closes the fact, so the mob's next apply opens.
             Self::CloseDeclaredApply { .. } => ShutdownAnswerClass::ActorCompletion,
             Self::SealDeclaredRoster { .. } => ShutdownAnswerClass::CallerRequest,
+            Self::PreviewDeclaredEntries { .. } => ShutdownAnswerClass::CallerRequest,
             Self::GetIdentityIntent { .. } => ShutdownAnswerClass::CallerRequest,
             Self::GetIdentityConvergenceStatus { .. } => ShutdownAnswerClass::CallerRequest,
             Self::AdoptMemberIdentityDeclaration { .. } => ShutdownAnswerClass::CallerRequest,
@@ -2694,7 +2816,10 @@ impl MobCommand {
             Self::ResolveMemberBuildPreparation { .. } => "ResolveMemberBuildPreparation",
             Self::RepairOwedEdge { .. } => "RepairOwedEdge",
             Self::ReleaseHeldMember { .. } => "ReleaseHeldMember",
+            Self::MemberReleaseSettled { .. } => "MemberReleaseSettled",
+            Self::MarkMemberRefusedByEndedOwner { .. } => "MarkMemberRefusedByEndedOwner",
             Self::ReleaseMember { .. } => "ReleaseMember",
+            Self::ClearOwnerArchiveCleanup { .. } => "ClearOwnerArchiveCleanup",
             Self::StartupMemberRecovered { .. } => "StartupMemberRecovered",
             Self::ReloadMemberRegistration { .. } => "ReloadMemberRegistration",
             Self::ResumeLifecycleReadinessResolved { .. } => "ResumeLifecycleReadinessResolved",
@@ -2776,6 +2901,7 @@ impl MobCommand {
             #[cfg(test)]
             Self::StagePendingSpawnForRetireTest { .. } => "StagePendingSpawnForRetireTest",
             Self::ApplyExternalPeerReciprocalTrust { .. } => "ApplyExternalPeerReciprocalTrust",
+            Self::RecordExternalPeerWakeContact { .. } => "RecordExternalPeerWakeContact",
             Self::ProjectMachineSignal { .. } => "ProjectMachineSignal",
             Self::RecordMissingMemberBridgeSession { .. } => "RecordMissingMemberBridgeSession",
             Self::FlowFinished { .. } => "FlowFinished",
@@ -2832,6 +2958,7 @@ impl MobCommand {
             Self::OpenDeclaredApply { .. } => "OpenDeclaredApply",
             Self::CloseDeclaredApply { .. } => "CloseDeclaredApply",
             Self::SealDeclaredRoster { .. } => "SealDeclaredRoster",
+            Self::PreviewDeclaredEntries { .. } => "PreviewDeclaredEntries",
             Self::ProjectMemberStatusObserved { .. } => "ProjectMemberStatusObserved",
             Self::GetIdentityIntent { .. } => "GetIdentityIntent",
             Self::GetIdentityConvergenceStatus { .. } => "GetIdentityConvergenceStatus",

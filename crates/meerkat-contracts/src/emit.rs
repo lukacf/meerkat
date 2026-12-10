@@ -155,6 +155,11 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "MobSpawnResult": schema_for!(crate::wire::MobSpawnResult),
         "MobSpawnManyResult": schema_for!(crate::wire::MobSpawnManyResult),
         "MobRetireResult": schema_for!(crate::wire::MobRetireResult),
+        "MobRetireMemberResult": schema_for!(crate::wire::MobRetireMemberResult),
+        "MobReleaseMemberResult": schema_for!(crate::wire::MobReleaseMemberResult),
+        "MobReleaseOutcome": schema_for!(crate::wire::MobReleaseOutcome),
+        "MobKeepNotRecorded": schema_for!(crate::wire::MobKeepNotRecorded),
+        "MobKeepNotRecordedReason": schema_for!(crate::wire::MobKeepNotRecordedReason),
         "MobRespawnResult": schema_for!(crate::wire::MobRespawnResult),
         "MobMembersResult": schema_for!(crate::wire::MobMembersResult),
         "MobEventsResult": schema_for!(crate::wire::MobEventsResult),
@@ -203,9 +208,31 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "WireMemberCustodyRestore": schema_for!(crate::wire::WireMemberCustodyRestore),
         "WireMemberCustodyDeferralCause": schema_for!(crate::wire::WireMemberCustodyDeferralCause),
         "MobSnapshotResult": schema_for!(crate::wire::MobSnapshotResult),
+        "WireMemberInboxCompleteness": schema_for!(crate::wire::WireMemberInboxCompleteness),
+        "WireMemberInboxUnreadCause": schema_for!(crate::wire::WireMemberInboxUnreadCause),
+        "WireMemberInboxItemKind": schema_for!(crate::wire::WireMemberInboxItemKind),
+        "WireMemberInboxSender": schema_for!(crate::wire::WireMemberInboxSender),
+        "WireMemberInboxQueuedRow": schema_for!(crate::wire::WireMemberInboxQueuedRow),
+        "WireMemberInboxInputRow": schema_for!(crate::wire::WireMemberInboxInputRow),
+        "WireMemberInboxDeliveredOutcome": schema_for!(crate::wire::WireMemberInboxDeliveredOutcome),
+        "WireMemberInboxDeliveredRow": schema_for!(crate::wire::WireMemberInboxDeliveredRow),
+        "WireMemberInboxQueuedPart": schema_for!(crate::wire::WireMemberInboxQueuedPart),
+        "WireMemberInboxInputsPart": schema_for!(crate::wire::WireMemberInboxInputsPart),
+        "WireMemberInboxDeliveredPart": schema_for!(crate::wire::WireMemberInboxDeliveredPart),
+        "WireMemberInboxCountPart": schema_for!(crate::wire::WireMemberInboxCountPart),
+        "WireMemberInboxSenderCounts": schema_for!(crate::wire::WireMemberInboxSenderCounts),
+        "MobMemberInboxResult": schema_for!(crate::wire::MobMemberInboxResult),
         "MobDestroyResult": schema_for!(crate::wire::MobDestroyResult),
         "MobRestoreRetryResult": schema_for!(crate::wire::MobRestoreRetryResult),
         "WireMobRestoreRetryOutcome": schema_for!(crate::wire::WireMobRestoreRetryOutcome),
+        "MobStandingResult": schema_for!(crate::wire::MobStandingResult),
+        "WireMobStanding": schema_for!(crate::wire::WireMobStanding),
+        "WireMobStandingReason": schema_for!(crate::wire::WireMobStandingReason),
+        "WireMobUnknownCause": schema_for!(crate::wire::WireMobUnknownCause),
+        "MobMemberJobResult": schema_for!(crate::wire::MobMemberJobResult),
+        "WireJobCancelCause": schema_for!(crate::wire::WireJobCancelCause),
+        "WireMobStandingCounts": schema_for!(crate::wire::WireMobStandingCounts),
+        "WireMobStandingComposed": schema_for!(crate::wire::WireMobStandingComposed),
         "WireMobDestroyReport": schema_for!(crate::wire::WireMobDestroyReport),
         "WireMobDestroyMemberRefusal": schema_for!(crate::wire::WireMobDestroyMemberRefusal),
         "WireMemberReloadRefusal": schema_for!(crate::wire::WireMemberReloadRefusal),
@@ -363,8 +390,10 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "WireToolResult": schema_for!(crate::wire::WireToolResult),
         "ExecutionPlacement": schema_for!(meerkat_core::ExecutionPlacement),
         "ExecutionPlacementIdentity": schema_for!(meerkat_core::ExecutionPlacementIdentity),
-        "ScheduleListResult": schema_for!(crate::wire::ScheduleListResult),
-        "ScheduleOccurrencesResult": schema_for!(crate::wire::ScheduleOccurrencesResult),
+        // The released contract names; the types that answer them hold the
+        // released projections and the optional keys beside them.
+        "ScheduleListResult": schema_for!(crate::wire::ScheduleListAnswer),
+        "ScheduleOccurrencesResult": schema_for!(crate::wire::ScheduleOccurrencesAnswer),
         "AttentionBindingRequest": schema_for!(meerkat_workgraph::AttentionBindingRequest),
         "AttentionBindingResult": schema_for!(meerkat_workgraph::AttentionBindingResult),
         "AttentionDelegatedAuthority": schema_for!(meerkat_workgraph::AttentionDelegatedAuthority),
@@ -372,6 +401,19 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "AttentionContinueResult": schema_for!(meerkat_workgraph::AttentionContinueResult),
         "AttentionListRequest": schema_for!(meerkat_workgraph::AttentionListRequest),
         "AttentionListResult": schema_for!(meerkat_workgraph::AttentionListResult),
+        "AttentionContinuityVerdict": schema_for!(meerkat_workgraph::AttentionContinuityVerdict),
+        "AttentionContinuityView": schema_for!(meerkat_workgraph::AttentionContinuityView),
+        "AttentionLedgerEvidence": schema_for!(meerkat_workgraph::AttentionLedgerEvidence),
+        "AttentionWitnessView": schema_for!(meerkat_workgraph::AttentionWitnessView),
+        "AttentionMarkedByView": schema_for!(meerkat_workgraph::AttentionMarkedByView),
+        "AttentionReconciliationView": schema_for!(meerkat_workgraph::AttentionReconciliationView),
+        "AttentionStartPass": schema_for!(meerkat_workgraph::AttentionStartPass),
+        "AttentionStartPassDecision": schema_for!(meerkat_workgraph::AttentionStartPassDecision),
+        "AttentionStartPassNotRunReason": schema_for!(meerkat_workgraph::AttentionStartPassNotRunReason),
+        "AttentionTurnStarts": schema_for!(meerkat_workgraph::AttentionTurnStarts),
+        "AttentionWeighingRecordValue": schema_for!(meerkat_workgraph::AttentionWeighingRecordValue),
+        "AttentionWeighingVerdictValue": schema_for!(meerkat_workgraph::AttentionWeighingVerdictValue),
+        "AttentionWeighingView": schema_for!(meerkat_workgraph::AttentionWeighingView),
         "AttentionPauseRequest": schema_for!(meerkat_workgraph::AttentionPauseRequest),
         "AttentionResumeRequest": schema_for!(meerkat_workgraph::AttentionResumeRequest),
         "AttentionContextProjection": schema_for!(meerkat_workgraph::AttentionContextProjection),
@@ -390,7 +432,9 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "GoalRequestCloseResult": schema_for!(meerkat_workgraph::GoalRequestCloseResult),
         "GoalTerminalStatus": schema_for!(meerkat_workgraph::GoalTerminalStatus),
         "GoalStatusRequest": schema_for!(meerkat_workgraph::GoalStatusRequest),
-        "GoalStatusResult": schema_for!(meerkat_workgraph::GoalStatusResult),
+        // The goal status answer on the wire: the released members and the
+        // four optional attention members, under the released name.
+        "GoalStatusResult": schema_for!(meerkat_workgraph::GoalAttentionStatus),
         "PolicyEscalateRequest": schema_for!(meerkat_workgraph::PolicyEscalateRequest),
         "PublicGoalCompletionPolicy": schema_for!(meerkat_workgraph::PublicGoalCompletionPolicy),
         "PublicGoalCreateRequest": schema_for!(meerkat_workgraph::PublicGoalCreateRequest),
@@ -404,9 +448,60 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "WorkCompletionPolicy": schema_for!(meerkat_workgraph::WorkCompletionPolicy),
         "WorkItem": schema_for!(meerkat_workgraph::WorkItem),
         "WorkItemRef": schema_for!(meerkat_workgraph::WorkItemRef),
+        // The typed read of waits (`workgraph/waits`): its request, its
+        // answer, one row of it, and the five words a row holds (what a
+        // wait waits for and over what, how it stands, what ended it, and
+        // how a wake stands).
+        "WorkWaitCondition": schema_for!(meerkat_workgraph::WorkWaitCondition),
+        "WorkWaitEndedBy": schema_for!(meerkat_workgraph::WorkWaitEndedBy),
+        "WorkWaitOn": schema_for!(meerkat_workgraph::WorkWaitOn),
+        "WorkWaitState": schema_for!(meerkat_workgraph::WorkWaitState),
+        "WorkWaitStatusPage": schema_for!(meerkat_workgraph::WorkWaitStatusPage),
+        "WorkWaitStatusRequest": schema_for!(meerkat_workgraph::WorkWaitStatusRequest),
+        "WorkWaitStatusRow": schema_for!(meerkat_workgraph::WorkWaitStatusRow),
+        "WorkWaitWakeState": schema_for!(meerkat_workgraph::WorkWaitWakeState),
         "WorkGraphSnapshot": schema_for!(meerkat_workgraph::WorkGraphSnapshot),
         "WorkGraphItemsResponse": schema_for!(meerkat_workgraph::WorkGraphItemsResponse),
         "WorkGraphEventsResponse": schema_for!(meerkat_workgraph::WorkGraphEventsResponse),
+        // The event page answer with what the store recorded beside each
+        // event: the answer `workgraph/events` sends. Its definitions hold
+        // `WorkGraphEventRecord`, as the entry above holds `WorkGraphEvent`;
+        // a reader of the entry above reads past the record's two members.
+        "WorkGraphFeedPage": schema_for!(meerkat_workgraph::WorkGraphFeedPage),
+        // A work item's targets, carried beside the released item and
+        // request types: the released names above are unchanged, and the
+        // objects that hold a target are these.
+        "WorkItemTargets": schema_for!(meerkat_workgraph::WorkItemTargets),
+        "WorkItemTargetsUpdate": schema_for!(meerkat_workgraph::WorkItemTargetsUpdate),
+        "WorkFinishByUpdate": schema_for!(meerkat_workgraph::WorkFinishByUpdate),
+        "WorkItemView": schema_for!(meerkat_workgraph::WorkItemView),
+        "WorkGoalView": schema_for!(meerkat_workgraph::WorkGoalView),
+        "WorkGraphItemViewsResponse": schema_for!(meerkat_workgraph::WorkGraphItemViewsResponse),
+        "WorkGraphSnapshotView": schema_for!(meerkat_workgraph::WorkGraphSnapshotView),
+        "CreateWorkItemWithTargets": schema_for!(meerkat_workgraph::CreateWorkItemWithTargets),
+        "UpdateWorkItemWithTargets": schema_for!(meerkat_workgraph::UpdateWorkItemWithTargets),
+        "GoalCreateWithTargets": schema_for!(meerkat_workgraph::GoalCreateWithTargets),
+        "PublicGoalCreateWithTargets": schema_for!(meerkat_workgraph::PublicGoalCreateWithTargets),
+        // Work orders: what a party reads of an order
+        // (`workgraph/orders/get`), the page `workgraph/orders/list`
+        // answers, the refusal a caller may see with the error data that
+        // carries it, and the ledger entry's kind (the one order vocabulary
+        // the SDKs read tolerantly). The stored order record and its ledger
+        // entry have no schema here: neither has a wire form.
+        "WorkOrderRead": schema_for!(meerkat_workgraph::WorkOrderRead),
+        "WorkOrdersResult": schema_for!(crate::wire::WorkOrdersResult),
+        "WireWorkOrderRefusal": schema_for!(crate::wire::WireWorkOrderRefusal),
+        "WorkOrderErrorData": schema_for!(crate::wire::WorkOrderErrorData),
+        "WorkOrderEventKind": schema_for!(meerkat_workgraph::WorkOrderEventKind),
+        // The responsibility register: what a party reads of a
+        // responsibility (`workgraph/register/read`, the document the tool
+        // `workgraph_register_read` answers), and the refusal a caller may
+        // see with the error data that carries it. A register input, its
+        // receipt and the ledger entry have no schema here: the RPC makes
+        // no register input.
+        "WorkRegisterReadback": schema_for!(meerkat_workgraph::WorkRegisterReadback),
+        "WireWorkRegisterRefusal": schema_for!(crate::wire::WireWorkRegisterRefusal),
+        "WorkRegisterErrorData": schema_for!(crate::wire::WorkRegisterErrorData),
         // Phase 4c — auth-binding wire types.
         "WireAuthBindingRef": schema_for!(crate::wire::WireAuthBindingRef),
         "WireBackendProfile": schema_for!(crate::wire::WireBackendProfile),
@@ -643,7 +738,7 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "EventsLatestCursorResult": schema_for!(crate::wire::EventsLatestCursorResult),
         "EventsListSinceResult": schema_for!(crate::wire::EventsListSinceResult),
         "EventsSnapshotResult": schema_for!(crate::wire::EventsSnapshotResult),
-        "Schedule": schema_for!(crate::wire::Schedule),
+        "Schedule": schema_for!(crate::wire::ScheduleAnswer),
         "WireGrantGatedTools": schema_for!(crate::wire::WireGrantGatedTools),
         "WireToolGrantSubject": schema_for!(crate::wire::WireToolGrantSubject),
         "WireToolGrantTarget": schema_for!(crate::wire::WireToolGrantTarget),
@@ -692,6 +787,13 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "WireSessionInstructionSlot": schema_for!(crate::wire::WireSessionInstructionSlot),
         "SessionInstructionWriteResult": schema_for!(crate::wire::SessionInstructionWriteResult),
         "SessionInstructionStatusResult": schema_for!(crate::wire::SessionInstructionStatusResult),
+        "WireNoActionRecord": schema_for!(crate::wire::WireNoActionRecord),
+        "SessionNoActionRecordResult": schema_for!(crate::wire::SessionNoActionRecordResult),
+        "WireGuidanceStatus": schema_for!(crate::wire::WireGuidanceStatus),
+        "WireGuidanceRoad": schema_for!(crate::wire::WireGuidanceRoad),
+        "WireGuidanceReason": schema_for!(crate::wire::WireGuidanceReason),
+        "WireSessionGuidance": schema_for!(crate::wire::WireSessionGuidance),
+        "SessionGuidanceStatusResult": schema_for!(crate::wire::SessionGuidanceStatusResult),
         "MobInstructionWriteResult": schema_for!(crate::wire::MobInstructionWriteResult),
         "MobInstructionStatusResult": schema_for!(crate::wire::MobInstructionStatusResult),
         "WireDecisionPhase": schema_for!(crate::wire::WireDecisionPhase),
@@ -735,6 +837,9 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "MobCreateParams": schema_for!(crate::wire::MobCreateParams),
         "MobIdParams": schema_for!(crate::wire::MobIdParams),
         "MobMemberParams": schema_for!(crate::wire::MobMemberParams),
+        "MobMemberInboxParams": schema_for!(crate::wire::MobMemberInboxParams),
+        "MobReleaseMemberParams": schema_for!(crate::wire::MobReleaseMemberParams),
+        "MobReleaseMemberRequest": schema_for!(crate::wire::MobReleaseMemberRequest),
         "MobSpawnParams": schema_for!(crate::wire::MobSpawnParams),
         "MobSpawnManyParams": schema_for!(crate::wire::MobSpawnManyParams),
         "MobRespawnParams": schema_for!(crate::wire::MobRespawnParams),
@@ -769,6 +874,7 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "MobCancelWorkParams": schema_for!(crate::wire::MobCancelWorkParams),
         "MobCancelAllWorkParams": schema_for!(crate::wire::MobCancelAllWorkParams),
         "MobMemberHistoryParams": schema_for!(crate::wire::MobMemberHistoryParams),
+        "MobMemberJobParams": schema_for!(crate::wire::MobMemberJobParams),
         "MobHardCancelParams": schema_for!(crate::wire::MobHardCancelParams),
         "MobBindHostParams": schema_for!(crate::wire::MobBindHostParams),
         "MobRevokeHostParams": schema_for!(crate::wire::MobRevokeHostParams),
@@ -815,6 +921,8 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "SetSessionInstructionParams": schema_for!(crate::wire::SetSessionInstructionParams),
         "RevokeSessionInstructionParams": schema_for!(crate::wire::RevokeSessionInstructionParams),
         "SessionInstructionStatusParams": schema_for!(crate::wire::SessionInstructionStatusParams),
+        "SessionNoActionRecordParams": schema_for!(crate::wire::SessionNoActionRecordParams),
+        "SessionGuidanceStatusParams": schema_for!(crate::wire::SessionGuidanceStatusParams),
         "MobSetInstructionParams": schema_for!(crate::wire::MobSetInstructionParams),
         "MobRevokeInstructionParams": schema_for!(crate::wire::MobRevokeInstructionParams),
         "MobInstructionStatusParams": schema_for!(crate::wire::MobInstructionStatusParams),
@@ -826,10 +934,12 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "ScheduleIdParams": schema_for!(crate::wire::ScheduleIdParams),
         "ListSchedulesParams": schema_for!(crate::wire::ListSchedulesParams),
         "ScheduleOccurrencesParams": schema_for!(crate::wire::ScheduleOccurrencesParams),
-        "UpdateScheduleParams": schema_for!(crate::wire::UpdateScheduleParams),
+        // The released contract names; the params read the released
+        // requests and the optional members beside them.
+        "UpdateScheduleParams": schema_for!(crate::wire::ScheduleUpdateParams),
         "ScheduleToolCallParams": schema_for!(crate::wire::ScheduleToolCallParams),
-        "CreateScheduleRequest": schema_for!(meerkat_schedule::CreateScheduleRequest),
-        "UpdateScheduleRequest": schema_for!(meerkat_schedule::UpdateScheduleRequest),
+        "CreateScheduleRequest": schema_for!(crate::wire::ScheduleCreateParams),
+        "UpdateScheduleRequest": schema_for!(crate::wire::ScheduleUpdateBody),
         "ApprovalRequestParams": schema_for!(crate::wire::ApprovalRequestParams),
         "ApprovalGetParams": schema_for!(crate::wire::ApprovalGetParams),
         "ApprovalListParams": schema_for!(crate::wire::ApprovalListParams),
@@ -878,6 +988,9 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "ReadyWorkFilter": schema_for!(meerkat_workgraph::ReadyWorkFilter),
         "WorkGraphSnapshotFilter": schema_for!(meerkat_workgraph::WorkGraphSnapshotFilter),
         "WorkGraphEventFilter": schema_for!(meerkat_workgraph::WorkGraphEventFilter),
+        "WorkOrderIdParams": schema_for!(crate::wire::WorkOrderIdParams),
+        "WorkOrderFilter": schema_for!(meerkat_workgraph::WorkOrderFilter),
+        "WorkRegisterReadParams": schema_for!(crate::wire::WorkRegisterReadParams),
     });
     write_pretty_json(output_dir.join("params.json"), &params)?;
 
@@ -1792,6 +1905,100 @@ mod tests {
         );
 
         fs::remove_dir_all(&output_dir).unwrap();
+    }
+
+    /// The schedule methods keep their released contract names. The schema
+    /// each name publishes is the released one plus optional members: the
+    /// same required list, the released properties, and the gained ones.
+    #[test]
+    fn released_schedule_contract_names_gain_only_optional_members() {
+        use schemars::schema_for;
+        use std::collections::BTreeSet;
+        fn shape(schema: serde_json::Value) -> (BTreeSet<String>, BTreeSet<String>) {
+            let properties = schema["properties"]
+                .as_object()
+                .map(|properties| properties.keys().cloned().collect())
+                .unwrap_or_default();
+            let required = schema["required"]
+                .as_array()
+                .map(|required| {
+                    required
+                        .iter()
+                        .filter_map(|name| name.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (properties, required)
+        }
+        let value = |schema| serde_json::to_value(schema).expect("a schema encodes");
+        let definition_members = [
+            "condition",
+            "expires_at_utc",
+            "overdue",
+            "read_at_wake",
+            "successor",
+        ];
+        let cases = [
+            (
+                "Schedule",
+                value(schema_for!(crate::wire::Schedule)),
+                value(schema_for!(crate::wire::ScheduleAnswer)),
+                &[
+                    "condition",
+                    "ended",
+                    "expires_at_utc",
+                    "overdue",
+                    "read_at_wake",
+                    "successor",
+                ][..],
+            ),
+            (
+                "Occurrence",
+                value(schema_for!(crate::wire::Occurrence)),
+                value(schema_for!(crate::wire::OccurrenceAnswer)),
+                &[
+                    "condition_not_met",
+                    "missed_due_times",
+                    "superseded_by_occurrence",
+                ][..],
+            ),
+            (
+                "CreateScheduleRequest",
+                value(schema_for!(meerkat_schedule::CreateScheduleRequest)),
+                value(schema_for!(crate::wire::ScheduleCreateParams)),
+                &definition_members[..],
+            ),
+            (
+                "UpdateScheduleRequest",
+                value(schema_for!(meerkat_schedule::UpdateScheduleRequest)),
+                value(schema_for!(crate::wire::ScheduleUpdateBody)),
+                &definition_members[..],
+            ),
+            (
+                "UpdateScheduleParams",
+                value(schema_for!(crate::wire::UpdateScheduleParams)),
+                value(schema_for!(crate::wire::ScheduleUpdateParams)),
+                &definition_members[..],
+            ),
+        ];
+        for (name, released, published, gained) in cases {
+            assert_eq!(
+                published["title"], name,
+                "the schema is published under the released name"
+            );
+            let (released_properties, released_required) = shape(released);
+            let (properties, required) = shape(published);
+            assert_eq!(
+                required, released_required,
+                "{name}: nothing new is required"
+            );
+            let mut expected = released_properties;
+            expected.extend(gained.iter().map(|member| (*member).to_string()));
+            assert_eq!(
+                properties, expected,
+                "{name}: the released members and the gained ones"
+            );
+        }
     }
 
     #[test]
@@ -3104,7 +3311,10 @@ mod tests {
             let Some(name) = method["name"].as_str() else {
                 continue;
             };
-            if !(name.starts_with("workgraph/goal/") || name.starts_with("workgraph/attention/")) {
+            if !(name.starts_with("workgraph/goal/")
+                || name.starts_with("workgraph/attention/")
+                || name.starts_with("workgraph/orders/"))
+            {
                 continue;
             }
             for field in ["params_type", "result_type"] {
@@ -3115,6 +3325,215 @@ mod tests {
                 assert!(
                     exported_contracts.contains(contract_name),
                     "{name} advertises {field}={contract_name}, but no emitted schema exports that contract"
+                );
+            }
+        }
+
+        fs::remove_dir_all(&output_dir).unwrap();
+    }
+
+    /// The contracts the two work order reads name are exported; the
+    /// refusal union is tagged by exactly the caller-visible codes; neither
+    /// the stored order record nor the host's own refusal code is in any
+    /// emitted schema; and the read that takes an id takes nothing else: no
+    /// request field names a party.
+    #[test]
+    fn emitted_work_order_contracts_are_exported_with_their_closed_codes() {
+        let output_dir = temp_output_dir("work-order-contracts");
+        emit_all_schemas(&output_dir).expect("emit schemas");
+        let read_text = |file: &str| fs::read_to_string(output_dir.join(file)).unwrap();
+        let read =
+            |file: &str| -> serde_json::Value { serde_json::from_str(&read_text(file)).unwrap() };
+        let wire_types = read("wire-types.json");
+        let params = read("params.json");
+
+        for expected in [
+            "WorkOrderRead",
+            "WorkOrdersResult",
+            "WireWorkOrderRefusal",
+            "WorkOrderErrorData",
+            "WorkOrderEventKind",
+        ] {
+            assert!(
+                wire_types.get(expected).is_some(),
+                "missing work order wire schema {expected}"
+            );
+        }
+        for expected in ["WorkOrderIdParams", "WorkOrderFilter"] {
+            assert!(
+                params.get(expected).is_some(),
+                "missing work order params schema {expected}"
+            );
+        }
+
+        // A read is made for its reader: the stored record, its decision
+        // and its ledger entry are no emitted contract and no definition of
+        // one.
+        let named = |document: &serde_json::Value, name: &str| {
+            document.get(name).is_some()
+                || document
+                    .as_object()
+                    .expect("schema artifact is an object")
+                    .values()
+                    .any(|schema| schema.pointer(&format!("/$defs/{name}")).is_some())
+        };
+        for stored in [
+            "WorkOrder",
+            "WorkOrderDecision",
+            "WorkOrderEvent",
+            "WorkOrderRefusal",
+        ] {
+            for (file, document) in [("wire-types.json", &wire_types), ("params.json", &params)] {
+                assert!(
+                    !named(document, stored),
+                    "{stored} must have no schema in {file}"
+                );
+            }
+        }
+        assert_eq!(
+            wire_types["WorkOrdersResult"]["properties"]["orders"]["items"]["$ref"],
+            serde_json::json!("#/$defs/WorkOrderRead"),
+            "the page holds reads"
+        );
+
+        let codes = wire_types["WireWorkOrderRefusal"]["oneOf"]
+            .as_array()
+            .expect("the refusal is a tagged union")
+            .iter()
+            .map(|variant| {
+                variant["properties"]["code"]["const"]
+                    .as_str()
+                    .expect("every refusal variant is tagged by a `code` const")
+            })
+            .collect::<Vec<_>>();
+        let host_only = "authority_not_installed";
+        let visible = meerkat_workgraph::WORK_ORDER_REFUSAL_CODES
+            .iter()
+            .copied()
+            .filter(|code| *code != host_only)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            codes, visible,
+            "the emitted refusal codes are the caller-visible vocabulary, in its order"
+        );
+        for file in [
+            "wire-types.json",
+            "params.json",
+            "rpc-methods.json",
+            "errors.json",
+        ] {
+            assert!(
+                !read_text(file).contains(host_only),
+                "{file} must not name the host's own refusal code"
+            );
+        }
+
+        let id_params = &params["WorkOrderIdParams"];
+        assert_eq!(
+            id_params["properties"]
+                .as_object()
+                .expect("properties")
+                .keys()
+                .collect::<Vec<_>>(),
+            ["order_id"],
+            "workgraph/orders/get takes the order id and nothing else"
+        );
+        assert_eq!(id_params["additionalProperties"], serde_json::json!(false));
+        assert_eq!(
+            params["WorkOrderFilter"]["additionalProperties"],
+            serde_json::json!(false),
+            "an order filter refuses a field it does not know"
+        );
+
+        fs::remove_dir_all(&output_dir).unwrap();
+    }
+
+    /// The contracts the register's readback names are exported; the
+    /// refusal union is tagged by exactly the register's refusal codes, in
+    /// their order; the request takes the two ways to name a responsibility
+    /// and nothing else, so no request field names a party; and nothing of
+    /// a register input has a schema, because the RPC makes none.
+    #[test]
+    fn emitted_work_register_read_contracts_are_exported_with_their_closed_codes() {
+        let output_dir = temp_output_dir("work-register-read-contracts");
+        emit_all_schemas(&output_dir).expect("emit schemas");
+        let read = |file: &str| -> serde_json::Value {
+            serde_json::from_str(&fs::read_to_string(output_dir.join(file)).unwrap()).unwrap()
+        };
+        let wire_types = read("wire-types.json");
+        let params = read("params.json");
+
+        for expected in [
+            "WorkRegisterReadback",
+            "WireWorkRegisterRefusal",
+            "WorkRegisterErrorData",
+        ] {
+            assert!(
+                wire_types.get(expected).is_some(),
+                "missing register wire schema {expected}"
+            );
+        }
+        let read_params = &params["WorkRegisterReadParams"];
+        assert_eq!(
+            read_params["properties"]
+                .as_object()
+                .expect("the register read's params schema has properties")
+                .keys()
+                .collect::<Vec<_>>(),
+            ["responsibility_id", "work_id"],
+            "workgraph/register/read takes the two ways to name a responsibility and nothing else"
+        );
+        assert_eq!(
+            read_params["additionalProperties"],
+            serde_json::json!(false)
+        );
+
+        let codes = wire_types["WireWorkRegisterRefusal"]["oneOf"]
+            .as_array()
+            .expect("the refusal is a tagged union")
+            .iter()
+            .map(|variant| {
+                variant["properties"]["code"]["const"]
+                    .as_str()
+                    .expect("every refusal variant is tagged by a `code` const")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            codes,
+            meerkat_workgraph::WORK_REGISTER_REFUSAL_CODES,
+            "the emitted refusal codes are the register's vocabulary, in its order"
+        );
+        assert_eq!(
+            wire_types["WorkRegisterErrorData"]["properties"]["work_register_refusal"]["$ref"],
+            serde_json::json!("#/$defs/WireWorkRegisterRefusal"),
+            "the error data carries the refusal"
+        );
+
+        // The RPC reads and makes no input: an input, its request, its
+        // receipt and outcome, the ledger entry, the service's own refusal
+        // type and the succession read are no emitted contract and no
+        // definition of one.
+        let named = |document: &serde_json::Value, name: &str| {
+            document.get(name).is_some()
+                || document
+                    .as_object()
+                    .expect("schema artifact is an object")
+                    .values()
+                    .any(|schema| schema.pointer(&format!("/$defs/{name}")).is_some())
+        };
+        for unserved in [
+            "WorkRegisterInput",
+            "WorkRegisterRequest",
+            "WorkRegisterReceipt",
+            "WorkRegisterOutcome",
+            "WorkRegisterEvent",
+            "WorkRegisterRefusal",
+            "WorkSuccessionRead",
+        ] {
+            for (file, document) in [("wire-types.json", &wire_types), ("params.json", &params)] {
+                assert!(
+                    !named(document, unserved),
+                    "{unserved} must have no schema in {file}"
                 );
             }
         }
@@ -3139,6 +3558,19 @@ mod tests {
             "AttentionContextProjection",
             "AttentionListRequest",
             "AttentionListResult",
+            "AttentionContinuityVerdict",
+            "AttentionContinuityView",
+            "AttentionLedgerEvidence",
+            "AttentionWitnessView",
+            "AttentionMarkedByView",
+            "AttentionReconciliationView",
+            "AttentionStartPass",
+            "AttentionStartPassDecision",
+            "AttentionStartPassNotRunReason",
+            "AttentionTurnStarts",
+            "AttentionWeighingRecordValue",
+            "AttentionWeighingVerdictValue",
+            "AttentionWeighingView",
             "AttentionPauseRequest",
             "AttentionProjectionPolicy",
             "AttentionProjectionRequest",

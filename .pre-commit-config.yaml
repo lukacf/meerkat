@@ -117,6 +117,9 @@ repos:
         stages: [pre-push]
       - id: check-added-large-files
         args: ['--maxkb=1000']
+        # Generated companions import the existing large models; machine drift
+        # validation checks their exact contents. Keep the size gate elsewhere.
+        exclude: '^specs/machines/(meerkat_machine|mob_machine)/exclusivity\.tla$'
         stages: [pre-push]
 
   # On push: formatting check
@@ -220,6 +223,18 @@ repos:
         language: script
         pass_filenames: false
         always_run: true
+        stages: [pre-push]
+
+      # The retention contract above runs on every push: in whatever shell
+      # pushes, and beside whatever else the host is doing. This one runs it
+      # in a shell that holds the pruner's two settings and twice at once
+      # (16 to 28 s here), when a push changes the test or the pruner.
+      - id: pre-push-lane-retention-shared-host-contract
+        name: pre-push lane retention contract holds under a caller's settings and beside another run
+        entry: scripts/test-pre-push-lane-retention-shared-host.sh
+        language: script
+        pass_filenames: false
+        files: '^scripts/(test-pre-push-lane-retention(-shared-host)?|pre-push-prune-lanes)\.sh$'
         stages: [pre-push]
 
       - id: pre-push-machine-status-contract

@@ -51,6 +51,13 @@ pub(super) struct FaultInjectingRuntimeStore {
     inner: Arc<dyn RuntimeStore>,
     /// Sessions whose exact input-state reads fail (store unavailable).
     fail_input_reads: std::sync::Mutex<HashSet<LogicalRuntimeId>>,
+    /// The scan of the runtimes that hold recovery work fails (store
+    /// unavailable): the read a cold session's durable work is asked with.
+    fail_recovery_work_reads: std::sync::atomic::AtomicBool,
+    /// Whether the read of a runtime's delivery authority is forwarded to
+    /// the wrapped store. Off, as before the switch existed, the trait's
+    /// default answers that the store does not support the read.
+    forward_delivery_authority_reads: std::sync::atomic::AtomicBool,
     fail_commit: std::sync::Mutex<HashSet<LogicalRuntimeId>>,
     parked_admissions: std::sync::Mutex<HashSet<LogicalRuntimeId>>,
     release_admissions: Notify,
@@ -103,6 +110,8 @@ impl FaultInjectingRuntimeStore {
         Arc::new(Self {
             inner,
             fail_input_reads: std::sync::Mutex::new(HashSet::new()),
+            fail_recovery_work_reads: std::sync::atomic::AtomicBool::new(false),
+            forward_delivery_authority_reads: std::sync::atomic::AtomicBool::new(false),
             fail_commit: std::sync::Mutex::new(HashSet::new()),
             parked_admissions: std::sync::Mutex::new(HashSet::new()),
             release_admissions: Notify::new(),
@@ -200,7 +209,7 @@ impl FaultInjectingRuntimeStore {
     /// Make every committed-boundary commit for `session_id` fail with
     /// `WriteFailed`, which the persistent driver converts into
     /// `mark_durability_reload_required` (the production path).
-    fn fail_commit(&self, session_id: &SessionId, enabled: bool) {
+    pub(super) fn fail_commit(&self, session_id: &SessionId, enabled: bool) {
         let runtime_id = LogicalRuntimeId::for_session(session_id);
         let mut flagged = self.fail_commit.lock().expect("fail_commit mutex");
         if enabled {
@@ -333,6 +342,21 @@ impl FaultInjectingRuntimeStore {
             .unwrap_or(0)
     }
 
+    /// Forward the read of a runtime's delivery authority to the wrapped
+    /// store, while `enabled`: with both reads of a cold session's durable
+    /// work answered, the store can say that the session holds none.
+    pub(super) fn forward_delivery_authority_reads(&self, enabled: bool) {
+        self.forward_delivery_authority_reads
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Fail every scan of the runtimes that hold recovery work as a store
+    /// outage, while `enabled`.
+    pub(super) fn fail_recovery_work_reads(&self, enabled: bool) {
+        self.fail_recovery_work_reads
+            .store(enabled, Ordering::Relaxed);
+    }
+
     /// Fail every exact input-state read for `session_id` as a store outage.
     pub(super) fn fail_input_reads(&self, session_id: &SessionId) {
         self.fail_input_reads
@@ -398,7 +422,30 @@ impl RuntimeStore for FaultInjectingRuntimeStore {
     async fn list_runtimes_with_recovery_work(
         &self,
     ) -> Result<Vec<LogicalRuntimeId>, meerkat_runtime::store::RuntimeStoreError> {
+        if self.fail_recovery_work_reads.load(Ordering::Relaxed) {
+            return Err(meerkat_runtime::store::RuntimeStoreError::ReadFailed(
+                "injected recovery work read failure".to_string(),
+            ));
+        }
         self.inner.list_runtimes_with_recovery_work().await
+    }
+
+    async fn load_runtime_delivery_authority(
+        &self,
+        runtime_id: &LogicalRuntimeId,
+    ) -> Result<
+        Option<meerkat_runtime::store::RuntimeDeliveryAuthorityRecord>,
+        meerkat_runtime::store::RuntimeStoreError,
+    > {
+        if self
+            .forward_delivery_authority_reads
+            .load(Ordering::Relaxed)
+        {
+            return self.inner.load_runtime_delivery_authority(runtime_id).await;
+        }
+        Err(meerkat_runtime::store::RuntimeStoreError::Unsupported(
+            "load_runtime_delivery_authority".into(),
+        ))
     }
 
     fn session_persistence_profile(
@@ -1348,6 +1395,54 @@ async fn degraded_member_is_rejected_typed_without_delaying_peers() {
         "probe paged during run (slowest round trip {slowest_probe:?})"
     );
     mob.service.release_live_session_lookups().await;
+}
+
+/// A delivery held before its durable admission is work the mob counts: an
+/// idle observation asked while the store holds that write answers not idle,
+/// with the admission count and admission open, however often it is asked,
+/// and asking it brings no second write to the store. Only the stretch
+/// before admission is read here: what the observation answers once the
+/// delivery is admitted and running is other rows' subject.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_observation_counts_a_delivery_held_before_its_admission() {
+    let mob = create_isolation_mob(2).await;
+    mob.store.park_admissions(mob.session(1));
+    // Hang guard only: every wait below resolves on a typed event.
+    let guard = Duration::from_secs(30);
+
+    let held = send_task(&mob.handle, mob.member(1), "held".to_string());
+    tokio::time::timeout(
+        guard,
+        mob.store.wait_parked_admission_arrivals(mob.session(1), 1),
+    )
+    .await
+    .expect("the delivery's admission write is held in the store");
+
+    for asked in ["first", "second"] {
+        let observed = tokio::time::timeout(guard, mob.handle.observe_idle())
+            .await
+            .unwrap_or_else(|_| panic!("the {asked} observation answers while the write is held"))
+            .unwrap_or_else(|error| panic!("the {asked} observation: {error}"));
+        assert!(!observed.is_idle(), "{asked}: {observed:?}");
+        assert!(observed.busy.parked_admission >= 1, "{asked}: {observed:?}");
+        assert!(observed.admission_closed.is_none(), "{asked}: {observed:?}");
+    }
+    assert_eq!(
+        mob.store.parked_admission_arrivals(mob.session(1)),
+        1,
+        "observing brought no second admission write"
+    );
+    assert!(
+        !held.is_finished(),
+        "the delivery has not answered while its admission is held"
+    );
+
+    mob.store.release_admissions();
+    tokio::time::timeout(guard, held)
+        .await
+        .expect("the delivery answers once its admission is released")
+        .expect("join the delivery")
+        .expect("the delivery is admitted");
 }
 
 /// A delivery whose caller left while it was parked behind the member's

@@ -63,8 +63,12 @@ export interface QuestionSetDismissParams {
  * - `subject_changed`, `not_eligible`: the decision's typed refusal; the
  *   set stays listed.
  * - `not_taken`: any other typed refusal of the decision.
- * - `not_accepted`: invalid params without the typed refusal, for a set
- *   the gateway still lists.
+ * - `field_invalid`: the gateway's typed refusal of a reply that is at
+ *   fault in one field, which it names with the rule the field breaks. The
+ *   set is still open as it was, and takes the corrected reply.
+ * - `not_accepted`: invalid params without a typed refusal, or with one
+ *   whose field or rule this console does not know by name, for a set the
+ *   gateway still lists.
  * - `approver_unauthenticated`, `access_denied`: the person (not signed in
  *   as a person; lost the permission to decide).
  * - `caller_changed`, `caller_not_current`: the request's caller.
@@ -72,8 +76,18 @@ export interface QuestionSetDismissParams {
  *   console did not know whom it sends for and sent nothing, a sign-in
  *   page answered instead of the gateway, or the login had ended). */
 export type QuestionSetRefusalKind =
-  | "not_open" | "expired" | "subject_changed" | "not_eligible" | "not_taken" | "not_accepted"
+  | "not_open" | "expired" | "subject_changed" | "not_eligible" | "not_taken" | "field_invalid" | "not_accepted"
   | "approver_unauthenticated" | "access_denied" | "caller_changed" | "caller_not_current" | "not_sent";
+/** The field of a reply the gateway named as the one at fault: the answer
+ * to one question, or another field of the request by its name. */
+export type QuestionSetRefusedField =
+  | { name: "answer"; questionId: string }
+  | { name: "answers" | "decision" | "presented_digest" | "approver_id" | "reason" };
+/** The rule a named field breaks, as the gateway writes it. */
+export type QuestionSetFieldReason =
+  | "required" | "malformed" | "not_accepted" | "no_answers"
+  | "unknown_question" | "repeated_question" | "unanswered_given" | "unknown_choice"
+  | "free_text_not_allowed" | "empty_free_text" | "free_text_too_long";
 /** A decision the gateway refused: nothing was sent to the agent. */
 export interface QuestionSetRefusal {
   kind: QuestionSetRefusalKind;
@@ -84,6 +98,10 @@ export interface QuestionSetRefusal {
    * this console does not know by name (the gateway's message for one
    * carries the decision's id). */
   detail?: string;
+  /** For `field_invalid`, and only for it: the field the gateway named. */
+  field?: QuestionSetRefusedField;
+  /** For `field_invalid`, and only for it: the rule the field breaks. */
+  reason?: QuestionSetFieldReason;
 }
 export interface QuestionSetDecisionState {
   /** Unavailable means a typed capability refusal before dispatch; refused a
@@ -217,6 +235,9 @@ function words(value: unknown, limit: number): { text: string; cut: boolean } | 
   const kept = characters.slice(0, limit).join("");
   return shows(kept) ? { text: kept, cut: true } : undefined;
 }
+/** The reader of a text a person reads, for the other lists of the host an
+ * agent writes into (an alert's words). */
+export { words as readableText };
 
 function normalizeQuestion(value: unknown): { question: Question; cut: boolean } | null {
   const raw = record(value);
@@ -348,6 +369,7 @@ export const QUESTION_SET_REFUSAL_WORDS: Readonly<Record<QuestionSetRefusalKind,
   subject_changed: "These questions changed after you opened them, so nothing was sent. Read them again, then answer.",
   not_eligible: "You are not one of the people who can answer this question, so nothing was sent. Ask an administrator if you should be.",
   not_taken: "The gateway did not take this reply, so nothing was sent. Try again; if it happens again, tell an administrator.",
+  field_invalid: "Part of this reply was not accepted, so nothing was sent. Correct it, then send again.",
   not_accepted: "The gateway did not accept this reply, so nothing was sent. Check it, then send again.",
   approver_unauthenticated: "Only a signed-in person can answer, so nothing was sent. Sign in as yourself, then send again.",
   access_denied: "You no longer have permission to answer questions here, so nothing was sent. Ask an administrator for the permission to decide, then send again.",
@@ -355,9 +377,28 @@ export const QUESTION_SET_REFUSAL_WORDS: Readonly<Record<QuestionSetRefusalKind,
   caller_not_current: "Your sign-in ended before the reply was sent, so nothing was changed. Sign in again, then send again.",
   not_sent: "This reply was not accepted. Nothing was changed. Sign in again if you are asked to, then send again.",
 };
+/** What a card says at the question whose answer the gateway named, by the
+ * rule the answer breaks. An answer refused by a rule that is not listed
+ * here reads as `QUESTION_ANSWER_REFUSED`. */
+export const QUESTION_ANSWER_REFUSAL_WORDS: Readonly<Partial<Record<QuestionSetFieldReason, string>>> = {
+  unknown_choice: "This choice is not one of the question's choices. Pick one of them, then send again.",
+  free_text_not_allowed: "This question takes no written reply. Pick one of its choices, then send again.",
+  empty_free_text: "The written reply is empty. Write a reply or pick a choice, then send again.",
+  free_text_too_long: `The written reply is too long: it may hold at most ${FREE_TEXT_MAX_BYTES} bytes. Shorten it, then send again.`,
+  repeated_question: "This question was answered twice in one reply. Answer it once, then send again.",
+  unanswered_given: "This question was sent as unanswered. Answer it or clear it, then send again.",
+};
+export const QUESTION_ANSWER_REFUSED = "This answer was not accepted. Change it, then send again.";
 /** The typed refusals of the decision itself that this console reads by
  * name; every other one reads as `not_taken`. */
 const DECISION_REFUSALS: ReadonlySet<string> = new Set(["not_open", "expired", "subject_changed", "not_eligible"]);
+/** The fields of a decide request, other than one question's answer, and
+ * the rules a field breaks, that this console reads by name. */
+const REFUSED_FIELDS: ReadonlySet<string> = new Set(["answers", "decision", "presented_digest", "approver_id", "reason"]);
+const FIELD_REASONS: ReadonlySet<string> = new Set([
+  "required", "malformed", "not_accepted", "no_answers", "unknown_question", "repeated_question", "unanswered_given",
+  "unknown_choice", "free_text_not_allowed", "empty_free_text", "free_text_too_long",
+]);
 /** A refusal kind as the gateway writes one: a short word. Anything else
  * is not shown. */
 const KIND_WORD = /^[a-z][a-z_]{0,63}$/;
@@ -373,10 +414,27 @@ const isDenied = (error: unknown) => {
   const { code, kind } = rpcFailure(error);
   return (error as RpcFailure | null)?.httpStatus === 403 || code === -32030 || kind === "access_denied";
 };
+/** The field a `decision_field_invalid` refusal names, when this console
+ * knows it by name: one question's answer with the question's id, or
+ * another field of the request. Anything else is no field, and the refusal
+ * that carries it is not read as one of a field. */
+function refusedField(value: unknown): QuestionSetRefusedField | undefined {
+  const raw = record(value);
+  const name = raw?.name;
+  if (name === "answer") {
+    const questionId = text(raw?.question_id);
+    return questionId ? { name, questionId } : undefined;
+  }
+  return typeof name === "string" && REFUSED_FIELDS.has(name) ? { name } as QuestionSetRefusedField : undefined;
+}
 /** A refusal the gateway states (nothing was decided), or null when the
  * outcome is uncertain. A decide the set itself refuses carries
  * `data.kind = "decision_refused"` and the refusal as an object tagged by
- * `kind` (`data.decision_refusal.kind`). */
+ * `kind` (`data.decision_refusal.kind`). A reply at fault in one field
+ * carries `data.kind = "decision_field_invalid"` with the field
+ * (`data.field`, tagged by `name`) and the rule it breaks (`data.reason`);
+ * with a field or a rule this console does not know it reads as
+ * `not_accepted`, the gateway's sentence kept. */
 export function questionSetRefusal(error: unknown): QuestionSetRefusal | null {
   const { code, kind, message, data } = rpcFailure(error);
   const refusal = (name: QuestionSetRefusalKind, detail?: string): QuestionSetRefusal => (
@@ -388,6 +446,18 @@ export function questionSetRefusal(error: unknown): QuestionSetRefusal | null {
     // A refusal this console does not know by name: its kind is all that
     // is kept. The gateway's message for it names the decision by its id.
     return refusal("not_taken", typeof token === "string" && KIND_WORD.test(token) ? `The gateway's refusal: ${token}` : undefined);
+  }
+  // A reply at fault in one field, which the gateway names: the set is
+  // still open as it was. A field or a rule this console does not know by
+  // name (one a later gateway writes) is never read as another: such a
+  // refusal reads below as the plain one it was before fields were named.
+  // A field is read under invalid params alone, the code the gateway
+  // refuses such a reply with: under any other code the data says nothing
+  // this console reads.
+  if (kind === "decision_field_invalid" && code === -32602) {
+    const field = refusedField(data?.field);
+    const reason = typeof data?.reason === "string" && FIELD_REASONS.has(data.reason) ? data.reason as QuestionSetFieldReason : undefined;
+    if (field && reason) return { ...refusal("field_invalid", message), field, reason };
   }
   // The request never reached the gateway's decide: the console sent
   // nothing (it did not know whom it sends for), a sign-in page answered in
@@ -404,6 +474,21 @@ export function questionSetRefusal(error: unknown): QuestionSetRefusal | null {
   // or an id that is not pending. The next read tells them apart.
   if (code === -32602) return refusal("not_accepted", message);
   return null;
+}
+/** The question of `set` whose answer a refusal names, and what a card
+ * says at it. Null for a refusal that names no answer, and for the answer
+ * to a question the set does not show: nothing is marked then. */
+export function questionSetRefusedAnswer(set: QuestionSet, refusal: QuestionSetRefusal | undefined): { questionId: string; words: string } | null {
+  if (refusal?.kind !== "field_invalid" || refusal.field?.name !== "answer") return null;
+  const questionId = refusal.field.questionId;
+  if (!set.questions.some((question) => question.id === questionId)) return null;
+  return { questionId, words: (refusal.reason && QUESTION_ANSWER_REFUSAL_WORDS[refusal.reason]) || QUESTION_ANSWER_REFUSED };
+}
+/** Whether two answers to one question are the same answer. */
+export function sameQuestionAnswer(left: QuestionAnswer | undefined, right: QuestionAnswer | undefined): boolean {
+  if (!left || !right) return left === right;
+  if (left.kind === "choice") return right.kind === "choice" && left.choiceId === right.choiceId;
+  return right.kind === "free_text" && left.text.trim() === right.text.trim();
 }
 function unavailableCapability(error: unknown): { method: string; availableMethods: readonly string[] } | null {
   const failure = error as { kind?: unknown; method?: unknown; availableMethods?: unknown } | null;
@@ -496,10 +581,14 @@ export function createQuestionSetResource(input: {
    * successful read after it. The gateway's read does not say whether the
    * person may decide again, so the cards then offer Send again. */
   let hold: { reason: "sign_in" | "no_permission"; reads: number } | undefined;
-  /** The refusals that wait for a read: the gateway answers an id that is
-   * not pending the same way as an answer it does not accept, and only the
-   * list says which it was. By the set's id, what the card says if the set
-   * is still listed. */
+  /** What a reply left to be shown once it is over and no reply is on its
+   * way, by the set's id: what the card says if the set is still listed. A
+   * refusal that waits for a read: the gateway answers an id that is not
+   * pending the same way as an answer it does not accept, and only the list
+   * says which it was; and a refusal that does not say the set is open as
+   * it was leaves it to the list to say what the set is now. And a reply
+   * whose answer was lost: whether to send again is for the list that is
+   * read after it to say. */
   const unsettled = new Map<string, QuestionSetDecisionState>();
   const access = (): Pick<QuestionSetSnapshot, "readOnly" | "readOnlyReason"> => {
     if (input.readOnly === true) return { readOnly: true, readOnlyReason: input.readOnlyReason };
@@ -584,17 +673,27 @@ export function createQuestionSetResource(input: {
           const slot = places.get(old.pendingId);
           places.delete(old.pendingId);
           if (slot === undefined) continue;
-          // After a send this console could not confirm, the line says so.
-          lines.push({ slot, kind: own(snapshot.decisions, old.pendingId)?.phase === "failed" ? "sent_unconfirmed" : "gone", atMs: now });
+          // After a send this console could not confirm, the line says so:
+          // also when the set leaves in the very read after that send, while
+          // the card still reads as sending and "Not confirmed" waits.
+          const last = unsettled.get(old.pendingId) ?? own(snapshot.decisions, old.pendingId);
+          lines.push({ slot, kind: last?.phase === "failed" ? "sent_unconfirmed" : "gone", atMs: now });
         }
         for (const set of sets) if (!places.has(set.pendingId)) places.set(set.pendingId, ++lastPlace);
         const closed = snapshot.closed.filter((old) => !ids.has(old.set.pendingId));
-        // A reply the gateway did not accept, without saying whether its set
-        // is still there: still listed, the card says so; no longer listed,
-        // the set went with the others above.
+        // What a reply left to be shown, a refusal or "Not confirmed": no
+        // longer listed, the set went with the others above; still listed,
+        // the card says so. A reply that is still registered shows it when
+        // it ends, in the step in which it gives up its registration: shown
+        // here, the card would offer a Send and a Dismiss that are handed to
+        // that reply and send nothing, for as long as the reply waits for a
+        // read that a refresh asked for meanwhile.
         let decisions = snapshot.decisions;
-        for (const [id, refused] of unsettled) if (ids.has(id)) decisions = { ...decisions, [id]: refused };
-        unsettled.clear();
+        for (const [id, waiting] of Array.from(unsettled)) {
+          if (ids.has(id) && decisionJobs.has(id)) continue;
+          if (ids.has(id)) decisions = { ...decisions, [id]: waiting };
+          unsettled.delete(id);
+        }
         // What the gateway said of the person holds through the decide's own
         // read; the successful read after it lets the cards offer Send again.
         if (hold) { if (hold.reads > 0) hold.reads -= 1; else hold = undefined; }
@@ -651,7 +750,7 @@ export function createQuestionSetResource(input: {
     ++decisionGeneration;
     ++deciding;
     setDecision(pendingId, { phase: "submitting", action, ...sent });
-    const job = (async () => {
+    const job: Promise<void> = (async () => {
       try {
         const params = action === "answer" ? questionSetAnswerParams(set, answers!) : questionSetDismissParams(set);
         const result = record(await Promise.resolve().then(() => input.decide(params, lifetime.signal)));
@@ -680,7 +779,12 @@ export function createQuestionSetResource(input: {
             phase: "unavailable", action, error: "Answers are unavailable with current access",
           });
         } else if (!refusal) {
-          setDecision(pendingId, { phase: "failed", action, ...sent, error: errorText(error) });
+          // The answer was lost, or it does not confirm the outcome: the
+          // reply may have arrived. Whether to send again is for the list
+          // that is read after it to say, so "Not confirmed" waits for that
+          // read as a refusal does. Shown at once, its card would offer a
+          // Send and a Dismiss that send nothing until the reply is over.
+          unsettled.set(pendingId, { phase: "failed", action, ...sent, error: errorText(error) });
         } else if (refusal.kind === "not_open" || refusal.kind === "expired") {
           // The gateway says the set is no longer answerable: its card goes.
           // A reply after the deadline is refused `not_open` too (the
@@ -693,38 +797,67 @@ export function createQuestionSetResource(input: {
           // reply, and a page whose clock is not the gateway's.
           const timedOut = refusal.kind === "not_open" && set.deadlineAtMs !== undefined && env.now() >= set.deadlineAtMs;
           remove(pendingId, timedOut ? "expired" : refusal.kind);
-        } else if (refusal.kind === "not_accepted") {
-          // The set reads as sending until a read has said whether it is
-          // still listed; it is never shown as refused before that.
-          unsettled.set(pendingId, { phase: "refused", action, ...sent, refusal, error: refusal.words });
         } else if (refusal.kind === "not_sent" && previous?.phase === "failed") {
           // Like the capability refusal above: a retry that never reached
           // the gateway's decide says nothing about the earlier reply, which
-          // may have arrived. The card stays "Not confirmed", and the line
-          // of a set that then leaves still says so.
-          setDecision(pendingId, previous);
-        } else {
+          // may have arrived. The card goes back to "Not confirmed" once
+          // this retry is over, and the line of a set that then leaves
+          // still says so.
+          unsettled.set(pendingId, previous);
+        } else if (refusal.kind === "field_invalid" || refusal.kind === "access_denied" || refusal.kind === "approver_unauthenticated") {
+          // The refusals that say what holds now are shown at once.
           // What the gateway said of the person holds for every card: each
           // would be refused in turn.
           if (refusal.kind === "access_denied") hold = { reason: "no_permission", reads: 1 };
           else if (refusal.kind === "approver_unauthenticated") hold = { reason: "sign_in", reads: 1 };
           if (hold) publish(access());
+          // A reply at fault in one field is shown at once and its card
+          // offers Send at once: the gateway said the set is still open.
+          // This reply is over then, so a corrected reply the person sends
+          // while the list is read again below is a reply of its own, and
+          // is not handed this one's job.
+          if (refusal.kind === "field_invalid") decisionJobs.delete(pendingId);
           setDecision(pendingId, { phase: "refused", action, ...sent, refusal, error: refusal.words });
+        } else {
+          // Every other refusal waits for the read that follows it. A reply
+          // the gateway did not accept does not say whether its set is still
+          // there. A set that changed, a person who is not one of those who
+          // can answer, a caller the gateway did not take and a request that
+          // was not sent do not say that the set is open as it was. The set
+          // reads as sending until that read has ended and is never shown as
+          // refused before: until then this reply is not over, and its card
+          // would offer a Send and a Dismiss that send nothing.
+          unsettled.set(pendingId, { phase: "refused", action, ...sent, refusal, error: refusal.words });
         }
       } finally {
         ++decisionGeneration;
         --deciding;
         if (!disposed && !denied) await refresh(true);
-        // The read that follows the decision settles a refusal that waited
-        // for it. When that read failed, the last list stands: the reply was
-        // not accepted, and the next read that succeeds says the rest. (While
-        // another decision is on its way, its own read settles this one.)
-        const waiting = unsettled.get(pendingId);
-        if (waiting && deciding === 0 && !disposed && !denied) {
-          unsettled.delete(pendingId);
-          setDecision(pendingId, waiting);
+        // This reply is over. It gives up its registration before anything
+        // of it is shown, so that the card never shows a refusal or "Not
+        // confirmed" while a Send would still be handed to this reply. A
+        // later reply to the same set may hold the registration by now
+        // (after a reply at fault in one field): then that reply, not this
+        // one, settles what waits under the set's id.
+        const registered = decisionJobs.get(pendingId) === job;
+        if (registered) decisionJobs.delete(pendingId);
+        // The reads that followed the decision said whether the set is still
+        // listed, and what waited for them is shown now. When the read
+        // failed, the last list stands: the reply was not accepted, or not
+        // confirmed, and the next read that succeeds says the rest. While
+        // another decision is on its way no read is applied and nothing is
+        // shown, so what this reply left stays behind without a reply of its
+        // own. The last reply to end shows it with its own: everything that
+        // waits, except what a reply that is not over yet will show itself.
+        // Without this, a reply that ended first would read as sending, with
+        // nothing on its way, whenever the read after the last reply fails.
+        if (deciding === 0 && !disposed && !denied) {
+          for (const [id, waiting] of Array.from(unsettled)) {
+            if (decisionJobs.has(id)) continue;
+            unsettled.delete(id);
+            setDecision(id, waiting);
+          }
         }
-        decisionJobs.delete(pendingId);
       }
     })();
     decisionJobs.set(pendingId, job);

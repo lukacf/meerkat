@@ -284,7 +284,8 @@ pub fn enforce_fail_closed_store_set(
         if count != 1 {
             return Err(MetaStorageProviderError::DurabilityViolation {
                 domain: format!(
-                    "{required} (provider supplied {count} durability declarations for this                      slot; exactly one is required)"
+                    "{required} (provider supplied {count} durability declarations for this \
+                     slot; exactly one is required)"
                 ),
             });
         }
@@ -663,6 +664,7 @@ pub struct OpenedExtensionState {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;

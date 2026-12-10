@@ -34,6 +34,10 @@ pub(super) struct Found {
     pub(super) issued: Vec<String>,
     /// From the hold to the first Find's result reaching the model.
     pub(super) answered_after: Duration,
+    /// For each probe site reached before the hold, the time from its last
+    /// hit before the hold to the first Find's result reaching the model
+    /// ([`Self::answered_after_last`]).
+    answered_after_sites: Vec<(Site, Duration)>,
     /// The first Find's helper source row and its work effect, read after
     /// the hold ended and before any fresh Find.
     pub(super) first_row: Option<toolkit_store::StoredRecord>,
@@ -48,6 +52,32 @@ pub(super) struct Found {
     pub(super) turn_completed: bool,
     /// Every "not now" a binder answered (its site and key), in order.
     pub(super) not_now: Vec<(Site, String)>,
+}
+
+impl Found {
+    /// From the last hit of `site` before the hold to the first Find's
+    /// result reaching the model; `None` when `site` was not reached before
+    /// the hold.
+    ///
+    /// A step passes such a site before it arms the one budget its waits
+    /// share, so a refusal for that budget comes no sooner than the whole
+    /// bound after this instant, however long the step then took to reach
+    /// the hold's site: a retention resolves its lineage (`Site::Resolve`)
+    /// before it arms its bind's budget; the work step prepares its helper
+    /// (`Site::PrepareBind`) before its grant issuance arms its deadline;
+    /// and its fenced admission (`Site::FencedAfter`) comes before the
+    /// helper preparation arms its own.
+    ///
+    /// The instant is the last hit of `site` of any key before the hold: it
+    /// is the holding step's own only while no other step reaches that site
+    /// in between, as in a row whose one Find makes each step once before
+    /// the hold.
+    pub(super) fn answered_after_last(&self, site: Site) -> Option<Duration> {
+        self.answered_after_sites
+            .iter()
+            .find(|(reached, _)| *reached == site)
+            .map(|(_, after)| *after)
+    }
 }
 
 fn helper_scope(fixture: &Fixture) -> toolkit_store::StoreScope {
@@ -119,11 +149,13 @@ async fn finds_with_hold_at_publication_source(hold: Hold, fresh_finds: usize) -
 }
 
 /// A control's hits of its site so far, and, once the chosen hit came, the
-/// hold's start with the owner's helper admission events then.
+/// hold's start with the owner's helper admission events then. Until the
+/// hold starts, also when each probe site was last reached.
 #[derive(Default)]
 struct Reached {
     hits: usize,
     start: Option<(Instant, usize)>,
+    before_hold: Vec<(Site, Instant)>,
 }
 
 /// How long the Finds have to settle: the hold they must outlast, then the
@@ -164,6 +196,22 @@ pub(super) async fn finds_with_hold_at(
     fresh_finds: usize,
     concurrent_change: bool,
 ) -> Found {
+    finds_with_hold_and_pause_at(site, nth, hold, fresh_finds, concurrent_change, None).await
+}
+
+/// [`finds_with_hold_at`], with the product's own thread paused for the
+/// `pause`'s duration at each hit of the `pause`'s site that comes before the
+/// hold: a step made slow between two sites, as a loaded host makes it. The
+/// `pause`'s site may be the hold's own: the pause is then made at the hit
+/// that begins the hold, before the hold's start is stamped.
+pub(super) async fn finds_with_hold_and_pause_at(
+    site: Site,
+    nth: usize,
+    hold: Hold,
+    fresh_finds: usize,
+    concurrent_change: bool,
+    pause: Option<(Site, Duration)>,
+) -> Found {
     let script = acquisition_denial::Script::for_approved();
     script.arm_fresh_finds(fresh_finds);
     let report = Report::new(script.tools().result_tool());
@@ -195,6 +243,32 @@ pub(super) async fn finds_with_hold_at(
         if matches!(at, Site::OriginalNotNow | Site::HelperNotNow) {
             answered_not_now.lock().unwrap().push((at, key.to_owned()));
             return None;
+        }
+        // A site reached before the hold: its instant is kept (the last one
+        // of each site), and the control's pause is made with nothing of the
+        // row held. The hold's own hit is such a site too: its instant is
+        // kept and its pause is made before the hold's start is stamped.
+        let before_hold = {
+            let mut seen = seen.lock().unwrap();
+            let before_hold = seen.start.is_none();
+            if before_hold {
+                let now = Instant::now();
+                match seen
+                    .before_hold
+                    .iter_mut()
+                    .find(|(reached, _)| *reached == at)
+                {
+                    Some(reached) => reached.1 = now,
+                    None => seen.before_hold.push((at, now)),
+                }
+            }
+            before_hold
+        };
+        if before_hold
+            && let Some((paused, pause)) = pause
+            && at == paused
+        {
+            std::thread::sleep(pause);
         }
         if at != site {
             return None;
@@ -267,11 +341,11 @@ pub(super) async fn finds_with_hold_at(
                 tokio::join!(fixture.finish_within(&first, deadline), answered, fresh);
             let turn_completed = finished.is_ok();
             let (feedback, _, _) = script.observations();
-            let (start, from) = reached
-                .lock()
-                .unwrap()
-                .start
-                .expect("the Find reached the hold's site");
+            let (start, from, before_hold) = {
+                let reached = reached.lock().unwrap();
+                let (start, from) = reached.start.expect("the Find reached the hold's site");
+                (start, from, reached.before_hold.clone())
+            };
             let reads = fixture.source.owner.helper_admission_events_for_test()[from..]
                 .iter()
                 .filter(|event| **event == "publication_source_read")
@@ -287,6 +361,10 @@ pub(super) async fn finds_with_hold_at(
                 reads,
                 issued: issued.lock().unwrap().clone(),
                 answered_after: answered.duration_since(start),
+                answered_after_sites: before_hold
+                    .into_iter()
+                    .map(|(site, reached)| (site, answered.duration_since(reached)))
+                    .collect(),
                 first_row,
                 first_effect,
                 rows,
@@ -298,6 +376,18 @@ pub(super) async fn finds_with_hold_at(
     ))
     .catch_unwind()
     .await;
+    // Where the row stood when its deadline ended it, for the failure's
+    // text: a row that ends here says nothing else.
+    let stood = matches!(checked, Ok(Err(_))).then(|| {
+        let (feedback, _, dispatched) = script.observations();
+        format!(
+            "{} Find results reached the model, {dispatched} Finds were dispatched, {} requests \
+             were prepared for the first model call, the hold's site was hit {} times",
+            feedback.len(),
+            script.first_requests(),
+            reached.lock().unwrap().hits
+        )
+    });
     fixture.source.stop_custody_recovery();
     source_hold_probe::clear();
     report.release();
@@ -314,7 +404,10 @@ pub(super) async fn finds_with_hold_at(
             concurrent_change: *concurrent.lock().unwrap(),
             ..found
         },
-        Ok(Err(_)) => panic!("the Finds did not settle before the fixture deadline"),
+        Ok(Err(_)) => panic!(
+            "the Finds did not settle before the fixture deadline: {}",
+            stood.unwrap_or_default()
+        ),
         Err(payload) => std::panic::resume_unwind(payload),
     }
 }
@@ -541,4 +634,96 @@ async fn publication_source_refused_work_is_never_reissued_and_no_effect_runs_tw
         "no grant was appended twice"
     );
     assert_eq!(found.helpers, 2, "each work's helper source retained once");
+}
+
+// The original's first model request refused before any response, and
+// prepared again. Another actor's owner change of the owner's publication is
+// in progress while the provider prepares that request, so the provider
+// answers Core's refusal to rebuild and sends nothing. Core waits the change
+// out and prepares the same model operation again. That attempt is the same
+// model call: the model makes its first Find in it, once, and the Find admits
+// its helper. The product promises this second preparation (the first
+// input's custody settling in the background changes the same owners), so
+// every row over this scripted model meets it on a loaded runner.
+//
+// RED before the fix: the scripted model served the Find to the first
+// physical request only. The request prepared again got the plain answer,
+// the turn completed with no Find, and a row waiting for the Find's result
+// ended at its fixture deadline. This row's red is its first count: that
+// script knew one request of the first model call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_model_request_prepared_again_still_makes_its_find() {
+    let script = acquisition_denial::Script::for_approved();
+    let report = Report::new(script.tools().result_tool());
+    let (fixture, _runtime_store) =
+        Fixture::for_configured_helper_report(script.clone(), report.clone()).await;
+    let publication = fixture.source.owner.publication_for_test().clone();
+    script.around_first_request(move |handle| {
+        // The change is held on a thread of its own from before the
+        // provider's handling until just after it.
+        let (held, holding) = std::sync::mpsc::sync_channel(0);
+        let (end, ended) = std::sync::mpsc::sync_channel::<()>(0);
+        let change = std::thread::spawn(move || {
+            let change = publication.begin_owner_change();
+            let _ = held.send(change.is_ok());
+            let _ = ended.recv();
+            drop(change);
+        });
+        assert_eq!(
+            holding.recv().ok(),
+            Some(true),
+            "the control's owner change began"
+        );
+        handle();
+        drop(end);
+        change.join().unwrap();
+    });
+    start_custody_recovery(&fixture);
+    let checked = std::panic::AssertUnwindSafe(tokio::time::timeout(
+        WAIT,
+        Box::pin(async {
+            let first = fixture.submit().await;
+            let finished = fixture.finish(&first).await;
+            assert!(
+                finished.is_ok(),
+                "the original's turn completed: {finished:?}"
+            );
+            assert!(
+                script.first_requests() >= 2,
+                "the first model request was refused and prepared again: {} prepared",
+                script.first_requests()
+            );
+            let (feedback, _, entered) = script.observations();
+            assert_eq!(
+                feedback.len(),
+                1,
+                "the request prepared again made the first Find: {feedback:?}"
+            );
+            assert!(!feedback[0].is_error, "{}", reply(&feedback[0]));
+            assert_eq!(
+                reply(&feedback[0])["worker"]["state"],
+                "input_admitted",
+                "{}",
+                reply(&feedback[0])
+            );
+            assert_eq!(entered, 1, "the Find was dispatched once");
+        }),
+    ))
+    .catch_unwind()
+    .await;
+    fixture.source.stop_custody_recovery();
+    report.release();
+    report.leaf.context.lock().unwrap().take();
+    let cleanup = fixture.shutdown().await;
+    let recovery = fixture.source.join_custody_recovery().await;
+    assert!(cleanup.is_ok(), "{cleanup:?}");
+    assert!(
+        recovery.is_ok(),
+        "the custody recovery joined: {recovery:?}"
+    );
+    match checked {
+        Ok(Ok(())) => (),
+        Ok(Err(_)) => panic!("the turn did not settle before the fixture deadline"),
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
 }

@@ -169,9 +169,13 @@ describe("contextual transcript controls", () => {
         draft="" sending={false} staged={[]} onDraftChange={vi.fn()} onStagedChange={vi.fn()} onSend={vi.fn()} />);
       const rail = view.container.querySelector<HTMLElement>(".conv-turn-rail")!;
       const body = view.container.querySelector<HTMLElement>(".conv__body")!;
-      const observer = observations.find(item => item.nodes.has(rail));
-      expect(observer?.nodes.has(body)).toBe(true);
-      expect(observer?.nodes.has(body.parentElement!)).toBe(true);
+      // The rail's observer watches the transcript and its pane. It does not
+      // watch the rail: its callback resizes the rail, after the frame's
+      // layout, and an observation of the rail could not be delivered in the
+      // same frame (the browser reports a resize observer loop for it).
+      const observer = observations.find(item => item.nodes.has(body) && item.nodes.has(body.parentElement!));
+      expect(observer).toBeDefined();
+      expect(observations.some(item => item.nodes.has(rail))).toBe(false);
       expect(rail.style.top).toBe("76px");
       expect(rail.style.bottom).toBe("264px");
       transcriptBottom = 700;

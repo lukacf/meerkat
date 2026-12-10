@@ -112,6 +112,11 @@ const JSON_OUT = arg("json", null);
 // Windowed transcript equivalence (#544): the same filled history rendered
 // windowed and unwindowed must look identical at every scroll position.
 const EQUIVALENCE = Boolean(arg("equivalence", false));
+// The composer's height: its text input is two lines tall, one line taller
+// for each further line of the draft up to ten, and scrolls inside itself
+// beyond that. Checked on the rendered console with real keys, a real paste
+// and real deletion, in one chat and in two side by side.
+const COMPOSER_ROWS = Boolean(arg("composer-rows", false));
 const MAX_MOUNTED_ELEMENTS = arg("max-mounted-elements", null) === null ? null : Number(arg("max-mounted-elements"));
 const HEADED = Boolean(arg("headed", false));
 const FILL = !arg("no-fill", false);
@@ -1242,11 +1247,253 @@ async function pinning(page, turns) {
   return failures;
 }
 
+/// What a composer shows for its draft. Read two frames after the last
+/// input, so that a height the composer owed the transcript for one frame
+/// has been settled. `lines` is the draft's own line count, by a measure
+/// that is not the composer's: the textarea's content height when it is
+/// given no height and no scrollbar, at its own width.
+async function composerState(page, selector) {
+  return page.evaluate((sel) => new Promise((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => {
+      const textarea = document.querySelector(sel);
+      const input = textarea.closest(".composer__input") ?? textarea.parentElement;
+      const conv = textarea.closest(".conv");
+      const body = conv.querySelector(".conv__body");
+      const composer = conv.querySelector(".composer");
+      const style = getComputedStyle(textarea);
+      const line = Number.parseFloat(style.lineHeight);
+      const pad = Number.parseFloat(style.paddingTop) + Number.parseFloat(style.paddingBottom);
+      const scrollTop = textarea.scrollTop;
+      const shown = {
+        height: input.getBoundingClientRect().height,
+        overflow: textarea.scrollHeight - textarea.clientHeight,
+        scrollbar: textarea.offsetWidth - textarea.clientWidth,
+        // In view: within half a line of the draft's end (a caret is shown
+        // by its own height, which is less than its line's).
+        atEnd: scrollTop + textarea.clientHeight >= textarea.scrollHeight - line / 2,
+      };
+      const kept = { height: textarea.style.height, overflowY: textarea.style.overflowY };
+      textarea.style.height = "0px";
+      textarea.style.overflowY = "hidden";
+      const lines = Math.round((textarea.scrollHeight - pad) / line);
+      textarea.style.height = kept.height;
+      textarea.style.overflowY = kept.overflowY;
+      textarea.scrollTop = scrollTop;
+      resolve({
+        lines,
+        rows: (shown.height - pad) / line,
+        overflow: shown.overflow,
+        scrollbar: shown.scrollbar,
+        scrollTop,
+        atEnd: shown.atEnd,
+        offEdge: Math.round(body.scrollHeight - body.scrollTop - body.clientHeight),
+        covered: Math.round(body.getBoundingClientRect().bottom - composer.getBoundingClientRect().top),
+        breaks: textarea.value.split("\n").length,
+        value: textarea.value,
+        line,
+        width: textarea.clientWidth,
+      });
+    }, 0)));
+  }), selector);
+}
+
+/// The composer's height for one draft: two lines tall up to two lines, as
+/// tall as the draft up to ten, ten and scrolling inside beyond. Prints the
+/// state and returns what is wrong with it.
+function judgeComposer(label, state, edge) {
+  const problems = [];
+  const want = Math.min(10, Math.max(2, state.lines));
+  if (Math.abs(state.rows - want) > 0.05) problems.push(`the input is ${fmt2(state.rows)} lines tall for a draft of ${state.lines}, not ${want}`);
+  if (state.lines > 10) {
+    // More than a rounded pixel: a line is out of view.
+    if (state.overflow <= state.line / 2) problems.push("a draft of more than ten lines does not scroll inside the input");
+  } else {
+    if (state.overflow > 1) problems.push(`${state.overflow}px of the draft are out of view`);
+    if (state.scrollTop > 1) problems.push(`the input is scrolled ${state.scrollTop}px inside`);
+    if (state.scrollbar > 0) problems.push("the input shows a scrollbar for a draft that fits");
+  }
+  if (state.offEdge - edge > 1) problems.push(`the transcript is ${state.offEdge - edge}px off its live edge`);
+  if (state.covered > 0) problems.push(`the composer covers ${state.covered}px of the transcript`);
+  process.stdout.write(
+    `[typing-lag-browser] composer ${label}: draft of ${state.lines} line(s) (${state.breaks} by line breaks), ` +
+      `input ${fmt2(state.rows)} line(s) tall${state.overflow > 1 ? `, ${state.overflow}px scroll inside` : ""}` +
+      `${problems.length ? ` FAIL ${problems.join("; ")}` : ""}\n`,
+  );
+  return problems.map((problem) => `composer ${label}: ${problem}`);
+}
+
+async function composerRowsCheck(browser, baseUrl, panes) {
+  const failures = [];
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: DPR });
+  await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: baseUrl });
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  // An undelivered resize observation is reported to the window, not thrown.
+  await page.addInitScript(() => {
+    window.__windowErrors = [];
+    window.addEventListener("error", (event) => window.__windowErrors.push(String(event.message)));
+  });
+  await page.goto(`${baseUrl}/?turns=60${panes === 2 ? "&panes=2" : ""}`);
+  await page.waitForFunction(() => document.querySelectorAll("[data-chat-turn-index]").length > 0, null, { timeout: 120_000 });
+  const first = 'textarea[data-testid="chat-composer:router:main"]';
+  const second = 'textarea[data-testid="chat-composer:identity:agent-001"]';
+  const where = panes === 2 ? "two chats side by side, " : "";
+  // At the live edge, where an operator types.
+  await page.evaluate(() => {
+    for (const body of document.querySelectorAll(".conv__body")) body.scrollTop = body.scrollHeight;
+  });
+  await page.waitForTimeout(1000);
+  const newline = () => page.keyboard.press("Shift+Enter");
+  const clear = async () => {
+    await page.keyboard.press("Control+A");
+    await page.keyboard.press("Backspace");
+  };
+  const check = async (selector, label, edge) => {
+    const state = await composerState(page, selector);
+    failures.push(...judgeComposer(`${where}${label}`, state, edge));
+    return state;
+  };
+
+  await page.click(first);
+  const edge = (await composerState(page, first)).offEdge;
+  await check(first, "empty", edge);
+  // Typed, one numbered line at a time.
+  for (let line = 1; line <= 12; line += 1) {
+    if (line > 1) await newline();
+    await page.keyboard.type(String(line));
+    const state = await check(first, `${line} numbered line(s) typed`, edge);
+    if (state.breaks !== line) failures.push(`composer ${where}typing: the draft holds ${state.breaks} lines after ${line} were typed`);
+    if (line > 10 && !state.atEnd) failures.push(`composer ${where}typing line ${line}: the line being typed is out of view`);
+  }
+  // Deleted again, a character at a time.
+  for (const left of [11, 10, 9, 7, 3, 2, 1]) {
+    for (let presses = 0; presses < 60; presses += 1) {
+      const lines = await page.evaluate((sel) => document.querySelector(sel).value.split("\n").length, first);
+      if (lines <= left) break;
+      await page.keyboard.press("Backspace");
+    }
+    const state = await check(first, `deleted back to ${left} line(s)`, edge);
+    if (state.breaks !== left) failures.push(`composer ${where}deleting: the draft holds ${state.breaks} lines, not ${left}`);
+  }
+  await clear();
+  await check(first, "cleared", edge);
+  // Pasted: eleven lines at once.
+  await page.evaluate((text) => navigator.clipboard.writeText(text), Array.from({ length: 11 }, (_, i) => `pasted line ${i + 1}`).join("\n"));
+  await page.keyboard.press("Control+V");
+  const pasted = await check(first, "eleven lines pasted", edge);
+  if (pasted.breaks !== 11) failures.push(`composer ${where}paste: the draft holds ${pasted.breaks} lines, not the 11 pasted`);
+  await clear();
+  await check(first, "paste deleted", edge);
+  // One long line, which wraps at the input's width: lines without a break.
+  const words = "the quick brown fox jumps over the lazy dog and ";
+  let wrapped = await composerState(page, first);
+  for (const upTo of [2, 3, 5, 10, 11, 13]) {
+    for (let chunks = 0; chunks < 400 && wrapped.lines < upTo; chunks += 1) {
+      await page.keyboard.type(words);
+      wrapped = await composerState(page, first);
+    }
+    wrapped = await check(first, `one long line wrapped to ${upTo} or more`, edge);
+    if (wrapped.breaks !== 1) failures.push(`composer ${where}wrapping: the draft holds ${wrapped.breaks} line breaks`);
+  }
+  // Deleted back across the cap: ten wrapped lines fit again, with no scrollbar left.
+  for (const downTo of [10, 4, 2]) {
+    for (let presses = 0; presses < 4000 && wrapped.lines > downTo; presses += 1) {
+      await page.keyboard.press("Backspace");
+      if (presses % 8 === 7) wrapped = await composerState(page, first);
+    }
+    while (wrapped.lines > downTo) {
+      await page.keyboard.press("Backspace");
+      wrapped = await composerState(page, first);
+    }
+    wrapped = await check(first, `the long line deleted back to ${downTo} wrapped line(s)`, edge);
+  }
+  await clear();
+  // Shift+Enter keeps a line in the draft; Enter sends it, and the input is two lines again.
+  await page.keyboard.type("a");
+  await newline();
+  await page.keyboard.type("b");
+  await newline();
+  await page.keyboard.type("c");
+  const beforeSend = await check(first, "three lines before a send", edge);
+  if (beforeSend.value !== "a\nb\nc") failures.push(`composer ${where}Shift+Enter: the draft is ${JSON.stringify(beforeSend.value)}`);
+  await page.keyboard.press("Enter");
+  await page.waitForFunction((sel) => document.querySelector(sel).value === "", first, { timeout: 10_000 });
+  const afterSend = await composerState(page, first);
+  failures.push(...judgeComposer(`${where}after a send`, afterSend, afterSend.offEdge));
+  if (afterSend.rows > 2.05) failures.push(`composer ${where}after a send: the input is ${fmt2(afterSend.rows)} lines tall`);
+
+  if (panes === 2) {
+    // The second chat's input follows its own draft, and the first one's does not move.
+    await page.click(second);
+    const secondEdge = (await composerState(page, second)).offEdge;
+    for (let line = 1; line <= 5; line += 1) {
+      if (line > 1) await newline();
+      await page.keyboard.type(String(line));
+    }
+    await check(second, "second chat, five lines typed", secondEdge);
+    const firstNow = await composerState(page, first);
+    if (Math.abs(firstNow.rows - 2) > 0.05) failures.push(`composer ${where}the first chat's input is ${fmt2(firstNow.rows)} lines tall while the second holds five lines`);
+    await page.keyboard.type(` ${words.repeat(12)}`);
+    await check(second, "second chat, its last line wrapped", secondEdge);
+  }
+
+  // The composer's measure is laid out as the textarea is: the same text
+  // properties, so the same wraps. (A tree without the measure has no row to
+  // compare; its heights have already failed above.)
+  const parity = await page.evaluate((sel) => {
+    const textarea = document.querySelector(sel);
+    const measure = textarea.closest(".composer__input")?.querySelector(".composer__measure");
+    if (!measure) return null;
+    const names = [
+      "fontFamily", "fontSize", "fontWeight", "fontStyle", "fontStretch", "fontVariant", "fontKerning", "fontFeatureSettings",
+      "lineHeight", "letterSpacing", "wordSpacing", "textTransform", "textIndent", "textRendering", "tabSize",
+      "whiteSpace", "overflowWrap", "wordBreak", "lineBreak", "hyphens", "direction", "paddingLeft", "paddingRight", "paddingTop", "paddingBottom",
+    ];
+    const a = getComputedStyle(textarea);
+    const b = getComputedStyle(measure);
+    const c = getComputedStyle(measure, "::after");
+    const differing = [];
+    for (const name of names) {
+      const mine = name.startsWith("padding") ? b[name] : c[name];
+      if (a[name] !== mine) differing.push(`${name}: textarea ${a[name]}, measure ${mine}`);
+    }
+    const composer = textarea.closest(".composer");
+    const input = textarea.closest(".composer__input");
+    if (getComputedStyle(composer).fontSize !== getComputedStyle(input).fontSize) {
+      differing.push(`font size: composer ${getComputedStyle(composer).fontSize}, input ${getComputedStyle(input).fontSize}`);
+    }
+    if (Math.abs(measure.clientWidth - textarea.clientWidth) > 0.5) differing.push(`width: textarea ${textarea.clientWidth}, measure ${measure.clientWidth}`);
+    return { differing, compared: names.length };
+  }, first);
+  if (parity) {
+    process.stdout.write(`[typing-lag-browser] composer ${where}measure and textarea: ${parity.compared} text properties compared, ${parity.differing.length} differ\n`);
+    for (const difference of parity.differing) failures.push(`composer ${where}measure differs from the textarea in ${difference}`);
+  }
+  const windowErrors = await page.evaluate(() => window.__windowErrors);
+  for (const message of [...errors, ...windowErrors]) failures.push(`composer ${where}page error: ${message}`);
+  await context.close();
+  return failures;
+}
+
 async function main() {
   await buildHarness();
   const server = await serve();
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
   const browser = await chromium.launch({ headless: !HEADED, args: EQUIVALENCE ? PIXEL_STABLE_TEXT : [] });
+  if (COMPOSER_ROWS) {
+    try {
+      const failures = [];
+      for (const panes of [1, 2]) failures.push(...await composerRowsCheck(browser, baseUrl, panes));
+      for (const failure of failures) process.stdout.write(`[typing-lag-browser] FAIL ${failure}\n`);
+      if (failures.length) process.exitCode = 1;
+      else process.stdout.write("[typing-lag-browser] the composer is as tall as its draft, from two lines to ten, in one chat and in two\n");
+    } finally {
+      await browser.close();
+      server.close();
+    }
+    return;
+  }
   if (EQUIVALENCE) {
     try {
       const failures = [];

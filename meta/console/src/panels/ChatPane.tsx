@@ -62,6 +62,7 @@ import {
   selectImageTransferFiles,
   stripConsoleBlobReferencesFromText,
 } from "../lib/composer-attachment-text";
+import { COMPOSER_MIN_ROWS, composerRows } from "../lib/composer-rows";
 import { countRender } from "../lib/render-counts";
 import { useTurnWindow, type TurnWindow } from "./transcript-window";
 import { ChatHeader, runningToolOf } from "./chat-header";
@@ -1863,12 +1864,66 @@ const ComposerTextarea = React.memo(function ComposerTextarea({
     setAppliedExternal(externalValue.at);
     setValue(externalValue.value);
   }
+  // The input is as tall as its draft, from two lines to ten (`composerRows`).
+  // The draft's height is read from a hidden copy of it, laid out at the
+  // input's own width, in a resize observer: after the frame's layout, so a
+  // keystroke reads no geometry, and only when the copy's height changes,
+  // which is when the draft gains or loses a line.
+  const inputRef = React.useRef<HTMLDivElement | null>(null);
+  const measureRef = React.useRef<HTMLDivElement | null>(null);
+  React.useLayoutEffect(() => {
+    const input = inputRef.current;
+    const measure = measureRef.current;
+    if (!input || !measure || typeof ResizeObserver === "undefined") return undefined;
+    // The chat's flex item: what the transcript above makes room for.
+    const composer = input.closest<HTMLElement>(".composer");
+    let rows = Number(input.style.getPropertyValue("--composer-rows")) || COMPOSER_MIN_ROWS;
+    let owed = 0;
+    let settle = 0;
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      if (!entry) return;
+      const lineHeight = Number.parseFloat(getComputedStyle(measure).lineHeight);
+      const next = composerRows(entry.contentRect.height, lineHeight);
+      input.toggleAttribute("data-fits", !next.scrolls);
+      if (next.rows === rows) return;
+      // The input takes its height in this frame, written to the element and
+      // not through a render, which would come a frame late. The transcript
+      // above must not change size in this frame: its own observer could no
+      // longer be told before the paint (the browser reports a resize
+      // observer loop instead). So the composer covers, or uncovers, the
+      // rows it owes for this one frame, and the next frame settles them,
+      // where the transcript's observer is told in time.
+      owed += next.rows - rows;
+      rows = next.rows;
+      input.style.setProperty("--composer-rows", String(rows));
+      if (!composer || typeof requestAnimationFrame !== "function") return;
+      composer.style.setProperty("--composer-rows-owed", String(owed));
+      if (settle) return;
+      settle = requestAnimationFrame(() => {
+        settle = 0;
+        owed = 0;
+        composer.style.removeProperty("--composer-rows-owed");
+      });
+    });
+    observer.observe(measure);
+    return () => {
+      observer.disconnect();
+      if (settle) cancelAnimationFrame(settle);
+      composer?.style.removeProperty("--composer-rows-owed");
+    };
+  }, []);
   return (
     <>
-      {/* A fixed-size, strictly contained block: the textarea's per-keystroke
-          layout stops here instead of re-laying out the transcript beside it.
-          It must not be a flex item, which can never be a relayout boundary. */}
-      <div className="composer__input">
+      {/* A strictly contained block of a set height: the textarea's
+          per-keystroke layout stops here instead of re-laying out the
+          transcript beside it. It must not be a flex item, which can never
+          be a relayout boundary. */}
+      <div className="composer__input" ref={inputRef}>
+      {/* The draft's copy, for its height alone. The text is the attribute's,
+          shown by the stylesheet: it is in no text node, so it is not read
+          out, found or selected a second time. */}
+      <div className="composer__measure" ref={measureRef} data-value={value} aria-hidden="true" />
       <textarea
         placeholder={
           readOnly
@@ -1888,7 +1943,7 @@ const ComposerTextarea = React.memo(function ComposerTextarea({
         }}
         onBlur={onBlur}
         onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); onSubmit(); } }}
-        rows={2}
+        rows={COMPOSER_MIN_ROWS}
         data-testid={`chat-composer:${identity}`}
       />
       </div>
@@ -2416,21 +2471,26 @@ export function ChatPane({
     const measureBand = () => {
       const paneBounds = pane.getBoundingClientRect();
       const bodyBounds = body.getBoundingClientRect();
-      nav.style.top = `${Math.max(0, bodyBounds.top - paneBounds.top) + 16}px`;
+      const top = Math.max(0, bodyBounds.top - paneBounds.top) + 16;
       // The latest control has a permanent lower gutter, even while hidden.
-      nav.style.bottom = `${Math.max(0, paneBounds.bottom - bodyBounds.bottom) + 64}px`;
+      const bottom = Math.max(0, paneBounds.bottom - bodyBounds.bottom) + 64;
+      nav.style.top = `${top}px`;
+      nav.style.bottom = `${bottom}px`;
       // Turn previews cap their width to the pane. The pane is deliberately
       // not a size container (see .conv__head-frame), so publish its width.
       nav.style.setProperty("--conv-pane-inline-size", `${paneBounds.width}px`);
+      // The rail's height is what its two offsets leave of the pane: it has
+      // no padding and no border. It is worked out here and not observed on
+      // the rail, which this callback itself resizes after the frame's
+      // layout: that observation could not be delivered in the same frame,
+      // and the browser reports a resize observer loop for it. Where nothing
+      // is laid out (jsdom) the height stays unmeasured.
+      if (paneBounds.height <= 0) return;
+      const height = Math.max(0, paneBounds.height - top - bottom);
+      setRailHeight((current) => (current === height ? current : height));
     };
-    const observer = new ResizeObserver((entries) => {
-      measureBand();
-      for (const entry of entries) {
-        if (entry.target === nav) setRailHeight(entry.contentRect.height);
-      }
-    });
+    const observer = new ResizeObserver(() => measureBand());
     measureBand();
-    observer.observe(nav);
     observer.observe(body);
     observer.observe(pane);
     return () => observer.disconnect();

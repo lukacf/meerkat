@@ -773,15 +773,18 @@ mod deny_names_tests {
     }
 
     /// All eight identity tool names move, and a member build whose role put
-    /// no entry on it gets its where-mounted entries from the hook.
+    /// no entry on it gets its where-mounted entries from the hook. The own
+    /// gate the hook emptied stays set: a member build always names its gate,
+    /// and a build that named none would be given the gate its session
+    /// recorded as its own.
     #[test]
     fn every_identity_tool_name_of_the_own_gate_moves() {
         let req = a_gated_build_after_the_hook(true, None, a_gate_of(&IDENTITY_TOOLS), None);
         let build = build_of(&req);
-        assert!(
-            gated_tool_names(build.grant_gated_tools.as_ref()).is_empty(),
-            "the own gate after the hook: {:?}",
-            build.grant_gated_tools
+        assert_eq!(
+            build.grant_gated_tools.as_ref(),
+            Some(&GrantGatedTools::default()),
+            "the own gate after the hook: emptied, and still set"
         );
         let mut expected: Vec<String> = IDENTITY_TOOLS
             .iter()

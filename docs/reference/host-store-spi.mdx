@@ -229,9 +229,10 @@ About half of a segmented round's bytes at 16 MiB is the manifest. The save
 that re-bases the scope sends the live document once: 5.0, 9.8 and 18.8 MB
 in these three runs, in 1, 3 and 4 batches.
 
-What it does not change: a call that names a session waits for that
-session's scope, and a save holds the scope until its batch settled. A read
-of a session's state therefore still queues behind a save in flight. With
+What it does not change: a save holds its session's scope until its batch
+settled, and a call that names the session waits for that scope. The reads
+of the session's committed state do not wait for it (see
+[Reads While A Save Is In Flight](#reads-while-a-save-is-in-flight)). With
 segmented documents that save is one small batch, where a whole document
 takes its chunk batches and then the commit batch.
 
@@ -980,6 +981,79 @@ pinned entries are all inline and whose other kinds hold at most 2048 scopes
 each, takes at open one `acquire_fence`, three `list_heads` calls for the
 sessions and one for each other kind, and the `read_rows` calls of that one
 session.
+
+## Reads While A Save Is In Flight
+
+This section is informative. It says what a reader of a session is told
+while your store has not yet answered a save of that session, and what Core
+keeps in memory to answer. Nothing in it changes what your store is asked:
+Core makes no read it did not make before.
+
+A save changes Core's memory of the session first and holds the session's
+scope until its batch settled, so that no reader is told a state your store
+may not hold. For the reads a read of one session makes, Core keeps their
+answers as they stood when the session's last batch landed, and answers
+from there without waiting for the scope:
+
+- **The session's status**: its catalog entry (what the session list
+  answers for it), its machine lifecycle record and the observation of it.
+  Core's memory holds these for every session of the realm from the open
+  on, whether or not the session's rows were read. The answers are set
+  aside for a session the first time a read or a call names it; your store
+  is not asked for them.
+- **What needs the session's rows**: its stored authority, its boundary
+  authority, its resume observation, and its committed document as bytes and
+  decoded. Core holds these once the session's rows are in memory (see
+  [What Core Reads](#what-core-reads)).
+
+While a save is with your store these reads answer the state before it,
+whether or not your store has applied the batch already. They answer the
+save's state once its batch has landed, at the latest when the save's call
+has returned, and not before. What they answer is what your store holds or
+held: a process that opens over the store right after such a read reads the
+same state or a later one, never an older one.
+
+A session whose rows were not read yet is loaded by the first call that
+needs them, and a save is such a call: it reads the session's rows from your
+store and then sends its batch. The status answers at once during both. A
+read of the document waits for the rows to arrive and answers then, with
+the batch still at your store; it does not wait for the batch.
+
+A save whose batch did not land, or whose outcome Core does not know,
+poisons the session's scope (see [Errors](#errors)). From then on these reads
+answer the scope's refusal, as every call on the session does. They do not
+answer the state from before the save, because the batch may have landed.
+A read of another session still answers.
+
+Still waiting for a save in flight:
+
+- **A read that answers for every session**: the session listing
+  (`SessionService::list`, `session/list`) and the delivery authority
+  listing. They run only while no save of the realm is between its change
+  of memory and your store's answer, so that they never read a batch whose
+  outcome is unknown, and they refuse while any session's scope is poisoned.
+  The controller custody needs the same moment, and is refused, not kept
+  waiting, while a save is in flight.
+- **A read with an argument of its own**: one input's state, one boundary
+  receipt.
+- **The run's candidate document**, the session's input states as a whole,
+  and the lifecycle of its background operations.
+- **Every call that changes the session.**
+
+What this costs in memory, measured on Core's in-memory test store in an
+unoptimised build:
+
+- About 1.3 KB for the status of each session that a read or a call has
+  named since the open, and nothing for a session nothing has asked about.
+  Taking it costs about 28 microseconds at that first read or call.
+- About 4 KB in its place for a session whose rows are in memory, whatever
+  the length of its document: the document itself is not copied. Taking it
+  costs about 55 microseconds at each save.
+- While a save of a new document is with your store, the previous document
+  stays in memory beside the new one until the batch settled. A whole
+  document of 64 KiB or more was kept for that time already, by Core's
+  record of what your store holds. A whole document under 64 KiB, and a
+  segmented document of any length, is kept for that time by this alone.
 
 ## Retention
 

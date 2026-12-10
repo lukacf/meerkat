@@ -893,8 +893,8 @@ jobs:
     if: ${{ needs.changes.outputs.machine_authority_changed == 'true' }}
     runs-on: ubuntu-24.04
     # nightly.yml's limit for the same step (its machine-verify job, whose
-    # comment gives the readings behind the 120 minutes).
-    timeout-minutes: 120
+    # comment gives the readings behind the 150 minutes).
+    timeout-minutes: 150
     env:
       RUSTC_WRAPPER: sccache
       # A dedicated runner has no Cargo lock contention, so keep xtask under

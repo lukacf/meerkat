@@ -799,6 +799,15 @@ where
     materialize_nonpersistent_session_resume_verdict_inner(session_service, session_id).await
 }
 
+/// How many times one resume verdict of a service without a durable
+/// committed boundary observes the session's authority, loads its body and
+/// observes again, while the two observations differ. A write of the session
+/// that commits during one load is read by the next; a session written
+/// during every load is answered as changed authority
+/// ([`ResumeRejectionKind::AuthorityChangedDuringMaterialization`]), which a
+/// later verdict reads again.
+const NONPERSISTENT_RESUME_BRACKETS: usize = 4;
+
 async fn materialize_nonpersistent_session_resume_verdict_inner<S>(
     session_service: &S,
     session_id: &SessionId,
@@ -806,18 +815,29 @@ async fn materialize_nonpersistent_session_resume_verdict_inner<S>(
 where
     S: MobSessionService + ?Sized,
 {
-    let before = session_service
-        .observe_session_resume_authority(session_id)
-        .await?;
-    let load = session_service.load_session_for_resume(session_id).await?;
-    let authority = session_service
-        .observe_session_resume_authority(session_id)
-        .await?;
-    if before != authority {
-        return Ok(
-            SessionResumeVerdict::authority_changed_during_materialization(session_id, authority),
-        );
-    }
+    let mut brackets = 0;
+    let (load, authority) = loop {
+        brackets += 1;
+        let before = session_service
+            .observe_session_resume_authority(session_id)
+            .await?;
+        let load = session_service.load_session_for_resume(session_id).await?;
+        let authority = session_service
+            .observe_session_resume_authority(session_id)
+            .await?;
+        if before == authority {
+            break (load, authority);
+        }
+        // The body was loaded between two different authorities: it is
+        // never served. Observe and load again.
+        if brackets >= NONPERSISTENT_RESUME_BRACKETS {
+            return Ok(
+                SessionResumeVerdict::authority_changed_during_materialization(
+                    session_id, authority,
+                ),
+            );
+        }
+    };
     let preparation = SessionResumePreparationReceipt::issue(
         session_id,
         &authority,
@@ -869,20 +889,33 @@ impl SessionActorMaterializationRoute {
         self,
         prepared: &meerkat_runtime::PreparedSessionMaterialization,
     ) -> Result<Self, SessionError> {
+        // Each arm's advance is built in a frame of its own. Awaited in
+        // place, the three futures were held by value in this function's
+        // frame, which lies beneath the store read the advance makes: a
+        // deep point of a member's provision at opt-level 0.
         match self {
             Self::Fresh => Ok(Self::Fresh),
             Self::Resume { preparation } => Ok(Self::Resume {
-                preparation: preparation.advance_after_machine_prepare(prepared).await?,
+                preparation: meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                    preparation.advance_after_machine_prepare(prepared)
+                })
+                .await?,
             }),
             Self::Revivable {
                 authorization,
                 preparation,
             } => Ok(Self::Revivable {
                 authorization,
-                preparation: preparation.advance_after_machine_prepare(prepared).await?,
+                preparation: meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                    preparation.advance_after_machine_prepare(prepared)
+                })
+                .await?,
             }),
             Self::AttachedActorRecovery { preparation } => Ok(Self::AttachedActorRecovery {
-                preparation: preparation.advance_after_machine_prepare(prepared).await?,
+                preparation: meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                    preparation.advance_after_machine_prepare(prepared)
+                })
+                .await?,
             }),
         }
     }
@@ -1509,6 +1542,24 @@ pub trait MobSessionService:
     /// Services without actors have nothing to wait for.
     async fn await_removed_actor_exit(&self, _session_id: &SessionId) {}
 
+    /// One read of the removed session actors this service still retains:
+    /// the session of each whose task has not finished, and how many were
+    /// ever retained (a count that only grows). It waits for nothing and
+    /// changes nothing.
+    ///
+    /// `None` is the default and means THIS SERVICE CANNOT ANSWER; it is
+    /// never "nothing pending". A mob over a service that answers `None`
+    /// cannot be observed idle. A wrapper forwards the read to the service
+    /// it wraps, as it forwards [`Self::await_removed_actor_exit`]; a
+    /// service that keeps no session actor task answers an empty read.
+    ///
+    /// Provisional: an observation-only read for a host's idle observation.
+    /// Not a stable contract; it may change or be removed in any release.
+    #[doc(hidden)]
+    fn removed_actor_exits_read(&self) -> Option<meerkat_session::RemovedActorExitsRead> {
+        None
+    }
+
     /// Record a typed system notice in the live session's durable transcript
     /// without a turn (no model call). The caller holds the runtime
     /// turn-finalization boundary and the actor is idle. Services without
@@ -1606,6 +1657,20 @@ pub trait MobSessionService:
             .iter()
             .map(|_| Err(meerkat_core::service::SessionInstructionError::DurabilityUnavailable))
             .collect()
+    }
+
+    /// Read a member session's committed product-guidance state (where the
+    /// session stands with each guidance the product gives it) without
+    /// materializing it.
+    async fn read_member_guidance(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<
+        meerkat_core::service::SessionGuidanceRead,
+        meerkat_core::service::SessionGuidanceReadError,
+    > {
+        let _ = session_id;
+        Err(meerkat_core::service::SessionGuidanceReadError::DurabilityUnavailable)
     }
 
     /// Stamp the member binding a dormant resume seat implies on the seat's
@@ -1845,6 +1910,17 @@ pub trait MobSessionService:
         <Self as SessionService>::subscribe_session_events_from(self, session_id, cursor)
             .await
             .map(AgentEventSubscription::from)
+    }
+
+    /// The exact live actor this host can still attest as a standalone mint.
+    /// A service with no such evidence answers `None`, never a conclusion from
+    /// an empty roster. Decorators forward the inner service's read. Neither
+    /// the service nor a decorator may queue a command on the calling actor.
+    async fn standalone_tool_caller_actor(
+        &self,
+        _session_id: &SessionId,
+    ) -> Option<meerkat_session::LiveSessionActorWitness> {
+        None
     }
 
     /// Whether this service satisfies the persistent-session contract required
@@ -2736,6 +2812,46 @@ pub trait MobSessionService:
         )))
     }
 
+    /// The inherited tool visibility of this same session, for rebuilding it.
+    /// A known unrestricted filter is a positive answer, not the absence of
+    /// metadata. Unlike a respawn this read does not need the launch policy.
+    ///
+    /// A service that already supplies the full predecessor handoff uses it.
+    /// Otherwise a durable service can answer from its committed document.
+    /// The bundled persistent service reads only the committed metadata.
+    async fn inherited_visibility_for_rebuild(
+        &self,
+        id: &SessionId,
+    ) -> Result<meerkat_core::InheritedVisibilityEvidence, SessionError> {
+        use meerkat_core::InheritedVisibilityEvidence;
+        match self.predecessor_tool_restrictions(id).await {
+            Ok(restrictions) => Ok(restrictions.inherited_visibility().cloned().map_or(
+                InheritedVisibilityEvidence::Unrestricted,
+                InheritedVisibilityEvidence::Ceiling,
+            )),
+            Err(unavailable @ SessionError::Unsupported(_))
+                if self.supports_persistent_sessions() =>
+            {
+                let Some(session) = self.load_persisted_session_tolerating_tail(id).await? else {
+                    return Err(unavailable);
+                };
+                if session.id() != id {
+                    return Err(SessionError::Agent(
+                        meerkat_core::error::AgentError::InternalError(format!(
+                            "tool visibility read for {id} returned a different session"
+                        )),
+                    ));
+                }
+                InheritedVisibilityEvidence::from_committed_session(&session).map_err(|error| {
+                    SessionError::Unsupported(format!(
+                        "inherited visibility for session {id}: {error}"
+                    ))
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Observe session-document visibility without requiring its contents.
     ///
     /// This is a raw backend observation for MobMachine's shutdown input, not
@@ -3094,6 +3210,24 @@ pub trait MobSessionService:
     ///
     /// The mob's Resume and Reset call this to restore persistence.
     async fn rearm_all_checkpointers(&self) {}
+
+    /// The background work of the archived session `session_id` that has
+    /// not ended, each named by the id its own read takes (a background
+    /// shell job's job id).
+    ///
+    /// A member's retirement reads it once its session's archive is done,
+    /// to record in its journal row which of the member's background shell
+    /// jobs were still not ended. `None` says this service cannot say (the
+    /// default: a service without archived sessions or without such work, a
+    /// session it does not hold or that is not archived); `Some` of an empty
+    /// list says none is left. It reads and ends nothing.
+    async fn archived_session_background_work_not_ended(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<Vec<String>>, SessionError> {
+        let _ = session_id;
+        Ok(None)
+    }
 }
 
 /// Execute the one typed actor-materialization pipeline while the caller owns
@@ -3165,6 +3299,19 @@ where
         let _ = session_id;
     }
 
+    // This service owns the retained exits. On wasm32 it retains none and
+    // cannot say whether a removed actor has finished: `None`.
+    fn removed_actor_exits_read(&self) -> Option<meerkat_session::RemovedActorExitsRead> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Some(meerkat_session::EphemeralSessionService::<B>::removed_actor_exits_read(self))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+    }
+
     async fn recorded_auth_binding(
         &self,
         auth_binding: &meerkat_core::AuthBindingRef,
@@ -3183,6 +3330,14 @@ where
             self, session_id,
         )
         .await
+    }
+
+    async fn inherited_visibility_for_rebuild(
+        &self,
+        id: &SessionId,
+    ) -> Result<meerkat_core::InheritedVisibilityEvidence, SessionError> {
+        meerkat_session::EphemeralSessionService::<B>::inherited_visibility_for_rebuild(self, id)
+            .await
     }
 
     async fn observe_member_status_view(
@@ -3639,6 +3794,13 @@ where
         meerkat_session::EphemeralSessionService::<B>::fork_source_tools(self, session_id).await
     }
 
+    async fn standalone_tool_caller_actor(
+        &self,
+        id: &SessionId,
+    ) -> Option<meerkat_session::LiveSessionActorWitness> {
+        self.standalone_mint_actor_witness(id).await
+    }
+
     async fn tool_catalog_view(
         &self,
         session_id: &SessionId,
@@ -3959,6 +4121,11 @@ where
         let _ = session_id;
     }
 
+    // Forwarded to the service that owns the retained exits.
+    fn removed_actor_exits_read(&self) -> Option<meerkat_session::RemovedActorExitsRead> {
+        Some(meerkat_session::PersistentSessionService::<B>::removed_actor_exits_read(self))
+    }
+
     async fn recorded_auth_binding(
         &self,
         auth_binding: &meerkat_core::AuthBindingRef,
@@ -4024,6 +4191,19 @@ where
         >,
     > {
         self.read_sessions_instructions(session_ids).await
+    }
+
+    async fn read_member_guidance(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<
+        meerkat_core::service::SessionGuidanceRead,
+        meerkat_core::service::SessionGuidanceReadError,
+    > {
+        <Self as meerkat_core::service::SessionServiceGuidanceExt>::read_session_guidance(
+            self, session_id,
+        )
+        .await
     }
 
     async fn bind_seated_member_session(
@@ -4789,6 +4969,14 @@ where
         .await
     }
 
+    async fn inherited_visibility_for_rebuild(
+        &self,
+        id: &SessionId,
+    ) -> Result<meerkat_core::InheritedVisibilityEvidence, SessionError> {
+        meerkat_session::PersistentSessionService::<B>::inherited_visibility_for_rebuild(self, id)
+            .await
+    }
+
     async fn session_known_to_archive_authority(
         &self,
         session_id: &SessionId,
@@ -4918,6 +5106,16 @@ where
         <Self as SessionService>::archive(self, session_id).await
     }
 
+    async fn archived_session_background_work_not_ended(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<Vec<String>>, SessionError> {
+        meerkat_session::PersistentSessionService::<B>::archived_session_background_work_not_ended(
+            self, session_id,
+        )
+        .await
+    }
+
     #[cfg(feature = "runtime-adapter")]
     async fn interrupt_with_machine_authority(
         &self,
@@ -5006,6 +5204,13 @@ where
         session_id: &SessionId,
     ) -> meerkat_core::fork_notice::ForkSeedSourceTools {
         meerkat_session::PersistentSessionService::<B>::fork_source_tools(self, session_id).await
+    }
+
+    async fn standalone_tool_caller_actor(
+        &self,
+        id: &SessionId,
+    ) -> Option<meerkat_session::LiveSessionActorWitness> {
+        self.standalone_mint_actor_witness(id).await
     }
 
     async fn tool_catalog_view(

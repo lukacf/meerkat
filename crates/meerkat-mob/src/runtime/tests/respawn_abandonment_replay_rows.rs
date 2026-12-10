@@ -336,3 +336,135 @@ async fn a_mob_whose_journal_holds_a_stale_abandonment_row_resumes_after_the_upg
     );
     resumed.shutdown().await.expect("shutdown resumed mob");
 }
+
+/// What a start makes of a hand-written journal of one name: the rows
+/// `kinds` after a fresh mob's own. Answers the cold read's rows
+/// (generation, retirement started) and the start's answer: the roster's
+/// generations with the members' statuses, or the refusal.
+async fn cold_rows_and_start_over(
+    kinds: Vec<MobEventKind>,
+) -> (Vec<(crate::ids::Generation, bool)>, Result<String, String>) {
+    let mob = ResumableMob::new();
+    let handle = mob.create().await;
+    let mob_id = handle.mob_id().clone();
+    crash_stop_and_release_routes(handle).await;
+    mob.events
+        .append_batch(
+            kinds
+                .into_iter()
+                .map(|kind| NewMobEvent {
+                    mob_id: mob_id.clone(),
+                    timestamp: None,
+                    kind,
+                })
+                .collect(),
+        )
+        .await
+        .expect("the hand-written rows");
+    let cold = mob
+        .storage()
+        .stored_roster(&mob_id)
+        .await
+        .expect("the stored roster")
+        .iter()
+        .map(|member| (member.generation, member.retirement_started))
+        .collect();
+    let start = match tokio::time::timeout(STEP, mob.resume()).await {
+        Err(_) => Err("no answer within the bound".to_string()),
+        Ok(Err(error)) => Err(error.to_string()),
+        Ok(Ok(resumed)) => {
+            let seated: Vec<crate::ids::Generation> = resumed
+                .list_all_members()
+                .await
+                .iter()
+                .map(|entry| entry.generation)
+                .collect();
+            let statuses: Vec<String> = resumed
+                .list_members_including_retiring()
+                .await
+                .iter()
+                .map(|member| format!("{:?}", member.status))
+                .collect();
+            resumed.shutdown().await.expect("shutdown resumed mob");
+            Ok(format!("generations {seated:?}, statuses {statuses:?}"))
+        }
+    };
+    (cold, start)
+}
+
+/// A JOURNAL A START REFUSES IS STILL ANSWERED BY THE COLD READ. The cold
+/// read of the stored roster (`MobStorage::stored_roster`) projects the
+/// journal and pairs its retirement rows as a start does; it does not
+/// replay the journal through the mob's machine, which is what refuses a
+/// journal. Two hand-written journals of one name, each a first life whose
+/// retirement started and has no retired row, followed by a seat row:
+///
+/// - of the NEXT generation (a successor seated before its predecessor's
+///   retired row): the start refuses the journal, its machine rejects the
+///   successor's seat; the cold read answers the successor, unmarked;
+/// - of the SAME generation: the start takes it and seats the first
+///   generation as retiring, which is what the cold row says.
+#[tokio::test]
+async fn a_start_over_a_seat_row_after_a_started_retirement_with_no_retired_row() {
+    let identity = AgentIdentity::from("seat-after-started");
+    let first = crate::ids::Generation::INITIAL;
+    let later = crate::ids::Generation::new(1);
+    let runtime = |generation| crate::ids::AgentRuntimeId::new(identity.clone(), generation);
+    let first_session = SessionId::new();
+    let spawned = |generation, fence, session: &SessionId| {
+        let mut event = crate::event::MemberSpawnedEvent::new(
+            identity.clone(),
+            generation,
+            crate::ids::FenceToken::new(fence),
+            runtime(generation),
+            ProfileName::from("worker"),
+        )
+        .with_bridge_member_ref(Some(crate::event::MemberRef::from_bridge_session_id(
+            session.clone(),
+        )));
+        event.runtime_mode = crate::MobRuntimeMode::TurnDriven;
+        MobEventKind::MemberSpawned(event)
+    };
+    let started = || MobEventKind::MemberRetirementStarted {
+        agent_identity: identity.clone(),
+        agent_runtime_id: runtime(first),
+        generation: first,
+        role: ProfileName::from("worker"),
+        releasing: None,
+        session_id: Some(first_session.clone()),
+        retiring_peer_endpoint: None,
+        preserve_machine_topology: false,
+        rotation: None,
+        cause: None,
+    };
+
+    let (cold, start) = cold_rows_and_start_over(vec![
+        spawned(first, 1, &first_session),
+        started(),
+        spawned(later, 2, &SessionId::new()),
+    ])
+    .await;
+    println!("ROW next generation: the cold read's rows {cold:?}");
+    println!("ROW next generation: the start {start:?}");
+    let (cold_same, start_same) = cold_rows_and_start_over(vec![
+        spawned(first, 1, &first_session),
+        started(),
+        spawned(first, 1, &first_session),
+    ])
+    .await;
+    println!("ROW same generation: the cold read's rows {cold_same:?}");
+    println!("ROW same generation: the start {start_same:?}");
+
+    assert_eq!(cold, vec![(later, false)]);
+    let refusal = start.expect_err("the start refuses a successor seated before the retired row");
+    assert!(
+        refusal.contains("recover_member_spawned"),
+        "the mob's machine refuses the successor's seat row: {refusal}"
+    );
+    assert_eq!(cold_same, vec![(first, true)]);
+    let served = start_same.expect("the start takes a same-generation seat row");
+    assert!(
+        served.contains("generations [Generation(0)]") && served.contains("Retiring"),
+        "the start seats the first generation as retiring, as the cold row says: {served}"
+    );
+}

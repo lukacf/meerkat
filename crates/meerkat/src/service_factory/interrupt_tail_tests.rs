@@ -69,14 +69,17 @@ pub(super) struct ScriptedModel {
     pub(super) release: Semaphore,
     /// When armed, the next `probe` call holds until the test releases it.
     tool_gate_armed: std::sync::atomic::AtomicBool,
-    tool_entered: Semaphore,
-    tool_release: Semaphore,
+    pub(super) tool_entered: Semaphore,
+    pub(super) tool_release: Semaphore,
+    /// How often the `probe` tool was executed: one per dispatch that
+    /// entered it, whatever the transcript holds.
+    pub(super) tool_runs: AtomicUsize,
     /// Builds the builder refuses, from the next one on: a session whose
     /// agent build fails is refused by its materialization.
     refused_builds: AtomicUsize,
     /// The turn-boundary state of the agent the builder built last: the
     /// session's live agent.
-    boundary: StdMutex<Option<meerkat_core::TransientTurnContextStateHandle>>,
+    pub(super) boundary: StdMutex<Option<meerkat_core::TransientTurnContextStateHandle>>,
 }
 
 impl ScriptedModel {
@@ -89,6 +92,7 @@ impl ScriptedModel {
             tool_gate_armed: std::sync::atomic::AtomicBool::new(false),
             tool_entered: Semaphore::new(0),
             tool_release: Semaphore::new(0),
+            tool_runs: AtomicUsize::new(0),
             refused_builds: AtomicUsize::new(0),
             boundary: StdMutex::new(None),
         }
@@ -99,7 +103,7 @@ impl ScriptedModel {
     }
 
     /// Hold the next `probe` call until the test releases it.
-    fn hold_next_tool_call(&self) {
+    pub(super) fn hold_next_tool_call(&self) {
         self.tool_gate_armed.store(true, Ordering::SeqCst);
     }
 
@@ -236,6 +240,7 @@ impl AgentToolDispatcher for ProbeTools {
     }
 
     async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
+        self.model.tool_runs.fetch_add(1, Ordering::SeqCst);
         if self.model.tool_gate_armed.swap(false, Ordering::SeqCst) {
             self.model.tool_entered.add_permits(1);
             self.model

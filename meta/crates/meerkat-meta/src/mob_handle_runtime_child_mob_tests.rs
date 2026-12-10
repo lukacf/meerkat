@@ -1694,12 +1694,79 @@ async fn a_child_root_with_no_children_is_released_for_a_successor() {
     stand_down_released(successor, 0).await;
 }
 
+/// Every entry under `root`, for a failure text: its path under `root`, its
+/// kind and size, and when it was created and last written, in milliseconds
+/// relative to `since` (`?` where the platform does not say). The first entry
+/// is `root` itself.
+fn state_dir_entries(root: &Path, since: std::time::SystemTime) -> String {
+    fn offset_ms(
+        at: std::io::Result<std::time::SystemTime>,
+        since: std::time::SystemTime,
+    ) -> String {
+        match at {
+            Ok(at) => match at.duration_since(since) {
+                Ok(after) => format!("+{}", after.as_millis()),
+                Err(before) => format!("-{}", before.duration().as_millis()),
+            },
+            Err(_) => String::from("?"),
+        }
+    }
+    fn described(name: &str, metadata: &std::fs::Metadata, since: std::time::SystemTime) -> String {
+        format!(
+            "{name} ({}, {} bytes, created {} ms, written {} ms)",
+            if metadata.is_dir() { "dir" } else { "file" },
+            metadata.len(),
+            offset_ms(metadata.created(), since),
+            offset_ms(metadata.modified(), since),
+        )
+    }
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            found.push(format!("{} (unreadable)", directory.display()));
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            match entry.metadata() {
+                Ok(metadata) => {
+                    found.push(described(&name, &metadata, since));
+                    if metadata.is_dir() {
+                        pending.push(path);
+                    }
+                }
+                Err(error) => found.push(format!("{name} (no metadata: {error})")),
+            }
+        }
+    }
+    found.sort();
+    let itself = match std::fs::metadata(root) {
+        Ok(metadata) => described(".", &metadata, since),
+        Err(error) => format!(". (no metadata: {error})"),
+    };
+    found.insert(0, itself);
+    found.join("; ")
+}
+
 /// A stand-down is terminal for the runtime's delivery owner as well: a
 /// runtime torn down without `UnifiedRuntime` (the root mob shut down, then
 /// the child stand-down) stops it, as `UnifiedRuntime`'s shutdown does. The
 /// owner kept running after the root was released, held by the composition
 /// the dropped runtime left behind, and an owner pass in flight when the
 /// state directory was removed recreated it with an empty runtime store.
+///
+/// The last fact reads the removed directory, so it holds for everything the
+/// stood-down runtime leaves behind, not for the owner alone: a council store
+/// operation of the state's aborted recovery sweep made the directory again,
+/// with an empty council store in it, while that store's operations still
+/// opened it through a door that creates. A directory that comes back is
+/// named entry by entry in the failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stand_down_stops_the_runtime_delivery_owner() {
     let dir = tempfile::tempdir().expect("state dir");
@@ -1724,32 +1791,55 @@ async fn a_stand_down_stops_the_runtime_delivery_owner() {
         .as_ref()
         .map(|delivery| (delivery.is_stopped(), delivery.owner_task_ended()));
     drop(runtime);
+    let dropped_at = std::time::SystemTime::now();
+    let before_removal = state_dir_entries(dir.path(), dropped_at);
     // Work the dropped runtime still finishes may close files in the
     // directory while it goes: remove it again until it is gone.
     let removal_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut removal_refusals = Vec::new();
     loop {
         match std::fs::remove_dir_all(dir.path()) {
             Ok(()) => break,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-            Err(error) => assert!(
-                std::time::Instant::now() < removal_deadline,
-                "remove the state dir: {error}"
-            ),
+            Err(error) => {
+                assert!(
+                    std::time::Instant::now() < removal_deadline,
+                    "remove the state dir: {error}"
+                );
+                removal_refusals.push(error.to_string());
+            }
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let removed_at = std::time::SystemTime::now();
     // The delivery owner sweeps its store every 5 s by default.
     let deadline = std::time::Instant::now() + Duration::from_secs(7);
     while !dir.path().exists() && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // What came back is named, at first sight and once more after its writer
+    // had time to finish: the entry names say which store, claim or lock was
+    // opened after the removal.
+    let came_back = if dir.path().exists() {
+        let first_sight = state_dir_entries(dir.path(), removed_at);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        format!(
+            "the removed state directory came back; at first sight [{first_sight}]; 500 ms \
+             later [{}]; before the removal, relative to the drop [{before_removal}]; removal \
+             refusals {removal_refusals:?}",
+            state_dir_entries(dir.path(), removed_at)
+        )
+    } else {
+        String::new()
+    };
     assert_eq!(
         (released, stopped, dir.path().exists()),
         (
             crate::child_mob_storage::ChildMobStandDownOutcome::Released { child_mobs: 0 },
             Some((true, true)),
             false
-        )
+        ),
+        "{came_back}"
     );
 }
 
@@ -2351,8 +2441,14 @@ async fn ingress_is_answered_while_a_member_cleanup_is_held() {
     ) {
         return;
     }
-    // A hang guard for each answer, inside the retirement's own budget.
-    let answer_bound = Duration::from_secs(20);
+    // A hang guard for each answer: it bounds a row whose mob never
+    // answers, and says nothing of how fast a mob answers. The row does not
+    // have to fit Core's bound for a retirement's caller (thirty seconds):
+    // whether the retirement is still held is read from the retirement's
+    // own watch below, not from whether its caller still waits. Beside the
+    // rest of the library's rows, on a host with fewer free processors than
+    // runnable threads, these answers have taken longer than that bound.
+    let answer_bound = Duration::from_mins(2);
     let dir = tempfile::tempdir().expect("state dir");
     let host = Host::new();
     let adapter = Arc::new(Mutex::new(None));
@@ -2382,14 +2478,38 @@ async fn ingress_is_answered_while_a_member_cleanup_is_held() {
     // while the test still holds it.
     adapter.test_set_unregister_caller_wait_grace(Duration::from_mins(2));
     let (entered, release) = adapter.test_hold_next_unregister_saga();
+    // The member the retirement is asked of: the watch below is its own.
+    let asked_of = child
+        .get_member(&AgentIdentity::from(CHILD_WORKERS[0]))
+        .await
+        .expect("roster read")
+        .expect("worker-a is seated")
+        .generation;
+    // The retire's answer and how long after the ask it came, taken where
+    // the retire returns.
     let retiring = {
         let child = child.clone();
-        tokio::spawn(async move { child.retire(AgentIdentity::from(CHILD_WORKERS[0])).await })
+        tokio::spawn(async move {
+            let asked_at = std::time::Instant::now();
+            let answer = child.retire(AgentIdentity::from(CHILD_WORKERS[0])).await;
+            (answer, asked_at.elapsed())
+        })
     };
-    tokio::time::timeout(Duration::from_secs(10), entered)
+    tokio::time::timeout(answer_bound, entered)
         .await
         .expect("worker-a's unregister saga reached the hold")
         .expect("the saga hold reports its entry");
+    // The retirement is the mob's own from its durable start: its caller
+    // may be answered that it is in progress, and it goes on.
+    let mut retirement = child
+        .retirement_settlement(&AgentIdentity::from(CHILD_WORKERS[0]))
+        .expect("the mob publishes worker-a's retirement");
+    assert!(
+        retirement.generation() == asked_of,
+        "the retirement the mob publishes is of the member the retire was asked of: {:?} and \
+         {asked_of:?}",
+        retirement.generation()
+    );
 
     // Unrelated ingress succeeds: admitted, and its turn completes.
     let sibling = tokio::time::timeout(
@@ -2470,18 +2590,42 @@ async fn ingress_is_answered_while_a_member_cleanup_is_held() {
         "worker-a's cleanup is still held: its registration stands"
     );
     assert!(
-        !retiring.is_finished(),
-        "worker-a's retirement is still waiting on its held cleanup"
+        !retirement.current().is_settled(),
+        "worker-a's retirement is still waiting on its held cleanup: {:?}",
+        retirement.current()
     );
 
     let _ = release.send(());
-    let retired = tokio::time::timeout(answer_bound, retiring)
+    let ended = tokio::time::timeout(answer_bound, retirement.settled())
         .await
-        .expect("the retirement completes once its cleanup is released")
-        .expect("the retirement task");
+        .expect("the retirement ends once its cleanup is released");
     assert!(
-        retired.is_ok(),
-        "worker-a's retirement completes once its cleanup is released: {retired:?}"
+        matches!(ended, Some(meerkat_mob::RetirementSettlement::Retired)),
+        "worker-a's retirement completes once its cleanup is released: {ended:?}"
+    );
+    // Its caller was answered that it completed, or, where the answers
+    // above outlasted Core's bound for a retirement's caller, that it was
+    // in progress: that answer is taken only when it came that long after
+    // the ask. The bound is meerkat-mob's `MEMBER_RETIRE_TOTAL_TIMEOUT`
+    // (`runtime/provisioner.rs`), thirty seconds in the build this binary
+    // links; the constant is private to that crate, so its value is
+    // written here.
+    let callers_bound = Duration::from_secs(30);
+    let (retired, answered_after) = tokio::time::timeout(answer_bound, retiring)
+        .await
+        .expect("the retirement's caller is answered")
+        .expect("the retirement task");
+    println!(
+        "ROW: worker-a's retire answered its caller {retired:?} {:.1} s after the ask",
+        answered_after.as_secs_f64()
+    );
+    let in_progress = retired
+        .as_ref()
+        .is_err_and(meerkat_mob::MobError::is_retirement_in_progress);
+    assert!(
+        retired.is_ok() || (in_progress && answered_after >= callers_bound),
+        "worker-a's retirement answers its caller: {retired:?} {:.1} s after the ask",
+        answered_after.as_secs_f64()
     );
     tokio::time::timeout(answer_bound, async {
         while adapter
@@ -3571,6 +3715,7 @@ async fn governed_bound_lifetime_of(
         None,
         None,
         Vec::new(),
+        meerkat::WorkGraphAttentionHostKeys::default(),
     )
     .await
     .expect("persistent spec")
@@ -4213,17 +4358,24 @@ async fn a_socket_composition_serves_one_member_across_the_root_and_the_child_mo
 
 /// The stock tool the rows below deny.
 const ASK_USER: &str = "ask_user";
+/// Meta's other stock tool, mounted where `ask_user` is.
+const ALERT_USER: &str = "alert_user";
 /// The comms tools every member of the rows' mob has, and the tool catalog's
 /// control tools, which every member has but one whose spawn carries
 /// external tools of its own.
-const DENY_NAME_COMMS_TOOLS: [&str; 5] = [
+const DENY_NAME_COMMS_TOOLS: [&str; 7] = [
+    "acknowledge_arrival",
     "peers",
     "reply_to_peer",
     "send_message",
     "send_request",
     "send_response",
+    "send_status",
 ];
 const DENY_NAME_CATALOG_TOOLS: [&str; 2] = ["tool_catalog_load", "tool_catalog_search"];
+/// The handover tool, which every member has: a member's session can be
+/// compacted.
+const DENY_NAME_HANDOVER_TOOL: &str = meerkat_core::COMPACTION_HANDOVER_TOOL_NAME;
 
 /// A host's own tool named `ask_user`, as a host puts one among a member
 /// build's external tools.
@@ -4290,6 +4442,9 @@ struct DenyNameCase {
 struct DenyNameBuilt {
     /// The member's spawn carried the host's own tool named `ask_user`.
     hosts_own_tool: bool,
+    /// Meta mounted its stock tools on the member's build: its host decides
+    /// no surface, and the build has no tool of its own named `ask_user`.
+    stock_mounted: bool,
     /// The tools the member's session lists for its model, sorted.
     listed: Vec<String>,
     /// The tool names of each prepared surface the host's hook decided:
@@ -4391,6 +4546,7 @@ async fn build_deny_name_member(case: DenyNameCase) -> Result<DenyNameBuilt, Str
     stand_down_released(runtime, 0).await;
     Ok(DenyNameBuilt {
         hosts_own_tool: case.hosts_own_tool,
+        stock_mounted: !case.host_decides_surface && !case.hosts_own_tool,
         listed,
         host_decided,
         host_offered,
@@ -4399,14 +4555,20 @@ async fn build_deny_name_member(case: DenyNameCase) -> Result<DenyNameBuilt, Str
 }
 
 /// The tools the built member has beside any tool named `ask_user`, with
-/// `ask_user` when `with_ask_user`, sorted.
+/// `ask_user` when `with_ask_user`, sorted. A member Meta mounted its stock
+/// tools on has the other stock tool, `alert_user`, with the deny of
+/// `ask_user` or without it: the deny names one tool.
 fn deny_name_tools(built: &DenyNameBuilt, with_ask_user: bool) -> Vec<String> {
     let mut tools: Vec<String> = DENY_NAME_COMMS_TOOLS
         .iter()
         .map(ToString::to_string)
         .collect();
+    tools.push(DENY_NAME_HANDOVER_TOOL.to_string());
     if !built.hosts_own_tool {
         tools.extend(DENY_NAME_CATALOG_TOOLS.iter().map(ToString::to_string));
+    }
+    if built.stock_mounted {
+        tools.push(ALERT_USER.to_string());
     }
     if with_ask_user {
         tools.push(ASK_USER.to_string());

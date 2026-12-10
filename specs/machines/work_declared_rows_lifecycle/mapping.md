@@ -1,0 +1,456 @@
+# WorkDeclaredRowsLifecycleMachine Mapping Note
+
+<!-- GENERATED_COVERAGE_START -->
+## Generated Coverage
+This section is generated from the Rust machine catalog. Do not edit it by hand.
+
+### Machine
+- `WorkDeclaredRowsLifecycleMachine`
+
+### Code Anchors
+- `work_declared_rows_lifecycle` (machine `WorkDeclaredRowsLifecycleMachine`): `crates/meerkat-workgraph/src/machines/work_declared_rows_lifecycle.rs` — WorkDeclaredRowsLifecycleMachine owns a host's record of declared register rows (decision grants and successions) of one host realm: which rows the record holds and at which generation, one row for a slot, and which succession rows a take-over has used; what each read of the record states of the launch (it speaks for its composition, it does not, or that was not read), held from the end of one read to the beginning of the next and by nothing else; a declaration (refused over a record that could not be read, in a launch that speaks for no composition or of which that was not read, where the records keep nothing, where the member is not seated or its seat could not be read, where a succession rests on the end of an earlier seat that is not known to have ended, under a name whose other row's seat stands, and over the limit of rows of its kind; unchanged for the authority the slot holds in a row that is not used and whose release is not owed, refused where it is owed; a replacement of a row whose seat ended and of a used row); a withdrawal; the use of a succession row by a take-over, once; the release of a mob's rows at its end, by the incarnation that ended and the one that stands now, owed where it could not be read whether a mob stands under the id; the three ends of a write of the record, with the rows a write of no known outcome leaves open until the record is read again, and a read taken over a write under way as that end; and the image of the record the loads of the host's mobs answer from, which loses a row where the write that takes it out begins, gains a row only where the write that makes it is known to have written, holds no used row and no row whose release is owed, and is not stated while the record is not read or it was not read whether the launch speaks. Every input carries what the shell read as raw facts, rows and slots are references the machine compares and never reads, and an input out of its order is no input of the lifecycle
+
+### Scenarios
+- `work_declared_rows_open` — work_declared_rows_lifecycle_machine.rs::the_run_is_opened_once opens a run with what the open states and answers a second open as no input in whatever phase
+- `work_declared_rows_record_read` — work_declared_rows_lifecycle_machine.rs::a_read_exchanges_every_row_for_the_record hands in a record's grants and successions and takes them as the rows at the record's revision with every one of them in the image, states no image while the next read is handed in, holds after it only what the record holds then, and takes a record with no document as a record of no row at revision 0
+- `work_declared_rows_not_readable` — work_declared_rows_lifecycle_machine.rs::a_read_that_failed_or_is_no_record_states_no_image holds no row and states no image after a read that failed and after one whose rows are no record (a reference twice, two rows for a slot, a row with no generation, a generation later than the revision), refuses a declaration, a withdrawal and a release over it, and states the image again at the next read that ends as a record
+- `work_declared_rows_record_does_not_go_back` — work_declared_rows_lifecycle_machine.rs::a_record_does_not_go_back_inside_one_run holds the highest revision the run read as a record, whatever the read stated of the launch, across the begin of the next read; ends a read of a document of a lower revision, and of no document where a record stood, as not readable with no row and no image; takes a read at that revision as a record again; and raises the mark for a write only where it is known to have written, not where it is staged, known not to have written or of no known outcome, after which a read that finds the record where it stood before the write is a record
+- `work_declared_rows_candidate` — work_declared_rows_lifecycle_machine.rs::a_launch_that_speaks_for_no_composition_reads_and_changes_nothing lets a launch that speaks for no composition read the record as often as it is asked, holds the rows it read and puts none of them in an image, and refuses its declaration, its withdrawal, its use and its release
+- `work_declared_rows_declare_refusals` — work_declared_rows_lifecycle_machine.rs::a_declaration_is_refused_in_the_order_of_its_checks refuses a declaration and a withdrawal where the records keep nothing before the seat is looked at, and a declaration for a member that is not seated or whose seat could not be read before the slot is: over the same authority, over another one, and at the limit
+- `work_declared_rows_declare` — work_declared_rows_lifecycle_machine.rs::a_declared_row_enters_the_record_and_the_image_when_its_write_is_written asks for the record's write at the next revision for a declaration into an empty slot, holds the row in no record and in no image while the write is under way, and at a write known to have written takes it as a row of its kind with that revision as its generation and puts it in the image
+- `work_declared_rows_same_authority` — work_declared_rows_lifecycle_machine.rs::the_same_authority_declared_again_is_unchanged_and_another_is_refused_while_its_seat_stands answers the generation of the row that stands, where it is not used, for a declaration of the authority its slot holds and writes nothing, whatever is said of the slot's seat, and refuses another authority under the name while the seat of the row that stands there is not known to have ended
+- `work_declared_rows_replace` — work_declared_rows_lifecycle_machine.rs::a_row_whose_seat_ended_is_replaced_under_its_slot for another authority under a name whose row's seat ended asks for a write that makes the declared row and takes the old one out, which leaves the image at once; at a write known not to have written the old row stands and is in the image again and the declared row is dropped; at a write known to have written the old row is gone and the declared row is the slot's row with the new revision as its generation
+- `work_declared_rows_row_reference` — work_declared_rows_lifecycle_machine.rs::a_reference_that_names_a_row_is_no_reference_of_a_new_row answers a declaration that would be written, into an empty slot or in the place of a row whose seat ended, under a reference that names a row already as no input
+- `work_declared_rows_limit` — work_declared_rows_lifecycle_machine.rs::no_row_is_declared_into_an_empty_slot_over_the_limit_of_its_kind refuses a declaration into an empty slot where the record holds as many rows of its kind as it may, counts grants and successions each for itself, and takes a replacement and the same authority declared again at the limit
+- `work_declared_rows_withdraw` — work_declared_rows_lifecycle_machine.rs::a_withdrawal_takes_the_row_out_of_the_image_at_once answers a withdrawal of a slot that holds no row as nothing to withdraw; for a slot that holds one asks for the record's write and takes the row out of the image where that write begins and out of the record where it is known to have written, after which the same authority declared again is a row of a new generation
+- `work_declared_rows_open_write` — work_declared_rows_lifecycle_machine.rs::a_write_of_no_known_outcome_leaves_its_rows_open_until_the_record_is_read_again keeps the rows of a write whose own call did not say whether it committed open: a withdrawn row stays out of the image and a declared row stays in none, nothing but a read is taken next, and the read decides (the withdrawn row is in the image again where the write had not landed and gone where it had; the declared row is in the image where it had landed and absent where it had not); a read that fails over an open write states no image
+- `work_declared_rows_release` — work_declared_rows_lifecycle_machine.rs::a_release_takes_out_the_rows_of_the_ended_incarnation at the end of a mob takes out the rows of that mob whose seat is of the incarnation that ended, grants and successions alike, and every row of the mob where the ended incarnation is not known; keeps a row whose own incarnation stands now, the rows of a later incarnation and of another mob; writes nothing where the release names no row of the record, whatever was read of the mob that stands; and is refused in a run whose records keep nothing
+- `work_declared_rows_speaking` — work_declared_rows_lifecycle_machine.rs::whether_the_launch_speaks_is_stated_by_each_read_and_kept_by_none takes from the end of each read what it states of the launch and holds it until the next read begins: a read that did not state it takes the rows, states no image and has every change refused; the next read that states it speaks states the image and takes a change; one that states it does not speak states an image of no row and has a change refused as a candidate's; refused, answered and refused again over one value, which is marked by none of them; and a read that failed holds nothing of the launch
+- `work_declared_rows_read_over_write` — work_declared_rows_lifecycle_machine.rs::a_read_is_taken_over_a_write_under_way_as_its_end_with_no_known_outcome takes a read while a write is under way and begins it exactly as a read over a write that ended with no known outcome: nothing stays open, no row is held, no image is stated, and the read decides (a withdrawn row is in the image again where the write had not landed, a declared row is in it where the write had landed); an end reported for that write afterwards is no input
+- `work_declared_rows_use` — work_declared_rows_lifecycle_machine.rs::a_succession_row_is_used_once_and_never_answered_as_unchanged_again records a succession row as used by one write of the record: the use names the generation it stood on (another generation and an empty slot are refused, a grant is no row a take-over uses), the row leaves the image where the write begins, is used only where the write is known to have written and is in the image again where it is known not to have; a second use is refused; the same declaration again over the used row is a new row of a new generation and never unchanged, after which the used generation is refused for good; a release takes a used row out as any other; and a record that states a grant as used is no record
+- `work_declared_rows_owed_release` — work_declared_rows_lifecycle_machine.rs::a_release_that_could_not_read_the_standing_is_owed_until_one_that_can_settles_it where it could not be read whether a mob stands under the id keeps the rows the release names in the record, where they count against the limit of their kind, marks their release as owed and takes them out of the image at once, writing nothing; refuses a take-over's use of an owed row and the same declaration again over one; keeps the mark across a read and across a read that failed, with the owed rows in no image; does not settle it by a release that names another incarnation; settles it by a release that reads the standing, whose write takes the rows out (owed until that write is known to have written) or which finds the incarnation standing and puts the rows in the image again; and drops the mark of a row that is withdrawn or that the record no longer holds
+- `work_declared_rows_earlier_seat` — work_declared_rows_lifecycle_machine.rs::a_succession_on_the_earlier_seats_end_is_declared_only_where_that_seat_ended refuses a succession that rests on the end of the earlier seat where that seat is not ended, and as a seat that could not be read where it could not be read, after the declared member's own seat and before the slot is looked at; declares it where the seat ended; and does not ask it of a declaration that does not rest on it
+- `work_declared_rows_totality` — work_declared_rows_lifecycle_machine.rs::every_phase_answers_every_input gives every input to a machine in each of the seven phases: each has an arm, answers at most once, and an input that is refused or is no input of the lifecycle changes nothing
+
+### Transitions
+- `OpenRun`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_open`
+- `OpenAgainNotRead`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_open`
+- `OpenAgainReading`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `OpenAgainRead`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_open`
+- `OpenAgainNotReadable`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `OpenAgainWriting`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_open`
+- `OpenAgainUnresolved`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `BeginRecordReadNotRead`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_record_read`
+- `BeginRecordReadNotReadable`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_not_readable`, `work_declared_rows_record_does_not_go_back`
+- `BeginRecordReadRead`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_record_read`, `work_declared_rows_record_does_not_go_back`
+- `BeginRecordReadUnresolved`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_record_does_not_go_back`, `work_declared_rows_open_write`
+- `BeginRecordReadWriting`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_read_over_write`
+- `BeginRecordReadOutOfOrderClosed`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `BeginRecordReadOutOfOrderReading`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `AdoptRow`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_record_read`
+- `AdoptRowMalformed`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_not_readable`, `work_declared_rows_use`
+- `AdoptRowOutOfOrderClosed`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `AdoptRowOutOfOrderNotRead`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `AdoptRowOutOfOrderRead`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `AdoptRowOutOfOrderNotReadable`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `AdoptRowOutOfOrderWriting`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `AdoptRowOutOfOrderUnresolved`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `EndRecordRead`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_record_read`, `work_declared_rows_record_does_not_go_back`, `work_declared_rows_speaking`, `work_declared_rows_owed_release`
+- `EndRecordReadByACandidate`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_record_does_not_go_back`, `work_declared_rows_candidate`, `work_declared_rows_speaking`
+- `EndRecordReadSpeakingNotRead`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_record_does_not_go_back`, `work_declared_rows_speaking`
+- `EndRecordReadNotReadable`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_not_readable`, `work_declared_rows_record_does_not_go_back`, `work_declared_rows_speaking`, `work_declared_rows_owed_release`
+- `EndRecordReadOutOfOrderClosed`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `EndRecordReadOutOfOrderNotRead`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `EndRecordReadOutOfOrderRead`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `EndRecordReadOutOfOrderNotReadable`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `EndRecordReadOutOfOrderWriting`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `EndRecordReadOutOfOrderUnresolved`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `DeclareByACandidate`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_candidate`, `work_declared_rows_speaking`
+- `DeclareSpeakingNotRead`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_speaking`
+- `DeclareRecordsKeepNothing`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_declare_refusals`
+- `DeclareMemberNotSeated`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_declare_refusals`, `work_declared_rows_earlier_seat`
+- `DeclareSeatNotKnown`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_declare_refusals`
+- `DeclareEarlierSeatNotEnded`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_earlier_seat`
+- `DeclareEarlierSeatNotKnown`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_earlier_seat`
+- `DeclareUnchanged`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_same_authority`
+- `DeclareReleaseOwed`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_owed_release`
+- `DeclareNameInUse`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_same_authority`
+- `DeclareReplacing`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_replace`, `work_declared_rows_use`
+- `DeclareTooManyRows`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_limit`, `work_declared_rows_owed_release`
+- `DeclareNew`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_declare`, `work_declared_rows_earlier_seat`
+- `DeclareRowReference`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_row_reference`
+- `DeclareOverNoRecord`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_not_readable`
+- `DeclareOutOfOrderClosed`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `DeclareOutOfOrderNotRead`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `DeclareOutOfOrderReading`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `DeclareOutOfOrderWriting`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `DeclareOutOfOrderUnresolved`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_open_write`
+- `WithdrawByACandidate`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_candidate`
+- `WithdrawSpeakingNotRead`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_speaking`
+- `WithdrawRecordsKeepNothing`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_declare_refusals`
+- `WithdrawNothing`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_withdraw`
+- `WithdrawRow`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_withdraw`, `work_declared_rows_owed_release`
+- `WithdrawOverNoRecord`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_not_readable`
+- `WithdrawOutOfOrderClosed`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `WithdrawOutOfOrderNotRead`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `WithdrawOutOfOrderReading`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `WithdrawOutOfOrderWriting`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `WithdrawOutOfOrderUnresolved`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_open_write`
+- `UseByACandidate`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_candidate`
+- `UseSpeakingNotRead`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_speaking`
+- `UseRecordsKeepNothing`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_use`
+- `UseNoSuchRow`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_use`
+- `UseNotASuccession`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_use`
+- `UseAlreadyUsed`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_use`
+- `UseReleaseOwed`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_owed_release`
+- `UseRow`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_use`
+- `UseOverNoRecord`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_use`
+- `UseOutOfOrderClosed`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `UseOutOfOrderNotRead`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `UseOutOfOrderReading`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `UseOutOfOrderWriting`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `UseOutOfOrderUnresolved`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `ReleaseByACandidate`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_candidate`
+- `ReleaseSpeakingNotRead`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_speaking`
+- `ReleaseRecordsKeepNothing`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_release`
+- `ReleaseNothing`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_release`, `work_declared_rows_owed_release`
+- `ReleaseOwed`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_owed_release`
+- `ReleaseRows`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_release`, `work_declared_rows_use`, `work_declared_rows_owed_release`
+- `ReleaseOverNoRecord`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_not_readable`
+- `ReleaseOutOfOrderClosed`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `ReleaseOutOfOrderNotRead`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `ReleaseOutOfOrderReading`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `ReleaseOutOfOrderWriting`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `ReleaseOutOfOrderUnresolved`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_open_write`
+- `WriteWritten`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_record_does_not_go_back`, `work_declared_rows_declare`, `work_declared_rows_replace`, `work_declared_rows_withdraw`, `work_declared_rows_release`, `work_declared_rows_use`, `work_declared_rows_owed_release`
+- `WriteWrittenOutOfOrderClosed`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `WriteWrittenOutOfOrderNotRead`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `WriteWrittenOutOfOrderReading`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `WriteWrittenOutOfOrderRead`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_read_over_write`
+- `WriteWrittenOutOfOrderNotReadable`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `WriteWrittenOutOfOrderUnresolved`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_open_write`
+- `WriteNotWritten`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_record_does_not_go_back`, `work_declared_rows_replace`, `work_declared_rows_use`, `work_declared_rows_owed_release`
+- `WriteNotWrittenOutOfOrderClosed`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `WriteNotWrittenOutOfOrderNotRead`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `WriteNotWrittenOutOfOrderReading`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `WriteNotWrittenOutOfOrderRead`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_read_over_write`
+- `WriteNotWrittenOutOfOrderNotReadable`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `WriteNotWrittenOutOfOrderUnresolved`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_open_write`
+- `WriteOutcomeNotKnown`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_record_does_not_go_back`, `work_declared_rows_open_write`, `work_declared_rows_use`
+- `WriteOutcomeNotKnownOutOfOrderClosed`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `WriteOutcomeNotKnownOutOfOrderNotRead`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `WriteOutcomeNotKnownOutOfOrderReading`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `WriteOutcomeNotKnownOutOfOrderRead`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_read_over_write`
+- `WriteOutcomeNotKnownOutOfOrderNotReadable`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+- `WriteOutcomeNotKnownOutOfOrderUnresolved`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: (unclaimed)
+
+### Effects
+- `RecordAdopted`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_record_read`, `work_declared_rows_record_does_not_go_back`, `work_declared_rows_candidate`, `work_declared_rows_open_write`, `work_declared_rows_speaking`, `work_declared_rows_read_over_write`, `work_declared_rows_use`, `work_declared_rows_owed_release`
+- `RecordAdoptedNoImage`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_record_does_not_go_back`, `work_declared_rows_speaking`
+- `RecordHeldNotReadable`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_not_readable`, `work_declared_rows_record_does_not_go_back`, `work_declared_rows_open_write`, `work_declared_rows_speaking`, `work_declared_rows_use`, `work_declared_rows_owed_release`
+- `RowStands`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_same_authority`
+- `NothingToWithdraw`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_withdraw`
+- `RowsKept`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_release`, `work_declared_rows_owed_release`
+- `ReleaseOwed`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_owed_release`
+- `RecordWriteRequested`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_declare`, `work_declared_rows_replace`, `work_declared_rows_withdraw`, `work_declared_rows_release`, `work_declared_rows_use`, `work_declared_rows_owed_release`, `work_declared_rows_earlier_seat`
+- `WriteLanded`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_declare`, `work_declared_rows_replace`, `work_declared_rows_withdraw`, `work_declared_rows_release`, `work_declared_rows_use`, `work_declared_rows_owed_release`
+- `WriteDidNotLand`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_replace`, `work_declared_rows_use`, `work_declared_rows_owed_release`
+- `WriteLeftOpen`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_open_write`, `work_declared_rows_use`
+- `InputRefused`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_not_readable`, `work_declared_rows_candidate`, `work_declared_rows_declare_refusals`, `work_declared_rows_same_authority`, `work_declared_rows_limit`, `work_declared_rows_release`, `work_declared_rows_speaking`, `work_declared_rows_use`, `work_declared_rows_owed_release`, `work_declared_rows_earlier_seat`
+- `InputInvalid`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_open`, `work_declared_rows_row_reference`, `work_declared_rows_open_write`, `work_declared_rows_read_over_write`, `work_declared_rows_use`
+
+### Invariants
+- `a_row_is_whole`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_record_read`
+- `a_row_stands_in_one_place`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_record_read`
+- `one_row_for_a_slot`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_record_read`, `work_declared_rows_replace`
+- `a_row_is_counted_under_its_kind`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_record_read`, `work_declared_rows_limit`
+- `generations_stand_within_the_revision`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_declare`
+- `a_record_does_not_go_back`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_record_does_not_go_back`
+- `rows_are_open_only_under_a_write`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_declare`, `work_declared_rows_open_write`, `work_declared_rows_read_over_write`
+- `a_write_changes_rows_of_the_record`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_declare`, `work_declared_rows_release`
+- `the_image_is_the_record_without_its_open_rows`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_record_read`, `work_declared_rows_declare`, `work_declared_rows_replace`, `work_declared_rows_withdraw`, `work_declared_rows_open_write`, `work_declared_rows_use`
+- `no_image_while_the_record_is_not_read`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_record_read`, `work_declared_rows_not_readable`, `work_declared_rows_speaking`, `work_declared_rows_read_over_write`
+- `a_candidate_changes_nothing`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_candidate`, `work_declared_rows_speaking`
+- `no_speaking_is_held_over_a_read`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_speaking`
+- `no_row_without_a_read_record`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_not_readable`
+- `a_use_is_recorded_once`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_use`, `work_declared_rows_owed_release`
+- `no_image_states_a_row_whose_release_is_owed`
+  - anchors: `work_declared_rows_lifecycle`
+  - scenarios: `work_declared_rows_owed_release`
+
+
+<!-- GENERATED_COVERAGE_END -->

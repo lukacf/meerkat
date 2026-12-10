@@ -2626,21 +2626,15 @@ AuditDoorsNoExternalEntryAdmission ==
             /\ ~ENABLED SubmitWorkRunningExternal(id, rid, ft, es, DoorsWork, "External", DoorsAttribution)
             /\ ~ENABLED SubmitWorkRunningExternalPeerOnly(id, rid, ft, es, DoorsWork, "External", DoorsAttribution)
 
-\* At most one arm answers every piece of work: no admission and no two
-\* refusals overlap. External work to an identity entry, or to a name
-\* reserved unreadable, is checked whatever session it names: the identity
-\* member refusals and the stale session refusal never both answer it.
-\* Other work is checked naming no session: internal work naming a session
-\* to a member bound to no session and no peer, and external work naming a
-\* moved session to a worker whose runtime admits no external work, are
-\* answered by an addressability refusal and the stale session refusal
-\* together, overlaps that predate the doors and that the arm exclusivity
-\* contract's baseline carries. (Some work answers no arm here: external
-\* work to a member bound to no session and no peer, which the shell never
-\* submits through these arms.)
+\* At most one arm answers external and internal work, whatever session it
+\* names: identity-entry and the two addressability refusals exclude the
+\* later stale-session refusal. The retirement overlap and ingest work are
+\* pinned by the kernel regression, not by this audit. Some work answers no
+\* arm here: external work to a member bound to no session and no peer, which
+\* the shell never submits through these arms.
 AuditDoorsAtMostOne ==
     \A id \in DoorsIds, rid \in DoorsRids, ft \in DoorsFences, origin \in DoorsOrigins :
-        \A es \in (IF origin = "External" /\ DoorsEntry(id) THEN DoorsSessions ELSE {None}) :
+        \A es \in DoorsSessions :
             Cardinality({i \in 1..13 : DoorsVerdicts(id, rid, ft, es, origin)[i]}) <= 1
 
 \* External work to an identity entry, or to a name reserved unreadable, is

@@ -91,7 +91,13 @@ export const CI_ROW_STEPS = [
   {
     field: "closure_test_rows",
     job: "closure-tests",
+    // The runner a row of the plan may name: the job's runner while the
+    // push runner variable is unset. The job's whole runs-on line is bound
+    // beside it: on a push or a dispatch it reads MEERKAT_CI_PUSH_RUNNER
+    // (ci.yml, the clippy job), and nothing else may choose the runner.
     runsOn: "ubuntu-24.04",
+    runsOnLine:
+      "${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\"ubuntu-24.04\"') || 'ubuntu-24.04' }}",
     step: "Closure tests (the row's targets, workspace feature set)",
     matrix: "closure_test_matrix",
     env: {
@@ -185,7 +191,7 @@ export function bindRowSteps(workflowText) {
     if (!job.text.includes(`      matrix: \${{ fromJSON(needs.changes.outputs.${spec.matrix}) }}\n`)) {
       errors.push(`${where}: its matrix is not needs.changes.outputs.${spec.matrix}`);
     }
-    if (!job.text.includes(`\n    runs-on: ${spec.runsOn}\n`)) errors.push(`${where}: it does not run on ${spec.runsOn}`);
+    if (!job.text.includes(`\n    runs-on: ${spec.runsOnLine}\n`)) errors.push(`${where}: it does not run on ${spec.runsOn}`);
     if (/^\s+NEXTEST_[A-Z0-9_]*:/m.test(job.text)) errors.push(`${where}: sets a NEXTEST_ variable`);
     const step = block(job.text, `      - name: ${spec.step}`, 6);
     if (step.error) {
@@ -720,7 +726,8 @@ export function checkHookCoverage(
   let headCanonical = null;
   for (const spec of CI_ROW_STEPS) {
     for (const row of plan[spec.field] ?? []) {
-      // The job runs every row where it runs (no row routes elsewhere yet).
+      // The job runs every row where it runs: a row that names a runner
+      // names the job's own (no row routes elsewhere yet).
       if (row.runner != null && row.runner !== spec.runsOn) {
         errors.push(`row ${row.name} names runner ${row.runner}, but job ${spec.job} runs on ${spec.runsOn}`);
       }

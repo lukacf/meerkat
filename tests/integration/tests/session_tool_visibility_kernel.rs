@@ -68,6 +68,16 @@ fn tool_filter_all() -> KernelValue {
     named_string("ToolFilter", "All")
 }
 
+fn tool_filter_allow(names: &[&str]) -> KernelValue {
+    named_value(
+        "ToolFilter",
+        KernelValue::Map(BTreeMap::from([
+            (string_key("tag"), KernelValue::String("Allow".to_string())),
+            (string_key("names"), string_set(names)),
+        ])),
+    )
+}
+
 fn string_key(value: &str) -> KernelValue {
     KernelValue::String(value.to_string())
 }
@@ -547,6 +557,123 @@ fn session_tool_visibility_kernel_materializes_deferred_authority_in_state() {
         requested.fields.get(&field("staged_deferred_names")),
         Some(&string_set(&["search"])),
         "names remain only the routing projection of the typed authority"
+    );
+}
+
+/// A deferred request stages; it never writes the active visibility state.
+/// Here a filter and one deferred tool are already committed, so each of the
+/// four active fields is off its initial value and a request that reset,
+/// replaced or advanced any of them would show.
+#[test]
+fn session_tool_visibility_kernel_deferred_request_leaves_active_state_untouched() {
+    let kernel = GeneratedMachineKernel::new(meerkat::schema());
+    let attached = prepared_meerkat_state(&kernel);
+    let apply = |state: &KernelState, variant: &str, fields: &[(&str, &KernelValue)]| {
+        kernel
+            .transition(
+                state,
+                &KernelInput {
+                    variant: input(variant),
+                    fields: fields
+                        .iter()
+                        .map(|(name, value)| (field(name), (*value).clone()))
+                        .collect(),
+                },
+            )
+            .map(|transition| transition.next_state)
+    };
+
+    // Before: a filter and one deferred tool, each staged and committed
+    // through the machine's own inputs.
+    let filter = tool_filter_allow(&["search", "view_image"]);
+    let filter_witnesses = witness_map(&[
+        ("search", owner_witness("callback:search")),
+        ("view_image", owner_witness("callback:view-image")),
+    ]);
+    let filter_staged = apply(
+        &attached,
+        "StageVisibilityFilter",
+        &[("filter", &filter), ("witnesses", &filter_witnesses)],
+    )
+    .expect("stage a visibility filter");
+    let filter_committed = apply(
+        &filter_staged,
+        "CommitVisibilityFilter",
+        &[("filter", &filter), ("revision", &KernelValue::U64(1))],
+    )
+    .expect("commit the visibility filter");
+    let committed_authorities =
+        witness_map(&[("view_image", owner_witness("callback:view-image"))]);
+    let deferred_staged = apply(
+        &filter_committed,
+        "RequestDeferredTools",
+        &[("authorities", &committed_authorities)],
+    )
+    .expect("request the first deferred tool");
+    let committed = apply(
+        &deferred_staged,
+        "CommitDeferredNames",
+        &[("authorities", &committed_authorities)],
+    )
+    .expect("commit the first deferred tool");
+    let active_state = [
+        ("active_filter", filter.clone()),
+        ("active_visibility_revision", KernelValue::U64(1)),
+        ("active_deferred_names", string_set(&["view_image"])),
+        ("active_deferred_authorities", committed_authorities.clone()),
+    ];
+    for (name, value) in &active_state {
+        assert_eq!(
+            committed.fields.get(&field(name)),
+            Some(value),
+            "the active visibility state before the request: {name}"
+        );
+        assert_ne!(
+            attached.fields.get(&field(name)),
+            Some(value),
+            "the active visibility state before the request is off its initial value: {name}"
+        );
+    }
+    assert_eq!(
+        committed.fields.get(&field("staged_visibility_revision")),
+        Some(&KernelValue::U64(2)),
+        "the staged revision before the request"
+    );
+
+    // The request: a second deferred tool beside the committed one.
+    let requested_authorities = witness_map(&[
+        ("search", owner_witness("callback:search")),
+        ("view_image", owner_witness("callback:view-image")),
+    ]);
+    let requested = apply(
+        &committed,
+        "RequestDeferredTools",
+        &[("authorities", &requested_authorities)],
+    )
+    .expect("request a second deferred tool");
+
+    assert_eq!(requested.phase, phase("Attached"));
+    for (name, value) in &active_state {
+        assert_eq!(
+            requested.fields.get(&field(name)),
+            Some(value),
+            "an accepted deferred request must leave the active visibility state as it was: {name}"
+        );
+    }
+    assert_eq!(
+        requested.fields.get(&field("staged_deferred_authorities")),
+        Some(&requested_authorities),
+        "the staged side holds the request's authorities"
+    );
+    assert_eq!(
+        requested.fields.get(&field("staged_deferred_names")),
+        Some(&string_set(&["search", "view_image"])),
+        "the staged side holds the request's names"
+    );
+    assert_eq!(
+        requested.fields.get(&field("staged_visibility_revision")),
+        Some(&KernelValue::U64(3)),
+        "the request mints the next staged revision"
     );
 }
 

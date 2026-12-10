@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # TLC audit of MobMachine member residency (Dormant, Waking, Live).
 #
-# usage: member_residency_audit.sh [--mutants] [--part spaces|witnesses]
+# usage: member_residency_audit.sh [--mutants] [--part spaces|witnesses|mutants]
 #                                   [extra tlc args...]
 #
 # --part spaces runs only the whole-space runs, --part witnesses only the
-# witness runs (and, with --mutants, the mutants); with no --part it runs
-# both, in that order. The canonical lane runs the two parts in two shards.
+# witness runs, --part mutants only the seeded defects (it needs --mutants);
+# with no --part it runs the whole-space runs, then the witness runs and,
+# with --mutants, the seeded defects. The canonical lane runs the three
+# parts in three shards, each with --mutants.
 #
 # Derives the TLC configs from the generated ci.cfg next to this script (every
 # generated constant and invariant, unchanged), then adds the audit's model
@@ -17,7 +19,7 @@
 # generated model reads (model_step_count, topology_epoch and the identity
 # life marker, identity_life_resets and identity_life_ends). The runner first
 # checks that the model still reads none of them anywhere else, and fails
-# otherwise. It checks eleven small runs over their whole space with TLC
+# otherwise. It checks twelve small runs over their whole space with TLC
 # coverage (see member_residency_audit.tla):
 # - seed (AuditSeedSpec): one identity, its seat session unborn or born,
 #   through every build seed, every boot verdict, the seal and the host
@@ -67,7 +69,27 @@
 #   rows are replayed (its MemberRetired row, then its successor's spawn row
 #   on the same session, and the edge rows its terminal batch records
 #   again), the end-of-replay topology convergence, the seal and the
-#   successor's wake.
+#   successor's wake;
+# - placed-close (AuditPlacedCloseSpec): two identities, member 1 local and
+#   woken, member 2 placed on a bound host by the replay of its committed
+#   placed spawn, the wiring edge between them wired and unwired, the seal,
+#   the release verdict and the close of a release for both, Stop and
+#   Resume.
+# The wake and the retire run also take the close of a member's release (its
+# begin, the report of a closed registration with its no-op twin, and the
+# end of a close that closed nothing) in Running and Stopped, and the
+# terminal run takes it in Completed and Destroyed, so the generated
+# invariant release_closing_follows_the_phase is checked with a mark
+# present. The wake run checks that the report of a closed registration
+# leaves the marked member Dormant (AuditClosedReportDemotes), and the retire
+# run that no runtime retire is routed for a member whose release is closing
+# (AuditClosingRoutesNoRetire). The placed-close run takes the close beside
+# a placed member and a wiring edge to it, so the generated invariant
+# dormant_is_local is checked with a placed member present and a mark asked
+# for it; it checks that the report of a closed registration leaves a member
+# joined to a placed member owed its wake (AuditClosedPinnedOwesWake), and
+# the release verdict against the Released arm under a pin by a placed peer
+# (AuditReleaseVerdictMatchesArm).
 # Every run checks every generated invariant (the residency invariants among
 # them), AuditAttemptEndsClosed and AuditWakingClosable (an open attempt is
 # never replaced and ends only Live, Dormant or without a phase; every Waking
@@ -150,8 +172,8 @@ while [[ $# -gt 0 ]]; do
       ;;
     --part)
       part="${2:-}"
-      if [[ "${part}" != "spaces" && "${part}" != "witnesses" ]]; then
-        echo "error: --part needs spaces or witnesses, got '${part}'" >&2
+      if [[ "${part}" != "spaces" && "${part}" != "witnesses" && "${part}" != "mutants" ]]; then
+        echo "error: --part needs spaces, witnesses or mutants, got '${part}'" >&2
         exit 2
       fi
       shift 2
@@ -161,12 +183,16 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+if [[ "${part}" == "mutants" && "${run_mutants}" != "true" ]]; then
+  echo "error: --part mutants runs the seeded defects and needs --mutants" >&2
+  exit 2
+fi
 # Each run's distinct-state floor is 90% of the whole space its first green
 # run found, so a guard that silently disables arms fails the lane.
 seed_states=3078
-wake_states=4530
-retire_states=25892
-terminal_states=422
+wake_states=4794
+retire_states=26372
+terminal_states=438
 resume_states=4004
 edge_states=1148
 seat_states=46248
@@ -174,6 +200,7 @@ wake2_states=1425
 rotate_same_states=11898
 recover_rotation_states=973
 replay_same_states=1400
+placed_close_states=1822
 
 # Every arm each run must fire. TLC names an arm after the generated
 # operator, since every audit wrapper here is a plain application.
@@ -260,6 +287,14 @@ wake_covered_actions=(
   ReleaseMemberMaterializationReleasedStopped
   ReleaseMemberMaterializationStaleRunning
   ReleaseMemberMaterializationStaleStopped
+  BeginMemberReleaseCloseRunning
+  BeginMemberReleaseCloseStopped
+  ResolveMemberReleaseClosedRunning
+  ResolveMemberReleaseClosedStopped
+  ResolveMemberReleaseClosedStaleRunning
+  ResolveMemberReleaseClosedStaleStopped
+  EndMemberReleaseCloseRunning
+  EndMemberReleaseCloseStopped
   ClassifyMemberLiveMaterializationRevivable
   ClassifyMemberLiveMaterializationTerminal
   ClassifyMemberLiveMaterializationTerminalDormant
@@ -346,6 +381,12 @@ terminal_covered_actions=(
   ReleaseMemberMaterializationReleasedCompleted
   ReleaseMemberMaterializationStaleCompleted
   ReleaseMemberMaterializationStaleDestroyed
+  BeginMemberReleaseCloseCompleted
+  ResolveMemberReleaseClosedCompleted
+  ResolveMemberReleaseClosedStaleCompleted
+  ResolveMemberReleaseClosedStaleDestroyed
+  EndMemberReleaseCloseCompleted
+  EndMemberReleaseCloseDestroyed
   ClassifyPeerNoticeCompleted
   ClassifyPeerNoticeDestroyed
   ClassifyMemberReleaseCompleted
@@ -464,6 +505,41 @@ replay_same_covered_actions=(
   ResolveMemberRevivalSucceededRunningLocal
 )
 
+placed_close_covered_actions=(
+  RecoverRosterMemberRunning
+  RecoverMemberSessionBindingFreshRunning
+  RecoverMemberPeerEndpointFreshRunning
+  RecoverOwnerBridgeSessionRunning
+  RecoverHostBindingRunning
+  RecoverCommittedPlacedSpawnRunning
+  SealBootMaterializationPlan
+  WakeMemberAuthorizedRunning
+  ResolveMemberRevivalBoundRunning
+  ResolveMemberRevivalSucceededRunningLocal
+  AbandonMemberWakeDormantRunning
+  ObserveRuntimeReady
+  ReleaseMemberMaterializationReleasedRunning
+  ReleaseMemberMaterializationReleasedStopped
+  ReleaseMemberMaterializationStaleRunning
+  ReleaseMemberMaterializationStaleStopped
+  WireMembersRunning
+  WireMembersPlacedPeerWakeFirstEnd
+  UnwireMembersRunning
+  BeginMemberReleaseCloseRunning
+  BeginMemberReleaseCloseStopped
+  ResolveMemberReleaseClosedRunning
+  ResolveMemberReleaseClosedStopped
+  ResolveMemberReleaseClosedStaleRunning
+  ResolveMemberReleaseClosedStaleStopped
+  EndMemberReleaseCloseRunning
+  EndMemberReleaseCloseStopped
+  ClassifyMemberReleaseRunning
+  ClassifyMemberReleaseStopped
+  BeginPlacedCompletionLifecycleQuiesceFreshStop
+  StopRunning
+  ResumeStopped
+)
+
 spec_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ci_cfg="${spec_dir}/ci.cfg"
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/member-residency-audit.XXXXXX")"
@@ -545,7 +621,7 @@ read -r step_index epoch_index life_resets_index life_ends_index <<<"${view_posi
 
 # usage: write_cfg <run> <file> <extra invariant lines> <extra property lines>
 # where <run> is seed, wake, retire, terminal, resume, edge, seat, wake2,
-# rotate-same, recover-rotation or replay-same.
+# rotate-same, recover-rotation, replay-same or placed-close.
 write_cfg() {
   local run="$1" cfg="$2" invariants="$3" properties="$4"
   local spec run_properties run_invariants max_attempts section_end
@@ -574,7 +650,8 @@ write_cfg() {
   AuditReleaseEpochFence
   AuditBindingRefusalFenced
   AuditFreshCreateOnlyUnborn
-  AuditSealedExemptsOnlyASeat"
+  AuditSealedExemptsOnlyASeat
+  AuditClosedReportDemotes"
       run_invariants="
   AuditWakingClosable
   AuditWakeExactlyOne
@@ -589,7 +666,8 @@ write_cfg() {
   AuditRetireRoutesOnlyRegistered
   AuditDestroyFencesRotation
   AuditReseatUnbornIffNeverBorn
-  AuditRotationDecidesExemptionAnew"
+  AuditRotationDecidesExemptionAnew
+  AuditClosingRoutesNoRetire"
       run_invariants="
   AuditWakingClosable
   AuditRetirementArchivable"
@@ -675,6 +753,17 @@ write_cfg() {
       run_invariants="
   AuditWakingClosable
   AuditKeptRowsReplayable"
+      ;;
+    placed-close)
+      spec="AuditPlacedCloseSpec"
+      max_attempts=2
+      run_properties="
+  AuditAttemptEndsClosed
+  AuditClosedReportDemotes
+  AuditClosedPinnedOwesWake"
+      run_invariants="
+  AuditWakingClosable
+  AuditReleaseVerdictMatchesArm"
       ;;
     *)
       echo "error: unknown audit run '${run}'" >&2
@@ -802,7 +891,7 @@ check_space() {
 }
 
 tlc_args=("$@")
-if [[ "${part}" != "witnesses" ]]; then
+if [[ "${part}" == "all" || "${part}" == "spaces" ]]; then
   check_space seed "${seed_states}" "${seed_covered_actions[@]}"
   check_space wake "${wake_states}" "${wake_covered_actions[@]}"
   check_space retire "${retire_states}" "${retire_covered_actions[@]}"
@@ -814,72 +903,79 @@ if [[ "${part}" != "witnesses" ]]; then
   check_space rotate-same "${rotate_same_states}" "${rotate_same_covered_actions[@]}"
   check_space recover-rotation "${recover_rotation_states}" "${recover_rotation_covered_actions[@]}"
   check_space replay-same "${replay_same_states}" "${replay_same_covered_actions[@]}"
+  check_space placed-close "${placed_close_states}" "${placed_close_covered_actions[@]}"
 fi
 if [[ "${part}" == "spaces" ]]; then
   echo "member residency audit passed over the whole reachable space of its domains (whole-space runs)"
   exit 0
 fi
 
-# Each witness is <run>:<kind>:<name>: a state goal's negation joins the
-# invariants, a step goal's negation ([][~step]_vars) joins the properties.
-for witness in \
-  "seed:Invariant:SealedDormant" "seed:Invariant:SealedEndpointPending" \
-  "wake:Action property:WokeLive" "wake:Action property:Released" \
-  "wake:Action property:StopCloses" "wake:Invariant:StaleInStopped" \
-  "wake:Invariant:Drift" "wake:Invariant:BrokenWake" \
-  "wake:Action property:CommsLessWokeLive" \
-  "retire:Action property:RetireCloses" "retire:Action property:ArchiveOnlyArchived" \
-  "retire:Action property:DestroyBeatsRotation" "retire:Action property:DestroyBeatsHostPending" \
-  "retire:Action property:RotatedStopped" \
-  "resume:Action property:ResumeJoins" "resume:Action property:ResumeReservesLive" \
-  "resume:Action property:ResumeFinishedLive" "resume:Action property:ResumeJoinsAfterReadiness" \
-  "edge:Invariant:HeldEdge" "edge:Invariant:EdgeRepairOwed" \
-  "wake:Action property:UnbornCreated" "retire:Action property:UnbornArchived" \
-  "retire:Action property:ReseatCreated" "retire:Invariant:RotationGrant" \
-  "seat:Invariant:SeatUnborn" "seat:Action property:RotatedUnborn" \
-  "seat:Invariant:BothSeated" "seat:Invariant:SeatEndpointPending" \
-  "seat:Action property:Rotated" "seat:Action property:ReleasedSpawn" \
-  "wake2:Action property:CrossNotice" "wake2:Action property:RetireBesideWaking" \
-  "retire:Action property:ExemptArchived" "retire:Action property:ExemptRotated" \
-  "rotate-same:Action property:SameSessionWokeLive" \
-  "rotate-same:Action property:DestroyEndsSameSession" \
-  "rotate-same:Invariant:StaleScopeAfterRotation" \
-  "rotate-same:Action property:EntryRotatedSameSession" \
-  "rotate-same:Action property:HostMarkKept" \
-  "rotate-same:Action property:HeldSuccessorRefused" \
-  "recover-rotation:Action property:RecoveredFreshRotated" \
-  "recover-rotation:Action property:RecoveredSameRotated" \
-  "replay-same:Invariant:ReplayedKeptTopology" \
-  "replay-same:Action property:ReplayedSuccessorWokeLive" \
-  "wake:Action property:BuildPreparationRetryRecorded" \
-  "wake:Action property:BuildPreparationRetryRefusedWake" \
-  "wake:Action property:BuildPreparationRetryResolved" \
-  "retire:Action property:BuildPreparationRetryRetired"; do
-  run="${witness%%:*}"
-  rest="${witness#*:}"
-  kind="${rest%%:*}"
-  name="${rest#*:}"
-  cfg="${work_dir}/witness-${name}.cfg"
-  if [[ "${kind}" == "Invariant" ]]; then
-    write_cfg "${run}" "${cfg}" "
+if [[ "${part}" == "all" || "${part}" == "witnesses" ]]; then
+  # Each witness is <run>:<kind>:<name>: a state goal's negation joins the
+  # invariants, a step goal's negation ([][~step]_vars) joins the properties.
+  for witness in \
+    "seed:Invariant:SealedDormant" "seed:Invariant:SealedEndpointPending" \
+    "wake:Action property:WokeLive" "wake:Action property:Released" \
+    "wake:Action property:StopCloses" "wake:Invariant:StaleInStopped" \
+    "wake:Invariant:Drift" "wake:Invariant:BrokenWake" \
+    "wake:Action property:CommsLessWokeLive" \
+    "retire:Action property:RetireCloses" "retire:Action property:ArchiveOnlyArchived" \
+    "retire:Action property:DestroyBeatsRotation" "retire:Action property:DestroyBeatsHostPending" \
+    "retire:Action property:RotatedStopped" \
+    "resume:Action property:ResumeJoins" "resume:Action property:ResumeReservesLive" \
+    "resume:Action property:ResumeFinishedLive" "resume:Action property:ResumeJoinsAfterReadiness" \
+    "edge:Invariant:HeldEdge" "edge:Invariant:EdgeRepairOwed" \
+    "wake:Action property:UnbornCreated" "retire:Action property:UnbornArchived" \
+    "retire:Action property:ReseatCreated" "retire:Invariant:RotationGrant" \
+    "seat:Invariant:SeatUnborn" "seat:Action property:RotatedUnborn" \
+    "seat:Invariant:BothSeated" "seat:Invariant:SeatEndpointPending" \
+    "seat:Action property:Rotated" "seat:Action property:ReleasedSpawn" \
+    "wake2:Action property:CrossNotice" "wake2:Action property:RetireBesideWaking" \
+    "retire:Action property:ExemptArchived" "retire:Action property:ExemptRotated" \
+    "rotate-same:Action property:SameSessionWokeLive" \
+    "rotate-same:Action property:DestroyEndsSameSession" \
+    "rotate-same:Invariant:StaleScopeAfterRotation" \
+    "rotate-same:Action property:EntryRotatedSameSession" \
+    "rotate-same:Action property:HostMarkKept" \
+    "rotate-same:Action property:HeldSuccessorRefused" \
+    "recover-rotation:Action property:RecoveredFreshRotated" \
+    "recover-rotation:Action property:RecoveredSameRotated" \
+    "replay-same:Invariant:ReplayedKeptTopology" \
+    "replay-same:Action property:ReplayedSuccessorWokeLive" \
+    "wake:Action property:BuildPreparationRetryRecorded" \
+    "wake:Action property:BuildPreparationRetryRefusedWake" \
+    "wake:Action property:BuildPreparationRetryResolved" \
+    "retire:Action property:BuildPreparationRetryRetired" \
+    "wake:Invariant:ReleaseClosing" "wake:Action property:ClosedDemoted" \
+    "wake:Action property:DriftEndsMark" \
+    "placed-close:Invariant:PlacedBeginRefused" "placed-close:Invariant:PinnedClosing" \
+    "placed-close:Action property:ClosedPinnedOwed"; do
+    run="${witness%%:*}"
+    rest="${witness#*:}"
+    kind="${rest%%:*}"
+    name="${rest#*:}"
+    cfg="${work_dir}/witness-${name}.cfg"
+    if [[ "${kind}" == "Invariant" ]]; then
+      write_cfg "${run}" "${cfg}" "
   NotAuditWitness${name}" ""
-  else
-    write_cfg "${run}" "${cfg}" "" "
+    else
+      write_cfg "${run}" "${cfg}" "" "
   NotAuditWitness${name}"
-  fi
-  status=0
-  run_tlc "witness-${name}" "${cfg}" "$@" || status=$?
-  log="${work_dir}/witness-${name}.log"
-  if ! grep -q "Error: ${kind} NotAuditWitness${name} is violated" "${log}"; then
-    cat "${log}"
-    echo "error: witness ${name} is not reachable (tlc exit ${status})" >&2
-    exit 1
-  fi
-  depth="$(grep -cE '^State [0-9]+:' "${log}" || true)"
-  echo "witness ${name} reached in ${depth} states"
-done
+    fi
+    status=0
+    run_tlc "witness-${name}" "${cfg}" "$@" || status=$?
+    log="${work_dir}/witness-${name}.log"
+    if ! grep -q "Error: ${kind} NotAuditWitness${name} is violated" "${log}"; then
+      cat "${log}"
+      echo "error: witness ${name} is not reachable (tlc exit ${status})" >&2
+      exit 1
+    fi
+    depth="$(grep -cE '^State [0-9]+:' "${log}" || true)"
+    echo "witness ${name} reached in ${depth} states"
+  done
+fi
 
-if [[ "${run_mutants}" == "true" ]]; then
+if [[ "${run_mutants}" == "true" && "${part}" != "witnesses" ]]; then
   # Shared edit helpers for the mutants: each mutant's python edit runs after
   # this prelude, rewrites the copied model.tla in place and must find each
   # anchor it names.
@@ -1370,9 +1466,41 @@ add_guard("ClassifyMemberReleaseRunning", "((scope_agent_runtime_id = None) \\/ 
   mutate retire archive_keeps_build_preparation_retry \
     "Error: Invariant build_preparation_retry_belongs_to_a_member is violated" \
     'keep_var("ObserveMemberRetirementArchivedLive", "member_host_preparation_causes")' "$@"
+  # The drift arm keeps the mark of a release's close: the mark outlives the
+  # member's Live phase.
+  mutate wake drift_keeps_release_closing \
+    "Error: Invariant release_closing_follows_the_phase is violated" \
+    'keep_var("ClassifyMemberLiveMaterializationRevivable", "member_release_closing")' "$@"
+  # A routed retirement start ignores the mark of a release's close.
+  mutate retire retire_ignores_release_closing \
+    "Error: Action property AuditClosingRoutesNoRetire is violated" \
+    'drop_guard("RetireRunningReleasing", "member_release_closing")' "$@"
+  # The report of a closed registration leaves the marked member Live.
+  mutate wake closed_report_keeps_live \
+    "Error: Action property AuditClosedReportDemotes is violated" \
+    'keep_var("ResolveMemberReleaseClosedRunning", "member_materialization")' "$@"
+  # The report of a closed registration owes no endpoint: under a sealed
+  # plan it leaves a member that has no durable endpoint Dormant with none
+  # owed.
+  mutate wake closed_report_owes_no_endpoint \
+    "Error: Invariant dormant_member_has_durable_endpoint is violated" \
+    'keep_var("ResolveMemberReleaseClosedRunning", "member_boot_obligation_owed")' "$@"
+  # The begin of a release's close admits a placed member: its report then
+  # records a placed member Dormant.
+  mutate placed-close begin_close_admits_placed \
+    "Error: Invariant dormant_is_local is violated" \
+    'drop_guard("BeginMemberReleaseCloseRunning", "member_placement")' "$@"
+  # The report of a closed registration does not look at the pin by a placed
+  # peer: it leaves a member that a wiring edge joins to a placed member
+  # Dormant with no wake owed.
+  mutate placed-close closed_report_owes_no_placed_peer_wake \
+    "Error: Action property AuditClosedPinnedOwesWake is violated" \
+    'replace_in_update("ResolveMemberReleaseClosedRunning", "member_boot_obligation_owed", ", DOMAIN member_placement, agent_identity)", ", {}, agent_identity)")' "$@"
 fi
 if [[ "${part}" == "witnesses" ]]; then
   echo "member residency audit reached every witness (witness runs)"
+elif [[ "${part}" == "mutants" ]]; then
+  echo "member residency audit refused every seeded defect (mutant runs)"
 else
   echo "member residency audit passed over the whole reachable space of its domains"
 fi

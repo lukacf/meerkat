@@ -3,12 +3,12 @@
 use std::sync::Arc;
 
 use meerkat::{
-    CreateScheduleRequest, ScheduleDomainError, ScheduleId, ScheduleService, ScheduleStoreError,
+    ScheduleDomainError, ScheduleId, ScheduleService, ScheduleStoreError,
     handle_schedule_tools_call, schedule_tools_list,
 };
 use meerkat_contracts::{
-    ListSchedulesParams, Schedule as WireSchedule, ScheduleIdParams, ScheduleListResult,
-    ScheduleOccurrencesParams, ScheduleOccurrencesResult, UpdateScheduleParams,
+    ListSchedulesParams, ScheduleAnswer, ScheduleCreateParams, ScheduleIdParams,
+    ScheduleListAnswer, ScheduleOccurrencesAnswer, ScheduleOccurrencesParams, ScheduleUpdateParams,
 };
 // `schedule/tools` + `schedule/call` request/response types are canonical
 // contracts wire types (single source of truth, schema-emitted).
@@ -57,22 +57,66 @@ fn schedule_service(runtime: &SessionRuntime) -> ScheduleService {
     runtime.schedule_service()
 }
 
+/// Refuse a target on a host runnable the host reserved for itself (the
+/// wait runnable of a host that serves WorkGraph waits). The typed doors
+/// are a caller's doors, as the schedule tools are: the service's own
+/// create and update are the host's writes and ask nothing.
+#[allow(clippy::result_large_err)]
+fn refuse_reserved_host_runnable(
+    id: &Option<RpcId>,
+    service: &ScheduleService,
+    target: &meerkat::TargetBinding,
+) -> Result<(), RpcResponse> {
+    service
+        .refuse_reserved_host_runnable(target)
+        .map_err(|refusal| {
+            RpcResponse::error(id.clone(), error::INVALID_PARAMS, refusal.to_string())
+        })
+}
+
+/// Whether `schedule_id` names a schedule the host keeps as its own
+/// ([`ScheduleService::is_host_owned`]). The occurrence read asks it: of the
+/// host's own schedule a caller reads what it reads of an id that names
+/// nothing. Every schedule service keeps the WorkGraph wait host's carrier
+/// as the host's own from its construction, so the list is never empty and
+/// the schedule is read once.
+async fn names_a_hosts_own_schedule(
+    service: &ScheduleService,
+    schedule_id: &ScheduleId,
+) -> Result<bool, ScheduleDomainError> {
+    if service.host_owned_runnables().is_empty() {
+        return Ok(false);
+    }
+    match service.get(schedule_id).await {
+        Ok(schedule) => Ok(service.is_host_owned(&schedule)),
+        Err(ScheduleDomainError::Store(ScheduleStoreError::ScheduleNotFound { .. })) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 pub async fn handle_create(
     id: Option<RpcId>,
     params: Option<&RawValue>,
     runtime: Arc<SessionRuntime>,
 ) -> RpcResponse {
-    let request: CreateScheduleRequest = match parse_params(params) {
-        Ok(request) => request,
+    // The released create request, with the definition members it does not
+    // hold beside it: a caller that sends the request alone is read as before.
+    let params: ScheduleCreateParams = match parse_params(params) {
+        Ok(params) => params,
         Err(response) => return response.with_id(id),
     };
+    let options = params.definition_options();
 
     if let Err(error) = runtime.ensure_schedule_host_started().await {
         return map_schedule_error(id, error);
     }
+    let service = schedule_service(&runtime);
+    if let Err(response) = refuse_reserved_host_runnable(&id, &service, &params.request.target) {
+        return response;
+    }
 
-    match schedule_service(&runtime).create(request).await {
-        Ok(schedule) => RpcResponse::success(id, WireSchedule::from(schedule)),
+    match service.create_with_options(params.request, &options).await {
+        Ok(schedule) => RpcResponse::success(id, ScheduleAnswer::written(&schedule)),
         Err(error) => map_schedule_error(id, error),
     }
 }
@@ -91,8 +135,13 @@ pub async fn handle_get(
         Err(response) => return *response,
     };
 
-    match schedule_service(&runtime).get(&schedule_id).await {
-        Ok(schedule) => RpcResponse::success(id, WireSchedule::from(schedule)),
+    // A caller's door: the host's own schedule reads as an id that names
+    // nothing.
+    match schedule_service(&runtime)
+        .get_at_callers_door(&schedule_id)
+        .await
+    {
+        Ok(schedule) => RpcResponse::success(id, ScheduleAnswer::read(&schedule)),
         Err(error) => map_schedule_error(id, error),
     }
 }
@@ -116,8 +165,11 @@ pub async fn handle_list(
         None => ListSchedulesParams::default(),
     };
 
-    match schedule_service(&runtime).list().await {
+    let service = schedule_service(&runtime);
+    match service.list().await {
         Ok(mut schedules) => {
+            // The host's own schedules are never a caller's to list.
+            schedules.retain(|schedule| !service.is_host_owned(schedule));
             if let Some(labels) = params.labels {
                 schedules.retain(|schedule| {
                     labels
@@ -134,7 +186,7 @@ pub async fn handle_list(
                 schedules.truncate(limit);
             }
 
-            RpcResponse::success(id, ScheduleListResult::from_domain(schedules))
+            RpcResponse::success(id, ScheduleListAnswer::from_domain(&schedules))
         }
         Err(error) => map_schedule_error(id, error),
     }
@@ -145,7 +197,7 @@ pub async fn handle_update(
     params: Option<&RawValue>,
     runtime: Arc<SessionRuntime>,
 ) -> RpcResponse {
-    let params: UpdateScheduleParams = match parse_params(params) {
+    let params: ScheduleUpdateParams = match parse_params(params) {
         Ok(params) => params,
         Err(response) => return response.with_id(id),
     };
@@ -157,12 +209,19 @@ pub async fn handle_update(
     if let Err(error) = runtime.ensure_schedule_host_started().await {
         return map_schedule_error(id, error);
     }
+    let service = schedule_service(&runtime);
+    if let Some(target) = &params.update.request.target
+        && let Err(response) = refuse_reserved_host_runnable(&id, &service, target)
+    {
+        return response;
+    }
 
-    match schedule_service(&runtime)
-        .update(&schedule_id, params.update)
+    let options = params.update.definition_options();
+    match service
+        .update_with_options_at_callers_door(&schedule_id, params.update.request, &options)
         .await
     {
-        Ok(schedule) => RpcResponse::success(id, WireSchedule::from(schedule)),
+        Ok(schedule) => RpcResponse::success(id, ScheduleAnswer::written(&schedule)),
         Err(error) => map_schedule_error(id, error),
     }
 }
@@ -185,8 +244,14 @@ pub async fn handle_pause(
         return map_schedule_error(id, error);
     }
 
-    match schedule_service(&runtime).pause(&schedule_id).await {
-        Ok(schedule) => RpcResponse::success(id, WireSchedule::from(schedule)),
+    let service = schedule_service(&runtime);
+    // A caller's door: the host's own schedule is refused as an id that
+    // names nothing, before anything is written.
+    if let Err(error) = service.get_at_callers_door(&schedule_id).await {
+        return map_schedule_error(id, error);
+    }
+    match service.pause(&schedule_id).await {
+        Ok(schedule) => RpcResponse::success(id, ScheduleAnswer::written(&schedule)),
         Err(error) => map_schedule_error(id, error),
     }
 }
@@ -209,8 +274,14 @@ pub async fn handle_resume(
         return map_schedule_error(id, error);
     }
 
-    match schedule_service(&runtime).resume(&schedule_id).await {
-        Ok(schedule) => RpcResponse::success(id, WireSchedule::from(schedule)),
+    let service = schedule_service(&runtime);
+    // A caller's door: the host's own schedule is refused as an id that
+    // names nothing, before anything is written.
+    if let Err(error) = service.get_at_callers_door(&schedule_id).await {
+        return map_schedule_error(id, error);
+    }
+    match service.resume(&schedule_id).await {
+        Ok(schedule) => RpcResponse::success(id, ScheduleAnswer::written(&schedule)),
         Err(error) => map_schedule_error(id, error),
     }
 }
@@ -229,8 +300,14 @@ pub async fn handle_delete(
         Err(response) => return *response,
     };
 
-    match schedule_service(&runtime).delete(&schedule_id).await {
-        Ok(schedule) => RpcResponse::success(id, WireSchedule::from(schedule)),
+    let service = schedule_service(&runtime);
+    // A caller's door: the host's own schedule is refused as an id that
+    // names nothing, before anything is written.
+    if let Err(error) = service.get_at_callers_door(&schedule_id).await {
+        return map_schedule_error(id, error);
+    }
+    match service.delete(&schedule_id).await {
+        Ok(schedule) => RpcResponse::success(id, ScheduleAnswer::written(&schedule)),
         Err(error) => map_schedule_error(id, error),
     }
 }
@@ -249,12 +326,22 @@ pub async fn handle_occurrences(
         Err(response) => return *response,
     };
 
-    match schedule_service(&runtime)
+    let service = schedule_service(&runtime);
+    match names_a_hosts_own_schedule(&service, &schedule_id).await {
+        // Of the host's own schedule a caller reads what it reads of an id
+        // that names nothing: no occurrence.
+        Ok(true) => {
+            return RpcResponse::success(id, ScheduleOccurrencesAnswer::from_domain(&[]));
+        }
+        Ok(false) => {}
+        Err(error) => return map_schedule_error(id, error),
+    }
+    match service
         .list_occurrences_filtered(&schedule_id, params.include_terminal.unwrap_or(true))
         .await
     {
         Ok(occurrences) => {
-            RpcResponse::success(id, ScheduleOccurrencesResult::from_domain(occurrences))
+            RpcResponse::success(id, ScheduleOccurrencesAnswer::from_domain(&occurrences))
         }
         Err(error) => map_schedule_error(id, error),
     }
@@ -306,9 +393,10 @@ mod tests {
 
     use chrono::{Duration, Utc};
     use meerkat::{
-        AgentFactory, MemoryScheduleStore, MemoryStore, OccurrenceFailureClass, OccurrencePhase,
-        PersistenceBundle, SessionStore,
+        AgentFactory, CreateScheduleRequest, MemoryScheduleStore, MemoryStore,
+        OccurrenceFailureClass, OccurrencePhase, PersistenceBundle, SessionStore,
     };
+    use meerkat_contracts::Schedule as WireSchedule;
     use meerkat_core::{Config, SessionId};
     use serde_json::json;
     use tempfile::TempDir;
@@ -507,6 +595,97 @@ mod tests {
             return;
         };
         assert_eq!(occurrence.phase, OccurrencePhase::Misfired);
+    }
+
+    /// `schedule/call` answers a write as released: a call that names no
+    /// `answer` gets the whole schedule, equal to the public wire schedule.
+    /// Asked with `answer: "receipt"` it answers the short receipt of the
+    /// write, whose shared members hold the schedule's values.
+    #[tokio::test]
+    async fn schedule_call_answers_the_whole_schedule_unless_it_asks_for_the_receipt() {
+        let temp = TempDir::new().expect("temp dir");
+        let runtime = test_runtime(&temp);
+        let call = |name: &'static str, arguments: Value| {
+            let runtime = runtime.clone();
+            async move {
+                let params = serde_json::value::RawValue::from_string(
+                    json!({ "name": name, "arguments": arguments }).to_string(),
+                )
+                .expect("params");
+                let response =
+                    handle_call(Some(RpcId::Num(1)), Some(params.as_ref()), runtime).await;
+                assert!(
+                    response.error.is_none(),
+                    "schedule/call {name}: {:?}",
+                    response.error
+                );
+                let result = response.result.as_ref().expect("schedule/call result");
+                serde_json::from_str::<Value>(result.get()).expect("schedule/call JSON")
+            }
+        };
+        let whole = |runtime: Arc<SessionRuntime>, schedule_id: ScheduleId| async move {
+            let stored = schedule_service(&runtime)
+                .get(&schedule_id)
+                .await
+                .expect("stored schedule");
+            serde_json::to_value(meerkat_contracts::wire::Schedule::from(&stored))
+                .expect("public wire schedule")
+        };
+
+        let mut args = missing_target_schedule_tool_args();
+        args["trigger"] = json!({
+            "type": "once",
+            "due_at_utc": (Utc::now() + Duration::days(1)).to_rfc3339(),
+        });
+        let created = call("meerkat_schedule_create", args).await;
+        let schedule_id = ScheduleId::parse(
+            created["schedule_id"]
+                .as_str()
+                .expect("the created schedule's id"),
+        )
+        .expect("valid schedule id");
+        assert_eq!(
+            created,
+            whole(runtime.clone(), schedule_id.clone()).await,
+            "a call that names no answer is answered the whole schedule, as released"
+        );
+
+        let paused = call(
+            "meerkat_schedule_pause",
+            json!({ "schedule_id": schedule_id.to_string(), "answer": "receipt" }),
+        )
+        .await;
+        let mut members: Vec<&str> = paused
+            .as_object()
+            .expect("the receipt is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        members.sort_unstable();
+        assert_eq!(
+            members,
+            [
+                "changed",
+                "next_occurrence_ordinal",
+                "phase",
+                "revision",
+                "schedule_id"
+            ],
+            "asked for the receipt, schedule/call answers it: {paused}"
+        );
+        assert_eq!(paused["changed"]["kind"], "paused");
+        let schedule = whole(runtime.clone(), schedule_id).await;
+        for shared in [
+            "schedule_id",
+            "phase",
+            "revision",
+            "next_occurrence_ordinal",
+        ] {
+            assert_eq!(
+                paused[shared], schedule[shared],
+                "the receipt's {shared} is the schedule's"
+            );
+        }
     }
 
     #[tokio::test]
@@ -883,6 +1062,146 @@ mod tests {
             assert_eq!(row["target"]["action"]["prompt"], json!(prompt));
             assert!(row.get("machine_state").is_none(), "{row}");
         }
+    }
+
+    /// `schedule/create` and `schedule/update` take a schedule's expiry and
+    /// its overdue choice beside the released request, the schedule holds
+    /// them, and the answers show them beside the released projection. An
+    /// expiry that has passed ends the schedule and a read answers the end.
+    /// A released request alone is read and answered as before.
+    #[tokio::test]
+    async fn schedule_create_and_update_carry_the_expiry_and_the_overdue_choice() {
+        let temp = TempDir::new().expect("temp dir");
+        let runtime = test_runtime(&temp);
+        let raw = |value: Value| {
+            serde_json::value::RawValue::from_string(value.to_string()).expect("raw params")
+        };
+        let answer = |response: RpcResponse| -> Value {
+            assert!(response.error.is_none(), "{:?}", response.error);
+            serde_json::from_str(response.result.expect("a result").get()).expect("valid json")
+        };
+
+        // A released request alone: the released answer.
+        let mut released = missing_target_schedule_tool_args();
+        released["trigger"] = json!({
+            "type": "once",
+            "due_at_utc": (Utc::now() + Duration::days(1)).to_rfc3339(),
+        });
+        let params = raw(released.clone());
+        let plain = answer(
+            handle_create(Some(RpcId::Num(1)), Some(params.as_ref()), runtime.clone()).await,
+        );
+        let plain_id = ScheduleId::parse(plain["schedule_id"].as_str().expect("an id"))
+            .expect("a schedule id");
+        let stored = runtime
+            .schedule_service()
+            .get(&plain_id)
+            .await
+            .expect("stored schedule");
+        assert_eq!(
+            plain,
+            serde_json::to_value(WireSchedule::from(&stored)).expect("public wire schedule"),
+            "a schedule without the new facts is answered as the released projection"
+        );
+
+        // The members beside the released request.
+        let expires_at_utc = (Utc::now() + Duration::days(2)).to_rfc3339();
+        let mut with_members = released;
+        with_members["misfire_policy"] =
+            json!({ "type": "catch_up_within", "window_seconds": 600 });
+        with_members["expires_at_utc"] = json!(expires_at_utc);
+        with_members["overdue"] = json!("latest_only");
+        let params = raw(with_members);
+        let created = answer(
+            handle_create(Some(RpcId::Num(2)), Some(params.as_ref()), runtime.clone()).await,
+        );
+        assert_eq!(created["overdue"], json!("latest_only"));
+        assert_eq!(
+            created["misfire_policy"],
+            json!({ "type": "catch_up_within", "window_seconds": 600 }),
+            "the policy is the released object: the choice is beside it"
+        );
+        let schedule_id = ScheduleId::parse(created["schedule_id"].as_str().expect("an id"))
+            .expect("a schedule id");
+        let stored = runtime
+            .schedule_service()
+            .get(&schedule_id)
+            .await
+            .expect("stored schedule");
+        assert_eq!(created["expires_at_utc"], json!(stored.expires_at_utc()));
+        assert!(stored.expires_at_utc().is_some());
+
+        let params = schedule_id_raw(&schedule_id).expect("raw id params");
+        let read =
+            answer(handle_get(Some(RpcId::Num(3)), Some(params.as_ref()), runtime.clone()).await);
+        assert_eq!(read, created, "a read of a schedule that has not ended");
+
+        // An update that leaves the members out keeps them; `null` removes
+        // the expiry.
+        let params = raw(json!({ "schedule_id": schedule_id.to_string(), "name": "renamed" }));
+        let kept = answer(
+            handle_update(Some(RpcId::Num(4)), Some(params.as_ref()), runtime.clone()).await,
+        );
+        assert_eq!(kept["expires_at_utc"], created["expires_at_utc"]);
+        assert_eq!(kept["overdue"], json!("latest_only"));
+        let params = raw(json!({ "schedule_id": schedule_id.to_string(), "expires_at_utc": null }));
+        let cleared = answer(
+            handle_update(Some(RpcId::Num(5)), Some(params.as_ref()), runtime.clone()).await,
+        );
+        assert!(cleared.get("expires_at_utc").is_none(), "{cleared}");
+        assert_eq!(cleared["overdue"], json!("latest_only"));
+
+        // The newest only beside the skip policy is refused as invalid params.
+        let params = raw(json!({
+            "schedule_id": schedule_id.to_string(),
+            "misfire_policy": { "type": "skip" },
+            "overdue": "latest_only",
+        }));
+        let refused =
+            handle_update(Some(RpcId::Num(6)), Some(params.as_ref()), runtime.clone()).await;
+        let refusal = refused.error.expect("the update is refused");
+        assert_eq!(refusal.code, error::INVALID_PARAMS);
+        assert!(
+            refusal
+                .message
+                .contains("overdue latest_only applies only beside the catch_up_within"),
+            "{}",
+            refusal.message
+        );
+
+        // An expiry that has passed: the schedule holds it, the answer
+        // shows it, the planner's next look at the schedule records its
+        // end, and a read answers the end.
+        let passed_utc = (Utc::now() - Duration::seconds(1)).to_rfc3339();
+        let params = raw(json!({
+            "schedule_id": schedule_id.to_string(),
+            "expires_at_utc": passed_utc,
+        }));
+        let expired = answer(
+            handle_update(Some(RpcId::Num(7)), Some(params.as_ref()), runtime.clone()).await,
+        );
+        let held = runtime
+            .schedule_service()
+            .get(&schedule_id)
+            .await
+            .expect("stored schedule");
+        assert!(
+            held.expires_at_utc()
+                .is_some_and(|expiry| expiry < Utc::now()),
+            "the schedule holds the expiry that was sent"
+        );
+        assert_eq!(expired["expires_at_utc"], json!(held.expires_at_utc()));
+        let _planned = runtime
+            .schedule_service()
+            .refill_horizon(&schedule_id)
+            .await
+            .expect("the schedule is looked at again");
+        let params = schedule_id_raw(&schedule_id).expect("raw id params");
+        let ended =
+            answer(handle_get(Some(RpcId::Num(8)), Some(params.as_ref()), runtime.clone()).await);
+        assert_eq!(ended["ended"]["reason"], json!("expired"), "{ended}");
+        assert!(ended["ended"]["at_utc"].is_string(), "{ended}");
+        assert_eq!(ended["expires_at_utc"], expired["expires_at_utc"]);
     }
 
     #[tokio::test]

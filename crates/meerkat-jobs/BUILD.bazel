@@ -54,11 +54,12 @@ rust_library(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-jobs",
     },
     proc_macro_deps = all_crate_deps(
@@ -85,13 +86,14 @@ rust_library(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = [
         "//crates/meerkat:__pkg__",
     ],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-jobs",
     },
     proc_macro_deps = all_crate_deps(
@@ -124,11 +126,12 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-jobs",
     },
     tags = [
@@ -175,13 +178,14 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = [
         "tests/cancel_request_contention.rs",
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "cancel_request_contention",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-jobs",
     },
@@ -190,6 +194,61 @@ rust_test(
     ],
     size = "medium",
     data = [],
+    env = {
+        "RUST_MIN_STACK": "8388608",
+        "RUST_TEST_THREADS": "1",
+    },
+    proc_macro_deps = all_crate_deps(
+        package_name = "crates/meerkat-jobs",
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [
+        "//crates/meerkat-core:meerkat_core",
+        "//crates/meerkat-jobs:meerkat_jobs",
+        "//crates/meerkat-machine-schema:meerkat_machine_schema",
+        "//crates/meerkat-sqlite:meerkat_sqlite",
+    ] + all_crate_deps(
+        package_name = "crates/meerkat-jobs",
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "end_host_event_released_record_test",
+    aliases = aliases(
+        package_name = "crates/meerkat-jobs",
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    crate_name = "end_host_event_released_record",
+    crate_root = "tests/end_host_event_released_record.rs",
+    crate_features = [],
+    edition = "2024",
+    rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
+    compile_data = [
+        "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
+    ],
+    srcs = [
+        "tests/end_host_event_released_record.rs",
+    ],
+    visibility = ["//visibility:public"],
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.9.22",
+        "CARGO_BIN_NAME": "end_host_event_released_record",
+        "CARGO_MANIFEST_DIR": "./crates/meerkat-jobs",
+    },
+    tags = [
+        "fast",
+    ],
+    size = "medium",
+    data = [
+        ":package_runfiles",
+    ],
     env = {
         "RUST_MIN_STACK": "8388608",
         "RUST_TEST_THREADS": "1",
@@ -227,13 +286,14 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = [
         "tests/health_census.rs",
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "health_census",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-jobs",
     },
@@ -279,13 +339,14 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = [
         "tests/machine_contract.rs",
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "machine_contract",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-jobs",
     },
@@ -331,13 +392,14 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = [
         "tests/notification_outbox.rs",
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "notification_outbox",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-jobs",
     },
@@ -383,13 +445,14 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = [
         "tests/predicate_watch.rs",
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "predicate_watch",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-jobs",
     },
@@ -435,13 +498,14 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = [
         "tests/public_projection.rs",
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "public_projection",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-jobs",
     },
@@ -487,13 +551,14 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = [
         "tests/recovery_fencing.rs",
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "recovery_fencing",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-jobs",
     },
@@ -539,13 +604,14 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = [
         "tests/sqlite_store_conformance.rs",
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "sqlite_store_conformance",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-jobs",
     },
@@ -591,13 +657,14 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = [
         "tests/store_contract.rs",
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "store_contract",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-jobs",
     },
@@ -643,13 +710,14 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = [
         "tests/subscriptions.rs",
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "subscriptions",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-jobs",
     },
@@ -695,13 +763,14 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = [
         "tests/terminal_outbox.rs",
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "terminal_outbox",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-jobs",
     },
@@ -735,6 +804,7 @@ test_suite(
     name = "fast_tests",
     tests = [
         ":cancel_request_contention_test",
+        ":end_host_event_released_record_test",
         ":health_census_test",
         ":machine_contract_test",
         ":meerkat_jobs_unit_test",

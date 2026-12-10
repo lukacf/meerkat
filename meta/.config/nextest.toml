@@ -117,3 +117,34 @@ retries = 2
 [[profile.default.overrides]]
 filter = 'package(meerkat-meta) & test(converged_idle_gateway_consumes_near_zero_cpu)'
 threads-required = "num-cpus"
+
+# The SDK productization row waits on no runtime: it builds and tests the
+# TypeScript SDK, makes a venv, installs the Python SDK and runs four scripts
+# against a gateway. Its time is measured nowhere yet, and the 300-second
+# kill above could end it while it installs packages: thirty one-minute
+# periods for this one binary.
+[[profile.default.overrides]]
+filter = 'package(meerkat-meta) & binary(sdk_productization)'
+slow-timeout = { period = "60s", terminate-after = 30 }
+
+# The host tool call limit rows (tests/gateway_host_tool_call_limit.rs). Four
+# of the ten wait out the gateway's real host tool call time limit of 120
+# seconds:
+# a_session_builder_tool_that_outlasts_the_limit_is_cut_logged_and_told,
+# an_agent_customizer_tool_that_outlasts_the_limit_is_cut_logged_and_told,
+# a_session_builder_call_queued_behind_a_cut_at_the_limit_is_not_sent and
+# an_agent_customizer_call_queued_behind_a_cut_at_the_limit_is_not_sent.
+# They pin the limit of the shipped binary, and the binary has no setting that
+# shortens it: a setting for the rows would be a second way to set the limit
+# the rows are there to pin. The other six rows need no such wait: four are
+# cut at a `tools.tool_timeouts` entry of two seconds, and two are answered
+# at once.
+#
+# A row of the four takes the limit, a gateway launch, the model's rounds and
+# a shutdown: a little over two minutes on a quiet runner, and its own
+# bounds add up to more than the 300-second kill above. Ten minutes for this
+# one binary leave room for a loaded runner and let a row that fails say
+# what it found.
+[[profile.default.overrides]]
+filter = 'package(meerkat-meta) & binary(gateway_host_tool_call_limit)'
+slow-timeout = { period = "120s", terminate-after = 5 }

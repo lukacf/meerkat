@@ -452,7 +452,10 @@ fn a_refused_request_is_answered_abandoned_and_every_other_failed_apply_as_a_fai
 
 /// The cause is read where a failed apply's result is answered, and by the
 /// one arm that lets the defer sweep pass over an input that ended with a
-/// refused run (its own pin is `defer_input_totality.rs`). No other arm
+/// refused run (its own pin is `defer_input_totality.rs`). The defer
+/// sweep's arm for an input the staged rollback resolution ended names the
+/// cause only to stay apart from that arm: it requires that the run terminal
+/// is NOT a refused request, so the two never both match. No other arm
 /// reads it, and no arm of the cleanup rule does.
 #[test]
 fn only_the_arms_that_answer_a_failed_apply_read_its_cause() {
@@ -475,7 +478,12 @@ fn only_the_arms_that_answer_a_failed_apply_read_its_cause() {
         .chain(
             ["Idle", "Attached", "Running", "Retired", "Stopped"]
                 .iter()
-                .map(|phase| format!("DeferInputBehindBacklogEndedWithRefusedRun{phase}")),
+                .flat_map(|phase| {
+                    [
+                        format!("DeferInputBehindBacklogEndedWithRefusedRun{phase}"),
+                        format!("DeferInputBehindBacklogEndedByStagedRollback{phase}"),
+                    ]
+                }),
         )
         .collect();
     expected.sort();

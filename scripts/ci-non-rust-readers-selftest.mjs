@@ -187,10 +187,25 @@ const has = (rows, pkg, target) => rows.some((row) => row.package === pkg && row
     ["duplicate row", { schema_version: 1, paths: { "docs/": [row, row] } }],
     ["wrong schema", { schema_version: 2, paths: {} }],
     ["not_readers without why", { schema_version: 1, paths: {}, not_readers: [{ source: "a.rs", literal: "x" }] }],
+    // Stated parts: a list of distinct part numbers, on a library row with
+    // named tests only.
+    ["parts on a binary row", { schema_version: 1, paths: { "docs/": [{ ...row, tests: ["reads"], parts: [1] }] } }],
+    ["parts without named tests", { schema_version: 1, paths: { "docs/": [{ ...row, target: "lib", parts: [1] }] } }],
+    ["empty parts", { schema_version: 1, paths: { "docs/": [{ ...row, target: "lib", tests: ["reads"], parts: [] }] } }],
+    ["a part that is no number", { schema_version: 1, paths: { "docs/": [{ ...row, target: "lib", tests: ["reads"], parts: ["2"] }] } }],
+    ["part zero", { schema_version: 1, paths: { "docs/": [{ ...row, target: "lib", tests: ["reads"], parts: [0] }] } }],
+    ["a part twice", { schema_version: 1, paths: { "docs/": [{ ...row, target: "lib", tests: ["reads"], parts: [2, 2] }] } }],
   ];
   for (const [label, document] of bad) {
     assert.throws(() => parseNonRustReaders(document), Error, label);
   }
+  // A library row with named tests may state its parts; they are kept in
+  // order, and a row without them has none.
+  const stated = parseNonRustReaders({
+    schema_version: 1,
+    paths: { "docs/": [{ ...row, target: "lib", tests: ["reads"], parts: [3, 1] }, row] },
+  });
+  assert.deepEqual(stated.entries.map((entry) => entry.parts), [[1, 3], null]);
 }
 
 console.log("ci-non-rust-readers selection contracts hold");

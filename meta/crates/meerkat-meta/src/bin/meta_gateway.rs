@@ -50,14 +50,30 @@ type ScheduleHostInputs = (
     meerkat_meta::schedule_wiring::ScheduleFiringHostBinding,
 );
 /// WorkGraph wiring from a durable attach: the realm-scoped service, the
-/// tool-plane admission slot the bootstrap spec must register, and the state
+/// tool-plane admission slot the bootstrap spec must register, the state
 /// dir for the cross-process admission sidecar (the store file is shareable
-/// across processes).
+/// across processes), the launch pursuit, and the register store of that graph
+/// (the launch hands it on only where its host asked for the register's
+/// member tools).
 type WorkGraphParts = (
     meerkat::WorkGraphService,
     meerkat_meta::workgraph_admission::WorkGraphAdmissionSlot,
     PathBuf,
+    meerkat_mob::WorkGraphPursuit,
+    Arc<dyn meerkat::WorkRegisterStore>,
 );
+
+/// The launch's pursuit of WorkGraph work over `service`, the launch's
+/// WorkGraph service: it asks once at the host start what attention turn
+/// each member of the launch mob is owed, and weighs committed writes only
+/// when the host opted in to the attention ledger, which the pursuit reads
+/// from the service. The launch goes on with the pursuit's value of the
+/// service, which answers the goal status read's start-pass member; the
+/// runtime's bootstrap attaches the pursuit after the WorkGraph's start
+/// steps.
+fn launch_workgraph_pursuit(service: meerkat::WorkGraphService) -> meerkat_mob::WorkGraphPursuit {
+    meerkat_meta::workgraph_pursuit::launch_pursuit(service)
+}
 
 /// This binary's own tracing target. Feeds
 /// `gateway_composition::default_tracing_filter`, which builds the same
@@ -70,6 +86,7 @@ type PersistentSessionServiceParts = (
     Arc<dyn meerkat_mob::MobSessionService>,
     Arc<meerkat_runtime::MeerkatMachine>,
     Arc<dyn BinaryBlobStore>,
+    meerkat_meta::HostBlobStores,
     Option<ScheduleHostInputs>,
     Option<WorkGraphParts>,
     meerkat_meta::storage_health::ResolvedStorageSummary,
@@ -111,6 +128,16 @@ struct InitParams {
     /// its own mob, with the name and meaning of `rpc_gateway`'s
     /// `runtime_options.console_list_nested_mobs`. Absent, it does.
     console_list_nested_mobs: Option<bool>,
+    /// How long the console log keeps the frames retention removes: the
+    /// object `rpc_gateway` takes as `runtime_options.console_log`
+    /// (`{retention_ms?}`), through the same parser and the same refusals.
+    /// Absent, or an object without `retention_ms`, the log keeps every
+    /// frame. It is this launch's own choice and joins no resume key: a
+    /// launch that is answered from the registry (`--resume-from-registry`)
+    /// starts nothing, and the runtime that answers it keeps the retention
+    /// its own launch declared.
+    #[serde(default)]
+    console_log: Option<Value>,
     /// Run this gateway identity-first (downstream ask K0): durable
     /// identities with continuity records, lease-fenced embodiment, and the
     /// tolerant identity lifecycle paths — instead of the session-owned
@@ -127,12 +154,34 @@ struct InitParams {
     /// (the default) and `persistent_sessions: true`.
     #[serde(default)]
     mob_announcements: Option<Value>,
+    /// The host's work order exchange declaration for this launch: the
+    /// TOML document `rpc_gateway` takes as
+    /// `runtime_options.work_order_exchange_toml`, through the same parser
+    /// and the same refusal. A newer one than the applied declaration is
+    /// recorded at init, and while it stands it is the operator's apply
+    /// for the launch. A launch that is answered from the registry
+    /// (`--resume-from-registry`) starts nothing and declares nothing, so
+    /// the document's text, as the launch gave it, joins the resume key:
+    /// such a launch is answered only by a live runtime whose own launch
+    /// carried the same text, and a launch that carries none only by one
+    /// that carried none.
+    #[serde(default)]
+    work_order_exchange_toml: Option<String>,
     /// The scoped tool grants' maximum lifetime: the object `rpc_gateway`
     /// takes as `runtime_options.tool_grants` (`{max_lifetime_ms?}`), through
     /// the same parser and refusal. The runtime takes it as its grant policy
     /// at init; without it the runtime's default of 24 hours stands.
     #[serde(default)]
     tool_grants: Option<Value>,
+    /// Whether this gateway offers its mobs' members the responsibility
+    /// register's tools (`workgraph_register_*`), with the name and meaning
+    /// of `rpc_gateway`'s `runtime_options.work_register_tools`. Absent or
+    /// false, it offers none. The register's store is this launch's own
+    /// WorkGraph store; a launch whose WorkGraph store does not open offers
+    /// none and logs one warning. A launch with `--resume-from-registry` is
+    /// answered only by a live runtime that made the same choice.
+    #[serde(default)]
+    work_register_tools: Option<bool>,
     /// Member role migrations this activation is authorized to perform, e.g.
     /// `[{"identity": "domain:automation", "from_role": "domain"}]`.
     ///
@@ -411,6 +460,171 @@ fn resume_key_with_provider_credentials_root(key: String, root: Option<&Path>) -
         }
         None => key,
     }
+}
+
+/// A launch that sets the scoped tool grants' maximum lifetime
+/// (`tool_grants.max_lifetime_ms`) resumes only a runtime that issues grants
+/// under that same maximum: a live runtime keeps the grant policy of the
+/// launch that started it. The value compared is the effective policy, so a
+/// launch that names the default maximum has the key of a launch that names
+/// none, and that key is unchanged.
+fn resume_key_with_tool_grant_policy(
+    key: String,
+    options: Option<meerkat_meta::tool_grant_options::ToolGrantLaunchOptions>,
+) -> String {
+    let default = meerkat_runtime::tool_grant::ToolGrantPolicy::default();
+    match options.map(|options| options.policy()) {
+        Some(policy) if policy != default => {
+            let mut digest = Sha256::new();
+            digest.update(key.as_bytes());
+            digest.update(b"\ntool-grant-max-lifetime-ms\n");
+            digest.update(policy.max_lifetime_ms().to_le_bytes());
+            format!("{:x}", digest.finalize())
+        }
+        _ => key,
+    }
+}
+
+/// A launch that turns mob announcements on resumes only a runtime started
+/// with the same announcement settings: a live runtime keeps the owner, the
+/// member tool bundle and the limits of the launch that started it, or has
+/// none. The value compared is the parsed configuration with every default
+/// filled in, so a launch that names a default has the key of a launch that
+/// leaves it out. A launch with announcements absent or disabled keeps its
+/// key unchanged.
+///
+/// Declarations are not settings a runtime keeps for its life: they have a
+/// door after launch (`declarations/apply`), so a live runtime's are not the
+/// ones its launch read. What a runtime does keep for its life is which kind
+/// of gateway it is at that door: one whose declarations come from a sidecar
+/// file, which an apply reads again, or one without a sidecar, where an
+/// apply carries the declarations, whether the launch had inline ones or
+/// none. So of the declarations the key holds only a sidecar's path, and
+/// nothing at all where there is no sidecar; never their content. A launch
+/// of the same kind (and, with a sidecar, the same path) whose declarations
+/// differ in content from the live ones is still answered with that
+/// runtime's address; the resumed launch applies nothing, and it is for its
+/// host to apply them afterwards through that door.
+///
+/// The configuration's text form is key material only while no member's
+/// `Debug` hides or shortens a value; it is the same within one build, and a
+/// key never crosses builds: the fingerprint under it holds the build's
+/// version.
+fn resume_key_with_mob_announcements(
+    key: String,
+    config: Option<&meerkat_meta::mob_announcements::AnnouncementConfig>,
+) -> String {
+    let Some(config) = config else {
+        return key;
+    };
+    let mut settings = config.clone();
+    let declarations = settings.declarations.take();
+    let mut digest = Sha256::new();
+    digest.update(key.as_bytes());
+    digest.update(b"\nmob-announcements\n");
+    digest.update(format!("{settings:?}").as_bytes());
+    let sidecar = declarations
+        .as_deref()
+        .and_then(meerkat_meta::mob_announcements::DeclarationsSource::sidecar);
+    if let Some(path) = sidecar {
+        digest.update(b"\ndeclarations sidecar\n");
+        digest.update(path.as_os_str().as_encoded_bytes());
+    }
+    format!("{:x}", digest.finalize())
+}
+
+/// A launch that turns the identity substrate off (`identity_first: false`)
+/// resumes only a runtime started without it, and a launch that leaves it on
+/// (the default, named or not) only a runtime started with it. Keys of
+/// launches that leave it on stay as they were.
+fn resume_key_with_identity_first(key: String, identity_first: bool) -> String {
+    if identity_first {
+        key
+    } else {
+        format!("{:x}", Sha256::digest(format!("{key}\nidentity-first-off")))
+    }
+}
+
+/// The resume key of a launch that turns the register's member tools on
+/// (`work_register_tools`). A live runtime offers its members those tools or
+/// it does not, as its own launch chose, so it must never answer a launch
+/// that chose otherwise: a launch that asks for them resumes only a runtime
+/// started with them, and a launch that does not ask only one started
+/// without. Keys of launches without the option stay as they were, so their
+/// live runtimes keep resuming.
+fn resume_key_with_work_register_tools(key: String, offered: bool) -> String {
+    if offered {
+        format!(
+            "{:x}",
+            Sha256::digest(format!("{key}\nwork-register-tools"))
+        )
+    } else {
+        key
+    }
+}
+
+/// The resume key of a launch that carries a work order exchange
+/// declaration (`work_order_exchange_toml`). A runtime takes the declaration
+/// its own launch carries before it serves anything, and a launch that is
+/// answered from the registry starts nothing and declares nothing. So a
+/// live runtime must never answer a launch that carries another document
+/// than its own launch did, or a document where its own launch carried
+/// none: such a launch goes on to start, where its declaration is taken or
+/// its init fails. What joins the key is the document's text as the launch
+/// gave it, byte for byte, not the declaration it parses to: the same
+/// declaration spelt otherwise (other spacing, another order of rows) is
+/// another document here and does not resume. Keys of launches that carry
+/// no declaration stay as they were, so their live runtimes keep resuming.
+fn resume_key_with_work_order_exchange(key: String, document: Option<&str>) -> String {
+    match document {
+        Some(document) => {
+            let mut digest = Sha256::new();
+            digest.update(key.as_bytes());
+            digest.update(b"\nwork-order-exchange\n");
+            digest.update(document.as_bytes());
+            format!("{:x}", digest.finalize())
+        }
+        None => key,
+    }
+}
+
+/// The launch settings that join the registry's resume key behind the
+/// provider credentials root, in the order the launch path joins them: the
+/// three policy settings first, then the two work order options. Each join
+/// changes the key alone and only where the launch set its setting, so the
+/// order is part of the value of the key of a launch that sets more than
+/// one of the five (one of the three policy settings and one of the two
+/// work order options, say), and of no other key: a launch that sets none
+/// of the work order options gets the key the three policy settings give
+/// it, and a launch that sets none of the three gets the key the two work
+/// order options give it.
+fn resume_key_with_launch_settings(
+    key: String,
+    tool_grant_options: Option<meerkat_meta::tool_grant_options::ToolGrantLaunchOptions>,
+    announcement_config: Option<&meerkat_meta::mob_announcements::AnnouncementConfig>,
+    identity_first: bool,
+    work_register_tools: bool,
+    work_order_exchange: Option<&str>,
+) -> String {
+    // Three policy settings a live runtime keeps from the launch that
+    // started it join the registry's resume key the same way, each alone
+    // and only where the launch's effective value is not the default: a
+    // launch with `--resume-from-registry` is never answered by a runtime
+    // whose grant policy, announcement settings or identity substrate differ
+    // from what it asked for. The discovery namespace and the default mob's
+    // id do not follow them.
+    let key = resume_key_with_tool_grant_policy(key, tool_grant_options);
+    let key = resume_key_with_mob_announcements(key, announcement_config);
+    let key = resume_key_with_identity_first(key, identity_first);
+    // The register's member tools join the registry's resume key alone, and
+    // only where the launch turned them on: the discovery namespace and the
+    // default mob's id do not follow them.
+    let key = resume_key_with_work_register_tools(key, work_register_tools);
+    // The work order exchange declaration the launch carries joins the
+    // registry's resume key alone, and only where the launch carries one: a
+    // launch answered from the registry declares nothing, so it is answered
+    // only by a runtime whose own launch carried the same document.
+    resume_key_with_work_order_exchange(key, work_order_exchange)
 }
 
 /// The launch's fingerprint as the registry's resume key uses it: every
@@ -845,7 +1059,8 @@ fn open_state_dir_console_stores(
     })
 }
 
-/// Returns (session_service, runtime_adapter, binary_blob_store).
+/// Returns (session_service, runtime_adapter, binary_blob_store,
+/// host_blob_stores, ...).
 ///
 /// The session service and explicit runtime adapter share the same runtime
 /// store. The service acquires that adapter before its schedule, voice, and
@@ -860,11 +1075,13 @@ fn build_persistent_session_service(
     mcp_apps: bool,
     realm_id: &str,
     host_config: Option<&Config>,
+    host_workgraph_attention: &meerkat::WorkGraphAttentionHostKeys,
     compaction: Option<&meerkat_core::config::CompactionRuntimeConfig>,
     member_mcp_custody: &Arc<meerkat_meta::MemberMcpCustody>,
     provider_auth_persistence: Option<meerkat::ProviderAuthPersistence>,
     personal_accounts: Option<&meerkat_meta::PersonalAccountOwnerCheck>,
     named_paths: Vec<PathBuf>,
+    shell_limits: &meerkat::ShellHostLimits,
 ) -> anyhow::Result<PersistentSessionServiceParts> {
     let store_dir = layout.state_dir().to_path_buf();
     fs::create_dir_all(&store_dir)
@@ -891,8 +1108,15 @@ fn build_persistent_session_service(
 
     let binary_blob_store: Arc<dyn BinaryBlobStore> =
         Arc::new(ObjectStoreBlobStore::local(layout.blob_root())?);
-    let blob_store: Arc<dyn meerkat_core::BlobStore> =
-        Arc::new(Base64BlobStoreAdapter::new(binary_blob_store.clone()));
+    // The launch's store, and beside it one store for each mob this host
+    // creates, in the directory the launch keeps for that mob: the session
+    // service, the runtime machine and the member builder are all given
+    // this one face, which answers a mob's own store for that mob's
+    // members.
+    let host_blob_stores = meerkat_meta::HostBlobStores::over_directory(Arc::new(
+        Base64BlobStoreAdapter::new(binary_blob_store.clone()),
+    ));
+    let blob_store: Arc<dyn meerkat_core::BlobStore> = host_blob_stores.core();
     let adapter = Arc::new(
         meerkat_runtime::MeerkatMachine::persistent(
             Arc::clone(&runtime_store),
@@ -906,6 +1130,7 @@ fn build_persistent_session_service(
         .project_root(project_root)
         .builtins(true)
         .shell(true)
+        .with_shell_limits(shell_limits.clone())
         .mob(true)
         .comms(true)
         .memory(true)
@@ -999,21 +1224,36 @@ fn build_persistent_session_service(
     // WorkGraph: durable store beside the schedule store, realm scoped to
     // the mob definition id (member tools + overlays + console RPCs). The
     // state dir travels along so the bootstrap spec can place the
-    // cross-process admission sidecar beside the store.
+    // cross-process admission sidecar beside the store. What the host
+    // configuration file states about the attention ledger goes with the
+    // open: the builder's typed configuration does not carry the two keys.
     let workgraph_state_dir = layout.state_dir().to_path_buf();
     let (workgraph, workgraph_slot) =
-        match meerkat_meta::workgraph_wiring::attach_workgraph_tools_reporting(
-            &builder,
-            &workgraph_state_dir,
-            realm_id,
-        ) {
-            Ok((service, admission_slot)) => (
-                Some((service, admission_slot, workgraph_state_dir)),
-                meerkat_meta::storage_health::StorageSlotSummary::persistent(
-                    "workgraph",
-                    "SqliteWorkGraphStore",
-                ),
-            ),
+        match meerkat_meta::workgraph_wiring::WorkGraphStores::open(&workgraph_state_dir) {
+            Ok(stores) => {
+                let service = stores.service_for_host(
+                    realm_id,
+                    Some(&workgraph_state_dir),
+                    host_workgraph_attention,
+                );
+                let pursuit = launch_workgraph_pursuit(service);
+                let service = pursuit.workgraph_service().clone();
+                let admission_slot =
+                    meerkat_meta::workgraph_wiring::install_workgraph_tools(&builder, &service);
+                (
+                    Some((
+                        service,
+                        admission_slot,
+                        workgraph_state_dir,
+                        pursuit,
+                        stores.register(),
+                    )),
+                    meerkat_meta::storage_health::StorageSlotSummary::persistent(
+                        "workgraph",
+                        "SqliteWorkGraphStore",
+                    ),
+                )
+            }
             Err(error) => (
                 None,
                 meerkat_meta::storage_health::StorageSlotSummary::degraded(
@@ -1096,6 +1336,7 @@ fn build_persistent_session_service(
         service,
         adapter,
         binary_blob_store,
+        host_blob_stores,
         schedule_host_inputs,
         workgraph,
         meerkat_meta::storage_health::ResolvedStorageSummary::new(
@@ -1235,6 +1476,16 @@ impl std::fmt::Display for InitRefusal {
 impl std::error::Error for InitRefusal {}
 
 fn parse_init_request(line: &str) -> Result<(Value, InitParams), InitRefusal> {
+    // The init line is the first JSON this gateway takes from outside. A
+    // line in which an object uses a key the JSON layer reserves for itself,
+    // or whose arrays and objects nest deeper than a value is kept, is
+    // refused before it is parsed, under its own id when that can be read.
+    if let Some(refused) = meerkat::surface::RefusedJsonRpcLine::of(line) {
+        return Err(InitRefusal {
+            request_id: refused.id().cloned().unwrap_or(Value::Null),
+            error: anyhow!(refused.message()),
+        });
+    }
     parse_init_line(line).map_err(|error| InitRefusal {
         request_id: serde_json::from_str::<Value>(line)
             .ok()
@@ -1257,6 +1508,20 @@ fn parse_init_line(line: &str) -> anyhow::Result<(Value, InitParams)> {
     // Key presence, not the deserialized Option: an explicit null must be
     // refused like any other supplied value, not read as absence.
     let prepared_application_supplied = params.get("prepared_application").is_some();
+    // The launch's roster rows are read into the row type, which has no
+    // member for tool overrides and would drop one without a word: a row
+    // that names them refuses the launch, as the roster callback's does.
+    if let Some(rows) = params.get("identity_roster") {
+        meerkat_meta::identity_first::refuse_roster_rows_naming_tool_overrides(rows)
+            .map_err(|refusal| anyhow!("identity_roster: {refusal}"))?;
+    }
+    // The same parser and refusals as rpc_gateway's
+    // runtime_options.console_log, on the value as it was sent: a null is
+    // refused there, and is refused here.
+    if let Some(value) = params.get("console_log") {
+        meerkat_meta::ConsoleLogRetention::from_launch_options(value, "console_log")
+            .map_err(|refusal| anyhow!("{refusal}"))?;
+    }
     let parsed: InitParams = serde_json::from_value(params).context("invalid init params")?;
     if parsed.runtime_options.is_some() {
         return Err(anyhow!(
@@ -1277,6 +1542,14 @@ fn parse_init_line(line: &str) -> anyhow::Result<(Value, InitParams)> {
              definition or resume an existing runtime while the host believes the prepared \
              application is in force"
         ));
+    }
+    if let Some(document) = parsed.work_order_exchange_toml.as_deref() {
+        // The same check and refusals as rpc_gateway's
+        // runtime_options.work_order_exchange_toml: a document that is no
+        // declaration, and a declaration that holds a row of another
+        // gateway, refuse the init before anything is built.
+        meerkat_meta::UnifiedRuntime::check_work_order_exchange_toml(document)
+            .map_err(|error| anyhow!("work_order_exchange_toml {error}"))?;
     }
     if let Some(value) = parsed.mob_announcements.as_ref() {
         // The same parser and refusals as rpc_gateway's
@@ -2064,11 +2337,16 @@ const IDENTITY_CENSUS_USAGE: &str = "usage: meta_gateway identity-census --state
      a directory no gateway uses (a copy is fine): a directory a runtime \
      holds is refused, and so is one that is not in the native layout \
      (migrate it with storage-migrate-native first). It writes nothing in \
-     the directory: it reads copies of its top-level files, taken into a \
-     temporary directory (or under --scratch-dir) and removed when the run \
-     ends. That location needs free space for those files, runtime.sqlite \
-     included; the registered backups, the quarantined files and the -shm \
-     indexes are not copied.\n\
+     the directory: it works on copies of the top-level files it reads, taken \
+     into a temporary directory (or under --scratch-dir) and removed when \
+     the run ends. A run that is killed leaves that directory behind \
+     (meta-identity-census-* in the temporary directory, \
+     .meta-identity-census-* under --scratch-dir). The location needs free \
+     space for the copies: runtime.sqlite, the mob store, the continuity and \
+     sessions databases and the directory's other files. Not copied: the \
+     stores the census never opens (the Console log, the metadata, schedule, \
+     WorkGraph, council, mob announcement and extension-state stores), the \
+     registered backups, the quarantined files and the -shm indexes.\n\
      --json prints the report as JSON (format meerkat-meta.identity-census, \
      version 1).\n\
      Exit codes: 0 read, 1 refused, 2 usage error.";
@@ -2396,7 +2674,8 @@ const STORAGE_MIGRATE_NATIVE_USAGE: &str = "usage: meta_gateway storage-migrate-
      a new census before that.\n\
      The scratch copies go in a temporary directory beside the state \
      directory (in its parent), or under --scratch-dir, and are removed \
-     when the run ends.\n\
+     when the run ends. A run that is killed leaves that directory behind \
+     (.meta-storage-migrate-native-*).\n\
      The mob store is <dir>/event_log.sqlite3 when present. An application \
      that kept its durable mob store under another name or elsewhere names it \
      with --mob-store; a directory holding another store's composition \
@@ -2722,6 +3001,135 @@ fn native_refusal_remedies(
     }
 }
 
+const STORAGE_DECLARE_RESTORE_USAGE: &str = "usage: meta_gateway storage-declare-restore --state-dir <dir> \
+     [--witness-dir <dir>] [--apply] [--json]\n\
+     Declare that the WorkGraph store of one Meta state directory was put back from an older \
+     copy. For a host that opted in to the WorkGraph attention ledger: run it once, after the \
+     files are in place and before a gateway starts on them. It raises the ledger's epoch, so \
+     nothing recorded before it starts an attention turn until an operator reconciles it.\n\
+     --witness-dir is the host's continuity witness directory (the value of [tools] \
+     workgraph_attention_continuity_witness_dir): with it the declaration seats the witness on \
+     the ledger again; without it the epoch is raised and no witness is seated, and a host that \
+     keeps a witness starts nothing from the ledger.\n\
+     Dry-run by default: a dry run declares NOTHING; --apply declares. Refuses a directory a \
+     runtime is using. Running it again declares again.\n\
+     Exit codes: 0 declared or nothing to declare, 1 refused or not completed, 2 usage error.";
+
+/// Maintenance verb: `meta_gateway storage-declare-restore`.
+fn run_storage_declare_restore(args: &[String]) -> i32 {
+    use meerkat_meta::workgraph_restore::{DeclareRestoreOutcome, DeclaredWitness};
+
+    let mut state_dir: Option<PathBuf> = None;
+    let mut witness_dir: Option<PathBuf> = None;
+    let mut apply = false;
+    let mut json = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--state-dir" => match iter.next() {
+                Some(value) => state_dir = Some(PathBuf::from(value)),
+                None => {
+                    eprintln!("--state-dir requires a directory\n{STORAGE_DECLARE_RESTORE_USAGE}");
+                    return 2;
+                }
+            },
+            "--witness-dir" => match iter.next() {
+                Some(value) => witness_dir = Some(PathBuf::from(value)),
+                None => {
+                    eprintln!(
+                        "--witness-dir requires a directory\n{STORAGE_DECLARE_RESTORE_USAGE}"
+                    );
+                    return 2;
+                }
+            },
+            "--apply" => apply = true,
+            "--json" => json = true,
+            "--help" | "-h" => {
+                println!("{STORAGE_DECLARE_RESTORE_USAGE}");
+                return 0;
+            }
+            other => {
+                eprintln!("unknown argument {other:?}\n{STORAGE_DECLARE_RESTORE_USAGE}");
+                return 2;
+            }
+        }
+    }
+    let Some(state_dir) = state_dir else {
+        eprintln!("--state-dir is required\n{STORAGE_DECLARE_RESTORE_USAGE}");
+        return 2;
+    };
+    let report = meerkat_meta::workgraph_restore::declare_workgraph_restore(
+        &state_dir,
+        witness_dir.as_deref(),
+        apply,
+    );
+    if json {
+        match serde_json::to_string_pretty(&report) {
+            Ok(text) => println!("{text}"),
+            Err(error) => {
+                eprintln!("failed to serialize the declare-restore report: {error}");
+                return 1;
+            }
+        }
+    } else {
+        let mode = if apply { "apply" } else { "dry-run" };
+        println!(
+            "Storage declare-restore ({mode}) over {}:",
+            report.state_dir.display()
+        );
+        println!("  store: {}", report.store.display());
+        match &report.witness_dir {
+            Some(directory) => println!("  witness directory: {}", directory.display()),
+            None => println!("  witness directory: none given"),
+        }
+        match &report.outcome {
+            DeclareRestoreOutcome::NoStore => {
+                println!("  nothing to declare: the directory holds no WorkGraph store.");
+            }
+            DeclareRestoreOutcome::WouldDeclare => {
+                println!(
+                    "  NOTHING IS DECLARED (dry run). The directory holds a WorkGraph store and \
+                     no runtime is using it; run again with --apply to declare the restore."
+                );
+            }
+            DeclareRestoreOutcome::NoLedger => {
+                println!(
+                    "  nothing to declare: the store holds no attention ledger, so it holds no \
+                     record of a start. Nothing was written to it."
+                );
+            }
+            DeclareRestoreOutcome::Declared { epoch, witness } => {
+                println!(
+                    "  declared: the attention ledger's epoch is now {epoch}. Nothing recorded \
+                     before this run starts an attention turn until it is reconciled."
+                );
+                match witness {
+                    DeclaredWitness::Seated => println!(
+                        "  the continuity witness is seated on the ledger at the new epoch."
+                    ),
+                    DeclaredWitness::NotGiven => println!(
+                        "  NO WITNESS IS SEATED (no --witness-dir). A host that keeps a \
+                         continuity witness starts nothing from this ledger until the restore \
+                         is declared with its witness directory."
+                    ),
+                    _ => println!("  witness: {witness:?}"),
+                }
+            }
+            DeclareRestoreOutcome::Refused { reason } => {
+                println!("  refused, nothing was written to the store: {reason}");
+            }
+            DeclareRestoreOutcome::Incomplete { reason } => {
+                println!(
+                    "  NOT COMPLETED: {reason}. The ledger may hold the raised epoch with no \
+                     witness seated; it starts nothing. Run the command again."
+                );
+            }
+            _ => println!("  {:?}", report.outcome),
+        }
+    }
+    i32::from(report.is_failure())
+}
+
 const STORAGE_PRUNE_USAGE: &str = "usage: meta_gateway storage-prune --state-dir <dir> \
      [--apply] [--older-than-days N] [--json]\n\
      Lifecycle of registered maintenance artifacts (`*.pre-*` backups, \
@@ -2836,6 +3244,9 @@ struct GatewayLaunchArgs {
     /// goes on to bind and start. A flag only (no init param, no environment
     /// variable), and not part of the resume key.
     resume_from_registry: bool,
+    /// The host's limits on its members' shell processes, read at launch
+    /// from the four operational variables.
+    shell_limits: meerkat::ShellHostLimits,
 }
 
 fn main() {
@@ -2889,6 +3300,14 @@ fn main() {
     if args.first().map(String::as_str) == Some("identity-census") {
         std::process::exit(run_identity_census(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("storage-declare-restore") {
+        std::process::exit(run_storage_declare_restore(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("storage-reconcile-attention") {
+        std::process::exit(
+            meerkat_meta::workgraph_reconcile::run_storage_reconcile_attention(&args[1..]),
+        );
+    }
     // Predecessor environment variables would be silently ignored by this
     // build; refuse instead (the maintenance verbs above stay usable).
     if let Err(error) = meerkat_meta::storage_predecessor::refuse_predecessor_environment() {
@@ -2896,6 +3315,18 @@ fn main() {
         print_json_line(&init_error(Value::Null, -32603, error.to_string()));
         std::process::exit(2);
     }
+    // The host's limits on its members' shell processes, from the four
+    // operational variables. A variable that is set to something the host
+    // cannot take is refused here, as a predecessor variable is: it is never
+    // ignored and never replaced by the default.
+    let shell_limits = match meerkat::ShellHostLimits::from_host_environment() {
+        Ok(limits) => limits,
+        Err(refusal) => {
+            eprintln!("{refusal}");
+            print_json_line(&init_error(Value::Null, -32603, refusal.to_string()));
+            std::process::exit(2);
+        }
+    };
     // --control-listen <tcp://host:port | uds:///path>: bind the cross-mob
     // control listener so remote gateways can wire/unwire/inject/lookup
     // members of this runtime. Validated here so a typo is a launch error,
@@ -2929,6 +3360,8 @@ fn main() {
         version = env!("CARGO_PKG_VERSION"),
         "meta_gateway starting (console/HTTP gateway)"
     );
+    // The limits in force, as every member session's factory is given them.
+    tracing::info!("{shell_limits}");
     // Deep worker stacks for the generated machine-authority apply path; the
     // builder is shared with rpc_gateway, the failure reporting is not (this
     // binary's parent reads a JSON-RPC handshake on stdout).
@@ -2946,6 +3379,7 @@ fn main() {
         allow_remote,
         flow_editor_host_deploy,
         resume_from_registry,
+        shell_limits,
     }))) {
         // A refusal `run()` already answered on the request id must not be
         // followed by a second, id-less reply.
@@ -3000,6 +3434,7 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         allow_remote: allow_remote_flag,
         flow_editor_host_deploy,
         resume_from_registry,
+        shell_limits,
     } = launch;
     let stdin = tokio::io::stdin();
     let mut reader = BufReader::new(stdin);
@@ -3108,6 +3543,13 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         }
     }
     let persistent_sessions = params.persistent_sessions.unwrap_or(false);
+    // Whether this state directory was in use before this start: the durable
+    // mob store's file is there now, before any store opens. Read here,
+    // because every later moment finds the file this start itself made. A
+    // launch without persistent sessions keeps its mob in memory, and the
+    // question has no such answer. It is read for the report of the trust
+    // this start is missing and decides nothing.
+    let mob_store_was_there = persistent_sessions && layout.event_log_db().exists();
     let provider_credentials_root = params.provider_credentials_root.clone();
     // Host-level compaction policy: validated once here so a typo or a zero
     // threshold is an init error, not a dead knob or a compaction storm.
@@ -3131,6 +3573,15 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         "tool_grants",
     )
     .map_err(|error| refuse_init_with_data(&request_id, -32602, error.to_string(), error.data()))?;
+    // The console log's retention, checked at parse; the runtime takes it
+    // once its console log store is installed.
+    let console_log_retention = params
+        .console_log
+        .as_ref()
+        .map(|value| meerkat_meta::ConsoleLogRetention::from_launch_options(value, "console_log"))
+        .transpose()
+        .map_err(|refusal| refuse_init(&request_id, -32602, format!("init params: {refusal}")))?
+        .flatten();
     // Doctrine default: the identity substrate is ON. `identity_first: false`
     // remains as a one-release opt-out for deployments that need the pure
     // mob-plane console back (changelog-flagged).
@@ -3139,19 +3590,25 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
     // shares: the member tool bundle goes on the persistent mob spec, and the
     // owner attaches after the identity-first attachment. The options keep
     // the default peer request window: this gateway's control listener
-    // serves keyed injects with it.
-    let announcements = match params.mob_announcements.as_ref() {
+    // serves keyed injects with it. The parsed configuration is kept beside
+    // the composition: it joins the registry's resume key.
+    let announcement_config = match params.mob_announcements.as_ref() {
         Some(value) => meerkat_meta::mob_announcements::parse_options(value, "mob_announcements")
-            .map_err(|error| anyhow!("{error}"))?
-            .map(meerkat_meta::mob_announcements::AnnouncementComposition::new)
-            .transpose()
-            .map_err(|error| anyhow!("mob_announcements: {error}"))?,
+            .map_err(|error| anyhow!("{error}"))?,
         None => None,
     };
+    let announcements = announcement_config
+        .clone()
+        .map(meerkat_meta::mob_announcements::AnnouncementComposition::new)
+        .transpose()
+        .map_err(|error| anyhow!("mob_announcements: {error}"))?;
     let identity_roster_seed = params.identity_roster.clone().unwrap_or_default();
     let role_migration_declarations = params.role_migrations.clone().unwrap_or_default();
     let realm = params.realm.as_deref();
     let isolated = params.isolated.unwrap_or(false);
+    // The register's member tools are the host's own choice: off unless the
+    // init parameter turns them on.
+    let work_register_tools = params.work_register_tools.unwrap_or(false);
     let _surface = params.surface.unwrap_or_else(|| "tux".to_string());
     let runtime_profile = params
         .runtime_profile
@@ -3248,6 +3705,24 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
             })
         })
         .transpose()?;
+    // The two keys about the WorkGraph attention ledger, from the same
+    // file: the typed configuration above does not carry them.
+    let host_workgraph_attention = paths
+        .meerkat_config_toml
+        .as_deref()
+        .map(|path| {
+            meerkat_meta::gateway_composition::load_gateway_host_workgraph_attention(path).map_err(
+                |error| {
+                    refuse_init(
+                        &request_id,
+                        -32602,
+                        format!("init params: meerkat_config_path: {error}"),
+                    )
+                },
+            )
+        })
+        .transpose()?
+        .unwrap_or_default();
     let key = config_fingerprint(
         &workspace_root,
         realm,
@@ -3318,6 +3793,14 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
     let resume_key = resume_key_with_provider_credentials_root(
         key.clone(),
         provider_credentials_root.as_deref(),
+    );
+    let resume_key = resume_key_with_launch_settings(
+        resume_key,
+        tool_grant_options,
+        announcement_config.as_ref(),
+        identity_first,
+        work_register_tools,
+        params.work_order_exchange_toml.as_deref(),
     );
     let registry_file = layout
         .registry_file()
@@ -3492,6 +3975,7 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
             service,
             adapter,
             binary_blob_store,
+            host_blob_stores,
             schedule_host_inputs,
             workgraph,
             resolved_storage,
@@ -3509,6 +3993,7 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
             console_ui.mcp_apps_sandbox_url.is_some(),
             &runtime_id,
             host_config.as_ref(),
+            &host_workgraph_attention,
             compaction_policy.as_ref(),
             &member_mcp_custody,
             provider_auth_persistence.clone(),
@@ -3520,6 +4005,7 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
                 provider_credentials_root.as_deref(),
                 &definition,
             ),
+            &shell_limits,
         )?;
         if let Some(options) = tool_grant_options {
             options.apply(&adapter);
@@ -3530,7 +4016,7 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
             schedule_host_inputs.map(|(sched, registry, svc, path, binding)| {
                 (sched, registry, svc, path, binding, adapter.clone())
             });
-        let workgraph_service = workgraph.as_ref().map(|(service, _, _)| service.clone());
+        let workgraph_service = workgraph.as_ref().map(|(service, ..)| service.clone());
         // The explicit runtime adapter must share the session service's runtime
         // persistence authority or meerkat 0.7 fails the bootstrap closed.
         // `with_session_runtime_adapter` wires the SAME adapter into the session
@@ -3593,15 +4079,30 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         // The concrete persistent session owner pins controllers for governed
         // binding (the erased MobSessionService carries no pin method).
         spec.controller_pin_source = Some(Arc::clone(&voice_inputs.0) as _);
-        if let Some((_, admission_slot, state_dir)) = &workgraph {
+        if let Some((_, admission_slot, state_dir, pursuit, _)) = &workgraph {
             // Durable (cross-process shareable) store: register the tool-plane
-            // admission slot and the sidecar lock beside the store.
+            // admission slot and the sidecar lock beside the store. The
+            // launch's pursuit goes with them: the spec's WorkGraph service
+            // above is the pursuit's value of it.
             spec = spec
                 .with_workgraph_admission_slot(admission_slot.clone())
-                .with_workgraph_admission_sidecar(state_dir);
+                .with_workgraph_admission_sidecar(state_dir)
+                .with_workgraph_pursuit(pursuit.clone());
         }
+        // The register's tools on the members' surfaces, only where the host
+        // turned them on. A launch whose WorkGraph store did not open has no
+        // register store to hand on, and says so by the option's name.
+        spec = spec.with_member_work_register_tools(
+            meerkat_meta::workgraph_wiring::member_work_register_store(
+                work_register_tools,
+                workgraph
+                    .as_ref()
+                    .map(|(.., register_store)| Arc::clone(register_store)),
+            ),
+        );
         spec.runtime_adapter = Some(adapter);
         spec.binary_blob_store = Some(binary_blob_store);
+        spec = spec.with_host_blob_stores(host_blob_stores);
         let mut resolved_storage = resolved_storage;
         // The M4 census covered nine slots and not this one, which is why an
         // in-memory mob storage on a persistent launch was invisible to
@@ -3629,8 +4130,13 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         // Build the ephemeral path manually to thread project/context roots
         // into AgentFactory (MobBootstrapSpec::ephemeral doesn't accept them).
         let binary_blob_store: Arc<dyn BinaryBlobStore> = Arc::new(ObjectStoreBlobStore::memory());
-        let blob_store: Arc<dyn meerkat_core::BlobStore> =
-            Arc::new(Base64BlobStoreAdapter::new(binary_blob_store.clone()));
+        // The launch's store, and a store in memory for each mob this host
+        // creates beside its launch mob: the same composition as the
+        // persistent launch's.
+        let host_blob_stores = meerkat_meta::HostBlobStores::in_memory(Arc::new(
+            Base64BlobStoreAdapter::new(binary_blob_store.clone()),
+        ));
+        let blob_store: Arc<dyn meerkat_core::BlobStore> = host_blob_stores.core();
         let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> =
             Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
         let adapter = Arc::new(
@@ -3650,6 +4156,7 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
             .project_root(project_root.clone())
             .builtins(true)
             .shell(true)
+            .with_shell_limits(shell_limits.clone())
             .mob(true)
             .comms(true)
             .memory(true)
@@ -3720,9 +4227,18 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
 
         // The default TUX launch is ephemeral: a memory-backed workgraph
         // keeps the feature available (tools stay profile-gated). Memory
-        // store = single process, so no admission sidecar.
-        let (ephemeral_workgraph, workgraph_admission_slot) =
-            meerkat_meta::workgraph_wiring::attach_workgraph_tools_ephemeral(&builder, &runtime_id);
+        // store = single process, so no admission sidecar. The register's
+        // store is made beside it, for the members' register tools where
+        // the host turned them on.
+        let workgraph_stores = meerkat_meta::workgraph_wiring::WorkGraphStores::ephemeral();
+        let ephemeral_workgraph =
+            workgraph_stores.service_for_host(&runtime_id, None, &host_workgraph_attention);
+        // The launch's pursuit, as on the persistent launch: the tools are
+        // installed over the pursuit's value of the service.
+        let workgraph_pursuit = launch_workgraph_pursuit(ephemeral_workgraph);
+        let ephemeral_workgraph = workgraph_pursuit.workgraph_service().clone();
+        let workgraph_admission_slot =
+            meerkat_meta::workgraph_wiring::install_workgraph_tools(&builder, &ephemeral_workgraph);
         let workgraph_service = Some(ephemeral_workgraph);
         let session_service = Arc::new(PersistentSessionService::new(
             builder,
@@ -3749,12 +4265,20 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         .with_session_runtime_adapter(adapter.clone())
         .context("failed to acquire the gateway session runtime owner")?
         .with_workgraph_service(workgraph_service.clone())
+        .with_workgraph_pursuit(workgraph_pursuit)
         .with_workgraph_admission_slot(workgraph_admission_slot)
+        .with_member_work_register_tools(
+            meerkat_meta::workgraph_wiring::member_work_register_store(
+                work_register_tools,
+                Some(workgraph_stores.register()),
+            ),
+        )
         .with_runtime_delivery(runtime_delivery)
         .with_agent_mob_tools(agent_mob_tools_slot)
         .context("failed to install ephemeral gateway agent mob tools")?;
         spec.runtime_adapter = Some(adapter);
         spec.binary_blob_store = Some(binary_blob_store);
+        spec = spec.with_host_blob_stores(host_blob_stores);
         // The service's session and blob stores are explicitly process-local;
         // no disk-backed session store is advertised by this launch.
         let mut slots = vec![
@@ -3866,6 +4390,19 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
     if let Some(stores) = console_stores {
         runtime.set_console_log_store(stores.console_log);
     }
+    // The console log's retention, declared over the store the runtime
+    // holds now.
+    if let Some(retention) = console_log_retention {
+        runtime
+            .set_console_log_retention(retention)
+            .map_err(|error| {
+                refuse_init(
+                    &request_id,
+                    -32602,
+                    format!("init params: console_log.retention_ms: {error}"),
+                )
+            })?;
+    }
 
     // Load contacts.toml if present. This enables meta/cross_mob/directory
     // (lookup of known mob addresses) without requiring peer mob handles.
@@ -3927,13 +4464,32 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
     // already survives across runs. Cross-process peers fetch the
     // resulting pubkey via `meta/peer_pubkey`; inproc-only deployments
     // never use it but it's cheap to keep one ready.
+    //
+    // Whether the key is there is read before the load, which mints one when
+    // it finds none: a key minted over a state directory that was already in
+    // use replaces one that peers may have pinned, and the start's report
+    // says so.
+    let peer_key_path = gateway_home.join(meerkat_meta::GATEWAY_PEER_KEY_FILE);
+    let peer_key_was_there = peer_key_path.exists();
     let peer_keys = GatewayPeerKeys::load_or_create(&gateway_home).with_context(|| {
         format!(
             "failed to load or mint gateway peer key under {}",
             gateway_home.display()
         )
     })?;
+    let minted_key_over_used_state =
+        (!peer_key_was_there && mob_store_was_there).then_some(peer_key_path);
     runtime.set_gateway_peer_keys(peer_keys);
+
+    // The work order exchange declaration the launch carries is taken
+    // before the gateway serves anything; one that could not be recorded
+    // fails the init.
+    if let Some(document) = params.work_order_exchange_toml.as_deref() {
+        runtime
+            .declare_work_order_exchange_toml(document)
+            .await
+            .map_err(|error| anyhow!("work_order_exchange_toml {error}"))?;
+    }
 
     // Identity-first mode (downstream ask K0): give this gateway the
     // durable-identity substrate — continuity records, lease-fenced
@@ -4216,20 +4772,33 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
     // Before anything is served: console sends a previous process accepted
     // and did not see settle are settled from the runtime's evidence.
     runtime.reconcile_interrupted_console_sends().await;
+    // The trust this start is missing: a signing key minted over a state
+    // directory in use, a file of paired runtime hosts that did not load,
+    // recorded links to other gateways this build cannot read. The
+    // observations, the warnings and the members are the stdio gateway's,
+    // by the same call. A report only: it refuses nothing and repairs
+    // nothing, and a start that misses nothing answers what it always did.
+    let missing_trust = runtime
+        .report_start_missing_trust(minted_key_over_used_state.as_deref())
+        .await;
     // Listen for SIGINT and SIGTERM before the init response announces the
     // gateway: a stop signal from then on, also one that lands before the run
     // loop below first waits, runs the graceful shutdown. Registered by that
     // first wait instead, a signal in between found no handler installed and
     // its default action ended the process with the executor lease held.
     let shutdown = meerkat_meta::shutdown_signal::shutdown_signal();
-    print_json_line(&init_response(
+    let mut init_answer = init_response(
         request_id,
         &runtime_id,
         &http_base_url,
         "created",
         control_listen_address.as_deref(),
         http_public_base_url.as_deref(),
-    ));
+    );
+    if let Some(result) = init_answer.get_mut("result").and_then(Value::as_object_mut) {
+        result.extend(missing_trust);
+    }
+    print_json_line(&init_answer);
     let mut http_server = http_binding.serve(app);
 
     // `meta_gateway` serves the console/admin API over HTTP. It is NOT the
@@ -4408,6 +4977,47 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
+    /// The launch option `identity_roster` refuses a row that names tool
+    /// overrides, as the roster callback does and in its words: the row
+    /// type has no member for them and would drop it without a word, so
+    /// the agent would be built on its whole profile. Rows that name none,
+    /// and a null member, are read as before.
+    #[test]
+    fn the_launch_roster_refuses_a_row_that_names_tool_overrides() -> anyhow::Result<()> {
+        let init = |rows: Value| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "meta/init",
+                "params": {"identity_roster": rows},
+            })
+            .to_string()
+        };
+        let row = |identity: &str| json!({"identity": identity, "profile": "worker"});
+        let mut overridden = row("desk:two");
+        overridden["tool_overrides"] = json!({"families": {"memory": "disable"}});
+        let refused = match parse_init_line(&init(json!([row("desk:one"), overridden]))) {
+            Err(refused) => format!("{refused:#}"),
+            Ok(_) => String::from("the launch read the rows"),
+        };
+        assert!(
+            refused.contains("identity_roster")
+                && refused.contains("roster row 'desk:two' names `tool_overrides`"),
+            "{refused}"
+        );
+        let mut reset = row("desk:two");
+        reset["tool_overrides"] = json!({});
+        assert!(parse_init_line(&init(json!([reset]))).is_err());
+
+        let mut null_member = row("desk:two");
+        null_member["tool_overrides"] = Value::Null;
+        let (_id, params) = parse_init_line(&init(json!([row("desk:one"), null_member])))?;
+        let read = params.identity_roster.unwrap_or_default();
+        let identities: Vec<&str> = read.iter().map(|spec| spec.identity.as_str()).collect();
+        assert_eq!(identities, ["desk:one", "desk:two"]);
+        Ok(())
+    }
+
     /// Both arms build their members through [`member_agent_builder`], which
     /// prepares each member's construction only after its configured MCP
     /// servers have connected or failed.
@@ -4580,6 +5190,61 @@ command = "files-server"
         Ok(())
     }
 
+    /// `work_order_exchange_toml` carries the host's work order exchange
+    /// declaration, read by the check `rpc_gateway` reads its runtime
+    /// option with: a document that is no declaration, and a declaration
+    /// that holds a row of another gateway, refuse the init.
+    #[test]
+    fn init_reads_a_work_order_exchange_declaration_and_refuses_what_is_none() {
+        let init = |document: &str| {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "meta/init",
+                "params": { "work_order_exchange_toml": document }
+            })
+            .to_string()
+        };
+        let read = parse_init_request(&init("[work_order_exchange]\nrevision = 2\n"))
+            .map(|(_, parsed)| parsed.work_order_exchange_toml)
+            .map_err(|error| error.to_string());
+        assert_eq!(
+            read,
+            Ok(Some("[work_order_exchange]\nrevision = 2\n".to_string()))
+        );
+        for document in [
+            "[mobs]\nremote = \"inproc\"\n",
+            "[work_order_exchange]\nrevision = 0\n",
+        ] {
+            let error = parse_init_request(&init(document))
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default();
+            assert!(
+                error.contains("work_order_exchange_toml is invalid"),
+                "{document:?}: {error}"
+            );
+        }
+
+        // A row whose other mob is another gateway's is not served: the
+        // init is refused, in the words rpc_gateway's runtime option is
+        // refused with.
+        let across_gateways = "[work_order_exchange]\nrevision = 1\n\n\
+            [[work_order_exchange.pair]]\nid = \"desk-to-finance\"\n\
+            offerer_mob = \"desk\"\nofferer_members = [\"liaison\"]\n\
+            acceptor_mob = \"finance\"\nacceptor_member = \"clerk\"\n\
+            to_gateway = \"finance-gateway\"\n";
+        let error = parse_init_request(&init(across_gateways))
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(
+            error.contains("work_order_exchange_toml is refused: route_not_served")
+                && error.contains("desk-to-finance"),
+            "{error}"
+        );
+    }
+
     /// The other binary implements `application_tool_policies`; this one must
     /// not pretend to. `InitParams` has no `deny_unknown_fields`, so before
     /// this refusal the key was dropped in silence.
@@ -4649,6 +5314,48 @@ command = "files-server"
                 .map(|refusal| refusal.request_id),
             Some(Value::Null)
         );
+    }
+
+    /// An init line in which an object uses a key that begins with
+    /// `$serde_json::private::` is refused before it is parsed, under its own
+    /// id when that can be read, with the namespace named and nothing of the
+    /// line.
+    #[test]
+    #[allow(clippy::panic)]
+    fn init_refuses_a_line_with_a_reserved_key_before_it_is_parsed() {
+        let object = r#"{"item":"private-notes","$serde_json::private::RawValue":"{}"}"#;
+        for (line, id) in [
+            (
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":7,"method":"meta/init","params":{{"metadata":{object}}}}}"#
+                ),
+                serde_json::json!(7),
+            ),
+            (
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":"init-1","method":"meta/init","params":{object}}}"#
+                ),
+                serde_json::json!("init-1"),
+            ),
+            (
+                format!(r#"{{"jsonrpc":"2.0","id":{object},"method":"meta/init"}}"#),
+                Value::Null,
+            ),
+        ] {
+            let Some(refusal) = parse_init_request(&line).err() else {
+                panic!("{line}: the init line is refused");
+            };
+            assert_eq!(refusal.request_id, id, "{line}");
+            let said = refusal.to_string();
+            assert!(
+                said.contains("a key that begins with `$serde_json::private::`"),
+                "{line}: {said}"
+            );
+            assert!(
+                !said.contains("private-notes") && !said.contains("RawValue"),
+                "{line}: {said}"
+            );
+        }
     }
 
     #[test]
@@ -5017,6 +5724,103 @@ command = "files-server"
         let (_id, params) = parse_init_request(&line)?;
 
         assert_eq!(params.console_read_only, Some(true));
+        Ok(())
+    }
+
+    /// The register's member tools are named by one boolean init parameter;
+    /// absent, the launch reads it as off, and a value that is no boolean
+    /// refuses the init.
+    #[test]
+    fn init_params_parse_work_register_tools() -> anyhow::Result<()> {
+        let init = |params: serde_json::Value| {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "meta/init",
+                "params": params,
+            })
+            .to_string()
+        };
+        let (_id, on) = parse_init_request(&init(serde_json::json!({
+            "work_register_tools": true
+        })))?;
+        assert_eq!(on.work_register_tools, Some(true));
+        let (_id, off) = parse_init_request(&init(serde_json::json!({
+            "work_register_tools": false
+        })))?;
+        assert_eq!(off.work_register_tools, Some(false));
+        let (_id, absent) = parse_init_request(&init(serde_json::json!({})))?;
+        assert_eq!(absent.work_register_tools, None);
+        assert!(
+            parse_init_request(&init(serde_json::json!({
+                "work_register_tools": "yes"
+            })))
+            .is_err(),
+            "a value that is no boolean refuses the init"
+        );
+        Ok(())
+    }
+
+    /// `console_log` is an init param of this gateway, with the name and
+    /// meaning of `rpc_gateway`'s `runtime_options.console_log`: the object
+    /// goes through the same parser, and what that parser refuses refuses
+    /// the init on its id, in words that name this gateway's parameter.
+    /// Absent, the launch declares no retention.
+    #[test]
+    fn init_params_take_console_log_through_the_shared_parser() -> anyhow::Result<()> {
+        let init = |params: serde_json::Value| {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "meta/init",
+                "params": params,
+            })
+            .to_string()
+        };
+        let (_id, declared) = parse_init_request(&init(serde_json::json!({
+            "console_log": { "retention_ms": 2_592_000_000_u64 }
+        })))?;
+        assert_eq!(
+            declared.console_log,
+            Some(serde_json::json!({ "retention_ms": 2_592_000_000_u64 }))
+        );
+        let (_id, absent) = parse_init_request(&init(serde_json::json!({})))?;
+        assert_eq!(absent.console_log, None);
+        for (console_log, words) in [
+            (
+                serde_json::json!({ "retention_ms": 3_599_999 }),
+                "console_log.retention_ms must be at least 3600000",
+            ),
+            (
+                serde_json::json!({ "retention_ms": "30d" }),
+                "console_log.retention_ms must be a whole number of milliseconds",
+            ),
+            (
+                serde_json::json!(2_592_000_000_u64),
+                "console_log must be a JSON object",
+            ),
+            (serde_json::Value::Null, "console_log must be a JSON object"),
+            (
+                serde_json::json!({ "retention_ms": 3_600_000, "max_frames": 100 }),
+                "unsupported console_log fields: max_frames",
+            ),
+        ] {
+            let refused = parse_init_request(&init(serde_json::json!({
+                "console_log": console_log
+            })))
+            .err();
+            assert_eq!(
+                refused.as_ref().map(|refusal| refusal.request_id.clone()),
+                Some(serde_json::json!(9)),
+                "{console_log} refuses the init on its id"
+            );
+            assert!(
+                refused
+                    .as_ref()
+                    .is_some_and(|refusal| refusal.to_string().contains(words)),
+                "{console_log}: {refused:?}"
+            );
+        }
         Ok(())
     }
 
@@ -5661,6 +6465,685 @@ command = "files-server"
             (key, false, opted_in),
             "without the flag the key is unchanged; with it the key differs, stably"
         );
+    }
+
+    /// The tool grants' maximum lifetime joins the resume key by its
+    /// effective value: a launch that names no maximum and a launch that
+    /// names the default of 24 hours keep the key, and every other maximum
+    /// gives its own stable key.
+    #[test]
+    fn the_tool_grant_maximum_separates_resume_keys_by_its_effective_value() -> anyhow::Result<()> {
+        use meerkat_meta::tool_grant_options::ToolGrantLaunchOptions;
+        let key = "launch-fingerprint".to_string();
+        let keyed = |value: Option<serde_json::Value>| -> anyhow::Result<String> {
+            let options = ToolGrantLaunchOptions::parse(value.as_ref(), "tool_grants")?;
+            Ok(resume_key_with_tool_grant_policy(key.clone(), options))
+        };
+        let default_ms = meerkat_runtime::tool_grant::ToolGrantPolicy::default().max_lifetime_ms();
+        let one_hour = keyed(Some(serde_json::json!({ "max_lifetime_ms": 3_600_000 })))?;
+        assert_eq!(
+            (
+                keyed(None)?,
+                keyed(Some(serde_json::json!({})))?,
+                keyed(Some(serde_json::json!({ "max_lifetime_ms": default_ms })))?,
+                one_hour == key,
+                keyed(Some(serde_json::json!({ "max_lifetime_ms": 3_600_000 })))?,
+                one_hour == keyed(Some(serde_json::json!({ "max_lifetime_ms": 7_200_000 })))?,
+            ),
+            (
+                key.clone(),
+                key.clone(),
+                key.clone(),
+                false,
+                one_hour,
+                false
+            ),
+            "no maximum and the default maximum keep the key; every other maximum has its own"
+        );
+        Ok(())
+    }
+
+    /// Mob announcements join the resume key by their effective settings: a
+    /// launch without them and a launch that names them disabled keep the
+    /// key; a launch that turns them on has a key of its own, the same
+    /// whether it leaves a setting out or names that setting's default, and
+    /// another one for every setting that differs.
+    #[test]
+    fn the_mob_announcement_settings_separate_resume_keys_by_their_effective_values()
+    -> anyhow::Result<()> {
+        let key = "launch-fingerprint".to_string();
+        let keyed = |value: Option<serde_json::Value>| -> anyhow::Result<String> {
+            let config = match value.as_ref() {
+                Some(value) => {
+                    meerkat_meta::mob_announcements::parse_options(value, "mob_announcements")
+                        .map_err(|error| anyhow!("{error}"))?
+                }
+                None => None,
+            };
+            Ok(resume_key_with_mob_announcements(
+                key.clone(),
+                config.as_ref(),
+            ))
+        };
+        let defaults = meerkat_meta::mob_announcements::AnnouncementConfig::default();
+        let default_count = defaults.policy.max_count;
+        let on = keyed(Some(serde_json::json!({ "enabled": true })))?;
+        assert_eq!(
+            (
+                keyed(None)?,
+                keyed(Some(serde_json::json!({ "enabled": false })))?,
+                keyed(Some(serde_json::json!({
+                    "enabled": false,
+                    "batch": { "max_count": default_count - 1 }
+                })))?,
+                on == key,
+                keyed(Some(serde_json::json!({ "enabled": true })))?,
+                keyed(Some(serde_json::json!({
+                    "enabled": true,
+                    "batch": { "max_count": default_count },
+                    "retention_ms": defaults.retention_ms
+                })))?,
+                on == keyed(Some(serde_json::json!({
+                    "enabled": true,
+                    "batch": { "max_count": default_count - 1 }
+                })))?,
+                on == keyed(Some(serde_json::json!({
+                    "enabled": true,
+                    "member_tools_in_child_mobs": true
+                })))?,
+            ),
+            (
+                key.clone(),
+                key.clone(),
+                key.clone(),
+                false,
+                on.clone(),
+                on,
+                false,
+                false
+            ),
+            "absent and disabled keep the key; enabled has its own, the same with a default \
+             named or left out, and another for each setting that differs"
+        );
+        Ok(())
+    }
+
+    /// Declarations have a door after launch (`declarations/apply`), so a
+    /// live runtime's declarations are not the ones its launch read. That
+    /// door has two kinds of gateway: one whose declarations come from a
+    /// sidecar file, where an apply reads that file again, and one without a
+    /// sidecar, where an apply carries the declarations, whether the launch
+    /// had inline ones or none. The key holds that kind and nothing else of
+    /// them: a launch with no declarations and a launch with inline ones
+    /// share a key, a sidecar path has its own, each path its own, and their
+    /// content never matters, inline or in the sidecar.
+    #[test]
+    fn the_mob_announcement_declarations_join_the_resume_key_by_their_source_not_their_content()
+    -> anyhow::Result<()> {
+        let key = "launch-fingerprint".to_string();
+        let keyed = |value: serde_json::Value| -> anyhow::Result<String> {
+            let config =
+                meerkat_meta::mob_announcements::parse_options(&value, "mob_announcements")
+                    .map_err(|error| anyhow!("{error}"))?;
+            anyhow::ensure!(config.is_some(), "the row's options are enabled");
+            Ok(resume_key_with_mob_announcements(
+                key.clone(),
+                config.as_ref(),
+            ))
+        };
+        let inline = |revision: u64| serde_json::json!({ "enabled": true, "declarations": { "revision": revision } });
+        let directory = tempfile::tempdir()?;
+        let first_sidecar = directory.path().join("declarations.json");
+        let second_sidecar = directory.path().join("other-declarations.json");
+        let write = |path: &Path, revision: u64| {
+            std::fs::write(
+                path,
+                serde_json::json!({ "revision": revision }).to_string(),
+            )
+        };
+        let sidecar =
+            |path: &Path| serde_json::json!({ "enabled": true, "declarations_path": path });
+
+        let none = keyed(serde_json::json!({ "enabled": true }))?;
+        let inline_first = keyed(inline(1))?;
+        let inline_changed = keyed(inline(2))?;
+        write(&first_sidecar, 1)?;
+        write(&second_sidecar, 1)?;
+        let sidecar_first = keyed(sidecar(&first_sidecar))?;
+        let other_sidecar = keyed(sidecar(&second_sidecar))?;
+        write(&first_sidecar, 2)?;
+        let sidecar_changed = keyed(sidecar(&first_sidecar))?;
+
+        assert_eq!(
+            (inline_changed, sidecar_changed),
+            (inline_first.clone(), sidecar_first.clone()),
+            "a change of the declarations' content, inline or in the sidecar, keeps the key"
+        );
+        assert_eq!(
+            inline_first, none,
+            "a launch with no declarations and a launch with inline ones share a key: an apply \
+             carries declarations to either"
+        );
+        let sources = [&key, &none, &sidecar_first, &other_sidecar];
+        let distinct: std::collections::BTreeSet<&String> = sources.iter().copied().collect();
+        assert_eq!(
+            distinct.len(),
+            sources.len(),
+            "no announcements, announcements without a sidecar and each sidecar path have a \
+             key each: {sources:?}"
+        );
+        Ok(())
+    }
+
+    /// The announcement settings join the resume key through the
+    /// configuration's text form, so the key holds a setting only while that
+    /// form shows the setting's whole value. This row holds that member by
+    /// member. Every member of the configuration, and of the three parts it
+    /// nests, is named here once without a rest pattern, so a member added
+    /// to any of them stops this row from compiling until it is named and
+    /// given a changed value below. A change of each member alone then has
+    /// to change the key, and no two changes may share a key: a member whose
+    /// text form hides or shortens its value fails here. The declarations
+    /// are the one member left out: of them only a sidecar's path joins the
+    /// key, which the row above holds.
+    #[test]
+    fn every_member_of_the_mob_announcement_settings_changes_the_resume_key() -> anyhow::Result<()>
+    {
+        use meerkat_meta::mob_announcements::AnnouncementConfig;
+        use meerkat_meta::mob_announcements::sources::{AudienceGrant, UnhandledPolicy};
+        use meerkat_meta::mob_announcements::tools::MemberLimits;
+        use meerkat_meta::mob_announcements::types::{ChildMemberLimits, MobId, SealingPolicy};
+
+        let base = AnnouncementConfig::default();
+        let AnnouncementConfig {
+            policy:
+                SealingPolicy {
+                    max_count,
+                    max_bytes,
+                    max_delay_ms,
+                    min_wake_interval_ms,
+                },
+            retention_ms,
+            settle_check_min_ms,
+            settle_check_max_ms,
+            member_limits:
+                MemberLimits {
+                    announcements_per_minute,
+                    announcement_bytes_per_minute,
+                    subscriptions,
+                    topics_per_subscription,
+                },
+            peer_request_window_ms,
+            child_limits:
+                ChildMemberLimits {
+                    subscriptions: child_subscriptions,
+                    per_mob,
+                },
+            member_tools_in_child_mobs,
+            on_unhandled,
+            renotify_after_ms,
+            health_audience,
+            handled_unverified_threshold,
+            declarations: _,
+        } = base.clone();
+        assert_eq!(
+            (on_unhandled, health_audience.len()),
+            (UnhandledPolicy::Report, 0),
+            "the defaults the changed values below differ from"
+        );
+        let policy = |policy: SealingPolicy| AnnouncementConfig {
+            policy,
+            ..base.clone()
+        };
+        let member_limits = |member_limits: MemberLimits| AnnouncementConfig {
+            member_limits,
+            ..base.clone()
+        };
+        let child_limits = |child_limits: ChildMemberLimits| AnnouncementConfig {
+            child_limits,
+            ..base.clone()
+        };
+        let audience = AudienceGrant::Role {
+            mob_id: MobId::new("resume-key-row").map_err(|error| anyhow!("{error:?}"))?,
+            role: "worker".to_string(),
+        };
+        let changed: Vec<(&str, AnnouncementConfig)> = vec![
+            (
+                "batch.max_count",
+                policy(SealingPolicy {
+                    max_count: max_count + 1,
+                    ..base.policy
+                }),
+            ),
+            (
+                "batch.max_bytes",
+                policy(SealingPolicy {
+                    max_bytes: max_bytes + 1,
+                    ..base.policy
+                }),
+            ),
+            (
+                "batch.max_delay_ms",
+                policy(SealingPolicy {
+                    max_delay_ms: max_delay_ms + 1,
+                    ..base.policy
+                }),
+            ),
+            (
+                "batch.min_wake_interval_ms",
+                policy(SealingPolicy {
+                    min_wake_interval_ms: min_wake_interval_ms + 1,
+                    ..base.policy
+                }),
+            ),
+            (
+                "retention_ms",
+                AnnouncementConfig {
+                    retention_ms: retention_ms + 1,
+                    ..base.clone()
+                },
+            ),
+            (
+                "settle_check_min_ms",
+                AnnouncementConfig {
+                    settle_check_min_ms: settle_check_min_ms + 1,
+                    ..base.clone()
+                },
+            ),
+            (
+                "settle_check_max_ms",
+                AnnouncementConfig {
+                    settle_check_max_ms: settle_check_max_ms + 1,
+                    ..base.clone()
+                },
+            ),
+            (
+                "member_limits.announcements_per_minute",
+                member_limits(MemberLimits {
+                    announcements_per_minute: announcements_per_minute + 1,
+                    ..base.member_limits
+                }),
+            ),
+            (
+                "member_limits.announcement_bytes_per_minute",
+                member_limits(MemberLimits {
+                    announcement_bytes_per_minute: announcement_bytes_per_minute + 1,
+                    ..base.member_limits
+                }),
+            ),
+            (
+                "member_limits.subscriptions",
+                member_limits(MemberLimits {
+                    subscriptions: subscriptions + 1,
+                    ..base.member_limits
+                }),
+            ),
+            (
+                "member_limits.topics_per_subscription",
+                member_limits(MemberLimits {
+                    topics_per_subscription: topics_per_subscription + 1,
+                    ..base.member_limits
+                }),
+            ),
+            (
+                "peer_request_window_ms",
+                AnnouncementConfig {
+                    peer_request_window_ms: peer_request_window_ms + 1,
+                    ..base.clone()
+                },
+            ),
+            (
+                "child_member_limits.subscriptions",
+                child_limits(ChildMemberLimits {
+                    subscriptions: child_subscriptions + 1,
+                    ..base.child_limits
+                }),
+            ),
+            (
+                "child_member_limits.per_mob",
+                child_limits(ChildMemberLimits {
+                    per_mob: per_mob + 1,
+                    ..base.child_limits
+                }),
+            ),
+            (
+                "member_tools_in_child_mobs",
+                AnnouncementConfig {
+                    member_tools_in_child_mobs: !member_tools_in_child_mobs,
+                    ..base.clone()
+                },
+            ),
+            (
+                "on_unhandled",
+                AnnouncementConfig {
+                    on_unhandled: UnhandledPolicy::Hold,
+                    ..base.clone()
+                },
+            ),
+            (
+                "renotify_after_ms",
+                AnnouncementConfig {
+                    renotify_after_ms: renotify_after_ms + 1,
+                    ..base.clone()
+                },
+            ),
+            (
+                "health_audience",
+                AnnouncementConfig {
+                    health_audience: vec![audience],
+                    ..base.clone()
+                },
+            ),
+            (
+                "handled_unverified_threshold",
+                AnnouncementConfig {
+                    handled_unverified_threshold: handled_unverified_threshold + 1,
+                    ..base.clone()
+                },
+            ),
+        ];
+
+        let key = "launch-fingerprint".to_string();
+        let keyed = |config: &AnnouncementConfig| {
+            resume_key_with_mob_announcements(key.clone(), Some(config))
+        };
+        let unchanged = keyed(&base);
+        let keys: Vec<(&str, String)> = changed
+            .iter()
+            .map(|(member, config)| (*member, keyed(config)))
+            .collect();
+        let kept: Vec<&str> = keys
+            .iter()
+            .filter(|(_, changed_key)| *changed_key == unchanged)
+            .map(|(member, _)| *member)
+            .collect();
+        assert_eq!(
+            kept,
+            Vec::<&str>::new(),
+            "a change of each of these members alone left the resume key as it was"
+        );
+        let distinct: std::collections::BTreeSet<&String> =
+            keys.iter().map(|(_, changed_key)| changed_key).collect();
+        assert_eq!(
+            distinct.len(),
+            keys.len(),
+            "two changed members share a resume key: {keys:?}"
+        );
+        Ok(())
+    }
+
+    /// The identity substrate joins the resume key only where a launch turns
+    /// it off: a launch that leaves it on, named or not, keeps the key.
+    #[test]
+    fn the_identity_first_switch_separates_resume_keys_only_where_it_is_off() {
+        let key = "launch-fingerprint".to_string();
+        let resolved = |param: Option<bool>| {
+            resume_key_with_identity_first(key.clone(), param.unwrap_or(true))
+        };
+        let off = resolved(Some(false));
+        assert_eq!(
+            (
+                resolved(None),
+                resolved(Some(true)),
+                off == key,
+                resolved(Some(false))
+            ),
+            (key.clone(), key.clone(), false, off),
+            "left on, named or not, the key is unchanged; off, the key differs, stably"
+        );
+    }
+
+    /// The three settings join one key independently: each changes the key
+    /// the other two left, so no two of the eight combinations share a key.
+    #[test]
+    fn the_three_policy_settings_join_the_resume_key_independently() -> anyhow::Result<()> {
+        use meerkat_meta::tool_grant_options::ToolGrantLaunchOptions;
+        let grants = ToolGrantLaunchOptions::parse(
+            Some(&serde_json::json!({ "max_lifetime_ms": 3_600_000 })),
+            "tool_grants",
+        )?;
+        let announcements = meerkat_meta::mob_announcements::parse_options(
+            &serde_json::json!({ "enabled": true }),
+            "mob_announcements",
+        )
+        .map_err(|error| anyhow!("{error}"))?;
+        let mut keys = std::collections::BTreeSet::new();
+        for with_grants in [false, true] {
+            for with_announcements in [false, true] {
+                for identity_first in [true, false] {
+                    let key = resume_key_with_tool_grant_policy(
+                        "launch-fingerprint".to_string(),
+                        grants.filter(|_| with_grants),
+                    );
+                    let key = resume_key_with_mob_announcements(
+                        key,
+                        announcements.as_ref().filter(|_| with_announcements),
+                    );
+                    keys.insert(resume_key_with_identity_first(key, identity_first));
+                }
+            }
+        }
+        assert_eq!(keys.len(), 8, "eight combinations, eight keys: {keys:?}");
+        assert!(
+            keys.contains("launch-fingerprint"),
+            "the launch that sets none of the three keeps the key it had"
+        );
+        Ok(())
+    }
+
+    /// A launch that turns the register's member tools on never shares a
+    /// resume key with one that does not; a launch without the option keeps
+    /// the key it had.
+    #[test]
+    fn the_work_register_tools_option_separates_resume_keys() {
+        let key = "launch-fingerprint".to_string();
+        let turned_on = resume_key_with_work_register_tools(key.clone(), true);
+        assert_eq!(
+            (
+                resume_key_with_work_register_tools(key.clone(), false),
+                turned_on == key,
+                resume_key_with_work_register_tools(key.clone(), true),
+            ),
+            (key, false, turned_on),
+            "without the option the key is unchanged; with it the key differs, stably"
+        );
+    }
+
+    /// A launch that carries a work order exchange declaration never shares
+    /// a resume key with a launch that carries none, or with one that
+    /// carries another document; a launch that carries none keeps the key
+    /// it had.
+    #[test]
+    fn the_work_order_exchange_declaration_separates_resume_keys() {
+        let key = "launch-fingerprint".to_string();
+        let one = "[work_order_exchange]\nrevision = 1\n";
+        let another = "[work_order_exchange]\nrevision = 2\n";
+        let with_one = resume_key_with_work_order_exchange(key.clone(), Some(one));
+        let with_another = resume_key_with_work_order_exchange(key.clone(), Some(another));
+        assert_eq!(
+            (
+                resume_key_with_work_order_exchange(key.clone(), None),
+                with_one == key,
+                with_one == with_another,
+                resume_key_with_work_order_exchange(key.clone(), Some(one)),
+            ),
+            (key, false, false, with_one),
+            "no declaration keeps the key; one changes it, by its document, stably"
+        );
+    }
+
+    /// The launch path joins the five settings through one function and in
+    /// one order: the three policy settings first, then the two work order
+    /// options. A launch that sets one of the three and one of the two gets
+    /// the key of the five joins chained in that order, which is another
+    /// key than the same two joins the other way round. A launch that sets
+    /// none of the work order options gets the key the three policy
+    /// settings give it, byte for byte, and a launch that sets none of the
+    /// three gets the key the two work order options give it. A launch that
+    /// sets all five gets the five joins chained in the path's order, with
+    /// the tool grants and the announcements in it, and the three policy
+    /// settings in another order among themselves give another key.
+    #[test]
+    fn the_launch_path_joins_the_five_resume_key_settings_in_one_order() -> anyhow::Result<()> {
+        use meerkat_meta::tool_grant_options::ToolGrantLaunchOptions;
+        let key = "launch-fingerprint".to_string();
+        let document = "[work_order_exchange]\nrevision = 1\n";
+        let grants = ToolGrantLaunchOptions::parse(
+            Some(&serde_json::json!({ "max_lifetime_ms": 3_600_000 })),
+            "tool_grants",
+        )?;
+        let announcements = meerkat_meta::mob_announcements::parse_options(
+            &serde_json::json!({ "enabled": true }),
+            "mob_announcements",
+        )
+        .map_err(|error| anyhow!("{error}"))?;
+        // What the launch path calls, for a launch that leaves the tool
+        // grants and the announcements at their defaults.
+        let on_the_path = |identity_first: bool, register_tools: bool, exchange: Option<&str>| {
+            resume_key_with_launch_settings(
+                key.clone(),
+                None,
+                None,
+                identity_first,
+                register_tools,
+                exchange,
+            )
+        };
+        // The three policy settings chained by hand, in the path's order.
+        let policy_settings = |identity_first: bool| {
+            resume_key_with_identity_first(
+                resume_key_with_mob_announcements(
+                    resume_key_with_tool_grant_policy(key.clone(), None),
+                    None,
+                ),
+                identity_first,
+            )
+        };
+        // The two work order options chained by hand behind a key, in the
+        // path's order.
+        let work_order_options = |behind: String, register_tools: bool, exchange: Option<&str>| {
+            resume_key_with_work_order_exchange(
+                resume_key_with_work_register_tools(behind, register_tools),
+                exchange,
+            )
+        };
+
+        let with_the_tools = on_the_path(false, true, None);
+        assert_eq!(
+            with_the_tools,
+            work_order_options(policy_settings(false), true, None),
+            "the identity substrate off and the register's tools on: the five joins in the \
+             path's order"
+        );
+        assert_ne!(
+            with_the_tools,
+            resume_key_with_identity_first(
+                resume_key_with_work_register_tools(key.clone(), true),
+                false
+            ),
+            "the register's tools joined before the identity substrate is another key"
+        );
+        let with_the_document = on_the_path(false, false, Some(document));
+        assert_eq!(
+            with_the_document,
+            work_order_options(policy_settings(false), false, Some(document)),
+            "the identity substrate off and an exchange declaration: the five joins in the \
+             path's order"
+        );
+        assert_ne!(
+            with_the_document,
+            resume_key_with_identity_first(
+                resume_key_with_work_order_exchange(key.clone(), Some(document)),
+                false
+            ),
+            "the exchange declaration joined before the identity substrate is another key"
+        );
+        let with_both_options = on_the_path(true, true, Some(document));
+        assert_eq!(
+            with_both_options,
+            work_order_options(key.clone(), true, Some(document)),
+            "none of the three policy settings: the key the two work order options give"
+        );
+        assert_ne!(
+            with_both_options,
+            resume_key_with_work_register_tools(
+                resume_key_with_work_order_exchange(key.clone(), Some(document)),
+                true
+            ),
+            "the exchange declaration joined before the register's tools is another key"
+        );
+        // All three policy settings set, chained by hand in the path's
+        // order: the tool grants, the announcements, the identity substrate.
+        let all_three = resume_key_with_identity_first(
+            resume_key_with_mob_announcements(
+                resume_key_with_tool_grant_policy(key.clone(), grants),
+                announcements.as_ref(),
+            ),
+            false,
+        );
+        assert_eq!(
+            resume_key_with_launch_settings(
+                key.clone(),
+                grants,
+                announcements.as_ref(),
+                false,
+                true,
+                Some(document),
+            ),
+            work_order_options(all_three.clone(), true, Some(document)),
+            "all five set: the five joins in the path's order"
+        );
+        assert_eq!(
+            resume_key_with_launch_settings(
+                key.clone(),
+                grants,
+                announcements.as_ref(),
+                false,
+                false,
+                None,
+            ),
+            all_three,
+            "the three policy settings set and none of the work order options: the key the \
+             three give"
+        );
+        assert_ne!(
+            all_three,
+            resume_key_with_identity_first(
+                resume_key_with_tool_grant_policy(
+                    resume_key_with_mob_announcements(key.clone(), announcements.as_ref()),
+                    grants,
+                ),
+                false,
+            ),
+            "the announcements joined before the tool grants is another key"
+        );
+        assert_ne!(
+            all_three,
+            resume_key_with_mob_announcements(
+                resume_key_with_identity_first(
+                    resume_key_with_tool_grant_policy(key.clone(), grants),
+                    false,
+                ),
+                announcements.as_ref(),
+            ),
+            "the identity substrate joined before the announcements is another key"
+        );
+        let with_the_substrate_off = on_the_path(false, false, None);
+        assert_eq!(
+            with_the_substrate_off,
+            policy_settings(false),
+            "none of the work order options: the key the three policy settings give"
+        );
+        assert_ne!(
+            with_the_substrate_off, key,
+            "the identity substrate off is a setting of the launch"
+        );
+        assert_eq!(
+            on_the_path(true, false, None),
+            key,
+            "a launch that sets none of the five keeps the key it had"
+        );
+        Ok(())
     }
 
     #[test]

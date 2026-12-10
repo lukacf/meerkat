@@ -25,6 +25,19 @@
 //! refused under any other outcome. Only setting one does: an update that
 //! removes authority fields narrows the identity's authority, and gets its
 //! change classes' outcome like any other narrowing.
+//!
+//! A change of an agent's tools is no change class, and nothing above
+//! governs it. It has rules of its own (`approval.tools`): each governs by
+//! its two selectors alone, the strictest outcome among them wins, and
+//! where none governs the change it is refused
+//! ([`IdentityRefusalKind::ToolsChangeDenied`]); the default outcome is
+//! never read for it, so a host that never ruled on it does not open it by
+//! a permissive default or by a rule it wrote for something else. A
+//! request that changes tools and touches change classes too gets the
+//! stricter of what the two give, and its plan names the class as it does
+//! without the tools ([`plan_approval_with_tools`]); a request that changes
+//! tools alone touches no class and has a plan of its own type
+//! ([`ToolsApprovalPlan`], [`plan_tools_approval`]).
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -124,12 +137,199 @@ pub struct PlanRequest<'a> {
     pub authority_field: Option<&'a str>,
 }
 
+/// The approval plan of a request that changes an agent's tools and touches
+/// no change class: what the rules for a change of tools
+/// (`approval.tools`) give it. It names no change class: none decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ToolsApprovalPlan {
+    /// The outcome.
+    pub outcome: PlannedOutcome,
+    /// The decision's timeout, in milliseconds.
+    pub timeout_ms: u64,
+}
+
+impl ToolsApprovalPlan {
+    /// The outcome's kind.
+    pub fn kind(&self) -> ApprovalKind {
+        kind_of(&self.outcome)
+    }
+
+    /// Whether the request is held for a decision before it commits.
+    pub fn holds_decision(&self) -> bool {
+        holds_decision(&self.outcome)
+    }
+}
+
+/// The kind of a planned outcome.
+fn kind_of(outcome: &PlannedOutcome) -> ApprovalKind {
+    match outcome {
+        PlannedOutcome::Allow => ApprovalKind::Allow,
+        PlannedOutcome::Notify { .. } => ApprovalKind::Notify,
+        PlannedOutcome::Review { .. } => ApprovalKind::Review,
+        PlannedOutcome::RequireApproval { .. } => ApprovalKind::RequireApproval,
+    }
+}
+
+/// Whether a planned outcome holds its request for a decision.
+fn holds_decision(outcome: &PlannedOutcome) -> bool {
+    matches!(
+        outcome,
+        PlannedOutcome::Review { .. } | PlannedOutcome::RequireApproval { .. }
+    )
+}
+
+/// Which of a request's targets its change of tools is asked for. The rule
+/// all three follow: what an identity HOLDS as the request leaves it must
+/// be admitted there, and what it holds now may be changed by one who is
+/// admitted a change of it as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolsTargets {
+    /// Every target: a request that names a set of tool overrides, for the
+    /// identity as it is and as the request leaves it (a create's
+    /// identities, each as the create makes it).
+    Every,
+    /// The identity as the request leaves it alone, the last target: a set
+    /// the request does not change but carries onto it. An update that
+    /// moves an identity, or changes its authority labels, while its record
+    /// holds tool overrides carries them.
+    AsItLeaves,
+    /// The identity as it is alone, the first target: a change that leaves
+    /// the identity holding no overrides. An update that returns an
+    /// identity to its profile in every family is one: as it leaves, it
+    /// holds nothing a rule would have to admit.
+    AsItIs,
+}
+
+impl ToolsTargets {
+    /// The targets of `targets` the change of tools is asked for.
+    pub(crate) fn of<'t, 'a>(self, targets: &'t [PlanTarget<'a>]) -> &'t [PlanTarget<'a>] {
+        match self {
+            Self::Every => targets,
+            Self::AsItLeaves => &targets[targets.len().saturating_sub(1)..],
+            Self::AsItIs => &targets[..targets.len().min(1)],
+        }
+    }
+}
+
+/// What an outcome among the strictest was given for: a change class of
+/// the request, or its change of tools, which no class names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    /// A change class.
+    Class(ChangeClass),
+    /// The change of tools.
+    Tools,
+}
+
+/// What the rules give a request: the outcome, what it was given for, and
+/// what the rules for a change of tools gave by themselves where they were
+/// asked.
+struct Planned {
+    outcome: PlannedOutcome,
+    decided: Asked,
+    /// The first change class among the strictest outcomes of the classes
+    /// alone: the class a plan names. `None` for a request that touches no
+    /// class.
+    class: Option<ChangeClass>,
+    /// The strictest outcome the rules for a change of tools gave, where
+    /// the request changes tools.
+    tools: Option<ApprovalKind>,
+    timeout_ms: u64,
+    raised: bool,
+}
+
 /// The approval plan of a request by `requester`.
 pub fn plan_approval(
     policy: &ApprovalPolicy,
     requester: &RequesterFacts,
     request: &PlanRequest<'_>,
 ) -> Result<ApprovalPlan, IdentityRefusal> {
+    let planned = plan(policy, requester, request, None)?;
+    let Asked::Class(change) = planned.decided else {
+        // No change of tools was asked, so a class decided.
+        return Err(IdentityRefusal::new(IdentityRefusalKind::InvalidRequest {
+            problem: RequestProblem::Empty,
+        }));
+    };
+    Ok(ApprovalPlan {
+        outcome: planned.outcome,
+        change,
+        timeout_ms: planned.timeout_ms,
+        raised: planned.raised,
+    })
+}
+
+/// [`plan_approval`] of a request that touches change classes and changes
+/// tools too, of the identities `tools` (the ones of the request whose
+/// tools it changes, as the rules select them): the stricter of what the
+/// rules for its classes and the rules for a change of tools give. The
+/// plan names the change class as [`plan_approval`] names it without the
+/// tools: the first class among the strictest outcomes of the classes.
+/// Beside the plan, the strictest outcome the rules for a change of tools
+/// gave by themselves. A change of tools no such rule governs refuses the
+/// whole request ([`IdentityRefusalKind::ToolsChangeDenied`]).
+pub(crate) fn plan_approval_with_tools(
+    policy: &ApprovalPolicy,
+    requester: &RequesterFacts,
+    request: &PlanRequest<'_>,
+    tools: &[PlanTarget<'_>],
+) -> Result<(ApprovalPlan, ApprovalKind), IdentityRefusal> {
+    let planned = plan(policy, requester, request, Some(tools))?;
+    let (Some(change), Some(tools)) = (planned.class, planned.tools) else {
+        // A request that touches no class, or names no identity whose
+        // tools it changes, has no plan of this type.
+        return Err(IdentityRefusal::new(IdentityRefusalKind::InvalidRequest {
+            problem: RequestProblem::Empty,
+        }));
+    };
+    Ok((
+        ApprovalPlan {
+            outcome: planned.outcome,
+            change,
+            timeout_ms: planned.timeout_ms,
+            raised: planned.raised,
+        },
+        tools,
+    ))
+}
+
+/// The plan of a request that changes the tools of the identities `tools`
+/// (as the rules select them) and touches no change class: what the rules
+/// for a change of tools give it. Where none governs it, it is refused
+/// ([`IdentityRefusalKind::ToolsChangeDenied`]).
+pub(crate) fn plan_tools_approval(
+    policy: &ApprovalPolicy,
+    requester: &RequesterFacts,
+    tools: &[PlanTarget<'_>],
+) -> Result<ToolsApprovalPlan, IdentityRefusal> {
+    let no_classes = BTreeSet::new();
+    let planned = plan(
+        policy,
+        requester,
+        &PlanRequest {
+            classes: &no_classes,
+            targets: &[],
+            raise: false,
+            authority_field: None,
+        },
+        Some(tools),
+    )?;
+    Ok(ToolsApprovalPlan {
+        outcome: planned.outcome,
+        timeout_ms: planned.timeout_ms,
+    })
+}
+
+/// What the rules give `request`, asked by `requester`, and its change of
+/// tools where it has one: `tools` holds the identities whose tools it
+/// changes, as the rules select them.
+fn plan(
+    policy: &ApprovalPolicy,
+    requester: &RequesterFacts,
+    request: &PlanRequest<'_>,
+    tools: Option<&[PlanTarget<'_>]>,
+) -> Result<Planned, IdentityRefusal> {
     // The strictest outcomes over every change of every target, in change
     // class order, then target order, then declaration order.
     //
@@ -150,8 +350,8 @@ pub fn plan_approval(
     // first (the first of the equals gives the decision its time limit).
     let names_only_tighten = policy.names_agents_only_to_tighten();
     let names_no_agent = |rule: &ApprovalRule| !(names_only_tighten && rule.names_agents());
-    let mut tied: Vec<(&OutcomeRule, ChangeClass)> = Vec::new();
-    let mut tied_by_name: Vec<(&OutcomeRule, ChangeClass)> = Vec::new();
+    let mut tied: Vec<(&OutcomeRule, Asked)> = Vec::new();
+    let mut tied_by_name: Vec<(&OutcomeRule, Asked)> = Vec::new();
     for change in request.classes {
         for target in request.targets {
             let governing: Vec<&ApprovalRule> = policy
@@ -173,30 +373,83 @@ pub fn plan_approval(
                 .map(|rule| rule.outcome().kind())
                 .max();
             if without_a_name.is_none() {
-                keep_strictest(&mut tied, policy.default_outcome(), *change);
+                keep_strictest(&mut tied, policy.default_outcome(), Asked::Class(*change));
             }
             let without_a_name = without_a_name.unwrap_or_else(|| policy.default_outcome().kind());
             for rule in governing {
                 if names_no_agent(rule) {
-                    keep_strictest(&mut tied, rule.outcome(), *change);
+                    keep_strictest(&mut tied, rule.outcome(), Asked::Class(*change));
                 } else if rule.outcome().kind() > without_a_name {
-                    keep_strictest(&mut tied_by_name, rule.outcome(), *change);
+                    keep_strictest(&mut tied_by_name, rule.outcome(), Asked::Class(*change));
                 }
             }
         }
     }
-    for (outcome, change) in tied_by_name {
-        keep_strictest(&mut tied, outcome, change);
+    for (outcome, asked) in tied_by_name {
+        keep_strictest(&mut tied, outcome, asked);
     }
-    let Some(&(rule, change)) = tied.first() else {
+    // The class a plan names: the first among the strictest outcomes of
+    // the classes alone, as it is for a request that changes no tools.
+    let class = tied.first().and_then(|(_, asked)| match asked {
+        Asked::Class(change) => Some(*change),
+        Asked::Tools => None,
+    });
+    // The change of tools, after every class: its own rules alone govern
+    // it, and where none that names no agent governs it for a target it is
+    // refused, whatever the default outcome is. A rule by name that only
+    // tightens tightens nothing there.
+    let mut tools_kind = None;
+    if let Some(tools) = tools {
+        let mut tied_tools: Vec<(&OutcomeRule, Asked)> = Vec::new();
+        let mut tied_tools_by_name: Vec<(&OutcomeRule, Asked)> = Vec::new();
+        for target in tools {
+            let governing: Vec<&ApprovalRule> = policy
+                .tools_rules()
+                .iter()
+                .filter(|rule| {
+                    rule.selects(
+                        requester,
+                        target.identity,
+                        target.profile,
+                        target.authority_labels,
+                    )
+                })
+                .collect();
+            let Some(without_a_name) = governing
+                .iter()
+                .filter(|rule| names_no_agent(rule))
+                .map(|rule| rule.outcome().kind())
+                .max()
+            else {
+                return Err(IdentityRefusal::new(IdentityRefusalKind::ToolsChangeDenied));
+            };
+            for rule in governing {
+                if names_no_agent(rule) {
+                    keep_strictest(&mut tied_tools, rule.outcome(), Asked::Tools);
+                } else if rule.outcome().kind() > without_a_name {
+                    keep_strictest(&mut tied_tools_by_name, rule.outcome(), Asked::Tools);
+                }
+            }
+        }
+        for (outcome, asked) in tied_tools_by_name {
+            keep_strictest(&mut tied_tools, outcome, asked);
+        }
+        tools_kind = tied_tools.first().map(|(outcome, _)| outcome.kind());
+        for (outcome, asked) in tied_tools {
+            keep_strictest(&mut tied, outcome, asked);
+        }
+    }
+    let Some(&(rule, decided)) = tied.first() else {
         return Err(IdentityRefusal::new(IdentityRefusalKind::InvalidRequest {
             problem: RequestProblem::Empty,
         }));
     };
+    let denied = || match decided {
+        Asked::Class(change) => IdentityRefusal::new(IdentityRefusalKind::ChangeDenied { change }),
+        Asked::Tools => IdentityRefusal::new(IdentityRefusalKind::ToolsChangeDenied),
+    };
     if rule.kind() == ApprovalKind::Deny {
-        return Err(IdentityRefusal::new(IdentityRefusalKind::ChangeDenied {
-            change,
-        }));
+        return Err(denied());
     }
     let raised = request.raise && rule.kind() < ApprovalKind::RequireApproval;
     let outcome_kind = if raised {
@@ -227,38 +480,37 @@ pub fn plan_approval(
         ApprovalKind::RequireApproval => PlannedOutcome::RequireApproval {
             approver_id: one_approver(&tied, labels)?,
         },
-        ApprovalKind::Deny => {
-            return Err(IdentityRefusal::new(IdentityRefusalKind::ChangeDenied {
-                change,
-            }));
-        }
+        ApprovalKind::Deny => return Err(denied()),
     };
-    Ok(ApprovalPlan {
+    Ok(Planned {
         outcome,
-        change,
-        timeout_ms: rule
-            .timeout_ms()
-            .unwrap_or_else(|| policy.timeouts().of(change)),
+        decided,
+        class,
+        tools: tools_kind,
+        timeout_ms: rule.timeout_ms().unwrap_or_else(|| match decided {
+            Asked::Class(change) => policy.timeouts().of(change),
+            Asked::Tools => policy.tools_timeout_ms(),
+        }),
         raised,
     })
 }
 
-/// Keep `outcome`, of `change`, among the strictest outcomes `tied`: a
-/// stricter one replaces them, and an equally strict one joins them.
+/// Keep `outcome`, given for `asked`, among the strictest outcomes `tied`:
+/// a stricter one replaces them, and an equally strict one joins them.
 fn keep_strictest<'a>(
-    tied: &mut Vec<(&'a OutcomeRule, ChangeClass)>,
+    tied: &mut Vec<(&'a OutcomeRule, Asked)>,
     outcome: &'a OutcomeRule,
-    change: ChangeClass,
+    asked: Asked,
 ) {
     match tied
         .first()
         .map(|(current, _)| outcome.kind().cmp(&current.kind()))
     {
         Some(Ordering::Less) => {}
-        Some(Ordering::Equal) => tied.push((outcome, change)),
+        Some(Ordering::Equal) => tied.push((outcome, asked)),
         Some(Ordering::Greater) | None => {
             tied.clear();
-            tied.push((outcome, change));
+            tied.push((outcome, asked));
         }
     }
 }
@@ -272,7 +524,7 @@ fn unavailable() -> IdentityRefusal {
 /// `approval_unavailable` when one names none, or when they name different
 /// approvers, since no one approver may then decide the whole request.
 fn one_approver(
-    tied: &[(&OutcomeRule, ChangeClass)],
+    tied: &[(&OutcomeRule, Asked)],
     labels: &BTreeMap<String, String>,
 ) -> Result<String, IdentityRefusal> {
     let mut chosen: Option<String> = None;
@@ -290,7 +542,7 @@ fn one_approver(
 /// requester: `approval_unavailable` when one names none or the requester,
 /// or when they name different reviewers.
 fn one_reviewer(
-    tied: &[(&OutcomeRule, ChangeClass)],
+    tied: &[(&OutcomeRule, Asked)],
     requester: &RequesterFacts,
 ) -> Result<String, IdentityRefusal> {
     let requester_identity = requester.requester.agent_identity();

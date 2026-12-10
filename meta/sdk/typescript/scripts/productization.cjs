@@ -1,18 +1,6 @@
 #!/usr/bin/env node
 
 const assert = require("node:assert/strict");
-const {
-  MetaAsyncClient,
-  MetaRpcError,
-  buildConsoleRoute,
-  buildConsoleModulesRoute,
-  buildConsoleExperienceRoute,
-  buildConsoleRoutes,
-  defineModuleSpec,
-  decorateModuleSpec,
-  defineModuleTool,
-  defineModule,
-} = require("../dist/index.cjs");
 
 const results = [];
 const EXPECTED_CONTRACT_VERSION = "0.6.0";
@@ -38,7 +26,86 @@ function assertDeepEqual(actual, expected, label) {
   }
 }
 
+// Run just the built SDK's keyless gateway checks, without installing or building anything:
+// META_RPC_GATEWAY_BIN=/path/to/rpc_gateway node scripts/productization.cjs --gateway-cases
+function runGatewayCases() {
+  const { spawnSync } = require("node:child_process");
+  const { accessSync, constants, mkdtempSync, realpathSync, rmdirSync, statSync } = require("node:fs");
+  const { tmpdir } = require("node:os");
+  const { join, resolve } = require("node:path");
+  const sdk = resolve(__dirname, "..");
+  const candidate = process.env.META_RPC_GATEWAY_BIN;
+  assert.ok(candidate?.trim(), "META_RPC_GATEWAY_BIN must name the candidate rpc_gateway executable");
+  // Resolve relative to the caller, before changing the test child's working directory.
+  const binary = realpathSync(candidate);
+  assert.ok(statSync(binary).isFile(), "META_RPC_GATEWAY_BIN must name a file");
+  accessSync(binary, constants.X_OK);
+  for (const input of ["dist/index.js", "node_modules/tsx/package.json"]) {
+    assert.ok(statSync(join(sdk, input), { throwIfNoEntry: false })?.isFile(), `missing local SDK input: ${input}`);
+  }
+
+  const env = { META_RPC_GATEWAY_BIN: binary };
+  for (const key of ["PATH", "SystemRoot", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"]) {
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  const tempRoot = realpathSync(tmpdir());
+  const home = mkdtempSync(join(tempRoot, "meta-sdk-gateway-home-"));
+  let output;
+  try {
+    output = spawnSync(process.execPath, [
+      "--import", "tsx", "--test", "--test-concurrency=1", "--test-reporter=tap",
+      "tests/agent-memory-real-smoke.test.ts", "tests/work-orders-real-gateway.test.ts",
+      "tests/decision-presentations-real-gateway.test.ts",
+      "tests/question-opens-while-host-is-connected-real-gateway.test.ts",
+    ], {
+      cwd: sdk, encoding: "utf8",
+      env: { ...env, HOME: home, USERPROFILE: home, TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot },
+    });
+  } finally {
+    // Preserve unexpected files without hiding the outcome of the tests.
+    try {
+      rmdirSync(home);
+    } catch (error) {
+      if (error.code !== "ENOENT") console.error(`could not remove SDK runner home ${home}: ${error.code}`);
+    }
+  }
+  if (output.error) throw output.error;
+  assert.equal(output.status, 0, `gateway tests failed (${output.signal ?? output.status}):\n${output.stdout}\n${output.stderr}`);
+
+  const cases = [
+    "purges the SQLite revision returned by a successful record-ID forget",
+    "the host declares, reads, offers, is refused by code and accepts",
+    "an apply and the read say that this run declared the table",
+    "an order between two mobs of one gateway, and the refusals that tell nothing",
+    "the same declaration applied again leaves the receiving half as it was",
+    "the offerer reads the result the other side closed with",
+    "a presentation given as a record is recorded by the gateway",
+    "a typed presentation built from the rendering is recorded by the gateway",
+    "a typed presentation that shows nothing is refused incomplete by the gateway",
+    "the typed value rules are the gateway's own and no stricter",
+    "is noticed, read and answered by the host, and the agent receives the answer",
+  ];
+  // Match TAP results, not '# Subtest:' headings. A skipped suite, a TODO or
+  // a repeated result must not produce a pass receipt, even on exit zero.
+  const points = output.stdout.split(/\r?\n/).map((line) => /^\s*(ok|not ok) \d+ - (.+)$/.exec(line)).filter(Boolean);
+  for (const name of cases) {
+    const matches = points.filter(([, , label]) => label === name || label.startsWith(`${name} #`));
+    assert.ok(matches.length === 1 && matches[0][1] === "ok" && matches[0][2] === name,
+      `expected exactly one passing gateway case named ${JSON.stringify(name)}:\n${output.stdout}`);
+  }
+  console.log(`TypeScript gateway acceptance: ${cases.length} named cases passed`);
+}
+
 async function run() {
+  if (process.argv.length !== 2) {
+    if (process.argv.length === 3 && process.argv[2] === "--gateway-cases") return runGatewayCases();
+    throw new Error("usage: node scripts/productization.cjs [--gateway-cases]");
+  }
+  const {
+    MetaAsyncClient, MetaRpcError, buildConsoleRoute, buildConsoleModulesRoute,
+    buildConsoleExperienceRoute, buildConsoleRoutes, defineModuleSpec, decorateModuleSpec,
+    defineModuleTool, defineModule,
+  } = require("../dist/index.cjs");
   const gatewayBin = process.env.META_RPC_GATEWAY_BIN;
 
   const asyncTransport = async (request) => {

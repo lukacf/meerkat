@@ -16,14 +16,18 @@ name: CI
 #   fmt-governance  - always: fmt, docs, semver self-test, version parity,
 #                     lock consistency, release-tooling self-tests, and the
 #                     ripgrep tombstone scans (legacy surface names,
-#                     session-control routes, deprecated backend)
+#                     session-control routes, deprecated backend), plus the
+#                     workflow lint (make workflow-lint: every workflow file,
+#                     with the pinned actionlint)
 #   ci-lanes-selftest - always, beside fmt-governance: make
 #                     ci-lanes-selftest (the lane classifier, the gate's
 #                     consistency with the job conditions, release-projection
 #                     reuse, the non-Rust reader inventory)
 #   path-classifier-selftest - always, beside fmt-governance: make
 #                     path-classifier-selftest (the shell path classifiers,
-#                     the TLC lane parts, gate wiring)
+#                     gate wiring, the TLC lane under a caller's JVM options)
+#   tlc-lane-selftest - always, beside fmt-governance: make tlc-lane-selftest
+#                     (the TLC lane's parts over a stand-in tlc)
 #   ratchets        - generated-contract freshness when contract paths
 #                     changed; machine/protocol drift when machine authority
 #                     changed; the runtime authority bypass audit when Rust,
@@ -32,7 +36,7 @@ name: CI
 #                     when machine authority or a dogma document changed
 #   governance-docs-gate - the machine-authority docs gate, on the same
 #                     changes, in parallel with governance-gates
-#   tlc-audits      - (x27) the hand-written TLC audit shards on a
+#   tlc-audits      - (x53) the hand-written TLC audit shards on a
 #                     machine-authority change
 #   clippy (xN)     - one lane per shard of directly changed packages:
 #                     clippy --no-deps --all-features over every target; in a
@@ -158,22 +162,48 @@ name: CI
 # only the full graph, for the pre-tag check on a release branch.
 
 on:
-  # Pushes run on main and on release integration branches, the
-  # attestation boundaries. Pull requests into a release branch unit-test only
-  # the crates they change, so a merge there must run the push-only lanes
-  # (main-unit over the whole workspace, wasm-check, sdk-host) or
-  # reverse-dependency suites first run at the final merge to main: #1541
-  # broke two facade tests that no release-branch run executed. A merge
-  # commit is never a PR head, so no head runs twice; every other branch
-  # still gets CI only through its pull request. A successful push to main
-  # or to a release/** branch writes the exact-tree attestation (its steps
-  # check the ref): a maintenance release is tagged on release/<version>
-  # without reaching main, and release.yml accepts only the attestation of
-  # main or of the release branch of the tag's own version.
+  # Only a release candidate runs this workflow's lanes. A change is a
+  # candidate when it changes one of two files:
+  #   artifacts/schemas/version.json  the version stamp, which only the
+  #                                   release hook moves: the release pull
+  #                                   request and its merge
+  #   ci/release-candidate            one line, changed only to declare the
+  #                                   change's head a candidate: a head that
+  #                                   lands after the release commit and is
+  #                                   to be tagged, or a release's parent
+  #                                   that is to get a whole-workspace run
+  # A push that changes neither file starts no run (the paths filter below;
+  # meta-ci.yml carries the same list on its push and on its pull request).
+  # A pull request always starts this workflow: `CI gate` reports on it by a
+  # job of its own (a workflow a filter leaves out reports nothing; it does
+  # not pass). `CI gate` is not a required check; the required context is
+  # `Builder check` (builder-check.yml). For a pull request that changes
+  # neither file the change classification plans no lane
+  # (`--candidate-only`, scripts/ci-cargo-lanes.mjs): only the jobs that run
+  # on every event run (the classification, the stagger wait, Format +
+  # governance, the three planner self-tests, the ratchets job, whose checks
+  # are all conditional, and the gate), and local validation carries the
+  # change. A candidate's pull request gets the pull-request plan. The xtask
+  # row only_a_release_candidate_starts_ci_and_meta_ci pins all of it. A
+  # manual dispatch is not filtered.
+  #
+  # A candidate's pushes run on main and on release integration branches,
+  # the attestation boundaries. A pull request unit-tests only the crates it
+  # changes, so the push must run the push-only lanes (main-unit over the
+  # whole workspace, wasm-check, sdk-host): #1541 broke two facade tests
+  # that no release-branch run executed. A merge commit is never a PR head,
+  # so no head runs twice. A successful push to main or to a release/**
+  # branch writes the exact-tree attestation (its steps check the ref): a
+  # maintenance release is tagged on release/<version> without reaching
+  # main, and release.yml accepts only the attestation of main or of the
+  # release branch of the tag's own version.
   push:
     branches:
       - main
       - 'release/**'
+    paths:
+      - artifacts/schemas/version.json
+      - ci/release-candidate
   pull_request:
     types:
       - opened
@@ -194,7 +224,9 @@ on:
 # is still fully tested, and its run covers every superseded commit's change:
 # a main push diffs against the last main commit whose run completed green
 # with an attestation (scripts/ci-push-base.mjs), not against the cancelled
-# run's commit.
+# run's commit. With the paths filter above only a candidate's push starts a
+# run, so a superseding push is now a newer candidate, and the candidate's
+# run plans every change since the last green, attested main commit.
 #
 # Never superseded, one group per commit (main-<ref>-<sha>):
 #   - a release commit ("chore: release v..." in the head commit message),
@@ -285,6 +317,17 @@ env:
   # 3167 s with every lane green and 2817 s of runner queue).
   # Queue wait on the critical path at or above CI_QUEUE_WARN_SECONDS is a
   # warning with a typed verdict (queue_delayed), never a failure.
+  # The wait before an attempt's first job exists is left out of the
+  # ceiling the same way: an attempt's clock starts when the run is
+  # requested, and a run the Actions service lets in later (one behind its
+  # concurrency group, say) has no job until then, so nothing of it runs or
+  # waits for a runner. Meta CI run 46417545300 failed the ceiling at 1235 s
+  # with 26 s of execution: its first job was created 1209 s after the run
+  # started. That wait is reported with the queue (a "CI run held before its
+  # first job" warning at CI_QUEUE_WARN_SECONDS, and the step's held_seconds
+  # output), never budgeted. Under 30 s it is not read at all: an ordinary
+  # run's first job is created a second or two after the attempt starts, and
+  # such a run is measured exactly as before.
   #
   # Both budgets hold every lane a pull request plans for ordinary reasons.
   # An exact-profile lane (governed-jsonl, mcp-confinement-positive) that
@@ -361,6 +404,7 @@ jobs:
       guard_lane_reasons: ${{ steps.plan.outputs.guard_lane_reasons }}
       deferred_to_push: ${{ steps.plan.outputs.deferred_to_push }}
       reader_not_run: ${{ steps.plan.outputs.reader_not_run }}
+      reader_whole_library: ${{ steps.plan.outputs.reader_whole_library }}
       shard_count: ${{ steps.plan.outputs.shard_count }}
       shard_first_count: ${{ steps.plan.outputs.shard_first_count }}
       shard_rest_count: ${{ steps.plan.outputs.shard_rest_count }}
@@ -512,8 +556,11 @@ jobs:
           # build-relevant change; a failure here fails the CI gate. The event
           # decides which lanes run here: a pull request leaves the
           # meerkat-mob chain's and the reverse-dependency sweep's lanes to the
-          # push (they are named in deferred_to_push).
-          node scripts/ci-cargo-lanes.mjs --format github --event "${EVENT_NAME}" \
+          # push (they are named in deferred_to_push). A pull request that
+          # is no release candidate (--candidate-only: neither the version
+          # stamp nor ci/release-candidate in its diff) is planned as a
+          # change of nothing: no lane runs, and the gate still reports.
+          node scripts/ci-cargo-lanes.mjs --format github --event "${EVENT_NAME}" --candidate-only \
             --base "${plan_base}" --head HEAD "${plan_args[@]}" \
             | tee "${RUNNER_TEMP}/ci-cargo-lanes.txt" >> "${GITHUB_OUTPUT}"
           grep -vE '^(closure_flags|closure_check_matrix|shard_matrix|shard_rest_matrix|unit_shard_matrix|main_unit_shard_matrix|main_unit_rest_shard_matrix|closure_test_rest_matrix|feature_check_rest_matrix|main_archive_build_matrix|main_archive_run_matrix|integration_matrix|closure_test_matrix|feature_check_matrix)=' "${RUNNER_TEMP}/ci-cargo-lanes.txt"
@@ -536,9 +583,9 @@ jobs:
   fmt-governance:
     name: Format + governance
     runs-on: ubuntu-24.04
-    # The planner self-tests run beside this job, in ci-lanes-selftest and
-    # path-classifier-selftest. The steps left here took 340-542 s on the
-    # monorepo pull requests of 2026-11-02..03.
+    # The planner self-tests run beside this job, in ci-lanes-selftest,
+    # path-classifier-selftest and tlc-lane-selftest. The steps left here
+    # took 340-542 s on the monorepo pull requests of 2026-11-02..03.
     timeout-minutes: 20
     env:
       RUSTC_WRAPPER: sccache
@@ -576,6 +623,29 @@ jobs:
           shared-key: ci-registry
           cache-targets: "false"
           cache-on-failure: true
+
+      # No pull request runs nightly.yml, release.yml or another scheduled or
+      # dispatch-only workflow, and GitHub refuses a whole workflow file for
+      # one expression that names a context its key does not have (the
+      # `runner` context in a job-level `env`, say): the first sign would be
+      # a run that does not start. So every workflow file is linted here, and
+      # through them the metadata and inputs of the local actions they use,
+      # the release jobs' steps that take an action through their tooling
+      # checkout included. Not read: the steps inside a composite action,
+      # the `run:` scripts, the inputs of another repository's action, and
+      # whether a `secrets.` name exists.
+      # scripts/install-actionlint.sh takes the pinned actionlint release
+      # (through the API with the job's own token first, then the release
+      # URL) and unpacks it only once its sha256 matches. `make workflow-lint`
+      # first requires the lint to fail on each fixture defect under
+      # scripts/tests/fixtures/workflow-lint, then lints the tree.
+      - name: Install the pinned workflow linter
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/install-actionlint.sh
+
+      - name: Workflow files pass the linter
+        run: make workflow-lint
 
       - name: Format check
         run: make fmt-check
@@ -734,10 +804,30 @@ jobs:
   # gate's budget step) and are required by the CI gate. They compile
   # nothing: cargo only reads metadata, so they restore the registry cache
   # and start no sccache.
+  #
+  # By 2026-12-08 each of the two jobs took 15 to 23 minutes by itself (993
+  # to 1354 s for the first, 884 to 1287 s for the second), so the gate
+  # failed pull requests whose every job had passed. Each job ran its
+  # scripts one after another on one of the runner's four CPUs. Their Make
+  # targets now run independent groups at once, the lane classifier's
+  # contracts are shared out over worker processes, the reader guard scans
+  # the sources in about half the time and memory and its contract test
+  # runs two scans at a time, and the planner keeps its line counts between
+  # plans. The gate rows that run the TLC lane over a stand-in tlc are five
+  # runs of that lane, two to three minutes of one CPU each: more than one
+  # runner's four CPUs work off in the time a job that runs on every pull
+  # request should take. So path-classifier-selftest runs the two runs under
+  # a caller's JVM options, and tlc-lane-selftest, below, the lane's parts
+  # (scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows). Every row of
+  # that script outside those two groups runs in both jobs. On their first
+  # two hosted runs as three jobs (2026-12-08) the first job took 290 and
+  # 414 s, the second 222 and 255 s, and the third 421 s on a runner from
+  # Azure and 277 s on one from AWS. The third is as long as one run of the
+  # whole lane, which no further sharing out shortens.
   ci-lanes-selftest:
     name: CI lane classifier selftest
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       # Depth 2, the checkout these self-tests had in Format + governance;
       # the release-projection self-tests fetch the older commits they read.
@@ -764,7 +854,7 @@ jobs:
   path-classifier-selftest:
     name: Path classifier selftest
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -792,6 +882,19 @@ jobs:
       # nothing ran them.
       - name: Path classifiers route gate inputs
         run: make path-classifier-selftest
+
+  # The lane parts rows of the gate tests (see the comment above
+  # ci-lanes-selftest): shell and Python over the checkout, no cargo.
+  tlc-lane-selftest:
+    name: TLC lane selftest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: TLC lane parts hold over a stand-in tlc
+        run: make tlc-lane-selftest
 
   ratchets:
     name: Generation ratchets
@@ -954,6 +1057,18 @@ jobs:
         if: ${{ needs.changes.outputs.rust_changed == 'true' || needs.changes.outputs.governance_gates == 'true' }}
         run: make runtime-authority-bypass
 
+      # The wrapper forwarding gate reads the declared traits and every
+      # production impl of them: a provided method added to a declared trait
+      # fails here until each declared wrapper forwards it or lists it with a
+      # reason in ci/trait-wrapper-forwarding.toml. Any crate can add such an
+      # impl, so it runs with the audit above, on the same condition, and
+      # reuses its xtask build. A change to the declaration file alone runs
+      # the gate's own unit row through the reader inventory.
+      # `make wrapper-forwarding-gate` is the same command locally.
+      - name: Wrapper forwarding gate
+        if: ${{ needs.changes.outputs.rust_changed == 'true' || needs.changes.outputs.governance_gates == 'true' }}
+        run: make wrapper-forwarding-gate
+
   # The typed governance gates over the live workspace: the effect-authority,
   # ownership-ledger and strict RMAT audits, the strict seam inventory and
   # the machine-authority docs alignment test (the runtime authority bypass
@@ -1053,8 +1168,8 @@ jobs:
   # in `ratchets` only proves the artifacts match the DSL). Each shard of
   # the canonical TLC lane needs only a JDK and the TLC jar
   # (setup-tlc-ci; the audit parts never run xtask), runs in parallel, and
-  # fits the PR budget: twenty-seven shards, which took 146-751 s each on the
-  # hosted runners of the 0.9.9 release pushes and up to 776 s on its pull
+  # fits the PR budget: fifty-three shards. Those of the 0.9.9 release pushes
+  # took 146-751 s each on the hosted runners and up to 776 s on its pull
   # requests, audits-f aside (1020 s, then its 20-minute timeout, before
   # two of its audits moved out). machine_verify_all_tlc_test.sh lists
   # every audit's and shard's hosted seconds; its assignment keeps each
@@ -1069,14 +1184,52 @@ jobs:
   # 833-1598 s on the pull requests of 2026-11-09 to 2026-11-20. Two
   # shards (audits-aa and audits-ab) take five whole audits from audits-r,
   # audits-h, audits-u and audits-s, which took up to 1271 s, 1089 s,
-  # 1152 s and 1049 s on those pull requests.
+  # 1152 s and 1049 s on those pull requests. The AuthMachine
+  # stored-publication adoption audit runs alone in audits-ac: its nine
+  # runs took 227 s with four workers on a loaded development host. Two
+  # shards (audits-ad and audits-ah) hold the two audits of the job-end
+  # turn, not yet measured on a hosted runner.
+  # One shard (audits-as) holds the audit of a job end carried by a run, not yet
+  # measured on a hosted runner either.
+  # One more (audits-at) runs the MobMachine member residency audit's seeded
+  # defects, which no shard ran before; it has not run on a hosted runner,
+  # and its time in the lane's sizing notes is an estimate from a local run.
+  # Another (audits-av) runs the session machine's no-action declaration audit
+  # with its seeded defects; it has not run on a hosted runner either, and
+  # its time in the sizing notes is an estimate from a local run.
+  # Another (audits-ax) runs the session machine's recovery discarded
+  # cursor audit with its seeded defects; it has not run on a hosted
+  # runner, and its time in the sizing notes is an estimate from one
+  # local run.
+  # Another (audits-ay) runs the session machine's peer send record audit
+  # with its seeded defects; it has not run on a hosted runner, and its
+  # time in the sizing notes is an estimate from one local run.
+  # Five more: audits-az runs the peer message supersede audit of the
+  # MeerkatMachine, and audits-ba, audits-bb, audits-bc and audits-bd run the
+  # four parts of its durable in-turn steer audit, which left audits-b (878 s
+  # on a pull request with the Prompt-only safety run in it): the audit now
+  # admits the late input as every content kind and makes each whole-space
+  # run once per group of kinds (a Prompt; the four other kinds), the safety
+  # runs with their join runs in audits-ba and audits-bc, the runs under a
+  # contributor bound in audits-bb and audits-bd. None of the five has run on
+  # a hosted runner; their times in the lane's sizing notes are estimates
+  # from local runs.
+  # The attention turn start audit takes eight (audits-ae, audits-af and
+  # audits-ag its three whole-space runs, one each; audits-ai its
+  # quiet-world run and the first group of its witnesses; audits-aj the
+  # second group; audits-ak, audits-al and audits-am its seeded defects),
+  # none measured on a hosted runner yet.
+  # Three more (audits-au, audits-ao and audits-ap) run the parts of the
+  # work order lifecycle audit's plain run, which no shard ran before; they
+  # have not run on a hosted runner, and their times in the lane's sizing
+  # notes are estimates from local runs.
   # The `machine-verify --all` sweep stays on nightly, the release gate and
   # the release-tag graph.
   tlc-audits:
     name: Bounded TLC audits (${{ matrix.part }})
     needs: changes
     if: ${{ needs.changes.outputs.machine_authority == 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # On a pull request a shard past about 17.5 minutes fails the execution
     # budget anyway (CI_MAX_EXEC_SECONDS, 1080 s, less about 30 s of change
     # classification), but a budget failure is reported while a cancelled
@@ -1093,17 +1246,33 @@ jobs:
     # restore's last_refresh and refresh_attempt, which nothing reads (797 s
     # of it locally). The auth CI profile samples them now: audits-s takes
     # 396 s locally (that audit 87 s), about 1100 s at that push's 2.77x.
-    # 30 leaves headroom.
-    timeout-minutes: 30
+    # 30 left headroom for those. On main push 48390316746 the limit then
+    # cancelled audits-az without a verdict: its one audit, the peer message
+    # supersede audit, passed in 8m46s one push earlier (48358054084) and
+    # generated four to eight times the states in every profile after the
+    # machine models began to keep the meaning of their phase guards
+    # (6,659,279 states where it had 806,951 in its largest configuration,
+    # 11m42s where it had 73 s), so the whole audit needs about 35 minutes.
+    # 60 holds that with room; the other 52 shards ended inside 15 minutes.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        part: [audits-a, audits-b, audits-c, audits-d, audits-e, audits-f, audits-g, audits-h, audits-i, audits-j, audits-k, audits-l, audits-m, audits-n, audits-o, audits-q, audits-r, audits-s, audits-t, audits-u, audits-v, audits-w, audits-x, audits-y, audits-z, audits-aa, audits-ab]
+        part: [audits-a, audits-b, audits-c, audits-d, audits-e, audits-f, audits-g, audits-h, audits-i, audits-j, audits-k, audits-l, audits-m, audits-n, audits-o, audits-q, audits-r, audits-s, audits-t, audits-u, audits-v, audits-w, audits-x, audits-y, audits-z, audits-aa, audits-ab, audits-ac, audits-ad, audits-ae, audits-af, audits-ag, audits-ah, audits-ai, audits-aj, audits-ak, audits-al, audits-am, audits-an, audits-ao, audits-ap, audits-aq, audits-as, audits-at, audits-au, audits-av, audits-ax, audits-ay, audits-az, audits-ba, audits-bb, audits-bc, audits-bd]
     env:
       # A 4-vCPU runner: four TLC workers, and a heap that leaves room for
       # the runner.
       TLC_WORKERS: "4"
       JAVA_TOOL_OPTIONS: -Xmx8g
+      # One TLC run of an audit may take 30 minutes here. The audits' own
+      # default is 900 s (specs/machines/meerkat_machine/tlc_run_cap.sh), and
+      # the peer message supersede audit's largest control needs 12 to 15
+      # minutes on a push runner since that audit's state space grew: it had
+      # run 668 s without ending when main push 48390316746's shard was
+      # cancelled. A run that reaches the cap still fails as TLC INCOMPLETE,
+      # never as a pass. The Bazel graph's shard targets and a local run of
+      # the lane keep the default.
+      TLC_RUN_CAP_SECS: "1800"
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -1123,7 +1292,24 @@ jobs:
     name: Clippy (${{ matrix.name }})
     needs: changes
     if: ${{ needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.shard_first_count != '0' }}
-    runs-on: ubuntu-24.04
+    # The push runner. The heavy Cargo lanes (this job, its rest wave, the
+    # unit lanes of a push, the closure tests and check, the feature checks,
+    # rustdoc, the integration suites, the governed JSONL lane and the TLC
+    # audits) carry this line: on a push or a dispatch they run on the runner
+    # the repository variable MEERKAT_CI_PUSH_RUNNER names, one JSON value (a
+    # label string or a list of labels), and on ubuntu-24.04 while it is
+    # unset. A pull request never reads it: its jobs run on ubuntu-24.04
+    # whatever the variable holds, so code from a fork never reaches a runner
+    # the variable names. Setting it is the repository owner's decision; the
+    # runner must be x64 Linux with the tools these jobs do not install
+    # themselves (a C toolchain, git, curl, tar, sudo without a password).
+    # The hosted account runs 40 jobs at a time on 4 vCPUs each, which made a
+    # whole-workspace push take three to four and a half hours; the lanes left
+    # on ubuntu-24.04 (format and governance, the self-tests, the ratchets,
+    # confinement, wasm, the SDK and web suites, the floors, Connect's checks
+    # and the gate) fit inside that limit. The attestation names the variable's
+    # value as cargo_lane_runner when one is set.
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # A push lints every target of a whole product or chain head, and
     # splitting such a row saves little: every split row lints the library
     # first. Meta's row lints meerkat-meta's library (14-16 minutes) before
@@ -1149,17 +1335,24 @@ jobs:
     # pull-request execution budget (CI_MAX_EXEC_SECONDS) either way, but a
     # budget failure is reported while a cancelled row is a failed lane.
     # One kind of row is not sized by its event: a row that names
-    # meerkat-meta and lints every target runs ONE build job (see the swap
-    # step below), so its two long checks, the library and the library
-    # test target, run one after the other on one processor. Where such a
-    # row ended, its lint took 80m 59s on a pull request (run 45369560555,
-    # second attempt) and 109m 35s on a push (run 45267846643). Its first
+    # meerkat-meta and lints every target runs ONE build job on a hosted
+    # runner (see the swap step and the lint step below), so its two long
+    # checks, the library and the library test target, run one after the
+    # other on one processor. Where such a row ended, its lint took 80m 59s
+    # on a pull request (run 45369560555, second attempt) and 109m 35s on a
+    # push (run 45267846643). Its first
     # six executions on a pull request, in four runs, were that one result
     # and five cut at 90 minutes, two of them in the row's last targets.
-    # That row gets 150 minutes on every event: an estimate from eight job
-    # logs and those two results, not a guarantee. The limit selects the
-    # row by the swap step's condition.
-    timeout-minutes: ${{ contains(matrix.packages, '-p meerkat-meta') && contains(matrix.targets, '--all-targets') && 150 || (github.event_name == 'pull_request' && 90 || 120) }}
+    # Cold, after a release version bump, the old 150 minutes cut it on
+    # main push 47526839753: its dependencies took 26 minutes and the Meta
+    # library 47, and the library test target and the test targets had not
+    # finished 78 minutes later, so about 175-230 minutes.
+    # That row gets 300 minutes on every event: an estimate from those job
+    # logs and results, not a guarantee. The limit selects the
+    # row by the swap step's condition. On a runner with 48 GiB of memory
+    # or more the row runs eight build jobs (the lint step), and keeps the
+    # same limit until such a run has been measured.
+    timeout-minutes: ${{ contains(matrix.packages, '-p meerkat-meta') && contains(matrix.targets, '--all-targets') && 300 || (github.event_name == 'pull_request' && 90 || 120) }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.shard_matrix) }}
@@ -1170,6 +1363,12 @@ jobs:
       # --no-deps, every crate but the lane's own packages) to sccache as the
       # plain rustc invocation clippy-driver would run; the lane's packages
       # still go through clippy-driver.
+      # The wrapper is needed for more than the cache: it gives the lint of
+      # meerkat-meta's library test target its dependency graph, without
+      # which the compiler aborts (see the script). So the sccache action
+      # leaves it in place when the job has to run without sccache, and
+      # points SCCACHE_PATH at a pass-through; the lanes self-test holds
+      # both Clippy jobs to this wrapper.
       RUSTC_WRAPPER: ${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper
     steps:
       - name: Checkout
@@ -1219,19 +1418,33 @@ jobs:
       # the two checks cannot overlap. The lint command is unchanged, and
       # neither added step can fail a lane or pass one.
       #
+      # One job is for a runner of that size. On main push 48078938837 the
+      # meta+2 row ran on a runner with 30 processors and 117.9 GiB, and the
+      # one job made its 258 units of meerkat-meta (the library, its test
+      # target, ten bins twice, 13 examples and 223 test targets) run one
+      # after another: the lint step took 11,232 s, 2,900 s of it the
+      # library alone, with 16.12 GiB in use at the most. So the lint step
+      # reads the runner's memory: below 48 GiB one job, as before; from
+      # 48 GiB on eight, a first value chosen with care, since the memory
+      # of the small units side by side is not measured yet (the step
+      # after the lint prints the most that was in use). With eight jobs
+      # the library and its test target are checked side by side and the
+      # small units behind the library seven at a time: an estimate of 60
+      # to 100 minutes for the row, not a measurement.
+      #
       # The condition below selects two kinds of rows. The row names here
       # are examples; the planner (scripts/ci-cargo-lanes.mjs) plans them.
       # Kind A: every push row that names meerkat-meta, because the planner
       # gives every Clippy row of a push all targets. For example meta+2 in
       # the whole-workspace plan, meta when only meerkat-meta changed, and
       # meta+1 when meerkat-meta changed together with meta-extension-state.
-      # Such a row's bound is 150 minutes (the job's limit above).
+      # Such a row's bound is 300 minutes (the job's limit above).
       # Kind B: a pull request's downstream row that names meerkat-meta,
       # because the planner gives a downstream row all targets. For example
       # downstream meta+1 (meerkat-meta and meta-store-conformance), planned
       # when a pull request changes meerkat-mob-mcp,
       # meerkat-store-conformance or mcp-test-server and no Meta crate. Such
-      # a row's bound is 150 minutes too.
+      # a row's bound is 300 minutes too.
       # Not selected: a pull request's own Meta row, which lints only the
       # library and binaries (for example meta, or meta+1 when meerkat-meta
       # and meta-store-conformance changed). It has no library test target
@@ -1284,11 +1497,14 @@ jobs:
           # their lib and bin targets (--lib --bins), since their tests run
           # on the push, which lints every target.
           TARGETS: ${{ matrix.targets }}
-          # One build job for the row that names meerkat-meta and lints every
-          # target (see the swap step above): its library and its library
-          # test target are then checked one after the other, never side by
-          # side.
+          # The row that names meerkat-meta and lints every target (see the
+          # swap step above) gets its build-job count from the runner's
+          # memory. Below 48 GiB it is one, so that the row's library and
+          # its library test target are checked one after the other, never
+          # side by side. From 48 GiB on it is eight.
           META_ROW: ${{ contains(matrix.packages, '-p meerkat-meta') && contains(matrix.targets, '--all-targets') }}
+          # The file the step reads the runner's memory from.
+          MEMINFO: /proc/meminfo
         run: |
           set -euo pipefail
           [[ -n "${PACKAGES}" ]] || { echo "::error::empty package list in a clippy lane"; exit 1; }
@@ -1297,7 +1513,13 @@ jobs:
             *) echo "::error::unexpected clippy targets '${TARGETS}'"; exit 1 ;;
           esac
           if [[ "${META_ROW}" == "true" ]]; then
-            export CARGO_BUILD_JOBS=1
+            mem_kib="$(awk '/^MemTotal:/ { print $2; exit }' "${MEMINFO}" 2>/dev/null || true)"
+            if [[ "${mem_kib}" =~ ^[0-9]+$ ]] && ((10#${mem_kib} >= 48 * 1024 * 1024)); then
+              export CARGO_BUILD_JOBS=8
+            else
+              export CARGO_BUILD_JOBS=1
+            fi
+            echo "meerkat-meta row: ${CARGO_BUILD_JOBS} build job(s), by the runner's memory (${mem_kib:-not read} KiB)"
           fi
           # shellcheck disable=SC2086
           ./scripts/repo-cargo clippy ${PACKAGES} --no-deps ${TARGETS} --all-features -- -D warnings
@@ -1333,6 +1555,31 @@ jobs:
                 if (line != "") printf "Most swap in use: %d KiB. Least free memory: %d KiB. The sample with the most swap:\n%s\n", peak, low, line
               }
             ' "${vmstat_log}"
+            # Memory in use at each sample: the runner's memory less what is
+            # free, in buffers and in the page cache, plus what is in swap.
+            # A peak above 14 GiB is a warning on the job, never a failure,
+            # on a runner with less than 48 GiB: a compile of meerkat-meta
+            # grows with the crate (for the unit rows, UNIT_SPLIT_PACKAGES
+            # in scripts/ci-cargo-lanes.mjs holds the measured figures and
+            # the part count to raise), and a row that reaches the runner's
+            # memory is lost without a log. 14 GiB is a figure for a hosted
+            # runner's 15 GiB. From 48 GiB on the row builds with eight jobs
+            # and holds more by design (19.51 GiB when the build of a part 1
+            # unit row was measured with eight), so there the line is
+            # printed without a warning.
+            awk -v total="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)" '
+              $1 ~ /^[0-9]+$/ {
+                used = total - $4 - $5 - $6 + $3
+                if (used > peak) peak = used
+              }
+              END {
+                if (total + 0 == 0 || peak + 0 == 0) exit
+                printf "Most memory in use: %.2f GiB of %.2f GiB (free, buffers and cache left out, swap added).\n", peak / 1048576, total / 1048576
+                if (peak > 14 * 1048576 && total < 48 * 1048576) {
+                  printf "::warning title=Meta row memory::%.2f GiB in use at the peak, above 14 GiB on a runner of %.2f GiB: a compile of meerkat-meta grows with the crate; for a unit row add a part (UNIT_SPLIT_PACKAGES) before a row is lost\n", peak / 1048576, total / 1048576
+                }
+              }
+            ' "${vmstat_log}"
             echo "::group::vmstat every 30 seconds"
             cat "${vmstat_log}"
             echo "::endgroup::"
@@ -1355,8 +1602,8 @@ jobs:
     # The rest wave of `clippy` (long rows first, scripts/ci-cargo-lanes.mjs):
     # a copy of that job, which scripts/ci-cargo-lanes-selftest.mjs checks.
     if: ${{ needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.shard_rest_count != '0' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: ${{ contains(matrix.packages, '-p meerkat-meta') && contains(matrix.targets, '--all-targets') && 150 || (github.event_name == 'pull_request' && 90 || 120) }}
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
+    timeout-minutes: ${{ contains(matrix.packages, '-p meerkat-meta') && contains(matrix.targets, '--all-targets') && 300 || (github.event_name == 'pull_request' && 90 || 120) }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.shard_rest_matrix) }}
@@ -1398,13 +1645,13 @@ jobs:
       # gives every Clippy row of a push all targets. For example meta+2 in
       # the whole-workspace plan, meta when only meerkat-meta changed, and
       # meta+1 when meerkat-meta changed together with meta-extension-state.
-      # Such a row's bound is 150 minutes (the job's limit above).
+      # Such a row's bound is 300 minutes (the job's limit above).
       # Kind B: a pull request's downstream row that names meerkat-meta,
       # because the planner gives a downstream row all targets. For example
       # downstream meta+1 (meerkat-meta and meta-store-conformance), planned
       # when a pull request changes meerkat-mob-mcp,
       # meerkat-store-conformance or mcp-test-server and no Meta crate. Such
-      # a row's bound is 150 minutes too.
+      # a row's bound is 300 minutes too.
       # Not selected: a pull request's own Meta row, which lints only the
       # library and binaries (for example meta, or meta+1 when meerkat-meta
       # and meta-store-conformance changed). It has no library test target
@@ -1454,11 +1701,14 @@ jobs:
         env:
           PACKAGES: ${{ matrix.packages }}
           TARGETS: ${{ matrix.targets }}
-          # One build job for the row that names meerkat-meta and lints every
-          # target (see the swap step above): its library and its library
-          # test target are then checked one after the other, never side by
-          # side.
+          # The row that names meerkat-meta and lints every target (see the
+          # swap step above) gets its build-job count from the runner's
+          # memory. Below 48 GiB it is one, so that the row's library and
+          # its library test target are checked one after the other, never
+          # side by side. From 48 GiB on it is eight.
           META_ROW: ${{ contains(matrix.packages, '-p meerkat-meta') && contains(matrix.targets, '--all-targets') }}
+          # The file the step reads the runner's memory from.
+          MEMINFO: /proc/meminfo
         run: |
           set -euo pipefail
           [[ -n "${PACKAGES}" ]] || { echo "::error::empty package list in a clippy lane"; exit 1; }
@@ -1467,7 +1717,13 @@ jobs:
             *) echo "::error::unexpected clippy targets '${TARGETS}'"; exit 1 ;;
           esac
           if [[ "${META_ROW}" == "true" ]]; then
-            export CARGO_BUILD_JOBS=1
+            mem_kib="$(awk '/^MemTotal:/ { print $2; exit }' "${MEMINFO}" 2>/dev/null || true)"
+            if [[ "${mem_kib}" =~ ^[0-9]+$ ]] && ((10#${mem_kib} >= 48 * 1024 * 1024)); then
+              export CARGO_BUILD_JOBS=8
+            else
+              export CARGO_BUILD_JOBS=1
+            fi
+            echo "meerkat-meta row: ${CARGO_BUILD_JOBS} build job(s), by the runner's memory (${mem_kib:-not read} KiB)"
           fi
           # shellcheck disable=SC2086
           ./scripts/repo-cargo clippy ${PACKAGES} --no-deps ${TARGETS} --all-features -- -D warnings
@@ -1503,6 +1759,31 @@ jobs:
                 if (line != "") printf "Most swap in use: %d KiB. Least free memory: %d KiB. The sample with the most swap:\n%s\n", peak, low, line
               }
             ' "${vmstat_log}"
+            # Memory in use at each sample: the runner's memory less what is
+            # free, in buffers and in the page cache, plus what is in swap.
+            # A peak above 14 GiB is a warning on the job, never a failure,
+            # on a runner with less than 48 GiB: a compile of meerkat-meta
+            # grows with the crate (for the unit rows, UNIT_SPLIT_PACKAGES
+            # in scripts/ci-cargo-lanes.mjs holds the measured figures and
+            # the part count to raise), and a row that reaches the runner's
+            # memory is lost without a log. 14 GiB is a figure for a hosted
+            # runner's 15 GiB. From 48 GiB on the row builds with eight jobs
+            # and holds more by design (19.51 GiB when the build of a part 1
+            # unit row was measured with eight), so there the line is
+            # printed without a warning.
+            awk -v total="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)" '
+              $1 ~ /^[0-9]+$/ {
+                used = total - $4 - $5 - $6 + $3
+                if (used > peak) peak = used
+              }
+              END {
+                if (total + 0 == 0 || peak + 0 == 0) exit
+                printf "Most memory in use: %.2f GiB of %.2f GiB (free, buffers and cache left out, swap added).\n", peak / 1048576, total / 1048576
+                if (peak > 14 * 1048576 && total < 48 * 1048576) {
+                  printf "::warning title=Meta row memory::%.2f GiB in use at the peak, above 14 GiB on a runner of %.2f GiB: a compile of meerkat-meta grows with the crate; for a unit row add a part (UNIT_SPLIT_PACKAGES) before a row is lost\n", peak / 1048576, total / 1048576
+                }
+              }
+            ' "${vmstat_log}"
             echo "::group::vmstat every 30 seconds"
             cat "${vmstat_log}"
             echo "::endgroup::"
@@ -1526,13 +1807,16 @@ jobs:
     # The runner of a row that builds meerkat-meta can be named by a
     # repository variable (see main-unit); unset, every row runs on
     # ubuntu-24.04.
-    runs-on: ${{ contains(matrix.packages, '-p meerkat-meta') && fromJSON(vars.MEERKAT_CI_META_UNIT_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.MEERKAT_CI_PUSH_RUNNER != '' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || (contains(matrix.packages, '-p meerkat-meta') && fromJSON(vars.MEERKAT_CI_META_UNIT_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04') }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.unit_shard_matrix) }}
     env:
-      RUSTC_WRAPPER: sccache
+      # sccache, with rustc's dependency graph for meerkat-meta's library test
+      # target: without it a build or a check of that target passes the
+      # compiler's 32-bit task limit (scripts/ci-clippy-sccache-wrapper).
+      RUSTC_WRAPPER: ${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -1622,8 +1906,11 @@ jobs:
         env:
           PACKAGES: ${{ matrix.packages }}
           TARGETS: ${{ matrix.targets }}
-          # One build job for a row that builds meerkat-meta (see main-unit).
+          # The build jobs of a row that builds meerkat-meta follow the
+          # runner's memory (see main-unit).
           META_ROW: ${{ contains(matrix.packages, '-p meerkat-meta') }}
+          # The file the step reads the runner's memory from.
+          MEMINFO: /proc/meminfo
           # Set only on feature-suite rows whose tests need a deeper test-thread
           # stack than the 8 MiB .cargo/config.toml default (see FEATURE_UNIT_SUITES).
           MIN_STACK: ${{ matrix.rust_min_stack }}
@@ -1644,7 +1931,13 @@ jobs:
             *) echo "::error::unexpected unit targets '${TARGETS}'"; exit 1 ;;
           esac
           if [[ "${META_ROW}" == "true" ]]; then
-            export CARGO_BUILD_JOBS=1
+            mem_kib="$(awk '/^MemTotal:/ { print $2; exit }' "${MEMINFO}" 2>/dev/null || true)"
+            if [[ "${mem_kib}" =~ ^[0-9]+$ ]] && ((10#${mem_kib} >= 48 * 1024 * 1024)); then
+              export CARGO_BUILD_JOBS=8
+            else
+              export CARGO_BUILD_JOBS=1
+            fi
+            echo "meerkat-meta row: ${CARGO_BUILD_JOBS} build job(s), by the runner's memory (${mem_kib:-not read} KiB)"
           fi
           # An empty RUST_MIN_STACK would drop tests to Rust's 2 MiB default, so it
           # is exported only when the row sets one.
@@ -1734,6 +2027,31 @@ jobs:
                 if (line != "") printf "Most swap in use: %d KiB. Least free memory: %d KiB. The sample with the most swap:\n%s\n", peak, low, line
               }
             ' "${vmstat_log}"
+            # Memory in use at each sample: the runner's memory less what is
+            # free, in buffers and in the page cache, plus what is in swap.
+            # A peak above 14 GiB is a warning on the job, never a failure,
+            # on a runner with less than 48 GiB: a compile of meerkat-meta
+            # grows with the crate (for the unit rows, UNIT_SPLIT_PACKAGES
+            # in scripts/ci-cargo-lanes.mjs holds the measured figures and
+            # the part count to raise), and a row that reaches the runner's
+            # memory is lost without a log. 14 GiB is a figure for a hosted
+            # runner's 15 GiB. From 48 GiB on the row builds with eight jobs
+            # and holds more by design (19.51 GiB when the build of a part 1
+            # unit row was measured with eight), so there the line is
+            # printed without a warning.
+            awk -v total="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)" '
+              $1 ~ /^[0-9]+$/ {
+                used = total - $4 - $5 - $6 + $3
+                if (used > peak) peak = used
+              }
+              END {
+                if (total + 0 == 0 || peak + 0 == 0) exit
+                printf "Most memory in use: %.2f GiB of %.2f GiB (free, buffers and cache left out, swap added).\n", peak / 1048576, total / 1048576
+                if (peak > 14 * 1048576 && total < 48 * 1048576) {
+                  printf "::warning title=Meta row memory::%.2f GiB in use at the peak, above 14 GiB on a runner of %.2f GiB: a compile of meerkat-meta grows with the crate; for a unit row add a part (UNIT_SPLIT_PACKAGES) before a row is lost\n", peak / 1048576, total / 1048576
+                }
+              }
+            ' "${vmstat_log}"
             echo "::group::vmstat every 30 seconds"
             cat "${vmstat_log}"
             echo "::endgroup::"
@@ -1765,7 +2083,7 @@ jobs:
     # definition (GUARD_LANE_INPUTS, GUARD_LANE_DEFINITIONS in
     # scripts/ci-cargo-lanes.mjs).
     if: ${{ needs.changes.outputs.governed_jsonl == 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     timeout-minutes: 40
     env:
       RUSTC_WRAPPER: sccache
@@ -2032,7 +2350,7 @@ jobs:
     # selected by changed paths in a plan with no Rust change (xtask's
     # workflow pins, a docs edit).
     if: ${{ needs.changes.result == 'success' && needs.changes.outputs.integration_count != '0' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # A suite whose package compiles meerkat-mob runs on the push only, and
     # the first build of a tree that changes meerkat-core compiles that chain
     # cold. On dispatch 39211283488, whose cache is read-only so every lane
@@ -2042,15 +2360,20 @@ jobs:
     # then 37m44s and 40m28s on main pushes 42497143053 and 42463179911.
     # On the 0.9.14 release branch push the connect-console-composition row
     # built cold for 69m03s and was cancelled at the 70 minutes a push had
-    # then; it passed only in a rerun.
-    # A push or dispatch gets 110 minutes; a pull request runs only the suites
+    # then; it passed only in a rerun. On main push 48319089466 its build
+    # took 109m29s, its tests passed, and the 110 minutes a push had then
+    # ended the job in the same second.
+    # A push or dispatch gets 150 minutes; a pull request runs only the suites
     # outside the chain and keeps 30.
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 30 || 110 }}
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 30 || 150 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.integration_matrix) }}
     env:
-      RUSTC_WRAPPER: sccache
+      # sccache, with rustc's dependency graph for meerkat-meta's library test
+      # target: without it a build or a check of that target passes the
+      # compiler's 32-bit task limit (scripts/ci-clippy-sccache-wrapper).
+      RUSTC_WRAPPER: ${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -2086,15 +2409,87 @@ jobs:
         env:
           HOME: ${{ runner.temp }}/install-action-home-${{ github.job }}
 
+      # The runner's size and 12 GiB of swap for a row whose packages name
+      # meerkat-meta (see main-unit, whose steps the unit job and this job
+      # copy; the copies keep that job's words, so a reader row's warnings
+      # speak of a unit row). A push that changes only a file Meta's library
+      # tests read plans no main-unit row for it, and this job's reader rows
+      # of that library then build it ("reader meta:lib part 1 of 3": the
+      # planner gives such a row the part of the library test binary that
+      # holds its tests, and names a row that keeps the whole binary in
+      # reader_whole_library). Main push 46356936382, whose row built the
+      # whole binary, lost its runner 82 minutes into the test step,
+      # without a log. Not selected: a row that builds Meta's library only as
+      # a dependency of another package. Not carried: the unit jobs' choice
+      # of a runner for such a row (MEERKAT_CI_META_UNIT_RUNNER); this job
+      # keeps its runner.
+      - name: Show the runner's size and add swap (meerkat-meta rows)
+        if: ${{ contains(matrix.packages, '-p meerkat-meta') }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          show_resources() {
+            nproc
+            free -m
+            if [[ -d /mnt ]]; then
+              df -h / /mnt
+            else
+              df -h /
+            fi
+            swapon --show || true
+          }
+          show_resources
+          vmstat -t 30 >"${RUNNER_TEMP}/meta-unit-vmstat.log" 2>&1 </dev/null &
+          swapfile=/meta-unit-swapfile
+          need_gib=40
+          if mountpoint -q /mnt; then
+            mnt_avail_kib="$(df --output=avail -k /mnt | tail -n 1 | tr -d ' ')"
+            if ((mnt_avail_kib >= 20 * 1024 * 1024)); then
+              swapfile=/mnt/meta-unit-swapfile
+              need_gib=20
+            fi
+          fi
+          avail_kib="$(df --output=avail -k "$(dirname "${swapfile}")" | tail -n 1 | tr -d ' ')"
+          if ((avail_kib < need_gib * 1024 * 1024)); then
+            echo "::warning title=Meta unit row swap::under ${need_gib} GiB free for ${swapfile}: no swap added"
+            exit 0
+          fi
+          echo "Adding 12 GiB of swap at ${swapfile}"
+          sudo fallocate -l 12GiB "${swapfile}"
+          sudo chmod 600 "${swapfile}"
+          sudo mkswap "${swapfile}"
+          sudo swapon "${swapfile}"
+          show_resources
+
       - name: Integration tests (tests/*.rs binaries of the suite package, its named targets, or a reader row's targets)
         shell: bash
         env:
           PACKAGES: ${{ matrix.packages }}
           # A suite may name its test targets; otherwise every tests/*.rs one.
           TESTS: ${{ matrix.tests }}
+          TRANSITION_EXCLUSIVITY_MODE: ${{ matrix.transition_exclusivity_mode }}
+          # The build jobs of a row whose packages name meerkat-meta follow
+          # the runner's memory (see main-unit).
+          META_ROW: ${{ contains(matrix.packages, '-p meerkat-meta') }}
+          # The file the step reads the runner's memory from.
+          MEMINFO: /proc/meminfo
         run: |
           set -euo pipefail
           [[ -n "${PACKAGES}" ]] || { echo "::error::empty package list in an integration lane"; exit 1; }
+          if [[ -n "${TRANSITION_EXCLUSIVITY_MODE}" ]]; then
+            scripts/check-transition-exclusivity-mode "${TRANSITION_EXCLUSIVITY_MODE}"
+            exit
+          fi
+          if [[ "${META_ROW}" == "true" ]]; then
+            mem_kib="$(awk '/^MemTotal:/ { print $2; exit }' "${MEMINFO}" 2>/dev/null || true)"
+            if [[ "${mem_kib}" =~ ^[0-9]+$ ]] && ((10#${mem_kib} >= 48 * 1024 * 1024)); then
+              export CARGO_BUILD_JOBS=8
+            else
+              export CARGO_BUILD_JOBS=1
+            fi
+            echo "meerkat-meta row: ${CARGO_BUILD_JOBS} build job(s), by the runner's memory (${mem_kib:-not read} KiB)"
+          fi
           if [[ -n "${TESTS}" ]]; then
             read -r -a test_flags <<<"${TESTS}"
           else
@@ -2132,6 +2527,67 @@ jobs:
           ./scripts/repo-cargo nextest run ${PACKAGES} "${test_flags[@]}" --profile ci-pr \
             --no-tests=fail --no-fail-fast --status-level slow --final-status-level slow
 
+      # Memory, swap and disk after a meerkat-meta row's tests (see main-unit).
+      - name: Show memory after the tests (meerkat-meta rows)
+        if: ${{ always() && contains(matrix.packages, '-p meerkat-meta') }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          nproc
+          free -m
+          if [[ -d /mnt ]]; then
+            df -h / /mnt
+          else
+            df -h /
+          fi
+          swapon --show || true
+          echo "Since boot, in pages of $(getconf PAGESIZE) bytes:"
+          grep -E '^(pswpin|pswpout|oom_kill) ' /proc/vmstat || true
+          if [[ -r /proc/pressure/memory ]]; then
+            cat /proc/pressure/memory
+          fi
+          vmstat_log="${RUNNER_TEMP}/meta-unit-vmstat.log"
+          if [[ -f "${vmstat_log}" ]]; then
+            awk '
+              $1 ~ /^[0-9]+$/ {
+                if (line == "" || $3 + 0 > peak) { peak = $3 + 0; line = $0 }
+                if (low == "" || $4 + 0 < low) low = $4 + 0
+              }
+              END {
+                if (line != "") printf "Most swap in use: %d KiB. Least free memory: %d KiB. The sample with the most swap:\n%s\n", peak, low, line
+              }
+            ' "${vmstat_log}"
+            # Memory in use at each sample: the runner's memory less what is
+            # free, in buffers and in the page cache, plus what is in swap.
+            # A peak above 14 GiB is a warning on the job, never a failure,
+            # on a runner with less than 48 GiB: a compile of meerkat-meta
+            # grows with the crate (for the unit rows, UNIT_SPLIT_PACKAGES
+            # in scripts/ci-cargo-lanes.mjs holds the measured figures and
+            # the part count to raise), and a row that reaches the runner's
+            # memory is lost without a log. 14 GiB is a figure for a hosted
+            # runner's 15 GiB. From 48 GiB on the row builds with eight jobs
+            # and holds more by design (19.51 GiB when the build of a part 1
+            # unit row was measured with eight), so there the line is
+            # printed without a warning.
+            awk -v total="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)" '
+              $1 ~ /^[0-9]+$/ {
+                used = total - $4 - $5 - $6 + $3
+                if (used > peak) peak = used
+              }
+              END {
+                if (total + 0 == 0 || peak + 0 == 0) exit
+                printf "Most memory in use: %.2f GiB of %.2f GiB (free, buffers and cache left out, swap added).\n", peak / 1048576, total / 1048576
+                if (peak > 14 * 1048576 && total < 48 * 1048576) {
+                  printf "::warning title=Meta row memory::%.2f GiB in use at the peak, above 14 GiB on a runner of %.2f GiB: a compile of meerkat-meta grows with the crate; for a unit row add a part (UNIT_SPLIT_PACKAGES) before a row is lost\n", peak / 1048576, total / 1048576
+                }
+              }
+            ' "${vmstat_log}"
+            echo "::group::vmstat every 30 seconds"
+            cat "${vmstat_log}"
+            echo "::endgroup::"
+          fi
+
       - name: Upload sccache server log
         if: ${{ always() }}
         # Diagnostics can never fail a lane.
@@ -2166,15 +2622,17 @@ jobs:
     # 38859112297 the 17 rows took 315-1779 s). Selected by the row count
     # alone.
     if: ${{ needs.changes.result == 'success' && needs.changes.outputs.closure_test_first_count != '0' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # A cold row (no reusable units, as after a release version bump) builds
     # for about 22 min before its tests run; Connect's rows build longer:
     # tests connect 1/2 took 54m17s on main push 42497143053, and both
     # Connect rows were cancelled at the old 60 minutes on release-branch
-    # push 42321043843. The nested-Cargo canaries'
+    # push 42321043843. On main pushes 48281723968 and 48319089466 the two
+    # Connect rows took 107 to 115 minutes of the 120 a row had then, so a
+    # row gets 180. The nested-Cargo canaries'
     # binary has rows of its own, one count partition per canary, so the
     # canaries run side by side on separate runners instead of one at a time.
-    timeout-minutes: 120
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.closure_test_matrix) }}
@@ -2297,8 +2755,8 @@ jobs:
     # The rest wave of `closure-tests` (long rows first, scripts/ci-cargo-lanes.mjs):
     # a copy of that job, which scripts/ci-cargo-lanes-selftest.mjs checks.
     if: ${{ needs.changes.result == 'success' && needs.changes.outputs.closure_test_rest_count != '0' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.closure_test_rest_matrix) }}
@@ -2400,17 +2858,19 @@ jobs:
     # exactly as on a pull request. A manual dispatch runs them too, so a
     # branch can measure the main lanes before it merges.
     if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.main_unit_first_count != '0' }}
-    # A row that builds meerkat-meta runs on the label the repository
-    # variable MEERKAT_CI_META_UNIT_RUNNER names: one JSON string, read the
-    # way release.yml reads MEERKAT_CI_RUNNER. Every other row, and every
-    # row while the variable is unset, runs on ubuntu-24.04: unset, this
-    # line changes nothing. Setting it is the repository owner's decision.
-    # The label must be a GitHub-hosted x64 Linux one, such as a larger
-    # runner of the account: these jobs' sccache key prefix is linux-x64 and
-    # the attestation records the backend github-hosted-cargo. Nothing
-    # checks the value. The unit and main-unit-rest jobs carry the same
-    # line, which the lanes self-test compares.
-    runs-on: ${{ contains(matrix.packages, '-p meerkat-meta') && fromJSON(vars.MEERKAT_CI_META_UNIT_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
+    # On a push or a dispatch every row runs on the push runner while
+    # MEERKAT_CI_PUSH_RUNNER names one (see the clippy job). Otherwise a row
+    # that builds meerkat-meta runs on the label the repository variable
+    # MEERKAT_CI_META_UNIT_RUNNER names: one JSON string, read the way
+    # release.yml reads MEERKAT_CI_RUNNER. Every other row, and every row
+    # while both variables are unset, runs on ubuntu-24.04: unset, this line
+    # changes nothing. Setting either is the repository owner's decision.
+    # MEERKAT_CI_META_UNIT_RUNNER is read on a pull request too, so its label
+    # must be a GitHub-hosted x64 Linux one, such as a larger runner of the
+    # account: these jobs' sccache key prefix is linux-x64. Nothing checks
+    # the values. The unit and main-unit-rest jobs carry the same line, which
+    # the lanes self-test compares.
+    runs-on: ${{ github.event_name != 'pull_request' && vars.MEERKAT_CI_PUSH_RUNNER != '' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || (contains(matrix.packages, '-p meerkat-meta') && fromJSON(vars.MEERKAT_CI_META_UNIT_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04') }}
     # Connect's rows compile the longest: cold, as after a release version
     # bump, the connect[console] and toolkit-mobkit[native-host] rows were
     # cancelled at the old 60 minutes on main push 42497143053 and
@@ -2418,14 +2878,23 @@ jobs:
     # meerkat-connect after 50 minutes (native-host), and meerkat-connect's
     # test build alone took 42-44 minutes with every dependency cached (the
     # second attempt of 42321043843: 47m40s and 52m49s for the rows' steps),
-    # so about 100-105 minutes cold. The hung-test kill of the ci-pr nextest
-    # profile bounds the test run; this cap bounds the build.
-    timeout-minutes: 150
+    # so about 100-105 minutes cold, which gave the rows 150 minutes. After
+    # the next version bump, on main push 47526839753, the connect[console]
+    # row was cancelled at those 150: it reached meerkat-meta after 26
+    # minutes, toolkit-mobkit after 68 and meerkat-connect after 95, and
+    # meerkat-connect's test build was still compiling 55 minutes later, with
+    # the tests still to run. The rows get 300 minutes, twice the old cap.
+    # The hung-test kill of the ci-pr nextest profile bounds the test run;
+    # this cap bounds the build.
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.main_unit_shard_matrix) }}
     env:
-      RUSTC_WRAPPER: sccache
+      # sccache, with rustc's dependency graph for meerkat-meta's library test
+      # target: without it a build or a check of that target passes the
+      # compiler's 32-bit task limit (scripts/ci-clippy-sccache-wrapper).
+      RUSTC_WRAPPER: ${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -2460,8 +2929,11 @@ jobs:
         env:
           HOME: ${{ runner.temp }}/install-action-home-${{ github.job }}
 
-      # The rows that build meerkat-meta (meta, meta[openai-live],
-      # meta[extension-state]). Its library and its library test binary
+      # The rows that build meerkat-meta (the part rows of meta,
+      # meta[openai-live] and meta[extension-state]: each compiles one part
+      # of the library test binary, UNIT_SPLIT_PACKAGES in
+      # scripts/ci-cargo-lanes.mjs; the figures below are of the whole
+      # binary, before the split). Its library and its library test binary
       # compile side by side: two rustc processes that held 17.2 to 17.8 GiB
       # together at their peak, then the test binary alone about 14.2 GiB,
       # measured on another machine. A hosted runner lost the
@@ -2523,25 +2995,44 @@ jobs:
           PACKAGES: ${{ matrix.packages }}
           TARGETS: ${{ matrix.targets }}
           # True for a row that builds meerkat-meta: the rows of the swap step
-          # above (meta, meta[openai-live], meta[extension-state]). Such a row
-          # compiles with ONE build job, so that meerkat-meta's library and
-          # its library test binary compile one after the other and not side
-          # by side (17.2 to 17.8 GiB together when measured, the test binary
-          # alone about 14.2 GiB). Two build jobs would still start the two
-          # at once. What is known: in every run of these rows that ended
-          # and was read, the step after the tests showed the runner's
-          # memory used up and 3.3 to 4.6 GiB in swap at the peak, with no
-          # OOM kill counted, and hosted runners were lost in this step. Why
-          # they were lost is not established: a lost runner leaves no log.
-          # One job lowers what the compile holds at once. It is no promise
+          # above (the part rows of meta, meta[openai-live] and
+          # meta[extension-state]). Such a row's build-job count follows the
+          # runner's memory, which the step reads from the file MEMINFO
+          # names.
+          # Below 48 GiB the row compiles with ONE build job, so that
+          # meerkat-meta's library and its library test binary compile one
+          # after the other and not side by side (17.2 to 17.8 GiB together
+          # when measured, the test binary alone about 14.2 GiB). Two build
+          # jobs would still start the two at once. What is known of a
+          # hosted runner: in every run of these rows that ended there and
+          # was read, the step after the tests showed the runner's memory
+          # used up and 3.3 to 4.6 GiB in swap at the peak, with no OOM kill
+          # counted, and hosted runners were lost in this step. Why they
+          # were lost is not established: a lost runner leaves no log. One
+          # job lowers what the compile holds at once. It is no promise
           # that the row fits the runner's memory, and it also runs each
           # crate's code generation on one thread: the compile took 29 to 63
-          # minutes at Cargo's default of four jobs and has not been timed
-          # at one. The job's limit, the test threads, the features and the
+          # minutes at Cargo's default of four jobs.
+          # From 48 GiB on the count is eight, the Clippy job's first value
+          # (see its swap step). One job was timed on such runners: on main
+          # push 48123574901 the three "part 1 of 3" rows ran with 30 and 32
+          # processors and 117.9 and 125.8 GiB, and their builds took
+          # 118m10s, 123m26s and 135m22s. Of those, meerkat-meta's own units
+          # took 5,662, 6,030 and 6,725 s, one after the other: the library,
+          # the library test part, and the binaries, which only a first
+          # part keeps. The most memory in use was 12.31 to 15.72 GiB. With
+          # eight jobs the library and the library test part compile side
+          # by side and the binaries behind the library several at a time:
+          # not measured yet (the step after the tests prints the most that
+          # was in use). A row of another part builds one unit of
+          # meerkat-meta, so the count changes little for it.
+          # The job's limit, the test threads, the features and the
           # test selection are unchanged. CARGO_BUILD_JOBS is Cargo's own
           # setting (build.jobs); nextest's --build-jobs would override it,
           # and the commands below do not pass it.
           META_ROW: ${{ contains(matrix.packages, '-p meerkat-meta') }}
+          # The file the step reads the runner's memory from.
+          MEMINFO: /proc/meminfo
           # Set only on feature-suite rows whose tests need a deeper test-thread
           # stack than the 8 MiB .cargo/config.toml default (see FEATURE_UNIT_SUITES).
           MIN_STACK: ${{ matrix.rust_min_stack }}
@@ -2562,7 +3053,13 @@ jobs:
             *) echo "::error::unexpected unit targets '${TARGETS}'"; exit 1 ;;
           esac
           if [[ "${META_ROW}" == "true" ]]; then
-            export CARGO_BUILD_JOBS=1
+            mem_kib="$(awk '/^MemTotal:/ { print $2; exit }' "${MEMINFO}" 2>/dev/null || true)"
+            if [[ "${mem_kib}" =~ ^[0-9]+$ ]] && ((10#${mem_kib} >= 48 * 1024 * 1024)); then
+              export CARGO_BUILD_JOBS=8
+            else
+              export CARGO_BUILD_JOBS=1
+            fi
+            echo "meerkat-meta row: ${CARGO_BUILD_JOBS} build job(s), by the runner's memory (${mem_kib:-not read} KiB)"
           fi
           # An empty RUST_MIN_STACK would drop tests to Rust's 2 MiB default, so it
           # is exported only when the row sets one.
@@ -2657,6 +3154,31 @@ jobs:
                 if (line != "") printf "Most swap in use: %d KiB. Least free memory: %d KiB. The sample with the most swap:\n%s\n", peak, low, line
               }
             ' "${vmstat_log}"
+            # Memory in use at each sample: the runner's memory less what is
+            # free, in buffers and in the page cache, plus what is in swap.
+            # A peak above 14 GiB is a warning on the job, never a failure,
+            # on a runner with less than 48 GiB: a compile of meerkat-meta
+            # grows with the crate (for the unit rows, UNIT_SPLIT_PACKAGES
+            # in scripts/ci-cargo-lanes.mjs holds the measured figures and
+            # the part count to raise), and a row that reaches the runner's
+            # memory is lost without a log. 14 GiB is a figure for a hosted
+            # runner's 15 GiB. From 48 GiB on the row builds with eight jobs
+            # and holds more by design (19.51 GiB when the build of a part 1
+            # unit row was measured with eight), so there the line is
+            # printed without a warning.
+            awk -v total="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)" '
+              $1 ~ /^[0-9]+$/ {
+                used = total - $4 - $5 - $6 + $3
+                if (used > peak) peak = used
+              }
+              END {
+                if (total + 0 == 0 || peak + 0 == 0) exit
+                printf "Most memory in use: %.2f GiB of %.2f GiB (free, buffers and cache left out, swap added).\n", peak / 1048576, total / 1048576
+                if (peak > 14 * 1048576 && total < 48 * 1048576) {
+                  printf "::warning title=Meta row memory::%.2f GiB in use at the peak, above 14 GiB on a runner of %.2f GiB: a compile of meerkat-meta grows with the crate; for a unit row add a part (UNIT_SPLIT_PACKAGES) before a row is lost\n", peak / 1048576, total / 1048576
+                }
+              }
+            ' "${vmstat_log}"
             echo "::group::vmstat every 30 seconds"
             cat "${vmstat_log}"
             echo "::endgroup::"
@@ -2680,13 +3202,16 @@ jobs:
     # a copy of that job, which scripts/ci-cargo-lanes-selftest.mjs checks.
     if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.main_unit_rest_count != '0' }}
     # The runner variable of the rows that build meerkat-meta (see main-unit).
-    runs-on: ${{ contains(matrix.packages, '-p meerkat-meta') && fromJSON(vars.MEERKAT_CI_META_UNIT_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
-    timeout-minutes: 150
+    runs-on: ${{ github.event_name != 'pull_request' && vars.MEERKAT_CI_PUSH_RUNNER != '' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || (contains(matrix.packages, '-p meerkat-meta') && fromJSON(vars.MEERKAT_CI_META_UNIT_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04') }}
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.main_unit_rest_shard_matrix) }}
     env:
-      RUSTC_WRAPPER: sccache
+      # sccache, with rustc's dependency graph for meerkat-meta's library test
+      # target: without it a build or a check of that target passes the
+      # compiler's 32-bit task limit (scripts/ci-clippy-sccache-wrapper).
+      RUSTC_WRAPPER: ${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -2767,8 +3292,11 @@ jobs:
         env:
           PACKAGES: ${{ matrix.packages }}
           TARGETS: ${{ matrix.targets }}
-          # One build job for a row that builds meerkat-meta (see main-unit).
+          # The build jobs of a row that builds meerkat-meta follow the
+          # runner's memory (see main-unit).
           META_ROW: ${{ contains(matrix.packages, '-p meerkat-meta') }}
+          # The file the step reads the runner's memory from.
+          MEMINFO: /proc/meminfo
           MIN_STACK: ${{ matrix.rust_min_stack }}
           # A partitioned lane's rows only (see main-unit).
           PARTITION: ${{ matrix.partition }}
@@ -2786,7 +3314,13 @@ jobs:
             *) echo "::error::unexpected unit targets '${TARGETS}'"; exit 1 ;;
           esac
           if [[ "${META_ROW}" == "true" ]]; then
-            export CARGO_BUILD_JOBS=1
+            mem_kib="$(awk '/^MemTotal:/ { print $2; exit }' "${MEMINFO}" 2>/dev/null || true)"
+            if [[ "${mem_kib}" =~ ^[0-9]+$ ]] && ((10#${mem_kib} >= 48 * 1024 * 1024)); then
+              export CARGO_BUILD_JOBS=8
+            else
+              export CARGO_BUILD_JOBS=1
+            fi
+            echo "meerkat-meta row: ${CARGO_BUILD_JOBS} build job(s), by the runner's memory (${mem_kib:-not read} KiB)"
           fi
           if [[ -n "${MIN_STACK}" ]]; then export RUST_MIN_STACK="${MIN_STACK}"; fi
           partition_args=()
@@ -2872,6 +3406,31 @@ jobs:
                 if (line != "") printf "Most swap in use: %d KiB. Least free memory: %d KiB. The sample with the most swap:\n%s\n", peak, low, line
               }
             ' "${vmstat_log}"
+            # Memory in use at each sample: the runner's memory less what is
+            # free, in buffers and in the page cache, plus what is in swap.
+            # A peak above 14 GiB is a warning on the job, never a failure,
+            # on a runner with less than 48 GiB: a compile of meerkat-meta
+            # grows with the crate (for the unit rows, UNIT_SPLIT_PACKAGES
+            # in scripts/ci-cargo-lanes.mjs holds the measured figures and
+            # the part count to raise), and a row that reaches the runner's
+            # memory is lost without a log. 14 GiB is a figure for a hosted
+            # runner's 15 GiB. From 48 GiB on the row builds with eight jobs
+            # and holds more by design (19.51 GiB when the build of a part 1
+            # unit row was measured with eight), so there the line is
+            # printed without a warning.
+            awk -v total="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)" '
+              $1 ~ /^[0-9]+$/ {
+                used = total - $4 - $5 - $6 + $3
+                if (used > peak) peak = used
+              }
+              END {
+                if (total + 0 == 0 || peak + 0 == 0) exit
+                printf "Most memory in use: %.2f GiB of %.2f GiB (free, buffers and cache left out, swap added).\n", peak / 1048576, total / 1048576
+                if (peak > 14 * 1048576 && total < 48 * 1048576) {
+                  printf "::warning title=Meta row memory::%.2f GiB in use at the peak, above 14 GiB on a runner of %.2f GiB: a compile of meerkat-meta grows with the crate; for a unit row add a part (UNIT_SPLIT_PACKAGES) before a row is lost\n", peak / 1048576, total / 1048576
+                }
+              }
+            ' "${vmstat_log}"
             echo "::group::vmstat every 30 seconds"
             cat "${vmstat_log}"
             echo "::endgroup::"
@@ -2894,7 +3453,7 @@ jobs:
     # lib-test binary once here into a nextest archive; main-unit-archive-run
     # fans its execution out over partitions. Same trigger as main-unit.
     if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.main_archive_build_count != '0' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # The mob[openai-live] row reached the old 60 minutes twice on the
     # 0.9.16 release tree, in the build step; before that it took 29m11s.
     timeout-minutes: 120
@@ -2902,7 +3461,10 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.main_archive_build_matrix) }}
     env:
-      RUSTC_WRAPPER: sccache
+      # sccache, with rustc's dependency graph for meerkat-meta's library test
+      # target: without it a build or a check of that target passes the
+      # compiler's 32-bit task limit (scripts/ci-clippy-sccache-wrapper).
+      RUSTC_WRAPPER: ${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -3064,7 +3626,7 @@ jobs:
     name: Main unit tests (${{ matrix.name }})
     needs: [changes, main-unit-archive-build]
     if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.main_archive_run_count != '0' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -3126,13 +3688,16 @@ jobs:
     # checks that part again with the product's default features (the row's
     # `features`), which --all-features never compiles.
     if: ${{ needs.changes.outputs.closure_check == 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     timeout-minutes: ${{ matrix.targets == 'all' && 120 || 90 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.closure_check_matrix) }}
     env:
-      RUSTC_WRAPPER: sccache
+      # sccache, with rustc's dependency graph for meerkat-meta's library test
+      # target: without it a build or a check of that target passes the
+      # compiler's 32-bit task limit (scripts/ci-clippy-sccache-wrapper).
+      RUSTC_WRAPPER: ${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -3174,21 +3739,36 @@ jobs:
           ROW_TARGETS: ${{ matrix.targets }}
           ROW_FEATURES: ${{ matrix.features }}
           # True for at most one row: Meta's part when it checks every target
-          # with every feature ("meta, N crates" after a Core change). It gets
-          # ONE build job, so that meerkat-meta's library and its library test
-          # target are checked one after the other and not side by side, as
-          # the Clippy job does for its meerkat-meta row. Measured on another
-          # machine, for this row's own command: it succeeds, its largest
-          # single process held 12.80 GiB, and two long meerkat-meta checks
-          # ran side by side. Not measured: what the two hold together, and
-          # this row's memory on a hosted runner. A hosted run of this row
-          # ended with exit code 143 while it checked meerkat-meta, with no
-          # memory reading in its log; why is not known. One job lowers what
-          # the check holds at once and is no promise that the row fits the
+          # with every feature ("meta, N crates" after a Core change). Its
+          # build-job count follows the runner's memory, which the step reads
+          # from the file MEMINFO names, as the Clippy job's does for its
+          # meerkat-meta row.
+          # Below 48 GiB the row gets ONE build job, so that meerkat-meta's
+          # library and its library test target are checked one after the
+          # other and not side by side. Measured on another machine, for
+          # this row's own command: it succeeds, its largest single process
+          # held 12.80 GiB, and two long meerkat-meta checks ran side by
+          # side. Not measured: what the two hold together, and this row's
+          # memory on a hosted runner. A hosted run of this row ended with
+          # exit code 143 while it checked meerkat-meta, with no memory
+          # reading in its log; why is not known. One job lowers what the
+          # check holds at once and is no promise that the row fits the
           # runner's memory. The two checks then run in turn, so the step
-          # takes longer. Meta's default-features row and the other products'
-          # rows are not selected and run as before.
+          # takes longer.
+          # From 48 GiB on the row gets eight. On main push 48123574901, in
+          # the pool of runners whose Meta unit rows printed 117.9 and 125.8
+          # GiB (this job prints no size), the row's check took 103m39s with
+          # one job: 1,579 s before the units that need meerkat-meta's
+          # library could start, and 3,396 s for what follows, the library
+          # test target and the row's other units one after the other.
+          # Meta's default-features row, which is not selected and ran with
+          # Cargo's own job count, took 55m08s there. Not measured: this row
+          # with eight jobs, and its memory.
+          # Meta's default-features row and the other products' rows are
+          # not selected and run as before.
           META_ROW: ${{ contains(matrix.packages, '-p meerkat-meta') && matrix.targets == 'all' && matrix.features == 'all' }}
+          # The file the step reads the runner's memory from.
+          MEMINFO: /proc/meminfo
         run: |
           set -euo pipefail
           [[ -n "${CLOSURE}" ]] || { echo "::error::empty closure in the closure-check lane"; exit 1; }
@@ -3208,7 +3788,13 @@ jobs:
             features=()
           fi
           if [[ "${META_ROW}" == "true" ]]; then
-            export CARGO_BUILD_JOBS=1
+            mem_kib="$(awk '/^MemTotal:/ { print $2; exit }' "${MEMINFO}" 2>/dev/null || true)"
+            if [[ "${mem_kib}" =~ ^[0-9]+$ ]] && ((10#${mem_kib} >= 48 * 1024 * 1024)); then
+              export CARGO_BUILD_JOBS=8
+            else
+              export CARGO_BUILD_JOBS=1
+            fi
+            echo "meerkat-meta row: ${CARGO_BUILD_JOBS} build job(s), by the runner's memory (${mem_kib:-not read} KiB)"
           fi
           # shellcheck disable=SC2086
           ./scripts/repo-cargo check ${CLOSURE} "${targets[@]}" "${features[@]}"
@@ -3243,10 +3829,15 @@ jobs:
     # documents meerkat-mob and every crate built on it, which does not fit
     # the pull-request budget.
     if: ${{ needs.changes.outputs.rustdoc == 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # A product's row compiles the product's whole dependency graph under
-    # its own features, as the closure check's part does (60 minutes).
-    timeout-minutes: 60
+    # its own features, as the closure check's part does, and that graph
+    # grows with the products: `Rustdoc (connect 1/2, 5 crates, all
+    # features)` took 55m57s on one main push and was cancelled at 60
+    # minutes on the next, with no finding printed. 90 minutes: room for
+    # such a row, and a hung row still fails. The job runs on a push or a
+    # dispatch only.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       # One entry per row and leg (rustdoc_matrix in the plan's output).
@@ -3326,15 +3917,18 @@ jobs:
     # Push only: a pull request plans no rows (on run 38859112297 the 16 jobs
     # of a whole-workspace plan took 119-1303 s).
     if: ${{ needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.feature_check_first_count != '0' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # A row whose objects are not in sccache yet runs long: the rkat+6 matrix
     # row (402-1054 s warm) hit a 30-minute timeout on main push run
     # 39186529346 and on release-branch dispatches. Cold after a change to
     # meerkat-core it took 41m23s on dispatch 39211283488, and on main push
     # 39213218053 its eight commands took 44m29s, so the 45-minute cap
-    # cancelled it after the last one finished. 60 minutes is about a third
-    # above that.
-    timeout-minutes: 60
+    # cancelled it after the last one finished. That gave the rows 60
+    # minutes. Cold after a release version bump, on main push 47526839753,
+    # the rkat+5 matrix row was cancelled at those 60: seven of its eight
+    # commands took 51m27s and the eighth was 8 minutes in. The rows get 120
+    # minutes, twice the old cap.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.feature_check_matrix) }}
@@ -3406,8 +4000,8 @@ jobs:
     # The rest wave of `feature-check` (long rows first, scripts/ci-cargo-lanes.mjs):
     # a copy of that job, which scripts/ci-cargo-lanes-selftest.mjs checks.
     if: ${{ needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.feature_check_rest_count != '0' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.feature_check_rest_matrix) }}
@@ -3586,13 +4180,40 @@ jobs:
           cache-targets: "false"
           cache-on-failure: true
 
-      - name: Build RPC binary for SDK smoke tests
+      # The suites' WorkGraph named audiences rows read a realm through the
+      # SDK record readers over this rkat-rpc and write their scene with the
+      # workgraph_audience_scene fixture. One invocation builds both: built
+      # alone, the fixture resolves the facade's crates with fewer features
+      # and compiles them a second time; built together it adds two small
+      # crates and one binary and changes no unit of the rkat-rpc build.
+      - name: Build RPC binary and the WorkGraph audiences fixture for the SDK suites
         if: ${{ github.event_name == 'push' }}
-        run: ./scripts/repo-cargo build -p meerkat-rpc
+        run: ./scripts/repo-cargo build -p meerkat-rpc --bin rkat-rpc -p surface-build-fixtures --bin workgraph_audience_scene
 
+      # The named audiences rows take both binaries by name only, and where
+      # one is not named a row is skipped. The switch turns that skip into a
+      # failure, so this lane cannot pass without running them. The names are
+      # the rows' own: the client's MEERKAT_BIN_PATH is never set here, since
+      # every row that gives the client no binary would then start this one
+      # (scripts/ci-sdk-workgraph-audience-rows-selftest.mjs holds every lane
+      # that runs the suites to these two steps). The suites' skill resources
+      # rows take the same rkat-rpc under a name of their own and have a
+      # switch of their own.
       - name: Python + TypeScript SDK tests
         if: ${{ github.event_name == 'push' }}
-        run: make -j2 test-sdk-python test-sdk-typescript
+        env:
+          MEERKAT_REQUIRE_WORKGRAPH_AUDIENCE_ROWS: "1"
+          MEERKAT_REQUIRE_SKILL_RESOURCES_ROWS: "1"
+        run: |
+          target_dir="$(./scripts/repo-cargo --print-env | sed -n 's/^CARGO_TARGET_DIR=//p')"
+          [[ -n "${target_dir}" ]] || { echo "::error::the Cargo wrapper printed no target directory for the SDK suites' binaries"; exit 1; }
+          export MEERKAT_WORKGRAPH_AUDIENCE_RPC="${target_dir}/debug/rkat-rpc"
+          export MEERKAT_WORKGRAPH_AUDIENCE_SCENE="${target_dir}/debug/workgraph_audience_scene"
+          export MEERKAT_SKILL_RESOURCES_RPC="${MEERKAT_WORKGRAPH_AUDIENCE_RPC}"
+          for binary in "${MEERKAT_WORKGRAPH_AUDIENCE_RPC}" "${MEERKAT_WORKGRAPH_AUDIENCE_SCENE}"; do
+            [[ -x "${binary}" ]] || { echo "::error::the SDK suites' WorkGraph named audiences rows need ${binary}, which the build step did not leave"; exit 1; }
+          done
+          make -j2 test-sdk-python test-sdk-typescript
 
       - name: Build TypeScript SDK for the examples
         working-directory: sdks/typescript
@@ -3634,7 +4255,12 @@ jobs:
     # 39209102985's 1329 s lane, over the 1080 s lane budget. The push runs
     # the wasm build and the browser suites (deferred_to_push names them).
     if: ${{ (github.event_name == 'push' && needs.changes.outputs.release_projection != 'true' && needs.changes.outputs.core_paths_changed == 'true') || needs.changes.outputs.example_web == 'true' }}
-    runs-on: ubuntu-24.04
+    # A push or a dispatch can run the job on the push runner (the clippy
+    # job's comment). On a hosted runner the cold wasm build after a release
+    # version bump had run 49 minutes when the old cap cancelled the job
+    # (main push 47526839753), and the job failed 52 minutes in with that
+    # step unfinished and no log (dispatch 47868667867).
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # Sized from measurement (2026-09-29). Warm (sccache 100% hits, e.g. job
     # 109577859270): 4.5 min, 2 min of it the wasm build. Cold, a pull request
     # that changes meerkat-core, so all 27 workspace crates of the wasm graph
@@ -3650,9 +4276,11 @@ jobs:
     # dispatch builds the wasm cold after a change below the runtime: 22m15s
     # on dispatch 39211283488 and 22m23s on main push 39213218053 (wasm build
     # 19m21s), and 29m07s and 30m24s on main pushes 42497143053 and
-    # 42463179911 (wasm build 25m54s and 27m13s), so they get 50 minutes,
-    # about 65% above those.
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 25 || 50 }}
+    # 42463179911 (wasm build 25m54s and 27m13s), which gave them 50 minutes.
+    # Cold after a release version bump, on main push 47526839753, the wasm
+    # build alone had run 49 minutes when those 50 cancelled the job. A push
+    # or a dispatch gets 100 minutes, twice the old cap.
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 25 || 100 }}
     env:
       RUSTC_WRAPPER: sccache
       # The suites need a working runtime, not a size-optimized one: skip
@@ -3932,7 +4560,21 @@ jobs:
     # The size check of the crates that step packaged is required everywhere.
     if: ${{ needs.changes.outputs.floor_check_count != '0' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # A floor is cold after a Core release: the registry copies of the new
+    # version are in no cache until one floor has built them. On main push
+    # 48078938837, after 0.9.21 was published, Meta's floor took 37 minutes
+    # for its build step, and Connect's, which compiles the same chain, the
+    # published meerkat-meta and its own crates on top (39 published crates),
+    # was cancelled at the 60 minutes every event had then, with its last
+    # large crates started (job 147522703761). The gate requires this lane
+    # whenever the plan selects it, so a cancelled floor fails the run
+    # whatever else passed. A push or a dispatch gets 180 minutes, what
+    # connect-release.yml allows the build of the same crates beyond its
+    # wait. A pull request keeps 60: its gate counts this lane's seconds
+    # against the 1080 s of lane execution, so a cold floor fails a pull
+    # request by time whatever the cap, and the cap there only ends a hung
+    # job.
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 60 || 180 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.floor_check_matrix) }}
@@ -3990,7 +4632,9 @@ jobs:
       # The floor compiles the product's published dependency graph in a
       # scratch workspace whose objects only earlier floor runs cached: about
       # 150 s when they did, 1529 to 2513 s when a new release or lock entry
-      # left them cold. The statistics name the hit rate of this run.
+      # left them cold, and for Connect more than an hour after 0.9.21 (the
+      # comment at the job's timeout). The statistics name the hit rate of
+      # this run.
       - name: Report the floor's sccache statistics
         if: ${{ always() }}
         # Diagnostics can never fail a lane.
@@ -4177,6 +4821,7 @@ jobs:
       - fmt-governance
       - ci-lanes-selftest
       - path-classifier-selftest
+      - tlc-lane-selftest
       - ratchets
       - governance-gates
       - governance-docs-gate
@@ -4216,6 +4861,7 @@ jobs:
           FMT_GOVERNANCE_RESULT: ${{ needs.fmt-governance.result }}
           CI_LANES_SELFTEST_RESULT: ${{ needs.ci-lanes-selftest.result }}
           PATH_CLASSIFIER_SELFTEST_RESULT: ${{ needs.path-classifier-selftest.result }}
+          TLC_LANE_SELFTEST_RESULT: ${{ needs.tlc-lane-selftest.result }}
           RATCHETS_RESULT: ${{ needs.ratchets.result }}
           TLC_AUDITS_RESULT: ${{ needs.tlc-audits.result }}
           MACHINE_AUTHORITY: ${{ needs.changes.outputs.machine_authority }}
@@ -4271,6 +4917,7 @@ jobs:
           MCP_CONFINEMENT_POSITIVE: ${{ needs.changes.outputs.mcp_confinement_positive }}
           DEFERRED_TO_PUSH: ${{ needs.changes.outputs.deferred_to_push }}
           READER_NOT_RUN: ${{ needs.changes.outputs.reader_not_run }}
+          READER_WHOLE_LIBRARY: ${{ needs.changes.outputs.reader_whole_library }}
           SDK_HOST: ${{ needs.changes.outputs.sdk_host }}
           BAZEL_GRAPH: ${{ needs.changes.outputs.bazel_graph }}
           EXAMPLES_BROWSER: ${{ needs.changes.outputs.examples_browser }}
@@ -4369,7 +5016,13 @@ jobs:
           if [[ -n "${READER_NOT_RUN}" ]]; then
             echo "::notice::readers of changed files that need live-provider credentials run in no CI lane: ${READER_NOT_RUN}"
           fi
-          echo "changes=${CHANGES_RESULT} fmt-governance=${FMT_GOVERNANCE_RESULT} ci-lanes-selftest=${CI_LANES_SELFTEST_RESULT} path-classifier-selftest=${PATH_CLASSIFIER_SELFTEST_RESULT} ratchets=${RATCHETS_RESULT} governance-gates=${GOVERNANCE_GATES_RESULT} tlc-audits=${TLC_AUDITS_RESULT}"
+          # A reader row the planner could not place in a part of a library
+          # whose tests compile in parts builds the whole library test binary
+          # (the plan's reader_whole_library, each row with its reason).
+          if [[ -n "${READER_WHOLE_LIBRARY}" ]]; then
+            echo "::warning title=Reader row builds a whole library test binary::a reader row keeps the whole library test binary of a package whose library tests compile in parts: ${READER_WHOLE_LIBRARY}"
+          fi
+          echo "changes=${CHANGES_RESULT} fmt-governance=${FMT_GOVERNANCE_RESULT} ci-lanes-selftest=${CI_LANES_SELFTEST_RESULT} path-classifier-selftest=${PATH_CLASSIFIER_SELFTEST_RESULT} tlc-lane-selftest=${TLC_LANE_SELFTEST_RESULT} ratchets=${RATCHETS_RESULT} governance-gates=${GOVERNANCE_GATES_RESULT} tlc-audits=${TLC_AUDITS_RESULT}"
           echo "clippy=${CLIPPY_RESULT} unit=${UNIT_RESULT} governed-jsonl=${GOVERNED_JSONL_RESULT} mcp-confinement-positive=${MCP_CONFINEMENT_POSITIVE_RESULT} integration=${INTEGRATION_RESULT} (${INTEGRATION_COUNT} suites) closure-tests=${CLOSURE_TESTS_RESULT} (${CLOSURE_TEST_COUNT} rows, ${HOOK_BINARY_COUNT} hook binaries, ${HOOK_RETAINED_COUNT} of them lib binaries left to the main and nightly unit lanes, ${TEST_SCOPE_COUNT}-package scope) main-unit=${MAIN_UNIT_RESULT} closure-check=${CLOSURE_CHECK_RESULT} rustdoc=${RUSTDOC_RESULT} feature-check=${FEATURE_CHECK_RESULT} wasm-check=${WASM_CHECK_RESULT} sdk-host=${SDK_HOST_RESULT} example-web=${EXAMPLE_WEB_RESULT} wasm-timers=${WASM_TIMERS_RESULT} bazel-graph=${BAZEL_GRAPH_RESULT}"
           failed=0
           # Each lane flagged below, and each plan-level error, for the
@@ -4411,6 +5064,7 @@ jobs:
           require_success "Format + governance" "${FMT_GOVERNANCE_RESULT}"
           require_success "CI lane classifier selftest" "${CI_LANES_SELFTEST_RESULT}"
           require_success "Path classifier selftest" "${PATH_CLASSIFIER_SELFTEST_RESULT}"
+          require_success "TLC lane selftest" "${TLC_LANE_SELFTEST_RESULT}"
           require_success "Generation ratchets" "${RATCHETS_RESULT}"
           # The rest waves and the short lanes wait for the stagger job.
           require_success "Stagger the short rows" "${STAGGER_RESULT}"
@@ -4712,9 +5366,11 @@ jobs:
         # stagger job, the stagger job's. The budgets:
         #   - execution path <= CI_MAX_EXEC_SECONDS: fails (exec_over_budget)
         #   - terminal minus path queue <= CI_MAX_TERMINAL_SECONDS: fails
-        #     (runaway); runner queue never counts toward a failure
-        #   - critical-path queue >= CI_QUEUE_WARN_SECONDS: warns
-        #     (queue_delayed), never fails
+        #     (runaway); runner queue never counts toward a failure, and
+        #     neither does the wait before the attempt's first job was
+        #     created (held), when it is 30 s or more
+        #   - critical-path queue, or that wait, >= CI_QUEUE_WARN_SECONDS:
+        #     warns (queue_delayed), never fails
         # Run times belong to the job, so re-running only this gate cannot
         # launder an execution overrun. Terminals use per-attempt clocks: a
         # re-run lane gets a fresh clock, a carried-over lane keeps its own
@@ -4750,7 +5406,7 @@ jobs:
           GATE_JOB_NAME: CI gate
           CLASSIFICATION_JOB_NAME: Change classification
           # The jobs that wait for no plan, by exact name.
-          ROOT_JOB_NAMES: Change classification,Format + governance,CI lane classifier selftest,Path classifier selftest
+          ROOT_JOB_NAMES: Change classification,Format + governance,CI lane classifier selftest,Path classifier selftest,TLC lane selftest
           STAGGER_JOB_NAME: Stagger the short rows
           # Why the plan ran each exact-profile lane, and those lanes' job
           # names (exact matches).
@@ -4774,6 +5430,13 @@ jobs:
 
           API_RETRY_DELAYS = [int(delay) for delay in os.environ.get("API_RETRY_DELAYS", "").split()]
           SERVER_ERROR = re.compile(r"HTTP 5\d\d")
+          # An attempt whose first job was created less than this many seconds
+          # after the attempt started reads as not held. The Actions service
+          # creates an ordinary run's first job a second or two after the attempt
+          # starts (0 to 2 s on the pull request runs of 2026-11-29 and 30), and
+          # such a run prints and decides exactly as it did before the wait was
+          # read: those seconds stay in the ceiling's figure.
+          HELD_FLOOR_SECONDS = 30
 
 
           def api(path):
@@ -4853,14 +5516,18 @@ jobs:
                   page = api(f"/repos/{repo}/actions/runs/{run_id}/attempts/{n}")[0]
                   attempt_starts.append((n, ts(page["run_started_at"])))
 
+              listings = {}
+
               def attempt_jobs(n):
-                  return [
-                      job
-                      for page in api(
-                          f"/repos/{repo}/actions/runs/{run_id}/attempts/{n}/jobs?per_page=30"
-                      )
-                      for job in page["jobs"]
-                  ]
+                  if n not in listings:
+                      listings[n] = [
+                          job
+                          for page in api(
+                              f"/repos/{repo}/actions/runs/{run_id}/attempts/{n}/jobs?per_page=30"
+                          )
+                          for job in page["jobs"]
+                      ]
+                  return listings[n]
 
               def ran_in(started):
                   number, clock = attempt_starts[0]
@@ -4915,6 +5582,39 @@ jobs:
                           "conclusion": job["conclusion"],
                       }
                   )
+
+              # An attempt's clock starts when the run is requested, but its
+              # first job is created only when the Actions service lets the run
+              # in. Until then the attempt has no job: nothing of it runs and
+              # nothing of it waits for a runner (Meta CI run 46417545300: first
+              # job created 1209 s after the run started, 26 s of execution in
+              # all, verdict runaway at 1235 s). Those seconds are the attempt's
+              # held time. They are read from the attempt's own job listing, over
+              # the jobs that started in that attempt (a listing gives a job it
+              # carried over the re-run's creation time): the earliest creation
+              # time among them. That is the attempt's first job as long as the
+              # jobs that wait for no other job are created together when the
+              # run is let in and one of them starts, which is how the service
+              # creates jobs and is not judged here. A listing that names a job
+              # of the attempt as created after it started does not hold that
+              # attempt's creation times, and the attempt then reads as not held;
+              # so does one whose first job came within HELD_FLOOR_SECONDS.
+              clocks = dict(attempt_starts)
+              held = {}
+              for lane in lanes:
+                  ran = lane["attempt"]
+                  if ran not in held:
+                      own = [
+                          (ts(job["created_at"]), ts(job["started_at"]))
+                          for job in attempt_jobs(ran)
+                          if job.get("created_at") and job.get("started_at") and ran_in(ts(job["started_at"]))[0] == ran
+                      ]
+                      held[ran] = 0
+                      if own and all(created <= started for created, started in own):
+                          wait = int((min(created for created, _ in own) - clocks[ran]).total_seconds())
+                          if wait >= HELD_FLOOR_SECONDS:
+                              held[ran] = wait
+                  lane["held"] = held[ran]
               return lanes
 
 
@@ -4967,8 +5667,9 @@ jobs:
               )
               # The runaway ceiling is measured without runner queue: the
               # 40-job account cap is shared, so queue is reported, never
-              # budgeted.
-              lane["exec_terminal"] = max(0, lane["terminal"] - lane["path_queued"])
+              # budgeted. Neither is the attempt's held time, before its first
+              # job existed.
+              lane["exec_terminal"] = max(0, lane["terminal"] - lane["path_queued"] - lane["held"])
 
           # Lanes that also wait for other lanes (LANE_UPSTREAMS; this
           # workflow's lanes wait for none and leave it unset; Meta CI, which
@@ -5007,7 +5708,7 @@ jobs:
                       lane["path_queued"] = lane["queued"] + (
                           longest["path_queued"] if longest["attempt"] == lane["attempt"] else 0
                       )
-                      lane["exec_terminal"] = max(0, lane["terminal"] - lane["path_queued"])
+                      lane["exec_terminal"] = max(0, lane["terminal"] - lane["path_queued"] - lane["held"])
                       extended = True
               if not extended:
                   break
@@ -5037,6 +5738,7 @@ jobs:
           exec_path = exec_critical["exec_path"]
           terminal = critical["terminal"]
           queued = critical["path_queued"]
+          held = critical["held"]
           exec_terminal = runaway_critical["exec_terminal"]
 
           # The verdict is the measurement; only pull requests fail on it.
@@ -5044,7 +5746,7 @@ jobs:
               verdict_type = "runaway"
           elif exec_path > max_exec:
               verdict_type = "exec_over_budget"
-          elif queued >= queue_warn:
+          elif queued >= queue_warn or held >= queue_warn:
               verdict_type = "queue_delayed"
           else:
               verdict_type = "within_budget"
@@ -5067,17 +5769,34 @@ jobs:
               f"timeout-minutes bounds it."
               for lane in outside
           ]
+          # What a held attempt's lines add; an attempt that was not held
+          # prints what it always printed.
+          def before_first(lane):
+              return f" and {lane['held']} s before the attempt's first job was created" if lane["held"] else ""
+
+          left_out = "runner queue" + (
+              " and the wait for the attempt's first job" if runaway_critical["held"] else ""
+          )
+          held_notes = [
+              f"Attempt {ran}: of its jobs that started, the first was created {seconds} s after the attempt "
+              f"started. The ceiling and the table's last time column leave those seconds out, as they leave "
+              f"out runner queue."
+              for ran, seconds in sorted({lane["attempt"]: lane["held"] for lane in lanes}.items())
+              if seconds
+          ]
           verdict = (
               f"Lane execution: {exec_path}/{max_exec} s (execution critical path: {exec_critical['name']}); "
               f"push-to-terminal: {terminal} s (critical path: {critical['name']}, "
-              f"attempt {critical['attempt']}, {queued} s of it runner queue); "
-              f"push-to-terminal excluding runner queue: {exec_terminal}/{max_terminal} s "
+              f"attempt {critical['attempt']}, {queued} s of it runner queue{before_first(critical)}); "
+              f"push-to-terminal excluding {left_out}: {exec_terminal}/{max_terminal} s "
               f"(critical path: {runaway_critical['name']}); "
               f"slowest lane: {slowest['name']}, ran {slowest['duration']} s; verdict: {verdict_type}"
               + "".join(f"; outside the budget: {lane['name']}, ran {lane['duration']} s" for lane in outside)
           )
           print(verdict)
           print("\n".join(table))
+          for note in held_notes:
+              print(note)
           for note in outside_notes:
               print(f"::warning title=Guard lane outside the budget::{note}")
           summary = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -5088,6 +5807,7 @@ jobs:
                       + "".join(f"Guard lane outside the budget: {note}\n\n" for note in outside_notes)
                       + "\n".join(table)
                       + "\n"
+                      + "".join(f"\n{note}\n" for note in held_notes)
                   )
           output = os.environ.get("GITHUB_OUTPUT")
           if output:
@@ -5097,6 +5817,7 @@ jobs:
                       f"terminal_seconds={terminal}\n"
                       f"terminal_excluding_queue_seconds={exec_terminal}\n"
                       f"queue_seconds={queued}\n"
+                      f"held_seconds={held}\n"
                       f"budget_verdict={verdict_type}\n"
                       "guard_lanes_outside_budget="
                       + json.dumps(
@@ -5120,6 +5841,12 @@ jobs:
                   f"runners on the critical path (classification included); runner queue is reported, "
                   f"not budgeted."
               )
+          if held >= queue_warn:
+              print(
+                  f"::warning title=CI run held before its first job::attempt {critical['attempt']}'s first "
+                  f"job was created {held} s after the attempt started ({critical['name']} is on the critical "
+                  f"path); the wait is reported, not budgeted."
+              )
           failed = False
           if enforce and exec_path > max_exec:
               print(
@@ -5131,8 +5858,9 @@ jobs:
           if enforce and exec_terminal > max_terminal:
               print(
                   f"::error::CI exceeded the {max_terminal}-second push-to-terminal runaway ceiling "
-                  f"excluding runner queue ({exec_terminal} s; critical path {runaway_critical['name']}, "
-                  f"which also waited {runaway_critical['path_queued']} s for runners, not counted)."
+                  f"excluding {left_out} ({exec_terminal} s; critical path {runaway_critical['name']}, "
+                  f"which also waited {runaway_critical['path_queued']} s for runners"
+                  f"{before_first(runaway_critical)}, not counted)."
               )
               failed = True
           if failed:
@@ -5233,6 +5961,10 @@ jobs:
           REUSED_ARTIFACT: ${{ steps.release_evidence.outputs.attestation_artifact }}
           REUSED_FROM_VERSION: ${{ steps.release_evidence.outputs.from_version }}
           REUSED_TO_VERSION: ${{ steps.release_evidence.outputs.to_version }}
+          # The runner the heavy Cargo lanes of this push ran on, when the
+          # repository variable names one (see the clippy job); empty while
+          # they ran on ubuntu-24.04.
+          CARGO_LANE_RUNNER: ${{ vars.MEERKAT_CI_PUSH_RUNNER }}
         run: |
           set -euo pipefail
           destination="${RUNNER_TEMP}/meerkat-ci-attestation"
@@ -5320,6 +6052,7 @@ jobs:
             --argjson reused "${reused}" \
             --arg validation_result "${validation_result}" \
             --argjson product_evidence "${product_evidence}" \
+            --arg cargo_lane_runner "${CARGO_LANE_RUNNER:-}" \
             '{
               schema_version: 4,
               repository: $repository,
@@ -5362,7 +6095,8 @@ jobs:
                 bazel_graph: $bazel_graph
               }
             } + (if $reused == null then {} else {reused_test_evidence: $reused} end)
-              + (if $product_evidence == null then {} else {product_evidence: $product_evidence} end)' > "${destination}/attestation.json"
+              + (if $product_evidence == null then {} else {product_evidence: $product_evidence} end)
+              + (if $cargo_lane_runner == "" then {} else {cargo_lane_runner: $cargo_lane_runner} end)' > "${destination}/attestation.json"
           echo "tree_sha=${tree_sha} validation_result=${validation_result}"
           echo "path=${destination}" >> "${GITHUB_OUTPUT}"
 

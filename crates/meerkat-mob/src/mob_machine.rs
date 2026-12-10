@@ -812,6 +812,40 @@ const MOB_MACHINE_RUNTIME_INTERNAL_CLASSIFICATIONS:
         reason: MobMachineRuntimeInternalReason::OwnerBridgeSessionAuthority,
     },
     MobMachineRuntimeInternalClassificationRecord {
+        // The host's keep of a mob past the archive of its owner session:
+        // the handle sends it for the host's explicit release, never as a
+        // public command of its own.
+        input: MobMachineCatalogInput::ClearOwnerArchiveCleanup,
+        reason: MobMachineRuntimeInternalReason::OwnerBridgeSessionAuthority,
+    },
+    MobMachineRuntimeInternalClassificationRecord {
+        // The record that a member's operation owner ended: the actor sends
+        // it around the verbs that end an owner, never as a public command
+        // of its own.
+        input: MobMachineCatalogInput::MarkMemberOperationOwnerEnded,
+        reason: MobMachineRuntimeInternalReason::OwnerBridgeSessionAuthority,
+    },
+    MobMachineRuntimeInternalClassificationRecord {
+        // The removal of that record when the end it was made for was not
+        // applied.
+        input: MobMachineCatalogInput::UnmarkMemberOperationOwnerEnded,
+        reason: MobMachineRuntimeInternalReason::OwnerBridgeSessionAuthority,
+    },
+    MobMachineRuntimeInternalClassificationRecord {
+        // The host's release of a member from its operation owner: the
+        // actor sends it for the host's release of the member.
+        input: MobMachineCatalogInput::ReleaseMemberOperationOwner,
+        reason: MobMachineRuntimeInternalReason::OwnerBridgeSessionAuthority,
+    },
+    MobMachineRuntimeInternalClassificationRecord {
+        // The explicit resume's record of a member it found without a live
+        // session, marked as one whose operation owner ended: the actor
+        // sends it during an explicit resume, never as a public command of
+        // its own.
+        input: MobMachineCatalogInput::RecordExplicitResumeMemberOperationOwnerEndedDormant,
+        reason: MobMachineRuntimeInternalReason::ExplicitResumeAuthority,
+    },
+    MobMachineRuntimeInternalClassificationRecord {
         input: MobMachineCatalogInput::ClassifyMemberWait,
         reason: MobMachineRuntimeInternalReason::SpawnProfileAuthority,
     },
@@ -1395,6 +1429,10 @@ const MOB_MACHINE_RUNTIME_INTERNAL_CLASSIFICATIONS:
         reason: MobMachineRuntimeInternalReason::MemberResidencyAuthority,
     },
     MobMachineRuntimeInternalClassificationRecord {
+        input: MobMachineCatalogInput::ResolvePeerWakeAdmission,
+        reason: MobMachineRuntimeInternalReason::MemberResidencyAuthority,
+    },
+    MobMachineRuntimeInternalClassificationRecord {
         input: MobMachineCatalogInput::PlanBootMaterialization,
         reason: MobMachineRuntimeInternalReason::MemberResidencyAuthority,
     },
@@ -1429,6 +1467,33 @@ const MOB_MACHINE_RUNTIME_INTERNAL_CLASSIFICATIONS:
     MobMachineRuntimeInternalClassificationRecord {
         input: MobMachineCatalogInput::ClassifyMemberRelease,
         reason: MobMachineRuntimeInternalReason::MemberResidencyAuthority,
+    },
+    // The close of a member's release: the actor applies its begin in the
+    // step that starts the close and one of its two ends in the close's
+    // commit. None is a surface command.
+    MobMachineRuntimeInternalClassificationRecord {
+        input: MobMachineCatalogInput::BeginMemberReleaseClose,
+        reason: MobMachineRuntimeInternalReason::MemberResidencyAuthority,
+    },
+    MobMachineRuntimeInternalClassificationRecord {
+        input: MobMachineCatalogInput::ResolveMemberReleaseClosed,
+        reason: MobMachineRuntimeInternalReason::MemberResidencyAuthority,
+    },
+    MobMachineRuntimeInternalClassificationRecord {
+        input: MobMachineCatalogInput::EndMemberReleaseClose,
+        reason: MobMachineRuntimeInternalReason::MemberResidencyAuthority,
+    },
+    // The quiesce a placed member's host runs for the member's retirement:
+    // the actor applies its begin in the step that starts the stage and its
+    // outcome in the step that ends it, and the retiring member's trust
+    // cleanups require that outcome. Neither is a surface command.
+    MobMachineRuntimeInternalClassificationRecord {
+        input: MobMachineCatalogInput::BeginPlacedMemberRetirementQuiesce,
+        reason: MobMachineRuntimeInternalReason::TrustHandoffAuthority,
+    },
+    MobMachineRuntimeInternalClassificationRecord {
+        input: MobMachineCatalogInput::ResolvePlacedMemberRetirementQuiesce,
+        reason: MobMachineRuntimeInternalReason::TrustHandoffAuthority,
     },
     MobMachineRuntimeInternalClassificationRecord {
         input: MobMachineCatalogInput::AdoptLegacyIdentityEntry,

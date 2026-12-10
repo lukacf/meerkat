@@ -57,6 +57,19 @@
 // be produced by the scan, with the same source files and scope. Either
 // mismatch fails, naming the file and line.
 //
+// A row's named tests must exist in its target and be compiled by the build
+// that runs them: the row's features, or, for a library row of a package
+// whose library test binary compiles in parts (the planner's
+// UNIT_SPLIT_PACKAGES), those features with the split and part features of
+// each part the row states ("parts") or, without them, the planner places
+// the row in. Such a row is judged by its own tests: where one of its
+// sources defines a named test, only those definitions count; where none
+// does, the one file of the target that defines it counts, and a name
+// several other files define is refused. Every part
+// row must compile at least one of the named tests: a row that selects no
+// test fails its job. Stated parts on any other row, or a part the split
+// does not have, fail too.
+//
 // Scope: a reference in test-only code (a test target, a #[cfg(test)]
 // module, a #[test] function) is read by that target's tests ("target"); a
 // reference in library, binary or build-script code can be reached by every
@@ -80,6 +93,9 @@ const { normalizePath, readMetadata, root, workspacePackages, packageDir } = awa
 );
 const { loadNonRustReaders, INVENTORY_PATH } = await import("./ci-non-rust-readers.mjs");
 const { CORE, loadProducts } = await import("./ci-products.mjs");
+// The planner's split of a package's library test binary into parts, and
+// the parts it places a reader row's sources in (see checkInventory).
+const { UNIT_SPLIT_PACKAGES, readerEntryParts } = await import("./ci-cargo-lanes.mjs");
 // A crate of a product other than Core (ci/products.json) lives under that
 // product's root, and its root-relative literals ("docs/...", ".claude/...")
 // name the product's own tree: they resolve against the product root.
@@ -162,14 +178,51 @@ function git(args) {
 
 // ---------------------------------------------------------------------------
 // Rust lexer: enough to separate code from comments and string literals.
+//
+// A token is { t, v }: its kind ("id", "num", "str" or "p", punctuation) and
+// its text. The line of tokens[k] is tokens.lines[k], kept beside the list.
+// The workspace's sources are tens of millions of tokens, nearly all of them
+// one of a few thousand punctuation marks and identifiers, so each of those
+// is one shared, frozen object. With an object and a line of its own for
+// every token a scan held more than three gigabytes and spent half its time
+// collecting garbage.
+const PUNCTUATION_TOKENS = new Map();
+const IDENTIFIER_TOKENS = new Map();
+function sharedToken(table, t, v) {
+  let token = table.get(v);
+  if (token === undefined) {
+    token = Object.freeze({ t, v });
+    table.set(v, token);
+  }
+  return token;
+}
+// The punctuation marks below U+0080, which is every one the lexer makes (a
+// unit above it starts an identifier), by their unit.
+const ASCII_PUNCTUATION_TOKENS = Array.from({ length: 128 }, () => null);
+function punctuationToken(c) {
+  const unit = c.charCodeAt(0);
+  if (!(unit < 128)) return sharedToken(PUNCTUATION_TOKENS, "p", c);
+  ASCII_PUNCTUATION_TOKENS[unit] ??= Object.freeze({ t: "p", v: c });
+  return ASCII_PUNCTUATION_TOKENS[unit];
+}
 
 export function lexRust(text) {
   const tokens = [];
+  const lines = [];
   const n = text.length;
   let i = 0;
   let line = 1;
-  const isIdentStart = (c) => /[A-Za-z_]/.test(c);
-  const isIdent = (c) => /[A-Za-z0-9_]/.test(c);
+  // `c` is one UTF-16 unit or the empty string: the letters, the underscore
+  // and, after the first unit, the digits, read from the unit's code (a
+  // pattern test for every unit of every source was a tenth of a scan).
+  const isIdentStart = (c) => {
+    const unit = c.charCodeAt(0);
+    return (unit >= 65 && unit <= 90) || (unit >= 97 && unit <= 122) || unit === 95;
+  };
+  const isIdent = (c) => {
+    const unit = c.charCodeAt(0);
+    return (unit >= 65 && unit <= 90) || (unit >= 97 && unit <= 122) || unit === 95 || (unit >= 48 && unit <= 57);
+  };
   const readQuoted = (start) => {
     let j = start + 1;
     let out = "";
@@ -230,8 +283,9 @@ export function lexRust(text) {
       }
       continue;
     }
-    // Raw strings: r"..", r#".."#, br#".."#, cr"..".
-    const raw = /^(?:br|cr|r)(#*)"/.exec(text.slice(i, i + 64));
+    // Raw strings: r"..", r#".."#, br#".."#, cr"..". Only a token that
+    // starts with b, c or r is tried.
+    const raw = c === "r" || c === "b" || c === "c" ? /^(?:br|cr|r)(#*)"/.exec(text.slice(i, i + 64)) : null;
     if (raw) {
       const close = `"${raw[1]}`;
       const startLine = line;
@@ -240,21 +294,24 @@ export function lexRust(text) {
       const stop = end === -1 ? n : end;
       const body = text.slice(bodyStart, stop);
       line += (body.match(/\n/g) ?? []).length;
-      tokens.push({ t: "str", v: body, line: startLine });
+      tokens.push({ t: "str", v: body });
+      lines.push(startLine);
       i = stop + close.length;
       continue;
     }
     if ((c === "b" || c === "c") && text[i + 1] === '"') {
       const startLine = line;
       const [content, end] = readQuoted(i + 1);
-      tokens.push({ t: "str", v: content, line: startLine });
+      tokens.push({ t: "str", v: content });
+      lines.push(startLine);
       i = end;
       continue;
     }
     if (c === '"') {
       const startLine = line;
       const [content, end] = readQuoted(i);
-      tokens.push({ t: "str", v: content, line: startLine });
+      tokens.push({ t: "str", v: content });
+      lines.push(startLine);
       i = end;
       continue;
     }
@@ -282,20 +339,24 @@ export function lexRust(text) {
       if (c === "r" && text[i + 1] === "#" && isIdentStart(text[i + 2] ?? "")) j += 2;
       while (j < n && (isIdent(text[j]) || text[j].charCodeAt(0) > 0x7f)) j += 1;
       if (j === i) j += 1;
-      tokens.push({ t: "id", v: text.slice(i, j).replace(/^r#/, ""), line });
+      tokens.push(sharedToken(IDENTIFIER_TOKENS, "id", text.slice(i, j).replace(/^r#/, "")));
+      lines.push(line);
       i = j;
       continue;
     }
     if (/[0-9]/.test(c)) {
       let j = i;
       while (j < n && (isIdent(text[j]) || (text[j] === "." && /[0-9]/.test(text[j + 1] ?? "")))) j += 1;
-      tokens.push({ t: "num", v: text.slice(i, j), line });
+      tokens.push({ t: "num", v: text.slice(i, j) });
+      lines.push(line);
       i = j;
       continue;
     }
-    tokens.push({ t: "p", v: c, line });
+    tokens.push(punctuationToken(c));
+    lines.push(line);
     i += 1;
   }
+  tokens.lines = Int32Array.from(lines);
   return tokens;
 }
 
@@ -610,11 +671,11 @@ function moduleChildren(file, tokens, regions, index, isRoot, crateDir, modDir =
       const includeDir = resolve(stem, ...inline);
       const cfgs = [...fileCfgs, ...inlineCfgs.flat()];
       if (arg.kind === "literal") {
-        children.push({ candidates: [resolve(base, arg.value)], testOnly, cfgs, include: { line: tok.line, form: arg.form, modDir: includeDir } });
+        children.push({ candidates: [resolve(base, arg.value)], testOnly, cfgs, include: { line: tokens.lines[k], form: arg.form, modDir: includeDir } });
       } else if (arg.kind === "manifest") {
-        children.push({ candidates: [resolve(crateDir, arg.value.replace(/^\//, ""))], testOnly, cfgs, include: { line: tok.line, form: arg.form, modDir: includeDir } });
+        children.push({ candidates: [resolve(crateDir, arg.value.replace(/^\//, ""))], testOnly, cfgs, include: { line: tokens.lines[k], form: arg.form, modDir: includeDir } });
       } else {
-        children.push({ unresolved: { line: tok.line, form: `include!(${arg.form})`, why: "the walk follows include!() of a literal or of concat!(env!(\"CARGO_MANIFEST_DIR\"), \"<literal>\") only" } });
+        children.push({ unresolved: { line: tokens.lines[k], form: `include!(${arg.form})`, why: "the walk follows include!() of a literal or of concat!(env!(\"CARGO_MANIFEST_DIR\"), \"<literal>\") only" } });
       }
       k = arg.close;
     }
@@ -1089,7 +1150,7 @@ export function scanReferences(model, index) {
           refs.push({
             testFn,
             source,
-            line: tokens[k].line,
+            line: tokens.lines[k],
             kind,
             literal,
             path: path === "" ? "./" : isDir ? `${path.replace(/\/$/, "")}/` : path,
@@ -1114,10 +1175,10 @@ export function scanReferences(model, index) {
             push(k + 3, tok.v, resolve(crateDir, arg.value.replace(/^\//, "")), arg.value);
           } else if (arg.kind === "unresolved" && tok.v !== "include") {
             // The walk refuses an unresolved include!() itself.
-            const key = `${source}:${tok.line}`;
+            const key = `${source}:${tokens.lines[k]}`;
             const entry = model.unresolved.get(key) ?? {
               source,
-              line: tok.line,
+              line: tokens.lines[k],
               form: `${tok.v}!(${arg.form})`,
               why: "the scan resolves a literal, concat!(env!(\"CARGO_MANIFEST_DIR\"), ...) or an OUT_DIR concat! only",
               readers: new Set(),
@@ -1352,23 +1413,91 @@ export function checkInventory(refs, inventory, model) {
     for (const feature of target["required-features"] ?? []) {
       if (!row.features.includes(feature)) problems.push(`inventory row "${row.path}" (${row.package} ${row.target}) must list required feature ${feature}`);
     }
+    // The builds that run the row's named tests. A library row of a package
+    // whose library test binary compiles in parts (the planner's
+    // UNIT_SPLIT_PACKAGES) runs in the parts the row states ("parts") or,
+    // without them, the parts the planner places its sources in
+    // (readerEntryParts), each with the split feature and that part's
+    // feature; every other row is one build with the row's features.
+    const split = row.target === "lib" && row.tests?.length ? UNIT_SPLIT_PACKAGES.find((entry) => entry.package === row.package) : undefined;
+    if (row.parts && !split) {
+      problems.push(`inventory row "${row.path}" (${row.package} ${row.target}) states parts, and the library tests of ${row.package} do not compile in parts`);
+    }
+    const beyond = split ? (row.parts ?? []).filter((part) => part > split.parts) : [];
+    if (beyond.length > 0) {
+      problems.push(`inventory row "${row.path}" (${row.package} ${row.target}) states part ${beyond.join(", ")}, and the library tests of ${row.package} compile in ${split.parts} parts`);
+      continue;
+    }
+    const placed = split ? readerEntryParts(split, pkg, row) : null;
+    const placedBy = row.parts
+      ? `the row states those parts`
+      : `the planner places the row in the parts whose modules its sources (${row.sources.join(", ")}) hold`;
+    const builds = placed?.parts
+      ? placed.parts.map((part) => ({ part, features: [...row.features, split.split, `${split.part}${part}`], selects: 0 }))
+      : [{ part: null, features: row.features, selects: 0 }];
+    const describe = (build) => (build.features.length ? `--features ${build.features.join(",")}` : "default features");
+    // A part row is judged by the row's own tests: where one of the row's
+    // sources defines a named test, only those definitions count, so a test
+    // of the same name in another module (an ungated one compiles in every
+    // part) cannot stand in for a row placed in a part that compiles its own
+    // test out. A named test none of the sources defines is read from every
+    // file of the target, as for a row that is not in parts; when several
+    // files define it, nothing says which one reads the row's file, and a
+    // part row would take whichever its part compiles: the row is refused.
+    const ownFiles = new Set(placed?.parts ? row.sources.map((source) => resolve(root, source)) : []);
+    let defined = true;
     for (const test of row.tests ?? []) {
       const files = targetFiles.get(`${row.package}\0${row.target}`) ?? [];
-      const sites = files.flatMap((file) => {
-        const chains = model.files.get(file).get(row.package).gates.get(row.target) ?? [[]];
-        return fnCfgs(model.parse(file).tokens, test).flatMap((site) => chains.map((chain) => [...chain, ...site]));
-      });
+      const byFile = files
+        .map((file) => {
+          const chains = model.files.get(file).get(row.package).gates.get(row.target) ?? [[]];
+          return [file, fnCfgs(model.parse(file).tokens, test).flatMap((site) => chains.map((chain) => [...chain, ...site]))];
+        })
+        .filter(([, found]) => found.length > 0);
+      const own = byFile.filter(([file]) => ownFiles.has(file)).flatMap(([, found]) => found);
+      if (placed?.parts && own.length === 0 && byFile.length > 1) {
+        const definers = byFile.map(([file]) => normalizePath(relative(root, file))).sort();
+        problems.push(`inventory row "${row.path}" (${row.package} ${row.target}) names test ${test}, which none of its sources (${row.sources.join(", ")}) defines and ${definers.length} files of the target do (${definers.join(", ")}): a part row would run whichever of them its part compiles; name a test that one file defines`);
+        defined = false;
+        continue;
+      }
+      const sites = own.length > 0 ? own : byFile.flatMap(([, found]) => found);
       if (sites.length === 0) {
         problems.push(`inventory row "${row.path}" (${row.package} ${row.target}) names test ${test}, which no file of that target defines`);
+        defined = false;
         continue;
       }
       // A test the row's build compiles out runs in no lane, and the row's
       // `--no-tests=fail` fails when it names no other test.
-      const enabled = enabledFeatures(pkg, row.features);
-      if (!sites.some((site) => site.every((cfg) => evalCfg(cfg, enabled) !== false))) {
-        const gates = [...new Set(sites.flatMap((site) => site.filter((cfg) => evalCfg(cfg, enabled) === false).map(cfgText)))];
+      const compiling = builds.filter((build) => {
+        const enabled = enabledFeatures(pkg, build.features);
+        return sites.some((site) => site.every((cfg) => evalCfg(cfg, enabled) !== false));
+      });
+      for (const build of compiling) build.selects += 1;
+      if (compiling.length > 0) continue;
+      const gatesOf = (build) => {
+        const enabled = enabledFeatures(pkg, build.features);
+        return [...new Set(sites.flatMap((site) => site.filter((cfg) => evalCfg(cfg, enabled) === false).map(cfgText)))];
+      };
+      if (placed?.parts) {
+        const rowsSaid = builds.map((build) => `part ${build.part}: ${describe(build)}`).join("; ");
+        const gates = [...new Set(builds.flatMap(gatesOf))];
+        problems.push(`inventory row "${row.path}" (${row.package} ${row.target}) names test ${test}, which none of its part rows compiles (${rowsSaid}): cfg(${gates.join("), cfg(")}); ${placedBy}, so a named test must be defined where one of those parts compiles it (a row whose sources do not show its tests' parts states them: "parts")`);
+      } else {
+        const gates = gatesOf(builds[0]);
         const build = row.features.length ? `--features ${row.features.join(",")}` : "default features";
         problems.push(`inventory row "${row.path}" (${row.package} ${row.target}) names test ${test}, which its build (${build}) compiles out: cfg(${gates.join("), cfg(")}); list the feature that compiles it in the row's "features" (a feature another dev-dependency turns on is not counted)`);
+      }
+    }
+    // A part row that compiles none of the row's named tests (its own
+    // definitions of them, where its sources hold any) runs no test that
+    // reads the file, and selects no test at all unless another module
+    // defines one of the names: its `--no-tests=fail` would fail the job.
+    if (placed?.parts && defined) {
+      for (const build of builds) {
+        if (build.selects > 0) continue;
+        const from = row.parts ? `as the row states` : `for its sources (${row.sources.join(", ")})`;
+        problems.push(`inventory row "${row.path}" (${row.package} ${row.target}) gets a row of part ${build.part} (${describe(build)}) ${from}, and that part compiles none of its named tests (${row.tests.join(", ")}): the row would select no test of its own`);
       }
     }
   }

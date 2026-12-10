@@ -494,6 +494,8 @@ impl DelegationExecutionHandle {
             Ok(turn) => DelegationTurnTerminal::Completed(turn),
             Err(error) => DelegationTurnTerminal::Failed(error),
         };
+        #[cfg(any(test, feature = "test-support"))]
+        hold_run_if_requested(&identity, RunHoldPoint::TerminalReached).await;
         DelegationTerminalizedExecution {
             spawn,
             wired,
@@ -517,6 +519,16 @@ pub struct DelegationExecutionOutcome {
     turn: WorkBoundedTurnResult,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retirement_error: Option<String>,
+    /// Whether the helper's retirement had not returned when the caller had
+    /// to be answered (see [`DelegationHelperRetirement::Pending`]). Written
+    /// only when it is so.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    retirement_pending: bool,
+    /// Whether the mob's member tool audience hides the helper from the
+    /// member the call was made for, as the run's seat recorded it (see
+    /// [`DelegationRunFailure::helper_hidden_from_caller`]).
+    #[serde(skip)]
+    helper_hidden_from_caller: Option<bool>,
     #[serde(skip)]
     live: Option<LiveDelegationTerminalEvidence>,
 }
@@ -542,10 +554,56 @@ impl DelegationExecutionOutcome {
         self.retirement_error.as_deref()
     }
 
+    /// What became of the helper: it was retired, its retirement returned
+    /// without having retired it ([`Self::retirement_error`] says why), or
+    /// its retirement had not returned when the caller had to be answered.
+    #[must_use]
+    pub const fn helper_retirement(&self) -> DelegationHelperRetirement {
+        if self.retirement_pending {
+            DelegationHelperRetirement::Pending
+        } else if self.retirement_error.is_some() {
+            DelegationHelperRetirement::Failed
+        } else {
+            DelegationHelperRetirement::Retired
+        }
+    }
+
+    /// Whether the mob's member tool audience hides the helper from the
+    /// member the call was made for, asked when the helper was seated, with
+    /// the labels of its roster row: the answer a surface gives the caller
+    /// about a helper that may have left the roster by now. `None` when the
+    /// audience was not asked: the delegation was not run for a caller's
+    /// bounded wait ([`DelegationExecutionService::execute`]).
+    #[must_use]
+    pub const fn helper_hidden_from_caller(&self) -> Option<bool> {
+        self.helper_hidden_from_caller
+    }
+
     #[must_use]
     pub fn live_terminal_evidence(&self) -> Option<&LiveDelegationTerminalEvidence> {
         self.live.as_ref()
     }
+}
+
+/// What became of the helper of a delegation that returned its result
+/// ([`DelegationExecutionOutcome::helper_retirement`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DelegationHelperRetirement {
+    /// The helper was retired before the delegation answered.
+    Retired,
+    /// The helper's retirement returned before the delegation answered
+    /// without having retired the helper:
+    /// [`DelegationExecutionOutcome::retirement_error`] says why. It
+    /// failed, or it outlasted the retirement's own budget and goes on (the
+    /// error says so, and names the stage it was in). The helper can still
+    /// be a member.
+    Failed,
+    /// The helper's retirement had not returned when the caller had to be
+    /// answered. The result is the completed turn's all the same; the
+    /// retirement goes on without the caller, and how it went is logged.
+    /// Only [`DelegationExecutionService::execute_within`] answers this.
+    Pending,
 }
 
 /// Failure stage for one delegated helper execution.
@@ -602,13 +660,6 @@ pub enum DelegationExecutionError {
     )]
     RunLost,
 }
-
-/// How long a run that was ended (its limit elapsed, or its caller stopped
-/// listening) waits, after the cancel, for the helper's turn to show that it
-/// had completed before the cancel landed. Such a turn shows at once. The
-/// cancel takes effect at the run's next boundary, so a run that is inside a
-/// model call or a tool call shows no terminal here; the retirement ends it.
-const ENDED_RUN_TERMINAL_REREAD: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// How long the retirement of a helper whose run was ended is retried.
 const ENDED_RUN_RETIRE_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
@@ -822,7 +873,10 @@ pub struct DelegationRunBounds {
     pub max_run: std::time::Duration,
     /// How long the caller of a run that ended without the helper's result
     /// waits, after `max_run`, for the helper's end before it is answered
-    /// [`DelegationHelperEnd::EndPending`].
+    /// [`DelegationHelperEnd::EndPending`]. The caller of a run whose
+    /// helper's turn completed waits until the same moment for the helper's
+    /// retirement before it is answered the result with the retirement
+    /// still under way ([`DelegationHelperRetirement::Pending`]).
     pub end_within: std::time::Duration,
     /// The member the call was made for, as the mob's member tool audience
     /// is asked whether it hides the helper from it; `None` for a call made
@@ -1092,9 +1146,60 @@ impl Drop for EndHelperOfLostRun {
 /// The answer one bounded run owes its caller.
 type RunAnswer = Result<DelegationExecutionOutcome, DelegationRunFailure>;
 
+/// What one bounded run tells its caller, in the order it comes to know it.
+enum RunReport {
+    /// The delegation is settled: this is the call's answer.
+    Settled(Box<RunAnswer>),
+    /// The helper's turn completed. `outcome` is the delegation's result,
+    /// whatever the helper's retirement then does: the run goes on to retire
+    /// the helper and says on `retired` how that went (the retirement's
+    /// error, if it returned one) once it has returned.
+    Completed {
+        outcome: Box<DelegationExecutionOutcome>,
+        retired: tokio::sync::oneshot::Receiver<Option<String>>,
+    },
+    /// The run reached its limit and ended its helper, and the turn's
+    /// terminal has not reached the run. `limit` is the answer of a run that
+    /// ended at its limit, with the end its helper came to. The run goes on
+    /// waiting for the terminal while its caller listens: a turn that had
+    /// completed before the cancel landed is the delegation's result all the
+    /// same, and is told on `settled`. A terminal that is no result ends
+    /// `settled` without a word, and `limit` stands.
+    Ended {
+        limit: Box<DelegationRunFailure>,
+        settled: tokio::sync::oneshot::Receiver<Box<DelegationExecutionOutcome>>,
+    },
+}
+
+/// The end of a bounded run that its caller listens on.
+type RunCaller = tokio::sync::oneshot::Sender<RunReport>;
+
+/// What the caller of a completed delegation read, when its own wait ended,
+/// on the channel its run tells the helper's retirement on (see
+/// [`DelegationExecutionService::retirement_told_by_now`]).
+#[derive(Debug, PartialEq, Eq)]
+enum RetirementToldByNow {
+    /// The run had not told the retirement's outcome: the retirement is
+    /// still under way.
+    NotYet,
+    /// The run had told it: the retirement's error, if it returned one.
+    Told(Option<String>),
+}
+
+/// What a bounded run that ends its helper without the turn's result knows
+/// of its own end.
+#[derive(Clone, Copy)]
+struct EndedRun {
+    /// The limit the run was given.
+    max_run: std::time::Duration,
+    /// Whether that limit elapsed. A run whose caller stopped listening
+    /// before the limit ends its helper too, and has nobody to answer.
+    limit_elapsed: bool,
+}
+
 /// Resolves when the caller of a run stopped listening; never, once the
 /// caller was answered.
-async fn caller_gone(caller: &mut Option<tokio::sync::oneshot::Sender<RunAnswer>>) {
+async fn caller_gone(caller: &mut Option<RunCaller>) {
     match caller.as_mut() {
         Some(caller) => caller.closed().await,
         None => std::future::pending().await,
@@ -1182,6 +1287,18 @@ impl DelegationExecutionService {
         seat: Option<&RunSeat>,
     ) -> Result<DelegationExecutionHandle, DelegationExecutionError> {
         tracing::debug!("delegation service received a bounded execution request");
+        // The wiring below marks the inboxes it sends its notices to, and
+        // the idle scan ends such a mark on an empty read only when no work
+        // guard stood beside that read (`idle_marks`). A bounded run holds
+        // its own guard across this call and hands in its seat; any other
+        // caller runs this in its own future, so the seating and wiring
+        // hold a guard here, to every way out of the call. A caller that
+        // drops the future ends it as cancelled by the caller.
+        let _seating = seat.is_none().then(|| {
+            self.handle
+                .work_guards
+                .take_caller_held("delegation_seating")
+        });
         let DelegationExecutionRequest {
             identity,
             task,
@@ -1568,12 +1685,27 @@ impl DelegationExecutionService {
         &self,
         terminal: &DelegationTerminalizedExecution,
     ) -> Result<(), MobError> {
-        if terminal.live_terminal_evidence().is_some() {
+        self.retire_terminal_worker(
+            &terminal.identity,
+            terminal.live_terminal_evidence().is_some(),
+        )
+        .await
+    }
+
+    /// [`Self::retire_terminalized`] of the worker `identity`, whose turn
+    /// reached its terminal; `live` says whether the worker was bound into a
+    /// generated live delegation lifecycle, which owns its retirement.
+    async fn retire_terminal_worker(
+        &self,
+        identity: &AgentIdentity,
+        live: bool,
+    ) -> Result<(), MobError> {
+        if live {
             return Err(MobError::Internal(
                 "live worker retirement requires generated retirement authority".to_string(),
             ));
         }
-        self.handle.retire(terminal.identity.clone()).await
+        self.handle.retire(identity.clone()).await
     }
 
     /// Release an exact terminal worker under generated retirement authority.
@@ -1682,12 +1814,323 @@ impl DelegationExecutionService {
                 wired,
                 turn,
                 retirement_error,
+                retirement_pending: false,
+                // No caller's bounded wait: the audience was not asked.
+                helper_hidden_from_caller: None,
                 live,
             }),
             DelegationTurnTerminal::Failed(error) => Err(DelegationExecutionError::Turn {
                 error,
                 retirement_error: retirement_error.map(MobError::Internal),
             }),
+        }
+    }
+
+    /// The helper's terminal has reached the run of a bounded delegation
+    /// ([`Self::execute_within`]): settle it with the run's caller.
+    ///
+    /// A completed turn is the delegation's answer whatever the helper's
+    /// retirement does afterwards, so the caller is told the result first.
+    /// The run then retires the helper and tells the caller how that went,
+    /// if the caller still waits: the caller hears the retirement's outcome
+    /// with the result when the retirement returned within its wait, and
+    /// answers the result with the retirement still under way when it did
+    /// not. A turn that failed is answered once its helper's retirement has
+    /// returned, as it always was.
+    async fn settle_run_terminal(
+        &self,
+        caller: Option<RunCaller>,
+        seat: &RunSeat,
+        terminal: DelegationTerminalizedExecution,
+    ) {
+        let DelegationTerminalizedExecution {
+            spawn,
+            wired,
+            identity,
+            terminal,
+            live,
+            abandon_guard,
+        } = terminal;
+        let (spawn, turn) = match (spawn, terminal) {
+            (Some(spawn), DelegationTurnTerminal::Completed(turn)) => (spawn, turn),
+            (spawn, terminal) => {
+                let settled = self
+                    .settle_terminal(DelegationTerminalizedExecution {
+                        spawn,
+                        wired,
+                        identity: identity.clone(),
+                        terminal,
+                        live,
+                        abandon_guard,
+                    })
+                    .await;
+                self.answer(caller, &identity, seat, settled);
+                return;
+            }
+        };
+        let live_worker = live.is_some();
+        let (retired_tx, retired_rx) = tokio::sync::oneshot::channel();
+        let outcome = DelegationExecutionOutcome {
+            spawn,
+            wired,
+            turn,
+            retirement_error: None,
+            retirement_pending: false,
+            helper_hidden_from_caller: Self::seat_audience(seat),
+            live,
+        };
+        let heard = caller.is_some_and(|caller| {
+            caller
+                .send(RunReport::Completed {
+                    outcome: Box::new(outcome),
+                    retired: retired_rx,
+                })
+                .is_ok()
+        });
+        #[cfg(any(test, feature = "test-support"))]
+        hold_run_if_requested(&identity, RunHoldPoint::TurnCompleted).await;
+        let retirement_error = self
+            .retire_terminal_worker(&identity, live_worker)
+            .await
+            .err()
+            .map(|error| error.to_string());
+        // The helper's retirement was asked for above; its debt is reported.
+        if let Some(guard) = abandon_guard {
+            guard.disarm();
+        }
+        if heard && retired_tx.send(retirement_error.clone()).is_ok() {
+            return;
+        }
+        self.log_unheard_retirement(&identity, heard, retirement_error.as_deref());
+    }
+
+    /// The retirement of a completed delegation's helper returned and its
+    /// caller no longer listens: `heard` says whether the caller had been
+    /// told the result.
+    fn log_unheard_retirement(
+        &self,
+        identity: &AgentIdentity,
+        heard: bool,
+        retirement_error: Option<&str>,
+    ) {
+        if heard {
+            // The caller has the result. It stopped waiting for the helper's
+            // retirement before the retirement returned.
+            tracing::warn!(
+                mob_id = %self.handle.mob_id(),
+                member = %identity,
+                retirement_error = ?retirement_error,
+                "the retirement of a completed delegation's helper returned after its caller had \
+                 been answered the result or had stopped listening"
+            );
+        } else {
+            tracing::warn!(
+                mob_id = %self.handle.mob_id(),
+                member = %identity,
+                settled = "the helper's turn completed",
+                retirement_error = ?retirement_error,
+                "a delegation settled with nobody left to answer"
+            );
+        }
+    }
+
+    /// The turn's terminal reached a run that is ending its helper (its
+    /// limit elapsed, or its caller stopped listening) before the helper's
+    /// end returned: settle it with the run's caller. `end` is the helper's
+    /// end under way: the answers of its cancel and of its scoped retire.
+    ///
+    /// A turn that had completed before the cancel landed is the
+    /// delegation's answer: the caller is told the result at once, and how
+    /// the helper's retirement went once the end has returned, as for a turn
+    /// that completed within the limit. Any other terminal is no result: the
+    /// run ended at its limit, and says so once the end has returned.
+    async fn settle_ended_run_terminal(
+        &self,
+        caller: Option<RunCaller>,
+        seat: &RunSeat,
+        terminal: DelegationTerminalizedExecution,
+        end: impl std::future::Future<Output = (Result<(), MobError>, SeatedRetire)>,
+        run: EndedRun,
+    ) {
+        let DelegationTerminalizedExecution {
+            spawn,
+            wired,
+            identity,
+            terminal,
+            live,
+            abandon_guard,
+        } = terminal;
+        let (spawn, turn) = match (spawn, terminal) {
+            (Some(spawn), DelegationTurnTerminal::Completed(turn)) => (spawn, turn),
+            _ => {
+                let (cancel, retire) = end.await;
+                // The helper's end was asked for by the run itself.
+                if let Some(guard) = abandon_guard {
+                    guard.disarm();
+                }
+                let ended = DelegationHelperEnded::of(cancel, retire);
+                self.answer_ended(caller, &identity, seat, run, ended);
+                return;
+            }
+        };
+        let (retired_tx, retired_rx) = tokio::sync::oneshot::channel();
+        let outcome = DelegationExecutionOutcome {
+            spawn,
+            wired,
+            turn,
+            retirement_error: None,
+            retirement_pending: false,
+            helper_hidden_from_caller: Self::seat_audience(seat),
+            live,
+        };
+        let heard = caller.is_some_and(|caller| {
+            caller
+                .send(RunReport::Completed {
+                    outcome: Box::new(outcome),
+                    retired: retired_rx,
+                })
+                .is_ok()
+        });
+        let (_cancel, retire) = end.await;
+        // The helper's end was asked for by the run itself.
+        if let Some(guard) = abandon_guard {
+            guard.disarm();
+        }
+        let retirement_error = match retire {
+            // Nothing of this run's is left to retire.
+            SeatedRetire::Retired | SeatedRetire::NotCurrent => None,
+            SeatedRetire::Failed(error) => Some(error.to_string()),
+        };
+        if heard && retired_tx.send(retirement_error.clone()).is_ok() {
+            return;
+        }
+        self.log_unheard_retirement(&identity, heard, retirement_error.as_deref());
+    }
+
+    /// The end of the helper of a run that ended without the turn's terminal
+    /// returned before that terminal reached the run: settle it with the
+    /// run's caller. `wait` is the run's wait for the terminal.
+    ///
+    /// A helper that could not be retired, or whose mob no longer runs, owes
+    /// the run no terminal: the answer is the limit's, at once. A helper that
+    /// is gone leaves its turn's terminal on its way: the caller is told the
+    /// end its helper came to, and the run goes on waiting for the terminal
+    /// while the caller listens. A turn that had completed before the cancel
+    /// landed is the delegation's result all the same. A caller whose own
+    /// wait ends first answers the limit, with that end.
+    async fn settle_ended_run(
+        &self,
+        caller: Option<RunCaller>,
+        seat: &RunSeat,
+        identity: &AgentIdentity,
+        (cancel, retire): (Result<(), MobError>, SeatedRetire),
+        wait: impl std::future::Future<Output = DelegationTerminalizedExecution>,
+        run: EndedRun,
+    ) {
+        let owes_terminal = matches!(retire, SeatedRetire::Retired | SeatedRetire::NotCurrent);
+        let ended = DelegationHelperEnded::of(cancel, retire);
+        let caller = match caller {
+            Some(caller) if run.limit_elapsed && owes_terminal => caller,
+            caller => {
+                self.answer_ended(caller, identity, seat, run, ended);
+                return;
+            }
+        };
+        let (settled_tx, settled_rx) = tokio::sync::oneshot::channel();
+        let limit = Self::run_failure(
+            seat,
+            DelegationExecutionError::MaxRunElapsed {
+                max_run: run.max_run,
+                ended: ended.clone(),
+            },
+        );
+        let told = caller.send(RunReport::Ended {
+            limit: Box::new(limit),
+            settled: settled_rx,
+        });
+        if told.is_err() {
+            self.answer_ended(None, identity, seat, run, ended);
+            return;
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        hold_run_if_requested(identity, RunHoldPoint::EndTold).await;
+        let mut settled_tx = settled_tx;
+        tokio::select! {
+            biased;
+            terminal = wait => {
+                let DelegationTerminalizedExecution {
+                    spawn,
+                    wired,
+                    identity: _,
+                    terminal,
+                    live,
+                    abandon_guard,
+                } = terminal;
+                // The helper's end was asked for by the run itself.
+                if let Some(guard) = abandon_guard {
+                    guard.disarm();
+                }
+                // A terminal that is no result ends `settled_tx` without a
+                // word: the limit's answer stands.
+                if let (Some(spawn), DelegationTurnTerminal::Completed(turn)) = (spawn, terminal) {
+                    let outcome = DelegationExecutionOutcome {
+                        spawn,
+                        wired,
+                        turn,
+                        retirement_error: None,
+                        retirement_pending: false,
+                        helper_hidden_from_caller: Self::seat_audience(seat),
+                        live,
+                    };
+                    if settled_tx.send(Box::new(outcome)).is_err() {
+                        self.log_unheard_retirement(identity, false, None);
+                    }
+                }
+            }
+            () = settled_tx.closed() => {
+                tracing::warn!(
+                    mob_id = %self.handle.mob_id(),
+                    member = %identity,
+                    helper = ended.end.as_str(),
+                    "the terminal of a delegated turn had not reached its run when the caller, \
+                     answered the run's limit, stopped waiting for it"
+                );
+            }
+        }
+    }
+
+    /// Answer the caller of a run that ended its helper without the turn's
+    /// result: the limit's answer when the limit elapsed and the caller
+    /// still listens, and a log line otherwise.
+    fn answer_ended(
+        &self,
+        caller: Option<RunCaller>,
+        identity: &AgentIdentity,
+        seat: &RunSeat,
+        run: EndedRun,
+        ended: DelegationHelperEnded,
+    ) {
+        if run.limit_elapsed && caller.is_some() {
+            self.answer(
+                caller,
+                identity,
+                seat,
+                Err(DelegationExecutionError::MaxRunElapsed {
+                    max_run: run.max_run,
+                    ended,
+                }),
+            );
+        } else {
+            tracing::warn!(
+                mob_id = %self.handle.mob_id(),
+                member = %identity,
+                limit_elapsed = run.limit_elapsed,
+                helper = ended.end.as_str(),
+                cancel_error = ?ended.cancel_error,
+                retirement_error = ?ended.retirement_error,
+                "a delegation ended without its helper's result; its caller had been answered \
+                 or had stopped listening when it ended its helper"
+            );
         }
     }
 
@@ -1712,7 +2155,12 @@ impl DelegationExecutionService {
     /// still in flight is answered at the limit, and a helper whose end
     /// takes longer than `bounds.end_within` is answered then: both as
     /// [`DelegationHelperEnd::EndPending`], with the task going on to end
-    /// the helper and logging how that went.
+    /// the helper and logging how that went. What the task told by the end
+    /// of the caller's wait is the caller's all the same: when that wait
+    /// ends, the caller closes the channel it listens on and reads it once
+    /// more, so an answer, a completed turn's result or a retirement told
+    /// in that instant is in the call's answer, and what the task tells
+    /// after it comes back to the task, which logs it.
     ///
     /// The task holds the limit's timer, the two ends it listens on (the
     /// helper's turn and the caller) and what its own spawn named, and no
@@ -1724,8 +2172,28 @@ impl DelegationExecutionService {
     /// it had seated.
     ///
     /// A turn that completed before the cancel landed is answered as the
-    /// completed delegation, limit or not. With nobody left to answer, the
-    /// way the delegation settled is logged.
+    /// completed delegation, limit or not, whenever its terminal reaches
+    /// the task: the task ends the helper and goes on waiting for the
+    /// terminal beside that and, once the helper is gone, for as long as the
+    /// caller listens. A caller whose wait ends before that terminal is
+    /// answered the limit, with the end its helper came to. A helper that
+    /// could not be retired, or whose mob no longer runs, owes the task no
+    /// terminal: the limit is answered once its end has returned. With
+    /// nobody left to answer, the way the delegation settled is logged.
+    ///
+    /// A completed turn is the delegation's answer whatever the helper's
+    /// retirement then does. The task tells the caller the result as soon as
+    /// it has the turn's terminal, retires the helper, and tells the caller
+    /// how that went. A retirement that returns within `bounds.max_run` and
+    /// `bounds.end_within` of this call is in the answer, as it always was:
+    /// the helper is gone when the call answers, or
+    /// [`DelegationExecutionOutcome::retirement_error`] says why it is not.
+    /// One that has not returned by then is answered then, with the result
+    /// ([`DelegationHelperRetirement::Pending`]): the retirement goes on
+    /// without the caller, and how it went is logged. A turn that failed is
+    /// answered once its helper's retirement has returned, so a retirement
+    /// that outlasts the caller's wait still answers such a call
+    /// [`DelegationHelperEnd::EndPending`].
     ///
     /// The helper's own tool calls are bounded by what the caller has left
     /// of `bounds.max_run`, less [`Self::HELPER_REPORT_RESERVE`]: a slow tool
@@ -1753,21 +2221,117 @@ impl DelegationExecutionService {
         }
         let max_run = bounds.max_run;
         let answer_by = max_run.saturating_add(bounds.end_within);
-        let (answer_tx, answer_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(self.clone().own_run(request, bounds, answer_tx));
-        match tokio::time::timeout(answer_by, answer_rx).await {
-            Ok(Ok(answer)) => answer,
+        let (report_tx, mut report_rx) = tokio::sync::oneshot::channel();
+        // The run goes on after the caller is answered, to end its helper:
+        // it holds a work guard from here to its end.
+        let work_guard = self.handle.work_guards.take("delegation_run");
+        tokio::spawn(work_guard.settled_after(self.clone().own_run(request, bounds, report_tx)));
+        // The one deadline of the call: how long the caller waits for its
+        // run, whatever the run has told it by then.
+        let deadline = tokio::time::sleep(answer_by);
+        tokio::pin!(deadline);
+        let report = tokio::select! {
+            biased;
+            report = &mut report_rx => report,
+            // The caller's wait is over. What the run told by now is the
+            // caller's all the same, and is answered below as if it had come
+            // a moment earlier. A run that has told nothing has not settled
+            // in the time the caller waits for it: the closed receiver tells
+            // the task that nobody listens any more, which ends the helper
+            // if that is not under way already.
+            () = &mut deadline => match Self::told_by_now(&mut report_rx) {
+                Some(report) => Ok(report),
+                None => {
+                    return Err(unseated(DelegationExecutionError::MaxRunElapsed {
+                        max_run,
+                        ended: DelegationHelperEnded::pending(),
+                    }));
+                }
+            },
+        };
+        match report {
+            Ok(RunReport::Settled(answer)) => *answer,
+            // The helper's turn completed: its result is the call's answer.
+            // The caller goes on waiting, until the same deadline, for the
+            // helper's retirement.
+            Ok(RunReport::Completed {
+                outcome,
+                mut retired,
+            }) => {
+                let mut outcome = *outcome;
+                tokio::select! {
+                    biased;
+                    ended = &mut retired => match ended {
+                        Ok(retirement_error) => outcome.retirement_error = retirement_error,
+                        // The run's task was lost after it had told the
+                        // turn's result: its guard ends the helper without
+                        // the caller.
+                        Err(_) => outcome.retirement_pending = true,
+                    },
+                    // The retirement has not returned in the time the caller
+                    // waits for it: it goes on without the caller.
+                    () = &mut deadline => match Self::retirement_told_by_now(&mut retired) {
+                        RetirementToldByNow::Told(retirement_error) => {
+                            outcome.retirement_error = retirement_error;
+                        }
+                        RetirementToldByNow::NotYet => outcome.retirement_pending = true,
+                    },
+                }
+                Ok(outcome)
+            }
+            // The run reached its limit and ended its helper, and the turn's
+            // terminal has not reached the run. The caller goes on waiting
+            // for it until the same deadline.
+            Ok(RunReport::Ended { limit, mut settled }) => {
+                tokio::select! {
+                    biased;
+                    result = &mut settled => match result {
+                        // The turn had completed before the cancel landed.
+                        Ok(outcome) => Ok(*outcome),
+                        // The terminal reached the run and is no result, or
+                        // the run's task was lost: the run ended at its
+                        // limit, and its helper came to the end it said.
+                        Err(_) => Err(*limit),
+                    },
+                    // The terminal has not reached the run in the time the
+                    // caller waits: the same answer, unless the run told a
+                    // completed turn's result by now.
+                    () = &mut deadline => match Self::told_by_now(&mut settled) {
+                        Some(outcome) => Ok(*outcome),
+                        None => Err(*limit),
+                    },
+                }
+            }
             // The run's task ended without answering: it unwound, or its
             // runtime is shutting down.
-            Ok(Err(_)) => Err(unseated(DelegationExecutionError::RunLost)),
-            // The run's task has not settled in the time the caller waits
-            // for it. Dropping the receiver tells the task that nobody
-            // listens any more, which ends the helper if that is not under
-            // way already.
-            Err(_) => Err(unseated(DelegationExecutionError::MaxRunElapsed {
-                max_run,
-                ended: DelegationHelperEnded::pending(),
-            })),
+            Err(_) => Err(unseated(DelegationExecutionError::RunLost)),
+        }
+    }
+
+    /// What a caller whose own wait has ended reads on a channel its run
+    /// tells one thing on: the run's report, a completed turn's result
+    /// after the run's limit, or how the helper's retirement went.
+    ///
+    /// The channel is closed first, so that the run's send and this read
+    /// cannot miss each other: what the run told before the close is read
+    /// here and is the caller's answer, and what it tells after it is
+    /// refused to the run, which logs it. Nothing told is in neither.
+    fn told_by_now<T>(told: &mut tokio::sync::oneshot::Receiver<T>) -> Option<T> {
+        told.close();
+        told.try_recv().ok()
+    }
+
+    /// What the caller of a completed delegation knows of its helper's
+    /// retirement at the moment its own wait has ended, with `retired` the
+    /// channel its run tells the retirement's outcome on
+    /// ([`Self::told_by_now`]). [`RetirementToldByNow::NotYet`]: the caller
+    /// answers that the retirement is still under way.
+    fn retirement_told_by_now(
+        retired: &mut tokio::sync::oneshot::Receiver<Option<String>>,
+    ) -> RetirementToldByNow {
+        match Self::told_by_now(retired) {
+            Some(retirement_error) => RetirementToldByNow::Told(retirement_error),
+            None => RetirementToldByNow::NotYet,
         }
     }
 
@@ -1777,7 +2341,7 @@ impl DelegationExecutionService {
         self,
         request: DelegationExecutionRequest,
         bounds: DelegationRunBounds,
-        answer_tx: tokio::sync::oneshot::Sender<RunAnswer>,
+        report_tx: RunCaller,
     ) {
         // The run holds its mob while it owes a helper its end: an owner
         // lease, taken before the helper is seated and dropped when the run
@@ -1810,7 +2374,7 @@ impl DelegationExecutionService {
             Arc::clone(&seat),
             owner.clone(),
         );
-        self.settle_run(request, bounds.max_run, &seat, answer_tx)
+        self.settle_run(request, bounds.max_run, &seat, report_tx)
             .await;
         // The run is over: a helper it could not retire waits for nobody.
         seat.lift_tool_bound();
@@ -1825,11 +2389,11 @@ impl DelegationExecutionService {
         request: DelegationExecutionRequest,
         max_run: std::time::Duration,
         seat: &RunSeat,
-        answer_tx: tokio::sync::oneshot::Sender<RunAnswer>,
+        report_tx: RunCaller,
     ) {
         let identity = request.identity.clone();
         // `None` once the caller was answered or stopped listening.
-        let mut caller = Some(answer_tx);
+        let mut caller = Some(report_tx);
         let limit = tokio::time::sleep(max_run);
         tokio::pin!(limit);
         let mut limit_elapsed = false;
@@ -1891,8 +2455,7 @@ impl DelegationExecutionService {
             tokio::select! {
                 biased;
                 terminal = &mut wait => {
-                    let settled = self.settle_terminal(terminal).await;
-                    self.answer(caller.take(), &identity, seat, settled);
+                    self.settle_run_terminal(caller.take(), seat, terminal).await;
                     return;
                 }
                 () = &mut limit => limit_elapsed = true,
@@ -1903,42 +2466,57 @@ impl DelegationExecutionService {
         if limit_elapsed {
             hold_run_if_requested(&identity, RunHoldPoint::LimitElapsed).await;
         }
+        // The run ends without its helper's result so far. It ends its
+        // helper (a cancel of the helper's work, then the helper's
+        // retirement), and beside that it goes on waiting for the turn's
+        // terminal: a turn that had completed before the cancel landed is
+        // the delegation's answer, whenever its terminal reaches the run.
+        let run = EndedRun {
+            max_run,
+            limit_elapsed,
+        };
         // The cleanup of a member the engine itself seated for one call, as
         // for a fork child past its limit: not an agent's cancel.
         let cleanup = self.handle.bounded_child_cleanup_authority();
-        let cancel = cleanup
-            .cancel_all_work(seated.runtime_id.clone(), seated.fence_token)
+        let end = async {
+            let cancel = cleanup
+                .cancel_all_work(seated.runtime_id.clone(), seated.fence_token)
+                .await;
+            let retire = self.retire_seated(&cleanup, &identity, seat, &seated).await;
+            (cancel, retire)
+        };
+        tokio::pin!(end);
+        // A terminal that is ready wins over an end that returned at the
+        // same time.
+        let ended = tokio::select! {
+            biased;
+            terminal = &mut wait => {
+                self.settle_ended_run_terminal(caller.take(), seat, terminal, &mut end, run)
+                    .await;
+                return;
+            }
+            ended = &mut end => ended,
+        };
+        self.settle_ended_run(caller.take(), seat, &identity, ended, &mut wait, run)
             .await;
-        if let Ok(terminal) = tokio::time::timeout(ENDED_RUN_TERMINAL_REREAD, &mut wait).await
-            && matches!(terminal.terminal(), DelegationTurnTerminal::Completed(_))
-        {
-            // The turn had completed before the cancel landed: its result
-            // is committed and is the delegation's answer.
-            let settled = self.settle_terminal(terminal).await;
-            self.answer(caller.take(), &identity, seat, settled);
-            return;
+    }
+
+    /// The failure a bounded run answers its caller, with what the run read
+    /// of the helper it seated.
+    fn run_failure(seat: &RunSeat, error: DelegationExecutionError) -> DelegationRunFailure {
+        let seated = seat.seated();
+        DelegationRunFailure {
+            error,
+            helper_session_id: seated.as_ref().and_then(|seated| seated.session_id.clone()),
+            helper_hidden_from_caller: seated.as_ref().and_then(|seated| seated.hidden_from_caller),
         }
-        let retire = self.retire_seated(&cleanup, &identity, seat, &seated).await;
-        let ended = DelegationHelperEnded::of(cancel, retire);
-        if limit_elapsed && caller.is_some() {
-            self.answer(
-                caller.take(),
-                &identity,
-                seat,
-                Err(DelegationExecutionError::MaxRunElapsed { max_run, ended }),
-            );
-        } else {
-            tracing::warn!(
-                mob_id = %self.handle.mob_id(),
-                member = %identity,
-                limit_elapsed,
-                helper = ended.end.as_str(),
-                cancel_error = ?ended.cancel_error,
-                retirement_error = ?ended.retirement_error,
-                "a delegation ended without its helper's result; its caller had been answered \
-                 or had stopped listening when it ended its helper"
-            );
-        }
+    }
+
+    /// The member tool audience's answer for the helper a bounded run
+    /// seated, as the run's seat holds it: what a completed delegation's
+    /// outcome carries for its caller.
+    fn seat_audience(seat: &RunSeat) -> Option<bool> {
+        seat.seated().and_then(|seated| seated.hidden_from_caller)
     }
 
     /// Answer the caller of one bounded delegation. A caller that was
@@ -1946,21 +2524,18 @@ impl DelegationExecutionService {
     /// settlement is logged instead.
     fn answer(
         &self,
-        caller: Option<tokio::sync::oneshot::Sender<RunAnswer>>,
+        caller: Option<RunCaller>,
         identity: &AgentIdentity,
         seat: &RunSeat,
         settled: Result<DelegationExecutionOutcome, DelegationExecutionError>,
     ) {
-        let seated = seat.seated();
-        let answer = settled.map_err(|error| DelegationRunFailure {
-            error,
-            helper_session_id: seated.as_ref().and_then(|seated| seated.session_id.clone()),
-            helper_hidden_from_caller: seated.as_ref().and_then(|seated| seated.hidden_from_caller),
-        });
+        let answer = settled.map_err(|error| Self::run_failure(seat, error));
         let unheard = match caller {
-            Some(caller) => match caller.send(answer) {
+            Some(caller) => match caller.send(RunReport::Settled(Box::new(answer))) {
                 Ok(()) => return,
-                Err(unheard) => unheard,
+                Err(RunReport::Settled(unheard)) => *unheard,
+                // What comes back is what was sent: a settled answer.
+                Err(RunReport::Completed { .. } | RunReport::Ended { .. }) => return,
             },
             None => answer,
         };
@@ -2268,6 +2843,36 @@ impl DelegationExecutionService {
             return false;
         }
 
+        // The notice below goes into the parent's inbox. The parent is wired
+        // as an external peer and this site holds no session of it; where a
+        // member of this mob hosted here carries the parent's peer id, the
+        // parent is that member, and its inbox is marked for the idle scan
+        // (see `idle_marks`): the object handed in with the delegation, and
+        // the member's object as it is looked up before and after the send.
+        // A parent outside this mob is no member of it: nothing is marked.
+        let parent_member_session = self
+            .handle
+            .roster()
+            .await
+            .list()
+            .find(|entry| entry.peer_id() == Some(parent.peer_id))
+            .and_then(|entry| entry.bridge_session_id().cloned());
+        let mark_parent_inbox = |object: &Arc<dyn meerkat_core::agent::CommsRuntime>| {
+            if let Some(session_id) = parent_member_session.as_ref() {
+                self.handle.idle_marks.note_inbox_handover(
+                    session_id,
+                    object,
+                    None,
+                    super::idle_marks::HandoverSite::HelperParentNotice,
+                );
+            }
+        };
+        mark_parent_inbox(&parent.comms_runtime);
+        if let Some(session_id) = parent_member_session.as_ref()
+            && let Some(current) = self.handle.session_service.comms_runtime(session_id).await
+        {
+            mark_parent_inbox(&current);
+        }
         let notify_parent = notify_peer_added(
             &helper_runtime,
             &parent.comms_name,
@@ -2276,8 +2881,37 @@ impl DelegationExecutionService {
             &peer_description,
         )
         .await;
+        if let Some(session_id) = parent_member_session.as_ref()
+            && let Some(current) = self.handle.session_service.comms_runtime(session_id).await
+        {
+            mark_parent_inbox(&current);
+        }
         let (parent_peer, parent_role, parent_description) =
             synthetic_parent_peer_added_fields(&parent.comms_name);
+        // The notice below goes into the helper's inbox. It is addressed by
+        // the helper's comms name, so it lands in the object that holds the
+        // name when it is sent: the object read above is marked for the idle
+        // scan (see `idle_marks`), and the helper's object is looked up
+        // again before and after the send and marked too (one mark when they
+        // are one object), so a handle replaced once around the send is
+        // covered whichever side it fell on.
+        let mark_helper_inbox = |object: &Arc<dyn meerkat_core::agent::CommsRuntime>| {
+            self.handle.idle_marks.note_inbox_handover(
+                &helper_bridge_session_id,
+                object,
+                None,
+                super::idle_marks::HandoverSite::HelperWiring,
+            );
+        };
+        mark_helper_inbox(&helper_runtime);
+        if let Some(current) = self
+            .handle
+            .session_service
+            .comms_runtime(&helper_bridge_session_id)
+            .await
+        {
+            mark_helper_inbox(&current);
+        }
         let notify_helper = notify_peer_added(
             &parent.comms_runtime,
             &helper_comms_name,
@@ -2286,6 +2920,14 @@ impl DelegationExecutionService {
             &parent_description,
         )
         .await;
+        if let Some(current) = self
+            .handle
+            .session_service
+            .comms_runtime(&helper_bridge_session_id)
+            .await
+        {
+            mark_helper_inbox(&current);
+        }
         if !(notify_parent && notify_helper) {
             tracing::warn!(
                 mob_id = %self.handle.definition().id,
@@ -2310,6 +2952,16 @@ enum RunHoldPoint {
     Seated,
     /// Once the run limit has elapsed, before the helper is cancelled.
     LimitElapsed,
+    /// Once the helper's turn has completed and the run has told its caller
+    /// the result, before the helper's retirement.
+    TurnCompleted,
+    /// Once the helper's turn has reached its terminal, before the run that
+    /// waits for the terminal has it.
+    TerminalReached,
+    /// Once a run that reached its limit has ended its helper and told its
+    /// caller the end the helper came to, before it goes on waiting for the
+    /// turn's terminal.
+    EndTold,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -2364,6 +3016,42 @@ pub fn hold_delegation_limit_for_test(identity: AgentIdentity) -> DelegationRunH
 #[doc(hidden)]
 pub fn hold_delegation_start_for_test(identity: AgentIdentity) -> DelegationRunHoldEnds {
     hold_run_for_test(identity, RunHoldPoint::Seated)
+}
+
+/// Hold the next bounded delegation of the helper `identity` once the
+/// helper's turn has completed and the run has told its caller the result,
+/// before the run retires the helper: what a retirement that does not end
+/// while the caller waits looks like to the call. The ends are those of
+/// [`hold_delegation_limit_for_test`]. Exposed only by test builds, for the
+/// rows of a completed turn whose helper's retirement outlasts the caller's
+/// wait.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn hold_delegation_retirement_for_test(identity: AgentIdentity) -> DelegationRunHoldEnds {
+    hold_run_for_test(identity, RunHoldPoint::TurnCompleted)
+}
+
+/// Hold the terminal of the next delegated turn of the helper `identity` on
+/// its way to the run that waits for it: the turn has reached its terminal,
+/// and the run does not have it yet. What a terminal that reaches the run
+/// late looks like to the run, whatever makes it late. The ends are those of
+/// [`hold_delegation_limit_for_test`]. Exposed only by test builds, for the
+/// rows of a turn whose terminal reaches its run after the run's limit.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn hold_delegation_terminal_for_test(identity: AgentIdentity) -> DelegationRunHoldEnds {
+    hold_run_for_test(identity, RunHoldPoint::TerminalReached)
+}
+
+/// Hold the next bounded delegation of the helper `identity` once its run,
+/// past its limit, has ended the helper and told its caller the end the
+/// helper came to, before the run goes on waiting for the turn's terminal:
+/// the moment from which the caller's answer no longer depends on how fast
+/// the run's task is. The ends are those of
+/// [`hold_delegation_limit_for_test`]. For this crate's own rows.
+#[cfg(test)]
+pub(crate) fn hold_delegation_end_told_for_test(identity: AgentIdentity) -> DelegationRunHoldEnds {
+    hold_run_for_test(identity, RunHoldPoint::EndTold)
 }
 
 /// Make the task of the next bounded delegation of the helper `identity`
@@ -2531,6 +3219,70 @@ mod helper_end_tests {
         assert_eq!(slot.get(), None, "the bound is lifted with the run");
         seat.lift_tool_bound();
         assert_eq!(slot.get(), None);
+    }
+
+    /// The caller of a completed delegation whose own wait has ended, and a
+    /// retirement that returned in that instant: the run told its outcome
+    /// before the caller stopped listening, so the outcome is in the
+    /// caller's answer, and the run, whose send went through, does not log
+    /// it. A retirement that returns after that instant is refused to the
+    /// run, which logs it: no outcome is in neither.
+    #[test]
+    fn a_retirement_told_as_the_callers_wait_ends_is_in_the_answer_or_refused_to_the_run() {
+        // Told before the caller stopped listening: in the answer.
+        for told in [None, Some("the session archive failed".to_string())] {
+            let (retired_tx, mut retired_rx) = tokio::sync::oneshot::channel();
+            assert!(retired_tx.send(told.clone()).is_ok());
+            assert_eq!(
+                DelegationExecutionService::retirement_told_by_now(&mut retired_rx),
+                RetirementToldByNow::Told(told),
+                "a retirement's outcome told before the caller stopped listening is the \
+                 caller's answer"
+            );
+        }
+
+        // Not told yet: the caller answers that the retirement is under
+        // way, and a later outcome comes back to the run.
+        let (retired_tx, mut retired_rx) = tokio::sync::oneshot::channel::<Option<String>>();
+        assert_eq!(
+            DelegationExecutionService::retirement_told_by_now(&mut retired_rx),
+            RetirementToldByNow::NotYet
+        );
+        assert!(
+            retired_tx.send(None).is_err(),
+            "an outcome told after the caller stopped listening comes back to the run, which \
+             logs it"
+        );
+    }
+
+    /// The caller of a run that ended at its limit, whose own wait has ended
+    /// too, and a completed turn's result that reached the run in that
+    /// instant: the run told it before the caller stopped listening, so it
+    /// is the caller's answer. A result told after that instant comes back
+    /// to the run, which logs it: no result is in neither.
+    #[test]
+    fn a_result_told_as_the_callers_wait_ends_is_the_answer_or_refused_to_the_run() {
+        // Told before the caller stopped listening: the caller's answer.
+        let (settled_tx, mut settled_rx) = tokio::sync::oneshot::channel();
+        assert!(settled_tx.send(Box::new("the turn's result")).is_ok());
+        assert_eq!(
+            DelegationExecutionService::told_by_now(&mut settled_rx),
+            Some(Box::new("the turn's result")),
+            "a result the run told before the caller stopped listening is the caller's answer"
+        );
+
+        // Not told yet: the caller answers the limit, and a later result
+        // comes back to the run.
+        let (settled_tx, mut settled_rx) = tokio::sync::oneshot::channel::<Box<&str>>();
+        assert_eq!(
+            DelegationExecutionService::told_by_now(&mut settled_rx),
+            None
+        );
+        assert!(
+            settled_tx.send(Box::new("the turn's result")).is_err(),
+            "a result told after the caller stopped listening comes back to the run, which logs \
+             it"
+        );
     }
     use crate::MobState;
 

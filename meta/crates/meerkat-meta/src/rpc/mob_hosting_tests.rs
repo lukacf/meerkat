@@ -64,6 +64,58 @@ async fn launched_keeping(
     stored: bool,
     metadata: Arc<dyn crate::runtime::PersistentMetadataStore>,
 ) -> UnifiedRuntime {
+    launched_on(
+        temp,
+        mob_id,
+        stored,
+        metadata,
+        Arc::new(meerkat_client::TestClient::default()),
+    )
+    .await
+}
+
+/// [`launched_keeping`] whose members run on `model`.
+async fn launched_on(
+    temp: &tempfile::TempDir,
+    mob_id: &str,
+    stored: bool,
+    metadata: Arc<dyn crate::runtime::PersistentMetadataStore>,
+    model: Arc<dyn meerkat_client::LlmClient>,
+) -> UnifiedRuntime {
+    launched_with_its_machine(temp, mob_id, stored, metadata, model)
+        .await
+        .0
+}
+
+/// [`launched_on`], with the runtime machine the launch's sessions run on.
+async fn launched_with_its_machine(
+    temp: &tempfile::TempDir,
+    mob_id: &str,
+    stored: bool,
+    metadata: Arc<dyn crate::runtime::PersistentMetadataStore>,
+    model: Arc<dyn meerkat_client::LlmClient>,
+) -> (UnifiedRuntime, Arc<meerkat_runtime::MeerkatMachine>) {
+    let (mut runtime, machine) = bootstrapped_on(temp, mob_id, stored, metadata, model).await;
+    // What a gateway without an identity plane does after its bootstrap: a
+    // launch mob an earlier host of the same state stopped at its shutdown
+    // is run again.
+    runtime
+        .activate_without_identity_context()
+        .await
+        .expect("the launch runs its mob");
+    (runtime, machine)
+}
+
+/// The bootstrap of [`launched_on`], before the launch runs its mob or
+/// installs an identity plane, with the runtime machine its sessions run
+/// on.
+async fn bootstrapped_on(
+    temp: &tempfile::TempDir,
+    mob_id: &str,
+    stored: bool,
+    metadata: Arc<dyn crate::runtime::PersistentMetadataStore>,
+    model: Arc<dyn meerkat_client::LlmClient>,
+) -> (UnifiedRuntime, Arc<meerkat_runtime::MeerkatMachine>) {
     let definition = definition(mob_id);
     let store: Arc<dyn meerkat_runtime::RuntimeStore> =
         Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
@@ -107,7 +159,7 @@ async fn launched_keeping(
         )
     };
     let spec = MobBootstrapSpec::declared(definition, launch_store, service)
-        .with_session_runtime_adapter(machine)
+        .with_session_runtime_adapter(Arc::clone(&machine))
         .expect("the launch adopts the runtime machine")
         .with_runtime_delivery(MobRuntimeDelivery::new(store, jobs))
         .with_agent_mob_tools(Arc::new(std::sync::RwLock::new(None)))
@@ -116,9 +168,9 @@ async fn launched_keeping(
         .with_options(MobBootstrapOptions {
             allow_ephemeral_sessions: false,
             notify_orchestrator_on_resume: true,
-            default_llm_client: Some(Arc::new(meerkat_client::TestClient::default())),
+            default_llm_client: Some(model),
         });
-    let mut runtime = Box::pin(UnifiedRuntime::bootstrap_with_options(
+    let runtime = Box::pin(UnifiedRuntime::bootstrap_with_options(
         spec,
         MetaConfig {
             modules: Vec::new(),
@@ -135,14 +187,7 @@ async fn launched_keeping(
     ))
     .await
     .expect("a runtime over a declared store");
-    // What a gateway without an identity plane does after its bootstrap: a
-    // launch mob an earlier host of the same state stopped at its shutdown
-    // is run again.
-    runtime
-        .activate_without_identity_context()
-        .await
-        .expect("the launch runs its mob");
-    runtime
+    (runtime, machine)
 }
 
 /// The launch's mob set.
@@ -210,6 +255,29 @@ async fn listed(host: &UnifiedRuntime) -> Vec<Value> {
 /// The entry of `meta/mobs/get` for `mob_id`.
 async fn got(host: &UnifiedRuntime, mob_id: &str) -> Value {
     result(host, "meta/mobs/get", json!({"mob_id": mob_id})).await["mob"].clone()
+}
+
+/// The entry of `mob_id` once it reads `quarantined`: the fact a row waits
+/// for when the store is judged by a task of the host and not by the row's
+/// own request. The bound is a hang guard: a store that is never judged
+/// fails the row here, with the entry last read.
+async fn got_once_quarantined(host: &UnifiedRuntime, mob_id: &str) -> Value {
+    let mut last = Value::Null;
+    let judged = tokio::time::timeout(Duration::from_mins(1), async {
+        loop {
+            last = got(host, mob_id).await;
+            if last["state"] == json!("quarantined") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        judged.is_ok(),
+        "the host never judged the store of {mob_id}; its entry last read: {last}"
+    );
+    last
 }
 
 /// Whether `error` is the stdio dispatch's refusal of an id the host does
@@ -409,6 +477,7 @@ async fn a_method_that_acts_on_one_mob_never_takes_the_launch_mob_for_want_of_an
 
     for method in [
         "meta/mobs/get",
+        "meta/mobs/standing",
         "meta/mobs/lifecycle",
         "meta/mobs/redefine",
         "meta/mobs/destroy",
@@ -971,6 +1040,7 @@ fn a_candidate_launch_refuses_the_changes_and_answers_the_reads() {
         ("meta/mobs/destroy", true),
         ("meta/mobs/list", false),
         ("meta/mobs/get", false),
+        ("meta/mobs/standing", false),
     ] {
         assert_eq!(
             crate::rpc::candidate_launch_refuses(method, &json!({}), None),
@@ -986,8 +1056,8 @@ fn a_candidate_launch_refuses_the_changes_and_answers_the_reads() {
 /// request resolves a second mob is one of the two things a host needs;
 /// the other is its own: its launch declared its mob to its mob set. The
 /// set of this host exists and holds no launch mob, so its mobs are not
-/// this host's to list, create or destroy. Each of the six is answered as
-/// a method the gateway does not know, on both doors, and nothing is
+/// this host's to list, create or destroy. Each of the seven is answered
+/// as a method the gateway does not know, on both doors, and nothing is
 /// stopped or destroyed.
 #[tokio::test]
 async fn a_host_whose_launch_declared_its_mob_to_no_mob_set_serves_nothing_though_its_requests_resolve_a_second_mob()
@@ -1015,6 +1085,7 @@ async fn a_host_whose_launch_declared_its_mob_to_no_mob_set_serves_nothing_thoug
             ("meta/mobs/list", json!({})),
             ("meta/mobs/create", json!({"mob_config": config(&id("s"))})),
             ("meta/mobs/get", json!({"mob_id": default_mob})),
+            ("meta/mobs/standing", json!({"mob_id": default_mob})),
             (
                 "meta/mobs/lifecycle",
                 json!({"mob_id": default_mob, "action": "stop"}),
@@ -1177,6 +1248,14 @@ async fn the_console_serves_the_methods_over_the_mobs_of_the_host() {
         json!(listed(&host).await),
         "the console and the host list the same mobs"
     );
+    let of_the_host = stood(&host, &second, "idle").await;
+    assert_eq!(of_the_host["standing"], json!("idle"), "{of_the_host}");
+    assert_eq!(
+        console_result(&app, "meta/mobs/standing", json!({"mob_id": second})).await,
+        withheld(&second),
+        "the console answers the standing; its caller is no administrator and reads the \
+         withheld answer"
+    );
     let stopped = console_result(
         &app,
         "meta/mobs/lifecycle",
@@ -1195,7 +1274,7 @@ async fn the_console_serves_the_methods_over_the_mobs_of_the_host() {
     assert_eq!(destroyed["mob_id"], json!(second));
     assert_eq!(listed(&host).await.len(), 1, "the host has one mob again");
 
-    for method in ["meta/mobs/get", "meta/mobs/destroy"] {
+    for method in ["meta/mobs/get", "meta/mobs/standing", "meta/mobs/destroy"] {
         let error = console_refusal(&app, method, json!({"mob_id": second})).await;
         assert_eq!(error["code"], json!(-32602), "{method}: {error}");
         assert_eq!(
@@ -1824,6 +1903,14 @@ async fn a_read_only_console_refuses_the_changes_and_answers_the_reads() {
         console_result(&app, "meta/mobs/get", json!({"mob_id": second})).await["mob"],
         got(&host, &second).await
     );
+    let of_the_host = stood(&host, &second, "idle").await;
+    assert_eq!(of_the_host["standing"], json!("idle"), "{of_the_host}");
+    assert_eq!(
+        console_result(&app, "meta/mobs/standing", json!({"mob_id": second})).await,
+        withheld(&second),
+        "the standing is a read: a read-only console answers it, to a caller who is no \
+         administrator with the withheld answer"
+    );
     for (method, params) in [
         ("meta/mobs/create", json!({"mob_config": config(&id("t"))})),
         (
@@ -1856,6 +1943,2892 @@ async fn a_read_only_console_refuses_the_changes_and_answers_the_reads() {
     shut_down(&host, &[&second]).await;
 }
 
+/// The answer of `meta/mobs/standing` for `mob_id`, asked until its
+/// `standing` is `word`: what a create, a spawn or a stop left behind
+/// drains on the mob's own loop. An `unknown` on the way names its cause.
+pub(crate) async fn stood(host: &UnifiedRuntime, mob_id: &str, word: &str) -> Value {
+    let mut last = Value::Null;
+    let waited = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let answered = result(host, "meta/mobs/standing", json!({"mob_id": mob_id})).await;
+            if answered["standing"] == json!(word) {
+                break answered;
+            }
+            if answered["standing"] == json!("unknown") {
+                assert!(
+                    answered["causes"]
+                        .as_array()
+                        .is_some_and(|causes| !causes.is_empty()),
+                    "an unknown standing names its cause: {answered}"
+                );
+            }
+            last = answered;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    waited.unwrap_or_else(|elapsed| {
+        panic!("the mob {mob_id} never stood {word} ({elapsed}); last answer: {last}")
+    })
+}
+
+/// The four counts of a standing, all at zero.
+fn zero_counts() -> Value {
+    json!({
+        "roster_transitions": 0,
+        "runs": 0,
+        "parked_admission": 0,
+        "foreground_owners": 0,
+    })
+}
+
+/// `standing` hands on the mob set's own answer for a mob of the host,
+/// member for member: the launch mob and a mob the host created read
+/// `idle` with the four counts at zero and no cause, a stopped mob reads
+/// `stopped`, a mob a member created is answered too, and each answer is
+/// the one `MobMcpState::mob_standing` gives at that moment. An id the host
+/// does not have is the dispatch's refusal of such an id and never the mob
+/// set's word for an absent mob; a member the request does not have is
+/// invalid params.
+#[tokio::test]
+async fn standing_hands_on_the_mob_sets_answer_for_a_mob_of_the_host() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let launch_mob = id("m");
+    let host = host(&temp, &launch_mob).await;
+    let set = set_of(&host);
+    let of_the_set = |mob_id: String| {
+        let set = Arc::clone(&set);
+        async move {
+            json!(
+                set.mob_standing(&MobId::from(mob_id.as_str()))
+                    .await
+                    .expect("the mob set answers the standing")
+            )
+        }
+    };
+
+    let idle = stood(&host, &launch_mob, "idle").await;
+    assert_eq!(
+        idle,
+        json!({"mob_id": launch_mob, "standing": "idle", "counts": zero_counts()}),
+        "a quiet launch mob: the word, its counts, no reason and no cause"
+    );
+    assert_eq!(
+        idle,
+        of_the_set(launch_mob.clone()).await,
+        "the method answers what the mob set answers"
+    );
+
+    let second = id("s");
+    result(
+        &host,
+        "meta/mobs/create",
+        json!({"mob_config": config(&second)}),
+    )
+    .await;
+    assert_eq!(
+        stood(&host, &second, "idle").await,
+        json!({"mob_id": second, "standing": "idle", "counts": zero_counts()})
+    );
+    result(
+        &host,
+        "meta/mobs/lifecycle",
+        json!({"mob_id": second, "action": "stop"}),
+    )
+    .await;
+    let stopped = stood(&host, &second, "stopped").await;
+    assert_eq!(
+        stopped,
+        json!({"mob_id": second, "standing": "stopped", "counts": zero_counts()}),
+        "a stopped mob that is loaded: the word and its counts"
+    );
+    assert_eq!(stopped, of_the_set(second.clone()).await);
+    assert_eq!(
+        got(&host, &second).await["state"],
+        json!("stopped"),
+        "the read resumed nothing"
+    );
+
+    let child = member_created_mob(&host, &id("c")).await;
+    let of_the_child = stood(&host, child.as_str(), "idle").await;
+    assert_eq!(
+        of_the_child,
+        json!({"mob_id": child.as_str(), "standing": "idle", "counts": zero_counts()}),
+        "a mob a member created is answered, as `get` answers it"
+    );
+
+    let nobody = id("n");
+    let error = refusal(&host, "meta/mobs/standing", json!({"mob_id": nobody})).await;
+    assert!(
+        is_not_a_mob_of_the_host(&error, &nobody, &launch_mob),
+        "an id the host does not have is refused, not answered `absent`: {error}"
+    );
+    let error = refusal(
+        &host,
+        "meta/mobs/standing",
+        json!({"mob_id": launch_mob, "extra": 1}),
+    )
+    .await;
+    assert_eq!(
+        error["code"],
+        json!(-32602),
+        "a member it does not know: {error}"
+    );
+    shut_down(&host, &[&second, child.as_str()]).await;
+}
+
+/// `standing` loads nothing. A stopped mob of the host that is not loaded
+/// reads `stopped` and a member's mob that is not loaded reads `dormant`,
+/// each from the mob set's records and without counts (no actor was
+/// asked), and the mobs the set has loaded are the same before and after.
+/// A `get` of the host's own mob would have loaded it.
+#[tokio::test]
+async fn standing_of_a_mob_that_is_not_loaded_is_answered_from_the_records_and_loads_nothing() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let launch_mob = id("m");
+    let host = stored_host(&temp, &launch_mob).await;
+    let second = id("s");
+    result(
+        &host,
+        "meta/mobs/create",
+        json!({"mob_config": config(&second)}),
+    )
+    .await;
+    result(
+        &host,
+        "meta/mobs/lifecycle",
+        json!({"mob_id": second, "action": "stop"}),
+    )
+    .await;
+    let members_mob = member_created_mob(&host, &id("c")).await;
+    let second_id = MobId::from(second.as_str());
+    let set = set_of(&host);
+    let loaded = || async {
+        let mut loaded: Vec<MobId> = set
+            .mob_inventory()
+            .await
+            .expect("the inventory reads")
+            .managed
+            .into_iter()
+            .map(|(mob_id, _)| mob_id)
+            .collect();
+        loaded.sort();
+        loaded
+    };
+
+    set.unload_idle_mobs_for_tests().await;
+    let inventory = set.mob_inventory().await.expect("the inventory reads");
+    assert!(
+        inventory.dormant.contains(&second_id) && inventory.dormant_stopped.contains(&second_id),
+        "the fixture of this row is a stopped mob that is not loaded and whose stop the \
+         records keep: {inventory:?}"
+    );
+    assert!(
+        inventory.dormant.contains(&members_mob),
+        "the fixture of this row is a member's mob that is not loaded: {inventory:?}"
+    );
+    let before = loaded().await;
+
+    assert_eq!(
+        result(&host, "meta/mobs/standing", json!({"mob_id": second})).await,
+        json!({"mob_id": second, "standing": "stopped"}),
+        "not loaded and stopped: the word, and no counts"
+    );
+    assert_eq!(
+        result(
+            &host,
+            "meta/mobs/standing",
+            json!({"mob_id": members_mob.as_str()})
+        )
+        .await,
+        json!({"mob_id": members_mob.as_str(), "standing": "dormant"}),
+        "not loaded: the word, and no counts"
+    );
+    assert_eq!(loaded().await, before, "a standing read loads nothing");
+    shut_down(&host, &[&second, members_mob.as_str()]).await;
+}
+
+/// A model whose calls hold while its gate is shut and then answer one
+/// complete turn; a call that finds the gate open answers at once. `held`
+/// counts the calls that met a shut gate.
+struct ModelThatHolds {
+    gate: tokio::sync::watch::Receiver<bool>,
+    held: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl meerkat_client::LlmClient for ModelThatHolds {
+    fn project_replay_messages(
+        &self,
+        messages: &[meerkat_core::Message],
+    ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+        Ok(messages.to_vec())
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: &'a meerkat_client::LlmRequest,
+    ) -> meerkat_client::types::LlmStream<'a> {
+        let held = Arc::clone(&self.held);
+        let mut gate = self.gate.clone();
+        Box::pin(async_stream::try_stream! {
+            let shut = !*gate.borrow_and_update();
+            if shut {
+                held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = gate.wait_for(|open| *open).await;
+            }
+            yield meerkat_client::LlmEvent::TextDelta { delta: "done".to_string(), meta: None };
+            yield meerkat_client::LlmEvent::UsageUpdate {
+                usage: meerkat_core::TurnUsage::host_declared(
+                    meerkat_core::Provider::OpenAI,
+                    &request.model,
+                    meerkat_core::Usage::default(),
+                ),
+            };
+            yield meerkat_client::LlmEvent::Done {
+                outcome: meerkat_client::LlmDoneOutcome::success(meerkat_core::StopReason::EndTurn),
+            };
+        })
+    }
+
+    fn provider(&self) -> meerkat_core::Provider {
+        meerkat_core::Provider::OpenAI
+    }
+
+    async fn health_check(&self) -> Result<(), meerkat_client::LlmError> {
+        Ok(())
+    }
+}
+
+/// The gate of a [`ModelThatHolds`]: shut by [`TurnsHeld::hold`], opened by
+/// [`TurnsHeld::let_go`] and when the row unwinds, so a failed assertion
+/// ends the held turn instead of leaving the teardown to wait for it.
+struct TurnsHeld {
+    gate: tokio::sync::watch::Sender<bool>,
+    held: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl TurnsHeld {
+    /// The next turns hold at the model.
+    fn hold(&self) {
+        self.gate.send_replace(false);
+    }
+
+    /// The held turns end, and later turns answer at once.
+    fn let_go(&self) {
+        self.gate.send_replace(true);
+    }
+
+    /// Wait until `count` calls have met the shut gate.
+    async fn until_held(&self, count: usize) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while self.held.load(std::sync::atomic::Ordering::SeqCst) < count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the turn reaches the model");
+    }
+}
+
+impl Drop for TurnsHeld {
+    fn drop(&mut self) {
+        self.let_go();
+    }
+}
+
+/// [`host`] whose members run on a model the row can hold. The gate is
+/// open at first.
+async fn host_on_a_model_that_holds(
+    temp: &tempfile::TempDir,
+    mob_id: &str,
+) -> (UnifiedRuntime, TurnsHeld) {
+    let (gate, at_the_model) = tokio::sync::watch::channel(true);
+    let held = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let host = launched_on(
+        temp,
+        mob_id,
+        false,
+        Arc::new(InMemoryMetadataStore::new()),
+        Arc::new(ModelThatHolds {
+            gate: at_the_model,
+            held: Arc::clone(&held),
+        }),
+    )
+    .await;
+    (host, TurnsHeld { gate, held })
+}
+
+/// Start one turn of the member `name` of `mob` on a task of its own: the
+/// task ends when the turn has ended.
+fn turn_of(mob: &meerkat_mob::MobHandle, name: &str) -> tokio::task::JoinHandle<()> {
+    let (mob, name) = (mob.clone(), name.to_string());
+    tokio::spawn(async move {
+        let member = mob
+            .member(&meerkat_mob::AgentIdentity::from(name.as_str()))
+            .await
+            .expect("the member's handle");
+        let _ = member.internal_turn("a turn of the row").await;
+    })
+}
+
+/// Wait for a turn [`turn_of`] started to end.
+async fn ended(turn: tokio::task::JoinHandle<()>) {
+    tokio::time::timeout(Duration::from_secs(30), turn)
+        .await
+        .expect("the turn ends once the model lets it go")
+        .expect("the turn's task ends");
+}
+
+/// The name of the agent [`every_caller_views_agents`] keeps from every
+/// caller by a deny of its view.
+const KEPT_BY_A_RULE: &str = "vault";
+
+/// An access configuration that is enforced and gives every caller the
+/// view of agents and nothing else: in the launch mob, and in each mob of
+/// `mobs`, which it so lets every caller address. One rule denies the view
+/// of the agent [`KEPT_BY_A_RULE`]. Nobody the rows ask as is its
+/// administrator, and no rule gives the runtime admin grant.
+fn every_caller_views_agents(mobs: &[&str]) -> crate::AccessController {
+    let views = |id: &str, mobs: Vec<String>| crate::access::AccessRule {
+        id: id.to_string(),
+        actions: vec![crate::access::ACTION_AGENT_VIEW.to_string()],
+        mobs,
+        ..crate::access::AccessRule::default()
+    };
+    let mut rules = vec![
+        views("views-the-launch-mob", Vec::new()),
+        crate::access::AccessRule {
+            id: "keeps-one-agent".to_string(),
+            effect: crate::access::AccessEffect::Deny,
+            actions: vec![crate::access::ACTION_AGENT_VIEW.to_string()],
+            agents: vec![KEPT_BY_A_RULE.to_string()],
+            ..crate::access::AccessRule::default()
+        },
+    ];
+    if !mobs.is_empty() {
+        rules.push(views(
+            "views-the-listed-mobs",
+            mobs.iter().map(ToString::to_string).collect(),
+        ));
+    }
+    crate::AccessController::new(crate::access::AccessControlConfig {
+        enabled: true,
+        admins: vec!["root@example.test".to_string()],
+        rules,
+        ..crate::access::AccessControlConfig::default()
+    })
+    .expect("an enforced access configuration")
+}
+
+/// The answer a caller who is no administrator reads for the loaded mob
+/// `mob_id` when the door shows it no member of the mob: the word, the one
+/// cause, and nothing else.
+fn withheld(mob_id: &str) -> Value {
+    json!({"mob_id": mob_id, "standing": "unknown", "causes": ["members_not_visible"]})
+}
+
+/// The answer a caller who is no administrator reads for the loaded mob
+/// `mob_id` when the door shows it members of the mob: the withheld word
+/// of the mob ([`withheld`]) and, beside it, the standing `word` of the
+/// `members_read` members it is shown.
+fn withheld_beside_the_members_shown(mob_id: &str, word: &str, members_read: u64) -> Value {
+    json!({
+        "mob_id": mob_id,
+        "standing": "unknown",
+        "causes": ["members_not_visible"],
+        "members_standing": {"standing": word, "members_read": members_read},
+    })
+}
+
+/// The `result` of the console answer `answered` (its status and bytes),
+/// when the answer is a success.
+fn result_of(answered: &(axum::http::StatusCode, Vec<u8>)) -> Option<Value> {
+    (answered.0 == axum::http::StatusCode::OK)
+        .then(|| serde_json::from_slice::<Value>(&answered.1).ok())
+        .flatten()
+        .map(|answer| answer["result"].clone())
+}
+
+/// The names `meta/list_members` answers on the console for `mob_id`.
+async fn listed_on_the_console(app: &axum::Router, mob_id: &str) -> Vec<String> {
+    let mut names: Vec<String> =
+        console_result(app, "meta/list_members", json!({"mob_id": mob_id}))
+            .await
+            .as_array()
+            .expect("a list of members")
+            .iter()
+            .filter_map(|row| {
+                row.get("agent_identity")
+                    .or_else(|| row.get("member_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect();
+    names.sort_unstable();
+    names
+}
+
+/// One `meta/mobs/standing` on the console RPC: the status of its answer
+/// and the bytes of its body. The answer's headers are not returned.
+async fn standing_bytes_on_the_console(
+    app: &axum::Router,
+    mob_id: &str,
+) -> (axum::http::StatusCode, Vec<u8>) {
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/console/rpc")
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(
+            json!({
+                "jsonrpc": "2.0",
+                "id": "row",
+                "method": "meta/mobs/standing",
+                "params": {"mob_id": mob_id},
+            })
+            .to_string(),
+        ))
+        .expect("console request");
+    let response = tokio::time::timeout(Duration::from_mins(1), app.clone().oneshot(request))
+        .await
+        .expect("the console answers in time")
+        .expect("the console answers");
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 1 << 22)
+        .await
+        .expect("the answer's body")
+        .to_vec();
+    (status, body)
+}
+
+/// A mob's standing needs no admin grant on a console that enforces access
+/// rules: a caller who holds the view of agents and no runtime admin grant
+/// is refused `meta/mobs/get` by the access check and is answered
+/// `meta/mobs/standing` for the launch mob, which every caller addresses.
+/// The caller is no administrator, so it reads the withheld answer for the
+/// mob, though it is shown the mob's one member and the host reads `idle`;
+/// beside it the caller reads that the one member it is shown was read
+/// quiet. The member is seated as the host's own: the rules of this row
+/// hold a deny that names another agent, and the roster's record rules
+/// that deny out for a member the host seated (a member whose record does
+/// not say who seated it is the row
+/// `a_member_whose_record_does_not_say_who_seated_it_is_not_counted_loaded_or_not`).
+/// Its
+/// `meta/capabilities` lists the method and the feature `mob_standing`, and
+/// neither `hosted_mobs` nor any of the family's other six methods. A mob
+/// the caller may not address is refused as an id no mob has.
+#[tokio::test]
+async fn a_caller_without_the_admin_grant_reads_the_withheld_standing_of_a_mob_it_may_address() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let launch_mob = id("m");
+    let mut host = host(&temp, &launch_mob).await;
+    host.set_access_controller(every_caller_views_agents(&[]));
+    let app = console_of(&host, false);
+    let second = id("s");
+    result(
+        &host,
+        "meta/mobs/create",
+        json!({"mob_config": config(&second)}),
+    )
+    .await;
+    seat_as_the_host(host.mob_handle(), "desk").await;
+
+    let refused = console_refusal(&app, "meta/mobs/get", json!({"mob_id": launch_mob})).await;
+    assert_eq!(
+        (&refused["data"]["kind"], &refused["data"]["action"]),
+        (
+            &json!("access_denied"),
+            &json!(crate::access::ACTION_RUNTIME_ADMIN)
+        ),
+        "the fixture of this row is a caller without the admin grant: {refused}"
+    );
+    let listed = listed_on_the_console(&app, &launch_mob).await;
+    assert!(
+        matches!(listed.as_slice(), [only] if only.contains("desk")),
+        "the fixture of this row is a caller who is shown the mob's one member: {listed:?}"
+    );
+
+    let of_the_host = stood(&host, &launch_mob, "idle").await;
+    assert_eq!(
+        of_the_host,
+        json!({"mob_id": launch_mob, "standing": "idle", "counts": zero_counts()}),
+        "the host reads the mob idle"
+    );
+    assert_eq!(
+        console_result(&app, "meta/mobs/standing", json!({"mob_id": launch_mob})).await,
+        withheld_beside_the_members_shown(&launch_mob, "idle", 1),
+        "a caller without the admin grant is answered: the withheld word of the mob, and \
+         the standing of the one member it is shown"
+    );
+
+    let (features, methods) =
+        announced(&console_result(&app, "meta/capabilities", json!({})).await);
+    assert!(
+        methods.iter().any(|method| method == "meta/mobs/standing")
+            && features.iter().any(|name| name == "mob_standing"),
+        "the caller is listed the method and its feature: {methods:?} {features:?}"
+    );
+    let needs_the_grant = [
+        "meta/mobs/create",
+        "meta/mobs/destroy",
+        "meta/mobs/get",
+        "meta/mobs/lifecycle",
+        "meta/mobs/list",
+        "meta/mobs/redefine",
+    ];
+    let listed_one_that_needs_the_grant = methods
+        .iter()
+        .any(|method| needs_the_grant.contains(&method.as_str()));
+    assert!(
+        !listed_one_that_needs_the_grant && !features.iter().any(|name| name == "hosted_mobs"),
+        "the caller is listed no method that needs the grant: {methods:?} {features:?}"
+    );
+
+    let nobody = id("n");
+    for mob_id in [&second, &nobody] {
+        let error = console_refusal(&app, "meta/mobs/standing", json!({"mob_id": mob_id})).await;
+        assert_eq!(error["code"], json!(-32602), "{error}");
+        assert_eq!(
+            error["data"],
+            json!({"kind": "foreign_mob_target", "requested_mob_id": mob_id}),
+            "a mob the caller may not address and an id no mob has are refused alike"
+        );
+    }
+    drop(app);
+    shut_down(&host, &[&second]).await;
+}
+
+/// What a caller reads of a loaded mob's standing follows what the caller
+/// is entitled to, and nothing the mob holds.
+///
+/// A Console with a sign-in and access rules that name an administrator
+/// and give a second person the view of the launch mob's agents. The launch
+/// mob goes through seven scenes: no member; one member the second person
+/// is shown; a second member, private to a third person, which the second
+/// person's member list leaves out; that member's turn held at its model;
+/// the turn ended; the shown member's turn held at its model; that turn
+/// ended.
+///
+/// - The host reads `idle`, `idle`, `idle`, `busy` with the run counted,
+///   `idle`, `busy`, `idle`.
+/// - The administrator reads what the host reads, in each scene, and its
+///   answer has no `members_standing`.
+/// - The second person reads the withheld word of the mob in each scene.
+///   With no member shown the answer is that word alone. From the scene in
+///   which it is shown one member, it reads beside the word that this one
+///   member was read quiet, with the same status and the same bytes while
+///   a member is kept from that person, while that member is busy and
+///   after: what the kept member does changes nothing of it. It reads
+///   `busy` for the member it is shown while that member's turn is held,
+///   and the earlier bytes again once the turn ended.
+///
+/// The row does not compare the answers' headers, and it does not compare
+/// how long each answer took.
+#[tokio::test]
+async fn a_loaded_mobs_standing_is_read_by_what_the_caller_is_entitled_to_alone() {
+    const OWNER: &str = "person:owner@example.test";
+    let temp = tempfile::tempdir().expect("tempdir");
+    let launch_mob = id("m");
+    let (mut host, turns) = host_on_a_model_that_holds(&temp, &launch_mob).await;
+    host.set_access_controller(
+        crate::AccessController::new(crate::access::AccessControlConfig {
+            enabled: true,
+            admins: vec![ADMINISTRATOR.to_string()],
+            rules: vec![crate::access::AccessRule {
+                id: "views-the-launch-mobs-agents".to_string(),
+                subjects: vec![VIEWER.to_string()],
+                actions: vec![crate::access::ACTION_AGENT_VIEW.to_string()],
+                ..crate::access::AccessRule::default()
+            }],
+            ..crate::access::AccessControlConfig::default()
+        })
+        .expect("an enforced access configuration"),
+    );
+    let app = host.build_reference_app_router(
+        crate::console_auth_config::parse_console_auth_config(&json!({
+            "shared_secret": SIGNING_SECRET,
+            "email_allowlist": [ADMINISTRATOR, VIEWER],
+        }))
+        .expect("console sign-in configuration"),
+    );
+    let names_the_mob = json!({"mob_id": launch_mob});
+    let to_the_administrator = || async {
+        ask_console_as(
+            &app,
+            ADMINISTRATOR,
+            "meta/mobs/standing",
+            names_the_mob.clone(),
+        )
+        .await["result"]
+            .clone()
+    };
+    let to_the_other = || async {
+        console_bytes_as(&app, VIEWER, "meta/mobs/standing", names_the_mob.clone()).await
+    };
+    let shown_to_the_other = || async {
+        let listed = ask_console_as(&app, VIEWER, "meta/list_members", names_the_mob.clone()).await;
+        let mut names: Vec<String> = listed["result"]
+            .as_array()
+            .expect("a list of members")
+            .iter()
+            .filter_map(|row| {
+                row.get("agent_identity")
+                    .or_else(|| row.get("member_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect();
+        names.sort_unstable();
+        names
+    };
+
+    // No member.
+    let empty = stood(&host, &launch_mob, "idle").await;
+    assert_eq!(to_the_administrator().await, empty, "no member");
+    assert!(
+        shown_to_the_other().await.is_empty(),
+        "no member: the fixture of this row is an empty member list"
+    );
+    assert_eq!(
+        result_of(&to_the_other().await),
+        Some(withheld(&launch_mob)),
+        "no member: the second person reads the withheld word and nothing beside it"
+    );
+
+    // One member, shown to the second person.
+    seat(host.mob_handle(), "desk", None).await;
+    let one_member = stood(&host, &launch_mob, "idle").await;
+    assert_eq!(to_the_administrator().await, one_member, "one member");
+    assert!(
+        one_member.get("members_standing").is_none(),
+        "the host and the administrator are given no standing of members shown: {one_member}"
+    );
+    let shown = shown_to_the_other().await;
+    assert!(
+        matches!(shown.as_slice(), [only] if only.contains("desk")),
+        "one member: the fixture of this row is a second person shown every member: {shown:?}"
+    );
+    let withheld_at_first = to_the_other().await;
+    assert_eq!(
+        result_of(&withheld_at_first),
+        Some(withheld_beside_the_members_shown(&launch_mob, "idle", 1)),
+        "one member, shown: the withheld word, and the one member shown read quiet"
+    );
+
+    // A second member, private to a third person.
+    seat(host.mob_handle(), "scout", Some(OWNER)).await;
+    let two_members = stood(&host, &launch_mob, "idle").await;
+    assert_eq!(to_the_administrator().await, two_members, "a member kept");
+    let shown = shown_to_the_other().await;
+    assert!(
+        matches!(shown.as_slice(), [only] if only.contains("desk")),
+        "a member kept: the fixture of this row is a member list that leaves one out: {shown:?}"
+    );
+    assert_eq!(
+        to_the_other().await,
+        withheld_at_first,
+        "a member kept from the second person: the same status and bytes"
+    );
+
+    // The kept member's turn, held at its model.
+    turns.hold();
+    let turn = turn_of(&host.mob_handle(), "scout");
+    turns.until_held(1).await;
+    let busy = stood(&host, &launch_mob, "busy").await;
+    assert!(
+        busy["counts"]["runs"]
+            .as_u64()
+            .is_some_and(|runs| runs >= 1),
+        "the host counts the held turn: {busy}"
+    );
+    assert_eq!(
+        to_the_administrator().await,
+        busy,
+        "the administrator reads busy with the counts"
+    );
+    assert_eq!(
+        to_the_other().await,
+        withheld_at_first,
+        "the kept member busy: the same status and bytes"
+    );
+
+    turns.let_go();
+    ended(turn).await;
+    let idle_again = stood(&host, &launch_mob, "idle").await;
+    assert_eq!(to_the_administrator().await, idle_again, "after the turn");
+    assert_eq!(
+        to_the_other().await,
+        withheld_at_first,
+        "after the turn: the same status and bytes"
+    );
+
+    // The shown member's turn, held at its model.
+    turns.hold();
+    let turn = turn_of(&host.mob_handle(), "desk");
+    turns.until_held(2).await;
+    let busy = stood(&host, &launch_mob, "busy").await;
+    assert_eq!(
+        to_the_administrator().await,
+        busy,
+        "the shown member busy: the administrator reads busy with the counts"
+    );
+    assert_eq!(
+        result_of(&to_the_other().await),
+        Some(withheld_beside_the_members_shown(&launch_mob, "busy", 1)),
+        "the shown member busy: the second person reads `busy` for the member it is shown"
+    );
+
+    turns.let_go();
+    ended(turn).await;
+    stood(&host, &launch_mob, "idle").await;
+    assert_eq!(
+        to_the_other().await,
+        withheld_at_first,
+        "after the shown member's turn: the status and bytes of the quiet scenes"
+    );
+    drop(app);
+    shut_down(&host, &[]).await;
+}
+
+/// The standing of the members a door shows its caller is read from those
+/// members alone, and goes to a caller who is no administrator and to no
+/// other reader.
+///
+/// The row names the caller's facts and the members the door shows it
+/// itself ([`Shows`]): it shows the family's decision, and not what a
+/// Console's member list shows a person; the Console rows show that. The
+/// launch mob has two members, `desk` and `scout`.
+///
+/// - The host's answer and an administrator's have no `members_standing`,
+///   whatever the door would show.
+/// - A caller who is no administrator reads the withheld word of the mob
+///   in every case. Shown no member, and on a door that has no member list
+///   of the mob, it reads that word alone. Shown `desk`, it reads beside
+///   the word that the one member was read quiet; shown both, that two
+///   were.
+/// - A name that is no member of the mob is not read: shown only such a
+///   name the caller reads `unknown` with no member read, and shown `desk`
+///   and such a name it reads what it reads shown `desk` alone.
+/// - While `scout`'s turn is held at its model: the caller shown `desk`
+///   reads the bytes it read while both were quiet; the caller shown
+///   `scout`, and the caller shown both, read `busy`.
+/// - After the turn the answers are the quiet ones again.
+#[tokio::test]
+async fn the_standing_of_the_members_shown_is_read_from_those_members_alone() {
+    use crate::rpc::mob_hosting::StandingCaller;
+    let temp = tempfile::tempdir().expect("tempdir");
+    let launch_mob = id("m");
+    let (host, turns) = host_on_a_model_that_holds(&temp, &launch_mob).await;
+    seat(host.mob_handle(), "desk", None).await;
+    seat(host.mob_handle(), "scout", None).await;
+    let no_administrator = StandingCaller {
+        administrator: false,
+        told_the_mobs_state: false,
+    };
+    let administrator = StandingCaller {
+        administrator: true,
+        told_the_mobs_state: true,
+    };
+    let read = |caller: StandingCaller, shown: Shows| {
+        let (host, launch_mob) = (&host, &launch_mob);
+        async move {
+            standing_asked_for_shown(host, launch_mob, caller, &shown)
+                .await
+                .expect("the standing is answered")
+                .to_string()
+        }
+    };
+    let beside = |word: &str, members_read: u64| {
+        withheld_beside_the_members_shown(&launch_mob, word, members_read).to_string()
+    };
+
+    let of_the_host = stood(&host, &launch_mob, "idle").await;
+    assert!(
+        of_the_host.get("members_standing").is_none(),
+        "the host's answer has no standing of members shown: {of_the_host}"
+    );
+    assert_eq!(
+        read(administrator, Shows::the_members(&["desk", "scout"])).await,
+        of_the_host.to_string(),
+        "an administrator reads what the host reads, and no standing of members shown"
+    );
+    assert_eq!(
+        read(no_administrator, Shows::no_member()).await,
+        withheld(&launch_mob).to_string(),
+        "shown no member: the withheld word alone"
+    );
+    assert_eq!(
+        read(no_administrator, Shows(None)).await,
+        withheld(&launch_mob).to_string(),
+        "on a door with no member list of the mob: the withheld word alone"
+    );
+    let shown_desk = read(no_administrator, Shows::the_members(&["desk"])).await;
+    println!("ROW shown desk, both quiet: {shown_desk}");
+    assert_eq!(shown_desk, beside("idle", 1), "shown desk, both quiet");
+    assert_eq!(
+        read(no_administrator, Shows::the_members(&["desk", "scout"])).await,
+        beside("idle", 2),
+        "shown both, both quiet"
+    );
+    assert_eq!(
+        read(no_administrator, Shows::the_members(&["nobody"])).await,
+        beside("unknown", 0),
+        "shown only a name that is no member: no member read"
+    );
+    assert_eq!(
+        read(no_administrator, Shows::the_members(&["desk", "nobody"])).await,
+        shown_desk,
+        "a name that is no member is not read"
+    );
+
+    turns.hold();
+    let turn = turn_of(&host.mob_handle(), "scout");
+    turns.until_held(1).await;
+    stood(&host, &launch_mob, "busy").await;
+    let while_scout_works = read(no_administrator, Shows::the_members(&["desk"])).await;
+    println!("ROW shown desk, scout's turn held: {while_scout_works}");
+    assert_eq!(
+        while_scout_works, shown_desk,
+        "shown desk while scout works: the bytes of the quiet answer"
+    );
+    assert_eq!(
+        read(no_administrator, Shows::the_members(&["scout"])).await,
+        beside("busy", 1),
+        "shown scout while scout works"
+    );
+    assert_eq!(
+        read(no_administrator, Shows::the_members(&["desk", "scout"])).await,
+        beside("busy", 2),
+        "shown both while scout works"
+    );
+    assert_eq!(
+        read(no_administrator, Shows::no_member()).await,
+        withheld(&launch_mob).to_string(),
+        "shown no member while scout works: the withheld word alone"
+    );
+
+    turns.let_go();
+    ended(turn).await;
+    stood(&host, &launch_mob, "idle").await;
+    assert_eq!(
+        read(no_administrator, Shows::the_members(&["desk", "scout"])).await,
+        beside("idle", 2),
+        "shown both, after the turn"
+    );
+    shut_down(&host, &[]).await;
+}
+
+/// A mob that is not loaded has no roster to judge and no actor to ask:
+/// the host reads a word of its records. On the console that word goes to a
+/// caller whom `meta/mobs/get` tells the mob's state, and to no other
+/// caller; nothing is loaded for either. On a console without access rules
+/// every caller is told the state and reads the host's word, though none is
+/// an administrator: the word is the records', not a mob's own. On a console
+/// that enforces rules, a caller who may address the mob and holds no admin
+/// grant is refused the `get` and reads the withheld answer.
+#[tokio::test]
+async fn the_standing_of_a_mob_that_is_not_loaded_on_the_console() {
+    for enforced in [false, true] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let launch_mob = id("m");
+        let mut host = stored_host(&temp, &launch_mob).await;
+        let second = id("s");
+        if enforced {
+            host.set_access_controller(every_caller_views_agents(&[&second]));
+        }
+        let app = console_of(&host, false);
+        result(
+            &host,
+            "meta/mobs/create",
+            json!({"mob_config": config(&second)}),
+        )
+        .await;
+        let second_id = MobId::from(second.as_str());
+        let set = set_of(&host);
+        set.unload_idle_mobs_for_tests().await;
+        let not_loaded = || async {
+            set.mob_inventory()
+                .await
+                .expect("the inventory reads")
+                .dormant
+                .contains(&second_id)
+        };
+        assert!(
+            not_loaded().await,
+            "the fixture of this row is a mob of the host that is not loaded"
+        );
+
+        let of_the_host = result(&host, "meta/mobs/standing", json!({"mob_id": second})).await;
+        assert_eq!(
+            of_the_host,
+            json!({"mob_id": second, "standing": "dormant"}),
+            "the host reads the word of its records"
+        );
+        let told_the_state = ask_console(&app, "meta/mobs/get", json!({"mob_id": second})).await;
+        if enforced {
+            assert_eq!(
+                told_the_state["error"]["data"]["action"],
+                json!(crate::access::ACTION_RUNTIME_ADMIN),
+                "the fixture of this row is a caller `meta/mobs/get` refuses: {told_the_state}"
+            );
+            assert_eq!(
+                console_result(&app, "meta/mobs/standing", json!({"mob_id": second})).await,
+                withheld(&second),
+                "a caller who is not told the mob's state reads the withheld answer"
+            );
+            assert!(not_loaded().await, "the standing read loaded nothing");
+        } else {
+            // The `get` of a caller it answers loads a mob of the host:
+            // the standing is asked of a mob unloaded again.
+            assert!(
+                told_the_state["result"]["mob"]["mob_id"] == json!(second),
+                "the fixture of this row is a caller `meta/mobs/get` answers: {told_the_state}"
+            );
+            set.unload_idle_mobs_for_tests().await;
+            assert!(not_loaded().await, "the mob is not loaded again");
+            assert_eq!(
+                console_result(&app, "meta/mobs/standing", json!({"mob_id": second})).await,
+                of_the_host,
+                "a caller who is told the mob's state reads the word of the records"
+            );
+            assert!(not_loaded().await, "the standing read loaded nothing");
+        }
+        drop(set);
+        drop(app);
+        shut_down(&host, &[&second]).await;
+    }
+}
+
+/// The standing of the members a caller is shown is the same whether their
+/// mob is loaded or not, and nothing is loaded to read it.
+///
+/// A host that keeps its mobs in stores, with a Console that enforces
+/// access rules and has one caller, who views agents and holds no admin
+/// grant; one rule denies the view of one agent by its name. Beside the
+/// launch mob the host has two mobs with one member each, seated as the
+/// host's own: the caller is shown the second mob's member, and the third
+/// mob's member is the agent the rule names, so it is shown no member of
+/// the third.
+///
+/// - Both loaded: for the second mob the caller reads the withheld word and
+///   that the one member it is shown was read quiet (the deny names another
+///   agent, and the record says the host seated this one); for the third it
+///   reads the withheld word alone.
+/// - Both unloaded: for each the caller reads the status and the bytes it
+///   read while the mob was loaded, and the read loads neither. A caller
+///   cannot tell from its answer whether the mob is loaded.
+/// - The caller's own member list of the second mob loads it, and the
+///   standing has the same status and bytes again.
+///
+/// This row was `the_standing_of_the_members_shown_is_absent_while_the_mob_is_not_loaded`:
+/// it read no `members_standing` for the second mob while that mob was not
+/// loaded. It is pinned anew because the members are now judged on the
+/// roster's own record, which a store answers as a loaded mob does.
+#[tokio::test]
+async fn the_standing_of_the_members_shown_is_the_same_whether_the_mob_is_loaded_or_not() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let launch_mob = id("m");
+    let mut host = stored_host(&temp, &launch_mob).await;
+    let (second, third) = (id("s"), id("t"));
+    host.set_access_controller(every_caller_views_agents(&[&second, &third]));
+    let app = console_of(&host, false);
+    for (mob_id, member) in [(&second, "desk"), (&third, KEPT_BY_A_RULE)] {
+        result(
+            &host,
+            "meta/mobs/create",
+            json!({"mob_config": config(mob_id)}),
+        )
+        .await;
+        seat_as_the_host(
+            handle_of(&host, &MobId::from(mob_id.as_str())).await,
+            member,
+        )
+        .await;
+    }
+    let set = set_of(&host);
+    let not_loaded = |mob_id: &str| {
+        let (set, mob_id) = (&set, MobId::from(mob_id));
+        async move {
+            set.mob_inventory()
+                .await
+                .expect("the inventory reads")
+                .dormant
+                .contains(&mob_id)
+        }
+    };
+    let shown = listed_on_the_console(&app, &second).await;
+    assert!(
+        matches!(shown.as_slice(), [only] if only.contains("desk")),
+        "the fixture of this row is a caller shown the second mob's member: {shown:?}"
+    );
+    assert!(
+        listed_on_the_console(&app, &third).await.is_empty(),
+        "the fixture of this row is a caller shown no member of the third mob"
+    );
+
+    // Both loaded.
+    stood(&host, &second, "idle").await;
+    stood(&host, &third, "idle").await;
+    let second_loaded = standing_bytes_on_the_console(&app, &second).await;
+    assert_eq!(
+        result_of(&second_loaded),
+        Some(withheld_beside_the_members_shown(&second, "idle", 1)),
+        "loaded, shown a member: the withheld word and the member read quiet"
+    );
+    let third_loaded = standing_bytes_on_the_console(&app, &third).await;
+    assert_eq!(
+        result_of(&third_loaded),
+        Some(withheld(&third)),
+        "loaded, shown no member: the withheld word alone"
+    );
+
+    // Both unloaded.
+    set.unload_idle_mobs_for_tests().await;
+    assert!(
+        not_loaded(&second).await && not_loaded(&third).await,
+        "the fixture of this row is two mobs of the host that are not loaded"
+    );
+    assert_eq!(
+        standing_bytes_on_the_console(&app, &second).await,
+        second_loaded,
+        "shown a member: the same status and bytes whether the mob is loaded or not"
+    );
+    assert_eq!(
+        standing_bytes_on_the_console(&app, &third).await,
+        third_loaded,
+        "shown no member: the same status and bytes whether the mob is loaded or not"
+    );
+    assert!(
+        not_loaded(&second).await && not_loaded(&third).await,
+        "the standing reads loaded nothing"
+    );
+
+    // The caller's own member list loads the second mob again.
+    let shown = listed_on_the_console(&app, &second).await;
+    assert!(
+        matches!(shown.as_slice(), [only] if only.contains("desk")),
+        "the member list of a mob that was not loaded shows its member: {shown:?}"
+    );
+    assert!(!not_loaded(&second).await, "the member list loaded the mob");
+    stood(&host, &second, "idle").await;
+    assert_eq!(
+        standing_bytes_on_the_console(&app, &second).await,
+        second_loaded,
+        "loaded again: the status and bytes of the first read"
+    );
+    drop(set);
+    drop(app);
+    shut_down(&host, &[&second, &third]).await;
+}
+
+/// What a door shows one caller, as a row states it: the members it shows
+/// that caller of every mob, whatever the mob's roster records, or `None`
+/// for a door that has no judgment of the mob.
+struct Shows(Option<Vec<meerkat_mob::AgentIdentity>>);
+
+impl Shows {
+    /// A door that shows its caller no member.
+    fn no_member() -> Self {
+        Self(Some(Vec::new()))
+    }
+
+    /// A door that shows its caller the members `names`.
+    fn the_members(names: &[&str]) -> Self {
+        Self(Some(
+            names
+                .iter()
+                .map(|name| meerkat_mob::AgentIdentity::from(*name))
+                .collect(),
+        ))
+    }
+}
+
+impl crate::rpc::mob_hosting::MembersShownToACaller for Shows {
+    fn members_shown(
+        &self,
+        _mob_id: &MobId,
+        _roster: &[crate::rpc::mob_hosting::RecordedMember],
+    ) -> Option<Vec<meerkat_mob::AgentIdentity>> {
+        self.0.clone()
+    }
+}
+
+/// `meta/mobs/standing` of `mob_id` for the caller `caller`, on a door that
+/// has callers and shows this one no member.
+async fn standing_for(
+    host: &UnifiedRuntime,
+    mob_id: &str,
+    caller: crate::rpc::mob_hosting::StandingCaller,
+) -> Value {
+    standing_asked_for(host, mob_id, caller)
+        .await
+        .expect("the standing is answered")
+}
+
+/// [`standing_for`], with the door's refusal kept apart from an answer.
+async fn standing_asked_for(
+    host: &UnifiedRuntime,
+    mob_id: &str,
+    caller: crate::rpc::mob_hosting::StandingCaller,
+) -> Result<Value, crate::rpc::JsonRpcError> {
+    standing_asked_for_shown(host, mob_id, caller, &Shows::no_member()).await
+}
+
+/// `meta/mobs/standing` of `mob_id` for the caller `caller`, on a door that
+/// has callers and shows this one what `shown` says.
+async fn standing_asked_for_shown(
+    host: &UnifiedRuntime,
+    mob_id: &str,
+    caller: crate::rpc::mob_hosting::StandingCaller,
+    shown: &Shows,
+) -> Result<Value, crate::rpc::JsonRpcError> {
+    crate::rpc::mob_hosting::handle_mob_standing_for_a_caller(
+        &host.mob_resolver(),
+        crate::rpc::mob_addressing::MobRefusalDoor::Callers,
+        &json!({"mob_id": mob_id}),
+        caller,
+        shown,
+    )
+    .await
+}
+
+/// The access rules of the rows that read, on a Console with a sign-in, the
+/// standing of the members of the mob `mob_id`: an administrator, and one
+/// allow that gives the second person the view of that mob's agents and so
+/// lets it address the mob. With `kept`, one deny keeps the agent of that
+/// name from the second person.
+fn the_viewer_views_the_agents_of(mob_id: &str, kept: Option<&str>) -> crate::AccessController {
+    let mut rules = vec![crate::access::AccessRule {
+        id: "views-the-mobs-agents".to_string(),
+        subjects: vec![VIEWER.to_string()],
+        actions: vec![crate::access::ACTION_AGENT_VIEW.to_string()],
+        mobs: vec![mob_id.to_string()],
+        ..crate::access::AccessRule::default()
+    }];
+    if let Some(kept) = kept {
+        rules.push(crate::access::AccessRule {
+            id: "keeps-one-agent".to_string(),
+            effect: crate::access::AccessEffect::Deny,
+            subjects: vec![VIEWER.to_string()],
+            actions: vec![crate::access::ACTION_AGENT_VIEW.to_string()],
+            agents: vec![kept.to_string()],
+            ..crate::access::AccessRule::default()
+        });
+    }
+    crate::AccessController::new(crate::access::AccessControlConfig {
+        enabled: true,
+        admins: vec![ADMINISTRATOR.to_string()],
+        rules,
+        ..crate::access::AccessControlConfig::default()
+    })
+    .expect("an enforced access configuration")
+}
+
+/// The Console of `host` with a sign-in for the administrator and the
+/// second person.
+fn console_with_a_sign_in(host: &UnifiedRuntime) -> axum::Router {
+    host.build_reference_app_router(
+        crate::console_auth_config::parse_console_auth_config(&json!({
+            "shared_secret": SIGNING_SECRET,
+            "email_allowlist": [ADMINISTRATOR, VIEWER],
+        }))
+        .expect("console sign-in configuration"),
+    )
+}
+
+/// The names `meta/list_members` answers the second person for `mob_id`,
+/// sorted.
+async fn listed_to_the_viewer(app: &axum::Router, mob_id: &str) -> Vec<String> {
+    let listed = ask_console_as(app, VIEWER, "meta/list_members", json!({"mob_id": mob_id})).await;
+    let mut names: Vec<String> = listed["result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a list of members: {listed}"))
+        .iter()
+        .filter_map(|row| {
+            row.get("agent_identity")
+                .or_else(|| row.get("member_id"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+/// The standing of the members a caller is shown does not follow the load
+/// of their mob: the caller reads the same status and the same bytes while
+/// a member it is kept from works, after that member went quiet and after
+/// the host unloaded the mob. After the host started again the caller is
+/// shown no member of the mob until the mob has been loaded once, and from
+/// then on reads the same bytes again, loaded or not.
+///
+/// A host that keeps its mobs in stores, with a Console that has a sign-in
+/// and access rules: the second person views the agents of a second mob,
+/// is no administrator and holds no runtime admin grant, so it is not told
+/// the mob's state. The second mob has two members: `desk`, which the
+/// second person is shown, and `scout`, private to a third person.
+///
+/// - Both quiet, the mob loaded: the withheld word of the mob and, beside
+///   it, the one member shown read quiet. These bytes are what every later
+///   scene is compared with.
+/// - `scout`'s turn held at its model (the host reads `busy`): the same.
+/// - The turn ended: the same.
+/// - The mob unloaded while idle: the same, and the read loads nothing. A
+///   caller cannot tell from its answer that the members it is kept from
+///   went quiet and the host unloaded their mob.
+/// - The host ended and started again over the same stores, the mob not
+///   loaded since: the withheld word alone. The launch's record of whom
+///   each mob is private to reads a mob when it is loaded, and the members
+///   of a mob beside the launch mob whose owner it cannot tell are withheld
+///   from everyone but an administrator. The read loads nothing.
+/// - The mob loaded once: the bytes of the first scene, once the record has
+///   read it.
+/// - The mob unloaded again: the same.
+///
+/// The row does not compare the answers' headers, and it does not compare
+/// how long each answer took.
+#[tokio::test]
+async fn the_standing_of_the_members_shown_is_the_same_loaded_or_not_and_after_a_restart_once_loaded()
+ {
+    const OWNER: &str = "person:owner@example.test";
+    let temp = tempfile::tempdir().expect("tempdir");
+    let launch_mob = id("m");
+    let second = id("s");
+    let second_id = MobId::from(second.as_str());
+    let names_the_mob = json!({"mob_id": second});
+    let quiet;
+    {
+        let (gate, at_the_model) = tokio::sync::watch::channel(true);
+        let held = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut host = launched_on(
+            &temp,
+            &launch_mob,
+            true,
+            Arc::new(InMemoryMetadataStore::new()),
+            Arc::new(ModelThatHolds {
+                gate: at_the_model,
+                held: Arc::clone(&held),
+            }),
+        )
+        .await;
+        let turns = TurnsHeld { gate, held };
+        host.set_access_controller(the_viewer_views_the_agents_of(&second, None));
+        let app = console_with_a_sign_in(&host);
+        result(
+            &host,
+            "meta/mobs/create",
+            json!({"mob_config": config(&second)}),
+        )
+        .await;
+        seat(handle_of(&host, &second_id).await, "desk", None).await;
+        seat(handle_of(&host, &second_id).await, "scout", Some(OWNER)).await;
+        let set = set_of(&host);
+        let not_loaded = || async {
+            set.mob_inventory()
+                .await
+                .expect("the inventory reads")
+                .dormant
+                .contains(&second_id)
+        };
+        let to_the_viewer = || async {
+            console_bytes_as(&app, VIEWER, "meta/mobs/standing", names_the_mob.clone()).await
+        };
+
+        // Both quiet, the mob loaded.
+        assert_eq!(
+            listed_to_the_viewer(&app, &second).await,
+            ["desk"],
+            "the fixture of this row is a second person shown one member and kept from another"
+        );
+        stood(&host, &second, "idle").await;
+        quiet = to_the_viewer().await;
+        println!(
+            "ROW loaded, both quiet: {} {}",
+            quiet.0,
+            String::from_utf8_lossy(&quiet.1)
+        );
+        assert_eq!(
+            result_of(&quiet),
+            Some(withheld_beside_the_members_shown(&second, "idle", 1)),
+            "loaded, both quiet: the withheld word, and the one member shown read quiet"
+        );
+
+        // The kept member's turn, held at its model.
+        turns.hold();
+        let turn = turn_of(&handle_of(&host, &second_id).await, "scout");
+        turns.until_held(1).await;
+        stood(&host, &second, "busy").await;
+        assert_eq!(
+            to_the_viewer().await,
+            quiet,
+            "the kept member works: the same status and bytes"
+        );
+        turns.let_go();
+        ended(turn).await;
+        stood(&host, &second, "idle").await;
+        assert_eq!(
+            to_the_viewer().await,
+            quiet,
+            "the kept member went quiet: the same status and bytes"
+        );
+
+        // The host unloads the idle mob.
+        set.unload_idle_mobs_for_tests().await;
+        assert!(
+            not_loaded().await,
+            "the fixture of this row is a mob of the host that is not loaded"
+        );
+        let unloaded = to_the_viewer().await;
+        println!(
+            "ROW not loaded: {} {}",
+            unloaded.0,
+            String::from_utf8_lossy(&unloaded.1)
+        );
+        assert_eq!(
+            unloaded, quiet,
+            "the mob not loaded: the same status and bytes as while it was loaded"
+        );
+        assert!(not_loaded().await, "the standing read loaded nothing");
+        drop(set);
+        drop(app);
+        drop(turns);
+        end(host).await;
+    }
+
+    // The host starts again over the same stores.
+    let mut host = stored_host(&temp, &launch_mob).await;
+    host.set_access_controller(the_viewer_views_the_agents_of(&second, None));
+    let app = console_with_a_sign_in(&host);
+    let set = set_of(&host);
+    let known_by = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let inventory = set.mob_inventory().await.expect("the inventory reads");
+        if inventory.dormant.contains(&second_id) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < known_by,
+            "the host that started again has the second mob, not loaded"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Not loaded since the host started: the launch's record of whom each
+    // mob is private to has not read the second mob, so its members are
+    // withheld from everyone but an administrator, and the second person is
+    // shown none.
+    let to_the_viewer = || async {
+        console_bytes_as(&app, VIEWER, "meta/mobs/standing", names_the_mob.clone()).await
+    };
+    let not_loaded = || async {
+        set.mob_inventory()
+            .await
+            .expect("the inventory reads")
+            .dormant
+            .contains(&second_id)
+    };
+    let after_the_restart = to_the_viewer().await;
+    println!(
+        "ROW after a restart, not loaded since: {} {}",
+        after_the_restart.0,
+        String::from_utf8_lossy(&after_the_restart.1)
+    );
+    assert_eq!(
+        result_of(&after_the_restart),
+        Some(withheld(&second)),
+        "after a restart, the mob not loaded since: the withheld word and no member's standing"
+    );
+    assert!(
+        not_loaded().await,
+        "the standing read after the restart loaded nothing"
+    );
+
+    // Loaded once: the record reads the mob, and the answer is the one from
+    // before the restart.
+    drop(handle_of(&host, &second_id).await);
+    let read_by = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let answered = to_the_viewer().await;
+        if answered == quiet {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < read_by,
+            "after the mob's first load since the restart the answer is the one from before: {} {}",
+            answered.0,
+            String::from_utf8_lossy(&answered.1)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // And not loaded again: the same.
+    set.unload_idle_mobs_for_tests().await;
+    assert!(
+        not_loaded().await,
+        "the mob is not loaded again after its first load since the restart"
+    );
+    let unloaded_again = to_the_viewer().await;
+    println!(
+        "ROW after a restart, loaded once and not loaded again: {} {}",
+        unloaded_again.0,
+        String::from_utf8_lossy(&unloaded_again.1)
+    );
+    assert_eq!(
+        unloaded_again, quiet,
+        "loaded once since the restart and not loaded again: the same status and bytes"
+    );
+    assert!(not_loaded().await, "the standing read loaded nothing");
+    drop(set);
+    drop(app);
+    end(host).await;
+}
+
+/// A member the Console's member list hides by a fact the roster's record
+/// does not hold is not among the members whose standing a caller reads,
+/// whether the mob is loaded or not.
+///
+/// A host that keeps its mobs in stores, with a Console that has a sign-in
+/// and access rules: the second person views the agents of a second mob,
+/// and one deny keeps the agent `lead` from it. The second mob has three
+/// members. `lead` and `desk` are seated as the host's own. `helper` is
+/// seated with a plain spec, so its seat record does not say who seated
+/// it, and the Console's spawn registry holds that `lead` spawned it: what
+/// the registry alone knows of a member.
+///
+/// - The member list shows the second person `desk` alone: `lead` by the
+///   deny, `helper` by the spawner the registry names.
+/// - The standing reads the withheld word of the mob and, beside it, one
+///   member read quiet, loaded and not loaded, with the same status and
+///   bytes. That member is `desk`: the record says the host seated it, so
+///   the deny that names another agent does not reach it. `helper` is not
+///   counted: its record does not say who seated it, so the record cannot
+///   rule the deny out for it.
+#[tokio::test]
+async fn a_member_whose_record_does_not_say_who_seated_it_is_not_counted_loaded_or_not() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let launch_mob = id("m");
+    let second = id("s");
+    let second_id = MobId::from(second.as_str());
+    let names_the_mob = json!({"mob_id": second});
+    let mut host = stored_host(&temp, &launch_mob).await;
+    host.set_access_controller(the_viewer_views_the_agents_of(&second, Some("lead")));
+    let app = console_with_a_sign_in(&host);
+    result(
+        &host,
+        "meta/mobs/create",
+        json!({"mob_config": config(&second)}),
+    )
+    .await;
+    seat_as_the_host(handle_of(&host, &second_id).await, "lead").await;
+    seat_as_the_host(handle_of(&host, &second_id).await, "desk").await;
+    seat(handle_of(&host, &second_id).await, "helper", None).await;
+    // What a spawn tool's call registers with the Console of the mob once
+    // it seated the member: `lead` spawned `helper`.
+    {
+        let served = host
+            .mob_resolver()
+            .resolve(Some(&second_id))
+            .await
+            .expect("the host serves the second mob");
+        let sink = served
+            .mob_runtime()
+            .console_spawn_sink()
+            .expect("the Console's spawn registry");
+        let handle = handle_of(&host, &second_id).await;
+        sink.settle_before_registering(&second, Some(&handle)).await;
+        sink.project_spawned_member(&crate::console_spawn::ConsoleSpawnSeed {
+            mob_id: Some(second.clone()),
+            member_id: "helper".to_string(),
+            identity: "helper".to_string(),
+            initial_message: None,
+            labels: std::collections::BTreeMap::new(),
+            spawned_by: Some("lead".to_string()),
+            spawned_by_session: None,
+            session_id: None,
+            via_tool: "spawn_member".to_string(),
+        })
+        .await;
+        sink.note_registered_seat(&handle, "helper", "helper").await;
+    }
+    let set = set_of(&host);
+    let not_loaded = || async {
+        set.mob_inventory()
+            .await
+            .expect("the inventory reads")
+            .dormant
+            .contains(&second_id)
+    };
+    let to_the_viewer = || async {
+        console_bytes_as(&app, VIEWER, "meta/mobs/standing", names_the_mob.clone()).await
+    };
+
+    assert_eq!(
+        listed_to_the_viewer(&app, &second).await,
+        ["desk"],
+        "the fixture of this row is a member list that hides one member by a deny and one by \
+         the spawner its registry names"
+    );
+    stood(&host, &second, "idle").await;
+    let loaded = to_the_viewer().await;
+    println!(
+        "ROW loaded: {} {}",
+        loaded.0,
+        String::from_utf8_lossy(&loaded.1)
+    );
+    assert_eq!(
+        result_of(&loaded),
+        Some(withheld_beside_the_members_shown(&second, "idle", 1)),
+        "loaded: the one member the record says the host seated is counted, and no other"
+    );
+
+    set.unload_idle_mobs_for_tests().await;
+    assert!(
+        not_loaded().await,
+        "the fixture of this row is a mob of the host that is not loaded"
+    );
+    let unloaded = to_the_viewer().await;
+    println!(
+        "ROW not loaded: {} {}",
+        unloaded.0,
+        String::from_utf8_lossy(&unloaded.1)
+    );
+    assert_eq!(unloaded, loaded, "not loaded: the same status and bytes");
+    assert!(not_loaded().await, "the standing read loaded nothing");
+    drop(set);
+    drop(app);
+    shut_down(&host, &[&second]).await;
+}
+
+/// Seat the agent `name` in `mob` with the seat attested as the host's own
+/// (`SpawnMemberSpec::host_root`), as the identity runtime seats a
+/// long-term agent: the member's seat record says the host seated it, where
+/// the plain seat of [`seat`] records that who seated the member could not
+/// be shown.
+async fn seat_as_the_host(mob: meerkat_mob::MobHandle, name: &str) {
+    Box::pin(mob.spawn_spec(SpawnMemberSpec::host_root("worker", name)))
+        .await
+        .expect("the agent is seated as the host's own");
+}
+
+/// A member that a member of another mob seated follows its creator by the
+/// creator's name alone: the creator sits in another mob, whose record the
+/// judgment does not read.
+///
+/// A host with a Console that has a sign-in. The launch mob's member
+/// `planner` creates a mob with its own tool and seats one member in it
+/// with `mob_spawn_member`: that member's seat record names `planner` of
+/// the launch mob. The second person may address the mob below and is no
+/// administrator. Two sets of rules, each on a host of its own:
+///
+/// - Its one allow names the creator as the Console names it from the mob
+///   below (the launch mob's id, `/`, `planner`) and no other agent: the
+///   second person reads the withheld word of the mob below and, beside
+///   it, the one member read quiet. A rule that names the creator decides
+///   for the member it seated.
+/// - Its allow covers every agent of the mob below, and one deny names
+///   another agent: the second person reads the withheld word alone. The
+///   record of the mob below holds nothing of the creator but its name, so
+///   it cannot rule out that the deny names an agent above the creator.
+///
+/// The mob below stays loaded in this row: the record is the one the rows
+/// of a mob that is not loaded read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_seated_from_another_mob_follows_its_creator_by_name_alone() {
+    for (names_the_creator, expected_members) in [(true, Some(1)), (false, None)] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let launch_mob = id("m");
+        let helper = id("h");
+        let (mut host, machine) = launched_with_its_machine(
+            &temp,
+            &launch_mob,
+            false,
+            Arc::new(InMemoryMetadataStore::new()),
+            Arc::new(meerkat_client::TestClient::default()),
+        )
+        .await;
+        let views = |agents: Vec<String>| crate::access::AccessRule {
+            id: "views-the-mob-below".to_string(),
+            subjects: vec![VIEWER.to_string()],
+            actions: vec![crate::access::ACTION_AGENT_VIEW.to_string()],
+            agents,
+            mobs: vec![helper.clone()],
+            ..crate::access::AccessRule::default()
+        };
+        let rules = if names_the_creator {
+            vec![views(vec![format!("{launch_mob}/planner")])]
+        } else {
+            vec![
+                views(Vec::new()),
+                crate::access::AccessRule {
+                    id: "keeps-another-agent".to_string(),
+                    effect: crate::access::AccessEffect::Deny,
+                    subjects: vec![VIEWER.to_string()],
+                    actions: vec![crate::access::ACTION_AGENT_VIEW.to_string()],
+                    agents: vec![KEPT_BY_A_RULE.to_string()],
+                    ..crate::access::AccessRule::default()
+                },
+            ]
+        };
+        host.set_access_controller(
+            crate::AccessController::new(crate::access::AccessControlConfig {
+                enabled: true,
+                admins: vec![ADMINISTRATOR.to_string()],
+                rules,
+                ..crate::access::AccessControlConfig::default()
+            })
+            .expect("an enforced access configuration"),
+        );
+        let app = console_with_a_sign_in(&host);
+        seat(host.mob_handle(), "planner", None).await;
+        let tools = own_mob_tools_of(&host, &machine, "planner").await;
+        calls_its_tool(
+            &tools,
+            "mob_create",
+            json!({"definition": {
+                "id": helper,
+                "profiles": {"helper": {"model": "gpt-5.5", "tools": {"comms": true}}},
+            }}),
+        )
+        .await;
+        calls_its_tool(
+            &tools,
+            "mob_spawn_member",
+            json!({
+                "mob_id": helper,
+                "profile": "helper",
+                "member_id": "helper-one",
+                "runtime_mode": "turn_driven",
+            }),
+        )
+        .await;
+        stood(&host, &helper, "idle").await;
+
+        let answered = console_bytes_as(
+            &app,
+            VIEWER,
+            "meta/mobs/standing",
+            json!({"mob_id": helper}),
+        )
+        .await;
+        println!(
+            "ROW the creator named {names_the_creator}: {} {}",
+            answered.0,
+            String::from_utf8_lossy(&answered.1)
+        );
+        let expected = match expected_members {
+            Some(members_read) => withheld_beside_the_members_shown(&helper, "idle", members_read),
+            None => withheld(&helper),
+        };
+        assert_eq!(
+            result_of(&answered),
+            Some(expected),
+            "the creator named by the caller's allow: {names_the_creator}"
+        );
+        drop(app);
+        shut_down(&host, &[helper.as_str()]).await;
+    }
+}
+
+/// What the roster's record decides for each kind of seat, at the judgment
+/// the Console's door makes (`members_shown_by_the_roster_record`): the
+/// members of one mob, built by the row with the seat each record holds,
+/// and the callers below.
+///
+/// - A caller who views the mob's agents and is denied the agent `lead`:
+///   a member the host seated is shown; `lead` is not; a member `lead`
+///   seated, and a member forked in `lead`'s own turn, are not (the deny
+///   reaches them through `lead`); a member another shown member seated is
+///   shown; a member whose record does not say who seated it is not; a
+///   member a member of another mob seated is not; a member seated by an
+///   earlier incarnation of a name is not; a row named by a generated
+///   runtime alias is not.
+/// - A caller allowed only the role `front`: a `front` member the host
+///   seated is shown, and so is a `worker` it seated (the allow reaches it
+///   through its seater); a `worker` the host seated is not; a `worker`
+///   whose record does not say who seated it is not.
+/// - A caller who views the mob's agents and is denied the label
+///   `tier = secret`: a member the host seated without the label is shown
+///   and one with it is not; a member another member seated whose row does
+///   not hold the key is not shown (a label only its spawn call carried is
+///   not in the record), and one whose row holds another value is.
+/// - A member that a member of another mob seated follows that member by
+///   its name alone (its mob and its name): an allow that names the creator
+///   shows it, a deny that names the creator keeps it out, and an allow by
+///   a role does not reach through the creator, whose role this mob's
+///   record does not hold.
+#[test]
+fn the_roster_record_decides_each_kind_of_seat() {
+    use crate::access::{AccessControlConfig, AccessEffect, AccessRule};
+    use crate::rpc::mob_hosting::{RecordedMember, SeatedBy};
+
+    let mob_id = MobId::from("record-rows");
+    let other_mob = MobId::from("record-rows-elsewhere");
+    let generation = |of: u64| meerkat_mob::Generation::new(of);
+    // The session each member of these rosters sits on, by its name.
+    let sessions: std::collections::BTreeMap<&str, meerkat_core::SessionId> =
+        ["desk", "lead", "by-lead", "by-desk", "front-desk", "open"]
+            .into_iter()
+            .map(|name| (name, meerkat_core::SessionId::new()))
+            .collect();
+    let member =
+        |name: &str, role: &str, labels: &[(&str, &str)], seated_by: SeatedBy| RecordedMember {
+            member: meerkat_mob::AgentIdentity::from(name),
+            generation: generation(1),
+            session: Some(
+                sessions
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(meerkat_core::SessionId::new),
+            ),
+            role: role.to_string(),
+            labels: labels
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect(),
+            spawned_by: None,
+            fork_source: None,
+            seated_by,
+        };
+    // A seat made by the member `name` of `mob` at the generation `at`, on
+    // the session the rosters here hold that member on (a session of its
+    // own for a member of another mob).
+    let seated_by = |name: &str, at: u64, mob: &MobId| SeatedBy::Member {
+        mob_id: mob.clone(),
+        member: meerkat_mob::AgentIdentity::from(name),
+        generation: generation(at),
+        session: sessions
+            .get(name)
+            .filter(|_| mob == &mob_id)
+            .cloned()
+            .unwrap_or_else(meerkat_core::SessionId::new),
+    };
+    let allows = |id: &str, roles: &[&str]| AccessRule {
+        id: id.to_string(),
+        subjects: vec![VIEWER.to_string()],
+        actions: vec![crate::access::ACTION_AGENT_VIEW.to_string()],
+        roles: roles.iter().map(ToString::to_string).collect(),
+        mobs: vec![mob_id.to_string()],
+        ..AccessRule::default()
+    };
+    let denies = |id: &str, agents: &[&str], labels: &[(&str, &str)]| AccessRule {
+        id: id.to_string(),
+        effect: AccessEffect::Deny,
+        subjects: vec![VIEWER.to_string()],
+        actions: vec![crate::access::ACTION_AGENT_VIEW.to_string()],
+        agents: agents.iter().map(ToString::to_string).collect(),
+        match_labels: labels
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect(),
+        ..AccessRule::default()
+    };
+    let shown = |rules: Vec<AccessRule>, roster: &[RecordedMember]| {
+        let controller = crate::AccessController::new(AccessControlConfig {
+            enabled: true,
+            admins: vec![ADMINISTRATOR.to_string()],
+            rules,
+            ..AccessControlConfig::default()
+        })
+        .expect("an enforced access configuration");
+        let view = controller.view_for_subject(Some(VIEWER)).in_mob(&mob_id);
+        let mut names: Vec<String> =
+            crate::http_console::members_shown_by_the_roster_record(&view, &mob_id, roster)
+                .into_iter()
+                .map(|member| member.to_string())
+                .collect();
+        names.sort_unstable();
+        names
+    };
+
+    // Denied one agent by its name.
+    let mut forked = member("forked-by-lead", "worker", &[], SeatedBy::NotTold);
+    forked.spawned_by = Some(meerkat_mob::AgentIdentity::from("lead"));
+    let roster = [
+        member("desk", "worker", &[], SeatedBy::Nobody),
+        member("lead", "worker", &[], SeatedBy::Nobody),
+        member("by-lead", "worker", &[], seated_by("lead", 1, &mob_id)),
+        forked,
+        member("by-desk", "worker", &[], seated_by("desk", 1, &mob_id)),
+        member("unsaid", "worker", &[], SeatedBy::NotTold),
+        member(
+            "from-elsewhere",
+            "worker",
+            &[],
+            seated_by("desk", 1, &other_mob),
+        ),
+        member(
+            "by-an-earlier-desk",
+            "worker",
+            &[],
+            seated_by("desk", 7, &mob_id),
+        ),
+        // The seat names `desk` at the generation the roster holds it at,
+        // on a session the roster's `desk` does not sit on: another member
+        // held the name then.
+        member(
+            "by-another-holder-of-the-name",
+            "worker",
+            &[],
+            SeatedBy::Member {
+                mob_id: mob_id.clone(),
+                member: meerkat_mob::AgentIdentity::from("desk"),
+                generation: generation(1),
+                session: meerkat_core::SessionId::new(),
+            },
+        ),
+        member("rt:desk:3", "worker", &[], SeatedBy::Nobody),
+    ];
+    assert_eq!(
+        shown(
+            vec![allows("views", &[]), denies("keeps-lead", &["lead"], &[])],
+            &roster
+        ),
+        ["by-desk", "desk"],
+        "a caller denied one agent by its name"
+    );
+
+    // Allowed one role alone. A copy whose spawner only the journal names
+    // is not followed to the member under that name now.
+    let mut named_by_the_journal = member("named-by-the-journal", "worker", &[], SeatedBy::NotTold);
+    named_by_the_journal.spawned_by = Some(meerkat_mob::AgentIdentity::from("front-desk"));
+    let roster = [
+        member("front-desk", "front", &[], SeatedBy::Nobody),
+        member(
+            "its-worker",
+            "worker",
+            &[],
+            seated_by("front-desk", 1, &mob_id),
+        ),
+        member("a-worker", "worker", &[], SeatedBy::Nobody),
+        member("unsaid", "worker", &[], SeatedBy::NotTold),
+        named_by_the_journal,
+    ];
+    assert_eq!(
+        shown(vec![allows("views-front", &["front"])], &roster),
+        ["front-desk", "its-worker"],
+        "a caller allowed one role alone"
+    );
+
+    // Denied one label value.
+    let roster = [
+        member("open", "worker", &[], SeatedBy::Nobody),
+        member("vault", "worker", &[("tier", "secret")], SeatedBy::Nobody),
+        member(
+            "unlabelled-child",
+            "worker",
+            &[],
+            seated_by("open", 1, &mob_id),
+        ),
+        member(
+            "labelled-child",
+            "worker",
+            &[("tier", "open")],
+            seated_by("open", 1, &mob_id),
+        ),
+    ];
+    assert_eq!(
+        shown(
+            vec![
+                allows("views", &[]),
+                denies("keeps-the-secret-tier", &[], &[("tier", "secret")])
+            ],
+            &roster
+        ),
+        ["labelled-child", "open"],
+        "a caller denied one label value"
+    );
+
+    // A member that a member of another mob seated follows that member by
+    // its name alone: a rule that names the creator decides, and a rule
+    // keyed on a role does not reach through it.
+    let creator = format!("{other_mob}/lead");
+    let roster = [
+        member("desk", "worker", &[], SeatedBy::Nobody),
+        member(
+            "from-elsewhere",
+            "worker",
+            &[],
+            seated_by("lead", 1, &other_mob),
+        ),
+    ];
+    let names_the_creator = |id: &str, effect: AccessEffect| AccessRule {
+        id: id.to_string(),
+        effect,
+        subjects: vec![VIEWER.to_string()],
+        actions: vec![crate::access::ACTION_AGENT_VIEW.to_string()],
+        agents: vec![creator.clone()],
+        mobs: vec![mob_id.to_string()],
+        ..AccessRule::default()
+    };
+    assert_eq!(
+        shown(
+            vec![names_the_creator("views-the-creator", AccessEffect::Allow)],
+            &roster
+        ),
+        ["from-elsewhere"],
+        "an allow that names the creator of another mob shows the member it seated"
+    );
+    assert_eq!(
+        shown(
+            vec![
+                allows("views", &[]),
+                names_the_creator("keeps-the-creator", AccessEffect::Deny)
+            ],
+            &roster
+        ),
+        ["desk"],
+        "a deny that names the creator of another mob keeps the member it seated out"
+    );
+    assert!(
+        shown(vec![allows("views-front", &["front"])], &roster).is_empty(),
+        "an allow by a role does not reach through a creator whose role the record does not hold"
+    );
+
+    // A member that carries a private owner, its own or the one its mob
+    // gave it, is kept from every other caller; so is a member of a mob
+    // whose owner cannot be told, which is withheld from all but
+    // administrators.
+    let mut undecided = std::collections::BTreeMap::new();
+    crate::private_owners::withhold_from_all_but_admins(&mut undecided);
+    let undecided: Vec<(&str, &str)> = undecided
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    let roster = [
+        member("open", "worker", &[], SeatedBy::Nobody),
+        member(
+            "anothers",
+            "worker",
+            &[(
+                crate::access::PRIVATE_TO_LABEL,
+                "person:another@example.test",
+            )],
+            SeatedBy::Nobody,
+        ),
+        member(
+            "of-a-mob-nobody-can-tell",
+            "worker",
+            &undecided,
+            SeatedBy::Nobody,
+        ),
+    ];
+    assert_eq!(
+        shown(vec![allows("views", &[])], &roster),
+        ["open"],
+        "a member private to another person, and one whose mob's owner cannot be told"
+    );
+}
+
+/// The standing of a mob another mob's member created goes to an
+/// administrator, who reads the mob's own answer as the host reads it, and
+/// any other caller reads the withheld one, as for every loaded mob.
+///
+/// The row names the caller's two facts itself
+/// ([`crate::rpc::mob_hosting::StandingCaller`]): it shows the family's
+/// decision, and not that a Console gives these facts for such a mob. A
+/// Console with a real administrator is the row
+/// `an_administrator_reads_the_standing_of_a_mob_a_member_created_on_a_console_with_sign_in`.
+#[tokio::test]
+async fn the_standing_of_a_mob_a_member_created_goes_to_an_administrator_alone() {
+    use crate::rpc::mob_hosting::StandingCaller;
+    let temp = tempfile::tempdir().expect("tempdir");
+    let launch_mob = id("m");
+    let host = host(&temp, &launch_mob).await;
+    let child = member_created_mob(&host, &id("c")).await;
+
+    let of_the_child = stood(&host, child.as_str(), "idle").await;
+    assert_eq!(
+        standing_for(
+            &host,
+            child.as_str(),
+            StandingCaller {
+                administrator: true,
+                told_the_mobs_state: true,
+            }
+        )
+        .await,
+        of_the_child,
+        "an administrator reads the standing of a mob a member created"
+    );
+    assert_eq!(
+        standing_for(
+            &host,
+            child.as_str(),
+            StandingCaller {
+                administrator: false,
+                told_the_mobs_state: true,
+            }
+        )
+        .await,
+        withheld(child.as_str()),
+        "any other caller reads the withheld answer for it"
+    );
+    shut_down(&host, &[child.as_str()]).await;
+}
+
+/// The same on the console, for its one caller who is no administrator: a
+/// mob a member created reads the withheld answer where the host reads
+/// `idle`, though the mob has no member. The row does not show an
+/// administrator's read; the row after it does.
+#[tokio::test]
+async fn a_mob_a_member_created_on_the_console() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let launch_mob = id("m");
+    let host = host(&temp, &launch_mob).await;
+    let app = console_of(&host, false);
+    let child = member_created_mob(&host, &id("c")).await;
+
+    assert_eq!(
+        stood(&host, child.as_str(), "idle").await["standing"],
+        json!("idle")
+    );
+    assert_eq!(
+        console_result(
+            &app,
+            "meta/mobs/standing",
+            json!({"mob_id": child.as_str()})
+        )
+        .await,
+        withheld(child.as_str()),
+        "a mob a member created, to a caller who is no administrator"
+    );
+    drop(app);
+    shut_down(&host, &[child.as_str()]).await;
+}
+
+/// The secret the sign-in tokens of the rows are signed with.
+const SIGNING_SECRET: &str = "mob-hosting-rows-signing";
+/// An administrator of the access configuration of the row with a sign-in.
+const ADMINISTRATOR: &str = "root@example.test";
+/// A person a rule lets address the mob a member created, and who is no
+/// administrator and holds no runtime admin grant.
+const VIEWER: &str = "viewer@example.test";
+
+/// A sign-in token of `email` for the console of the row with a sign-in.
+fn sign_in_token(email: &str) -> String {
+    jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &json!({
+            "iss": "http://127.0.0.1/meta-gateway",
+            "aud": "persistent-gateway",
+            "sub": email,
+            "email": email,
+            "exp": chrono::Utc::now().timestamp() + 300,
+        }),
+        &jsonwebtoken::EncodingKey::from_secret(SIGNING_SECRET.as_bytes()),
+    )
+    .expect("token")
+}
+
+/// One request on the console RPC with a sign-in of `email`: its whole
+/// answer.
+async fn ask_console_as(app: &axum::Router, email: &str, method: &str, params: Value) -> Value {
+    let (_, body) = console_bytes_as(app, email, method, params).await;
+    serde_json::from_slice(&body).unwrap_or_else(|error| {
+        panic!("a JSON answer: {error}: {}", String::from_utf8_lossy(&body))
+    })
+}
+
+/// One request on the console RPC with a sign-in of `email`: the status of
+/// its answer and the bytes of its body. The answer's headers are not
+/// returned.
+async fn console_bytes_as(
+    app: &axum::Router,
+    email: &str,
+    method: &str,
+    params: Value,
+) -> (axum::http::StatusCode, Vec<u8>) {
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/console/rpc")
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .header(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", sign_in_token(email)),
+        )
+        .body(axum::body::Body::from(
+            json!({"jsonrpc": "2.0", "id": "row", "method": method, "params": params}).to_string(),
+        ))
+        .expect("console request");
+    let response = tokio::time::timeout(Duration::from_mins(1), app.clone().oneshot(request))
+        .await
+        .expect("the console answers in time")
+        .expect("the console answers");
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 1 << 22)
+        .await
+        .expect("the answer's body")
+        .to_vec();
+    (status, body)
+}
+
+/// A Console that requires a sign-in, with access rules that name an
+/// administrator: the administrator reads the standing of a mob a member
+/// created as the host reads it, and a signed-in person a rule lets address
+/// that mob, who is no administrator, reads the withheld answer for it.
+/// The three are asked one after another on a mob at rest: the host, then
+/// the administrator, then the second person. The mob has no member: the
+/// second person reads the withheld answer because that person is no
+/// administrator, not because a member is kept from them.
+#[tokio::test]
+async fn an_administrator_reads_the_standing_of_a_mob_a_member_created_on_a_console_with_sign_in() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let launch_mob = id("m");
+    let members_mob = id("c");
+    let mut host = host(&temp, &launch_mob).await;
+    host.set_access_controller(
+        crate::AccessController::new(crate::access::AccessControlConfig {
+            enabled: true,
+            admins: vec![ADMINISTRATOR.to_string()],
+            rules: vec![crate::access::AccessRule {
+                id: "views-the-members-mob".to_string(),
+                subjects: vec![VIEWER.to_string()],
+                actions: vec![crate::access::ACTION_AGENT_VIEW.to_string()],
+                mobs: vec![members_mob.clone()],
+                ..crate::access::AccessRule::default()
+            }],
+            ..crate::access::AccessControlConfig::default()
+        })
+        .expect("an enforced access configuration"),
+    );
+    let app = host.build_reference_app_router(
+        crate::console_auth_config::parse_console_auth_config(&json!({
+            "shared_secret": SIGNING_SECRET,
+            "email_allowlist": [ADMINISTRATOR, VIEWER],
+        }))
+        .expect("console sign-in configuration"),
+    );
+    let child = member_created_mob(&host, &members_mob).await;
+    assert_eq!(
+        child.as_str(),
+        members_mob,
+        "the fixture of this row is a mob under the id the rule lists"
+    );
+    let names_the_mob = json!({"mob_id": child.as_str()});
+
+    // The fixture: the first person holds the grant as an administrator
+    // (the mob's entry is read to them), the second holds none.
+    let entry = ask_console_as(&app, ADMINISTRATOR, "meta/mobs/get", names_the_mob.clone()).await;
+    assert_eq!(
+        entry["result"]["mob"]["mob_id"],
+        json!(child.as_str()),
+        "the fixture of this row is an administrator the Console signs in: {entry}"
+    );
+    let refused = ask_console_as(&app, VIEWER, "meta/mobs/get", names_the_mob.clone()).await;
+    assert_eq!(
+        refused["error"]["data"]["action"],
+        json!(crate::access::ACTION_RUNTIME_ADMIN),
+        "the fixture of this row is a second person who addresses the mob without the grant: \
+         {refused}"
+    );
+
+    let of_the_host = stood(&host, child.as_str(), "idle").await;
+    let to_the_administrator = ask_console_as(
+        &app,
+        ADMINISTRATOR,
+        "meta/mobs/standing",
+        names_the_mob.clone(),
+    )
+    .await;
+    assert_eq!(
+        to_the_administrator["result"], of_the_host,
+        "an administrator reads the mob's own answer: {to_the_administrator}"
+    );
+    let to_the_other = ask_console_as(&app, VIEWER, "meta/mobs/standing", names_the_mob).await;
+    assert_eq!(
+        to_the_other["result"],
+        withheld(child.as_str()),
+        "a person who is no administrator reads the withheld answer: {to_the_other}"
+    );
+    drop(app);
+    shut_down(&host, &[child.as_str()]).await;
+}
+
+/// The mob tools of the member `member` of the launch mob, as the member's
+/// own agent has them: bound to the operations registry the runtime holds
+/// for the member's session, so a member it seats in a mob of its own
+/// stands under that session.
+async fn own_mob_tools_of(
+    host: &UnifiedRuntime,
+    machine: &meerkat_runtime::MeerkatMachine,
+    member: &str,
+) -> Arc<dyn meerkat_core::AgentToolDispatcher> {
+    let session = host
+        .mob_handle()
+        .resolve_bridge_session_id(&meerkat_mob::AgentIdentity::from(member))
+        .await
+        .expect("the member's session");
+    let registry = machine
+        .ops_lifecycle_registry(&session)
+        .await
+        .expect("the runtime holds a registry for the member's session");
+    let surface: Arc<dyn meerkat_core::AgentToolDispatcher> =
+        Arc::new(meerkat_mob_mcp::AgentMobToolSurface::new(
+            set_of(host),
+            None,
+            meerkat_runtime::mob_operator_authority::create_only_mob_operator_authority()
+                .expect("the generated authority of a member's mob tools"),
+            "gpt-5.5".to_string(),
+            session.clone(),
+            None,
+            None,
+            None,
+        ));
+    surface
+        .bind_ops_lifecycle(registry, session)
+        .expect("the tools bind to the session's registry")
+        .into_dispatcher()
+}
+
+/// One call of the tool `name` through `tools`: its result.
+async fn calls_its_tool(
+    tools: &Arc<dyn meerkat_core::AgentToolDispatcher>,
+    name: &'static str,
+    args: Value,
+) -> Value {
+    let raw = serde_json::value::RawValue::from_string(args.to_string()).expect("tool arguments");
+    let outcome = tools
+        .dispatch(meerkat_core::types::ToolCallView {
+            id: "mob-hosting-row-call",
+            name,
+            args: &raw,
+        })
+        .await
+        .unwrap_or_else(|error| panic!("the member's {name}: {error:?}"));
+    serde_json::from_str(&outcome.result.text_content()).expect("a JSON tool result")
+}
+
+/// The answer the mob set composes for `mob_id` over the mobs its members
+/// own: the composed word, the mob's own counts at zero, no cause, and the
+/// mark with what the mob said by itself.
+fn composed(mob_id: &str, word: &str) -> Value {
+    json!({
+        "mob_id": mob_id,
+        "standing": word,
+        "counts": zero_counts(),
+        "composed": {
+            "own_standing": "unknown",
+            "own_causes": ["owned_mob_members_unread"],
+        },
+    })
+}
+
+/// The host's answer for `mob_id`, asked until it is `expected`: what a
+/// create, a spawn or an ended turn left behind drains on the mobs' own
+/// loops.
+async fn stands(host: &UnifiedRuntime, mob_id: &str, expected: &Value, when: &str) -> Value {
+    let mut last = Value::Null;
+    let waited = tokio::time::timeout(Duration::from_mins(1), async {
+        loop {
+            let answered = result(host, "meta/mobs/standing", json!({"mob_id": mob_id})).await;
+            if answered == *expected {
+                break answered;
+            }
+            last = answered;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    waited.unwrap_or_else(|elapsed| {
+        panic!("{when}: the mob {mob_id} never stood {expected} ({elapsed}); last answer: {last}")
+    })
+}
+
+/// A composed standing goes to the host and to an administrator, and a
+/// caller who is no administrator reads nothing of the mobs below, not even
+/// that one exists.
+///
+/// A Console with a sign-in and access rules that name an administrator
+/// and give a second person the view of the launch mob's agents: that
+/// person is shown every member of the launch mob and is no administrator.
+/// Before the launch mob's one member owns a mob, the host and the
+/// administrator read the mob's own `idle`. The member then creates a mob
+/// with its own tool and seats a member in it. Then, for the launch mob:
+///
+/// - both mobs quiet: the host and the administrator read `idle` with the
+///   mark `composed` and the mob's own counts at zero;
+/// - a turn of the helper mob's member held at its model: both read `busy`
+///   with the mark, the counts still at zero;
+/// - the helper mob's next observation held past the bound: both read
+///   `unknown` with the one cause `observation_timed_out` and no counts;
+/// - the helper mob stopped: both read the mob's own `unknown` with
+///   `owned_mob_members_unread`, and never `idle` or `busy` on the way;
+/// - the launch mob's own observation held past the bound: the host reads
+///   `unknown` with `observation_timed_out`.
+///
+/// Before a mob below exists and in each of the five states after it the
+/// second person reads the withheld word of the mob and, beside it, that
+/// the one member it is shown was read quiet, with the same status and the
+/// same bytes: the member it is shown created the mob below and seated a
+/// member in it, and what that mob and its member do is no work of the
+/// shown member. In the two held states its answer comes while the host's
+/// read is still waiting: no mob's actor is asked for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_composed_standing_goes_to_an_administrator_and_no_other_caller_reads_the_mobs_below() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let launch_mob = id("m");
+    let helper = id("h");
+    let (gate, at_the_model) = tokio::sync::watch::channel(true);
+    let held = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (mut host, machine) = launched_with_its_machine(
+        &temp,
+        &launch_mob,
+        false,
+        Arc::new(InMemoryMetadataStore::new()),
+        Arc::new(ModelThatHolds {
+            gate: at_the_model,
+            held: Arc::clone(&held),
+        }),
+    )
+    .await;
+    let turns = TurnsHeld { gate, held };
+    host.set_access_controller(
+        crate::AccessController::new(crate::access::AccessControlConfig {
+            enabled: true,
+            admins: vec![ADMINISTRATOR.to_string()],
+            rules: vec![crate::access::AccessRule {
+                id: "views-the-launch-mobs-agents".to_string(),
+                subjects: vec![VIEWER.to_string()],
+                actions: vec![crate::access::ACTION_AGENT_VIEW.to_string()],
+                ..crate::access::AccessRule::default()
+            }],
+            ..crate::access::AccessControlConfig::default()
+        })
+        .expect("an enforced access configuration"),
+    );
+    let app = host.build_reference_app_router(
+        crate::console_auth_config::parse_console_auth_config(&json!({
+            "shared_secret": SIGNING_SECRET,
+            "email_allowlist": [ADMINISTRATOR, VIEWER],
+        }))
+        .expect("console sign-in configuration"),
+    );
+    seat(host.mob_handle(), "planner", None).await;
+    let names_the_mob = json!({"mob_id": launch_mob});
+    let to_the_administrator = || async {
+        ask_console_as(
+            &app,
+            ADMINISTRATOR,
+            "meta/mobs/standing",
+            names_the_mob.clone(),
+        )
+        .await["result"]
+            .clone()
+    };
+    let to_the_other = || async {
+        console_bytes_as(&app, VIEWER, "meta/mobs/standing", names_the_mob.clone()).await
+    };
+
+    // The fixture: the second person is shown the launch mob's one member.
+    // While that member owns no mob the second person already reads the
+    // withheld answer: the bytes every later state is compared with.
+    let shown = ask_console_as(&app, VIEWER, "meta/list_members", names_the_mob.clone()).await;
+    assert!(
+        shown["result"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == 1 && rows[0].to_string().contains("planner")),
+        "the fixture of this row is a second person shown the mob's one member: {shown}"
+    );
+    let at_rest = stood(&host, &launch_mob, "idle").await;
+    assert!(
+        at_rest.get("composed").is_none(),
+        "the mob's own idle carries no mark: {at_rest}"
+    );
+    assert_eq!(to_the_administrator().await, at_rest, "at rest");
+    let withheld_with_nothing_below = to_the_other().await;
+    assert_eq!(
+        result_of(&withheld_with_nothing_below),
+        Some(withheld_beside_the_members_shown(&launch_mob, "idle", 1)),
+        "with no mob below the second person reads the withheld word, and the one member \
+         it is shown read quiet"
+    );
+
+    // The member creates a mob with its own tool and seats a member in it.
+    let tools = own_mob_tools_of(&host, &machine, "planner").await;
+    calls_its_tool(
+        &tools,
+        "mob_create",
+        json!({"definition": {
+            "id": helper,
+            "profiles": {"helper": {"model": "gpt-5.5", "tools": {"comms": true}}},
+        }}),
+    )
+    .await;
+    calls_its_tool(
+        &tools,
+        "mob_spawn_member",
+        json!({
+            "mob_id": helper,
+            "profile": "helper",
+            "member_id": "helper-one",
+            "runtime_mode": "turn_driven",
+        }),
+    )
+    .await;
+
+    // Quiet: the set reads both mobs and composes `idle`.
+    let composed_idle = composed(&launch_mob, "idle");
+    let quiet = stands(&host, &launch_mob, &composed_idle, "both mobs quiet").await;
+    assert_eq!(to_the_administrator().await, quiet, "both mobs quiet");
+    let withheld_quiet = to_the_other().await;
+    assert_eq!(
+        withheld_quiet, withheld_with_nothing_below,
+        "the second person reads the same status and bytes whether a mob below exists or not"
+    );
+
+    // Busy: a turn of the helper mob's member is held at its model.
+    turns.hold();
+    let turn = turn_of(
+        &handle_of(&host, &MobId::from(helper.as_str())).await,
+        "helper-one",
+    );
+    turns.until_held(1).await;
+    let composed_busy = composed(&launch_mob, "busy");
+    let busy = stands(&host, &launch_mob, &composed_busy, "a turn held below").await;
+    assert_eq!(to_the_administrator().await, busy, "a turn held below");
+    assert_eq!(
+        to_the_other().await,
+        withheld_quiet,
+        "the second person reads the same status and bytes while a mob below is busy"
+    );
+    turns.let_go();
+    ended(turn).await;
+    stands(&host, &launch_mob, &quiet, "after the turn below ended").await;
+
+    // Late: the helper mob's next observation is held past the bound. The
+    // read that asks it runs into the bound; the second person's read does
+    // not ask it and answers while that read still waits.
+    let late = json!({
+        "mob_id": launch_mob,
+        "standing": "unknown",
+        "causes": ["observation_timed_out"],
+    });
+    for reader in ["the host", "the administrator"] {
+        let (reached, release) =
+            meerkat_mob::MobHandle::arm_idle_observation_test_gate(MobId::from(helper.as_str()));
+        let asked = std::time::Instant::now();
+        let composing = async {
+            let answered = if reader == "the host" {
+                result(&host, "meta/mobs/standing", names_the_mob.clone()).await
+            } else {
+                to_the_administrator().await
+            };
+            (answered, asked.elapsed())
+        };
+        let not_composing = async {
+            reached
+                .await
+                .expect("the composing read reaches the helper mob's observation");
+            (to_the_other().await, asked.elapsed())
+        };
+        let ((answered, answered_after), (other, other_after)) =
+            tokio::join!(composing, not_composing);
+        drop(release);
+        assert_eq!(
+            answered, late,
+            "{reader} reads the bound's answer while a mob below is late"
+        );
+        assert_eq!(
+            other, withheld_quiet,
+            "the second person reads the same status and bytes while a mob below is late"
+        );
+        assert!(
+            other_after < answered_after,
+            "the second person's answer came after {other_after:?}, before {reader}'s read \
+             gave up after {answered_after:?}: the mob below was not asked for it"
+        );
+    }
+    stands(
+        &host,
+        &launch_mob,
+        &quiet,
+        "after the held observations were let go",
+    )
+    .await;
+
+    // The launch mob's own actor, held at its observation: the host's read
+    // asks it and runs into the bound. The second person's read asks no
+    // actor for the standing of the member it is shown, and answers while
+    // the host's read still waits.
+    {
+        let (reached, release) = meerkat_mob::MobHandle::arm_idle_observation_test_gate(
+            MobId::from(launch_mob.as_str()),
+        );
+        let asked = std::time::Instant::now();
+        let asking = async {
+            let answered = result(&host, "meta/mobs/standing", names_the_mob.clone()).await;
+            (answered, asked.elapsed())
+        };
+        let not_asking = async {
+            reached
+                .await
+                .expect("the host's read reaches the launch mob's observation");
+            (to_the_other().await, asked.elapsed())
+        };
+        let ((answered, answered_after), (other, other_after)) = tokio::join!(asking, not_asking);
+        drop(release);
+        assert_eq!(
+            answered["causes"],
+            json!(["observation_timed_out"]),
+            "the host reads the bound's answer while the mob's own actor is held: {answered}"
+        );
+        assert_eq!(
+            other, withheld_quiet,
+            "the second person reads the same status and bytes while the mob's own actor is held"
+        );
+        assert!(
+            other_after < answered_after,
+            "the second person's answer came after {other_after:?}, before the host's read gave \
+             up after {answered_after:?}: the mob's actor was not asked for it"
+        );
+    }
+    stands(
+        &host,
+        &launch_mob,
+        &quiet,
+        "after the launch mob's held observation was let go",
+    )
+    .await;
+
+    // Not read: the helper mob is stopped, so the set composes nothing.
+    let set = set_of(&host);
+    set.mob_stop(&MobId::from(helper.as_str()))
+        .await
+        .expect("the helper mob stops");
+    stood(&host, &helper, "stopped").await;
+    let unread = json!({
+        "mob_id": launch_mob,
+        "standing": "unknown",
+        "causes": ["owned_mob_members_unread"],
+        "counts": zero_counts(),
+    });
+    let stopped_below = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let answered = result(&host, "meta/mobs/standing", names_the_mob.clone()).await;
+            assert!(
+                answered["standing"] != json!("idle") && answered["standing"] != json!("busy"),
+                "a mob whose member's mob is stopped is never told idle or busy: {answered}"
+            );
+            if answered == unread {
+                break answered;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the launch mob reads its own unknown while the mob below is stopped");
+    assert_eq!(
+        to_the_administrator().await,
+        stopped_below,
+        "a mob below stopped"
+    );
+    assert_eq!(
+        to_the_other().await,
+        withheld_quiet,
+        "the second person reads the same status and bytes while a mob below is stopped"
+    );
+    set.mob_resume(&MobId::from(helper.as_str()))
+        .await
+        .expect("the helper mob resumes");
+    stands(&host, &launch_mob, &quiet, "after the mob below resumed").await;
+    drop(app);
+    shut_down(&host, &[helper.as_str()]).await;
+}
+
+/// A Console without a sign-in has no administrator: nobody reads a
+/// loaded mob's standing there. Its one caller is shown the launch mob's
+/// one member and reads the withheld word of the mob, and beside it that
+/// the one member was read quiet, while that member owns no mob
+/// and the host reads the mob's own `idle`, and reads the same answer once
+/// that member owns a mob with a member and the host reads the composed
+/// `idle`.
+#[tokio::test(flavor = "multi_thread")]
+async fn on_a_console_without_an_administrator_nobody_reads_a_loaded_mobs_standing() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let launch_mob = id("m");
+    let helper = id("h");
+    let (host, machine) = launched_with_its_machine(
+        &temp,
+        &launch_mob,
+        false,
+        Arc::new(InMemoryMetadataStore::new()),
+        Arc::new(meerkat_client::TestClient::default()),
+    )
+    .await;
+    let app = console_of(&host, false);
+    seat(host.mob_handle(), "planner", None).await;
+    let at_rest = stood(&host, &launch_mob, "idle").await;
+    assert!(
+        at_rest.get("composed").is_none(),
+        "the mob's own idle carries no mark: {at_rest}"
+    );
+    assert_eq!(
+        listed_on_the_console(&app, &launch_mob).await,
+        ["planner"],
+        "the caller is shown the launch mob's one member"
+    );
+    let with_nothing_below = standing_bytes_on_the_console(&app, &launch_mob).await;
+    assert_eq!(
+        result_of(&with_nothing_below),
+        Some(withheld_beside_the_members_shown(&launch_mob, "idle", 1)),
+        "the one caller of a Console without a sign-in is no administrator: it reads the \
+         withheld word, and the one member it is shown read quiet"
+    );
+
+    let tools = own_mob_tools_of(&host, &machine, "planner").await;
+    calls_its_tool(
+        &tools,
+        "mob_create",
+        json!({"definition": {
+            "id": helper,
+            "profiles": {"helper": {"model": "gpt-5.5", "tools": {"comms": true}}},
+        }}),
+    )
+    .await;
+    calls_its_tool(
+        &tools,
+        "mob_spawn_member",
+        json!({
+            "mob_id": helper,
+            "profile": "helper",
+            "member_id": "helper-one",
+            "runtime_mode": "turn_driven",
+        }),
+    )
+    .await;
+    let composed_idle = composed(&launch_mob, "idle");
+    stands(&host, &launch_mob, &composed_idle, "both mobs quiet").await;
+    assert_eq!(
+        standing_bytes_on_the_console(&app, &launch_mob).await,
+        with_nothing_below,
+        "the same status and bytes whether a mob below exists or not"
+    );
+    drop(app);
+    shut_down(&host, &[helper.as_str()]).await;
+}
+
+/// A mob that is not loaded when the standing reads the records, and is
+/// loaded before the mob set is asked, is answered by its actor: that
+/// answer is no word of the records, and a caller who is no administrator
+/// is not handed it.
+///
+/// The row holds the read between the two (the family's test seam) and
+/// loads the mob in the hold with a `get` of the host. Every caller here is
+/// told the mob's state:
+///
+/// - without the load in the hold, a caller who is no administrator reads
+///   the word of the records, and nothing is loaded;
+/// - with the load in the hold, that caller reads the withheld answer;
+/// - with the load in the hold, an administrator reads the loaded mob's
+///   own answer, with its counts;
+/// - a mob destroyed inside the hold is refused to a caller who is no
+///   administrator with the refusal of an id the host never had (the code,
+///   the message and the data, with the id put in);
+/// - with the load in the hold and the loaded mob's observation held past
+///   the bound of a standing's answer, that caller reads the withheld
+///   answer.
+///
+/// Not rowed: a read the mob set itself refuses (a set that stood down).
+#[tokio::test]
+async fn a_mob_loaded_between_the_records_read_and_the_ask_is_not_answered_as_a_word_of_the_records()
+ {
+    use crate::rpc::mob_hosting::StandingCaller;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let launch_mob = id("m");
+    let host = stored_host(&temp, &launch_mob).await;
+    let second = id("s");
+    result(
+        &host,
+        "meta/mobs/create",
+        json!({"mob_config": config(&second)}),
+    )
+    .await;
+    let second_id = MobId::from(second.as_str());
+    let set = set_of(&host);
+    let not_loaded = || async {
+        set.mob_inventory()
+            .await
+            .expect("the inventory reads")
+            .dormant
+            .contains(&second_id)
+    };
+    let caller = |administrator: bool| StandingCaller {
+        administrator,
+        told_the_mobs_state: true,
+    };
+
+    // The control: no load in the hold.
+    set.unload_idle_mobs_for_tests().await;
+    assert!(not_loaded().await, "the mob is not loaded");
+    {
+        let hold = crate::rpc::mob_hosting::destroy_seam::hold_the_next("standing", &second);
+        let late = standing_for(&host, &second, caller(false));
+        tokio::pin!(late);
+        until_held(late.as_mut(), &hold).await;
+        hold.release.notify_one();
+        let answer = tokio::time::timeout(Duration::from_mins(1), late)
+            .await
+            .expect("the held standing answers");
+        assert_eq!(
+            answer,
+            json!({"mob_id": second, "standing": "dormant"}),
+            "a mob still not loaded at the ask is answered the word of the records"
+        );
+        assert!(not_loaded().await, "the standing read loaded nothing");
+    }
+
+    for administrator in [false, true] {
+        let case = if administrator {
+            "an administrator"
+        } else {
+            "a caller who is no administrator"
+        };
+        set.unload_idle_mobs_for_tests().await;
+        assert!(not_loaded().await, "{case}: the mob is not loaded again");
+        let hold = crate::rpc::mob_hosting::destroy_seam::hold_the_next("standing", &second);
+        let late = standing_for(&host, &second, caller(administrator));
+        tokio::pin!(late);
+        until_held(late.as_mut(), &hold).await;
+
+        // The host's `get` loads the mob while the read is held.
+        result(&host, "meta/mobs/get", json!({"mob_id": second})).await;
+        assert!(
+            !not_loaded().await,
+            "{case}: the fixture of this row is a mob loaded inside the hold"
+        );
+        hold.release.notify_one();
+        let answer = tokio::time::timeout(Duration::from_mins(1), late)
+            .await
+            .expect("the held standing answers");
+        let of_the_loaded_mob =
+            result(&host, "meta/mobs/standing", json!({"mob_id": second})).await;
+        assert_eq!(
+            of_the_loaded_mob["counts"],
+            zero_counts(),
+            "{case}: the fixture of this row is a loaded mob whose actor answers: \
+             {of_the_loaded_mob}"
+        );
+        if administrator {
+            assert_eq!(
+                answer["counts"],
+                zero_counts(),
+                "{case} reads the loaded mob's own answer, with its counts: {answer}"
+            );
+        } else {
+            assert_eq!(
+                answer,
+                withheld(&second),
+                "{case} is not handed an actor's answer as a word of the records"
+            );
+        }
+    }
+
+    // A mob destroyed inside the hold: a caller who is told the state is
+    // refused as for an id the host never had. The mob is one of its own,
+    // so the steps on the other mob do not depend on this one.
+    let third = id("t");
+    result(
+        &host,
+        "meta/mobs/create",
+        json!({"mob_config": config(&third)}),
+    )
+    .await;
+    let third_id = MobId::from(third.as_str());
+    set.unload_idle_mobs_for_tests().await;
+    assert!(
+        set.mob_inventory()
+            .await
+            .expect("the inventory reads")
+            .dormant
+            .contains(&third_id),
+        "the fixture of this step is a second mob that is not loaded"
+    );
+    let never = id("n");
+    let of_an_id_no_mob_has = standing_asked_for(&host, &never, caller(false))
+        .await
+        .expect_err("an id the host does not have is refused");
+    {
+        let hold = crate::rpc::mob_hosting::destroy_seam::hold_the_next("standing", &third);
+        let late = standing_asked_for(&host, &third, caller(false));
+        tokio::pin!(late);
+        tokio::time::timeout(Duration::from_mins(1), async {
+            loop {
+                tokio::select! {
+                    answer = &mut late => {
+                        panic!("the request answered before it was held: {answer:?}")
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(5)) => {
+                        if hold.reached.load(std::sync::atomic::Ordering::SeqCst) {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the request reads the records and reaches the hold");
+        result(&host, "meta/mobs/destroy", json!({"mob_id": third})).await;
+        hold.release.notify_one();
+        let refused = tokio::time::timeout(Duration::from_mins(1), late)
+            .await
+            .expect("the held standing answers")
+            .expect_err("a mob destroyed inside the hold is refused");
+        assert_eq!(
+            (
+                refused.code,
+                refused.message.replace(&third, &never),
+                refused
+                    .data
+                    .map(|data| data.to_string().replace(&third, &never)),
+            ),
+            (
+                of_an_id_no_mob_has.code,
+                of_an_id_no_mob_has.message,
+                of_an_id_no_mob_has.data.map(|data| data.to_string()),
+            ),
+            "the refusal of a mob that is gone is the refusal of an id the host never had"
+        );
+    }
+
+    // The mob loaded inside the hold, and its actor's observation held past
+    // the bound of a standing's answer: the set's typed read gives no
+    // answer in time, and a caller who is no administrator reads the
+    // withheld answer.
+    set.unload_idle_mobs_for_tests().await;
+    assert!(not_loaded().await, "the mob is not loaded again");
+    {
+        let hold = crate::rpc::mob_hosting::destroy_seam::hold_the_next("standing", &second);
+        let late = standing_for(&host, &second, caller(false));
+        tokio::pin!(late);
+        until_held(late.as_mut(), &hold).await;
+        result(&host, "meta/mobs/get", json!({"mob_id": second})).await;
+        assert!(
+            !not_loaded().await,
+            "the fixture of this step is a mob loaded inside the hold"
+        );
+        let (reached, release) =
+            meerkat_mob::MobHandle::arm_idle_observation_test_gate(second_id.clone());
+        hold.release.notify_one();
+        let answer = tokio::time::timeout(Duration::from_mins(1), late)
+            .await
+            .expect("the held standing answers");
+        tokio::time::timeout(Duration::from_secs(1), reached)
+            .await
+            .expect("the read reached the mob's observation before it gave up")
+            .expect("the observation's gate was reached");
+        drop(release);
+        assert_eq!(
+            answer,
+            withheld(&second),
+            "a typed read that does not answer within the bound is the withheld answer"
+        );
+    }
+    drop(set);
+    shut_down(&host, &[&second]).await;
+}
+
 /// The names of `meta/capabilities.feature_capabilities` and `methods` in
 /// an answer.
 fn announced(capabilities: &Value) -> (Vec<String>, Vec<String>) {
@@ -1875,20 +4848,29 @@ fn announced(capabilities: &Value) -> (Vec<String>, Vec<String>) {
 }
 
 /// A gateway that serves the methods says so: `meta/capabilities` names
-/// the feature `hosted_mobs` and lists the six methods, on the stdio
+/// the feature `hosted_mobs` and lists the seven methods, on the stdio
 /// dispatch and on the console; a read-only console lists the reads alone
-/// and still names the feature. A host whose launch declared its mob to no
+/// and still names the feature. With the family it names `mob_standing`,
+/// once, on every door that lists `meta/mobs/standing`. A host whose launch declared its mob to no
 /// mob set serves none of them and announces nothing of them.
 #[tokio::test]
 async fn a_gateway_that_serves_the_methods_announces_them() {
-    const METHODS: [&str; 6] = [
+    const METHODS: [&str; 7] = [
         "meta/mobs/create",
         "meta/mobs/destroy",
         "meta/mobs/get",
         "meta/mobs/lifecycle",
         "meta/mobs/list",
         "meta/mobs/redefine",
+        "meta/mobs/standing",
     ];
+    let names_the_standing_once = |features: &[String]| {
+        features
+            .iter()
+            .filter(|name| name.as_str() == "mob_standing")
+            .count()
+            == 1
+    };
     let temp = tempfile::tempdir().expect("tempdir");
     let host = host(&temp, &id("m")).await;
 
@@ -1900,6 +4882,10 @@ async fn a_gateway_that_serves_the_methods_announces_them() {
             .count(),
         1,
         "the stdio dispatch names the feature once: {features:?}"
+    );
+    assert!(
+        names_the_standing_once(&features),
+        "the stdio dispatch names `mob_standing` once: {features:?}"
     );
     for method in METHODS {
         assert!(
@@ -1915,6 +4901,10 @@ async fn a_gateway_that_serves_the_methods_announces_them() {
         features.iter().any(|name| name == "hosted_mobs"),
         "the console names the feature: {features:?}"
     );
+    assert!(
+        names_the_standing_once(&features),
+        "the console names `mob_standing` once: {features:?}"
+    );
     for method in METHODS {
         assert!(
             methods.iter().any(|listed| listed == method),
@@ -1927,6 +4917,10 @@ async fn a_gateway_that_serves_the_methods_announces_them() {
     let (features, methods) =
         announced(&console_result(&read_only, "meta/capabilities", json!({})).await);
     assert!(features.iter().any(|name| name == "hosted_mobs"));
+    assert!(
+        names_the_standing_once(&features),
+        "a read-only console names `mob_standing` once: {features:?}"
+    );
     let listed_of_the_family: Vec<&str> = methods
         .iter()
         .map(String::as_str)
@@ -1934,7 +4928,7 @@ async fn a_gateway_that_serves_the_methods_announces_them() {
         .collect();
     assert_eq!(
         listed_of_the_family,
-        vec!["meta/mobs/get", "meta/mobs/list"],
+        vec!["meta/mobs/get", "meta/mobs/list", "meta/mobs/standing"],
         "a read-only console lists the reads alone"
     );
     drop(read_only);
@@ -1948,7 +4942,9 @@ async fn a_gateway_that_serves_the_methods_announces_them() {
         .expect("runtime builds");
     let (features, methods) = announced(&result(&undeclared, "meta/capabilities", json!({})).await);
     assert!(
-        !features.iter().any(|name| name == "hosted_mobs"),
+        !features
+            .iter()
+            .any(|name| name == "hosted_mobs" || name == "mob_standing"),
         "a host that serves none of the methods names no feature: {features:?}"
     );
     assert!(
@@ -3108,6 +6104,25 @@ async fn a_get_whose_load_meets_a_store_that_cannot_be_opened_answers_the_quaran
 /// stop, a redefinition and a destroy of it answer the mob set's refusal of
 /// a quarantined mob, and so does a create under its id: the id stays taken
 /// until the store is repaired. The other mobs of the host are served.
+///
+/// What judges the store here is the host's own read of its stores after
+/// the start (the mob set's sweep, a task of the set), not the row's `get`.
+/// A `get` loads a mob only when its creator reads as the host, and after a
+/// restart the creator of this mob is in no record of the host and cannot
+/// be read from a store that does not open (the mob set's read of it
+/// answers "not known"). In the row before this one the mob was created by
+/// the same process, so the host's record holds its creator and the `get`'s
+/// own load quarantines the store.
+///
+/// The row reads the entry until it is `quarantined`, under a hang guard.
+/// So it shows that the host quarantines such a store with no request
+/// loading it. It does not show when: it would also pass if the sweep asked
+/// the store again before it loaded it. That the sweep loads a store that
+/// cannot be read at its first ask, and does not ask it again, is pinned in
+/// the mob set's own rows (meerkat-mob-mcp,
+/// `a_dormant_store_that_cannot_be_read_is_loaded_at_its_first_ask_and_quarantined`
+/// and
+/// `a_dormant_store_whose_read_fails_untyped_is_loaded_at_once_and_not_asked_again`).
 #[tokio::test]
 async fn a_mob_whose_store_cannot_be_opened_is_quarantined_and_keeps_its_id() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -3127,7 +6142,7 @@ async fn a_mob_whose_store_cannot_be_opened_is_quarantined_and_keeps_its_id() {
     std::fs::write(&store, b"this is not a mob store").expect("damage the second mob's store");
 
     let host = stored_host(&temp, &launch_mob).await;
-    let read = got(&host, &second).await;
+    let read = got_once_quarantined(&host, &second).await;
     assert_eq!(read["state"], json!("quarantined"), "{read}");
     assert_eq!(read["default"], json!(false), "{read}");
     assert!(read["quarantine"]["class"].is_string(), "{read}");

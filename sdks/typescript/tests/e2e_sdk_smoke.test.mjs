@@ -44,9 +44,7 @@ describe("E2E Smoke: TypeScript SDK package", () => {
   });
 
   it("opens and explicitly closes a live mob stream through the packaged SDK", async (t) => {
-    const supportsMob = Array.isArray(client.capabilities)
-      && client.capabilities.some((capability) => capability.id === "mob");
-    if (!supportsMob) {
+    if (!client.hasCapability("mob")) {
       t.skip("packaged binary does not advertise mob capability");
       return;
     }
@@ -84,8 +82,16 @@ describe("E2E Smoke: TypeScript SDK package against scripted stream RPC", () => 
 
   before(async () => {
     ({ MeerkatClient } = await import("../dist/index.js"));
-    client = new MeerkatClient(fakeStreamBinary);
-    await client.connect();
+    // MEERKAT_BIN_PATH overrides even an explicit path. Keep the scripted
+    // client on its fixture without changing the real suite's binary.
+    const savedBinary = process.env.MEERKAT_BIN_PATH;
+    try {
+      delete process.env.MEERKAT_BIN_PATH;
+      client = new MeerkatClient(fakeStreamBinary);
+      await client.connect();
+    } finally {
+      if (savedBinary !== undefined) process.env.MEERKAT_BIN_PATH = savedBinary;
+    }
   });
 
   after(async () => {

@@ -68,6 +68,62 @@ system_suite!(
     e2e_system_rpc_mcp_other_realm_no_credential,
     "rpc-mcp-other-realm-no-credential"
 );
+system_suite!(
+    e2e_system_rpc_job_end_wakes_starting_agent,
+    "rpc-job-end-wakes-starting-agent"
+);
+system_suite!(
+    e2e_system_rpc_host_started_job_end_starts_no_run,
+    "rpc-host-started-job-end-starts-no-run"
+);
+system_suite!(
+    e2e_system_rpc_host_monitor_end_leaves_own_job_end_its_turn,
+    "rpc-host-monitor-end-leaves-own-job-end-its-turn"
+);
+system_suite!(
+    e2e_system_rpc_client_turn_leaves_own_job_end_its_turn,
+    "rpc-client-turn-leaves-own-job-end-its-turn"
+);
+system_suite!(
+    e2e_system_rpc_member_release_survivor_serves,
+    "rpc-member-release-survivor-serves"
+);
+system_suite!(
+    e2e_system_rpc_member_release_then_host_restart,
+    "rpc-member-release-then-host-restart"
+);
+system_suite!(
+    e2e_system_rpc_member_release_after_host_restart,
+    "rpc-member-release-after-host-restart"
+);
+system_suite!(
+    e2e_system_rpc_member_release_work_in_flight,
+    "rpc-member-release-work-in-flight"
+);
+system_suite!(
+    e2e_system_rpc_member_release_chain,
+    "rpc-member-release-chain"
+);
+system_suite!(
+    e2e_system_rpc_member_release_seating_released,
+    "rpc-member-release-seating-released"
+);
+system_suite!(
+    e2e_system_rpc_member_release_chain_nobody_retired,
+    "rpc-member-release-chain-nobody-retired"
+);
+system_suite!(
+    e2e_system_rpc_member_release_waited_dispatch_over_retire,
+    "rpc-member-release-waited-dispatch-over-retire"
+);
+system_suite!(
+    e2e_system_rpc_member_release_waited_dispatch_over_release,
+    "rpc-member-release-waited-dispatch-over-release"
+);
+system_suite!(
+    e2e_system_rpc_member_release_no_agent_tool,
+    "rpc-member-release-no-agent-tool"
+);
 system_suite!(e2e_system_rest_resume_metadata, "rest-resume-metadata");
 system_suite!(
     e2e_system_cli_capabilities_and_config,

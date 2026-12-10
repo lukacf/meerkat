@@ -387,9 +387,17 @@ pins whatever digests it then carries.
 2. Prefer waiting for both exact-main CI and **Release semver readiness** on
    that prepared tree before cargo-release publishes the tag. Ordinary CI and
    semver readiness produce separate artifacts; one cannot substitute for the
-   other. To keep the release commit's CI short, merge the release notes and
+   other. Only a release candidate's push starts CI and Meta CI (see
+   [CI Shape](/reference/build-and-ci#ci-shape)): the release commit
+   does, because it moves the version stamp
+   (`artifacts/schemas/version.json`); any other head that needs a run
+   changes the one line of `ci/release-candidate` in the same change. That
+   is the release's parent that is to get a whole-workspace run, and a head
+   that lands after the release commit and is to be tagged, which
+   `require_ci_green` otherwise finds without a run. To keep the release
+   commit's CI short, merge the release notes and
    fixes first with the trailer `CI-Plan: workspace` (in the merge commit's
-   message or on the merged branch's head commit), so that `main` commit gets
+   message or on the merged branch's head commit) and that declaration, so that `main` commit gets
    a whole-workspace CI run, then land the version bump as its own commit on
    top of it once that run succeeded. When the release commit differs from
    its first parent only by the hook's forward patch projection, CI runs the
@@ -472,7 +480,13 @@ Intel macOS and Windows lanes keep running in the same run. The command then
 dispatches Meta's two candidate tiers of the same commit
 (`make -C meta release-candidate`, core then trailing; a dry run prints
 them): they build before Core's tag exists, and Meta's promotion refuses a
-candidate whose `crates/` tree differs from the tree of that tag.
+candidate whose `crates/` tree differs from the tree of that tag. A promotion
+may be dispatched while Core still publishes: its published-floor check waits,
+for at most 60 minutes, until the Core crates Meta's own crates depend on are
+in the crates.io index (the crates cargo's dependency tree of the release
+commit names, `scripts/published_crates_standalone.py floor-needs --product
+meta`; every crate Core publishes when that tree cannot be read), and after
+its build it says whether those were the crates the build resolved.
 
 Connect is tagged on the commit the Core and Meta tags name, or on a later
 commit of the default branch whose Core and Meta sources are identical to
@@ -557,7 +571,11 @@ failed run is judged by the release commit's first parent's copy of
 parent (a renamed path under both names); a commit that changes that script,
 the planner or a module it imports, `ci/products.json`, the non-Rust reader
 inventory or `ci.yml`, or that adds or deletes a package manifest, needs a
-green run, and so does every release whose product is Connect. Meta's gate
+green run, and so does every release whose product is Connect. A run that
+concluded cancelled is judged the same way when it has that attestation (a
+row that reached its time cap leaves such a run), while an attempt cancelled
+before its gate wrote none and never counts; a later attempt whose gate ran
+is judged on its own attestation. Meta's gate
 and its candidate collection, promotion and recovery apply the same reader
 for Meta, each on the CI attempt it bound.
 A release-projection run (plan mode
@@ -573,8 +591,9 @@ BuildBuddy-plus-dense-Mob attestations; the current producer does not emit
 those formats.
 Manual recovery dispatches still require exact-main CI (for a
 maintenance release, the push CI on its release branch) for the
-selected release commit: a successful run, or a failed one the product-scoped
-evidence accepts for Core as above (a dispatch does not verify the retained
+selected release commit: a successful run, or a failed one, or one that
+concluded cancelled at a row's time cap, that the product-scoped evidence
+accepts for Core as above (a dispatch does not verify the retained
 attestation again). When release validation applies, the dispatch runs
 the selected validation lane directly rather than requiring a retained **CI**
 attestation artifact. Narrow `assets`,
@@ -633,7 +652,8 @@ head, which never reaches `main` before the tag.
 - A push to `release/<version>` writes the exact-tree CI attestation and,
   for a `Cargo.toml` or `CHANGELOG.md` change, the readiness push evidence,
   as a push to `main` does. `require_ci_green` accepts a successful push run
-  (or a failed one the product-scoped evidence accepts for Core)
+  (or a failed one, or one that concluded cancelled at a row's time cap,
+  that the product-scoped evidence accepts for Core)
   of `ci.yml` at exactly the release commit on `main` or on
   `release/<version>`, where `<version>` is the checked-out workspace version
   the tag is bound to, and requires the verified attestation's ref to be
@@ -747,7 +767,9 @@ release jobs run no
 rust-cache step, `build-windows-cross` restores the Windows SDK cache only
 for a caller that saves it (release.yml does not), the BuildBuddy release
 jobs pass `repository-cache: "false"` and the full-graph validation
-passes `buildbuddy.yml` `repository_cache: "false"`.
+passes `buildbuddy.yml` `repository_cache: ${{ 'false' }}` (an expression,
+so that the input, whose type is string, gets a string under every reading
+of the value).
 No workflow saves that cache on a dispatch-like run either
 (`release-binaries-check.yml` and `release-turbo-s.yml` only restore it).
 The doctor reads release.yml, the local actions it calls and, with the

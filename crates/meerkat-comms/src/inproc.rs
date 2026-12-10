@@ -1067,6 +1067,36 @@ impl InprocRegistry {
         }
     }
 
+    /// Ask the member behind `to_pubkey` what became of the input the
+    /// holder of `asker` sent it as `envelope_id`.
+    ///
+    /// A read, resolved like a send (inside `namespace` when one is given,
+    /// in any namespace otherwise) and answered by the member's live route
+    /// alone: it never wakes a member, never reaches a wake route's owner
+    /// and hands nothing to an inbox. `asker` is the asking router's own
+    /// keypair, as for a send: the question is asked under the key that
+    /// signs that router's envelopes.
+    ///
+    /// `None`: there is no live route for the key, or the member does not
+    /// answer this asker (see [`InboxSender::answer_send_status`]).
+    pub(crate) async fn ask_send_status(
+        &self,
+        namespace: Option<&str>,
+        asker: &Keypair,
+        to_pubkey: &PubKey,
+        envelope_id: Uuid,
+        require_peer_auth: bool,
+    ) -> Option<crate::types::SendStatusAnswer> {
+        let scope = match namespace {
+            Some(namespace) => RouteScope::Namespace(namespace),
+            None => RouteScope::AnyNamespace,
+        };
+        let route = self.live_route(scope, to_pubkey)?;
+        route
+            .answer_send_status(&asker.public_key(), envelope_id, require_peer_auth)
+            .await
+    }
+
     /// The wake route for `pubkey`, as a route whose owner is alive.
     ///
     /// `Err(())` when the key has a route whose owner is gone (its mob actor
@@ -1139,8 +1169,9 @@ impl InprocRegistry {
     /// the receiver's drain, and on a wake the receiver needs first; see
     /// [`Self::send_resolving_wake`].
     ///
-    /// `governed_origin` is the governed work the envelope was sent under, if
-    /// any: the receiver's queue keeps it with the item, unchanged.
+    /// `beside` is what rides beside the envelope to the receiver's queue,
+    /// which keeps it with the item, unchanged: the governed work the
+    /// envelope was sent under, if any, and its delivery marks.
     // One argument over the lint's threshold: the process-local origin rides
     // beside the envelope it describes, never inside it.
     #[allow(clippy::too_many_arguments)]
@@ -1152,7 +1183,7 @@ impl InprocRegistry {
         kind: MessageKind,
         sign_envelope: bool,
         budget: std::time::Duration,
-        governed_origin: Option<meerkat_core::GovernedSendOrigin>,
+        beside: impl Into<crate::signed_extras::BesideEnvelope>,
     ) -> Result<InprocDelivery, InprocSendError> {
         self.send_resolving_wake(
             RouteScope::AnyNamespace,
@@ -1162,7 +1193,7 @@ impl InprocRegistry {
             kind,
             sign_envelope,
             budget,
-            governed_origin,
+            beside.into(),
         )
         .await
     }
@@ -1198,7 +1229,7 @@ impl InprocRegistry {
         kind: MessageKind,
         sign_envelope: bool,
         budget: std::time::Duration,
-        governed_origin: Option<meerkat_core::GovernedSendOrigin>,
+        beside: impl Into<crate::signed_extras::BesideEnvelope>,
     ) -> Result<InprocDelivery, InprocSendError> {
         self.send_resolving_wake(
             RouteScope::Namespace(namespace),
@@ -1208,7 +1239,7 @@ impl InprocRegistry {
             kind,
             sign_envelope,
             budget,
-            governed_origin,
+            beside.into(),
         )
         .await
     }
@@ -1249,7 +1280,7 @@ impl InprocRegistry {
         kind: MessageKind,
         sign_envelope: bool,
         budget: std::time::Duration,
-        governed_origin: Option<meerkat_core::GovernedSendOrigin>,
+        beside: crate::signed_extras::BesideEnvelope,
     ) -> Result<InprocDelivery, InprocSendError> {
         let started = Instant::now();
         let remaining = || budget.saturating_sub(started.elapsed());
@@ -1274,7 +1305,7 @@ impl InprocRegistry {
                             sign_envelope,
                             remaining(),
                             budget,
-                            governed_origin,
+                            beside,
                         )
                         .await;
                     }
@@ -1298,7 +1329,7 @@ impl InprocRegistry {
                         sign_envelope,
                         remaining(),
                         budget,
-                        governed_origin,
+                        beside,
                     )
                     .await;
                 }
@@ -1336,7 +1367,7 @@ impl InprocRegistry {
                         sign_envelope,
                         remaining(),
                         budget,
-                        governed_origin.clone(),
+                        beside.clone(),
                     )
                     .await
                     {
@@ -1396,7 +1427,7 @@ impl InprocRegistry {
         sign_envelope: bool,
         remaining: std::time::Duration,
         budget: std::time::Duration,
-        governed_origin: Option<meerkat_core::GovernedSendOrigin>,
+        beside: crate::signed_extras::BesideEnvelope,
     ) -> Result<InprocDelivery, InprocSendError> {
         Self::deliver_to_sender_wait(
             from_keypair,
@@ -1406,7 +1437,7 @@ impl InprocRegistry {
             kind,
             sign_envelope,
             remaining,
-            governed_origin,
+            beside,
         )
         .await
         .map(|delivery| match delivery.outcome {
@@ -1471,7 +1502,7 @@ impl InprocRegistry {
         kind: MessageKind,
         sign_envelope: bool,
         park_bound: std::time::Duration,
-        governed_origin: Option<meerkat_core::GovernedSendOrigin>,
+        beside: crate::signed_extras::BesideEnvelope,
     ) -> Result<InprocDelivery, InprocSendError> {
         let response_uses_legacy_queue_semantics = matches!(&kind, MessageKind::Response { .. });
         let mut envelope = Envelope {
@@ -1488,7 +1519,7 @@ impl InprocRegistry {
         let envelope_id = envelope.id;
         if response_uses_legacy_queue_semantics {
             return match sender
-                .send_wait_in_process(InboxItem::External { envelope }, governed_origin)
+                .send_wait_in_process(InboxItem::External { envelope }, beside)
                 .await
             {
                 AdmissionOutcome::Admitted => Ok(InprocDelivery {
@@ -1507,11 +1538,7 @@ impl InprocRegistry {
             };
         }
         match sender
-            .send_wait_for_delivery(
-                InboxItem::External { envelope },
-                park_bound,
-                governed_origin,
-            )
+            .send_wait_for_delivery(InboxItem::External { envelope }, park_bound, beside)
             .await
         {
             BoundedIngressDelivery::Resolved(IngressDeliveryOutcome::Queued) => unreachable!(

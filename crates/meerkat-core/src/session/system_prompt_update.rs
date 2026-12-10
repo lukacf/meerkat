@@ -391,6 +391,19 @@ impl Session {
         )?;
         crate::types::validate_system_prompt_version_order(self.messages())
             .map_err(SystemPromptUpdateError::MalformedHistory)?;
+        // The prompt a session was born with holds a product guidance given
+        // at birth, so a host that replaces it replaces that text. The
+        // typed fact is the replaced slot: the session's leading row is a
+        // System row of the replaced key.
+        let birth_prompt = matches!(
+            self.messages().first(),
+            Some(Message::System(system))
+                if system
+                    .prompt_version
+                    .as_ref()
+                    .is_some_and(|identity| identity.key == request.key)
+        );
+        self.replace_guidance_prompt(birth_prompt);
 
         Ok(SystemPromptUpdateResult {
             session_id: self.id().clone(),

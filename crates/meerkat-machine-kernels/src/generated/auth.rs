@@ -301,6 +301,58 @@ impl std::fmt::Display for SourceCredentialPublicationDisposition {
         f.write_str(self.as_str())
     }
 }
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum StoredPublicationAdoptionDisposition {
+    #[default]
+    #[serde(rename = "Take")]
+    Take,
+    #[serde(rename = "Keep")]
+    Keep,
+}
+impl StoredPublicationAdoptionDisposition {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Take => "Take",
+            Self::Keep => "Keep",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for StoredPublicationAdoptionDisposition {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Take" => Ok(Self::Take),
+            "Keep" => Ok(Self::Keep),
+            other => Err(format!(
+                "invalid StoredPublicationAdoptionDisposition value `{other}`"
+            )),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for StoredPublicationAdoptionDisposition {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for StoredPublicationAdoptionDisposition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 pub trait Context {}
 pub struct EmptyContext;
@@ -613,6 +665,10 @@ pub mod inputs {
                 .finish()
         }
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ResolveStoredPublicationAdoption {
+        pub stored_published_at_millis: u64,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -649,6 +705,7 @@ pub enum Input {
     ResolveOAuthLoginCredentialDisposition(inputs::ResolveOAuthLoginCredentialDisposition),
     ResolveSourceCredentialPublication(inputs::ResolveSourceCredentialPublication),
     MarkPublicationRefused(inputs::MarkPublicationRefused),
+    ResolveStoredPublicationAdoption(inputs::ResolveStoredPublicationAdoption),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -693,6 +750,9 @@ impl Input {
                 InputKind::ResolveSourceCredentialPublication
             }
             Self::MarkPublicationRefused(_) => InputKind::MarkPublicationRefused,
+            Self::ResolveStoredPublicationAdoption(_) => {
+                InputKind::ResolveStoredPublicationAdoption
+            }
         }
     }
 }
@@ -730,6 +790,7 @@ pub enum InputKind {
     ResolveOAuthLoginCredentialDisposition,
     ResolveSourceCredentialPublication,
     MarkPublicationRefused,
+    ResolveStoredPublicationAdoption,
 }
 
 pub mod effects {
@@ -761,6 +822,10 @@ pub mod effects {
     pub struct SourceCredentialPublicationResolved {
         pub disposition: SourceCredentialPublicationDisposition,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct StoredPublicationAdoptionResolved {
+        pub disposition: StoredPublicationAdoptionDisposition,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -771,6 +836,7 @@ pub enum Effect {
     CredentialUseAdmissionResolved(effects::CredentialUseAdmissionResolved),
     CancelOAuthFlowsForRelease(effects::CancelOAuthFlowsForRelease),
     SourceCredentialPublicationResolved(effects::SourceCredentialPublicationResolved),
+    StoredPublicationAdoptionResolved(effects::StoredPublicationAdoptionResolved),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -780,6 +846,7 @@ pub enum EffectKind {
     CredentialUseAdmissionResolved,
     CancelOAuthFlowsForRelease,
     SourceCredentialPublicationResolved,
+    StoredPublicationAdoptionResolved,
 }
 
 #[allow(non_camel_case_types)]
@@ -982,6 +1049,13 @@ pub enum TransitionId {
     MarkPublicationRefusedSupersededRefreshing,
     MarkPublicationRefusedWithdrawnReauthRequired,
     MarkPublicationRefusedWithdrawnReleased,
+    ResolveStoredPublicationAdoptionTakeReauthRequired,
+    ResolveStoredPublicationAdoptionKeepRefusedReauthRequired,
+    ResolveStoredPublicationAdoptionKeepValid,
+    ResolveStoredPublicationAdoptionKeepExpiring,
+    ResolveStoredPublicationAdoptionKeepExpired,
+    ResolveStoredPublicationAdoptionKeepRefreshing,
+    ResolveStoredPublicationAdoptionKeepReleased,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

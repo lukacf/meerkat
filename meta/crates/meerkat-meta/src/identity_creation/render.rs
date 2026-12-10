@@ -84,6 +84,7 @@ use super::request::{
     Consequence, ConsequenceEffect, CreatedSpec, EdgeBasis, IdentityRequest, RequestAction,
     Requester, UpdatedSpec,
 };
+use super::tool_overrides::AgentToolOverrides;
 
 /// The renderer token a decision records with a `render_v1` rendering.
 pub const RENDERER: &str = "identity.render-v1";
@@ -154,6 +155,13 @@ pub mod labels {
     pub const AUTHORITY_FIELDS: &str = "Authority fields";
     /// An update's labels that are no authority field.
     pub const DESCRIPTIVE_LABELS: &str = "Descriptive labels";
+    /// An identity's tool overrides: each tool family it mounts beyond
+    /// its profile's, with `enable`. On an update, its whole set after the
+    /// update.
+    pub const TOOL_OVERRIDES: &str = "Tool overrides";
+    /// The tool overrides an identity's record holds and an update carries
+    /// with it: each agent with each family and its switch.
+    pub const TOOL_OVERRIDES_CARRIED: &str = "Tool overrides carried";
     /// The consequences the policy states.
     pub const CONSEQUENCES: &str = "Consequences";
     /// The host's consequence lines.
@@ -198,6 +206,13 @@ pub mod labels {
     pub const READ_ONLY: &str = "Read only";
     /// The tools a profile denies.
     pub const DENIED_TOOLS: &str = "Denied tools";
+    /// A profile's tool discovery mode (`deferred` or `inline`), shown only
+    /// when the profile states one: how its agents' tools are offered,
+    /// never who may use them.
+    pub const TOOL_DISCOVERY: &str = "Tool discovery";
+    /// The tools a profile pins inline, shown only when the profile pins
+    /// one.
+    pub const INLINE_TOOLS: &str = "Inline tools";
     /// The MCP servers of the host a profile's agents reach: the ones it
     /// names, or every one the host offers.
     pub const HOST_MCP_SERVERS: &str = "Host MCP servers";
@@ -584,6 +599,14 @@ fn created_fields(
     );
     text.list(labels::PEERS, &peer_items(&created.peers));
     text.list(labels::LABELS, &label_items(spec_labels));
+    // Written only for an identity that overrides a family, so every other
+    // create renders as it did before a create could carry overrides.
+    if !created.tool_overrides.is_inherit() {
+        text.list(
+            labels::TOOL_OVERRIDES,
+            &tool_override_items(&created.tool_overrides),
+        );
+    }
     Ok(())
 }
 
@@ -631,11 +654,16 @@ fn created_text(
 
 fn update_header(text: &mut Text, update: &UpdatedSpec) {
     text.field(labels::IDENTITY, &quoted(&update.identity));
-    let changes: Vec<&str> = update
+    let mut changes: Vec<&str> = update
         .change_classes()
         .into_iter()
         .map(ChangeClass::token)
         .collect();
+    // A change of the identity's tools is no change class: the line says
+    // it by its own word, after the classes.
+    if update.tool_overrides.is_some() {
+        changes.push(super::refusal::TOOLS_CHANGE_WORD);
+    }
     let changes = if changes.is_empty() {
         labels::NONE.to_owned()
     } else {
@@ -658,6 +686,7 @@ fn update_fields(text: &mut Text, update: &UpdatedSpec) {
         authority_fields,
         peers_add,
         peers_remove,
+        tool_overrides,
     } = update;
     text.field(labels::UPDATE_OF, &quoted(identity));
     match profile {
@@ -693,6 +722,32 @@ fn update_fields(text: &mut Text, update: &UpdatedSpec) {
         Some(descriptive) => text.list(labels::DESCRIPTIVE_LABELS, &label_items(descriptive)),
         None => text.field(labels::DESCRIPTIVE_LABELS, labels::UNCHANGED),
     }
+    // Written only when the update replaces the overrides, so every other
+    // update renders as it did before an update could carry them. The list
+    // is the identity's whole set after the update: an empty one returns
+    // it to its profile in every family.
+    if let Some(overrides) = tool_overrides {
+        text.list(labels::TOOL_OVERRIDES, &tool_override_items(overrides));
+    }
+}
+
+/// An identity's tool overrides as list items: each family it overrides
+/// with its switch, in the families' own order, then each single tool it
+/// adds, in the order of their names. A set that adds single tools alone
+/// is so told apart from the empty one, which returns the identity to its
+/// profile.
+fn tool_override_items(overrides: &AgentToolOverrides) -> Vec<String> {
+    overrides
+        .families()
+        .iter()
+        .map(|(family, switch)| format!("{} = {}", quoted(family.token()), switch.token()))
+        .chain(
+            overrides
+                .tools()
+                .iter()
+                .map(|tool| format!("tool {} = add", quoted(tool))),
+        )
+        .collect()
 }
 
 fn update_text(text: &mut Text, update: &UpdatedSpec) {
@@ -709,6 +764,7 @@ fn update_text(text: &mut Text, update: &UpdatedSpec) {
         authority_fields: _,
         peers_add: _,
         peers_remove: _,
+        tool_overrides: _,
     } = update;
     text.field(labels::TEXT_OF, &quoted(identity));
     text.optional_text(
@@ -796,6 +852,8 @@ pub struct ProfileTools {
     web_search: Option<bool>,
     read_only: bool,
     denied: Vec<String>,
+    discovery_mode: Option<&'static str>,
+    inline_pinned: Vec<String>,
     host_mcp_servers: Vec<String>,
     profile_mcp_servers: Vec<String>,
     bundles: Vec<String>,
@@ -894,6 +952,7 @@ impl ProfileTools {
             web_search,
             read_only,
             deny,
+            discovery,
             mcp,
             mcp_servers,
             rust_bundles,
@@ -944,6 +1003,8 @@ impl ProfileTools {
             web_search: *web_search,
             read_only: *read_only,
             denied: sorted(deny.clone()),
+            discovery_mode: discovery.mode.map(meerkat_core::ToolDiscoveryMode::as_str),
+            inline_pinned: sorted(discovery.inline.clone()),
             host_mcp_servers: sorted(mcp.clone()),
             profile_mcp_servers: sorted(
                 mcp_servers
@@ -969,6 +1030,7 @@ impl ProfileTools {
 pub struct AgentTools {
     name: String,
     profile: String,
+    carried: AgentToolOverrides,
 }
 
 impl AgentTools {
@@ -977,7 +1039,17 @@ impl AgentTools {
         Self {
             name: name.into(),
             profile: profile.into(),
+            carried: AgentToolOverrides::default(),
         }
+    }
+
+    /// This agent, whose record holds `overrides` that the change carries
+    /// with it: the rendering lists them, so that who decides sees what
+    /// stands on the agent as the change leaves it.
+    #[must_use]
+    pub(crate) fn carrying(mut self, overrides: AgentToolOverrides) -> Self {
+        self.carried = overrides;
+        self
     }
 
     /// The agent's name.
@@ -1061,6 +1133,20 @@ fn profile_blocks(text: &mut Text, tools: Option<&ToolConfigurations>) {
         })
         .collect();
     text.list(labels::AGENT_PROFILES, &agents);
+    // Written only for a change that carries a set, so every other
+    // rendering is as it was.
+    let carried: Vec<String> = tools
+        .agents
+        .iter()
+        .flat_map(|agent| {
+            tool_override_items(&agent.carried)
+                .into_iter()
+                .map(|item| format!("{} {item}", quoted(&agent.name)))
+        })
+        .collect();
+    if !carried.is_empty() {
+        text.list(labels::TOOL_OVERRIDES_CARRIED, &carried);
+    }
     for (name, profile) in &tools.profiles {
         text.block();
         text.field(labels::PROFILE_DECLARATION, &quoted(name));
@@ -1096,6 +1182,14 @@ fn profile_blocks(text: &mut Text, tools: Option<&ToolConfigurations>) {
             if profile.read_only { "yes" } else { "no" },
         );
         text.list(labels::DENIED_TOOLS, &quoted_names(&profile.denied));
+        // Shown only when the profile states them: a profile without a
+        // discovery choice keeps the rendering it had.
+        if let Some(mode) = profile.discovery_mode {
+            text.field(labels::TOOL_DISCOVERY, mode);
+        }
+        if !profile.inline_pinned.is_empty() {
+            text.list(labels::INLINE_TOOLS, &quoted_names(&profile.inline_pinned));
+        }
         // A profile that names no server of the host narrows nothing: its
         // agents reach every MCP server the host offers.
         if profile.host_mcp_servers.is_empty() {

@@ -457,7 +457,8 @@ impl Door {
     /// How many things the door serves a person it refuses nothing.
     fn serves(self) -> usize {
         match self {
-            Self::MemoryPanel | Self::Schedules | Self::AccessPreview | Self::OtherFamilies => 3,
+            Self::MemoryPanel | Self::Schedules | Self::AccessPreview => 3,
+            Self::OtherFamilies => 4,
             Self::MemberStatus => 1,
         }
     }
@@ -673,6 +674,14 @@ async fn served(console: &DoorConsole, door: Door, person: &str) -> TestResult<V
                 ),
                 (
                     "meta/send_status",
+                    json!({
+                        "identity": ENDED,
+                        "session_id": "01a1b8c0-96e4-71d4-8671-d7a73527e863",
+                        "input_id": "00000000-0000-4000-8000-000000000001",
+                    }),
+                ),
+                (
+                    "meta/input_facts",
                     json!({
                         "identity": ENDED,
                         "session_id": "01a1b8c0-96e4-71d4-8671-d7a73527e863",
@@ -968,8 +977,8 @@ async fn an_ended_members_status_is_refused_to_a_person_denied_its_role_after_a_
 /// The shared method check refuses a person a rule denies an ended
 /// member's role, whose other rule allows every agent, one method of each
 /// other family it decides for the member: its memory by RPC, the status
-/// of a send to it, the tool grants on it. The gateway that seated the
-/// member still runs.
+/// of a send to it and the facts of an input of it, the tool grants on it.
+/// The gateway that seated the member still runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_ended_members_other_methods_are_refused_to_a_person_denied_its_role() -> TestResult {
     a_door_refuses_an_ended_member_as_it_refused_the_living_one(

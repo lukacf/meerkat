@@ -1806,6 +1806,14 @@ impl RuntimeDeliveryInbox {
                 submission.source_sequence,
             )?;
             if deduplicated {
+                // A concurrent submit can commit both the row and its binding
+                // between the key lookup and the authority read above.
+                if let Some(existing) = self
+                    .continuation_key_binding(&claim.owner, &claim.key)
+                    .await?
+                {
+                    return Ok(KeyedSubmitOutcome::AlreadyBound(existing));
+                }
                 return Err(RuntimeDeliveryError::Corrupt(format!(
                     "continuation delivery {delivery_id} is committed without its key binding"
                 )));

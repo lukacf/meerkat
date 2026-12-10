@@ -129,6 +129,10 @@ pub struct IdentityAdoption {
     pub requester: IdentityChangeRequesterInput,
     pub identity: AgentIdentity,
     pub source: AdoptionSource,
+    /// The gate on tool choices the adoption is made under
+    /// ([`crate::identity::IdentityToolChoiceGate`]): closed, unless the
+    /// host that judged the writer handed an open one in with the write.
+    pub tool_choice_gate: crate::identity::IdentityToolChoiceGate,
 }
 
 impl IdentityAdoption {
@@ -144,7 +148,16 @@ impl IdentityAdoption {
             requester,
             identity: identity.into(),
             source,
+            tool_choice_gate: crate::identity::IdentityToolChoiceGate::closed(),
         }
+    }
+
+    /// The adoption, under the gate on tool choices `gate`
+    /// ([`Self::tool_choice_gate`]).
+    #[must_use]
+    pub fn with_tool_choice_gate(mut self, gate: crate::identity::IdentityToolChoiceGate) -> Self {
+        self.tool_choice_gate = gate;
+        self
     }
 }
 
@@ -241,6 +254,13 @@ impl super::MobHandle {
     /// open approval branch adopted as a worker, is refused
     /// [`crate::MobError::ApprovalBranchReserved`], with nothing written:
     /// no seat could follow such a record.
+    ///
+    /// An adoption whose roster spec holds a tool choice
+    /// ([`CreatedIdentitySpec::tool_overrides`]) is refused
+    /// [`IdentityChangeRefusal::Unsupported`], naming
+    /// [`crate::identity::IDENTITY_TOOL_CHOICE_NOT_TAKEN`], with nothing
+    /// written, while the gate it is made under is closed
+    /// ([`IdentityAdoption::tool_choice_gate`]).
     pub async fn adopt_identity(
         &self,
         adoption: IdentityAdoption,
@@ -251,6 +271,7 @@ impl super::MobHandle {
             requester,
             identity,
             source,
+            tool_choice_gate,
         } = adoption;
         if self.identity_member.is_none() {
             return Err(refused(IdentityChangeRefusal::StorageUnsupported));
@@ -272,6 +293,12 @@ impl super::MobHandle {
             }
             spec.validate()
                 .map_err(|error| invalid(error.to_string()))?;
+            // A closed gate on tool choices lets through only a roster
+            // spec that follows its profile. (A worker's row is made from
+            // its member's spawn facts, which hold no tool choice.)
+            if !tool_choice_gate.admits(None, &spec.tool_overrides) {
+                return Err(refused(super::identity_change::tool_choice_not_taken()));
+            }
         }
         let consent_facts = ChangeAttribution::facts_of(
             consent,

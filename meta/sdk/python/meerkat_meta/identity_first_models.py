@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 from .errors import ContractMismatchError
 
-from .models import ToolArtifactRef
+from .models import ToolArtifactRef, validate_tool_discovery
 
 _VALID_ORIGINS = frozenset({"connector", "scheduler", "policy", "flow", "system"})
 MAX_IDENTITY_BACKGROUND_WARM_CONCURRENCY = 16
@@ -315,9 +315,13 @@ class FirstBootPendingRow:
 @dataclass(frozen=True)
 class DeferredIdentity:
     """A roster identity a candidate launch left to the authoritative launch:
-    waking it would change the stored roster.
+    waking it would change the stored roster, or the stored mob reads stopped
+    and the roster was not weighed against it.
 
-    ``reason`` is ``"create_member"`` (the store holds no member for it),
+    ``reason`` is ``"mob_stopped"`` for every identity of a candidate launch
+    whose stored mob reads stopped (a candidate lifts no stopped mob; the
+    authoritative launch lifts it and applies the roster). Otherwise it is
+    ``"create_member"`` (the store holds no member for it),
     ``"move_role"`` (its stored member moves to another role),
     ``"fresh_session"`` (its stored session is gone),
     ``"first_boot_fresh"`` (a pending fresh first-boot row) or
@@ -724,9 +728,26 @@ class DispatchInput:
         return cls(content=content, origin="system")
 
     @classmethod
-    def connector(cls, content: str, *, correlation_id: str | None = None) -> DispatchInput:
-        """Connector-origin dispatch."""
-        return cls(content=content, origin="connector", correlation_id=correlation_id)
+    def connector(
+        cls,
+        content: str,
+        *,
+        correlation_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> DispatchInput:
+        """Connector-origin dispatch, with the delivery keys as given.
+
+        The two keys go together, and the gateway judges that: it refuses
+        a dispatch that carries one without the other and delivers nothing.
+        Nothing is checked here, so an input may be built with one key and
+        completed before it is dispatched.
+        """
+        return cls(
+            content=content,
+            origin="connector",
+            correlation_id=correlation_id,
+            idempotency_key=idempotency_key,
+        )
 
     @classmethod
     def scheduler(cls, content: str) -> DispatchInput:
@@ -777,6 +798,12 @@ class ExternalToolDef:
     #: Installed artifact this tool's handler came from; verified by the
     #: gateway against the host's installed artifacts. Attribution only.
     artifact: ToolArtifactRef | None = None
+    #: ``"deferred"`` lets the tool wait behind the member's deferred tool
+    #: catalog, so its definition is sent to the model only after the model
+    #: has found and loaded it; ``"inline"`` sends it with every request.
+    #: ``None`` leaves it unsaid: the wire object carries no ``discovery``
+    #: key, and the gateway sends the tool with every request.
+    discovery: Literal["inline", "deferred"] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -786,6 +813,9 @@ class ExternalToolDef:
         }
         if self.artifact is not None:
             out["artifact"] = self.artifact.to_wire()
+        discovery = validate_tool_discovery(self.discovery)
+        if discovery is not None:
+            out["discovery"] = discovery
         return out
 
     @classmethod
@@ -796,6 +826,7 @@ class ExternalToolDef:
             description=data["description"],
             input_schema=data["input_schema"],
             artifact=ToolArtifactRef.from_wire(artifact) if artifact is not None else None,
+            discovery=data.get("discovery"),
         )
 
 
@@ -905,6 +936,7 @@ class AgentBuildDraft:
         description: str = "",
         input_schema: dict[str, Any] | None = None,
         artifact: ToolArtifactRef | None = None,
+        discovery: Literal["inline", "deferred"] | None = None,
     ) -> None:
         """Register a callable external tool on this build.
 
@@ -931,6 +963,13 @@ class AgentBuildDraft:
                 (defaults to ``{"type": "object"}``).
             artifact: Optional installed artifact this handler came from,
                 verified by the gateway against the host's installed artifacts.
+            discovery: ``"deferred"`` lets the tool wait behind the member's
+                deferred tool catalog: its definition is sent to the model
+                only after the model has found the tool with
+                ``tool_catalog_search`` and loaded it with
+                ``tool_catalog_load``. ``"inline"``, or leaving it out, sends
+                the definition with every request, as before. It changes how
+                the tool is offered, never who may use it.
         """
         if not isinstance(name, str):
             raise TypeError(f"tool name must be a string, got {type(name).__name__}: {name!r}")
@@ -940,8 +979,10 @@ class AgentBuildDraft:
             raise TypeError(
                 f"artifact must be ToolArtifactRef, got {type(artifact).__name__}: {artifact!r}"
             )
+        validate_tool_discovery(discovery)
         # Registering a name again replaces its definition wholesale: a
-        # registration without an artifact never inherits the previous one's.
+        # registration without an artifact never inherits the previous one's,
+        # nor its discovery.
         self.external_tools = [tool for tool in self.external_tools if tool.name != name]
         self.external_tools.append(
             ExternalToolDef(
@@ -949,6 +990,7 @@ class AgentBuildDraft:
                 description=description,
                 input_schema=input_schema if input_schema is not None else {"type": "object"},
                 artifact=artifact,
+                discovery=discovery,
             )
         )
         self._tool_handlers[name] = handler
@@ -1557,6 +1599,74 @@ class SendStatusResult:
     def from_dict(cls, data: dict[str, Any]) -> SendStatusResult:
         state = data.get("state")
         return cls(state=InputState.from_dict(state) if isinstance(state, dict) else None)
+
+
+@dataclass(frozen=True)
+class InputFact:
+    """One fact of an input, as ``meta/input_facts`` reports it: its
+    ``state`` and, for a state that carries one, the time ``at`` (RFC 3339).
+
+    A fact the answer does not carry reads ``not_known``. Tolerate other
+    states: the vocabulary may grow, and a state this SDK does not know is
+    kept as sent. ``raw`` is the whole wire object.
+    """
+
+    state: str = "not_known"
+    at: str | None = None
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: Any) -> InputFact:
+        if not isinstance(data, dict):
+            return cls()
+        state = data.get("state")
+        return cls(
+            state=state if isinstance(state, str) else "not_known",
+            at=_optional_text(data, "at"),
+            raw=copy.deepcopy(data),
+        )
+
+
+@dataclass(frozen=True)
+class InputFacts:
+    """The facts of one input that its sender may know.
+
+    ``notice.state`` is ``none`` (the input is no urgent operator notice),
+    ``waiting`` (the member has not been told of the notice), ``told``
+    (first at ``notice.at``: the turn that shows the notice completed, or
+    the member acknowledged it inside that turn) or ``not_known``. A turn
+    that is showing the notice now reads ``waiting`` until it completes or
+    the member acknowledges.
+    ``acknowledged.state`` is ``not_acknowledged``, ``acknowledged`` (by
+    the member, at ``acknowledged.at``) or ``not_known``. ``not_known``
+    is what a read answers whose facts the runtime withheld. ``raw`` is
+    the whole wire object, with any member this SDK does not know.
+    """
+
+    notice: InputFact = field(default_factory=InputFact)
+    acknowledged: InputFact = field(default_factory=InputFact)
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> InputFacts:
+        return cls(
+            notice=InputFact.from_dict(data.get("notice")),
+            acknowledged=InputFact.from_dict(data.get("acknowledged")),
+            raw=copy.deepcopy(data),
+        )
+
+
+@dataclass(frozen=True)
+class InputFactsResult:
+    """Typed result of :meth:`MetaRuntime.input_facts`: ``facts`` is
+    ``None`` when the session holds no such input."""
+
+    facts: InputFacts | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> InputFactsResult:
+        facts = data.get("facts")
+        return cls(facts=InputFacts.from_dict(facts) if isinstance(facts, dict) else None)
 
 
 @dataclass(frozen=True)

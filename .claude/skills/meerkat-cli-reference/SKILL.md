@@ -105,12 +105,12 @@ Top-level commands:
 rkat init
 rkat run <PROMPT> [OPTIONS]
 rkat help <QUESTION> [OPTIONS]
-rkat session list|show|repair-wholeblob|resolve-held-tail|export-atif|delete|interrupt ...
+rkat session list|show|no-action-record|repair-wholeblob|resolve-held-tail|export-atif|delete|interrupt ...
 rkat blob get <BLOB-ID> [--output <FILE>] [--json]
 rkat realm current|list|show|create|govern|grant|revoke-grant|delete|prune ...
 rkat mcp add|login|remove|list|get ...
 rkat mob spawn-helper|fork-helper|member-status|member-history|force-cancel|respawn|wait-kickoff|grant|revoke-grant|grants|host|bind-host|revoke-host|hosts|route-installs|live|run|runs|status|logs|attach|run-flow|flow-status|pack|inspect|validate|deploy|web ...
-rkat workgraph list|show|ready|snapshot|events|goal-create|goal-status|goal-confirm|goal-close|attention-list|attention-pause|attention-resume ...
+rkat workgraph list|show|ready|snapshot|events|goal-create|goal-status|goal-confirm|goal-close|attention-list|attention-pause|attention-resume|attention-declare-restore|attention-reconcile ...
 rkat skill add|remove|get|list|inspect ...
 rkat config get|set|patch ...
 rkat capabilities
@@ -295,6 +295,7 @@ Do not use `rkat sessions show --json`, `rkat rpc blob/get`, or `rkat blob get
 ```bash
 rkat session list [--limit N] [--offset N] [--label KEY=VALUE]   # --limit defaults to 20
 rkat session show <ID>
+rkat session no-action-record <ID> [--run-id <RUN-ID>]   # the record as JSON (run_id, reason), or the word none
 rkat session repair-wholeblob <ID> [--apply [--accept-shorter]] [--runtime-store <FILE>] [--json]
 rkat session resolve-held-tail <ID> [--apply] [--runtime-store <FILE>] [--json]
 rkat session export-atif <ID> [--output <FILE>]
@@ -474,6 +475,7 @@ rkat mob fork-helper <mob_id> <source_member> <prompt> --agent-identity <id> --r
 rkat mob member-status <mob_id> <agent_identity> [--json]
 rkat mob member-history <mob_id> <agent_identity> [--from-index N] [--limit N]
 rkat mob force-cancel <mob_id> <agent_identity>
+rkat mob release <mob_id> <agent_identity> [--expected-session <SESSION_ID>]
 rkat mob respawn <mob_id> <agent_identity> [--initial-message <MSG>]
 rkat mob wait-kickoff <mob_id> [--member <agent_identity>...] [--timeout-ms N] [--json]
 rkat mob grant <mob_id> <principal> --scope <scope>... [--expires-at-ms N | --expires-in DURATION]
@@ -796,17 +798,24 @@ rkat workgraph show <ID> [--namespace <NS>] [--json]
 rkat workgraph ready [--namespace <NS>] [--label <LABEL>] [--limit <N>] [--cursor <CURSOR>] [--json]
 rkat workgraph snapshot [--namespace <NS>] [--all-namespaces] [--status <STATUS>] [--label <LABEL>] [--include-terminal] [--limit <N>] [--cursor <CURSOR>] [--json]
 rkat workgraph events [--namespace <NS>] [--all-namespaces] [--after-seq <N>] [--limit <N>] [--json]
-rkat workgraph goal-create <SESSION_ID> <TITLE> [--namespace <NS>] [--description <TEXT>] [--mode pursue|coordinate|review|falsify|judge|observe] [--completion-policy self-attest|host-confirmed] [--json]
+rkat workgraph goal-create <SESSION_ID> <TITLE> [--namespace <NS>] [--description <TEXT>] [--finish-by <RFC3339>] [--mode pursue|coordinate|review|falsify|judge|observe] [--completion-policy self-attest|host-confirmed] [--json]
 rkat workgraph goal-status <BINDING_ID> [--namespace <NS>] [--json]
 rkat workgraph goal-confirm <BINDING_ID> --expected-revision <N> --kind <KIND> --id <ID> [--namespace <NS>] [--label <TEXT>] [--summary <TEXT>] [--json]
 rkat workgraph goal-close <BINDING_ID> --expected-revision <N> [--namespace <NS>] [--status completed|cancelled|failed] [--json]
 rkat workgraph attention-list [--namespace <NS>] [--status active|paused|stopped|superseded] [--json]
 rkat workgraph attention-pause <BINDING_ID> --expected-revision <N> [--namespace <NS>] [--json]
 rkat workgraph attention-resume <BINDING_ID> --expected-revision <N> [--namespace <NS>] [--json]
+rkat workgraph attention-declare-restore --witness-dir <DIR> [--apply] [--json]
+rkat workgraph attention-reconcile --witness-dir <DIR> --binding <BINDING_ID> [--mob <MOB_ID>] [--namespace <NS>] [--starts <N> --binding-revision <N> --item-revision <N> --principal <WHO> --reason <WHY> --apply] [--json]
+rkat workgraph attention-reconcile --witness-dir <DIR> --all-awaiting [--mob <MOB_ID>] [--namespace <NS>] [--principal <WHO> --reason <WHY> --apply] [--json]
 ```
 
 `--status` on `list`/`snapshot` is repeatable: `open`, `in-progress`,
 `blocked`, `completed`, `cancelled`, `failed`. `--label` is repeatable.
+
+`--finish-by <RFC3339>` on `goal-create` sets the new item's finish-by target.
+It does not delay readiness. `show` and the goal commands print a `finish_by:`
+line when an item has one. No `rkat workgraph` command changes it afterwards.
 
 `list`, `ready` and `snapshot` page: a page that ends early prints
 `N of M, more with --cursor <CURSOR>` (`--json` carries `next_cursor`), and

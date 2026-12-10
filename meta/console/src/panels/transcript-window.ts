@@ -1,5 +1,7 @@
 import * as React from "react";
 
+import { selectionChangeIsInTextField } from "../../../packages/console-components/src/conversation/selection-change";
+
 /// Transcript windowing by measured turn heights (#544).
 ///
 /// Only the turns near the viewport are mounted. A run of other turns is
@@ -278,7 +280,15 @@ export function useTurnWindow<T extends { id: string }>(
       if (!turn || !body.contains(turn)) return -1;
       return turnsRef.current.findIndex((candidate) => candidate.id === turn.dataset.conversationTurnId);
     };
-    const onSelection = () => {
+    const onSelection = (event?: Event) => {
+      // A caret moving in a text field (every key typed into the composer)
+      // selects nothing in the transcript, so with no selection pinned there
+      // is nothing to compare and the selection is not read: reading it makes
+      // the browser lay out at once when a streamed token has just changed
+      // the page. A pinned selection is still compared: a click into a field
+      // takes the selection out of the transcript, and the field's own event
+      // is the only one a browser fires for that.
+      if (pins.current.selection.size === 0 && selectionChangeIsInTextField(event)) return;
       const selection = body.ownerDocument.getSelection();
       const next = new Set<number>();
       if (selection && !selection.isCollapsed) {

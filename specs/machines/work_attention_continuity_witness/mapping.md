@@ -1,0 +1,233 @@
+# WorkAttentionContinuityWitnessMachine Mapping Note
+
+<!-- GENERATED_COVERAGE_START -->
+## Generated Coverage
+This section is generated from the Rust machine catalog. Do not edit it by hand.
+
+### Machine
+- `WorkAttentionContinuityWitnessMachine`
+
+### Code Anchors
+- `work_attention_continuity_witness` (machine `WorkAttentionContinuityWitnessMachine`): `crates/meerkat-workgraph/src/store/attention_weighing/witness.rs` — WorkAttentionContinuityWitnessMachine owns the whole life of the host's continuity witness of one attention weighing ledger: how it is enrolled by the ledger's creation and seated again by a declared restore, what a reading settles (a pending start rolled forward, rolled back or left; the ledger's resolutions counted), what the brackets of a start and of a resolution change, and when the witness unseats itself for good (the ledger behind it, a ledger that counts a resolution it never heard announced or a start it never counted, an announcement it already holds, or the commit of a resolution that was never announced); the file witness persists exactly this state and mirrors each answer. Two things stay with that shell because the machine cannot own them: a file that is torn, unreadable or of an unknown version holds no state to recover, so nothing can be asked of the machine about it (the shell answers that such a witness names nothing, and nothing but the declared restore writes over it); and the mechanics of keeping a state (the write by rename with its syncs and its read back, the one-holder lock, the check that the witness directory is outside the restored root), which are how a state is kept and not what it becomes. A per-record protocol (each resolution's announcement naming its record, with evidence of the witness's own that every other record's continuity is unaffected) is a possible later design and is not here: a kill between a resolution's announcement and the ledger's commit closes the whole ledger, because in that window nothing may be relied on for any record
+
+### Scenarios
+- `work_attention_continuity_witness_life` — a witness is enrolled by the creation, announces and counts a start and a resolution, settles what a kill interrupted at the next reading, unseats itself when the ledger reads behind it, counts or commits a resolution that was never announced, or announces what it already holds, passes a resolution by once it names nothing, and is seated again only by a declared restore
+
+### Transitions
+- `EnrollNew`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `EnrollOverACutCreation`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ReseatWhereNoWitnessWas`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ReseatASeatedWitness`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ReseatAnUnseatedWitness`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `SettleStartRolledForward`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `SettleStartRolledBack`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `SettleStartLeft`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `SettleStartNothingPending`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `SettleStartAnotherEpoch`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `SettleStartAnotherLedger`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `SettleStartNotSeatedAbsent`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `SettleStartNotSeatedUnseated`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ObserveCountsTheLedger`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ObserveUnseatsOnAStartLeftPending`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ObserveUnseatsOnAnAnnouncedResolutionTheLedgerLacks`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ObserveUnseatsOnAResolutionNeverAnnounced`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ObserveUnseatsOnStartsTheLedgerLacks`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ObserveUnseatsOnAStartNeverCounted`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ObserveAnotherEpoch`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ObserveAnotherLedger`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ObserveUnseated`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ObserveAbsent`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `DescribeNames`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `DescribeAnAnnouncementOutstanding`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `DescribeAnotherLedgerSeated`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `DescribeAnotherLedgerUnseated`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `DescribeUnseated`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `DescribeAbsent`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `IntendStartAnnounced`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `IntendStartPutBack`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `StartCommittedCounted`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `StartCommittedAlreadyCounted`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `StartNotCommittedWithdrawn`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `StartNotCommittedNothingToWithdraw`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `IntendResolutionAnnounced`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `IntendResolutionPutBack`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `IntendResolutionPassedByAbsent`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `IntendResolutionPassedByUnseated`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ResolutionCommittedCounted`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ResolutionCommittedRefusedAsNeverAnnounced`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ResolutionCommittedAlreadyCounted`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ResolutionCommittedPassedByAbsent`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ResolutionCommittedPassedByUnseated`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ResolutionNotCommittedWithdrawn`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ResolutionNotCommittedNothingToWithdraw`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ResolutionNotCommittedPassedByAbsent`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ResolutionNotCommittedPassedByUnseated`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+
+### Effects
+- `Enrolled`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `Reseated`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `StartSettled`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `WitnessObserved`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `StartAnnounced`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `StartRefusedAsPutBack`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `StartCounted`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `StartAlreadyCounted`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `StartWithdrawn`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `StartNothingToWithdraw`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ResolutionAnnounced`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ResolutionRefusedAsPutBack`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ResolutionCounted`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ResolutionAlreadyCounted`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ResolutionRefusedAsNeverAnnounced`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ResolutionWithdrawn`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ResolutionNothingToWithdraw`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `ResolutionPassedBy`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+
+### Invariants
+- `absent_holds_nothing`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `written_witness_names_a_ledger`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `announced_resolutions_cover_the_counted`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+- `pending_start_names_a_start`
+  - anchors: `work_attention_continuity_witness`
+  - scenarios: `work_attention_continuity_witness_life`
+
+
+<!-- GENERATED_COVERAGE_END -->

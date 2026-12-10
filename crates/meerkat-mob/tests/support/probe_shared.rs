@@ -60,6 +60,12 @@ pub struct PeerCommsEndpoint {
     observed_runtime_inputs:
         Arc<tokio::sync::Mutex<VecDeque<meerkat_core::interaction::PeerInputCandidate>>>,
     observed_runtime_input_notify: Arc<tokio::sync::Notify>,
+    /// The delivery marks of each marked message this endpoint took, in the
+    /// order it took them.
+    observed_message_marks: Arc<std::sync::Mutex<Vec<meerkat_core::comms::PeerMessageMarks>>>,
+    /// The content blocks of each message with blocks this endpoint took,
+    /// in the order it took them.
+    observed_message_blocks: Arc<std::sync::Mutex<Vec<Vec<meerkat_core::types::ContentBlock>>>>,
     runtime_drain_task: tokio::task::JoinHandle<()>,
 }
 
@@ -111,11 +117,15 @@ pub async fn spawn_peer_comms_endpoint(
 
     let observed_runtime_inputs = Arc::new(tokio::sync::Mutex::new(VecDeque::new()));
     let observed_runtime_input_notify = Arc::new(tokio::sync::Notify::new());
+    let observed_message_marks = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed_message_blocks = Arc::new(std::sync::Mutex::new(Vec::new()));
     let runtime_drain_task = {
         let runtime = Arc::clone(&runtime);
         let runtime_finalizer = Arc::clone(&runtime_finalizer);
         let observed_runtime_inputs = Arc::clone(&observed_runtime_inputs);
         let observed_runtime_input_notify = Arc::clone(&observed_runtime_input_notify);
+        let observed_message_marks = Arc::clone(&observed_message_marks);
+        let observed_message_blocks = Arc::clone(&observed_message_blocks);
         tokio::spawn(async move {
             let inbox_notify = runtime.inbox_notify();
             loop {
@@ -148,10 +158,33 @@ pub async fn spawn_peer_comms_endpoint(
                     drop(claim);
                     continue;
                 }
+                // The delivery marks the queue entry of this message holds,
+                // read from the claim before the runtime takes it.
+                let message_marks = claim.message_marks().clone();
                 let candidate = runtime_finalizer
                     .finalize(claim)
                     .await
                     .expect("probe runtime durable finalization");
+                if !message_marks.is_empty() {
+                    observed_message_marks
+                        .lock()
+                        .expect("observed message marks")
+                        .push(message_marks);
+                }
+                if let InteractionContent::Message {
+                    blocks: Some(blocks),
+                    ..
+                }
+                | InteractionContent::IncarnationFencedMessage {
+                    blocks: Some(blocks),
+                    ..
+                } = &candidate.interaction.content
+                {
+                    observed_message_blocks
+                        .lock()
+                        .expect("observed message blocks")
+                        .push(blocks.clone());
+                }
                 observed_runtime_inputs.lock().await.push_back(candidate);
                 observed_runtime_input_notify.notify_waiters();
             }
@@ -165,6 +198,8 @@ pub async fn spawn_peer_comms_endpoint(
         overlay_endpoints: std::sync::Mutex::new(BTreeSet::new()),
         observed_runtime_inputs,
         observed_runtime_input_notify,
+        observed_message_marks,
+        observed_message_blocks,
         runtime_drain_task,
     }
 }
@@ -401,6 +436,25 @@ impl PeerCommsEndpoint {
             }
             let _ = tokio::time::timeout(remaining, &mut notified).await;
         }
+    }
+
+    /// The delivery marks of the marked messages this endpoint has taken so
+    /// far, in the order it took them: what each message's queue entry held.
+    pub fn message_marks_taken(&self) -> Vec<meerkat_core::comms::PeerMessageMarks> {
+        self.observed_message_marks
+            .lock()
+            .expect("observed message marks")
+            .clone()
+    }
+
+    /// The content blocks of the messages with blocks this endpoint has
+    /// taken so far, in the order it took them: what each message carried
+    /// in itself.
+    pub fn message_blocks_taken(&self) -> Vec<Vec<meerkat_core::types::ContentBlock>> {
+        self.observed_message_blocks
+            .lock()
+            .expect("observed message blocks")
+            .clone()
     }
 
     /// Drain plain peer-message bodies delivered to this endpoint's inbox.

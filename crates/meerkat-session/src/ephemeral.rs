@@ -1610,7 +1610,97 @@ pub struct LiveSessionActorWitness {
 
 struct LiveSessionActorIncarnation {
     live: AtomicBool,
+    // Issued only at an exact fresh host mint. Retirement or a member
+    // attachment ends it; neither a resume nor a registry entry can reissue it.
+    standalone_mint: AtomicBool,
     transient_turn_context_state: meerkat_core::TransientTurnContextStateHandle,
+}
+
+/// Where the actor owner expects the original ID allocation, before it
+/// hydrates build options. A request to mint under a supplied ID is not one.
+pub(crate) enum ActorMintOrigin {
+    Allocated(Arc<meerkat_core::session::FreshSessionAllocation>),
+    BuilderAllocates,
+    Unclassified(Option<Arc<meerkat_core::session::FreshSessionAllocation>>),
+}
+
+impl ActorMintOrigin {
+    pub(crate) fn from_request(req: &CreateSessionRequest) -> Self {
+        let Some(build) = &req.build else {
+            return Self::BuilderAllocates;
+        };
+        let allocation = build
+            .resume_session
+            .as_ref()
+            .and_then(meerkat_core::Session::fresh_allocation);
+        if build.mob_member_binding.is_some()
+            || !matches!(
+                build.session_build_intent(),
+                meerkat_core::service::SessionBuildIntent::Mint
+            )
+        {
+            return Self::Unclassified(allocation);
+        }
+        if build.resume_session.is_some() {
+            return allocation.map_or(Self::Unclassified(None), Self::Allocated);
+        }
+        match &build.runtime_build_mode {
+            meerkat_core::RuntimeBuildMode::StandaloneEphemeral => Self::BuilderAllocates,
+            meerkat_core::RuntimeBuildMode::SessionOwned(_) => Self::Unclassified(None),
+        }
+    }
+
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    pub(crate) fn durable_resume(self) -> Self {
+        match self {
+            Self::Allocated(allocation) => Self::Unclassified(Some(allocation)),
+            Self::BuilderAllocates => Self::Unclassified(None),
+            other => other,
+        }
+    }
+
+    fn for_registration(
+        self,
+        id: &SessionId,
+        snapshot: &Result<meerkat_core::Session, AgentError>,
+    ) -> ActorAllocationAtInsert {
+        let built = snapshot.as_ref().ok().filter(|session| session.id() == id);
+        let built_allocation = built.and_then(meerkat_core::Session::fresh_allocation);
+        let (allocation, eligible) = match self {
+            Self::Allocated(original) => (Some(original), true),
+            Self::BuilderAllocates => (built_allocation, true),
+            Self::Unclassified(original) => (original.or(built_allocation), false),
+        };
+        let standalone = eligible && built.is_some_and(|session| matches!(
+            session.try_session_metadata(), Ok(Some(metadata)) if metadata.mob_member_binding.is_none()
+        ));
+        ActorAllocationAtInsert {
+            allocation,
+            standalone,
+        }
+    }
+}
+
+struct ActorAllocationAtInsert {
+    allocation: Option<Arc<meerkat_core::session::FreshSessionAllocation>>,
+    standalone: bool,
+}
+
+impl ActorAllocationAtInsert {
+    /// A refused create has not used the seed. Every successful create spends
+    /// it, including a member or resumed actor, before the handle is visible.
+    fn commit(self, actor: &LiveSessionActorWitness) {
+        if self
+            .allocation
+            .is_some_and(|claim| claim.claim_for(actor.session_id()))
+            && self.standalone
+        {
+            actor
+                .incarnation
+                .standalone_mint
+                .store(true, Ordering::Release);
+        }
+    }
 }
 
 /// A session's turn finalization boundary was held when a non-waiting caller
@@ -1672,9 +1762,24 @@ impl LiveSessionActorWitness {
             session_id,
             incarnation: Arc::new(LiveSessionActorIncarnation {
                 live: AtomicBool::new(true),
+                standalone_mint: AtomicBool::new(false),
                 transient_turn_context_state,
             }),
         }
+    }
+
+    /// Whether this exact live actor still holds its host's fresh standalone
+    /// mint. A negative answer is unknown, not evidence that it is a member.
+    pub fn is_current_standalone_mint(&self) -> bool {
+        self.is_live() && self.incarnation.standalone_mint.load(Ordering::Acquire)
+    }
+
+    /// End the standalone evidence before a mob attaches this actor. This
+    /// only removes evidence and cannot affect a replacement actor.
+    pub fn relinquish_standalone_mint(&self) {
+        self.incarnation
+            .standalone_mint
+            .store(false, Ordering::Release);
     }
 
     pub fn session_id(&self) -> &SessionId {
@@ -2097,6 +2202,52 @@ mod live_session_actor_registry_tests {
         assert_eq!(first_slot.witness(), Some(first.clone()));
         assert!(duplicate_slot.witness().is_none());
         assert!(first.is_live());
+        assert!(!first.is_current_standalone_mint());
+    }
+
+    #[test]
+    fn standalone_evidence_ends_for_the_exact_actor_only() {
+        let seed = meerkat_core::Session::new();
+        let actor =
+            || LiveSessionActorWitness::new(seed.id().clone(), transient_turn_context_state());
+        let prepare = |standalone| ActorAllocationAtInsert {
+            allocation: seed.fresh_allocation(),
+            standalone,
+        };
+        let first = actor();
+        drop(prepare(true)); // preparation refused before registry insertion
+        assert!(!first.is_current_standalone_mint());
+        prepare(true).commit(&first);
+        let observed = first.clone();
+        assert!(observed.is_current_standalone_mint());
+        first.relinquish_standalone_mint();
+        assert!(observed.is_live());
+        assert!(!observed.is_current_standalone_mint());
+        first.revoke();
+
+        let replacement = actor();
+        assert_ne!(observed, replacement);
+        prepare(true).commit(&replacement);
+        assert!(!replacement.is_current_standalone_mint());
+        assert!(replacement.is_live());
+    }
+
+    #[test]
+    fn member_registration_spends_the_allocation_without_attesting_a_root() {
+        let seed = meerkat_core::Session::new();
+        let actor = LiveSessionActorWitness::new(seed.id().clone(), transient_turn_context_state());
+        ActorAllocationAtInsert {
+            allocation: seed.fresh_allocation(),
+            standalone: false,
+        }
+        .commit(&actor);
+        assert!(!actor.is_current_standalone_mint());
+        assert!(
+            !seed
+                .fresh_allocation()
+                .expect("original seed")
+                .claim_for(seed.id())
+        );
     }
 
     #[test]
@@ -2744,6 +2895,67 @@ async fn publish_live_close_notice(
     }
 }
 
+/// What the built session actually recorded. If only its launch policy is
+/// missing, it can still state the visibility of a rebuild of this session.
+/// Neither read queues a command on the actor whose turn requested it.
+enum InstalledToolRestrictions {
+    Complete(meerkat_core::PredecessorToolRestrictions),
+    Incomplete {
+        predecessor_error: String,
+        visibility: Result<meerkat_core::InheritedVisibilityEvidence, String>,
+    },
+}
+
+impl InstalledToolRestrictions {
+    fn capture(id: &SessionId, snapshot: Result<meerkat_core::Session, AgentError>) -> Self {
+        let session = match snapshot {
+            Ok(session) if session.id() == id => session,
+            other => {
+                let reason = match other {
+                    Ok(_) => format!("tool restrictions for {id} came from a different session"),
+                    Err(error) => error.to_string(),
+                };
+                return Self::Incomplete {
+                    predecessor_error: reason.clone(),
+                    visibility: Err(reason),
+                };
+            }
+        };
+        match meerkat_core::PredecessorToolRestrictions::from_committed_session(&session) {
+            Ok(full) => Self::Complete(full),
+            Err(error) => Self::Incomplete {
+                predecessor_error: error.to_string(),
+                visibility: meerkat_core::InheritedVisibilityEvidence::from_committed_session(
+                    &session,
+                )
+                .map_err(|error| error.to_string()),
+            },
+        }
+    }
+
+    fn predecessor(&self) -> Result<meerkat_core::PredecessorToolRestrictions, &str> {
+        match self {
+            Self::Complete(full) => Ok(full.clone()),
+            Self::Incomplete {
+                predecessor_error, ..
+            } => Err(predecessor_error),
+        }
+    }
+
+    fn visibility(&self) -> Result<meerkat_core::InheritedVisibilityEvidence, &str> {
+        use meerkat_core::InheritedVisibilityEvidence;
+        match self {
+            Self::Complete(full) => Ok(full.inherited_visibility().cloned().map_or(
+                InheritedVisibilityEvidence::Unrestricted,
+                InheritedVisibilityEvidence::Ceiling,
+            )),
+            Self::Incomplete { visibility, .. } => {
+                visibility.as_ref().cloned().map_err(String::as_str)
+            }
+        }
+    }
+}
+
 /// Handle stored in the sessions map.
 struct SessionHandle {
     /// Exact incarnation identity for this registry entry.  Logical-session
@@ -2752,17 +2964,18 @@ struct SessionHandle {
     /// The spawner restrictions (launch policy and visibility ceiling) the
     /// session's build actually resolved, read from the built agent's own
     /// session (so a resumed session's restored restrictions count), kept so
-    /// a successor that replaces the session can keep them. `Err` names why
-    /// the build left no usable record.
-    tool_restrictions: Result<meerkat_core::PredecessorToolRestrictions, String>,
+    /// a successor can keep them. A rebuild of this session needs only the
+    /// visibility portion, not the predecessor's launch policy.
+    tool_restrictions: Arc<InstalledToolRestrictions>,
     #[cfg(not(target_arch = "wasm32"))]
     // Read by the durable-convergence fatalization (`session-store`) and the
     // test-only abort helper; other builds keep the handle alive without
     // reading it.
     #[cfg_attr(not(any(test, feature = "session-store")), allow(dead_code))]
     task_handle: tokio::task::JoinHandle<()>,
-    /// The runtime the session task runs on.
-    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    /// The runtime the session task runs on. A standalone mint cannot speak
+    /// for an actor whose runtime has begun shutting down.
+    #[cfg(not(target_arch = "wasm32"))]
     actor_runtime: SessionTaskRuntime,
     command_tx: mpsc::Sender<SessionCommand>,
     state_tx: watch::Sender<SessionState>,
@@ -2989,12 +3202,12 @@ impl SessionHandle {
 /// an embedding host's for a member's or a hosted session's actor. It is kept
 /// to tell whether that runtime has stopped, which ends the task (see
 /// `EphemeralSessionService::session_task_ended_with_its_runtime`).
-#[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 struct SessionTaskRuntime {
     handle: Option<tokio::runtime::Handle>,
 }
 
-#[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 impl SessionTaskRuntime {
     /// The runtime a task spawned here runs on.
     fn current() -> Self {
@@ -3674,6 +3887,62 @@ pub trait SessionAgentBuilder: Send + Sync {
         Err(SessionError::Unsupported(format!(
             "session builder cannot finalize the durable compaction stages of session {session_id} without its live agent"
         )))
+    }
+
+    /// End the background work the archived session `session` started and
+    /// left running.
+    ///
+    /// The persistent service calls this seam once the archive of the
+    /// session is durable, with the session as it was archived. Nothing of
+    /// an archived session reads the result of work it started, so work
+    /// that outlives its turn (a background shell job) is ended and does
+    /// not run on without an owner. The builder owns this boundary because
+    /// it owns construction-time access to the stores such work is recorded
+    /// in. A builder whose agents start no such work has none to end, which
+    /// is the default; a builder that wraps another forwards it.
+    ///
+    /// The archive stands whatever this answers: an error says the work
+    /// could not be asked to end, and is the caller's to report. `deadline`
+    /// is the archive's own: an implementation asks no further work once it
+    /// has passed and leaves the rest untouched, since the archive must not
+    /// be held past its budget. The call is also dropped when the deadline
+    /// ends at one of its awaits, so each step of an implementation must
+    /// leave the work either asked or untouched.
+    async fn end_archived_session_background_work(
+        &self,
+        session: &meerkat_core::Session,
+        deadline: meerkat_core::time_compat::Instant,
+    ) -> Result<(), SessionError> {
+        let _ = (session, deadline);
+        Ok(())
+    }
+
+    /// The background work the archived session `session` started that has
+    /// not ended, each named by the id its own read takes (a background
+    /// shell job's job id).
+    ///
+    /// It reads and ends nothing. Asked after
+    /// [`Self::end_archived_session_background_work`] it names the work that
+    /// was asked to end and has not ended yet, and the work that call did
+    /// not reach. Work named here may end a moment later; whether it has is
+    /// read from the work itself.
+    ///
+    /// `Some` is this builder's answer after it looked, and an empty list is
+    /// then its word that none is left. `None` says the builder did not or
+    /// could not look, which is the default: "not known" is never "none
+    /// left". A builder that wraps another forwards the call; one that does
+    /// not answers "not known" for every session.
+    ///
+    /// # Errors
+    ///
+    /// The record of the session's work could not be read: nothing is known
+    /// of it, which is not the same as none.
+    async fn archived_session_background_work_not_ended(
+        &self,
+        session: &meerkat_core::Session,
+    ) -> Result<Option<Vec<String>>, SessionError> {
+        let _ = session;
+        Ok(None)
     }
 }
 
@@ -4812,6 +5081,53 @@ struct RemovedActorExit {
     actor: LiveSessionActorWitness,
     finished: tokio::task::AbortHandle,
     exit: futures::future::Shared<futures::future::BoxFuture<'static, ()>>,
+    /// The service's count of retained exits when this one was retained:
+    /// its place in the order of retention.
+    retained_seq: u64,
+}
+
+/// One read of the removed session actors a session service still retains,
+/// taken in one hold of the retained exits' lock.
+///
+/// A session actor that was removed from the service's table may still be
+/// running until its task ends. `pending` names the session of every such
+/// actor whose task has not finished, in the order the actors were retained
+/// (oldest first); a session appears once per such actor. `retained_total`
+/// is how many removed actors this service has ever retained: it only grows,
+/// so two reads with the same `retained_total` saw no removal between them.
+///
+/// Provisional: an observation-only read for a host's idle observation. Not a
+/// stable contract; it may change or be removed in any release.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct RemovedActorExitsRead {
+    /// How many removed actors this service has ever retained. Only grows.
+    pub retained_total: u64,
+    /// The session of every retained actor whose task has not finished,
+    /// oldest retention first.
+    pub pending: Vec<SessionId>,
+}
+
+impl RemovedActorExitsRead {
+    /// How many removed actors of `session_id` have not finished.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn pending_for(&self, session_id: &SessionId) -> usize {
+        self.pending
+            .iter()
+            .filter(|pending| *pending == session_id)
+            .count()
+    }
+}
+
+/// Published together when the live handle is removed. The restrictions
+/// come from that handle's build, not from its summary or its transcript.
+struct ArchivedSession {
+    view: SessionView,
+    /// A later registration supersedes this build. Its historical view stays
+    /// readable, but a discard of the new actor must not revive old evidence.
+    tool_restrictions: Option<Arc<InstalledToolRestrictions>>,
 }
 
 /// In-memory session service with no persistence.
@@ -4825,7 +5141,11 @@ pub struct EphemeralSessionService<B: SessionAgentBuilder> {
     /// awaits these exact joins; an absent registry entry never proves exit.
     #[cfg(not(target_arch = "wasm32"))]
     removed_actor_exits: std::sync::Mutex<HashMap<SessionId, Vec<RemovedActorExit>>>,
-    archived_views: RwLock<IndexMap<SessionId, SessionView>>,
+    /// How many removed actors were ever retained in `removed_actor_exits`.
+    /// Only grows; written and read inside that lock's hold.
+    #[cfg(not(target_arch = "wasm32"))]
+    removed_actor_exits_retained: std::sync::atomic::AtomicU64,
+    archived_sessions: RwLock<IndexMap<SessionId, ArchivedSession>>,
     /// Stable outer boundary for overlapping turns and live identity/tool
     /// mutations of one logical session. Weak entries keep the same mutex
     /// across every current holder and waiter without retaining rejected or
@@ -4833,15 +5153,10 @@ pub struct EphemeralSessionService<B: SessionAgentBuilder> {
     turn_finalization_gates: Mutex<HashMap<SessionId, std::sync::Weak<Mutex<()>>>>,
     /// Event sequence space per session, shared by the session's successive
     /// actor incarnations. Kept for the service's lifetime (like
-    /// `archived_views`, one small entry per session), so a session revived
+    /// `archived_sessions`, one small entry per session), so a session revived
     /// after archive keeps counting up instead of reusing sequences a
     /// subscriber already observed.
     session_event_lines: std::sync::Mutex<HashMap<SessionId, Arc<SessionEventLine>>>,
-    /// The build-handoff restrictions of archived sessions, kept beside their
-    /// archived views so a retried successor still finds them.
-    archived_tool_restrictions: std::sync::Mutex<
-        HashMap<SessionId, Result<meerkat_core::PredecessorToolRestrictions, String>>,
-    >,
     /// Bounds of each actor incarnation's replay window.
     session_event_replay_limits: std::sync::RwLock<meerkat_core::comms::SessionEventReplayLimits>,
     /// Durable stream tail a new sequence space starts above (installed by
@@ -4924,6 +5239,34 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
     ) -> Result<Vec<Vec<meerkat_core::memory::MemoryRecord>>, SessionError> {
         self.builder
             .finalize_absent_session_compaction_stages(session_id, projections)
+            .await
+    }
+
+    /// End the background work the archived session `session` left running,
+    /// through this service's builder
+    /// ([`SessionAgentBuilder::end_archived_session_background_work`]).
+    /// The persistent service's archive is its only caller.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    pub(crate) async fn end_archived_session_background_work(
+        &self,
+        session: &meerkat_core::Session,
+        deadline: meerkat_core::time_compat::Instant,
+    ) -> Result<(), SessionError> {
+        self.builder
+            .end_archived_session_background_work(session, deadline)
+            .await
+    }
+
+    /// The background work of the archived session `session` that has not
+    /// ended, through this service's builder
+    /// ([`SessionAgentBuilder::archived_session_background_work_not_ended`]).
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    pub(crate) async fn archived_session_background_work_not_ended(
+        &self,
+        session: &meerkat_core::Session,
+    ) -> Result<Option<Vec<String>>, SessionError> {
+        self.builder
+            .archived_session_background_work_not_ended(session)
             .await
     }
 
@@ -5321,10 +5664,11 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
             sessions: SessionTable::default(),
             #[cfg(not(target_arch = "wasm32"))]
             removed_actor_exits: std::sync::Mutex::new(HashMap::new()),
-            archived_views: RwLock::new(IndexMap::new()),
+            #[cfg(not(target_arch = "wasm32"))]
+            removed_actor_exits_retained: std::sync::atomic::AtomicU64::new(0),
+            archived_sessions: RwLock::new(IndexMap::new()),
             turn_finalization_gates: Mutex::new(HashMap::new()),
             session_event_lines: std::sync::Mutex::new(HashMap::new()),
-            archived_tool_restrictions: std::sync::Mutex::new(HashMap::new()),
             session_event_replay_limits: std::sync::RwLock::new(
                 meerkat_core::comms::SessionEventReplayLimits::default(),
             ),
@@ -5636,6 +5980,29 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
             .flatten()
     }
 
+    /// An allocation belonging to the exact live standalone actor, not just a
+    /// registered sender. On native hosts shutdown can precede receiver drop.
+    pub async fn standalone_mint_actor_witness(
+        &self,
+        id: &SessionId,
+    ) -> Option<LiveSessionActorWitness> {
+        self.sessions
+            .with_handle(id, |handle| {
+                if handle.command_tx.is_closed()
+                    || !handle.actor_witness.is_current_standalone_mint()
+                {
+                    return None;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if handle.actor_runtime.handle.is_none() || handle.actor_runtime.has_stopped() {
+                    return None;
+                }
+                Some(handle.actor_witness.clone())
+            })
+            .await
+            .flatten()
+    }
+
     /// Whether `id`'s session task ended because the runtime it ran on
     /// stopped: the actor this service still holds for the session (not
     /// retired or replaced) runs on a runtime that has begun to shut down.
@@ -5662,6 +6029,29 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
             })
             .await
             .unwrap_or(false)
+    }
+
+    /// The run a live actor of `id` is running right now: the run id its
+    /// turn handle has published. `None` when no live actor of the session
+    /// is held here, when it is between runs, and when a newly admitted
+    /// turn has not published its run yet.
+    ///
+    /// Read from the registry's handle only: no command is sent to the
+    /// session's task, so the read never waits behind a running model call.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    pub(crate) async fn live_active_run_id(&self, id: &SessionId) -> Option<meerkat_core::RunId> {
+        self.sessions
+            .with_handle(id, |handle| {
+                if handle.command_tx.is_closed() || !handle.actor_witness.is_live() {
+                    return None;
+                }
+                handle
+                    .turn_state_handle
+                    .as_ref()
+                    .and_then(|turn| turn.snapshot().active_run_id)
+            })
+            .await
+            .flatten()
     }
 
     /// Read the native Agent's complete display projection only while its
@@ -5860,41 +6250,64 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
             .await
     }
 
-    /// Export the full session (messages + metadata) for persistence.
-    ///
-    /// Returns the complete `Session` including message history. Used by
-    /// `PersistentSessionService` to save full snapshots after each turn.
+    async fn installed_tool_restrictions(
+        &self,
+        id: &SessionId,
+    ) -> Result<Arc<InstalledToolRestrictions>, SessionError> {
+        let installed = |handle: &SessionHandle| Arc::clone(&handle.tool_restrictions);
+        if let Some(recorded) = self.sessions.with_handle(id, installed).await {
+            return Ok(recorded);
+        }
+        // Archive holds this write lock from before live removal through
+        // publication. Registration retires the archived build under it too.
+        let archived = self.archived_sessions.read().await;
+        if let Some(recorded) = archived
+            .get(id)
+            .and_then(|entry| entry.tool_restrictions.as_ref())
+        {
+            return Ok(Arc::clone(recorded));
+        }
+        // A registration may have landed after the fast-path miss. Keep the
+        // archive lock across this recheck so it cannot move back to archive.
+        self.sessions
+            .with_handle(id, installed)
+            .await
+            .ok_or_else(|| SessionError::NotFound { id: id.clone() })
+    }
+
     /// The spawner restrictions this service handed to the session's build
     /// (live or archived). Never waits on the session's running turn.
     pub async fn predecessor_tool_restrictions(
         &self,
         id: &SessionId,
     ) -> Result<meerkat_core::PredecessorToolRestrictions, SessionError> {
-        let recorded = match self
-            .sessions
-            .read(|sessions| {
-                sessions
-                    .get(id)
-                    .map(|handle| handle.tool_restrictions.clone())
+        self.installed_tool_restrictions(id)
+            .await?
+            .predecessor()
+            .map_err(|reason| {
+                SessionError::Unsupported(format!(
+                    "inherited tool restriction evidence for session {id}: {reason}"
+                ))
             })
-            .await
-        {
-            Some(recorded) => recorded,
-            None => self
-                .archived_tool_restrictions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(id)
-                .cloned()
-                .ok_or_else(|| SessionError::NotFound { id: id.clone() })?,
-        };
-        recorded.map_err(|reason| {
-            SessionError::Unsupported(format!(
-                "inherited tool restriction evidence for session {id}: {reason}"
-            ))
-        })
     }
 
+    /// The visibility this session's own build recorded, including when it
+    /// could not state a predecessor launch policy. Never exports the actor.
+    pub async fn inherited_visibility_for_rebuild(
+        &self,
+        id: &SessionId,
+    ) -> Result<meerkat_core::InheritedVisibilityEvidence, SessionError> {
+        self.installed_tool_restrictions(id)
+            .await?
+            .visibility()
+            .map_err(|reason| {
+                SessionError::Unsupported(format!(
+                    "inherited visibility for session {id}: {reason}"
+                ))
+            })
+    }
+
+    /// Export the full session (messages and metadata) for persistence.
     pub async fn export_session(
         &self,
         id: &SessionId,
@@ -6872,11 +7285,50 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
             removed.retain(|entry| !entry.finished.is_finished());
             !removed.is_empty()
         });
+        // Counted inside the hold, so a read never sees an entry its total
+        // does not include.
+        let retained_seq = self
+            .removed_actor_exits_retained
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .saturating_add(1);
         exits.entry(id.clone()).or_default().push(RemovedActorExit {
             actor,
             finished,
             exit,
+            retained_seq,
         });
+    }
+
+    /// One read of the removed actors this service still retains: the
+    /// session of each whose task has not finished, and how many were ever
+    /// retained. It takes the retained exits' lock for the read only, waits
+    /// for nothing and changes nothing (a finished entry is not pruned here).
+    ///
+    /// Provisional: an observation-only read for a host's idle observation.
+    /// Not a stable contract; it may change or be removed in any release.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn removed_actor_exits_read(&self) -> RemovedActorExitsRead {
+        let exits = self
+            .removed_actor_exits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pending: Vec<(u64, SessionId)> = exits
+            .iter()
+            .flat_map(|(id, removed)| {
+                removed
+                    .iter()
+                    .filter(|entry| !entry.finished.is_finished())
+                    .map(move |entry| (entry.retained_seq, id.clone()))
+            })
+            .collect();
+        pending.sort_by_key(|(retained_seq, _)| *retained_seq);
+        RemovedActorExitsRead {
+            retained_total: self
+                .removed_actor_exits_retained
+                .load(std::sync::atomic::Ordering::SeqCst),
+            pending: pending.into_iter().map(|(_, id)| id).collect(),
+        }
     }
 
     /// Wait until every actor removed for `id` has exited, so its hosting
@@ -9134,9 +9586,21 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
     #[doc(hidden)]
     pub async fn create_session_with_admission_and_witness(
         &self,
+        req: CreateSessionRequest,
+        reserved_create_admission: Option<RuntimeContextAdmissionGuard>,
+        actor_witness_slot: Option<&LiveSessionActorWitnessSlot>,
+    ) -> Result<(RunResult, LiveSessionActorWitness), SessionError> {
+        let origin = ActorMintOrigin::from_request(&req);
+        self.create_session_with_origin(req, reserved_create_admission, actor_witness_slot, origin)
+            .await
+    }
+
+    pub(crate) async fn create_session_with_origin(
+        &self,
         mut req: CreateSessionRequest,
         reserved_create_admission: Option<RuntimeContextAdmissionGuard>,
         actor_witness_slot: Option<&LiveSessionActorWitnessSlot>,
+        origin: ActorMintOrigin,
     ) -> Result<(RunResult, LiveSessionActorWitness), SessionError> {
         // Remove the one-shot carrier before any builder or reusable build
         // options can retain it. Deferred creation has no admitted first work.
@@ -9259,19 +9723,15 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
         // The restrictions the build actually resolved (a resumed session's
         // restored launch policy and ceiling included), from the agent's own
         // session before it moves into its task.
-        let tool_restrictions = agent
-            .session_clone()
-            .map_err(|error| error.to_string())
-            .and_then(|session| {
-                meerkat_core::PredecessorToolRestrictions::from_committed_session(&session)
-                    .map_err(|error| error.to_string())
-            });
+        let session_id = agent.session_id();
+        let snapshot = agent.session_clone();
+        let allocation_at_insert = origin.for_registration(&session_id, &snapshot);
+        let tool_restrictions = Arc::new(InstalledToolRestrictions::capture(&session_id, snapshot));
         let llm_identity = agent
             .durable_llm_identity()
             .ok_or_else(|| Self::missing_durable_llm_identity_error("session creation"))?;
         self.validate_prompt_video_input(&prompt, &llm_identity)
             .await?;
-        let session_id = agent.session_id();
         if let Some(expected_session_id) = expected_session_id.as_ref()
             && expected_session_id != &session_id
         {
@@ -9365,7 +9825,7 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
 
         // Spawn the session task using the platform-appropriate task API, on
         // the runtime this call runs on.
-        #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+        #[cfg(not(target_arch = "wasm32"))]
         let actor_runtime = SessionTaskRuntime::current();
         #[cfg(not(target_arch = "wasm32"))]
         let make_session_task = || {
@@ -9442,7 +9902,7 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
             tool_restrictions,
             #[cfg(not(target_arch = "wasm32"))]
             task_handle,
-            #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+            #[cfg(not(target_arch = "wasm32"))]
             actor_runtime,
             command_tx: command_tx.clone(),
             state_tx: state_tx_handle,
@@ -9475,13 +9935,20 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
             live_close_notices: std::sync::Mutex::new(None),
         };
 
+        // Take the archive lock before the live table, as archive does. Only
+        // a successful registration supersedes an earlier build's evidence.
+        let mut archived = self.archived_sessions.write().await;
         let rejected_handle = self
             .sessions
             .write(|sessions| {
                 if sessions.contains_key(&session_id) {
                     Some(handle)
                 } else {
+                    allocation_at_insert.commit(&actor_witness);
                     sessions.insert(session_id.clone(), handle);
+                    if let Some(previous) = archived.get_mut(&session_id) {
+                        previous.tool_restrictions = None;
+                    }
                     // Record the singular typed materialization fact keyed by
                     // session id. For a deferred session the registry also takes
                     // CUSTODY of the reserved capacity permit — staged-ness is
@@ -9496,6 +9963,7 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
                 }
             })
             .await;
+        drop(archived);
         if let Some(handle) = rejected_handle {
             // Duplicate IDs are unexpected but can happen if the builder returns a reused ID.
             // Stop the task so it does not leak in the background.
@@ -9736,6 +10204,16 @@ impl<B: SessionAgentBuilder + 'static> SessionService for EphemeralSessionServic
                 "tool application execution task failed: {error}"
             )))
         })?
+    }
+
+    async fn read_no_action_record(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<meerkat_core::NoActionRecord>, SessionError> {
+        // The session's own record, read from the session its actor holds:
+        // the session's task answers, so this read waits for a running turn
+        // to end, as the service's other reads of the session body do.
+        Ok(self.export_session(id).await?.no_action_record())
     }
 
     async fn read_tool_application_observations(
@@ -9999,11 +10477,11 @@ impl<B: SessionAgentBuilder + 'static> SessionService for EphemeralSessionServic
         match live {
             Some(view) => Ok(view),
             None => self
-                .archived_views
+                .archived_sessions
                 .read()
                 .await
                 .get(id)
-                .cloned()
+                .map(|archived| archived.view.clone())
                 .ok_or_else(|| SessionError::NotFound { id: id.clone() }),
         }
     }
@@ -10060,11 +10538,10 @@ impl<B: SessionAgentBuilder + 'static> SessionService for EphemeralSessionServic
     async fn archive(&self, id: &SessionId) -> Result<(), SessionError> {
         // Every remaining awaitable realization resource is acquired before
         // asking either generated machine to authorize the lifecycle change.
-        // Lock order for the only operation that needs both registries:
-        // archived views, then the live session table. The table is only ever
-        // held for a synchronous closure (see `SessionTable`), so nothing can
-        // hold it while waiting for the archived views.
-        let mut archived_views = self.archived_views.write().await;
+        // Archive and registration take the archive registry before the live
+        // table. Its table guard covers a synchronous closure only, so no
+        // caller waits for the archive registry while holding the live table.
+        let mut archived_sessions = self.archived_sessions.write().await;
         let (handle, projection) = self
             .sessions
             .write(|sessions| -> Result<_, SessionError> {
@@ -10083,14 +10560,14 @@ impl<B: SessionAgentBuilder + 'static> SessionService for EphemeralSessionServic
                 Ok((handle, projection))
             })
             .await?;
-        let archived_view = Self::archived_view_from_handle(id, &handle);
-        archived_views.insert(id.clone(), archived_view);
-        self.archived_tool_restrictions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id.clone(), handle.tool_restrictions.clone());
-
-        drop(archived_views);
+        archived_sessions.insert(
+            id.clone(),
+            ArchivedSession {
+                view: Self::archived_view_from_handle(id, &handle),
+                tool_restrictions: Some(Arc::clone(&handle.tool_restrictions)),
+            },
+        );
+        drop(archived_sessions);
         self.shutdown_removed_live_session_handle(id, handle, projection);
         Ok(())
     }
@@ -10345,7 +10822,7 @@ impl<B: SessionAgentBuilder + 'static> SessionServiceHistoryExt for EphemeralSes
                 query,
             )),
             Err(SessionError::NotFound { .. }) => {
-                if self.archived_views.read().await.contains_key(id) {
+                if self.archived_sessions.read().await.contains_key(id) {
                     Err(SessionError::PersistenceDisabled)
                 } else {
                     Err(SessionError::NotFound { id: id.clone() })
@@ -11466,10 +11943,17 @@ async fn session_task<A: SessionAgent>(
                 let skill_references = metadata
                     .as_ref()
                     .and_then(|metadata| metadata.skill_references.clone());
-                let turn_tool_overlay = metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.turn_tool_overlay.clone())
-                    .or(runtime.turn_tool_overlay);
+                // The metadata's overlay stands before the request's flat
+                // one, except where it holds only the runtime's statements
+                // about the turn: those are nobody's tool selection, and
+                // the flat overlay then decides the turn's tools.
+                let turn_tool_overlay =
+                    meerkat_core::service::TurnToolOverlay::of_turn_metadata_or_request(
+                        metadata
+                            .as_ref()
+                            .and_then(|metadata| metadata.turn_tool_overlay.clone()),
+                        runtime.turn_tool_overlay,
+                    );
                 // #345 / dogma K13: forward the full typed keep-alive
                 // tri-state to the machine. The metadata carrier is
                 // `Option<KeepAliveDirective>`: Enable(policy) -> Enable,
@@ -13515,7 +13999,7 @@ mod runtime_turn_metadata_tests {
         }
     }
 
-    #[derive(Clone)]
+    #[derive(Clone, Default)]
     struct MetadataProbeBuilder {
         observed_skill_references: Arc<Mutex<Vec<Option<Vec<SkillKey>>>>>,
         observed_context_texts: Arc<Mutex<Vec<String>>>,
@@ -13781,6 +14265,286 @@ mod runtime_turn_metadata_tests {
             Arc::ptr_eq(&line, &same),
             "one space per session in the service"
         );
+    }
+
+    fn with_recorded_visibility(
+        session: meerkat_core::Session,
+        state: &meerkat_core::SessionToolVisibilityState,
+    ) -> meerkat_core::Session {
+        // A stored session from a build that recorded visibility but no launch policy.
+        let mut document = serde_json::to_value(session).expect("encode session");
+        document["metadata"][meerkat_core::SESSION_TOOL_VISIBILITY_STATE_KEY] =
+            serde_json::to_value(state).expect("encode recorded visibility");
+        serde_json::from_value(document).expect("decode session")
+    }
+
+    #[tokio::test]
+    async fn a_live_or_archived_rebuild_reads_installed_visibility_without_a_launch_policy()
+    -> Result<(), &'static str> {
+        use futures::FutureExt as _;
+        use meerkat_core::{
+            InheritedVisibilityEvidence, SessionToolVisibilityState, ToolFilter, ToolName,
+            ToolProvenance, ToolSourceKind, ToolVisibilityWitness,
+        };
+
+        let state = SessionToolVisibilityState {
+            inherited_base_filter: ToolFilter::Allow(["kept".to_owned()].into_iter().collect()),
+            filter_witnesses: [(
+                ToolName::from("kept"),
+                ToolVisibilityWitness {
+                    last_seen_provenance: Some(ToolProvenance::new(
+                        ToolSourceKind::Callback,
+                        "probe",
+                    )),
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let session = with_recorded_visibility(meerkat_core::Session::new(), &state);
+        let id = session.id().clone();
+        let service = EphemeralSessionService::new(
+            MetadataProbeBuilder {
+                observed_skill_references: Arc::new(Mutex::new(Vec::new())),
+                observed_context_texts: Arc::new(Mutex::new(Vec::new())),
+                run_context_counts: Arc::new(Mutex::new(Vec::new())),
+                fail_flow_overlay_set: false,
+                session_context_handle: None,
+            },
+            1,
+        );
+        let request = |session| {
+            let mut build = SessionBuildOptions::default();
+            build.resume_existing_session(session);
+            CreateSessionRequest {
+                injected_context: Vec::new(),
+                model: "metadata-probe-model".to_owned(),
+                prompt: "".into(),
+                system_prompt: meerkat_core::SystemPromptOverride::Inherit,
+                max_tokens: None,
+                event_tx: None,
+                initial_turn: InitialTurnPolicy::Defer,
+                deferred_prompt_policy: DeferredPromptPolicy::Discard,
+                build: Some(build),
+                labels: None,
+            }
+        };
+        let created = service
+            .create_session(request(session.clone()))
+            .await
+            .expect("install resumed probe");
+        assert_eq!(created.session_id, id);
+
+        // The current-thread actor cannot serve a command during this poll.
+        let live = service
+            .inherited_visibility_for_rebuild(&id)
+            .now_or_never()
+            .expect("an uncontended installed read needs no actor reply")
+            .expect("live visibility");
+        let InheritedVisibilityEvidence::Ceiling(ceiling) = &live else {
+            return Err("a recorded allow-list must not become unrestricted");
+        };
+        assert_eq!(ceiling.filter(), &state.inherited_base_filter);
+        assert_eq!(ceiling.witnesses(), &state.filter_witnesses);
+        assert!(matches!(
+            service.predecessor_tool_restrictions(&id).await,
+            Err(SessionError::Unsupported(_))
+        ));
+
+        // Stop the archive at live removal. It must already hold the same
+        // publication lock that a visibility reader takes on a live miss.
+        let live_table = service.sessions.inner.read().await;
+        let mut archive = std::pin::pin!(service.archive(&id));
+        assert!(archive.as_mut().now_or_never().is_none());
+        assert!(service.archived_sessions.try_read().is_err());
+        drop(live_table);
+        archive.await.expect("archive probe");
+
+        // With the handle gone, a reader waits for publication instead of
+        // returning NotFound or an older archived build. No sleeps or actor replies.
+        let publishing = service.archived_sessions.write().await;
+        let mut read = std::pin::pin!(service.inherited_visibility_for_rebuild(&id));
+        assert!(read.as_mut().now_or_never().is_none());
+        drop(publishing);
+        assert_eq!(read.await.expect("archived visibility"), live);
+        assert!(matches!(
+            service.predecessor_tool_restrictions(&id).await,
+            Err(SessionError::Unsupported(_))
+        ));
+
+        // Hold a shared archive lock until registration is queued for its
+        // write lock. A reader now misses the live table and queues behind
+        // the writer. It must return the new build, not the retired archive.
+        let next = SessionToolVisibilityState {
+            inherited_base_filter: ToolFilter::Allow(Default::default()),
+            ..Default::default()
+        };
+        let replacement_request = request(with_recorded_visibility(session, &next));
+        let held = service.archived_sessions.read().await;
+        let read_during_registration = async {
+            while service.archived_sessions.try_read().is_ok() {
+                tokio::task::yield_now().await;
+            }
+            let mut reader = std::pin::pin!(service.inherited_visibility_for_rebuild(&id));
+            assert!(reader.as_mut().now_or_never().is_none());
+            drop(held);
+            reader.await
+        };
+        let (replacement, observed) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::try_join!(
+                    service.create_session(replacement_request),
+                    read_during_registration
+                )
+            })
+            .await
+            .expect("registration and its queued reader finish")
+            .expect("reinstall and read probe");
+        assert_eq!(replacement.session_id, id);
+        let InheritedVisibilityEvidence::Ceiling(replaced) = observed else {
+            return Err("the replacement must retain its empty allow-list");
+        };
+        assert_eq!(replaced.filter(), &next.inherited_base_filter);
+        assert_eq!(replaced.witnesses(), &next.filter_witnesses);
+        service
+            .discard_live_session(&id)
+            .await
+            .expect("discard without archiving");
+        assert_eq!(
+            service
+                .read(&id)
+                .await
+                .expect("historical view")
+                .state
+                .session_id,
+            id
+        );
+        assert!(
+            matches!(service.inherited_visibility_for_rebuild(&id).await,
+            Err(SessionError::NotFound { id: missing }) if missing == id)
+        );
+        assert!(matches!(service.predecessor_tool_restrictions(&id).await,
+            Err(SessionError::NotFound { id: missing }) if missing == id));
+        let absent = SessionId::new();
+        assert!(
+            matches!(service.inherited_visibility_for_rebuild(&absent).await,
+            Err(SessionError::NotFound { id }) if id == absent)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_installed_read_never_invents_missing_visibility_or_borrows_another_sessions() {
+        use meerkat_core::{
+            InheritedVisibilityEvidence, Session, SessionToolVisibilityState, ToolFilter,
+        };
+
+        let session =
+            with_recorded_visibility(Session::new(), &SessionToolVisibilityState::default());
+        let id = session.id().clone();
+        assert_eq!(
+            InstalledToolRestrictions::capture(&id, Ok(session.clone())).visibility(),
+            Ok(InheritedVisibilityEvidence::Unrestricted)
+        );
+        let foreign = InstalledToolRestrictions::capture(&SessionId::new(), Ok(session));
+        assert!(foreign.visibility().is_err());
+        assert!(foreign.predecessor().is_err());
+
+        let unwitnessed = with_recorded_visibility(
+            Session::new(),
+            &SessionToolVisibilityState {
+                inherited_base_filter: ToolFilter::Allow(["kept".to_owned()].into_iter().collect()),
+                ..Default::default()
+            },
+        );
+        for session in [Session::new(), unwitnessed] {
+            let id = session.id().clone();
+            let installed = InstalledToolRestrictions::capture(&id, Ok(session));
+            assert!(installed.visibility().is_err());
+            assert!(installed.predecessor().is_err());
+        }
+    }
+
+    /// Isolate the interval between native runtime stop and receiver drop.
+    /// The registered actor and its channel stay on the test runtime. Only
+    /// the runtime handle sampled by the registry is supplied separately.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_stopped_runtime_refuses_a_standalone_mint_while_its_channel_is_open() {
+        let actor_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("actor runtime");
+        let observed_runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime whose lifetime the registry observes");
+        let service = EphemeralSessionService::new(MetadataProbeBuilder::default(), 1);
+        let mut build = SessionBuildOptions::default();
+        let id = build.mint_fresh_session();
+        let metadata = serde_json::from_value(serde_json::json!({
+            "schema_version": meerkat_core::session::session_metadata_schema_version(),
+            "model": "gpt-5.5", "provider": meerkat_core::Provider::OpenAI,
+            "max_tokens": 1024, "tooling": {}
+        }))
+        .expect("standalone session metadata");
+        build
+            .resume_session
+            .as_mut()
+            .expect("fresh seed")
+            .set_session_metadata(metadata)
+            .expect("install metadata on the original allocation");
+        let request = CreateSessionRequest {
+            injected_context: Vec::new(),
+            model: "gpt-5.5".to_owned(),
+            prompt: "".into(),
+            system_prompt: meerkat_core::SystemPromptOverride::Inherit,
+            max_tokens: None,
+            event_tx: None,
+            initial_turn: InitialTurnPolicy::Defer,
+            deferred_prompt_policy: DeferredPromptPolicy::Discard,
+            build: Some(build),
+            labels: None,
+        };
+        let witness = actor_runtime.block_on(async {
+            let (created, witness) = service
+                .create_session_with_admission_and_witness(request, None, None)
+                .await
+                .expect("register a fresh standalone actor");
+            assert_eq!(created.session_id, id);
+            service
+                .sessions
+                .write(|sessions| {
+                    sessions
+                        .get_mut(&id)
+                        .expect("registered actor")
+                        .actor_runtime
+                        .handle = Some(observed_runtime.handle().clone());
+                })
+                .await;
+            assert_eq!(
+                service.standalone_mint_actor_witness(&id).await,
+                Some(witness.clone())
+            );
+            witness
+        });
+
+        drop(observed_runtime);
+        actor_runtime.block_on(async {
+            assert_eq!(
+                service.live_session_actor_witness(&id).await,
+                Some(witness.clone())
+            );
+            assert!(
+                witness.is_current_standalone_mint(),
+                "allocation and registration remain live"
+            );
+            assert_eq!(service.standalone_mint_actor_witness(&id).await, None);
+            service
+                .discard_live_session(&id)
+                .await
+                .expect("discard the test actor");
+        });
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -16639,7 +17403,7 @@ mod archive_shutdown_drain_tests {
         );
         assert!(
             service
-                .archived_views
+                .archived_sessions
                 .read()
                 .await
                 .contains_key(&session_id),
@@ -16855,6 +17619,101 @@ mod archive_shutdown_drain_tests {
             .discard_live_session(&never_live)
             .await
             .expect("discarding a never-materialized session is idempotent");
+    }
+
+    /// The retained exits read: a removed actor that is still running is
+    /// pending under its session, in the order of retention, and counted in
+    /// the total; once its task has finished it is no longer pending, before
+    /// anything prunes its entry, and the total has not moved back.
+    #[tokio::test]
+    async fn removed_actor_exits_read_names_a_pending_exit_until_the_actor_has_finished() {
+        let hooks = DrainProbeHooks::new();
+        let service = Arc::new(EphemeralSessionService::new(
+            DrainProbeBuilder {
+                hooks: hooks.clone(),
+            },
+            2,
+        ));
+        assert_eq!(
+            service.removed_actor_exits_read(),
+            RemovedActorExitsRead::default(),
+            "nothing was ever removed"
+        );
+
+        let created = service
+            .create_session(create_request())
+            .await
+            .expect("create session");
+        let session_id = created.session_id;
+        let command_tx = command_tx_for(service.as_ref(), &session_id).await;
+        let witness = service
+            .live_session_actor_witness(&session_id)
+            .await
+            .expect("live actor witness");
+        // Hold the actor inside a control command, so that it is still
+        // running after its removal.
+        let (control_reply_tx, control_reply_rx) = oneshot::channel();
+        command_tx
+            .send(SessionCommand::AbortUncommittedCompactionProjections {
+                reply_tx: control_reply_tx,
+            })
+            .await
+            .expect("send actor-blocking control command");
+        tokio::time::timeout(WAITER_TIMEOUT, hooks.entered_control.notified())
+            .await
+            .expect("actor should enter the blocking control command");
+        assert_eq!(
+            service.removed_actor_exits_read(),
+            RemovedActorExitsRead::default(),
+            "a live session is not a removed one"
+        );
+
+        service
+            .discard_live_session_actor(&witness)
+            .await
+            .expect("discard should succeed");
+        let held = service.removed_actor_exits_read();
+        assert_eq!(held.retained_total, 1);
+        assert_eq!(held.pending, vec![session_id.clone()]);
+        assert_eq!(held.pending_for(&session_id), 1);
+        assert_eq!(held.pending_for(&SessionId::new()), 0);
+
+        hooks.release_control.add_permits(1);
+        let _ = tokio::time::timeout(WAITER_TIMEOUT, control_reply_rx)
+            .await
+            .expect("in-flight control command must resolve");
+        // No waiter and no later removal prunes the entry here: a finished
+        // entry is simply not pending.
+        tokio::time::timeout(WAITER_TIMEOUT, async {
+            while !service.removed_actor_exits_read().pending.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the removed actor finishes once it is released");
+        let after = service.removed_actor_exits_read();
+        assert_eq!(after.retained_total, 1, "the total only grows");
+        assert!(after.pending.is_empty());
+
+        // A second removal moves the total, whatever became of the first.
+        let second = service
+            .create_session(create_request())
+            .await
+            .expect("create a second session");
+        service
+            .discard_live_session(&second.session_id)
+            .await
+            .expect("discard the second session");
+        assert_eq!(service.removed_actor_exits_read().retained_total, 2);
+        tokio::time::timeout(
+            WAITER_TIMEOUT,
+            service.await_removed_actor_exit(&second.session_id),
+        )
+        .await
+        .expect("the second removed actor exits");
+        let settled = service.removed_actor_exits_read();
+        assert_eq!(settled.retained_total, 2);
+        assert!(settled.pending.is_empty());
     }
 
     /// D1: archive teardown is only complete once the machine-owned drain

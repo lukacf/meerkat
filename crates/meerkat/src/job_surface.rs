@@ -35,6 +35,13 @@ pub fn project_job_description(
     }
 }
 
+/// The wire word of why a job's cancel was requested.
+pub fn project_job_cancel_cause(
+    cause: meerkat_jobs::JobCancelCause,
+) -> meerkat_contracts::WireJobCancelCause {
+    meerkat_contracts::WireJobCancelCause::from(cause.as_str().to_owned())
+}
+
 fn project_phase(phase: meerkat_jobs::JobPhase) -> meerkat_contracts::JobPhase {
     use meerkat_contracts::JobPhase as Wire;
     use meerkat_jobs::JobPhase as Domain;

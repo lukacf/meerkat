@@ -28,12 +28,16 @@
 
 pub mod allowed_origins;
 pub mod auth_endpoints;
+mod reserved_json_keys;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod resumed_run_tests;
 mod schedule_host;
 pub mod served_hosts;
 pub mod webhook;
+#[cfg(all(test, feature = "mob"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod workgraph_pursuit_host_start_tests;
 
 use axum::{
     Json, Router,
@@ -714,11 +718,6 @@ impl AppState {
             .await?;
         let session_store = persistence.session_store();
         let schedule_service = ScheduleService::new(persistence.schedule_store());
-        let workgraph_service = WorkGraphService::with_scope(
-            persistence.workgraph_store(),
-            realm.to_string(),
-            meerkat::WorkNamespace::default(),
-        );
         let realm_paths = meerkat_store::realm_paths_in(&realms_root, realm.as_str());
 
         // Shared filesystem realm-config source, composed before the head
@@ -816,6 +815,35 @@ impl AppState {
         persistence
             .require_hosting_mode(config.storage.hosting_mode())
             .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
+        // The host's WorkGraph service: the realm's store, carrying what the
+        // realm's configuration documents state about the attention ledger
+        // (the opt-in and the place of its continuity witness). The two
+        // keys are read from the documents: the typed configuration does
+        // not carry them.
+        let workgraph_attention_keys =
+            meerkat_core::EffectiveConfigReader::new(Arc::clone(&realm_config_source))
+                .workgraph_attention_host_keys(&realm)
+                .await
+                .map_err(|err| {
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "failed to read the WorkGraph attention keys of realm '{realm}': {err}"
+                        ),
+                    )) as Box<dyn std::error::Error>
+                })?;
+        let workgraph_service = meerkat::surface::host_workgraph_service(
+            persistence.workgraph_store(),
+            realm.as_str(),
+            &workgraph_attention_keys,
+            Some(&realm_paths.root),
+        );
+        // The attention ledger's step of this host's start: the realm's
+        // lease is held, no mob set is composed and no session is loaded
+        // yet. A failed step fails the start.
+        meerkat::surface::run_host_workgraph_start(&workgraph_service)
+            .await
+            .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
 
         let store_path = persistence
             .store_path()
@@ -897,8 +925,13 @@ impl AppState {
         // confinement mode. Without --context-root the tools are rooted in
         // the instance root and the factory reads its hooks and skills from
         // that root, so its convention sources are the ones declared.
+        // The host's limits on its sessions' shell processes, read once
+        // from the four operational variables. A variable that is set to
+        // something the host cannot take refuses the start.
+        let shell_limits = meerkat::ShellHostLimits::from_host_environment()?;
         factory = factory
             .with_host_confinement(&host_confinement)
+            .with_shell_limits(shell_limits)
             .with_protected_host_inputs(
                 &host_inputs,
                 &meerkat::HostConfinement::realm_documents(&realm_paths.root),
@@ -916,6 +949,8 @@ impl AppState {
 
         // The embedding host's finishing touches (its MCP attempt guards).
         let factory = customize(factory);
+        // The limits in force, as the factory holds them.
+        tracing::info!("{}", factory.shell_limits());
         let skill_runtime = factory.build_skill_runtime(&config).await?;
         let provider_registry = factory.provider_runtime_registry();
         // Each session's live router launches inside the factory's own
@@ -941,9 +976,9 @@ impl AppState {
         );
         meerkat::surface::set_default_workgraph_tools(
             &builder,
-            Some(Arc::new(meerkat::WorkGraphToolSurface::new(
+            Some(meerkat::surface::session_workgraph_tools(
                 workgraph_service.clone(),
-            ))),
+            )),
         );
         meerkat::surface::set_default_workgraph_namespace_grant(
             &builder,
@@ -1019,7 +1054,12 @@ impl AppState {
                     meerkat_mob::MobControlPrincipal::Owner,
                 )?
                 .with_persistent_storage_root(Some(realm_paths.root.clone()))
-                .with_workgraph_service(Some(workgraph_service.clone()));
+                // The service comes with the host's pursuit over it: each
+                // mob of this host is asked once, when it comes up in this
+                // process, what attention turn its members are owed.
+                .with_workgraph_host_start_pursuit(Some(workgraph_service.clone()))
+                // This host ran the ledger's step above, where it started.
+                .with_workgraph_ledger_host_start_run();
                 if let Some(acceptor) = controlling_acceptor {
                     state = state.with_controlling_acceptor(acceptor);
                 }
@@ -1114,11 +1154,20 @@ async fn ensure_rest_session_runtime_executor(
     state: &AppState,
     session_id: &SessionId,
 ) -> Result<(), meerkat_runtime::RuntimeDriverError> {
+    ensure_rest_session_runtime_executor_over(&state.runtime_executor_context(), session_id).await
+}
+
+/// [`ensure_rest_session_runtime_executor`] over the executor context alone,
+/// for a caller that holds no [`AppState`] (the schedule host).
+async fn ensure_rest_session_runtime_executor_over(
+    context: &RestRuntimeExecutorContext,
+    session_id: &SessionId,
+) -> Result<(), meerkat_runtime::RuntimeDriverError> {
     let executor = Box::new(RestSessionRuntimeExecutor::new(
-        state.runtime_executor_context(),
+        context.clone(),
         session_id.clone(),
     ));
-    state
+    context
         .runtime_adapter
         .ensure_session_with_executor(session_id.clone(), executor)
         .await
@@ -1129,12 +1178,27 @@ async fn ensure_rest_session_runtime_executor_for_actor_slot(
     session_id: &SessionId,
     actor_witness_slot: meerkat::LiveSessionActorWitnessSlot,
 ) -> Result<(), meerkat_runtime::RuntimeDriverError> {
+    ensure_rest_session_runtime_executor_for_actor_slot_over(
+        &state.runtime_executor_context(),
+        session_id,
+        actor_witness_slot,
+    )
+    .await
+}
+
+/// [`ensure_rest_session_runtime_executor_for_actor_slot`] over the executor
+/// context alone.
+async fn ensure_rest_session_runtime_executor_for_actor_slot_over(
+    context: &RestRuntimeExecutorContext,
+    session_id: &SessionId,
+    actor_witness_slot: meerkat::LiveSessionActorWitnessSlot,
+) -> Result<(), meerkat_runtime::RuntimeDriverError> {
     let executor = Box::new(RestSessionRuntimeExecutor::new_exact(
-        state.runtime_executor_context(),
+        context.clone(),
         session_id.clone(),
         actor_witness_slot,
     ));
-    state
+    context
         .runtime_adapter
         .ensure_session_with_executor(session_id.clone(), executor)
         .await
@@ -1146,6 +1210,22 @@ async fn ensure_rest_session_runtime_executor_for_actor_slot(
 /// never races an apply-time recovery path.
 async fn prepare_rest_session_runtime_executor_locked(
     state: &AppState,
+    session_id: &SessionId,
+    input_id: &meerkat_core::lifecycle::InputId,
+) -> Result<(), meerkat_runtime::RuntimeDriverError> {
+    prepare_rest_session_runtime_executor_over_locked(
+        &state.runtime_executor_context(),
+        session_id,
+        input_id,
+    )
+    .await
+}
+
+/// [`prepare_rest_session_runtime_executor_locked`] over the executor context
+/// alone: the one preparation every door of this host goes through, the
+/// schedule host's included, which holds no [`AppState`].
+async fn prepare_rest_session_runtime_executor_over_locked(
+    state: &RestRuntimeExecutorContext,
     session_id: &SessionId,
     input_id: &meerkat_core::lifecycle::InputId,
 ) -> Result<(), meerkat_runtime::RuntimeDriverError> {
@@ -1260,14 +1340,14 @@ async fn prepare_rest_session_runtime_executor_locked(
     }
     match actor_witness_slot {
         Some(actor_witness_slot) => {
-            ensure_rest_session_runtime_executor_for_actor_slot(
+            ensure_rest_session_runtime_executor_for_actor_slot_over(
                 state,
                 session_id,
                 actor_witness_slot,
             )
             .await
         }
-        None => ensure_rest_session_runtime_executor(state, session_id).await,
+        None => ensure_rest_session_runtime_executor_over(state, session_id).await,
     }
 }
 
@@ -1289,7 +1369,14 @@ fn runtime_driver_error_from_session_error(
         SessionError::HostingUnavailable { id } => {
             meerkat_runtime::RuntimeDriverError::HostingUnavailable { session_id: id }
         }
-        other => meerkat_runtime::RuntimeDriverError::Internal(other.to_string()),
+        other => match other.detailed_provider_auth_failure_data() {
+            // A rebuild that provider authentication prevented keeps its
+            // typed failure, and its detail, through the attach path.
+            Some(failure) => {
+                meerkat_runtime::RuntimeDriverError::ProviderAuthFailed(Box::new(failure))
+            }
+            None => meerkat_runtime::RuntimeDriverError::Internal(other.to_string()),
+        },
     }
 }
 
@@ -1324,6 +1411,20 @@ fn runtime_executor_attach_error_to_api(error: meerkat_runtime::RuntimeDriverErr
     {
         return typed;
     }
+    // A rebuild that provider authentication prevented keeps the answer it
+    // had and carries the typed failure as details: HTTP 500
+    // `INTERNAL_ERROR`, and the text it was released with, which printed the
+    // session error as an internal runtime error (the form the attach path
+    // gave it before the failure crossed that path typed).
+    if let Some(auth) = error.provider_auth_session_error() {
+        let released_text = format!(
+            "failed to attach REST runtime executor: {}",
+            meerkat_runtime::RuntimeDriverError::Internal(auth.to_string())
+        );
+        if let Some(typed) = provider_auth_api_error(&auth, "INTERNAL_ERROR", released_text) {
+            return typed;
+        }
+    }
     ApiError::Internal(format!("failed to attach REST runtime executor: {error}"))
 }
 
@@ -1343,6 +1444,11 @@ fn runtime_driver_error_to_session_error(
     // typed refusal a refused build has.
     if let Some(refused) = error.reasoning_effort_refused_session_error() {
         return refused;
+    }
+    // One whose client build provider authentication prevented keeps the
+    // typed failure a session build has.
+    if let Some(auth) = error.provider_auth_session_error() {
+        return auth;
     }
     SessionError::Agent(meerkat_core::AgentError::InternalError(error.to_string()))
 }
@@ -1433,9 +1539,17 @@ fn rest_runtime_registration_lock(
     state: &AppState,
     session_id: &SessionId,
 ) -> RestRuntimeRegistrationLockLease {
+    rest_runtime_registration_lock_over(&state.runtime_registration_locks, session_id)
+}
+
+/// [`rest_runtime_registration_lock`] over the host's lock map alone, for a
+/// caller that holds no [`AppState`] (the schedule host).
+fn rest_runtime_registration_lock_over(
+    registration_locks: &RestRuntimeRegistrationLocks,
+    session_id: &SessionId,
+) -> RestRuntimeRegistrationLockLease {
     let lock = {
-        let mut locks = state
-            .runtime_registration_locks
+        let mut locks = registration_locks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(lock) = locks.get(session_id).and_then(Weak::upgrade) {
@@ -1447,7 +1561,7 @@ fn rest_runtime_registration_lock(
         }
     };
     RestRuntimeRegistrationLockLease {
-        locks: Arc::clone(&state.runtime_registration_locks),
+        locks: Arc::clone(registration_locks),
         session_id: session_id.clone(),
         lock,
     }
@@ -1455,6 +1569,21 @@ fn rest_runtime_registration_lock(
 
 async fn unregister_rest_runtime_if_new_idle_locked(
     state: &AppState,
+    session_id: &SessionId,
+    runtime_was_registered: bool,
+) -> Result<(), meerkat_runtime::RuntimeDriverError> {
+    unregister_rest_runtime_if_new_idle_over_locked(
+        &state.runtime_executor_context(),
+        session_id,
+        runtime_was_registered,
+    )
+    .await
+}
+
+/// [`unregister_rest_runtime_if_new_idle_locked`] over the executor context
+/// alone.
+async fn unregister_rest_runtime_if_new_idle_over_locked(
+    state: &RestRuntimeExecutorContext,
     session_id: &SessionId,
     runtime_was_registered: bool,
 ) -> Result<(), meerkat_runtime::RuntimeDriverError> {
@@ -2169,7 +2298,7 @@ async fn apply_runtime_turn_under_runtime_turn_boundary(
         )
         .with_typed_turn_appends(typed_turn_appends.clone()),
     };
-    meerkat::surface::inject_workgraph_attention_turn_overlay(
+    let attention_turn = meerkat::surface::prepare_workgraph_attention_turn(
         context.session_service.as_ref(),
         Some(&context.workgraph_service),
         session_id,
@@ -2248,6 +2377,9 @@ async fn apply_runtime_turn_under_runtime_turn_boundary(
     };
 
     let result = apply_result;
+    attention_turn
+        .ended(meerkat::surface::WorkGraphAttentionTurnOutcome::of(&result))
+        .await;
 
     drop(event_tx);
     drain_event_forwarder(session_id, forwarder).await;
@@ -2829,14 +2961,13 @@ pub fn router(state: AppState) -> Router {
         .route("/sessions/{id}/interrupt", post(interrupt_session))
         .route("/sessions/{id}/runs/{run_id}/stop", post(stop_session_run))
         .route("/sessions/{id}/status", get(get_runtime_status))
+        .route(
+            "/sessions/{id}/no_action_record",
+            get(get_session_no_action_record),
+        )
         .route("/sessions/{id}/system_context", post(append_system_context))
         .route("/sessions/{id}/system_prompt", post(update_system_prompt))
         .route("/sessions/{id}/messages", post(continue_session))
-        .route("/sessions/{id}/external-events", post(post_external_event))
-        .route(
-            "/sessions/{id}/peer-response-terminal",
-            post(post_peer_response_terminal),
-        )
         .route("/sessions/{id}/events", get(session_events))
         .route("/schedule/tools", get(schedule_tools))
         .route("/schedule/call", post(schedule_call))
@@ -2859,7 +2990,7 @@ pub fn router(state: AppState) -> Router {
         .route("/comms/peers", get(comms_peers))
         .route(
             "/config",
-            get(get_config).put(set_config).patch(patch_config),
+            get(get_config).put(put_config).patch(patch_config),
         )
         .route("/health", get(health_check))
         .route("/skills", get(list_skills))
@@ -2949,6 +3080,10 @@ pub fn router(state: AppState) -> Router {
             "/mob/{id}/members/{agent_identity}/respawn",
             post(mob_member_respawn),
         )
+        .route(
+            "/mob/{id}/members/{agent_identity}/release",
+            post(mob_member_release),
+        )
         // Phase 7 (SD-2): multi-host OBSERVATION GETs only. Host/grant/live
         // admin stays on RPC/SDK plus CLI; hard-cancel stays RPC/SDK-only
         // (recorded in rest_catalog.rs).
@@ -2967,9 +3102,43 @@ pub fn router(state: AppState) -> Router {
 
     // Every route, and the answers to a path or a method the router does not
     // know, pass the caller checks: they are layers over the finished router.
+    // Inside them, one layer reads a request's body once and refuses a
+    // request that uses a reserved JSON key before any handler parses it.
+    //
+    // The two webhook routes are added behind that layer, which wraps the
+    // routes it finds, and carry the same walk themselves, inside their
+    // secret check: where a secret is configured, a webhook `POST` without
+    // it is answered `401` with its body unread, whatever the body holds.
+    let r = r
+        .layer(axum::middleware::from_fn(
+            reserved_json_keys::refuse_reserved_json_keys,
+        ))
+        .route(
+            "/sessions/{id}/external-events",
+            post(post_external_event)
+                .route_layer(axum::middleware::from_fn(
+                    reserved_json_keys::refuse_reserved_json_keys,
+                ))
+                .route_layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    webhook_secret_before_body,
+                )),
+        )
+        .route(
+            "/sessions/{id}/peer-response-terminal",
+            post(post_peer_response_terminal)
+                .route_layer(axum::middleware::from_fn(
+                    reserved_json_keys::refuse_reserved_json_keys,
+                ))
+                .route_layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    webhook_secret_before_body,
+                )),
+        );
     let origins = state.rest_allowed_origins.clone();
     let hosts = state.rest_served_hosts.clone();
-    allowed_origins::answering_allowed_origins_only(r.with_state(state), origins).layer(
+    let r = r.with_state(state);
+    allowed_origins::answering_allowed_origins_only(r, origins).layer(
         axum::middleware::from_fn_with_state(hosts, served_hosts::refuse_host_not_served),
     )
 }
@@ -3962,6 +4131,60 @@ async fn mob_member_respawn(
     }
 }
 
+/// POST /mob/{id}/members/{agent_identity}/release: release an idle
+/// member's live session in this process. The member stays seated on its
+/// session and its next delivery wakes it.
+///
+/// The body is optional and never ignored
+/// ([`release_expectation_of`]): a request whose body is refused releases
+/// nobody.
+#[cfg(feature = "mob")]
+async fn mob_member_release(
+    State(state): State<AppState>,
+    Path((id, agent_identity)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<meerkat_contracts::MobReleaseMemberResult>, Response> {
+    let mob_id = meerkat_mob::MobId::from(id.as_str());
+    let identity = meerkat_mob::AgentIdentity::from(agent_identity.as_str());
+    let expected_session_id = release_expectation_of(headers, body).await?;
+    let released = state
+        .mob_state
+        .mob_release_member_expecting_wire(&mob_id, &identity, expected_session_id.as_deref())
+        .await
+        .map_err(|err| mob_rest_error(&err, ApiError::BadRequest))?;
+    Ok(Json(released.into_wire(id, agent_identity)))
+}
+
+/// The expectation a release request carries in its body
+/// ([`meerkat_contracts::MobReleaseMemberRequest`]). An empty body carries
+/// none: the ordinary release. A body that is not empty is read by the
+/// library's JSON extractor, with its refusals: one sent without a JSON
+/// `Content-Type` (415), one that is no JSON (400) and one that is not the
+/// request (422).
+///
+/// The optional form of that extractor is not used here: it answers "no
+/// body" for every request without a `Content-Type`, whatever its body
+/// holds, which would turn a conditioned release into the ordinary one.
+#[cfg(feature = "mob")]
+async fn release_expectation_of(
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Option<String>, Response> {
+    use axum::extract::FromRequest;
+
+    if body.is_empty() {
+        return Ok(None);
+    }
+    let mut request = axum::http::Request::new(axum::body::Body::from(body));
+    *request.headers_mut() = headers;
+    let Json(request) =
+        Json::<meerkat_contracts::MobReleaseMemberRequest>::from_request(request, &())
+            .await
+            .map_err(IntoResponse::into_response)?;
+    Ok(request.expected_session_id)
+}
+
 /// Canonical comms send request body.
 pub type CommsSendRequest = CommsSendParams;
 
@@ -4242,17 +4465,77 @@ struct RestSessionExternalEventBody {
 
 use meerkat_contracts::wire::RestPeerResponseTerminalRequest as RestPeerResponseTerminalBody;
 
+/// Test support: which webhook requests reached their handler.
+///
+/// A handler runs only after its extractors did, the JSON body among them,
+/// so a request that is not on record here had no body parsed. A row names
+/// its request with the [`HEADER`](webhook_handler_probe::HEADER) header.
+#[cfg(test)]
+pub(crate) mod webhook_handler_probe {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock, PoisonError};
+
+    /// The header a row names its request with.
+    pub(crate) const HEADER: &str = "x-test-webhook-probe";
+
+    fn reached() -> &'static Mutex<HashSet<String>> {
+        static REACHED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+        REACHED.get_or_init(|| Mutex::new(HashSet::new()))
+    }
+
+    /// Called first thing by each webhook handler.
+    pub(crate) fn handler_entered(headers: &axum::http::HeaderMap) {
+        if let Some(name) = headers.get(HEADER).and_then(|value| value.to_str().ok()) {
+            reached()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(name.to_owned());
+        }
+    }
+
+    /// Whether the request a row named `name` reached its handler.
+    pub(crate) fn reached_handler(name: &str) -> bool {
+        reached()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(name)
+    }
+}
+
+/// Checks a webhook's secret before the request reaches its handler.
+///
+/// The two webhook routes carry this as a layer of their `POST` handler, so
+/// the check runs before any extractor of the handler does, the JSON body
+/// among them: a `POST` without the configured secret is answered `401`
+/// whatever its body holds, and its body is never read. With no secret
+/// configured every request passes, as it does in the handlers' own check.
+/// A request by another method does not reach this check: the route answers
+/// it `405`, naming the method it takes.
+async fn webhook_secret_before_body(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if let Err(message) = webhook::verify_webhook(request.headers(), &state.webhook_auth) {
+        return ApiError::Unauthorized(message.to_string()).into_response();
+    }
+    next.run(request).await
+}
+
 /// Queue an external event into the runtime without waking an idle session.
 ///
 /// Authentication is controlled by `RKAT_WEBHOOK_SECRET` env var:
 /// - If not set: no authentication (suitable for localhost/dev)
-/// - If set: requires `X-Webhook-Secret` header with matching value
+/// - If set: requires `X-Webhook-Secret` header with matching value, which
+///   is checked before the body is read
 async fn post_external_event(
     State(state): State<AppState>,
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
     Json(body): Json<RestSessionExternalEventBody>,
 ) -> Result<(StatusCode, Json<Value>), Response> {
+    #[cfg(test)]
+    webhook_handler_probe::handler_entered(&headers);
     // Webhook auth resolved once at startup, stored in AppState.
     webhook::verify_webhook(&headers, &state.webhook_auth)
         .map_err(|msg| ApiError::Unauthorized(msg.to_string()).into_response())?;
@@ -4297,6 +4580,8 @@ async fn post_peer_response_terminal(
     headers: axum::http::HeaderMap,
     Json(body): Json<RestPeerResponseTerminalBody>,
 ) -> Result<(StatusCode, Json<Value>), Response> {
+    #[cfg(test)]
+    webhook_handler_probe::handler_entered(&headers);
     webhook::verify_webhook(&headers, &state.webhook_auth)
         .map_err(|msg| ApiError::Unauthorized(msg.to_string()).into_response())?;
 
@@ -4902,6 +5187,61 @@ async fn get_config(State(state): State<AppState>) -> Result<Json<ConfigEnvelope
     )))
 }
 
+/// `PUT /config` as the route takes it: the request as sent.
+///
+/// A full replace writes the typed configuration, which cannot state the
+/// two keys of the WorkGraph attention ledger and would drop them without a
+/// word. So a payload that names either key, on or off, wrapped or direct,
+/// is refused with the key's name, and one that names neither is the
+/// replace it always was ([`set_config`]) and keeps what the document
+/// states.
+///
+/// The typed reader of the route reads the request first, in its own
+/// order and on the body as it was sent: its judgment of the headers, the
+/// body under the route's limit, then the typed parse of the sent bytes.
+/// A request it refuses is answered with its refusal, whether or not the
+/// body names a key. Only a body it took is read a second time, from the
+/// same bytes, for a key's name.
+async fn put_config(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+) -> Result<Json<ConfigEnvelope>, Response> {
+    use axum::extract::FromRequest;
+    use axum::extract::rejection::JsonRejection;
+
+    let (parts, body) = request.into_parts();
+    // The typed reader judges the headers before it reads a body. Asked
+    // with the same headers and no body, only that judgment is its answer
+    // here; what it says of the empty body is not.
+    let mut unread = axum::extract::Request::new(axum::body::Body::empty());
+    unread.headers_mut().clone_from(&parts.headers);
+    if let Err(rejection @ JsonRejection::MissingJsonContentType(_)) =
+        Json::<SetConfigRequest>::from_request(unread, &state).await
+    {
+        return Err(rejection.into_response());
+    }
+    let sent =
+        axum::body::Bytes::from_request(axum::extract::Request::from_parts(parts, body), &state)
+            .await
+            .map_err(|rejection| JsonRejection::from(rejection).into_response())?;
+    let request =
+        Json::<SetConfigRequest>::from_bytes(&sent).map_err(IntoResponse::into_response)?;
+    if let Ok(payload) = serde_json::from_slice::<Value>(&sent)
+        && let Some(key) = [payload.get("config"), Some(&payload)]
+            .into_iter()
+            .flatten()
+            .find_map(meerkat_core::WorkGraphAttentionHostKeys::named_in_json)
+    {
+        return Err(ApiError::BadRequest(
+            meerkat_core::WorkGraphAttentionHostKeys::full_replace_refusal(key),
+        )
+        .into_response());
+    }
+    set_config(State(state), request)
+        .await
+        .map_err(IntoResponse::into_response)
+}
+
 /// Replace the current config
 async fn set_config(
     State(state): State<AppState>,
@@ -5053,6 +5393,22 @@ fn validate_config_for_commit_with_roots(
         .skills
         .build_source_identity_registry()
         .map_err(|e| ApiError::BadRequest(format!("Invalid skills source-identity config: {e}")))?;
+    // A skill resource declaration that is wrong without a look at the
+    // file system is refused here; nothing was written. The refusal's
+    // details name the configuration key and the reason code, as the data
+    // of the same refusal does on JSON-RPC.
+    meerkat::validate_skill_resource_declarations(config).map_err(|refused| {
+        match serde_json::to_value(refused.wire()) {
+            Ok(details) => ApiError::BadRequestWithData {
+                message: format!("Invalid config: {refused}"),
+                code: "CONFIG_WRITE_REFUSED".to_string(),
+                details,
+            },
+            Err(serialize_error) => ApiError::Internal(format!(
+                "failed to serialize config refusal details: {serialize_error}"
+            )),
+        }
+    })?;
     Ok(())
 }
 
@@ -5630,6 +5986,13 @@ fn schedule_error_to_api(error: meerkat::ScheduleDomainError) -> ApiError {
         meerkat::ScheduleDomainError::InvalidSchedule(_)
         | meerkat::ScheduleDomainError::InvalidTrigger(_)
         | meerkat::ScheduleDomainError::InvalidCron(_) => ApiError::BadRequest(error.to_string()),
+        // A schedule write that another writer overtook at every attempt
+        // the service makes: the store's refusal of a concurrent write is a
+        // conflict with the schedule's current state, not a server fault.
+        // The caller can make the request again.
+        meerkat::ScheduleDomainError::Store(meerkat::ScheduleStoreError::Concurrency(_)) => {
+            ApiError::Conflict(error.to_string())
+        }
         other => ApiError::Internal(other.to_string()),
     }
 }
@@ -5967,7 +6330,16 @@ fn create_session_error_to_api(err: SessionError) -> ApiError {
     if let Some(refused) = reasoning_effort_refused_api_error(&err) {
         return refused;
     }
+    if let Some(refused) = account_model_refused_api_error(&err) {
+        return refused;
+    }
     let message = err.to_string();
+    // A build that provider authentication prevented keeps the answer it
+    // had (HTTP 500 `AGENT_ERROR` and the error's text) and carries the
+    // typed failure as details.
+    if let Some(auth) = provider_auth_api_error(&err, "AGENT_ERROR", message.clone()) {
+        return auth;
+    }
     match err.primary_error() {
         SessionError::NotFound { .. } => ApiError::NotFound(message),
         SessionError::Busy { .. } => ApiError::BadRequest(message),
@@ -6156,6 +6528,8 @@ async fn create_session_inner(
         model_fallback: None,
         tool_access_policy: help_tool_access_policy,
         declared_tool_restriction: None,
+        // No tool discovery choice: the build does what it did before.
+        tool_discovery: Default::default(),
         tool_dispatch_admission: None,
         application_tool_policy: meerkat_core::ApplicationToolPolicyBinding::Unmanaged,
         tool_consequence_policy_registry: None,
@@ -6530,19 +6904,37 @@ fn schedule_request_rejection(rejection: axum::extract::rejection::JsonRejection
     rejection.into_response()
 }
 
+/// Refuse a target on a host runnable the host reserved for itself (the
+/// wait runnable of a host that serves WorkGraph waits). The typed routes
+/// are a caller's doors, as the schedule tools are: the service's own
+/// create and update are the host's writes and ask nothing.
+fn refuse_reserved_host_runnable(
+    state: &AppState,
+    target: &meerkat::TargetBinding,
+) -> Result<(), ApiError> {
+    state
+        .schedule_service
+        .refuse_reserved_host_runnable(target)
+        .map_err(|refusal| ApiError::BadRequest(refusal.to_string()))
+}
+
 async fn create_schedule(
     State(state): State<AppState>,
-    ScheduleRequestJson(request): ScheduleRequestJson<meerkat::CreateScheduleRequest>,
-) -> Result<Json<meerkat_contracts::wire::Schedule>, ApiError> {
+    // The released create request, with the definition members it does not
+    // hold beside it: a caller that sends the request alone is read as before.
+    ScheduleRequestJson(params): ScheduleRequestJson<meerkat_contracts::wire::ScheduleCreateParams>,
+) -> Result<Json<meerkat_contracts::wire::ScheduleAnswer>, ApiError> {
     state
         .ensure_schedule_host_started()
         .await
         .map_err(schedule_error_to_api)?;
+    refuse_reserved_host_runnable(&state, &params.request.target)?;
+    let options = params.definition_options();
     state
         .schedule_service
-        .create(request)
+        .create_with_options(params.request, &options)
         .await
-        .map(meerkat_contracts::wire::Schedule::from)
+        .map(|schedule| meerkat_contracts::wire::ScheduleAnswer::written(&schedule))
         .map(Json)
         .map_err(schedule_error_to_api)
 }
@@ -6573,10 +6965,10 @@ async fn schedule_call(
 async fn workgraph_list_items(
     State(state): State<AppState>,
     Query(query): Query<WorkGraphItemsQuery>,
-) -> Result<Json<meerkat::WorkGraphItemsResponse>, ApiError> {
+) -> Result<Json<meerkat::WorkGraphItemViewsResponse>, ApiError> {
     state
         .workgraph_service
-        .list_page(query.into())
+        .list_page_views(query.into())
         .await
         .map(Json)
         .map_err(workgraph_error_to_api)
@@ -6586,11 +6978,11 @@ async fn workgraph_get_item(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(query): Query<WorkGraphReadyQuery>,
-) -> Result<Json<meerkat::WorkItem>, ApiError> {
+) -> Result<Json<meerkat::WorkItemView>, ApiError> {
     let id = meerkat::WorkItemId::new(id).map_err(workgraph_error_to_api)?;
     state
         .workgraph_service
-        .get(query.realm_id, query.namespace, id)
+        .get_view(query.realm_id, query.namespace, id)
         .await
         .map(Json)
         .map_err(workgraph_error_to_api)
@@ -6599,10 +6991,10 @@ async fn workgraph_get_item(
 async fn workgraph_ready(
     State(state): State<AppState>,
     Query(query): Query<WorkGraphReadyQuery>,
-) -> Result<Json<meerkat::WorkGraphItemsResponse>, ApiError> {
+) -> Result<Json<meerkat::WorkGraphItemViewsResponse>, ApiError> {
     state
         .workgraph_service
-        .ready_page(query.into())
+        .ready_page_views(query.into())
         .await
         .map(Json)
         .map_err(workgraph_error_to_api)
@@ -6611,22 +7003,24 @@ async fn workgraph_ready(
 async fn workgraph_snapshot(
     State(state): State<AppState>,
     Query(query): Query<WorkGraphItemsQuery>,
-) -> Result<Json<meerkat::WorkGraphSnapshot>, ApiError> {
+) -> Result<Json<meerkat::WorkGraphSnapshotView>, ApiError> {
     state
         .workgraph_service
-        .snapshot(query.into())
+        .snapshot_views(query.into())
         .await
         .map(Json)
         .map_err(workgraph_error_to_api)
 }
 
+/// The event page answer with what the store recorded beside each event (who
+/// wrote it, the labels before it). The route takes no feed filter.
 async fn workgraph_events(
     State(state): State<AppState>,
     Query(query): Query<WorkGraphEventsQuery>,
-) -> Result<Json<meerkat::WorkGraphEventsResponse>, ApiError> {
+) -> Result<Json<meerkat::WorkGraphFeedPage>, ApiError> {
     state
         .workgraph_service
-        .events_page(query.into())
+        .events_page_in_feed(query.into(), &meerkat::WorkGraphFeedFilter::default())
         .await
         .map(Json)
         .map_err(workgraph_error_to_api)
@@ -6635,10 +7029,10 @@ async fn workgraph_events(
 async fn workgraph_goal_status(
     State(state): State<AppState>,
     Json(request): Json<meerkat::GoalStatusRequest>,
-) -> Result<Json<meerkat::GoalStatusResult>, ApiError> {
+) -> Result<Json<meerkat::GoalAttentionStatus>, ApiError> {
     state
         .workgraph_service
-        .goal_status(request)
+        .goal_attention_status(request)
         .await
         .map(Json)
         .map_err(workgraph_error_to_api)
@@ -6658,12 +7052,16 @@ async fn workgraph_attention_list(
 
 async fn list_schedules(
     State(state): State<AppState>,
-) -> Result<Json<ScheduleListResponse>, ApiError> {
+) -> Result<Json<meerkat_contracts::wire::ScheduleListAnswer>, ApiError> {
     state
         .schedule_service
         .list()
         .await
-        .map(meerkat_contracts::wire::ScheduleListResult::from_domain)
+        .map(|mut schedules| {
+            // The host's own schedules are never a caller's to list.
+            schedules.retain(|schedule| !state.schedule_service.is_host_owned(schedule));
+            meerkat_contracts::wire::ScheduleListAnswer::from_domain(&schedules)
+        })
         .map(Json)
         .map_err(schedule_error_to_api)
 }
@@ -6671,13 +7069,15 @@ async fn list_schedules(
 async fn get_schedule(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<meerkat_contracts::wire::Schedule>, ApiError> {
+) -> Result<Json<meerkat_contracts::wire::ScheduleAnswer>, ApiError> {
     let schedule_id = resolve_schedule_id(&id)?;
+    // A caller's door: the host's own schedule reads as an id that names
+    // nothing.
     state
         .schedule_service
-        .get(&schedule_id)
+        .get_at_callers_door(&schedule_id)
         .await
-        .map(meerkat_contracts::wire::Schedule::from)
+        .map(|schedule| meerkat_contracts::wire::ScheduleAnswer::read(&schedule))
         .map(Json)
         .map_err(schedule_error_to_api)
 }
@@ -6685,18 +7085,22 @@ async fn get_schedule(
 async fn update_schedule(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    ScheduleRequestJson(request): ScheduleRequestJson<meerkat::UpdateScheduleRequest>,
-) -> Result<Json<meerkat_contracts::wire::Schedule>, ApiError> {
+    ScheduleRequestJson(body): ScheduleRequestJson<meerkat_contracts::wire::ScheduleUpdateBody>,
+) -> Result<Json<meerkat_contracts::wire::ScheduleAnswer>, ApiError> {
     let schedule_id = resolve_schedule_id(&id)?;
     state
         .ensure_schedule_host_started()
         .await
         .map_err(schedule_error_to_api)?;
+    if let Some(target) = &body.request.target {
+        refuse_reserved_host_runnable(&state, target)?;
+    }
+    let options = body.definition_options();
     state
         .schedule_service
-        .update(&schedule_id, request)
+        .update_with_options_at_callers_door(&schedule_id, body.request, &options)
         .await
-        .map(meerkat_contracts::wire::Schedule::from)
+        .map(|schedule| meerkat_contracts::wire::ScheduleAnswer::written(&schedule))
         .map(Json)
         .map_err(schedule_error_to_api)
 }
@@ -6704,17 +7108,24 @@ async fn update_schedule(
 async fn pause_schedule(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<meerkat_contracts::wire::Schedule>, ApiError> {
+) -> Result<Json<meerkat_contracts::wire::ScheduleAnswer>, ApiError> {
     let schedule_id = resolve_schedule_id(&id)?;
     state
         .ensure_schedule_host_started()
+        .await
+        .map_err(schedule_error_to_api)?;
+    // A caller's door: the host's own schedule is refused as an id that
+    // names nothing, before anything is written.
+    state
+        .schedule_service
+        .get_at_callers_door(&schedule_id)
         .await
         .map_err(schedule_error_to_api)?;
     state
         .schedule_service
         .pause(&schedule_id)
         .await
-        .map(meerkat_contracts::wire::Schedule::from)
+        .map(|schedule| meerkat_contracts::wire::ScheduleAnswer::written(&schedule))
         .map(Json)
         .map_err(schedule_error_to_api)
 }
@@ -6722,17 +7133,24 @@ async fn pause_schedule(
 async fn resume_schedule(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<meerkat_contracts::wire::Schedule>, ApiError> {
+) -> Result<Json<meerkat_contracts::wire::ScheduleAnswer>, ApiError> {
     let schedule_id = resolve_schedule_id(&id)?;
     state
         .ensure_schedule_host_started()
+        .await
+        .map_err(schedule_error_to_api)?;
+    // A caller's door: the host's own schedule is refused as an id that
+    // names nothing, before anything is written.
+    state
+        .schedule_service
+        .get_at_callers_door(&schedule_id)
         .await
         .map_err(schedule_error_to_api)?;
     state
         .schedule_service
         .resume(&schedule_id)
         .await
-        .map(meerkat_contracts::wire::Schedule::from)
+        .map(|schedule| meerkat_contracts::wire::ScheduleAnswer::written(&schedule))
         .map(Json)
         .map_err(schedule_error_to_api)
 }
@@ -6740,13 +7158,20 @@ async fn resume_schedule(
 async fn delete_schedule(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<meerkat_contracts::wire::Schedule>, ApiError> {
+) -> Result<Json<meerkat_contracts::wire::ScheduleAnswer>, ApiError> {
     let schedule_id = resolve_schedule_id(&id)?;
+    // A caller's door: the host's own schedule is refused as an id that
+    // names nothing, before anything is written.
+    state
+        .schedule_service
+        .get_at_callers_door(&schedule_id)
+        .await
+        .map_err(schedule_error_to_api)?;
     state
         .schedule_service
         .delete(&schedule_id)
         .await
-        .map(meerkat_contracts::wire::Schedule::from)
+        .map(|schedule| meerkat_contracts::wire::ScheduleAnswer::written(&schedule))
         .map(Json)
         .map_err(schedule_error_to_api)
 }
@@ -6754,13 +7179,25 @@ async fn delete_schedule(
 async fn list_schedule_occurrences(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<ScheduleOccurrencesResponse>, ApiError> {
+) -> Result<Json<meerkat_contracts::wire::ScheduleOccurrencesAnswer>, ApiError> {
     let schedule_id = resolve_schedule_id(&id)?;
+    // Of the host's own schedule a caller reads what it reads of an id that
+    // names nothing: no occurrence.
+    if !state.schedule_service.host_owned_runnables().is_empty()
+        && let Ok(schedule) = state.schedule_service.get(&schedule_id).await
+        && state.schedule_service.is_host_owned(&schedule)
+    {
+        return Ok(Json(
+            meerkat_contracts::wire::ScheduleOccurrencesAnswer::from_domain(&[]),
+        ));
+    }
     state
         .schedule_service
         .list_occurrences(&schedule_id)
         .await
-        .map(|occurrences| Json(ScheduleOccurrencesResponse::from_domain(occurrences)))
+        .map(|occurrences| {
+            Json(meerkat_contracts::wire::ScheduleOccurrencesAnswer::from_domain(&occurrences))
+        })
         .map_err(schedule_error_to_api)
 }
 
@@ -6854,6 +7291,45 @@ async fn get_session_history(
     let mut wire: meerkat_contracts::WireSessionHistory = history.into();
     wire.session_ref = Some(format_session_ref(&state.realm, &session_id));
     Ok(Json(wire))
+}
+
+/// Query of `GET /sessions/{id}/no_action_record`.
+#[derive(Debug, Default, serde::Deserialize)]
+struct NoActionRecordQuery {
+    /// The run the caller asks about: the record is answered only if it is
+    /// that run's.
+    #[serde(default)]
+    run_id: Option<String>,
+}
+
+/// Get the session's no-action record: the id and the reason of a run that
+/// ended by declaring no action. `record` is `null` when nothing is on
+/// record; with `run_id`, only that run's record is answered.
+async fn get_session_no_action_record(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<NoActionRecordQuery>,
+) -> Result<Json<meerkat_contracts::SessionNoActionRecordResult>, ApiError> {
+    let session_id = resolve_session_id_for_state(&id, &state)?;
+    let asked_run = query
+        .run_id
+        .as_deref()
+        .map(uuid::Uuid::parse_str)
+        .transpose()
+        .map_err(|error| ApiError::BadRequest(format!("run_id is not a run id: {error}")))?
+        .map(meerkat_core::lifecycle::RunId);
+    let record = state
+        .session_service
+        .read_no_action_record(&session_id)
+        .await
+        .map_err(|e| match e {
+            SessionError::NotFound { .. } => ApiError::NotFound(format!("Session not found: {id}")),
+            _ => ApiError::Internal(format!("{e}")),
+        })?;
+
+    Ok(Json(
+        meerkat_contracts::SessionNoActionRecordResult::from_record_for(record, asked_run.as_ref()),
+    ))
 }
 
 /// Interrupt an in-flight turn on a session.
@@ -7510,6 +7986,8 @@ async fn continue_session_inner(
             model_fallback: None,
             tool_access_policy: None,
             declared_tool_restriction: None,
+            // No tool discovery choice: the build does what it did before.
+            tool_discovery: Default::default(),
             tool_dispatch_admission: None,
             application_tool_policy: meerkat_core::ApplicationToolPolicyBinding::Unmanaged,
             tool_consequence_policy_registry: None,
@@ -7686,10 +8164,18 @@ async fn continue_session_inner(
             Ok(v) => v,
             Err(e) => {
                 // A level the rebuilt session's route refuses is the
-                // caller's request, answered as the create answers it.
-                let rebuild_error = reasoning_effort_refused_api_error(&e).unwrap_or_else(|| {
-                    ApiError::Internal(format!("Failed to rebuild session: {e}"))
-                });
+                // caller's request, answered as the create answers it; so
+                // is a model the account behind the route does not serve. A
+                // rebuild that provider authentication prevented keeps the
+                // answer it had (HTTP 500 `INTERNAL_ERROR`) and carries the
+                // typed failure as details.
+                let rebuild_error = reasoning_effort_refused_api_error(&e)
+                    .or_else(|| account_model_refused_api_error(&e))
+                    .unwrap_or_else(|| {
+                        let message = format!("Failed to rebuild session: {e}");
+                        provider_auth_api_error(&e, "INTERNAL_ERROR", message.clone())
+                            .unwrap_or(ApiError::Internal(message))
+                    });
                 let error = unregister_rest_runtime_after_api_error_locked(
                     state,
                     &session_id,
@@ -9202,13 +9688,33 @@ pub async fn shutdown_all_mcp_sessions(state: &AppState) {
 /// session registered meanwhile. It cancels the requests still tracked only
 /// after that, as cancelling them first would cancel such a run. A teardown
 /// that fails is logged, and the rest still run.
+///
+/// Each session is unregistered under its REST runtime registration lock,
+/// which a request holds from its first read of the session's registration
+/// until its input is admitted. A request that holds it when the signal
+/// arrives is therefore admitted into the registration this call then ends:
+/// its prompt stays queued for the next start and its caller is told so. A
+/// request that takes the lock afterwards reads the session as this call
+/// left it.
 pub async fn unregister_runtime_sessions_for_shutdown(state: &AppState) {
     let queued_inputs = state.runtime_adapter.graceful_shutdown_queued_inputs();
-    for registration in state
+    for listed in state
         .runtime_adapter
         .current_session_registration_witnesses()
         .await
     {
+        let session_id = listed.session_id();
+        let runtime_registration_lock = rest_runtime_registration_lock(state, session_id);
+        let _runtime_registration_guard = runtime_registration_lock.mutex().lock().await;
+        // Read again under the lock: the registration a request that held
+        // the lock left, not the one listed before the wait.
+        let Some(registration) = state
+            .runtime_adapter
+            .current_session_registration_witness(session_id)
+            .await
+        else {
+            continue;
+        };
         if let Err(error) = state
             .runtime_adapter
             .unregister_session_registration_until_terminal_with_queued_inputs_if_current(
@@ -9341,6 +9847,44 @@ fn reasoning_effort_refused_api_error(error: &SessionError) -> Option<ApiError> 
         message: error.to_string(),
         code: meerkat_contracts::error::session_transport_error_code(error).to_string(),
         details: error.structured_data()?,
+    })
+}
+
+/// `ApiError::BadRequestWithData` for a session build refused because the
+/// account behind its route does not serve the model the caller named
+/// (`SessionError::account_model_refused`): HTTP 400 with the session
+/// transport's code (`INVALID_PARAMS`) and the error's typed data as
+/// details, `{"kind": "account_model_refused", "retryable": false,
+/// "account_model_refusal": {...}, "agent_build_failure_cause":
+/// "LlmIdentityUnresolvable"}`, as `rkat run` prints it. A client reads the
+/// refusal from the details and never from the text. `None` for any other
+/// error.
+fn account_model_refused_api_error(error: &SessionError) -> Option<ApiError> {
+    if !error.is_account_model_refused() {
+        return None;
+    }
+    Some(ApiError::BadRequestWithData {
+        message: error.to_string(),
+        code: meerkat_contracts::error::session_transport_error_code(error).to_string(),
+        details: meerkat_contracts::error::session_error_details(error)?,
+    })
+}
+
+/// `ApiError::InternalWithData` for a build, or the client build of a
+/// reconfiguration, that provider authentication prevented (a sign-in that
+/// requires a new sign-in, for one): HTTP 500 under `code`, with `message`,
+/// and the error's typed data as details, `{"cause": "provider_auth",
+/// "kind": <auth kind>, "provider": ...}` with `realm_id` and `binding_id`
+/// when the session names a binding, as JSON-RPC answers it. The status,
+/// the code and the message are the caller's, the ones its path answered
+/// this failure with as text only; a client reads what to do from the
+/// details and never from the text. `None` for any other error.
+fn provider_auth_api_error(error: &SessionError, code: &str, message: String) -> Option<ApiError> {
+    error.provider_auth_failure_data()?;
+    Some(ApiError::InternalWithData {
+        message,
+        code: code.to_string(),
+        details: meerkat_contracts::error::session_error_details(error)?,
     })
 }
 
@@ -9615,8 +10159,13 @@ mod tests {
 
     mod allowed_origins_tests;
     pub(crate) mod committed_reads_tests;
+    mod config_patch_body_tests;
+    mod config_set_body_tests;
+    mod copilot_sign_in_at_the_door_tests;
     mod default_context_root_tests;
     mod served_hosts_tests;
+    mod skill_resources_config_tests;
+    mod webhook_secret_order_tests;
     use futures::stream;
     use meerkat::{OccurrenceFailureClass, OccurrencePhase, ScheduleId};
     use meerkat_client::{LlmDoneOutcome, LlmError, LlmEvent, LlmRequest};
@@ -9630,6 +10179,25 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
     use tempfile::TempDir;
+
+    /// A WorkGraph write whose attention mark could not be made is answered
+    /// with the service's own text and nothing of this door's: an internal
+    /// error whose message is the error's sentence.
+    #[test]
+    fn a_workgraph_mark_that_could_not_be_made_is_answered_with_the_services_text_alone() {
+        let service_answer = meerkat::WorkGraphError::AttentionMarkNotMade {
+            binding_id: None,
+            detail: "one fixed sentence".to_string(),
+        };
+        let service_text = service_answer.to_string();
+        assert!(
+            matches!(
+                workgraph_error_to_api(service_answer),
+                ApiError::Internal(message) if message == service_text
+            ),
+            "the door's answer is the service's text"
+        );
+    }
 
     /// Every durable resume hold of session `id`, with its own session error
     /// code and its `durable_resume_hold` token.
@@ -11120,6 +11688,192 @@ mod tests {
         unregister_rest_runtime_until_terminal(&state.runtime_adapter, &session_id).await;
     }
 
+    /// A model that counts its requests and answers text.
+    struct CountingLlmClient {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LlmClient for CountingLlmClient {
+        fn project_replay_messages(
+            &self,
+            messages: &[meerkat_core::Message],
+        ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+            Ok(messages.to_vec())
+        }
+
+        fn stream<'a>(
+            &'a self,
+            request: &'a LlmRequest,
+        ) -> Pin<Box<dyn futures::Stream<Item = Result<LlmEvent, LlmError>> + Send + 'a>> {
+            self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+            Box::pin(stream::iter(vec![
+                Ok(LlmEvent::TextDelta {
+                    delta: "ok".to_string(),
+                    meta: None,
+                }),
+                Ok(LlmEvent::UsageUpdate {
+                    usage: meerkat_core::TurnUsage::host_declared(
+                        provider_for_successful_rest_test_model(&request.model),
+                        &request.model,
+                        meerkat_core::Usage::default(),
+                    ),
+                }),
+                Ok(LlmEvent::Done {
+                    outcome: LlmDoneOutcome::success(meerkat_core::StopReason::EndTurn),
+                }),
+            ]))
+        }
+
+        fn provider(&self) -> meerkat_core::Provider {
+            meerkat_core::Provider::Other
+        }
+
+        async fn health_check(&self) -> Result<(), LlmError> {
+            Ok(())
+        }
+    }
+
+    /// A MARKED ATTENTION TURN IS NOT RUN BY THE REST EXECUTOR. The REST
+    /// executor makes no pre-dispatch check of a WorkGraph attention turn,
+    /// so it runs no turn that carries a started attention turn: the turn's
+    /// preparation refuses it before the session service is asked for a
+    /// turn. The row drives the executor through the session's runtime: an
+    /// ordinary prompt is applied and reaches the model once; a WorkGraph
+    /// attention continuation whose overlay carries a started attention
+    /// turn is offered up to the runtime's attempt cap, is refused each
+    /// time, ends without completing, and the model sees no request of it.
+    #[tokio::test]
+    async fn rest_executor_runs_no_turn_that_carries_a_started_attention_turn() {
+        use meerkat_core::lifecycle::run_primitive::{
+            ConversationAppend, ConversationAppendRole, CoreRenderable,
+        };
+        use meerkat_runtime::SessionServiceRuntimeExt as _;
+        use meerkat_runtime::completion::CompletionOutcome;
+
+        const DEADLINE: std::time::Duration = std::time::Duration::from_mins(1);
+        const KEY: &str = "a-started-attention-turn";
+
+        let temp = TempDir::new().unwrap();
+        let mut state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        let model = Arc::new(CountingLlmClient {
+            calls: AtomicUsize::new(0),
+        });
+        state.llm_client_override = Some(model.clone());
+        let session_id = create_deferred_rest_runtime_session(&state).await;
+        ensure_rest_session_runtime_executor(&state, &session_id)
+            .await
+            .expect("prepare REST runtime executor");
+
+        // An ordinary prompt: the executor applies it, one request.
+        let (_, completion) = state
+            .runtime_adapter
+            .accept_input_with_completion(
+                &session_id,
+                meerkat_runtime::Input::Prompt(meerkat_runtime::PromptInput::new(
+                    "an ordinary turn",
+                    None,
+                )),
+            )
+            .await
+            .expect("the runtime accepts the prompt");
+        let outcome = tokio::time::timeout(DEADLINE, completion.expect("a completion").wait())
+            .await
+            .expect("the ordinary turn ends in time");
+        assert!(
+            matches!(outcome, Ok(CompletionOutcome::Completed(_))),
+            "the ordinary turn completes: {outcome:?}"
+        );
+        assert_eq!(
+            model.calls.load(AtomicOrdering::SeqCst),
+            1,
+            "the ordinary turn reached the model once"
+        );
+
+        // A WorkGraph attention continuation that carries a started
+        // attention turn, as a start's hand-over makes it.
+        let mut marked = meerkat_core::service::TurnToolOverlay::default();
+        marked.dispatch_context.insert(
+            meerkat::WORKGRAPH_ATTENTION_TURN_START_DISPATCH_CONTEXT_KEY.to_string(),
+            json!({
+                "version": 1,
+                "attempt": {
+                    "realm_id": "realm",
+                    "namespace": "default",
+                    "binding_id": "attention_of_the_row",
+                    "starts": 1,
+                },
+                "item_revision": 7,
+            }),
+        );
+        let continuation = meerkat_runtime::ContinuationInput::workgraph_attention(
+            meerkat_runtime::IdempotencyKey::new(KEY),
+            meerkat_runtime::SupersessionKey::new("a-binding"),
+            marked,
+            ConversationAppend {
+                runtime_source: None,
+                role: ConversationAppendRole::SystemNotice,
+                content: CoreRenderable::Text {
+                    text: "attention turn".to_string(),
+                },
+                identity: None,
+            },
+        );
+        let (_, completion) = state
+            .runtime_adapter
+            .accept_input_with_completion(
+                &session_id,
+                meerkat_runtime::Input::Continuation(continuation),
+            )
+            .await
+            .expect("the runtime accepts the continuation");
+        let outcome = tokio::time::timeout(DEADLINE, completion.expect("a completion").wait())
+            .await
+            .expect("the marked turn's waiter is answered in time");
+        assert!(
+            !matches!(outcome, Ok(CompletionOutcome::Completed(_))),
+            "a marked turn must not complete on an executor that makes no check: {outcome:?}"
+        );
+
+        // The runtime offers the input again up to its cap; it is refused
+        // each time. Read the input's record until it holds a terminal.
+        let ended = tokio::time::Instant::now() + DEADLINE;
+        let stored = loop {
+            let stored = state
+                .runtime_adapter
+                .input_state_by_idempotency_key(&session_id, KEY)
+                .await
+                .expect("read the input's record")
+                .expect("the input is on record");
+            if stored.seed.terminal_outcome.is_some() {
+                break stored;
+            }
+            assert!(
+                tokio::time::Instant::now() < ended,
+                "the marked input reaches a terminal in time; attempts so far: {}",
+                stored.seed.attempt_count
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert!(
+            matches!(
+                stored.seed.terminal_outcome,
+                Some(meerkat_runtime::InputTerminalOutcome::Abandoned { .. })
+            ),
+            "the marked input ends abandoned, never consumed: {:?}",
+            stored.seed.terminal_outcome
+        );
+        assert_eq!(
+            model.calls.load(AtomicOrdering::SeqCst),
+            1,
+            "no request of the marked turn reached the model (stage attempts {})",
+            stored.seed.attempt_count
+        );
+        unregister_rest_runtime_until_terminal(&state.runtime_adapter, &session_id).await;
+    }
+
     #[tokio::test]
     async fn rest_cold_start_materializes_before_non_empty_compaction_outbox_validation() {
         let temp = TempDir::new().unwrap();
@@ -12015,6 +12769,11 @@ mod tests {
     /// continue's answer and its run at the next start also need the runtime
     /// stop to suspend a run that commits each round, and the start to resume
     /// it.
+    ///
+    /// The shutdown begins here only once the second continue is admitted and
+    /// queued, so this row does not meet a continue that is still on its way
+    /// to admission at the signal:
+    /// `rest_graceful_shutdown_keeps_a_continue_on_its_way_to_admission` does.
     #[tokio::test]
     async fn rest_graceful_shutdown_keeps_a_durable_sessions_turns_for_the_next_start() {
         // Bounds a failure only; the passing path never waits for it.
@@ -12037,18 +12796,21 @@ mod tests {
                 "the running turn",
             );
             wait_for_rest_llm_calls(&calls, 1, "the running turn reaches the LLM").await;
-            let mut queued = spawn_tracked_rest_continue(
+            let ahead = state
+                .runtime_adapter
+                .list_active_inputs(&session_id)
+                .await
+                .expect("the running turn's input is active");
+            assert_eq!(ahead.len(), 1, "only the running turn's input is active");
+            let queued = spawn_tracked_rest_continue(
                 &state,
                 &session_id,
                 "shutdown-queued",
                 "the queued turn",
             );
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(300), &mut queued)
-                    .await
-                    .is_err(),
-                "the second continue waits queued behind the running turn"
-            );
+            // The fact, not a time: the session holds two active inputs and
+            // the second one is queued behind the running turn.
+            wait_for_rest_queued_input(&state, &session_id, &ahead).await;
 
             // The server's shutdown at the signal, before its HTTP drain:
             // schedule delivery stops and the sessions unregister. That alone
@@ -12118,6 +12880,153 @@ mod tests {
         assert_eq!(
             user_rows,
             ["the running turn", "the queued turn", "after the restart"],
+            "the kept run and the kept prompt each run once at the next start, ahead of \
+             the new continue"
+        );
+    }
+
+    /// Wait until the session's REST runtime registration lock is observed
+    /// held (`held`) or free. A request holds it from its first read of the
+    /// session's registration until its input is admitted, so "held" is the
+    /// fact that a request is between the two, and "free" that none is. The
+    /// deadline is only a failure backstop.
+    async fn wait_for_rest_runtime_registration_lock(
+        state: &AppState,
+        session_id: &SessionId,
+        held: bool,
+    ) {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let lock = state
+                    .runtime_registration_locks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(session_id)
+                    .and_then(Weak::upgrade);
+                let held_now = lock.is_some_and(|lock| lock.try_lock().is_err());
+                if held_now == held {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("the session's runtime registration lock is not observed held={held}")
+        });
+    }
+
+    /// The REST server's graceful shutdown keeps a continue that is still on
+    /// its way to admission when the signal arrives, and the turn that runs
+    /// ahead of it. The order is a fact, not a time: the shutdown begins once
+    /// the second continue holds the session's runtime registration lock,
+    /// which a continue takes before its first read of the registration and
+    /// holds until its prompt is admitted. The shutdown's unregister waits
+    /// for that lock, so the prompt is admitted into the registration the
+    /// shutdown then ends, stays queued for the next start, and its caller is
+    /// answered `409` `SESSION_NOT_RUNNING` with `requeued_across_stop`, as
+    /// the running turn's caller is. A server started again on the realm runs
+    /// both once.
+    ///
+    /// Without the wait, the shutdown ended the registration between the
+    /// request's reads and its admission, the request went on with what it
+    /// had read, and neither the kept turn nor the new prompt was there at
+    /// the next start; the new prompt's caller got a `500`.
+    #[tokio::test]
+    async fn rest_graceful_shutdown_keeps_a_continue_on_its_way_to_admission() {
+        // Bounds a failure only; the passing path never waits for it.
+        const FAILURE_BOUND: std::time::Duration = std::time::Duration::from_mins(1);
+
+        let temp = TempDir::new().unwrap();
+        let session_id = {
+            let mut state = load_rest_state_with_capacity(&temp, 4).await;
+            let calls = Arc::new(tokio::sync::watch::channel(0).0);
+            let release = Arc::new(tokio::sync::Semaphore::new(0));
+            state.llm_client_override = Some(Arc::new(BlockingMockLlmClient {
+                calls: Arc::clone(&calls),
+                release: Arc::clone(&release),
+            }));
+            let session_id = create_deferred_rest_runtime_session(&state).await;
+            let running = spawn_tracked_rest_continue(
+                &state,
+                &session_id,
+                "shutdown-running",
+                "the running turn",
+            );
+            wait_for_rest_llm_calls(&calls, 1, "the running turn reaches the LLM").await;
+            // The running turn's own request has let the lock go: only the
+            // arriving continue can hold it from here on.
+            wait_for_rest_runtime_registration_lock(&state, &session_id, false).await;
+            let arriving = spawn_tracked_rest_continue(
+                &state,
+                &session_id,
+                "shutdown-arriving",
+                "the arriving turn",
+            );
+            wait_for_rest_runtime_registration_lock(&state, &session_id, true).await;
+
+            state.shutdown_schedule_host().await;
+            unregister_runtime_sessions_for_shutdown(&state).await;
+            let running = tokio::time::timeout(FAILURE_BOUND, running)
+                .await
+                .expect("the running continue is answered by the unregister")
+                .expect("running continue task");
+            let arriving = tokio::time::timeout(FAILURE_BOUND, arriving)
+                .await
+                .expect("the arriving continue is answered by the unregister")
+                .expect("arriving continue task");
+            unregister_runtime_sessions_for_shutdown(&state).await;
+            state.request_executor.shutdown_and_abort_stragglers().await;
+            let kept = |(status, body): &(StatusCode, Value)| {
+                *status == StatusCode::CONFLICT
+                    && body["code"] == "SESSION_NOT_RUNNING"
+                    && body["details"]["kind"] == "requeued_across_stop"
+            };
+            assert!(
+                kept(&running) && kept(&arriving),
+                "both tracked continues are kept across the stop: running={running:?} \
+                 arriving={arriving:?}"
+            );
+            assert_eq!(*calls.borrow(), 1, "nothing ran after the stop");
+            session_id
+        };
+
+        let mut reopened = load_rest_state_with_capacity(&temp, 4).await;
+        reopened.llm_client_override = Some(Arc::new(MockLlmClient));
+        let (status, body) = tokio::time::timeout(
+            FAILURE_BOUND,
+            spawn_tracked_rest_continue(
+                &reopened,
+                &session_id,
+                "after-restart",
+                "after the restart",
+            ),
+        )
+        .await
+        .expect("the continue after the restart finishes")
+        .expect("continue task");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let session = reopened
+            .session_service
+            .load_authoritative_session(&session_id)
+            .await
+            .expect("load the session")
+            .expect("the session is committed");
+        let user_rows: Vec<String> = session
+            .messages()
+            .iter()
+            .filter_map(|message| match message {
+                meerkat_core::Message::User(user)
+                    if !user.transcript_role.is_injected_context() =>
+                {
+                    Some(user.text_content())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            user_rows,
+            ["the running turn", "the arriving turn", "after the restart"],
             "the kept run and the kept prompt each run once at the next start, ahead of \
              the new continue"
         );
@@ -14674,6 +15583,98 @@ auth_profile = "openai_key"
         assert_eq!(occurrence.phase, OccurrencePhase::Misfired);
     }
 
+    /// `POST /schedule/call` answers a write as released: a call that names
+    /// no `answer` gets the whole schedule, equal to the public wire
+    /// schedule. Asked with `answer: "receipt"` it answers the short
+    /// receipt of the write, whose shared members hold the schedule's
+    /// values.
+    #[tokio::test]
+    async fn schedule_call_answers_the_whole_schedule_unless_it_asks_for_the_receipt() {
+        let temp = TempDir::new().unwrap();
+        let state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        let whole = |schedule_id: ScheduleId| {
+            let state = state.clone();
+            async move {
+                let stored = state
+                    .schedule_service
+                    .get(&schedule_id)
+                    .await
+                    .expect("stored schedule");
+                serde_json::to_value(meerkat_contracts::wire::Schedule::from(&stored))
+                    .expect("public wire schedule")
+            }
+        };
+
+        let mut args = missing_target_schedule_tool_args();
+        args["trigger"] = json!({
+            "type": "once",
+            "due_at_utc": (Utc::now() + Duration::days(1)).to_rfc3339(),
+        });
+        let Json(created) = schedule_call(
+            State(state.clone()),
+            Json(meerkat_contracts::wire::ScheduleToolCallParams {
+                name: "meerkat_schedule_create".into(),
+                arguments: args,
+            }),
+        )
+        .await
+        .expect("schedule tool create should succeed");
+        let schedule_id = ScheduleId::parse(
+            created["schedule_id"]
+                .as_str()
+                .expect("the created schedule's id"),
+        )
+        .expect("valid schedule id");
+        assert_eq!(
+            created,
+            whole(schedule_id.clone()).await,
+            "a call that names no answer is answered the whole schedule, as released"
+        );
+
+        let Json(paused) = schedule_call(
+            State(state.clone()),
+            Json(meerkat_contracts::wire::ScheduleToolCallParams {
+                name: "meerkat_schedule_pause".into(),
+                arguments: json!({ "schedule_id": schedule_id.to_string(), "answer": "receipt" }),
+            }),
+        )
+        .await
+        .expect("schedule tool pause should succeed");
+        let mut members: Vec<&str> = paused
+            .as_object()
+            .expect("the receipt is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        members.sort_unstable();
+        assert_eq!(
+            members,
+            [
+                "changed",
+                "next_occurrence_ordinal",
+                "phase",
+                "revision",
+                "schedule_id"
+            ],
+            "asked for the receipt, POST /schedule/call answers it: {paused}"
+        );
+        assert_eq!(paused["changed"]["kind"], "paused");
+        let schedule = whole(schedule_id).await;
+        for shared in [
+            "schedule_id",
+            "phase",
+            "revision",
+            "next_occurrence_ordinal",
+        ] {
+            assert_eq!(
+                paused[shared], schedule[shared],
+                "the receipt's {shared} is the schedule's"
+            );
+        }
+    }
+
     /// `GET /schedules` is a host contract, not the model's tool reply: it
     /// lists every schedule, unpaged, each the whole public wire schedule
     /// (its full target and action, its policies and planning state), and
@@ -14777,6 +15778,71 @@ auth_profile = "openai_key"
         assert_eq!(
             api_error.into_response().status(),
             StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    /// A schedule write the store still refuses as overtaken by another
+    /// writer, after the service applied the operation again as often as it
+    /// does, is a conflict and not an internal error: HTTP 409 with the
+    /// existing code `CONFLICT` and the store's own text. Any other store
+    /// failure keeps its 500.
+    #[tokio::test]
+    async fn a_schedule_write_still_overtaken_at_the_bound_answers_the_existing_409() {
+        let overtaken = meerkat::ScheduleDomainError::Store(
+            meerkat::ScheduleStoreError::Concurrency(
+                "generated schedule write precondition for the-schedule did not match durable machine authority state"
+                    .to_string(),
+            ),
+        );
+
+        let api_error = schedule_error_to_api(overtaken);
+
+        assert!(
+            matches!(api_error, ApiError::Conflict(_)),
+            "the store's concurrency refusal is the existing conflict answer, found {api_error:?}"
+        );
+        let response = api_error.into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("the error body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("a JSON error body");
+        assert_eq!(body["code"], "CONFLICT", "{body}");
+        assert_eq!(
+            body["error"],
+            "concurrency error: generated schedule write precondition for the-schedule did not match durable machine authority state",
+            "{body}"
+        );
+
+        let another_store_failure = schedule_error_to_api(meerkat::ScheduleDomainError::Store(
+            meerkat::ScheduleStoreError::Internal("a store failure of another class".to_string()),
+        ));
+        assert_eq!(
+            another_store_failure.into_response().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+
+        // A store refusal that no other writer caused (one occurrence for
+        // one due time, for one) reaches REST as the service's internal
+        // error with its own wording. It stays a server error: a repeat of
+        // the request cannot cure it, so it is not answered as a conflict.
+        let no_writer_overtook = schedule_error_to_api(meerkat::ScheduleDomainError::Internal(
+            "the schedule store refused the write of this update although no other writer changed the schedule or its pending occurrences after they were read, so applying it again cannot succeed: concurrency error: schedule the-schedule revision 1 already has an occurrence due at a due time"
+                .to_string(),
+        ));
+        let response = no_writer_overtook.into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("the error body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("a JSON error body");
+        assert_eq!(body["code"], "INTERNAL_ERROR", "{body}");
+        assert!(
+            body["error"].as_str().is_some_and(|text| {
+                text.starts_with("internal error: the schedule store refused the write")
+                    && text.contains("no other writer changed the schedule")
+            }),
+            "{body}"
         );
     }
 
@@ -14938,6 +16004,130 @@ auth_profile = "openai_key"
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     }
 
+    /// `POST /schedules` and `PATCH /schedules/{id}` take a schedule's expiry
+    /// and its overdue choice beside the released request, the schedule
+    /// holds them, and the answers show them. An expiry that has passed ends
+    /// the schedule and a read answers the end. An overdue value that names
+    /// no choice is a body that does not read.
+    #[tokio::test]
+    async fn rest_schedule_create_and_update_carry_the_expiry_and_the_overdue_choice() {
+        use axum::body::Body;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let temp = TempDir::new().unwrap();
+        let state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        let app = router(state.clone());
+        let send = |method: &'static str, uri: String, body: Option<Value>| {
+            let app = app.clone();
+            async move {
+                let request = axum::http::Request::builder().method(method).uri(uri);
+                let request = match body {
+                    Some(body) => request
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string())),
+                    None => request.body(Body::empty()),
+                }
+                .unwrap();
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+        let read_json = |body: &str| -> Value {
+            serde_json::from_str(body).unwrap_or_else(|error| panic!("{error}: {body}"))
+        };
+
+        let mut request = missing_target_schedule_tool_args();
+        request["trigger"] = json!({
+            "type": "once",
+            "due_at_utc": (Utc::now() + Duration::days(1)).to_rfc3339(),
+        });
+        request["misfire_policy"] = json!({ "type": "catch_up_within", "window_seconds": 600 });
+        request["expires_at_utc"] = json!((Utc::now() + Duration::days(2)).to_rfc3339());
+        request["overdue"] = json!("latest_only");
+        let (status, body) = send("POST", "/schedules".to_string(), Some(request)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let created = read_json(&body);
+        assert_eq!(created["overdue"], json!("latest_only"));
+        assert_eq!(
+            created["misfire_policy"],
+            json!({ "type": "catch_up_within", "window_seconds": 600 }),
+            "the policy is the released object: the choice is beside it"
+        );
+        let stored = state.schedule_service.list().await.unwrap();
+        assert_eq!(stored.len(), 1);
+        let schedule_id = stored[0].schedule_id.clone();
+        assert!(
+            stored[0].expires_at_utc().is_some(),
+            "the schedule holds the expiry that was sent"
+        );
+        assert_eq!(created["expires_at_utc"], json!(stored[0].expires_at_utc()));
+        let schedule_uri = format!("/schedules/{schedule_id}");
+
+        let (status, body) = send("GET", schedule_uri.clone(), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            read_json(&body)["expires_at_utc"],
+            created["expires_at_utc"],
+            "a read shows the expiry"
+        );
+        assert!(read_json(&body).get("ended").is_none(), "{body}");
+
+        // An update that leaves the members out keeps them.
+        let (status, body) = send(
+            "PATCH",
+            schedule_uri.clone(),
+            Some(json!({ "name": "renamed" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let kept = read_json(&body);
+        assert_eq!(kept["expires_at_utc"], created["expires_at_utc"]);
+        assert_eq!(kept["overdue"], json!("latest_only"));
+
+        // An overdue value that names no choice is not read.
+        let (status, body) = send(
+            "PATCH",
+            schedule_uri.clone(),
+            Some(json!({ "overdue": "newest_two" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+        // An expiry that has passed: held, shown, and it ends the schedule.
+        let passed_utc = (Utc::now() - Duration::seconds(1)).to_rfc3339();
+        let (status, body) = send(
+            "PATCH",
+            schedule_uri.clone(),
+            Some(json!({ "expires_at_utc": passed_utc })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let expired = read_json(&body);
+        let held = state.schedule_service.get(&schedule_id).await.unwrap();
+        assert!(
+            held.expires_at_utc()
+                .is_some_and(|expiry| expiry < Utc::now()),
+            "the schedule holds the expiry that was sent"
+        );
+        assert_eq!(expired["expires_at_utc"], json!(held.expires_at_utc()));
+        let _planned = state
+            .schedule_service
+            .refill_horizon(&schedule_id)
+            .await
+            .expect("the schedule is looked at again");
+        let (status, body) = send("GET", schedule_uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let ended = read_json(&body);
+        assert_eq!(ended["ended"]["reason"], json!("expired"), "{ended}");
+        assert!(ended["ended"]["at_utc"].is_string(), "{ended}");
+        assert_eq!(ended["expires_at_utc"], expired["expires_at_utc"]);
+    }
+
     #[tokio::test]
     async fn test_config_envelope_redacts_paths_by_default() {
         let temp = TempDir::new().unwrap();
@@ -14993,6 +16183,257 @@ auth_profile = "openai_key"
         .await
         .expect("config patch");
         assert_eq!(after_patch.config.max_tokens, Some(3072));
+    }
+
+    /// The REST configuration door and the two keys of the WorkGraph
+    /// attention ledger, which are read from the realm's document and are
+    /// not members of the typed configuration. A patch writes them into the
+    /// document; a read and every answer of the door show neither; a full
+    /// replace of the typed configuration keeps what the document states
+    /// when its payload names neither key, and refuses a payload that names
+    /// one, on or off: the keys are set by patch.
+    #[tokio::test]
+    async fn test_config_door_writes_keeps_and_does_not_show_the_attention_keys() {
+        let temp = TempDir::new().unwrap();
+        let state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        let document = std::path::PathBuf::from(
+            state
+                .config_store
+                .metadata()
+                .and_then(|metadata| metadata.resolved_paths)
+                .expect("the realm's paths")
+                .config_path,
+        );
+        let stated = || {
+            meerkat_core::WorkGraphAttentionHostKeys::from_toml_str(
+                &std::fs::read_to_string(&document).unwrap_or_default(),
+            )
+            .expect("the document's keys")
+        };
+        let shows = |answer: &ConfigEnvelope| {
+            serde_json::to_string(answer)
+                .expect("the answer")
+                .contains("workgraph_attention")
+        };
+
+        let Json(patched) = patch_config(
+            State(state.clone()),
+            Json(PatchConfigRequest::Wrapped {
+                patch: serde_json::json!({"tools": {
+                    "workgraph_attention_ledger_enabled": true,
+                    "workgraph_attention_continuity_witness_dir": "/var/lib/witness",
+                }}),
+                expected_generation: None,
+            }),
+        )
+        .await
+        .expect("config patch");
+        let after_patch = stated();
+        assert!(after_patch.ledger_enabled, "the patch wrote the opt-in");
+        assert_eq!(
+            after_patch.continuity_witness_dir,
+            Some(std::path::PathBuf::from("/var/lib/witness"))
+        );
+        assert!(!shows(&patched), "the patch's answer shows neither key");
+
+        let Json(read) = get_config(State(state.clone())).await.unwrap();
+        assert!(!shows(&read), "a read shows neither key");
+
+        // A full replace of what was read, with another key changed, through
+        // the route's own entry: the request as sent.
+        let put = |payload: Value| {
+            put_config(
+                State(state.clone()),
+                axum::http::Request::builder()
+                    .method("PUT")
+                    .uri("/config")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(payload.to_string()))
+                    .expect("a request"),
+            )
+        };
+        let mut whole = serde_json::to_value(&read.config).expect("serialize config");
+        whole["max_tokens"] = serde_json::json!(2048);
+        let Json(replaced) = put(serde_json::json!({"config": whole.clone()}))
+            .await
+            .expect("config set");
+        assert_eq!(replaced.config.max_tokens, Some(2048));
+        assert!(!shows(&replaced), "the replace's answer shows neither key");
+        assert_eq!(stated(), after_patch, "a full replace keeps both keys");
+
+        // A full replace that names a key is refused, on and off, wrapped
+        // and direct: the typed configuration has no such member and would
+        // drop the statement without a word. The refusal names the key and
+        // the way to set it, and nothing is written.
+        for (key, value) in [
+            (
+                "workgraph_attention_ledger_enabled",
+                serde_json::json!(false),
+            ),
+            (
+                "workgraph_attention_ledger_enabled",
+                serde_json::json!(true),
+            ),
+            (
+                "workgraph_attention_continuity_witness_dir",
+                serde_json::json!("/other/witness"),
+            ),
+        ] {
+            let mut naming = whole.clone();
+            naming["max_tokens"] = serde_json::json!(4096);
+            naming["tools"][key] = value.clone();
+            for payload in [
+                serde_json::json!({"config": naming.clone()}),
+                naming.clone(),
+            ] {
+                let refused = put(payload)
+                    .await
+                    .expect_err("a full replace that names a key is refused");
+                assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{key} = {value}");
+                let body = axum::body::to_bytes(refused.into_body(), usize::MAX)
+                    .await
+                    .expect("the refusal's body");
+                let said = String::from_utf8_lossy(&body);
+                assert!(
+                    said.contains(key) && said.contains("by patch"),
+                    "{key} = {value}: the refusal names the key and the patch: {said}"
+                );
+            }
+        }
+        assert_eq!(stated(), after_patch, "a refused replace writes no key");
+        let Json(unchanged) = get_config(State(state.clone())).await.unwrap();
+        assert_eq!(
+            (unchanged.config.max_tokens, unchanged.generation),
+            (Some(2048), replaced.generation),
+            "a refused replace writes nothing"
+        );
+
+        // A patch with a null removes a key.
+        let Json(removed) = patch_config(
+            State(state.clone()),
+            Json(PatchConfigRequest::Wrapped {
+                patch: serde_json::json!({"tools": {"workgraph_attention_ledger_enabled": null}}),
+                expected_generation: None,
+            }),
+        )
+        .await
+        .expect("config patch");
+        assert!(!shows(&removed), "the patch's answer shows neither key");
+        assert!(!stated().ledger_enabled);
+        assert_eq!(
+            stated().continuity_witness_dir,
+            after_patch.continuity_witness_dir
+        );
+    }
+
+    /// `PUT /config` answers a malformed body as the typed reader of the
+    /// route answers it. The typed reader takes the body as it was sent,
+    /// and its own refusal is the answer, whether or not the body names a
+    /// key of the WorkGraph attention ledger. Only a body the typed reader
+    /// took is read a second time, from the same text, for a key's name.
+    ///
+    /// A body that states one member twice is refused by the typed reader;
+    /// a read through an untyped value would keep the last value and take
+    /// the body. A body of the wrong shape and a body that is not JSON,
+    /// each sent on several lines, are answered with the typed reader's own
+    /// text for the body as sent; for the body that is not JSON that text
+    /// names the place in it. Nothing of any of them is written.
+    ///
+    /// Only the member stated twice was ever answered otherwise. The other
+    /// two are pinned as they always were: the route's request type is
+    /// untagged, so its refusal of a wrong shape names no place in the text
+    /// and cannot differ between the body as sent and a rewritten one.
+    #[tokio::test]
+    async fn put_config_answers_a_malformed_body_as_the_typed_reader_answers_it() {
+        use axum::body::Body;
+        use axum::response::IntoResponse;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let temp = TempDir::new().unwrap();
+        let state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        let app = router(state.clone());
+        let put = |body: &str| {
+            let app = app.clone();
+            let body = body.to_string();
+            async move {
+                let response = app
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("PUT")
+                            .uri("/config")
+                            .header("content-type", "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+        // The typed reader's own answer for a text: `None` when it takes it.
+        let typed = |body: &str| {
+            let read = Json::<SetConfigRequest>::from_bytes(body.as_bytes());
+            async move {
+                match read {
+                    Ok(_) => None,
+                    Err(rejection) => {
+                        let response = rejection.into_response();
+                        let status = response.status();
+                        let body = response.into_body().collect().await.unwrap().to_bytes();
+                        Some((status, String::from_utf8_lossy(&body).into_owned()))
+                    }
+                }
+            }
+        };
+        let Json(before) = get_config(State(state.clone())).await.unwrap();
+
+        // A member stated twice, without and with a key of the ledger.
+        for repeated in [
+            r#"{"max_tokens": 1024, "max_tokens": 2048}"#,
+            r#"{"max_tokens": 1024, "max_tokens": 2048, "tools": {"workgraph_attention_ledger_enabled": true}}"#,
+        ] {
+            let refusal = typed(repeated)
+                .await
+                .expect("the typed reader refuses a member stated twice");
+            let answered = put(repeated).await;
+            assert_eq!(answered, refusal, "{repeated}");
+            assert!(
+                !answered.1.contains("by patch"),
+                "the typed reader's refusal comes before the key's: {answered:?}"
+            );
+        }
+
+        // A body of the wrong shape and a body that is not JSON, each on
+        // several lines: the typed reader's own answer for the text as sent.
+        // The second names its place in that text.
+        let misshaped = "{\n  \"max_tokens\": \"many\"\n}\n";
+        let refusal = typed(misshaped)
+            .await
+            .expect("the typed reader refuses the shape");
+        assert_eq!(put(misshaped).await, refusal);
+        let broken = "{\n  \"config\": {\n    \"max_tokens\":\n  }\n}\n";
+        let refusal = typed(broken)
+            .await
+            .expect("the typed reader refuses a body that is not JSON");
+        assert!(
+            refusal.1.contains("line 4"),
+            "the refusal names the place in the body as sent: {refusal:?}"
+        );
+        assert_eq!(put(broken).await, refusal);
+
+        let Json(after) = get_config(State(state.clone())).await.unwrap();
+        assert_eq!(
+            (after.config.max_tokens, after.generation),
+            (before.config.max_tokens, before.generation),
+            "a refused body writes nothing"
+        );
     }
 
     #[tokio::test]
@@ -16210,6 +17651,379 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
         mob_id
     }
 
+    /// What the release route's rows start from: the router over a host with
+    /// one idle member that is live, the shared mob state and the member's
+    /// session.
+    #[cfg(feature = "mob")]
+    struct ReleaseRoute {
+        app: Router,
+        mob_state: Arc<meerkat_mob_mcp::MobMcpState>,
+        mob_id: meerkat_mob::MobId,
+        worker: meerkat_mob::AgentIdentity,
+        session: SessionId,
+        _temp: TempDir,
+    }
+
+    #[cfg(feature = "mob")]
+    impl ReleaseRoute {
+        async fn open(mob: &str) -> Self {
+            let temp = TempDir::new().unwrap();
+            let mut state = AppState::load_from(temp.path().to_path_buf())
+                .await
+                .unwrap();
+            let mock_client: Arc<dyn LlmClient> = Arc::new(MockLlmClient);
+            state.mob_state = Arc::new(
+                meerkat_mob_mcp::MobMcpState::new(
+                    state.session_service.clone(),
+                    meerkat_mob::MobControlPrincipal::Owner,
+                )
+                .expect("construct runtime authority")
+                .with_default_llm_client(Some(mock_client)),
+            );
+            let mob_id = meerkat_mob::MobId::from(mob);
+            let mut definition = meerkat_mob::MobDefinition::explicit(mob_id.clone());
+            definition.profiles.insert(
+                meerkat_mob::ProfileName::from("worker"),
+                meerkat_mob::ProfileBinding::Inline(Box::new(meerkat_mob::Profile {
+                    model_fallback: None,
+                    model: "claude-sonnet-4-5".to_string(),
+                    provider: None,
+                    self_hosted_server_id: None,
+                    auth_binding: None,
+                    image_generation_provider: None,
+                    auto_compact_threshold: None,
+                    resume_overrides: Vec::new(),
+                    skills: Vec::new(),
+                    tools: meerkat_mob::ToolConfig {
+                        comms: true,
+                        ..meerkat_mob::ToolConfig::default()
+                    },
+                    peer_description: "worker".to_string(),
+                    external_addressable: false,
+                    backend: None,
+                    runtime_mode: meerkat_mob::MobRuntimeMode::TurnDriven,
+                    max_inline_peer_notifications: None,
+                    output_schema: None,
+                    provider_params: None,
+                    durable: false,
+                })),
+            );
+            state
+                .mob_state
+                .mob_create_definition(definition)
+                .await
+                .expect("create mob");
+            let mob_state = Arc::clone(&state.mob_state);
+            let worker = meerkat_mob::AgentIdentity::from("worker-1");
+            mob_state
+                .handle_for(&mob_id)
+                .await
+                .expect("mob handle")
+                .spawn_spec(meerkat_mob::SpawnMemberSpec::new("worker", "worker-1"))
+                .await
+                .expect("spawn member");
+            let session = mob_state
+                .mob_resolve_bridge_session_id(&mob_id, &worker)
+                .await
+                .expect("the session read answers")
+                .expect("the member is bound to a session");
+            let app = router(state);
+            let route = Self {
+                app,
+                mob_state,
+                mob_id,
+                worker,
+                session,
+                _temp: temp,
+            };
+            tokio::time::timeout(std::time::Duration::from_mins(1), async {
+                while !route.live().await {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("setup: the spawned member is live");
+            route
+        }
+
+        /// Whether the member holds a live session in this process.
+        async fn live(&self) -> bool {
+            self.mob_state
+                .session_service()
+                .live_session_actor_registered(&self.session)
+                .await
+                .expect("the live session read answers")
+        }
+
+        /// One release request for the member, with `body` and its
+        /// `Content-Type` when one is given: the status and the text of the
+        /// answer. A request refused retryably (a member right after its
+        /// spawn, until its runtime binding has landed) is made again.
+        async fn answer(&self, content_type: Option<&str>, body: &str) -> (StatusCode, String) {
+            use axum::body::Body;
+            use http_body_util::BodyExt;
+            use tower::ServiceExt;
+
+            let uri = format!(
+                "/mob/{}/members/{}/release",
+                self.mob_id.as_str(),
+                self.worker.as_str()
+            );
+            tokio::time::timeout(std::time::Duration::from_mins(1), async {
+                loop {
+                    let mut request = axum::http::Request::builder().method("POST").uri(&uri);
+                    if let Some(content_type) = content_type {
+                        request = request.header(axum::http::header::CONTENT_TYPE, content_type);
+                    }
+                    let request = request.body(Body::from(body.to_string())).unwrap();
+                    let response = self.app.clone().oneshot(request).await.unwrap();
+                    let status = response.status();
+                    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    if !text.contains("mob_lifecycle_operation_pending") {
+                        return (status, text);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the release request is answered once the member is idle")
+        }
+    }
+
+    /// The typed answer of a release, read from a route's answer.
+    #[cfg(feature = "mob")]
+    fn release_answer_of(
+        answer: &(StatusCode, String),
+    ) -> meerkat_contracts::MobReleaseMemberResult {
+        assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+        serde_json::from_str(&answer.1).expect("typed release payload")
+    }
+
+    /// POST /mob/{id}/members/{agent_identity}/release reaches the shared
+    /// mob state: an idle member's release answers the member it was asked
+    /// for and leaves no live session of it in this process, the member
+    /// stays seated on its session, and a member the mob does not hold
+    /// keeps the BadRequest fallback.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn test_mob_member_release_route_releases_an_idle_member() {
+        use axum::body::Body;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let route = ReleaseRoute::open("rest-member-release").await;
+        let (app, mob_state, mob_id, worker, session) = (
+            route.app.clone(),
+            Arc::clone(&route.mob_state),
+            route.mob_id.clone(),
+            route.worker.clone(),
+            route.session.clone(),
+        );
+
+        let post = |member: &str| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("/mob/{}/members/{member}/release", mob_id.as_str()))
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        // A member right after its spawn is refused retryably until its
+        // runtime binding has landed.
+        let released = tokio::time::timeout(std::time::Duration::from_mins(1), async {
+            loop {
+                let response = app.clone().oneshot(post("worker-1")).await.unwrap();
+                if response.status() == StatusCode::OK {
+                    return response;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the idle member's release is admitted");
+        let body = released.into_body().collect().await.unwrap().to_bytes();
+        let result: meerkat_contracts::MobReleaseMemberResult =
+            serde_json::from_slice(&body).expect("typed release payload");
+        assert_eq!(
+            result,
+            meerkat_contracts::MobReleaseMemberResult {
+                mob_id: mob_id.to_string(),
+                agent_identity: "worker-1".to_string(),
+                // The member that held the seat was released, on its session.
+                release: meerkat_contracts::MobReleaseOutcome::Released,
+                session_id: Some(session.to_string()),
+                // Nobody reported its work to this member.
+                reporting_members: Vec::new(),
+                // The host created this mob: nothing to record.
+                mob_kept: false,
+                keep_not_recorded: None,
+            }
+        );
+        assert!(
+            !mob_state
+                .session_service()
+                .live_session_actor_registered(&session)
+                .await
+                .expect("the live session read answers"),
+            "the released member holds no live session in this process"
+        );
+        assert_eq!(
+            mob_state
+                .mob_resolve_bridge_session_id(&mob_id, &worker)
+                .await
+                .expect("the session read answers"),
+            Some(session),
+            "the released member stays seated on its session"
+        );
+
+        let response = app.clone().oneshot(post("nobody")).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "a member the mob does not hold keeps the BadRequest fallback"
+        );
+    }
+
+    /// A release request's body is never ignored. A body sent without a JSON
+    /// `Content-Type` is refused and releases nobody: the expectation in it
+    /// is not dropped, so the call is never the ordinary release of whoever
+    /// holds the seat. Each refusal is shown on a member that is live before
+    /// and after it. An empty body carries no expectation, with the header
+    /// or without it: the ordinary release.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn test_mob_member_release_route_refuses_a_body_without_a_json_content_type() {
+        let route = ReleaseRoute::open("rest-release-body-type").await;
+        let other = format!(r#"{{"expected_session_id":"{}"}}"#, SessionId::new());
+        let live_before = route.live().await;
+        let bare = route.answer(None, &other).await;
+        let live_after_bare = route.live().await;
+        let plain = route.answer(Some("text/plain"), &other).await;
+        let live_after_plain = route.live().await;
+        let empty = route.answer(Some("application/json"), "").await;
+        let live_after_empty = route.live().await;
+        let empty_bare = route.answer(None, "").await;
+        println!(
+            "RELEASE BODY WITHOUT A JSON CONTENT TYPE | member live={live_before} | an \
+             expectation of another session, no Content-Type: {} {} | member live after \
+             it={live_after_bare} | the same body as text/plain: {} {} | member live after \
+             it={live_after_plain} | EMPTY BODY | with a JSON Content-Type: {} {} | member live \
+             after it={live_after_empty} | without a Content-Type: {} {}",
+            bare.0.as_u16(),
+            bare.1,
+            plain.0.as_u16(),
+            plain.1,
+            empty.0.as_u16(),
+            empty.1,
+            empty_bare.0.as_u16(),
+            empty_bare.1
+        );
+        assert!(live_before, "setup: the member is live");
+        for (case, answer, live) in [
+            ("no Content-Type", &bare, live_after_bare),
+            ("text/plain", &plain, live_after_plain),
+        ] {
+            assert_eq!(
+                answer.0,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{case}: a body that is not sent as JSON is refused: {}",
+                answer.1
+            );
+            assert_eq!(
+                answer.1, "Expected request with `Content-Type: application/json`",
+                "{case}: with the text of the library's own refusal"
+            );
+            assert!(live, "{case}: nobody was released");
+        }
+        let ordinary = release_answer_of(&empty);
+        assert_eq!(
+            ordinary.release,
+            meerkat_contracts::MobReleaseOutcome::Released,
+            "an empty body with the header carries no expectation: the ordinary release"
+        );
+        assert!(
+            !live_after_empty,
+            "the ordinary release released the member"
+        );
+        let again = release_answer_of(&empty_bare);
+        assert_eq!(
+            again.release,
+            meerkat_contracts::MobReleaseOutcome::NothingToRelease,
+            "an empty body without the header is the ordinary release too, of a member that \
+             holds nothing live"
+        );
+        assert_eq!(again.session_id, ordinary.session_id);
+    }
+
+    /// The release route reads the expectation in its body. One that is not
+    /// the member's session releases nobody (`stale`); a body that is not
+    /// the request is refused and releases nobody; the member's own session
+    /// releases it; no body is the ordinary release.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn test_mob_member_release_route_reads_the_expectation_in_its_body() {
+        let route = ReleaseRoute::open("rest-release-expectation").await;
+        let json = Some("application/json");
+        let other = format!(r#"{{"expected_session_id":"{}"}}"#, SessionId::new());
+        let own = format!(r#"{{"expected_session_id":"{}"}}"#, route.session);
+        let stale = route.answer(json, &other).await;
+        let live_after_stale = route.live().await;
+        let unknown = route.answer(json, r#"{"expected_session":"x"}"#).await;
+        let broken = route.answer(json, "{").await;
+        let live_after_refused = route.live().await;
+        let matching = route.answer(json, &own).await;
+        let live_after_matching = route.live().await;
+        let ordinary = route.answer(None, "").await;
+        println!(
+            "RELEASE EXPECTATION IN THE BODY | another session: {} {} | member live after \
+             it={live_after_stale} | a member the request does not have: {} {} | a body that is \
+             no JSON: {} {} | member live after them={live_after_refused} | the member's own \
+             session: {} {} | member live after it={live_after_matching} | no body: {} {}",
+            stale.0.as_u16(),
+            stale.1,
+            unknown.0.as_u16(),
+            unknown.1,
+            broken.0.as_u16(),
+            broken.1,
+            matching.0.as_u16(),
+            matching.1,
+            ordinary.0.as_u16(),
+            ordinary.1
+        );
+        let stale = release_answer_of(&stale);
+        assert_eq!(stale.release, meerkat_contracts::MobReleaseOutcome::Stale);
+        assert_eq!(stale.session_id, None);
+        assert!(live_after_stale, "a stale expectation releases nobody");
+        assert_eq!(
+            unknown.0,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a member the request does not have is refused: {}",
+            unknown.1
+        );
+        assert_eq!(
+            broken.0,
+            StatusCode::BAD_REQUEST,
+            "a body that is no JSON is refused: {}",
+            broken.1
+        );
+        assert!(live_after_refused, "a refused body releases nobody");
+        let matching = release_answer_of(&matching);
+        assert_eq!(
+            matching.release,
+            meerkat_contracts::MobReleaseOutcome::Released
+        );
+        assert_eq!(matching.session_id, Some(route.session.to_string()));
+        assert!(!live_after_matching, "the member's own session releases it");
+        let ordinary = release_answer_of(&ordinary);
+        assert_eq!(
+            ordinary.release,
+            meerkat_contracts::MobReleaseOutcome::NothingToRelease,
+            "no body is the ordinary release, of a member that holds nothing live"
+        );
+        assert_eq!(ordinary.session_id, Some(route.session.to_string()));
+    }
+
     /// Phase 7 (T-A7): the three observation GETs serve typed payloads on
     /// the owner console — empty host roster, complete route-install set —
     /// and a missing member surfaces the byte-identical BadRequest fallback
@@ -16477,6 +18291,58 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
         assert_eq!(payload["details"], json!({"timeout_ms": 5_000}));
     }
 
+    /// The typed refusal of a retired operation owner has no wire code, so
+    /// each route answers it with its own fallback status, as it answered
+    /// the internal error this refusal used to be; only `details` is new,
+    /// and it names no one.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn test_mob_rest_error_answers_a_retired_operation_owner_with_the_route_fallback_and_data()
+     {
+        use http_body_util::BodyExt;
+
+        let fallbacks: [(fn(String) -> ApiError, StatusCode, &str); 2] = [
+            (ApiError::BadRequest, StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+            (
+                ApiError::Internal,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL_ERROR",
+            ),
+        ];
+        for (fallback, expected_status, expected_code) in fallbacks {
+            let before = meerkat_mob::MobError::Internal("operation owner is retired".to_string());
+            let before = mob_rest_error(&before, fallback);
+            let before_status = before.status();
+            assert_eq!(before_status, expected_status);
+            let before_body = before.into_body().collect().await.unwrap().to_bytes();
+            let before_payload: serde_json::Value = serde_json::from_slice(&before_body).unwrap();
+            assert_eq!(before_payload["code"], json!(expected_code));
+            assert!(
+                before_payload["details"].is_null(),
+                "the internal error's answer carries no details: {before_payload}"
+            );
+
+            let refusal = meerkat_mob::MobError::MemberOperationOwnerEnded;
+            let response = mob_rest_error(&refusal, fallback);
+            assert_eq!(
+                response.status(),
+                before_status,
+                "the status is the route's fallback, unchanged"
+            );
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                payload["code"], before_payload["code"],
+                "the code is the route's fallback, unchanged"
+            );
+            assert_eq!(
+                payload["details"],
+                json!({"kind": "member_operation_owner_ended", "retryable": false}),
+                "the details are exactly the kind and that a repeat alone does not help"
+            );
+        }
+    }
+
     /// `GET /workgraph/items` continues a walk from the `next_cursor` its
     /// previous page returned.
     #[tokio::test]
@@ -16545,6 +18411,219 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
             .collect::<Vec<_>>();
         walked.sort();
         assert_eq!(walked, created);
+    }
+
+    /// `GET /workgraph/events` answers each event with what its store
+    /// recorded beside it: `actor` for an event a caller bound by the host
+    /// wrote, none for the host's own write.
+    #[tokio::test]
+    async fn rest_workgraph_events_answer_who_wrote_an_event() {
+        use axum::body::Body;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let temp = TempDir::new().unwrap();
+        let state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        let writer = meerkat::WorkOwnerKey::session("019e63c2-0000-7000-8000-0000000000a1")
+            .expect("session key");
+        state
+            .workgraph_service
+            .for_caller(writer.clone())
+            .await
+            .expect("a service value bound to the writer")
+            .create(meerkat::CreateWorkItemRequest {
+                title: "written by a bound caller".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("the bound caller's create");
+        state
+            .workgraph_service
+            .create(meerkat::CreateWorkItemRequest {
+                title: "written by the host".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("the host's create");
+        let app = router(state);
+
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/workgraph/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let page: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let events = page["events"].as_array().expect("events");
+        assert_eq!(events.len(), 2, "{page}");
+        assert_eq!(events[0]["actor"], json!(writer), "{page}");
+        assert!(events[1].get("actor").is_none(), "{page}");
+        assert_eq!(page["truncated"], json!(false), "{page}");
+    }
+
+    /// `GET /workgraph/events` gives its reader none of the events of an
+    /// item the reader is not given. The route reads with the server's own
+    /// service value, which the host put in no audience. Nothing of a
+    /// confidential item is in any member of the answer, the page's cut and
+    /// its mark are of what the reader is given, and the answer is byte for
+    /// byte the same when the confidential item has one event and when it
+    /// has ten.
+    ///
+    /// The residual, stated as its own assertion at the end: an event's
+    /// sequence is its place in the one ledger of the store, so the
+    /// sequences of two events the reader is given are apart by the places
+    /// it was not given.
+    #[tokio::test]
+    async fn rest_workgraph_events_give_a_reader_outside_an_audience_none_of_its_events() {
+        use axum::body::Body;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        const MORE_CONFIDENTIAL_EVENTS: usize = 9;
+        const CONFIDENTIAL_TITLE: &str = "the acquisition's price";
+
+        let temp = TempDir::new().unwrap();
+        let state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        let finance = meerkat::WorkAudience::new("finance").expect("an audience name");
+        // The host's own value over the same store: it writes the items.
+        let host = state.workgraph_service.clone().with_audience_grant(
+            meerkat::WorkGraphAudienceGrant::host().assigning([finance.clone()]),
+        );
+        // The host opts its store into named audiences before it writes one.
+        meerkat::WorkGraphStore::opt_into_named_audiences(host.store().as_ref())
+            .await
+            .expect("the host's opt-in");
+        let app = router(state);
+        let retitled = |item: meerkat::WorkItem, title: String| {
+            let host = host.clone();
+            async move {
+                let request: meerkat::UpdateWorkItemRequest = serde_json::from_value(json!({
+                    "id": item.id,
+                    "expected_revision": item.revision,
+                    "title": title,
+                }))
+                .expect("update request");
+                host.update(request).await.expect("the write")
+            }
+        };
+        let read = |query: String| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("GET")
+                            .uri(format!("/workgraph/events{query}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            }
+        };
+        let seqs = |page: &serde_json::Value| -> Vec<i64> {
+            page["events"]
+                .as_array()
+                .expect("events")
+                .iter()
+                .map(|event| event["seq"].as_i64().expect("a sequence"))
+                .collect()
+        };
+
+        let public = host
+            .create(meerkat::CreateWorkItemRequest {
+                title: "the quarter's plan".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("the public item");
+        let mut confidential = host
+            .create_with_audience(
+                meerkat::CreateWorkItemRequest {
+                    title: CONFIDENTIAL_TITLE.to_string(),
+                    labels: std::collections::BTreeSet::from(["price-sensitive".to_string()]),
+                    ..Default::default()
+                },
+                finance,
+            )
+            .await
+            .expect("the confidential item");
+
+        // One confidential event, then ten: the same answer, byte for byte.
+        let with_one = read(String::new()).await;
+        for n in 0..MORE_CONFIDENTIAL_EVENTS {
+            confidential =
+                retitled(confidential, format!("{CONFIDENTIAL_TITLE}, revision {n}")).await;
+        }
+        let with_ten = read(String::new()).await;
+        assert_eq!(with_one.to_string(), with_ten.to_string());
+
+        // None of the item's events, and nothing of the item in any member.
+        let own = seqs(&with_ten);
+        assert_eq!(own.len(), 1, "{with_ten}");
+        assert_eq!(
+            with_ten["events"][0]["item_id"],
+            json!(public.id),
+            "{with_ten}"
+        );
+        let answer = with_ten.to_string();
+        for told in [
+            confidential.id.as_str(),
+            CONFIDENTIAL_TITLE,
+            "price-sensitive",
+            "finance",
+        ] {
+            assert!(
+                !answer.contains(told),
+                "the answer holds {told:?}: {answer}"
+            );
+        }
+        // Count, cut and mark are of what the reader is given.
+        assert_eq!(with_ten["truncated"], json!(false), "{with_ten}");
+        assert!(with_ten.get("next_after_seq").is_none(), "{with_ten}");
+        assert_eq!(
+            with_ten["event_high_water_mark"],
+            json!(own[0]),
+            "{with_ten}"
+        );
+
+        // The reader's next event: its page is cut and continued over its
+        // own events alone.
+        retitled(public, "the quarter's plan, revised".to_string()).await;
+        let first = read("?limit=1".to_string()).await;
+        assert_eq!(seqs(&first), vec![own[0]], "{first}");
+        assert_eq!(first["truncated"], json!(true), "{first}");
+        assert_eq!(first["next_after_seq"], json!(own[0]), "{first}");
+        let second = read(format!("?after_seq={}&limit=1", own[0])).await;
+        let later = seqs(&second);
+        assert_eq!(later.len(), 1, "{second}");
+        assert_eq!(second["truncated"], json!(false), "{second}");
+        assert_eq!(second["event_high_water_mark"], json!(later[0]), "{second}");
+        assert!(
+            !second.to_string().contains(confidential.id.as_str()),
+            "{second}"
+        );
+
+        // THE RESIDUAL. The reader's two events are apart by the places of
+        // the events it was not given: one confidential create and the
+        // writes after it. This is what a sequence still tells; a feed that
+        // gives a reader no place in the ledger turns exactly this
+        // assertion.
+        let withheld = i64::try_from(1 + MORE_CONFIDENTIAL_EVENTS).expect("a count");
+        assert_eq!(later[0] - own[0] - 1, withheld);
     }
 
     #[tokio::test]
@@ -17313,7 +19392,6 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
     /// The input of `session_id` that is admitted and queued, not yet
     /// running, other than the inputs in `ahead`. The bound is only a failure
     /// backstop.
-    #[cfg(feature = "mob")]
     async fn wait_for_rest_queued_input(
         state: &AppState,
         session_id: &SessionId,
@@ -18145,7 +20223,21 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
             "REST host projection must advertise the compiled multi-host mob surface"
         );
 
-        let text = serde_json::to_string(&payload).unwrap();
+        // The member release route is a path, not a topology claim (it holds
+        // "lease" only inside "release"): with the mob surface compiled it is
+        // the one listed path allowed past the token scan.
+        let mut projection = payload.clone();
+        let paths = projection["endpoints"]["rest_paths"]
+            .as_array_mut()
+            .expect("the projection lists the served paths");
+        let listed = paths.len();
+        paths.retain(|path| path != "/mob/{id}/members/{agent_identity}/release");
+        assert_eq!(
+            paths.len() + usize::from(cfg!(feature = "mob")),
+            listed,
+            "the member release route is listed once with the mob surface: {payload}"
+        );
+        let text = serde_json::to_string(&projection).unwrap();
         for forbidden in ["topology", "registry", "lease", "claim", "project"] {
             assert!(
                 !text.contains(forbidden),
@@ -21325,7 +23417,9 @@ matching the required schema. Output ONLY the JSON, no additional text or markdo
     /// A provider sign-in that needs to be renewed (`user_reauth_required`,
     /// what a Copilot mint returns when its model listing refused the token
     /// twice) has two answers. A build that meets it answers HTTP 500
-    /// `AGENT_ERROR` with the typed session error's message and no details.
+    /// `AGENT_ERROR` with the typed session error's message, and the typed
+    /// failure as details (`cause: "provider_auth"`, the auth kind, the
+    /// provider, the realm and the binding), as JSON-RPC answers it.
     /// A running session's turn that meets it answers HTTP 500: a failed
     /// turn, `TURN_ABANDONED` with the typed turn error, not retryable. The
     /// `Abandoned` outcome carries the same typed error and this surface
@@ -21356,6 +23450,14 @@ matching the required schema. Output ONLY the JSON, no additional text or markdo
                 "error": "provider authentication failed: provider=openai \
                           kind=user_reauth_required binding=global/copilot_openai",
                 "code": "AGENT_ERROR",
+                "details": {
+                    "cause": "provider_auth",
+                    "kind": "user_reauth_required",
+                    "provider": "openai",
+                    "realm_id": "global",
+                    "binding_id": "copilot_openai",
+                    "agent_build_failure_cause": "LlmIdentityUnresolvable",
+                },
             })
         );
 
@@ -21624,6 +23726,180 @@ matching the required schema. Output ONLY the JSON, no additional text or markdo
                     "the reader takes the refusal with the session members beside it"
                 );
             }
+        }
+    }
+
+    /// [`MockLlmClient`] on an account route whose model list is not loaded,
+    /// which reports a cause and a fixed time when it is asked about it. It
+    /// counts how often it is asked and how many requests it serves.
+    struct CauseReportingMockLlmClient {
+        cause: Option<&'static str>,
+        asks: AtomicUsize,
+        requests: AtomicUsize,
+    }
+
+    impl CauseReportingMockLlmClient {
+        const NOT_BEFORE: &'static str = "2020-01-02T03:04:05Z";
+    }
+
+    #[async_trait]
+    impl LlmClient for CauseReportingMockLlmClient {
+        fn reasoning_route(&self) -> Option<meerkat_core::ReasoningRouteObservation> {
+            Some(meerkat_core::ReasoningRouteObservation {
+                backend: meerkat_core::ReasoningBackend::Anthropic(
+                    meerkat_core::provider_matrix::AnthropicBackendKind::Copilot,
+                ),
+                api: meerkat_core::ModelApi::Messages,
+                account: meerkat_core::AccountLevelStatement::ListUnavailable,
+                operator_levels: None,
+            })
+        }
+
+        fn on_reasoning_effort_unavailable(&self) -> meerkat_core::ReasoningEffortUnavailable {
+            self.asks.fetch_add(1, AtomicOrdering::SeqCst);
+            let mut held = meerkat_core::ReasoningEffortUnavailable::default();
+            held.cause = self
+                .cause
+                .map(meerkat_core::ReasoningEffortCause::from_name);
+            held.not_before = Self::NOT_BEFORE.parse().ok();
+            held
+        }
+
+        fn project_replay_messages(
+            &self,
+            messages: &[meerkat_core::Message],
+        ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+            Ok(messages.to_vec())
+        }
+
+        fn stream<'a>(
+            &'a self,
+            request: &'a LlmRequest,
+        ) -> Pin<Box<dyn futures::Stream<Item = Result<LlmEvent, LlmError>> + Send + 'a>> {
+            static MOCK: MockLlmClient = MockLlmClient;
+            self.requests.fetch_add(1, AtomicOrdering::SeqCst);
+            MOCK.stream(request)
+        }
+
+        fn provider(&self) -> meerkat_core::Provider {
+            meerkat_core::Provider::Other
+        }
+
+        async fn health_check(&self) -> Result<(), LlmError> {
+            Ok(())
+        }
+    }
+
+    /// A `POST /sessions` whose level is refused because the account's model
+    /// list is not loaded answers HTTP 400 with what the client reports when
+    /// it is asked: `retryable` is `false` when the client reports that a new
+    /// sign-in is required, and `true` for an exchange outage and for no
+    /// cause. The client is asked once, serves no request, and no session is
+    /// created: the error names none and the store holds none.
+    #[tokio::test]
+    async fn a_create_refused_with_a_cause_answers_http_400_with_its_own_retryable() {
+        use axum::body::Body;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        for (cause, retryable) in [
+            (
+                Some(meerkat_core::REASONING_CAUSE_NEW_SIGN_IN_REQUIRED),
+                false,
+            ),
+            (
+                Some(meerkat_core::REASONING_CAUSE_TOKEN_EXCHANGE_UNAVAILABLE),
+                true,
+            ),
+            (None, true),
+        ] {
+            let temp = TempDir::new().unwrap();
+            let mut state = AppState::load_from(temp.path().to_path_buf())
+                .await
+                .unwrap();
+            let client = Arc::new(CauseReportingMockLlmClient {
+                cause,
+                asks: AtomicUsize::new(0),
+                requests: AtomicUsize::new(0),
+            });
+            state.llm_client_override = Some(client.clone());
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                router(state.clone()).oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/sessions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({"prompt": "Reply briefly.", "reasoning_effort": "high"})
+                                .to_string(),
+                        ))
+                        .unwrap(),
+                ),
+            )
+            .await
+            .expect("the refused create route timed out")
+            .unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let payload: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "cause {cause:?}: {payload}"
+            );
+            assert_eq!(
+                payload["code"], "INVALID_PARAMS",
+                "cause {cause:?}: {payload}"
+            );
+            let details = &payload["details"];
+            let refusal = &details["reasoning_effort_refusal"];
+            assert_eq!(
+                (details["kind"].as_str(), refusal["reason"].as_str()),
+                (
+                    Some("reasoning_effort_refused"),
+                    Some("supported_levels_unavailable")
+                ),
+                "cause {cause:?}: {payload}"
+            );
+            assert_eq!(
+                details["retryable"], retryable,
+                "cause {cause:?}: {payload}"
+            );
+            assert_eq!(
+                refusal.get("cause").and_then(Value::as_str),
+                cause,
+                "cause {cause:?}: {payload}"
+            );
+            assert_eq!(
+                refusal["not_before"],
+                CauseReportingMockLlmClient::NOT_BEFORE,
+                "cause {cause:?}: {payload}"
+            );
+            assert_eq!(
+                (details.get("session_id"), details.get("session_created")),
+                (None, None),
+                "cause {cause:?}: no session was created: {payload}"
+            );
+            // The witness: the cause is the answer of the request's client,
+            // asked once for this refusal, and no request was sent.
+            assert_eq!(
+                client.asks.load(AtomicOrdering::SeqCst),
+                1,
+                "cause {cause:?}"
+            );
+            assert_eq!(client.requests.load(AtomicOrdering::SeqCst), 0);
+            // No session was created: the store holds none.
+            let stored = state
+                .session_service
+                .list(meerkat_core::service::SessionQuery::default())
+                .await
+                .expect("list the sessions the service holds");
+            assert!(
+                stored.is_empty(),
+                "cause {cause:?}: a create refused for its level leaves no session: {} left",
+                stored.len()
+            );
         }
     }
 

@@ -64,12 +64,26 @@ const ASSISTANT_FILLER_BYTES: usize = 512;
 
 /// Resume verifies each committed head against its store authority, which
 /// hashes every durable message row about once. Relative to the verified
-/// bytes (live transcripts plus retained pre-rewrite anchors), resume hashed
-/// 4.53x for append-only heads and 7.19x for compacted heads before #1258,
-/// and 0.91x and 0.97x after it (the CHANGELOG entry for #1258). Each large
-/// member holds a bit under half of the verified bytes, so a second
-/// materialization of any large head adds about 0.45x and exceeds this bound.
+/// bytes (live transcripts, retained pre-rewrite anchors and the replacement
+/// each retained rewrite keeps), resume hashes a bit under 1x: the digests
+/// run over canonical JSON, which is a little smaller than the serialized
+/// rows the floor counts. Each large member holds a bit under half of the
+/// verified bytes, so a second materialization of any large head adds about
+/// 0.45x and exceeds this bound.
+///
+/// The replacements are in the floor because their size follows the
+/// compaction points, which the fixture does not own. A compaction inside a
+/// run keeps the run's recent rows after its summary row and writes them
+/// into its replacement (tens of kilobytes here); one at a run's first
+/// boundary keeps almost none. Where a compaction fires follows the whole
+/// request forecast, which counts the tool definitions the members are
+/// offered, so one more stock tool moves every compaction point of the
+/// seeding.
 const MAX_RESUME_DIGEST_MULTIPLE: f64 = 1.25;
+
+/// The compacting fixture's graph must hold more than one rewrite per large
+/// member, so that a cold read walks a chain of edges and not a single one.
+const MIN_REWRITES_PER_LARGE_MEMBER: u64 = 2;
 
 /// A single-shot turn after a verified resume must reuse the digest state the
 /// verification seeded; it hashes its own two-message delta and fixed-size
@@ -409,8 +423,10 @@ async fn run_cold_resume_harness(fixture: Fixture) {
     let tool_rounds = env_usize("MEERKAT_COLD_RESUME_TOOL_ROUNDS", DEFAULT_TOOL_ROUNDS);
     let auto_compact_threshold = match fixture {
         Fixture::AppendOnly => NO_COMPACTION_THRESHOLD,
-        // Roughly every other seed turn crosses this estimated-history
-        // threshold, so each large member carries several rewrites.
+        // The seeding crosses this threshold several times, so each large
+        // member carries several rewrites (the harness requires
+        // `MIN_REWRITES_PER_LARGE_MEMBER`). How many, and how many rows each
+        // keeps, follows the whole request and not the transcript alone.
         Fixture::Compacting => env_usize("MEERKAT_COLD_RESUME_COMPACT_THRESHOLD", 30_000) as u64,
     };
     let temp = tempfile::tempdir().expect("temp dir");
@@ -459,6 +475,9 @@ async fn run_cold_resume_harness(fixture: Fixture) {
     let mut transcript_messages = 0usize;
     let mut rewritten_members = 0usize;
     let mut verified_bytes = 0u64;
+    // The live transcripts and their retained anchors alone: the measure of
+    // the first-turn bound, which no retained replacement may loosen.
+    let mut head_bytes = 0u64;
     for member in LARGE_MEMBER_IDS.into_iter().chain([LEAD_ID]) {
         let session_id = handle_1
             .resolve_bridge_session_id(&AgentIdentity::from(member))
@@ -485,16 +504,34 @@ async fn run_cold_resume_harness(fixture: Fixture) {
                 .expect("serialize retained anchor")
                 .len() as u64
         });
-        if rewrites > 0 {
+        // Each retained rewrite keeps its replacement: the rows from the
+        // rewrite's first changed row to the end of the rewritten transcript,
+        // which are the summary row and every row the compaction kept after
+        // it. A cold read proves each replacement's content digest once
+        // against the rewrite's commit.
+        let replacement_bytes = history.as_ref().map_or(0, |history| {
+            history
+                .edges()
+                .iter()
+                .map(|edge| {
+                    serde_json::to_vec(edge.rewrite().replacement())
+                        .expect("serialize rewrite replacement")
+                        .len() as u64
+                })
+                .sum::<u64>()
+        });
+        if rewrites >= MIN_REWRITES_PER_LARGE_MEMBER {
             rewritten_members += 1;
         }
         eprintln!(
             "[cold-resume digest] {member}: {} messages, {bytes} transcript bytes, {rewrites} \
-             rewrites, {anchor_bytes} retained anchor bytes",
+             rewrites, {anchor_bytes} retained anchor bytes, {replacement_bytes} retained \
+             replacement bytes",
             session.messages().len()
         );
         transcript_bytes += bytes;
-        verified_bytes += bytes + anchor_bytes;
+        verified_bytes += bytes + anchor_bytes + replacement_bytes;
+        head_bytes += bytes + anchor_bytes;
         transcript_messages += session.messages().len();
         session_ids.push(session_id);
     }
@@ -505,15 +542,17 @@ async fn run_cold_resume_harness(fixture: Fixture) {
         ),
         Fixture::Compacting => assert!(
             rewritten_members == LARGE_MEMBER_IDS.len(),
-            "instrument honesty: only {rewritten_members} large members compacted"
+            "instrument honesty: only {rewritten_members} large members hold at least \
+             {MIN_REWRITES_PER_LARGE_MEMBER} rewrites"
         ),
     }
 
-    // Digesting every live transcript and every retained anchor once is the
-    // legitimate floor of verifying the committed heads on a cold read.
+    // Digesting every live transcript, every retained anchor and every
+    // retained rewrite's replacement once is the legitimate floor of
+    // verifying the committed heads on a cold read.
     eprintln!(
         "[cold-resume digest] {verified_bytes} verified transcript bytes \
-         ({transcript_bytes} live)"
+         ({transcript_bytes} live, {head_bytes} live and anchors)"
     );
 
     handle_1.shutdown().await.expect("shutdown before restart");
@@ -575,7 +614,7 @@ async fn run_cold_resume_harness(fixture: Fixture) {
         "[cold-resume digest] first turns: {:?}",
         first_turn_clock.elapsed()
     );
-    first_turn.report(&format!("{fixture:?} first-turn"), verified_bytes);
+    first_turn.report(&format!("{fixture:?} first-turn"), head_bytes);
 
     handle_2.shutdown().await.expect("final shutdown");
 
@@ -587,11 +626,11 @@ async fn run_cold_resume_harness(fixture: Fixture) {
          verified more than once per resume",
         resume.total,
     );
-    let first_turn_budget = (verified_bytes as f64 * MAX_FIRST_TURN_DIGEST_MULTIPLE) as u64;
+    let first_turn_budget = (head_bytes as f64 * MAX_FIRST_TURN_DIGEST_MULTIPLE) as u64;
     assert!(
         first_turn.total <= first_turn_budget,
         "the first turns after a cold resume hashed {} content-digest bytes for \
-         {verified_bytes} verified transcript bytes (budget {first_turn_budget}); the \
+         {head_bytes} live and anchor transcript bytes (budget {first_turn_budget}); the \
          verified resume must seed the retained digest state",
         first_turn.total,
     );

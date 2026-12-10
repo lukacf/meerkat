@@ -61,10 +61,126 @@ struct PendingFactoryHeadCanonicalBoundary {
     prepared: PreparedHeadCanonicalRuntimeBoundary,
 }
 
+/// What the account behind a build's route stated about the build's model,
+/// as the session error's typed refusal: a model it does not offer, lists
+/// with a policy that is not enabled, lists with no endpoints, or offers
+/// only on endpoints Meerkat does not speak. `None` for a model list that
+/// is not loaded (the account states nothing about the model) and for a
+/// statement this build does not know.
+fn session_account_model_refusal(
+    refusal: &meerkat_llm_core::provider_runtime::AccountModelRefusal,
+    provider: Option<meerkat_core::Provider>,
+    auth_binding: Option<&meerkat_core::AuthBindingRef>,
+) -> Option<meerkat_core::service::SessionAccountModelRefusal> {
+    use meerkat_core::service::{
+        SessionAccountModelRefusal as Typed, SessionAccountModelRefusalReason as Reason,
+    };
+    use meerkat_llm_core::provider_runtime::AccountModelRefusal as Stated;
+
+    let mut typed = match refusal {
+        Stated::NotOffered {
+            model, available, ..
+        } => Typed::new(Reason::NotOffered, model.clone()).with_available(available.clone()),
+        Stated::PolicyNotEnabled { model, state, .. } => {
+            Typed::new(Reason::PolicyNotEnabled, model.clone()).with_policy_state(state.clone())
+        }
+        Stated::NoEndpoints { model, .. } => Typed::new(Reason::NoEndpoints, model.clone()),
+        Stated::UnsupportedEndpoints { model, .. } => {
+            Typed::new(Reason::UnsupportedEndpoints, model.clone())
+        }
+        _ => return None,
+    };
+    if let Some(provider) = provider {
+        typed = typed.with_provider(provider);
+    }
+    if let Some(binding) = auth_binding {
+        typed = typed.with_binding(binding.realm.clone(), binding.binding.clone());
+    }
+    Some(typed)
+}
+
+/// How a sentence names the account behind a build's route: by the binding
+/// the request named, never by the credential's identity.
+fn account_behind(
+    realm: Option<&meerkat_core::RealmId>,
+    binding: Option<&meerkat_core::BindingId>,
+) -> String {
+    match (realm, binding) {
+        (Some(realm), Some(binding)) => {
+            format!("the account behind {}/{}", realm.as_str(), binding.as_str())
+        }
+        _ => "the account behind the route".to_string(),
+    }
+}
+
+/// The sentence of a typed account refusal, as the session error's text:
+/// what the account stated about the model, with the ids it offers. The
+/// account is named by the binding the request named ([`account_behind`]).
+/// People read it; a caller reads the typed data.
+fn account_model_refusal_sentence(
+    typed: &meerkat_core::service::SessionAccountModelRefusal,
+) -> String {
+    use meerkat_core::service::SessionAccountModelRefusalReason as Reason;
+
+    let account = account_behind(typed.realm_id.as_ref(), typed.binding_id.as_ref());
+    let model = typed.model.as_str();
+    let stated = match typed.reason {
+        Reason::NotOffered if typed.available.is_empty() => {
+            format!("does not offer model '{model}'")
+        }
+        Reason::NotOffered => format!(
+            "does not offer model '{model}'; it offers: {}",
+            typed.available.join(", ")
+        ),
+        Reason::PolicyNotEnabled => match typed.policy_state.as_deref() {
+            Some(state) => {
+                format!("lists model '{model}' with policy state '{state}', not 'enabled'")
+            }
+            None => format!("lists model '{model}' with a policy that is not enabled"),
+        },
+        Reason::NoEndpoints => format!("lists model '{model}' with no endpoints"),
+        Reason::UnsupportedEndpoints => {
+            format!("offers model '{model}' on no endpoint Meerkat speaks")
+        }
+        _ => format!("does not serve model '{model}'"),
+    };
+    format!("account model refused: {account} {stated}")
+}
+
+/// The sentence of an account statement that refuses nothing about the
+/// caller's choice of model: its model list is not loaded, so it cannot
+/// define the model. Written from the statement's typed members, with the
+/// account named by the binding the request named ([`account_behind`]). A
+/// statement this build does not know says only that the account cannot
+/// serve the model.
+fn account_model_statement_sentence(
+    stated: &meerkat_llm_core::provider_runtime::AccountModelRefusal,
+    auth_binding: Option<&meerkat_core::AuthBindingRef>,
+) -> String {
+    use meerkat_llm_core::provider_runtime::AccountModelRefusal as Stated;
+
+    let account = account_behind(
+        auth_binding.map(|binding| &binding.realm),
+        auth_binding.map(|binding| &binding.binding),
+    );
+    match stated {
+        Stated::ModelsUnavailable { model, .. } => format!(
+            "account model refused: the model list of {account} is not available, so it cannot \
+             define model '{model}'; retry once the list loads"
+        ),
+        _ => format!("account model refused: {account} cannot serve the requested model"),
+    }
+}
+
+/// `auth_failure_detail` is what the provider runtime stated for the
+/// build's provider-auth failure, taken from the build's slot
+/// ([`AgentFactory::with_auth_failure_detail_slot`]); it is used only for
+/// such a failure.
 fn build_agent_error_to_session_error(
     error: BuildAgentError,
     provider: Option<meerkat_core::Provider>,
     auth_binding: Option<&meerkat_core::AuthBindingRef>,
+    auth_failure_detail: Option<meerkat_core::AuthFailureDetail>,
 ) -> SessionError {
     match error {
         BuildAgentError::RuntimeProfile(refusal) => SessionError::CapabilityUnavailable(refusal),
@@ -82,13 +198,14 @@ fn build_agent_error_to_session_error(
                     auth_kind = %kind.as_str(),
                     "provider authentication prevented session materialization"
                 );
-                SessionError::provider_auth_failure(
+                SessionError::provider_auth_failure_with_detail(
                     meerkat_core::service::SessionProviderAuthFailure {
                         kind,
                         provider,
                         realm_id: auth_binding.map(|binding| binding.realm.clone()),
                         binding_id: auth_binding.map(|binding| binding.binding.clone()),
                     },
+                    auth_failure_detail,
                 )
             }
             None => SessionError::build_llm_identity_unresolvable(format!(
@@ -105,6 +222,24 @@ fn build_agent_error_to_session_error(
                 account: account.account,
             },
         ),
+        BuildAgentError::LlmClient(meerkat_client::FactoryError::AccountModel(refusal)) => {
+            // The account's own statement, typed: a model it does not serve
+            // is the caller's choice of model. A statement that refuses
+            // nothing about that choice (its model list is not loaded)
+            // keeps the answer of any other client build failure. Either
+            // sentence is written from typed members and names the
+            // request's binding, not the credential's identity. Nothing is
+            // read from the text.
+            match session_account_model_refusal(&refusal, provider, auth_binding) {
+                Some(typed) => {
+                    let message = account_model_refusal_sentence(&typed);
+                    SessionError::account_model_refused(typed, message)
+                }
+                None => SessionError::build_llm_identity_unresolvable(
+                    account_model_statement_sentence(&refusal, auth_binding),
+                ),
+            }
+        }
         BuildAgentError::LlmClient(error) => {
             SessionError::build_llm_identity_unresolvable(error.to_string())
         }
@@ -2035,9 +2170,134 @@ impl SessionAgentBuilder for FactoryAgentBuilder {
         })
         .await
     }
+
+    async fn end_archived_session_background_work(
+        &self,
+        session: &Session,
+        deadline: meerkat_core::time_compat::Instant,
+    ) -> Result<(), SessionError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // A shell-capable build records its background jobs in the job
+            // store of this builder's sessions, under the realm the build
+            // resolved, which the session's metadata keeps. Where either is
+            // absent, no build of the session recorded a job to end.
+            let Some(job_store) = self.session_detached_job_store() else {
+                return Ok(());
+            };
+            let Some(realm_id) = session
+                .session_metadata()
+                .and_then(|metadata| metadata.realm_id)
+            else {
+                return Ok(());
+            };
+            let session_id = session.id();
+            let end = meerkat_tools::builtin::shell::end_session_shell_jobs(
+                job_store,
+                realm_id.as_str(),
+                session_id,
+                Some(deadline),
+            )
+            .await
+            .map_err(|error| {
+                SessionError::Agent(meerkat_core::error::AgentError::InternalError(format!(
+                    "the background shell jobs of archived session {session_id} could not be listed: {error}"
+                )))
+            })?;
+            if !end.cancelled.is_empty() || !end.cancel_requested.is_empty() {
+                tracing::info!(
+                    session_id = %session_id,
+                    cancelled = end.cancelled.len(),
+                    cancel_requested = end.cancel_requested.len(),
+                    "the background shell jobs an archived session left running were asked to end"
+                );
+            }
+            if !end.unanswered.is_empty() || !end.not_reached.is_empty() {
+                // Job ids and the store's error only: never a job's command
+                // or environment.
+                let refused = end
+                    .unanswered
+                    .iter()
+                    .map(|(job_id, error)| format!("{job_id}: {error}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let not_reached = end
+                    .not_reached
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(SessionError::Agent(
+                    meerkat_core::error::AgentError::InternalError(format!(
+                        "background shell jobs of archived session {session_id} were left running: \
+                         {} could not be asked to end ({refused}); {} were not asked before the \
+                         archive's deadline ({not_reached})",
+                        end.unanswered.len(),
+                        end.not_reached.len()
+                    )),
+                ));
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = (session, deadline);
+        Ok(())
+    }
+
+    async fn archived_session_background_work_not_ended(
+        &self,
+        session: &Session,
+    ) -> Result<Option<Vec<String>>, SessionError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // The same store and the same realm tag the end of the session's
+            // jobs reads. Without a job store this builder cannot look, and
+            // without a realm tag on the session it has no tag to look
+            // under. Neither is knowledge that no job exists (another
+            // composition over the same stores may have recorded one), so
+            // both answer "not known". Only a listing that was made answers
+            // a list, an empty one included.
+            let Some(job_store) = self.session_detached_job_store() else {
+                return Ok(None);
+            };
+            let Some(realm_id) = session
+                .session_metadata()
+                .and_then(|metadata| metadata.realm_id)
+            else {
+                return Ok(None);
+            };
+            let session_id = session.id();
+            let jobs = meerkat_tools::builtin::shell::session_shell_jobs_not_ended(
+                job_store,
+                realm_id.as_str(),
+                session_id,
+            )
+            .await
+            .map_err(|error| {
+                SessionError::Agent(meerkat_core::error::AgentError::InternalError(format!(
+                    "the background shell jobs of archived session {session_id} could not be listed: {error}"
+                )))
+            })?;
+            Ok(Some(jobs.iter().map(ToString::to_string).collect()))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = session;
+            Ok(None)
+        }
+    }
 }
 
 impl FactoryAgentBuilder {
+    /// The detached-job store the sessions of this builder record their
+    /// background jobs in. A session request names no job store of its own
+    /// (its build options carry none), so every build of this builder
+    /// records in this one; the end of an archived session's jobs reads the
+    /// same store through this one place.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn session_detached_job_store(&self) -> Option<Arc<dyn meerkat_jobs::DetachedJobStore>> {
+        self.default_detached_job_store.clone()
+    }
+
     /// Build the agent for `req`, with `external_tools` as the request's
     /// external tool dispatcher.
     ///
@@ -2151,6 +2411,15 @@ impl FactoryAgentBuilder {
         if build_config.blob_store_override.is_none()
             && let Some(blob_store) = self.default_blob_store.clone()
         {
+            // A build that names no store takes the builder's, resolved for
+            // the member the build is of: a store that keeps a mob's blobs
+            // apart answers that mob's own (a session service that resolves
+            // the store itself names it on the build, and this is skipped).
+            let blob_store = meerkat_core::blob_store_of_member(
+                &blob_store,
+                build_config.mob_member_binding.as_ref(),
+            )
+            .map_err(|error| SessionError::Store(Box::new(error)))?;
             build_config.blob_store_override = Some(blob_store);
         }
         if build_config.realm_id.is_none()
@@ -2160,7 +2429,7 @@ impl FactoryAgentBuilder {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if build_config.detached_job_store_override.is_none()
-            && let Some(job_store) = self.default_detached_job_store.clone()
+            && let Some(job_store) = self.session_detached_job_store()
         {
             build_config.detached_job_store_override = Some(job_store);
         }
@@ -2240,7 +2509,14 @@ impl FactoryAgentBuilder {
         // The relieved build and both constructions inside it are built in
         // their own frames: at opt-level 0 each awaited future reserved
         // twice its size in the poll frame awaiting it.
-        let factory = self.factory.clone();
+        // What the provider runtime adds to the kind of a provider-auth
+        // failure of this build: the errors a build fails with carry none,
+        // so this build's clone of the factory hands its resolutions a slot.
+        let auth_failure_detail = meerkat_core::AuthFailureDetailSlot::new();
+        let factory = self
+            .factory
+            .clone()
+            .with_auth_failure_detail_slot(auth_failure_detail.clone());
         let agent = meerkat_runtime::stack_relief::box_in_own_frame(move || {
             meerkat_runtime::stack_relief::relieve_caller_stack(move || async move {
                 match surface_gate {
@@ -2269,6 +2545,7 @@ impl FactoryAgentBuilder {
                 error,
                 provider_error_context,
                 auth_binding_error_context.as_ref(),
+                auth_failure_detail.take(),
             )
         })?;
         Ok(FactoryAgent {
@@ -2309,7 +2586,7 @@ fn set_default_workgraph_tools_from_persistence(
         );
         crate::surface::set_default_workgraph_tools(
             builder,
-            Some(Arc::new(crate::WorkGraphToolSurface::new(service))),
+            Some(crate::surface::session_workgraph_tools(service)),
         );
     }
 }
@@ -2434,6 +2711,7 @@ mod tests {
             )),
             Some(Provider::OpenAI),
             None,
+            None,
         );
 
         assert!(error.is_build_llm_identity_unresolvable());
@@ -2448,6 +2726,7 @@ mod tests {
                 family: "comms".to_string(),
             }),
             Some(Provider::OpenAI),
+            None,
             None,
         );
 
@@ -2501,6 +2780,7 @@ mod tests {
                 BuildAgentError::ReasoningEffortRefused(Box::new(refusal.clone())),
                 Some(Provider::Anthropic),
                 None,
+                None,
             );
             assert!(
                 matches!(
@@ -2539,6 +2819,7 @@ mod tests {
             )),
             Some(Provider::OpenAI),
             Some(&binding),
+            None,
         );
 
         assert!(error.is_build_llm_identity_unresolvable());
@@ -2557,6 +2838,256 @@ mod tests {
         assert_eq!(data["provider"], "openai");
         assert_eq!(data["realm_id"], "global");
         assert_eq!(data["binding_id"], "openai");
+    }
+
+    fn copilot_account() -> meerkat_core::AuthCredentialIdentity {
+        meerkat_core::AuthCredentialIdentity::Account(meerkat_core::CredentialAccountRef {
+            realm: meerkat_core::RealmId::parse("global").unwrap(),
+            account: meerkat_core::CredentialAccountId::parse("github_copilot").unwrap(),
+        })
+    }
+
+    fn copilot_openai_binding() -> meerkat_core::AuthBindingRef {
+        meerkat_core::AuthBindingRef {
+            realm: meerkat_core::RealmId::parse("global").unwrap(),
+            binding: meerkat_core::BindingId::parse("copilot_openai").unwrap(),
+            profile: None,
+            origin: meerkat_core::BindingOrigin::Configured,
+        }
+    }
+
+    /// A build refused because the account behind its route does not serve
+    /// the model the caller named is the caller's input: the session error
+    /// carries the typed kind `account_model_refused` with `retryable` false
+    /// and the account's statement, built from the typed refusal. It stays a
+    /// build failure of the model identity. Its sentence is written from
+    /// the typed refusal: it keeps the ids the account offers and names the
+    /// request's binding, not the credential's identity.
+    #[test]
+    fn a_model_the_account_does_not_serve_is_a_typed_refusal_of_the_callers_input() {
+        use meerkat_llm_core::provider_runtime::AccountModelRefusal;
+
+        let binding = copilot_openai_binding();
+        let model = "gpt-5.4-mini".to_string();
+        let cases = [
+            (
+                AccountModelRefusal::NotOffered {
+                    credential: copilot_account(),
+                    model: model.clone(),
+                    available: vec!["gpt-5.5".to_string(), "gpt-5.6-luna".to_string()],
+                },
+                serde_json::json!({
+                    "reason": "not_offered",
+                    "provider": "openai",
+                    "model": "gpt-5.4-mini",
+                    "available": ["gpt-5.5", "gpt-5.6-luna"],
+                    "realm_id": "global",
+                    "binding_id": "copilot_openai",
+                }),
+                "account model refused: the account behind global/copilot_openai does not offer \
+                 model 'gpt-5.4-mini'; it offers: gpt-5.5, gpt-5.6-luna",
+            ),
+            (
+                AccountModelRefusal::PolicyNotEnabled {
+                    credential: copilot_account(),
+                    model: model.clone(),
+                    state: "disabled".to_string(),
+                },
+                serde_json::json!({
+                    "reason": "policy_not_enabled",
+                    "provider": "openai",
+                    "model": "gpt-5.4-mini",
+                    "policy_state": "disabled",
+                    "realm_id": "global",
+                    "binding_id": "copilot_openai",
+                }),
+                "account model refused: the account behind global/copilot_openai lists model \
+                 'gpt-5.4-mini' with policy state 'disabled', not 'enabled'",
+            ),
+            (
+                AccountModelRefusal::NoEndpoints {
+                    credential: copilot_account(),
+                    model: model.clone(),
+                },
+                serde_json::json!({
+                    "reason": "no_endpoints",
+                    "provider": "openai",
+                    "model": "gpt-5.4-mini",
+                    "realm_id": "global",
+                    "binding_id": "copilot_openai",
+                }),
+                "account model refused: the account behind global/copilot_openai lists model \
+                 'gpt-5.4-mini' with no endpoints",
+            ),
+            (
+                AccountModelRefusal::UnsupportedEndpoints {
+                    credential: copilot_account(),
+                    model,
+                },
+                serde_json::json!({
+                    "reason": "unsupported_endpoints",
+                    "provider": "openai",
+                    "model": "gpt-5.4-mini",
+                    "realm_id": "global",
+                    "binding_id": "copilot_openai",
+                }),
+                "account model refused: the account behind global/copilot_openai offers model \
+                 'gpt-5.4-mini' on no endpoint Meerkat speaks",
+            ),
+        ];
+        let credential = copilot_account().to_string();
+        for (refusal, document, sentence) in cases {
+            let said = refusal.to_string();
+            assert!(
+                said.contains(&credential),
+                "the account's own statement names its credential: {said}"
+            );
+            let error = build_agent_error_to_session_error(
+                BuildAgentError::LlmClient(meerkat_client::FactoryError::AccountModel(Box::new(
+                    refusal,
+                ))),
+                Some(Provider::OpenAI),
+                Some(&binding),
+                None,
+            );
+            assert_eq!(
+                error.structured_data(),
+                Some(serde_json::json!({
+                    "kind": "account_model_refused",
+                    "retryable": false,
+                    "account_model_refusal": document,
+                    "agent_build_failure_cause": "LlmIdentityUnresolvable",
+                })),
+                "{said}"
+            );
+            assert!(error.is_build_llm_identity_unresolvable(), "{said}");
+            assert_eq!(
+                meerkat_contracts::error::session_transport_error_code(&error),
+                meerkat_contracts::ErrorCode::InvalidParams,
+                "{said}"
+            );
+            assert_eq!(
+                error.to_string(),
+                sentence,
+                "the sentence says what the account stated and names the binding"
+            );
+            assert!(
+                !error.to_string().contains(&credential),
+                "the sentence does not name the credential's identity: {error}"
+            );
+        }
+    }
+
+    /// A build without a named binding names none, and one whose provider
+    /// is not resolved names none: the refusal is still typed.
+    #[test]
+    fn an_account_model_refusal_without_a_binding_names_none() {
+        use meerkat_llm_core::provider_runtime::AccountModelRefusal;
+
+        let error = build_agent_error_to_session_error(
+            BuildAgentError::LlmClient(meerkat_client::FactoryError::AccountModel(Box::new(
+                AccountModelRefusal::NotOffered {
+                    credential: copilot_account(),
+                    model: "gpt-5.4-mini".to_string(),
+                    available: Vec::new(),
+                },
+            ))),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            error.structured_data(),
+            Some(serde_json::json!({
+                "kind": "account_model_refused",
+                "retryable": false,
+                "account_model_refusal": {
+                    "reason": "not_offered",
+                    "model": "gpt-5.4-mini",
+                },
+                "agent_build_failure_cause": "LlmIdentityUnresolvable",
+            }))
+        );
+        assert_eq!(
+            error.to_string(),
+            "account model refused: the account behind the route does not offer model \
+             'gpt-5.4-mini'"
+        );
+    }
+
+    /// An account whose model list is not loaded says nothing about the
+    /// model: that build failure keeps the class it had, with no kind, and
+    /// so does a client build that failed for another reason. The sentence
+    /// of the list that is not loaded names the request's binding, with
+    /// and without one, and not the credential's identity; the other
+    /// failure keeps its own text.
+    #[test]
+    fn a_model_list_that_is_not_loaded_keeps_the_released_build_failure() {
+        use meerkat_llm_core::provider_runtime::{AccountModelRefusal, ProviderClientError};
+
+        let binding = copilot_openai_binding();
+        let credential = copilot_account().to_string();
+        let list_not_loaded = || {
+            meerkat_client::FactoryError::AccountModel(Box::new(
+                AccountModelRefusal::ModelsUnavailable {
+                    credential: copilot_account(),
+                    model: "gpt-5.4-mini".to_string(),
+                },
+            ))
+        };
+        let route_text = "the route could not build its client";
+        for (failure, named_binding, sentence) in [
+            (
+                list_not_loaded(),
+                Some(&binding),
+                "account model refused: the model list of the account behind \
+                 global/copilot_openai is not available, so it cannot define model \
+                 'gpt-5.4-mini'; retry once the list loads"
+                    .to_string(),
+            ),
+            (
+                list_not_loaded(),
+                None,
+                "account model refused: the model list of the account behind the route is not \
+                 available, so it cannot define model 'gpt-5.4-mini'; retry once the list loads"
+                    .to_string(),
+            ),
+            (
+                meerkat_client::FactoryError::ClientBuild(ProviderClientError::ClientInit(
+                    route_text.to_string(),
+                )),
+                Some(&binding),
+                meerkat_client::FactoryError::ClientBuild(ProviderClientError::ClientInit(
+                    route_text.to_string(),
+                ))
+                .to_string(),
+            ),
+        ] {
+            let said = failure.to_string();
+            let error = build_agent_error_to_session_error(
+                BuildAgentError::LlmClient(failure),
+                Some(Provider::OpenAI),
+                named_binding,
+                None,
+            );
+            assert_eq!(
+                error.structured_data(),
+                Some(serde_json::json!({
+                    "agent_build_failure_cause": "LlmIdentityUnresolvable",
+                })),
+                "{said}"
+            );
+            assert_eq!(
+                meerkat_contracts::error::session_transport_error_code(&error),
+                meerkat_contracts::ErrorCode::InternalError,
+                "{said}"
+            );
+            assert_eq!(error.to_string(), sentence, "{said}");
+            assert!(
+                !error.to_string().contains(&credential),
+                "the sentence does not name the credential's identity: {error}"
+            );
+        }
     }
 
     /// A build whose provider resolution needs a new sign-in (a Copilot mint
@@ -2581,6 +3112,7 @@ mod tests {
             )),
             Some(Provider::OpenAI),
             Some(&binding),
+            None,
         );
         println!("build that needs a new sign-in: session error Display = {error}");
         println!(
@@ -2637,6 +3169,7 @@ mod tests {
             )),
             Some(Provider::OpenAI),
             None,
+            None,
         );
 
         assert!(!error.to_string().contains("sentinel-token-endpoint-body"));
@@ -2664,6 +3197,7 @@ mod tests {
             )),
             Some(Provider::OpenAI),
             None,
+            None,
         );
 
         assert!(!error.to_string().contains("sentinel-exchange-answer"));
@@ -2674,6 +3208,55 @@ mod tests {
         assert!(failure.kind.clears_on_its_own());
         let data = error.structured_data().expect("structured auth failure");
         assert_eq!(data["kind"], "source_unavailable");
+        assert_eq!(error.provider_auth_failure_detail(), None);
+        assert!(data.get("detail").is_none(), "no detail is no member");
+    }
+
+    /// A source failure for which the provider runtime stated a typed
+    /// detail into the build's slot (a token exchange the provider refused
+    /// without naming a reason) keeps its kind and carries the detail on the
+    /// session error: by name in the typed data, and as the advice in the
+    /// public message. The error itself is the released one and holds no
+    /// detail. The source's own reason still stays out of both.
+    #[test]
+    fn a_refused_exchange_build_failure_carries_its_detail() {
+        let error = build_agent_error_to_session_error(
+            BuildAgentError::LlmClient(meerkat_client::FactoryError::ProviderAuth(
+                meerkat_llm_core::provider_runtime::ProviderAuthError::Auth(
+                    meerkat_core::AuthError::SourceUnavailable {
+                        reason: "sentinel-exchange-answer".to_string(),
+                    },
+                ),
+            )),
+            Some(Provider::OpenAI),
+            None,
+            Some(meerkat_core::AuthFailureDetail::TokenExchangeRefused),
+        );
+
+        let message = error.to_string();
+        assert!(!message.contains("sentinel-exchange-answer"), "{message}");
+        assert!(
+            message.ends_with(
+                "provider authentication failed: provider=openai kind=source_unavailable \
+                 detail=token_exchange_refused. The provider refused the account's token \
+                 exchange and named neither a rate limit nor an action on the account: try \
+                 again, and if it is refused again, sign in again or check the account's access."
+            ),
+            "{message}"
+        );
+        let failure = error
+            .provider_auth_failure_data()
+            .expect("a typed provider-auth failure");
+        assert_eq!(failure.kind, meerkat_core::AuthErrorKind::SourceUnavailable);
+        assert!(failure.kind.clears_on_its_own(), "the kind does not move");
+        assert_eq!(
+            error.provider_auth_failure_detail(),
+            Some(meerkat_core::AuthFailureDetail::TokenExchangeRefused)
+        );
+        let data = error.structured_data().expect("structured auth failure");
+        assert_eq!(data["kind"], "source_unavailable");
+        assert_eq!(data["detail"], "token_exchange_refused");
+        assert!(!data.to_string().contains("sentinel-exchange-answer"));
     }
 
     struct MockLlmClient {
@@ -3356,7 +3939,7 @@ mod tests {
                 None,
             ),
         };
-        crate::surface::inject_workgraph_attention_turn_overlay(
+        let _turn_end = crate::surface::prepare_workgraph_attention_turn(
             &service,
             Some(&workgraph),
             &created.session_id,
@@ -3558,38 +4141,43 @@ mod tests {
             ))
         };
 
-        for lowering in [
-            meerkat_core::InstructionLowering::LeadingPrefixOnly,
-            meerkat_core::InstructionLowering::Unavailable,
-        ] {
-            let (client, policy) = swap(lowering)?;
-            match service
-                .hot_swap_session_llm_identity(&created.session_id, client, durable.clone(), policy)
-                .await
-            {
-                Err(SessionError::Agent(meerkat_core::error::AgentError::ConfigError(message)))
-                    if message.contains("cannot represent the operator-instruction entries") => {}
-                other => {
-                    return Err(format!(
-                        "a {lowering:?} target must be refused typed, got {other:?}"
-                    ));
-                }
-            }
-            assert_eq!(
-                service
-                    .live_session_llm_identity(&created.session_id)
-                    .await
-                    .map_err(|err| err.to_string())?,
-                durable,
-                "a refused swap changes nothing"
-            );
-        }
-
-        let (client, policy) = swap(meerkat_core::InstructionLowering::MidConversation)?;
-        service
+        // A wire that carries one leading System row takes no entry.
+        let lowering = meerkat_core::InstructionLowering::Unavailable;
+        let (client, policy) = swap(lowering)?;
+        match service
             .hot_swap_session_llm_identity(&created.session_id, client, durable.clone(), policy)
             .await
-            .map_err(|err| format!("a target that lowers entries anywhere is admitted: {err}"))?;
+        {
+            Err(SessionError::Agent(meerkat_core::error::AgentError::ConfigError(message)))
+                if message.contains("cannot represent the operator-instruction entries") => {}
+            other => {
+                return Err(format!(
+                    "a {lowering:?} target must be refused typed, got {other:?}"
+                ));
+            }
+        }
+        assert_eq!(
+            service
+                .live_session_llm_identity(&created.session_id)
+                .await
+                .map_err(|err| err.to_string())?,
+            durable,
+            "a refused swap changes nothing"
+        );
+
+        // A target that lowers System rows only inside the leading prefix
+        // carries the session's own entry: its request places it there. A
+        // target that lowers them anywhere carries it where it stands.
+        for lowering in [
+            meerkat_core::InstructionLowering::LeadingPrefixOnly,
+            meerkat_core::InstructionLowering::MidConversation,
+        ] {
+            let (client, policy) = swap(lowering)?;
+            service
+                .hot_swap_session_llm_identity(&created.session_id, client, durable.clone(), policy)
+                .await
+                .map_err(|err| format!("a {lowering:?} target is admitted: {err}"))?;
+        }
         Ok(())
     }
 
@@ -5872,8 +6460,19 @@ mod tests {
 
 #[cfg(all(test, feature = "session-store", not(target_arch = "wasm32")))]
 #[allow(clippy::expect_used)]
+mod attention_continuation_tests;
+#[cfg(all(test, feature = "session-store", not(target_arch = "wasm32")))]
+#[allow(clippy::expect_used)]
 mod tool_application_tests;
 
+#[cfg(all(
+    test,
+    feature = "session-store",
+    feature = "comms",
+    not(target_arch = "wasm32")
+))]
+#[allow(clippy::expect_used, clippy::panic)]
+mod arrival_acknowledgement_tests;
 #[cfg(all(test, feature = "session-store", not(target_arch = "wasm32")))]
 #[allow(clippy::expect_used)]
 mod host_store_fence_tests;

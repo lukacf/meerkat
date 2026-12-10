@@ -18,7 +18,7 @@ Verification contract: paths, symbols, boundary kinds, owner shells, write-sets,
 
 | Subsystem | State Cells | Semantic Operations | Coupling Invariants | Open State Cells | Open Operations | Open Invariants |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| runtime | 5 | 20 | 3 | 0 | 0 | 0 |
+| runtime | 5 | 21 | 3 | 0 | 0 | 0 |
 | mcp | 11 | 21 | 2 | 0 | 0 | 0 |
 | mob | 8 | 38 | 8 | 0 | 0 | 0 |
 | auth | 1 | 10 | 0 | 0 | 0 | 0 |
@@ -31,6 +31,7 @@ Verification contract: paths, symbols, boundary kinds, owner shells, write-sets,
 | auth-lease-registry | trait-impl | `crates/meerkat-runtime/src/handles/auth_lease.rs` | `RuntimeAuthLeaseHandle` / `AuthLeaseHandle` | `acquire_lease`, `publish_source_credential`, `mark_expiring`, `begin_refresh`, `complete_refresh`, `refresh_failed`, `mark_reauth_required`, `mark_publication_refused`, `release_lease`, `snapshot` |
 | runtime-session-adapter | public-inherent | `crates/meerkat-runtime/src/meerkat_machine/mod.rs` | `MeerkatMachine` | `register_session` |
 | runtime-session-adapter | public-inherent | `crates/meerkat-runtime/src/meerkat_machine/session_management.rs` | `MeerkatMachine` | `set_session_silent_intents`, `register_session_with_executor`, `ensure_session_with_executor`, `unregister_session` |
+| runtime-session-adapter | public-inherent | `crates/meerkat-runtime/src/meerkat_machine/session_blob_store.rs` | `MeerkatMachine` | `bind_session_blob_store` |
 | runtime-session-adapter | public-inherent | `crates/meerkat-runtime/src/user_interrupt.rs` | `MeerkatMachine` | `hard_cancel_current_run` |
 | runtime-session-adapter | public-inherent | `crates/meerkat-runtime/src/meerkat_machine/runtime_control.rs` | `MeerkatMachine` | `stop_runtime_executor`, `accept_input_with_completion` |
 | runtime-session-adapter | public-inherent | `crates/meerkat-runtime/src/meerkat_machine/comms_drain.rs` | `MeerkatMachine` | `update_peer_ingress_context`, `abort_comms_drains`, `abort_comms_drain`, `wait_comms_drain` |
@@ -64,6 +65,7 @@ Verification contract: paths, symbols, boundary kinds, owner shells, write-sets,
 | --- | --- | --- | --- | --- | --- |
 | `crates/meerkat-runtime/src/meerkat_machine/mod.rs` | `register_session` | `public-inherent` | `closed` | `MeerkatMachineShared.sessions`, `RuntimeSessionEntry.driver`, `RuntimeSessionEntry.ops_lifecycle`, `RuntimeSessionEntry.completions` | `MeerkatMachine registration + recovery publication contract` |
 | `crates/meerkat-runtime/src/meerkat_machine/session_management.rs` | `set_session_silent_intents` | `public-inherent` | `closed` | `RuntimeSessionEntry.driver` | `MeerkatMachine admission/control policy truth` |
+| `crates/meerkat-runtime/src/meerkat_machine/session_blob_store.rs` | `bind_session_blob_store` | `public-inherent` | `closed` | `RuntimeSessionEntry.driver` | `MeerkatMachine admission/control policy truth` |
 | `crates/meerkat-runtime/src/meerkat_machine/session_management.rs` | `register_session_with_executor` | `public-inherent` | `closed` | `MeerkatMachineShared.sessions`, `RuntimeSessionEntry.attachment_slot`, `RuntimeSessionEntry.driver` | `MeerkatMachine registration + attachment publication contract` |
 | `crates/meerkat-runtime/src/meerkat_machine/session_management.rs` | `ensure_session_with_executor` | `public-inherent` | `closed` | `MeerkatMachineShared.sessions`, `RuntimeSessionEntry.attachment_slot`, `RuntimeSessionEntry.driver` | `MeerkatMachine attachment publication contract + RuntimeControlPlane transitions` |
 | `crates/meerkat-runtime/src/meerkat_machine/session_management.rs` | `unregister_session` | `public-inherent` | `closed` | `MeerkatMachineShared.sessions`, `RuntimeSessionEntry.drain_slot` | `registered-session contract + MeerkatMachine drain-control region` |

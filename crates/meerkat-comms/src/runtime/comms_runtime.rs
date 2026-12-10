@@ -143,6 +143,38 @@ fn interaction_stream_abandon_reason_for_send_error(
     }
 }
 
+/// How a send reads a failure that certifies nothing was sent: the send
+/// never held a connection to the peer's address, so no byte of the envelope
+/// left this process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotSentReading {
+    /// The typed transport failure, [`SendError::Transport`]: the caller is
+    /// told that the peer cannot have received the envelope. The
+    /// exact-correlation peer requests read it so, for a caller that must
+    /// know whether its command can have reached the peer.
+    Typed,
+    /// An ambiguous delivery, [`SendError::AmbiguousDelivery`], with the
+    /// text such a send has always answered: what every other send reads.
+    /// By decision, not by oversight: the public send path still answers an
+    /// ambiguous delivery for a dial that never completed, because that
+    /// answer is documented and callers match on it. Answering every send
+    /// typed is a breaking change of its own, to be made with its own note.
+    Ambiguous,
+}
+
+/// The text of a send that never held a connection to its peer's address.
+fn no_connection_detail(error: &crate::router::SendError) -> String {
+    match error {
+        // The send's wait ended while the dial was still waiting.
+        crate::router::SendError::PeerOffline => {
+            "no connection was made: the dial did not complete within the send's wait".to_string()
+        }
+        crate::router::SendError::Io(cause) => format!("no connection was made: {cause}"),
+        crate::router::SendError::Transport(cause) => format!("no connection was made: {cause}"),
+        other => format!("no connection was made: {other}"),
+    }
+}
+
 #[derive(Clone)]
 pub struct PeerRequestResponseAuthority {
     peer_interaction: Arc<dyn meerkat_core::handles::PeerInteractionHandle>,
@@ -722,8 +754,12 @@ fn classified_entry_to_interaction(
     }
 }
 
-#[cfg(test)]
-pub(crate) fn test_peer_ingress_queue_claim(
+/// The claim core is handed for one claimed queue entry.
+///
+/// This is the one place a queue entry's delivery marks are read. The entry
+/// holds them only for an authenticated sender, and the claim keeps them only
+/// under an established sender authentication, which is set first.
+fn peer_ingress_queue_claim(
     claim: crate::inbox::ClassifiedInboxClaim,
 ) -> meerkat_core::PeerIngressQueueClaim {
     let raw_item_id = claim.entry.raw_item_id;
@@ -731,6 +767,7 @@ pub(crate) fn test_peer_ingress_queue_claim(
     let delivery_contract = claim.entry.delivery_contract;
     let sender_authentication = claim.entry.sender_authentication;
     let governed_send_origin = claim.entry.governed_send_origin.clone();
+    let message_marks = claim.entry.message_marks.clone();
     let candidate = classified_entry_to_interaction(claim.entry);
     meerkat_core::PeerIngressQueueClaim::from_comms_queue(
         claim.claim_id,
@@ -742,6 +779,14 @@ pub(crate) fn test_peer_ingress_queue_claim(
     )
     .with_sender_authentication(sender_authentication)
     .with_governed_send_origin(governed_send_origin)
+    .with_message_marks(message_marks)
+}
+
+#[cfg(test)]
+pub(crate) fn test_peer_ingress_queue_claim(
+    claim: crate::inbox::ClassifiedInboxClaim,
+) -> meerkat_core::PeerIngressQueueClaim {
+    peer_ingress_queue_claim(claim)
 }
 
 #[cfg(test)]
@@ -763,6 +808,17 @@ impl CoreCommsRuntime for CommsRuntime {
         // trait surface is how mob/runtime layers holding
         // `Arc<dyn CoreCommsRuntime>` reach it per member.
         CommsRuntime::set_outbound_content_taint(self, taint);
+        Ok(())
+    }
+
+    fn set_peer_wake_contact(
+        &self,
+        peer: meerkat_core::comms::PeerId,
+        contact: Option<meerkat_core::comms::TrustedPeerDescriptor>,
+    ) -> Result<(), meerkat_core::comms::SendError> {
+        // Host-set routing data on the router; the dyn trait surface is how
+        // a mob that holds `Arc<dyn CoreCommsRuntime>` reaches it per member.
+        self.router().set_peer_wake_contact(peer, contact);
         Ok(())
     }
 
@@ -807,6 +863,13 @@ impl CoreCommsRuntime for CommsRuntime {
                 inbox_sender: self.router.inbox_sender().clone(),
             },
         ))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn release_held_listeners(&self) {
+        // Idempotent: the value stays `true`, and a runtime whose listeners
+        // were never held starts at `true`.
+        self.listener_accept_released.send_replace(true);
     }
 
     fn advertised_address(&self) -> Option<String> {
@@ -1169,6 +1232,60 @@ impl CoreCommsRuntime for CommsRuntime {
         self.send_with_governed_origin(cmd, None).await
     }
 
+    /// The one answer for an accepted peer input that ended at this runtime
+    /// before a run finished with it. The machine names the peer it is owed
+    /// to and which end it was; the entry is claimed before the frame is
+    /// handed to the transport, so a send the transport refuses is not
+    /// repeated and nothing is sent later.
+    async fn send_peer_input_end_answer(
+        &self,
+        in_reply_to: meerkat_core::InteractionId,
+    ) -> Result<SendReceipt, SendError> {
+        let peer_handle = self.require_peer_interaction_authority("PeerInputEnded")?;
+        let corr_id = meerkat_core::PeerCorrelationId::from_uuid(in_reply_to.0);
+        let Some(owed) = peer_handle.end_answer_owed(corr_id) else {
+            return Err(SendError::Validation(format!(
+                "no answer is owed for an ended input under corr_id {corr_id}"
+            )));
+        };
+        // A request's reply is handled as the request asked: the machine
+        // keeps the request's lane until the claim. A plain message has no
+        // lane on record and its answer waits in the queue lane.
+        let handling_mode = peer_handle
+            .inbound_handling_mode(corr_id)
+            .unwrap_or(meerkat_core::types::HandlingMode::Queue);
+        peer_handle
+            .end_answer_claimed(corr_id, owed.addressee)
+            .map_err(|err| {
+                SendError::Validation(format!(
+                    "DSL rejected PeerEndAnswerClaimed for corr_id {corr_id}: {err}"
+                ))
+            })?;
+        let send_outcome = self
+            .send_peer_command(
+                &PeerRoute::new(owed.addressee),
+                crate::types::MessageKind::Response {
+                    in_reply_to: in_reply_to.0,
+                    status: crate::Status::Failed,
+                    result: owed.outcome.answer_result(),
+                    blocks: None,
+                    content_taint: None,
+                    handling_mode: Some(handling_mode),
+                    objective_id: None,
+                },
+                None,
+                None,
+            )
+            .await?;
+        Ok(SendReceipt::PeerResponseSent {
+            envelope_id: send_outcome.envelope_id,
+            in_reply_to,
+            // As for every response: the transport write does not prove
+            // receiver admission.
+            delivery: meerkat_core::comms::PeerDeliveryOutcome::Queued,
+        })
+    }
+
     /// An in-process delivery `cmd` makes carries `governed_origin` to its
     /// receiver's queue unchanged; a delivery over a socket carries none.
     async fn send_with_governed_origin(
@@ -1176,7 +1293,42 @@ impl CoreCommsRuntime for CommsRuntime {
         cmd: CommsCommand,
         governed_origin: Option<meerkat_core::GovernedSendOrigin>,
     ) -> Result<SendReceipt, SendError> {
-        match cmd {
+        self.send_marked(
+            cmd,
+            meerkat_core::comms::PeerMessageMarks::default(),
+            governed_origin,
+        )
+        .await
+        .map(|marked| marked.receipt)
+    }
+
+    /// The one send path of this runtime. `marks` ride a peer message, plain
+    /// or fenced, to its receiver: as signed entries of the envelope's kind
+    /// over a socket, beside the envelope in process. A command of another
+    /// kind given marks is refused; it is never sent without them. The
+    /// receipt's marks delivery holds the marks the receiver named as taken.
+    async fn send_marked(
+        &self,
+        cmd: CommsCommand,
+        marks: meerkat_core::comms::PeerMessageMarks,
+        governed_origin: Option<meerkat_core::GovernedSendOrigin>,
+    ) -> Result<meerkat_core::comms::MarkedSendReceipt, SendError> {
+        if !marks.is_empty()
+            && !matches!(
+                cmd,
+                CommsCommand::PeerMessage { .. }
+                    | CommsCommand::IncarnationFencedPeerMessage { .. }
+            )
+        {
+            return Err(SendError::Validation(
+                "delivery marks are carried by a peer message only".into(),
+            ));
+        }
+        // What the receiver of a peer message named as taken of its marks,
+        // and the marks it was sent: the receipt holds only marks sent.
+        let sent_marks = marks.clone();
+        let mut taken = None;
+        let receipt: Result<SendReceipt, SendError> = match cmd {
             CommsCommand::Input {
                 body,
                 source,
@@ -1244,25 +1396,35 @@ impl CoreCommsRuntime for CommsRuntime {
                 handling_mode,
                 objective_id,
                 in_reply_to,
-            } => self
-                .send_peer_command(
-                    &to,
-                    crate::types::MessageKind::Message {
-                        body,
-                        blocks,
-                        content_taint: None,
-                        handling_mode: Some(handling_mode),
-                        objective_id,
-                        in_reply_to: in_reply_to.map(|delivery| delivery.0),
-                    },
-                    content_taint,
-                    governed_origin,
-                )
-                .await
-                .map(|outcome| SendReceipt::PeerMessageSent {
-                    envelope_id: outcome.envelope_id,
-                    delivery: outcome.delivery,
-                }),
+            } => {
+                let envelope_id = Uuid::new_v4();
+                self.record_peer_message_sent(envelope_id, &to);
+                let sent = self
+                    .send_peer_command_with_extras(
+                        &to,
+                        envelope_id,
+                        crate::types::MessageKind::Message {
+                            body,
+                            blocks,
+                            content_taint: None,
+                            handling_mode: Some(handling_mode),
+                            objective_id,
+                            in_reply_to: in_reply_to.map(|delivery| delivery.0),
+                        },
+                        content_taint,
+                        governed_origin,
+                        crate::signed_extras::SignedKindExtras::marks(marks),
+                    )
+                    .await;
+                self.record_peer_send_if_it_may_have_left(to.peer_id, envelope_id, &sent);
+                sent.map(|(outcome, took)| {
+                    taken = took;
+                    SendReceipt::PeerMessageSent {
+                        envelope_id: outcome.envelope_id,
+                        delivery: outcome.delivery,
+                    }
+                })
+            }
             CommsCommand::IncarnationFencedPeerMessage {
                 to,
                 body,
@@ -1271,25 +1433,35 @@ impl CoreCommsRuntime for CommsRuntime {
                 handling_mode,
                 objective_id,
                 expected_recipient,
-            } => self
-                .send_peer_command(
-                    &to,
-                    crate::types::MessageKind::IncarnationFencedMessage {
-                        body,
-                        blocks,
-                        content_taint: None,
-                        handling_mode: Some(handling_mode),
-                        objective_id,
-                        expected_recipient,
-                    },
-                    content_taint,
-                    governed_origin,
-                )
-                .await
-                .map(|outcome| SendReceipt::PeerMessageSent {
-                    envelope_id: outcome.envelope_id,
-                    delivery: outcome.delivery,
-                }),
+            } => {
+                let envelope_id = Uuid::new_v4();
+                self.record_peer_message_sent(envelope_id, &to);
+                let sent = self
+                    .send_peer_command_with_extras(
+                        &to,
+                        envelope_id,
+                        crate::types::MessageKind::IncarnationFencedMessage {
+                            body,
+                            blocks,
+                            content_taint: None,
+                            handling_mode: Some(handling_mode),
+                            objective_id,
+                            expected_recipient,
+                        },
+                        content_taint,
+                        governed_origin,
+                        crate::signed_extras::SignedKindExtras::marks(marks),
+                    )
+                    .await;
+                self.record_peer_send_if_it_may_have_left(to.peer_id, envelope_id, &sent);
+                sent.map(|(outcome, took)| {
+                    taken = took;
+                    SendReceipt::PeerMessageSent {
+                        envelope_id: outcome.envelope_id,
+                        delivery: outcome.delivery,
+                    }
+                })
+            }
             CommsCommand::PeerLifecycle { to, kind, params } => self
                 .send_peer_command(
                     &to,
@@ -1312,21 +1484,26 @@ impl CoreCommsRuntime for CommsRuntime {
                 stream,
                 objective_id,
             } => {
-                self.send_peer_request_with_id_lifecycle(
-                    Uuid::new_v4(),
-                    &to,
-                    intent,
-                    params,
-                    blocks,
-                    content_taint,
-                    handling_mode,
-                    stream == InputStreamMode::ReserveInteraction,
-                    objective_id,
-                    None,
-                    None,
-                    governed_origin,
-                )
-                .await
+                let interaction_id = Uuid::new_v4();
+                let sent = self
+                    .send_peer_request_with_id_lifecycle(
+                        interaction_id,
+                        &to,
+                        intent,
+                        params,
+                        blocks,
+                        content_taint,
+                        handling_mode,
+                        stream == InputStreamMode::ReserveInteraction,
+                        objective_id,
+                        None,
+                        None,
+                        governed_origin,
+                        NotSentReading::Ambiguous,
+                    )
+                    .await;
+                self.record_peer_send_if_it_may_have_left(to.peer_id, interaction_id, &sent);
+                sent
             }
             CommsCommand::PeerResponse {
                 to,
@@ -1465,7 +1642,13 @@ impl CoreCommsRuntime for CommsRuntime {
                     delivery: meerkat_core::comms::PeerDeliveryOutcome::Queued,
                 })
             }
-        }
+        };
+        receipt.map(|receipt| {
+            meerkat_core::comms::MarkedSendReceipt::new(
+                receipt,
+                meerkat_core::comms::PeerMessageMarksDelivery::of_sent(&sent_marks, taken),
+            )
+        })
     }
 
     async fn send_and_stream(
@@ -1521,7 +1704,7 @@ impl CoreCommsRuntime for CommsRuntime {
                 objective_id,
             } => {
                 let interaction_id = Uuid::new_v4();
-                let receipt = self
+                let sent = self
                     .send_peer_request_with_id_lifecycle(
                         interaction_id,
                         &to,
@@ -1535,8 +1718,11 @@ impl CoreCommsRuntime for CommsRuntime {
                         None,
                         None,
                         None,
+                        NotSentReading::Ambiguous,
                     )
-                    .await?;
+                    .await;
+                self.record_peer_send_if_it_may_have_left(to.peer_id, interaction_id, &sent);
+                let receipt = sent?;
                 let event_stream = self
                     .stream(StreamScope::Interaction(meerkat_core::InteractionId(
                         interaction_id,
@@ -1573,6 +1759,41 @@ impl CoreCommsRuntime for CommsRuntime {
         // arriving before the caller attaches does not prove TTL expiry and
         // must leave the independent stream reservation claimable.
         self.subscriber_registry.lock().remove(&id.0)
+    }
+
+    fn return_interaction_subscriber(
+        &self,
+        id: &meerkat_core::InteractionId,
+        subscriber: tokio::sync::mpsc::Sender<meerkat_core::AgentEvent>,
+    ) {
+        // A reserved stream's sender goes back only while its stream still
+        // stands: a stream whose registry entry is gone gets nothing back,
+        // and the sender is dropped here. The stream registry's lock is held
+        // across the insert, so an end that removes the entry and then the
+        // sender removes this sender too.
+        let streams = self.interaction_stream_registry.lock();
+        if streams.contains_key(&id.0) {
+            self.subscriber_registry.lock().insert(id.0, subscriber);
+            return;
+        }
+        // No stream entry. That is the standing state of a subscription this
+        // runtime's own event injector made, which reserves no stream, and
+        // also the state of a reserved stream that has ended. Only the
+        // former goes back, and it is told by its recorded id, never by the
+        // missing entry: a reserved stream's id is not among the injector's,
+        // so a stream that ended, however it ended, gets nothing back.
+        if subscriber.is_closed() {
+            // The subscription's receiver is gone: nobody reads it.
+            return;
+        }
+        if !self.injected_subscription_ids.lock().contains(&id.0) {
+            return;
+        }
+        // Never over a sender that is registered under the id.
+        self.subscriber_registry
+            .lock()
+            .entry(id.0)
+            .or_insert(subscriber);
     }
 
     fn mark_interaction_complete(&self, id: &meerkat_core::InteractionId) {
@@ -1612,24 +1833,7 @@ impl CoreCommsRuntime for CommsRuntime {
         let Some(claim) = inbox.try_claim_one_classified() else {
             return Ok(None);
         };
-        let class = claim.entry.class;
-        let delivery_contract = claim.entry.delivery_contract;
-        let raw_item_id = claim.entry.raw_item_id;
-        let sender_authentication = claim.entry.sender_authentication;
-        let governed_send_origin = claim.entry.governed_send_origin.clone();
-        let candidate = classified_entry_to_interaction(claim.entry);
-        Ok(Some(
-            meerkat_core::PeerIngressQueueClaim::from_comms_queue(
-                claim.claim_id,
-                raw_item_id,
-                class,
-                delivery_contract,
-                candidate,
-                claim.lease,
-            )
-            .with_sender_authentication(sender_authentication)
-            .with_governed_send_origin(governed_send_origin),
-        ))
+        Ok(Some(peer_ingress_queue_claim(claim)))
     }
 
     async fn peer_ingress_queue_snapshot(
@@ -1641,6 +1845,33 @@ impl CoreCommsRuntime for CommsRuntime {
                 "peer_ingress_queue_snapshot: classified inbox not initialized".to_string(),
             )
         })
+    }
+
+    async fn peer_ingress_inbox_snapshot(
+        &self,
+    ) -> Result<meerkat_core::PeerIngressInboxSnapshot, meerkat_core::CommsCapabilityError> {
+        let inbox = self.inbox.lock().await;
+        inbox.classified_inbox_snapshot().ok_or_else(|| {
+            meerkat_core::CommsCapabilityError::Unsupported(
+                "peer_ingress_inbox_snapshot: classified inbox not initialized".to_string(),
+            )
+        })
+    }
+
+    async fn peer_send_read(
+        &self,
+        envelope_id: Uuid,
+    ) -> Result<meerkat_core::PeerSendRead, meerkat_core::CommsCapabilityError> {
+        Ok(self.read_peer_send(envelope_id).await)
+    }
+
+    fn install_received_peer_input_status_source(
+        &self,
+        source: Arc<dyn meerkat_core::ReceivedPeerInputStatusSource>,
+    ) {
+        self.router
+            .inbox_sender()
+            .install_send_status_source(source);
     }
 
     async fn peer_ingress_runtime_snapshot(
@@ -1850,12 +2081,24 @@ pub struct CommsRuntime {
     listener_handles: Mutex<Vec<ListenerHandle>>,
     #[cfg(not(target_arch = "wasm32"))]
     listeners_started: bool,
+    /// Whether this runtime's listeners may accept. `true` from creation; a
+    /// host that restores the runtime's trust rows after it is built sets it
+    /// `false` before the listeners start
+    /// ([`Self::hold_listener_accept_for_unstarted_runtime`]) and `true` again
+    /// once the rows are in ([`Self::release_held_listeners`]). Every accept
+    /// loop waits for `true` before its first accept.
+    #[cfg(not(target_arch = "wasm32"))]
+    listener_accept_released: tokio::sync::watch::Sender<bool>,
     #[cfg(not(target_arch = "wasm32"))]
     _session_identity_claim: Option<SessionClaim>,
     keypair: Arc<Keypair>,
     bridge_bootstrap_token: String,
     require_peer_auth: bool,
     subscriber_registry: crate::event_injector::SubscriberRegistry,
+    /// The ids of the subscriptions this runtime's own event injector made
+    /// without a stream reservation (bounded, oldest out). Read only by the
+    /// give-back of a subscription's sender that has no stream entry.
+    injected_subscription_ids: crate::event_injector::SharedInjectedSubscriptionIds,
     interaction_stream_registry: InteractionStreamRegistry,
     /// Bounded, short-lived projection of machine-owned abandoned terminals.
     /// It lets a two-step caller observe a typed reason when abandonment wins
@@ -2094,11 +2337,13 @@ impl CommsRuntime {
             config: config.clone(),
             listener_handles: Mutex::new(Vec::new()),
             listeners_started: false,
+            listener_accept_released: tokio::sync::watch::Sender::new(true),
             _session_identity_claim: None,
             bridge_bootstrap_token: Self::derive_bridge_bootstrap_token(&keypair),
             keypair: Arc::new(keypair),
             require_peer_auth: config.require_peer_auth,
             subscriber_registry: crate::event_injector::new_subscriber_registry(),
+            injected_subscription_ids: crate::event_injector::new_injected_subscription_ids(),
             interaction_stream_registry: Arc::new(Mutex::new(HashMap::new())),
             interaction_stream_abandonments: Arc::new(Mutex::new(HashMap::new())),
             peer_comms_handle,
@@ -2278,11 +2523,14 @@ impl CommsRuntime {
             #[cfg(not(target_arch = "wasm32"))]
             listeners_started: false,
             #[cfg(not(target_arch = "wasm32"))]
+            listener_accept_released: tokio::sync::watch::Sender::new(true),
+            #[cfg(not(target_arch = "wasm32"))]
             _session_identity_claim: None,
             bridge_bootstrap_token: Self::derive_bridge_bootstrap_token(&keypair),
             keypair: Arc::new(keypair),
             require_peer_auth: true,
             subscriber_registry: crate::event_injector::new_subscriber_registry(),
+            injected_subscription_ids: crate::event_injector::new_injected_subscription_ids(),
             interaction_stream_registry: Arc::new(Mutex::new(HashMap::new())),
             interaction_stream_abandonments: Arc::new(Mutex::new(HashMap::new())),
             peer_comms_handle,
@@ -2318,6 +2566,28 @@ impl CommsRuntime {
             return Err(CommsRuntimeError::AlreadyStarted);
         }
         self.config.advertise_address = Some(advertise_address);
+        Ok(())
+    }
+
+    /// Bind this runtime's listeners without accepting: `start_listeners`
+    /// binds every configured listener as usual (the address is the
+    /// runtime's, and a bind failure is still a start failure), and each
+    /// accept loop waits for
+    /// [`release_held_listeners`](meerkat_core::agent::CommsRuntime::release_held_listeners)
+    /// before its first accept. A connection made meanwhile waits in the
+    /// listener's queue and is served after the release.
+    ///
+    /// For a host that restores the runtime's trust rows after it is built:
+    /// an envelope served before the rows are in would be judged against an
+    /// empty trust store and dropped. Held listeners end with the runtime: a
+    /// runtime dropped before the release closes them, and nothing was
+    /// accepted.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn hold_listener_accept_for_unstarted_runtime(&mut self) -> Result<(), CommsRuntimeError> {
+        if self.listeners_started {
+            return Err(CommsRuntimeError::AlreadyStarted);
+        }
+        self.listener_accept_released.send_replace(false);
         Ok(())
     }
 
@@ -2391,11 +2661,13 @@ impl CommsRuntime {
             config,
             listener_handles: Mutex::new(Vec::new()),
             listeners_started: false,
+            listener_accept_released: tokio::sync::watch::Sender::new(true),
             _session_identity_claim: Some(claim),
             bridge_bootstrap_token: Self::derive_bridge_bootstrap_token(&keypair),
             keypair: Arc::new(keypair),
             require_peer_auth: true,
             subscriber_registry: crate::event_injector::new_subscriber_registry(),
+            injected_subscription_ids: crate::event_injector::new_injected_subscription_ids(),
             interaction_stream_registry: Arc::new(Mutex::new(HashMap::new())),
             interaction_stream_abandonments: Arc::new(Mutex::new(HashMap::new())),
             peer_comms_handle,
@@ -2426,7 +2698,13 @@ impl CommsRuntime {
     /// Set the blob store used to resolve blob-backed image blocks before
     /// transport send. Comms stays byte-oriented; refs never cross the peer
     /// boundary.
+    ///
+    /// It is also the store the agent's send tools read what a message
+    /// attaches from: the media type and the size of an attachment are this
+    /// store's, never the call's.
     pub fn set_blob_store(&mut self, blob_store: Arc<dyn BlobStore>) {
+        self.router
+            .set_attachment_blob_store(Arc::clone(&blob_store));
         self.blob_store = Some(blob_store);
     }
 
@@ -2525,6 +2803,26 @@ impl CommsRuntime {
         &self,
     ) -> Option<Arc<dyn meerkat_core::handles::InteractionStreamHandle>> {
         self.interaction_stream_handle.read().clone()
+    }
+
+    /// Record with the session's machine the peer a plain message is sent
+    /// to, before its frame can leave: the record admits that peer's answer
+    /// if the message ends there before a run finished with it. A runtime without machine
+    /// authority, and a machine that does not take the record (an
+    /// unregistered session), send the message as before: the send never
+    /// waits on the record and is never refused for it.
+    fn record_peer_message_sent(&self, envelope_id: Uuid, to: &PeerRoute) {
+        let Some(peer_handle) = self.peer_interaction_handle() else {
+            return;
+        };
+        let corr_id = meerkat_core::PeerCorrelationId::from_uuid(envelope_id);
+        if let Err(err) = peer_handle.message_sent(corr_id, to.peer_id) {
+            tracing::debug!(
+                error = %err,
+                corr_id = %corr_id,
+                "PeerInteractionHandle::message_sent not recorded; an answer for this send will be refused"
+            );
+        }
     }
 
     fn require_peer_interaction_authority(
@@ -2815,6 +3113,7 @@ impl CommsRuntime {
         let inbox_sender = self.router.inbox_sender().clone();
         let router = self.router.clone();
         let max_line_length = self.config.comms_config.max_message_bytes as usize;
+        let accept_released = self.listener_accept_released.subscribe();
         let mut staged = StagedListenerHandles::new();
         let mut resolved_listen_tcp = self.config.listen_tcp;
 
@@ -2826,6 +3125,7 @@ impl CommsRuntime {
                 self.keypair.clone(),
                 self.require_peer_auth,
                 inbox_sender.clone(),
+                &accept_released,
             )
             .await
             {
@@ -2851,6 +3151,7 @@ impl CommsRuntime {
                 trusted_peers_path: self.config.trusted_peers_path.clone(),
                 participant_name: self.config.name.clone(),
                 bridge_bootstrap_token: self.bridge_bootstrap_token.clone(),
+                accept_released: accept_released.clone(),
             })
             .await
             {
@@ -2888,6 +3189,7 @@ impl CommsRuntime {
                     &addr.to_string(),
                     inbox_sender.clone(),
                     max_line_length,
+                    &accept_released,
                 )
                 .await
                 {
@@ -2902,16 +3204,20 @@ impl CommsRuntime {
 
             #[cfg(unix)]
             if let Some(ref path) = self.config.event_listen_uds {
-                let handle =
-                    match spawn_plain_uds_listener(path, inbox_sender.clone(), max_line_length)
-                        .await
-                    {
-                        Ok(handle) => handle,
-                        Err(error) => {
-                            staged.abort_and_wait().await;
-                            return Err(error.into());
-                        }
-                    };
+                let handle = match spawn_plain_uds_listener(
+                    path,
+                    inbox_sender.clone(),
+                    max_line_length,
+                    &accept_released,
+                )
+                .await
+                {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        staged.abort_and_wait().await;
+                        return Err(error.into());
+                    }
+                };
                 staged.push(handle);
             }
         }
@@ -3157,6 +3463,102 @@ impl CommsRuntime {
         emitted
     }
 
+    /// Record a peer message or request of this session in its machine when
+    /// its envelope is, or may be, at the addressee, for a later read by the
+    /// id the send returned: a send that returned its receipt, and a send
+    /// whose delivery was ambiguous (no acknowledgement was observed, or the
+    /// peer could not be reached: the envelope may or may not have left),
+    /// which is the send its session most needs to read. A send that failed
+    /// with any other error is not recorded.
+    fn record_peer_send_if_it_may_have_left<T>(
+        &self,
+        addressee: PeerId,
+        envelope_id: Uuid,
+        sent: &Result<T, SendError>,
+    ) {
+        if matches!(sent, Ok(_) | Err(SendError::AmbiguousDelivery { .. })) {
+            self.record_peer_send(addressee, envelope_id);
+        }
+    }
+
+    /// Record a peer message or request of this session in its machine,
+    /// with the sending host's clock: whom it went to and when, for a later
+    /// read by the id the send returned ([`Self::read_peer_send`]).
+    ///
+    /// A runtime without machine authority keeps no record, and a refused
+    /// record never fails the send: the later read then answers "not
+    /// recorded".
+    fn record_peer_send(&self, addressee: PeerId, envelope_id: Uuid) {
+        let Some(handle) = self.peer_interaction_handle() else {
+            return;
+        };
+        let sent_at_ms = meerkat_core::time_compat::SystemTime::now()
+            .duration_since(meerkat_core::time_compat::UNIX_EPOCH)
+            .map(|since_epoch| u64::try_from(since_epoch.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or_default();
+        if let Err(error) = handle.record_peer_send(
+            meerkat_core::PeerCorrelationId::from_uuid(envelope_id),
+            addressee,
+            sent_at_ms,
+        ) {
+            tracing::debug!(
+                %envelope_id,
+                error = %error,
+                "the session's machine kept no record of a peer send that returned"
+            );
+        }
+    }
+
+    /// Read what became of the send `envelope_id` of this session: see
+    /// [`meerkat_core::agent::CommsRuntime::peer_send_read`].
+    ///
+    /// The machine's record says whether this session made the send, to
+    /// whom and when. Only then is the addressee asked, over the route a
+    /// send to it takes. An answer that names a state is kept as the send's
+    /// last known state; when the addressee does not answer, that last
+    /// state is what the read carries.
+    async fn read_peer_send(&self, envelope_id: Uuid) -> meerkat_core::PeerSendRead {
+        use meerkat_core::{PeerSendAnswer, PeerSendRead, PeerSendReading};
+
+        let corr_id = meerkat_core::PeerCorrelationId::from_uuid(envelope_id);
+        let Some(handle) = self.peer_interaction_handle() else {
+            return PeerSendRead::NotRecorded;
+        };
+        let Some(record) = handle.peer_send_record(corr_id) else {
+            return PeerSendRead::NotRecorded;
+        };
+        let answer = match self
+            .router
+            .ask_send_status(record.addressee, envelope_id)
+            .await
+        {
+            Ok(status) => {
+                if let Some(status) = status
+                    && let Err(error) =
+                        handle.observe_peer_send_state(corr_id, record.addressee, status.state)
+                {
+                    tracing::debug!(
+                        %envelope_id,
+                        error = %error,
+                        "the session's machine did not keep a reported send state"
+                    );
+                }
+                PeerSendAnswer::Peer(status)
+            }
+            Err(unanswered) => PeerSendAnswer::LastRecorded {
+                state: record.last_state,
+                unanswered,
+            },
+        };
+        PeerSendRead::Recorded(PeerSendReading::new(
+            envelope_id,
+            record.addressee,
+            record.sent_at_ms,
+            record.last_state,
+            answer,
+        ))
+    }
+
     /// Canonical send path: destination is a typed [`PeerRoute`] whose
     /// [`PeerId`] is already resolved at the surface boundary.
     async fn send_peer_command(
@@ -3190,21 +3592,100 @@ impl CommsRuntime {
         content_taint: Option<meerkat_core::comms::SendTaintOverride>,
         governed_origin: Option<meerkat_core::GovernedSendOrigin>,
     ) -> Result<crate::router::SendOutcome, SendError> {
+        self.send_peer_command_with_extras(
+            route,
+            envelope_id,
+            kind,
+            content_taint,
+            governed_origin,
+            crate::signed_extras::SignedKindExtras::default(),
+        )
+        .await
+        .map(|(outcome, _took)| outcome)
+    }
+
+    /// [`Self::send_peer_command_with_id`] with the signed entries the
+    /// envelope's kind carries beside its typed members: the delivery marks
+    /// of a peer message. Beside the outcome it returns the marks the
+    /// receiver named as taken, when it named any.
+    async fn send_peer_command_with_extras(
+        &self,
+        route: &PeerRoute,
+        envelope_id: Uuid,
+        kind: crate::types::MessageKind,
+        content_taint: Option<meerkat_core::comms::SendTaintOverride>,
+        governed_origin: Option<meerkat_core::GovernedSendOrigin>,
+        extras: crate::signed_extras::SignedKindExtras,
+    ) -> Result<
+        (
+            crate::router::SendOutcome,
+            Option<Vec<meerkat_core::comms::PeerMessageMember>>,
+        ),
+        SendError,
+    > {
+        self.send_peer_command_reading(
+            route,
+            envelope_id,
+            kind,
+            content_taint,
+            governed_origin,
+            extras,
+            NotSentReading::Ambiguous,
+        )
+        .await
+    }
+
+    /// [`Self::send_peer_command_with_extras`], reading a send that made no
+    /// connection to the peer's address as `not_sent` says.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the send's own arguments, and how its caller reads a send that made no connection"
+    )]
+    async fn send_peer_command_reading(
+        &self,
+        route: &PeerRoute,
+        envelope_id: Uuid,
+        kind: crate::types::MessageKind,
+        content_taint: Option<meerkat_core::comms::SendTaintOverride>,
+        governed_origin: Option<meerkat_core::GovernedSendOrigin>,
+        extras: crate::signed_extras::SignedKindExtras,
+        not_sent: NotSentReading,
+    ) -> Result<
+        (
+            crate::router::SendOutcome,
+            Option<Vec<meerkat_core::comms::PeerMessageMember>>,
+        ),
+        SendError,
+    > {
         let kind = self.hydrate_message_kind_for_transport(kind).await?;
+        let connection = crate::router::ConnectionOfASend::default();
         let result = self
             .router
-            .send_with_id_and_origin(
+            .send_with_extras_observed(
                 route.peer_id,
                 envelope_id,
                 kind,
                 content_taint,
                 governed_origin,
+                extras,
+                &connection,
             )
             .await;
         match result {
             Ok(outcome) => Ok(outcome),
             Err(crate::router::SendError::PeerNotFound(peer_id)) => {
                 Err(SendError::PeerNotFound(peer_id.to_string()))
+            }
+            // The send never held a connection to the peer's address: no
+            // byte of the envelope left this process, so the peer cannot
+            // have received it. A caller that reads such a send typed is
+            // told so, and its request is closed as a failed send.
+            Err(
+                error @ (crate::router::SendError::PeerOffline
+                | crate::router::SendError::Transport(_)
+                | crate::router::SendError::Io(_)),
+            ) if not_sent == NotSentReading::Typed && !connection.was_made() => {
+                Err(SendError::Transport(no_connection_detail(&error)))
             }
             Err(crate::router::SendError::PeerOffline) => Err(SendError::AmbiguousDelivery {
                 envelope_id,
@@ -3245,6 +3726,18 @@ impl CommsRuntime {
                     "in-process receiver admitted the envelope but no drain committed it within {}s",
                     park_bound.as_secs_f64()
                 ),
+            }),
+            // Larger than one frame of the stream transport, judged before
+            // any connection: nothing was sent, so this is not an ambiguous
+            // delivery.
+            Err(crate::router::SendError::MessageTooLarge {
+                limit_bytes,
+                actual_bytes,
+                largest_attachment,
+            }) => Err(SendError::MessageTooLarge {
+                limit_bytes,
+                actual_bytes,
+                largest_attachment,
             }),
             Err(
                 error @ (crate::router::SendError::Transport(_) | crate::router::SendError::Io(_)),
@@ -3309,6 +3802,12 @@ impl CommsRuntime {
     /// before dispatch. This owner performs the machine `request_sent`
     /// transition, optional stream reservation, signed envelope construction,
     /// transport send, and failure cleanup exactly once for every peer Request.
+    ///
+    /// `not_sent` says how the caller reads a send that never held a
+    /// connection to the peer's address. Read typed, it is a failed send
+    /// like any other: [`SendError::Transport`], the reserved stream
+    /// abandoned and the machine's `request_send_failed` driven. Read
+    /// ambiguous, it keeps the sent and reserved projections, as before.
     #[allow(clippy::too_many_arguments)]
     async fn send_peer_request_with_id_lifecycle(
         &self,
@@ -3324,6 +3823,7 @@ impl CommsRuntime {
         reply_endpoint: Option<meerkat_core::comms::PeerAddress>,
         send_deadline: Option<Instant>,
         governed_origin: Option<meerkat_core::GovernedSendOrigin>,
+        not_sent: NotSentReading,
     ) -> Result<SendReceipt, SendError> {
         if reply_endpoint
             .as_ref()
@@ -3364,21 +3864,27 @@ impl CommsRuntime {
             return Err(err);
         }
 
-        let send_future = self.send_peer_command_with_id(
-            to,
-            interaction_id,
-            crate::types::MessageKind::Request {
-                intent,
-                params,
-                blocks,
-                reply_endpoint,
-                content_taint: None,
-                handling_mode: Some(handling_mode),
-                objective_id,
-            },
-            content_taint,
-            governed_origin,
-        );
+        let send_future = async {
+            self.send_peer_command_reading(
+                to,
+                interaction_id,
+                crate::types::MessageKind::Request {
+                    intent,
+                    params,
+                    blocks,
+                    reply_endpoint,
+                    content_taint: None,
+                    handling_mode: Some(handling_mode),
+                    objective_id,
+                },
+                content_taint,
+                governed_origin,
+                crate::signed_extras::SignedKindExtras::default(),
+                not_sent,
+            )
+            .await
+            .map(|(outcome, _took)| outcome)
+        };
         let send_result = if let Some(deadline) = send_deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -3439,6 +3945,9 @@ impl CommsRuntime {
     /// supplied signed socket endpoint. No session-drain waiter is registered;
     /// callers that own their own drain/wait loop use the returned correlation
     /// id from [`SendReceipt::PeerRequestSent`].
+    ///
+    /// A send that made no connection to the peer's address answers as
+    /// [`Self::send_peer_request_at_endpoint_with_id`] says.
     pub async fn send_peer_request_at_endpoint(
         &self,
         to: PeerRoute,
@@ -3459,7 +3968,8 @@ impl CommsRuntime {
     /// Send a standard peer Request with a caller-minted exact correlation id.
     ///
     /// This is the no-declared-endpoint counterpart of
-    /// [`Self::send_peer_request_at_endpoint_with_id`].
+    /// [`Self::send_peer_request_at_endpoint_with_id`], and answers a send
+    /// that made no connection to the peer's address as it does.
     pub async fn send_peer_request_with_id(
         &self,
         interaction_id: Uuid,
@@ -3480,6 +3990,7 @@ impl CommsRuntime {
             None,
             None,
             None,
+            NotSentReading::Typed,
         )
         .await
     }
@@ -3489,6 +4000,10 @@ impl CommsRuntime {
     /// transport I/O. An elapsed deadline therefore returns
     /// [`SendError::AmbiguousDelivery`] and deliberately does not drive
     /// `request_send_failed`.
+    ///
+    /// A send that ended inside the deadline without ever holding a
+    /// connection to the peer's address is a failed send, as
+    /// [`Self::send_peer_request_at_endpoint_with_id`] says.
     pub async fn send_peer_request_with_id_before(
         &self,
         interaction_id: Uuid,
@@ -3510,6 +4025,7 @@ impl CommsRuntime {
             None,
             Some(deadline),
             None,
+            NotSentReading::Typed,
         )
         .await
     }
@@ -3521,6 +4037,19 @@ impl CommsRuntime {
     /// ambiguous without losing the peer-interaction retry witness. This does
     /// not impose a transport deadline itself; the owner that minted the id
     /// applies its one absolute operation deadline around this future.
+    ///
+    /// A caller of the exact-correlation sends must know whether its request
+    /// can have reached the peer, so a send that never held a connection to
+    /// the peer's address is told apart from an ambiguous delivery: the dial
+    /// failed, the send's wait ended while the dial was still waiting, or
+    /// the address is one that is never dialled. No byte of the envelope
+    /// left this process then. Such a send answers [`SendError::Transport`]
+    /// and drives `request_send_failed`, so the request is closed in the
+    /// session's machine and can be sent again. Once a connection was made,
+    /// a send without its acknowledgement stays
+    /// [`SendError::AmbiguousDelivery`]. The same failure of a
+    /// `CommsCommand::PeerRequest` reads as an ambiguous delivery, as it
+    /// always has.
     pub async fn send_peer_request_at_endpoint_with_id(
         &self,
         interaction_id: Uuid,
@@ -3542,6 +4071,7 @@ impl CommsRuntime {
             Some(reply_endpoint),
             None,
             None,
+            NotSentReading::Typed,
         )
         .await
     }
@@ -3571,6 +4101,7 @@ impl CommsRuntime {
             Some(reply_endpoint),
             Some(deadline),
             None,
+            NotSentReading::Typed,
         )
         .await
     }
@@ -3658,6 +4189,7 @@ impl CommsRuntime {
                 reply_endpoint,
                 None,
                 None,
+                NotSentReading::Ambiguous,
             )
             .await
         {
@@ -3730,10 +4262,15 @@ impl CommsRuntime {
                 // Transport-only local stream: drop the channel and
                 // subscriber entries directly. Without a DSL twin there's no
                 // CAS, so double-completion is a benign no-op against the maps.
-                self.subscriber_registry.lock().remove(&interaction_id);
+                // The stream's entry goes before the subscriber's: a reserved
+                // stream's sender is given back only under the stream
+                // registry's lock and only while the entry stands, so one
+                // given back before this end is removed by the subscriber
+                // removal that follows.
                 self.interaction_stream_registry
                     .lock()
                     .remove(&interaction_id);
+                self.subscriber_registry.lock().remove(&interaction_id);
             }
         }
     }
@@ -3920,9 +4457,10 @@ impl CommsRuntime {
     /// inherent methods (e.g. `inject_with_interaction_id`) that are not part of
     /// the cross-crate `EventInjector` trait surface.
     fn event_injector_concrete(&self) -> crate::CommsEventInjector {
-        crate::CommsEventInjector::new(
+        crate::CommsEventInjector::for_runtime(
             self.router.inbox_sender().clone(),
             self.subscriber_registry.clone(),
+            self.injected_subscription_ids.clone(),
         )
     }
 
@@ -3930,9 +4468,10 @@ impl CommsRuntime {
     pub fn interaction_event_injector(
         &self,
     ) -> Arc<dyn meerkat_core::event_injector::SubscribableInjector> {
-        Arc::new(crate::CommsEventInjector::new(
+        Arc::new(crate::CommsEventInjector::for_runtime(
             self.router.inbox_sender().clone(),
             self.subscriber_registry.clone(),
+            self.injected_subscription_ids.clone(),
         ))
     }
 
@@ -4175,8 +4714,12 @@ impl meerkat_core::handles::InteractionStreamCleanupObserver for CommsRuntime {
         if let Some(reason) = abandon_reason {
             self.record_interaction_stream_abandonment(id, reason);
         }
-        self.subscriber_registry.lock().remove(&id);
+        // The stream's entry goes before the subscriber's: a reserved
+        // stream's sender is given back only under the stream registry's
+        // lock and only while the entry stands, so one given back before
+        // this end is removed by the subscriber removal that follows.
         self.interaction_stream_registry.lock().remove(&id);
+        self.subscriber_registry.lock().remove(&id);
     }
 }
 
@@ -4268,15 +4811,29 @@ async fn bind_socket_listener(
     crate::transport::uds::BoundSocketListener::bind(path).await
 }
 
+/// Wait until the runtime lets its listeners accept
+/// ([`CommsRuntime::hold_listener_accept_for_unstarted_runtime`]). `false`
+/// when the runtime ended while they were held: the accept loop then ends
+/// without an accept and its listener closes.
+#[cfg(not(target_arch = "wasm32"))]
+async fn listener_accept_released(mut released: tokio::sync::watch::Receiver<bool>) -> bool {
+    released.wait_for(|released| *released).await.is_ok()
+}
+
 #[cfg(unix)]
 async fn spawn_uds_listener(
     path: &Path,
     keypair: Arc<Keypair>,
     require_peer_auth: bool,
     inbox_sender: InboxSender,
+    accept_released: &tokio::sync::watch::Receiver<bool>,
 ) -> Result<ListenerHandle, std::io::Error> {
     let listener = bind_socket_listener(path).await?;
+    let accept_released = accept_released.clone();
     let handle = tokio::spawn(async move {
+        if !listener_accept_released(accept_released).await {
+            return;
+        }
         while let Ok(stream) = listener.accept().await {
             let (keypair, inbox_sender) = (keypair.clone(), inbox_sender.clone());
             tokio::spawn(async move {
@@ -4303,6 +4860,7 @@ struct TcpListenerConfig {
     trusted_peers_path: std::path::PathBuf,
     participant_name: String,
     bridge_bootstrap_token: String,
+    accept_released: tokio::sync::watch::Receiver<bool>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -4319,6 +4877,7 @@ async fn spawn_tcp_listener(config: TcpListenerConfig) -> Result<ListenerHandle,
         trusted_peers_path,
         participant_name,
         bridge_bootstrap_token,
+        accept_released,
     } = config;
     if let Some(secret) = pairing_password.as_deref() {
         validate_pairing_secret(secret)?;
@@ -4343,6 +4902,9 @@ async fn spawn_tcp_listener(config: TcpListenerConfig) -> Result<ListenerHandle,
         format!("tcp://{local_addr}")
     };
     let handle = tokio::spawn(async move {
+        if !listener_accept_released(accept_released).await {
+            return;
+        }
         while let Ok((stream, source)) = listener.accept().await {
             let (keypair, router, trusted, inbox_sender) = (
                 keypair.clone(),
@@ -4676,13 +5238,18 @@ async fn spawn_plain_tcp_listener(
     addr: &str,
     inbox_sender: InboxSender,
     max_line_length: usize,
+    accept_released: &tokio::sync::watch::Receiver<bool>,
 ) -> Result<ListenerHandle, std::io::Error> {
     let listener = TcpListener::bind(addr).await?;
     let semaphore = Arc::new(tokio::sync::Semaphore::new(PLAIN_LISTENER_MAX_CONCURRENT));
     // Shared typed ingress-fault counters across all connection tasks for this
     // listener (codec overflow / inbox-full backpressure).
     let faults = Arc::new(crate::plain_listener::PlainIngressFaults::default());
+    let accept_released = accept_released.clone();
     let handle = tokio::spawn(async move {
+        if !listener_accept_released(accept_released).await {
+            return;
+        }
         while let Ok((stream, _peer)) = listener.accept().await {
             let sender = inbox_sender.clone();
             let sem = semaphore.clone();
@@ -4714,13 +5281,18 @@ async fn spawn_plain_uds_listener(
     path: &std::path::Path,
     inbox_sender: InboxSender,
     max_line_length: usize,
+    accept_released: &tokio::sync::watch::Receiver<bool>,
 ) -> Result<ListenerHandle, std::io::Error> {
     let listener = bind_socket_listener(path).await?;
     let semaphore = Arc::new(tokio::sync::Semaphore::new(PLAIN_LISTENER_MAX_CONCURRENT));
     // Shared typed ingress-fault counters across all connection tasks for this
     // listener (codec overflow / inbox-full backpressure).
     let faults = Arc::new(crate::plain_listener::PlainIngressFaults::default());
+    let accept_released = accept_released.clone();
     let handle = tokio::spawn(async move {
+        if !listener_accept_released(accept_released).await {
+            return;
+        }
         while let Ok(stream) = listener.accept().await {
             let sender = inbox_sender.clone();
             let sem = semaphore.clone();
@@ -4752,6 +5324,34 @@ async fn spawn_plain_uds_listener(
 mod tests {
     use super::*;
     use crate::classify::test_support;
+
+    #[cfg(feature = "workspace-tests")]
+    #[path = "inbox_read_rows.rs"]
+    mod inbox_read_rows;
+    // The sender of an injected subscription, taken and given back.
+    #[cfg(feature = "workspace-tests")]
+    #[path = "injected_subscription_rows.rs"]
+    mod injected_subscription_rows;
+    // What a send answers when the message is larger than the stream
+    // transport carries.
+    #[cfg(feature = "workspace-tests")]
+    #[path = "send_size_tests.rs"]
+    mod send_size_tests;
+    mod send_status_rows;
+    // What an exact-correlation peer request answers when its send made no
+    // connection to the peer's address.
+    #[cfg(feature = "workspace-tests")]
+    #[path = "not_sent_rows.rs"]
+    mod not_sent_rows;
+
+    #[cfg(feature = "workspace-tests")]
+    #[path = "marks_receipt_rows.rs"]
+    mod marks_receipt_rows;
+
+    // What a message attaches, through the agent's own send tools.
+    #[cfg(feature = "workspace-tests")]
+    #[path = "send_attachment_tests.rs"]
+    mod send_attachment_tests;
 
     async fn snapshot_runtime_candidates(
         runtime: &CommsRuntime,
@@ -5819,6 +6419,21 @@ mod tests {
         Arc::new(finalizer)
     }
 
+    /// [`install_test_peer_ingress_runtime`] whose machine has `blob_store`
+    /// as its own blob store.
+    #[cfg(feature = "workspace-tests")]
+    fn install_test_peer_ingress_runtime_with_blob_store(
+        runtime: &CommsRuntime,
+        blob_store: Arc<dyn BlobStore>,
+    ) -> Arc<meerkat_runtime::TestPeerIngressRuntimeFinalizer> {
+        let (peer_comms_handle, finalizer) =
+            meerkat_runtime::test_peer_comms_handle_and_runtime_finalizer_with_blob_store(
+                blob_store,
+            );
+        runtime.install_peer_comms_handle(peer_comms_handle);
+        Arc::new(finalizer)
+    }
+
     #[cfg(feature = "workspace-tests")]
     fn spawn_runtime_finalization(
         runtime: Arc<CommsRuntime>,
@@ -6058,6 +6673,14 @@ mod tests {
             Mutex<HashMap<meerkat_core::PeerCorrelationId, meerkat_core::types::HandlingMode>>,
         inbound_requesters:
             Mutex<HashMap<meerkat_core::PeerCorrelationId, meerkat_core::comms::PeerId>>,
+        /// The answers owed for peer inputs that ended, and the claims made
+        /// of them, in order.
+        end_answers_owed:
+            Mutex<HashMap<meerkat_core::PeerCorrelationId, meerkat_core::OwedPeerEndAnswer>>,
+        end_answers_claimed:
+            Mutex<Vec<(meerkat_core::PeerCorrelationId, meerkat_core::comms::PeerId)>>,
+        /// The plain messages recorded as sent, in order.
+        messages_sent: Mutex<Vec<(meerkat_core::PeerCorrelationId, meerkat_core::comms::PeerId)>>,
         cleanup_observer:
             Mutex<Option<Arc<dyn meerkat_core::handles::PeerInteractionCleanupObserver>>>,
     }
@@ -6257,6 +6880,40 @@ mod tests {
             corr_id: meerkat_core::PeerCorrelationId,
         ) -> Option<meerkat_core::types::HandlingMode> {
             self.inbound_modes.lock().get(&corr_id).copied()
+        }
+
+        fn message_sent(
+            &self,
+            corr_id: meerkat_core::PeerCorrelationId,
+            addressee: meerkat_core::comms::PeerId,
+        ) -> Result<(), meerkat_core::handles::DslTransitionError> {
+            self.messages_sent.lock().push((corr_id, addressee));
+            Ok(())
+        }
+
+        fn end_answer_owed(
+            &self,
+            corr_id: meerkat_core::PeerCorrelationId,
+        ) -> Option<meerkat_core::OwedPeerEndAnswer> {
+            self.end_answers_owed.lock().get(&corr_id).copied()
+        }
+
+        fn end_answer_claimed(
+            &self,
+            corr_id: meerkat_core::PeerCorrelationId,
+            addressee: meerkat_core::comms::PeerId,
+        ) -> Result<(), meerkat_core::handles::DslTransitionError> {
+            let mut owed = self.end_answers_owed.lock();
+            if owed.get(&corr_id).map(|owed| owed.addressee) != Some(addressee) {
+                return Err(Self::guard_rejected(
+                    "PeerInteractionHandle::end_answer_claimed",
+                    corr_id,
+                ));
+            }
+            owed.remove(&corr_id);
+            self.inbound_modes.lock().remove(&corr_id);
+            self.end_answers_claimed.lock().push((corr_id, addressee));
+            Ok(())
         }
 
         fn install_cleanup_observer(
@@ -6471,6 +7128,147 @@ mod tests {
             }
             other => panic!("the listener start must be refused: {other:?}"),
         }
+    }
+
+    /// Dial `path` and write one frame that is no envelope: a listener that
+    /// serves the connection reads it, refuses it and closes.
+    #[cfg(unix)]
+    async fn dial_with_no_envelope(path: &Path) -> tokio::net::UnixStream {
+        let mut dial = tokio::net::UnixStream::connect(path)
+            .await
+            .expect("dial the socket path");
+        dial.write_all(&[0, 0, 0, 1, 0xff])
+            .await
+            .expect("write to the dialled socket");
+        dial
+    }
+
+    /// Wait until the listener closed `dial`: it served the connection.
+    #[cfg(unix)]
+    async fn closed_by_its_listener(dial: &mut tokio::net::UnixStream) {
+        use tokio::io::AsyncReadExt as _;
+
+        let mut byte = [0_u8; 1];
+        while matches!(dial.read(&mut byte).await, Ok(read) if read > 0) {}
+    }
+
+    #[cfg(unix)]
+    async fn socket_runtime(name: &str, tmp: &tempfile::TempDir, path: &Path) -> CommsRuntime {
+        let mut config = test_runtime_config(name, tmp);
+        config.listen_uds = Some(path.to_path_buf());
+        CommsRuntime::new_with_silent_intents(config, Arc::new(HashSet::new()))
+            .await
+            .unwrap()
+    }
+
+    /// A runtime nobody asked to hold serves a connection as soon as its
+    /// listeners start.
+    ///
+    /// RED: hold the accept of every runtime's listeners. Nothing releases
+    /// this one, and the connection is never closed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn listeners_nobody_held_serve_from_their_start() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("open.sock");
+        let mut runtime = socket_runtime("listener-not-held", &tmp, &path).await;
+        runtime.start_listeners().await.unwrap();
+
+        let mut dial = dial_with_no_envelope(&path).await;
+        timeout(Duration::from_secs(10), closed_by_its_listener(&mut dial))
+            .await
+            .expect("a listener nobody held serves the connection");
+        // A release of listeners that were never held changes nothing.
+        CoreCommsRuntime::release_held_listeners(&runtime);
+        let mut dial = dial_with_no_envelope(&path).await;
+        timeout(Duration::from_secs(10), closed_by_its_listener(&mut dial))
+            .await
+            .expect("the listener still serves after a release nobody owed");
+    }
+
+    /// Listeners whose accept is held are bound by the start (a connection is
+    /// made and waits) and serve nothing until the release; then they serve
+    /// the connection that waited. A second release does nothing, and the
+    /// accept cannot be held once the listeners started.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn held_listeners_serve_only_after_the_release_and_a_second_release_does_nothing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("held.sock");
+        let mut runtime = socket_runtime("listener-held", &tmp, &path).await;
+        runtime
+            .hold_listener_accept_for_unstarted_runtime()
+            .unwrap();
+        runtime.start_listeners().await.unwrap();
+
+        let mut waiting = dial_with_no_envelope(&path).await;
+        assert!(
+            timeout(
+                Duration::from_millis(200),
+                closed_by_its_listener(&mut waiting)
+            )
+            .await
+            .is_err(),
+            "a held listener served a connection before its release"
+        );
+
+        CoreCommsRuntime::release_held_listeners(&runtime);
+        timeout(
+            Duration::from_secs(10),
+            closed_by_its_listener(&mut waiting),
+        )
+        .await
+        .expect("the released listener serves the connection that waited");
+
+        CoreCommsRuntime::release_held_listeners(&runtime);
+        let mut later = dial_with_no_envelope(&path).await;
+        timeout(Duration::from_secs(10), closed_by_its_listener(&mut later))
+            .await
+            .expect("the listener serves after a second release");
+        assert!(
+            matches!(
+                runtime.hold_listener_accept_for_unstarted_runtime(),
+                Err(CommsRuntimeError::AlreadyStarted)
+            ),
+            "the accept of started listeners cannot be held"
+        );
+    }
+
+    /// Held listeners end with their runtime: dropping it before the release
+    /// closes the connection that waited, with nothing written, and nothing
+    /// is left listening on the path.
+    ///
+    /// RED: let the task that waits for the release own its listener apart
+    /// from the runtime's listener handles and outlive the runtime's release
+    /// signal. The path stays bound and the waiting connection is never
+    /// closed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn held_listeners_end_with_a_runtime_dropped_before_the_release() {
+        use tokio::io::AsyncReadExt as _;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("dropped.sock");
+        let mut runtime = socket_runtime("listener-held-dropped", &tmp, &path).await;
+        runtime
+            .hold_listener_accept_for_unstarted_runtime()
+            .unwrap();
+        runtime.start_listeners().await.unwrap();
+        let mut waiting = dial_with_no_envelope(&path).await;
+
+        drop(runtime);
+        let mut written = Vec::new();
+        let _ = timeout(Duration::from_secs(10), waiting.read_to_end(&mut written))
+            .await
+            .expect("the dropped runtime's listener closes the connection that waited");
+        assert!(written.is_empty(), "nothing was written back: {written:?}");
+        timeout(Duration::from_secs(10), async {
+            while tokio::net::UnixStream::connect(&path).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("nothing listens on the dropped runtime's path");
     }
 
     /// The signed listener does not take a socket path from a live listener:
@@ -11895,6 +12693,85 @@ mod tests {
         );
     }
 
+    /// A sender taken by the lookup and given back is found by a lookup
+    /// while its stream still stands, and it is the stream's own sender. A
+    /// stream that ended meanwhile gets nothing back: once its consumer is
+    /// dropped, or the stream is completed or abandoned, a give-back leaves
+    /// the lookup empty.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_sender_given_back_is_found_only_while_its_stream_stands() {
+        #[derive(Debug, Clone, Copy)]
+        enum End {
+            ConsumerDropped,
+            Completed,
+            Abandoned,
+        }
+
+        async fn reserved_stream(
+            runtime: &CommsRuntime,
+        ) -> (meerkat_core::InteractionId, EventStream) {
+            let (receipt, stream) = CoreCommsRuntime::send_and_stream(
+                runtime,
+                CommsCommand::Input {
+                    blocks: None,
+                    session_id: meerkat_core::SessionId::new(),
+                    body: "hello".to_string(),
+                    handling_mode: meerkat_core::types::HandlingMode::Queue,
+                    source: meerkat_core::InputSource::Rpc,
+                    stream: InputStreamMode::ReserveInteraction,
+                    allow_self_session: true,
+                },
+            )
+            .await
+            .expect("the input is queued with its stream reserved");
+            match receipt {
+                SendReceipt::InputAccepted {
+                    interaction_id,
+                    stream_reserved: true,
+                } => (interaction_id, stream),
+                other => panic!("expected InputAccepted with a reserved stream, got: {other:?}"),
+            }
+        }
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let runtime = inproc_only_with_test_peer_authority(&format!("give-back-{suffix}"));
+
+        let (standing, _consumer) = reserved_stream(&runtime).await;
+        let taken = CoreCommsRuntime::interaction_subscriber(&runtime, &standing)
+            .expect("the stream's sender is found by the lookup");
+        assert!(
+            CoreCommsRuntime::interaction_subscriber(&runtime, &standing).is_none(),
+            "the lookup removes the sender"
+        );
+        CoreCommsRuntime::return_interaction_subscriber(&runtime, &standing, taken.clone());
+        let found = CoreCommsRuntime::interaction_subscriber(&runtime, &standing)
+            .expect("a sender given back while its stream stands is found by a lookup");
+        assert!(
+            found.same_channel(&taken),
+            "the sender found is the one that was given back"
+        );
+
+        for end in [End::ConsumerDropped, End::Completed, End::Abandoned] {
+            let (ended, consumer) = reserved_stream(&runtime).await;
+            let taken = CoreCommsRuntime::interaction_subscriber(&runtime, &ended)
+                .expect("the stream's sender is found by the lookup");
+            match end {
+                End::ConsumerDropped => drop(consumer),
+                End::Completed => runtime.mark_interaction_complete(ended.0),
+                End::Abandoned => runtime.abandon_interaction_stream(
+                    ended.0,
+                    meerkat_core::InteractionStreamAbandonReason::TerminalDeliveryFailed,
+                ),
+            }
+            CoreCommsRuntime::return_interaction_subscriber(&runtime, &ended, taken);
+            assert!(
+                CoreCommsRuntime::interaction_subscriber(&runtime, &ended).is_none(),
+                "{end:?}: a stream that ended gets nothing back"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_allow_self_session_guard_rejects_default() {
         let suffix = Uuid::new_v4().simple().to_string();
@@ -13248,6 +14125,331 @@ mod tests {
                     }
                 }
                 drop(claim);
+                send.abort();
+                let _ = send.await;
+            }
+        }
+    }
+
+    /// A runtime at which an accepted peer input ended as `outcome`, wired
+    /// both ways to the peer that sent the input. The ending runtime's
+    /// machine double holds one answer as owed to that peer for
+    /// `interaction`.
+    #[cfg(feature = "workspace-tests")]
+    async fn ended_input_pair(
+        prefix: &str,
+        outcome: meerkat_core::PeerInputEndOutcome,
+    ) -> (
+        Arc<CommsRuntime>,
+        Arc<TestPeerInteractionHandle>,
+        Arc<CommsRuntime>,
+        String,
+        InteractionId,
+    ) {
+        let (ender, peer, peer_name) = trusted_inproc_pair(prefix).await;
+        let handle = Arc::new(TestPeerInteractionHandle::default());
+        ender.install_peer_request_response_authority(PeerRequestResponseAuthority::new(
+            handle.clone(),
+            Arc::new(TestInteractionStreamHandle::default()),
+        ));
+        let interaction = InteractionId(Uuid::new_v4());
+        handle.end_answers_owed.lock().insert(
+            meerkat_core::PeerCorrelationId::from_uuid(interaction.0),
+            meerkat_core::OwedPeerEndAnswer::new(peer.public_key().to_peer_id(), outcome),
+        );
+        (ender, handle, peer, peer_name, interaction)
+    }
+
+    /// The answer for an accepted peer input that ended without a run is one
+    /// terminal reply "failed" in reply to the input's interaction, sent to
+    /// the peer the machine holds it as owed to, and its result says that
+    /// nothing took the input.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn the_answer_for_an_input_that_ended_without_a_run_is_one_failed_terminal_reply() {
+        the_end_answer_is_one_failed_terminal_reply_to_the_owed_peer(
+            meerkat_core::PeerInputEndOutcome::EndedWithoutRun,
+            serde_json::json!({
+                "outcome": "ended_without_run",
+                "detail": "The receiver accepted this input and then ended it before any run took it. It was not processed.",
+            }),
+        )
+        .await;
+    }
+
+    /// The answer for an accepted peer input that was taken up and ended
+    /// unfinished is the same one reply with a result of its own: it never
+    /// says that the input was not processed.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn the_answer_for_an_input_that_ended_unfinished_is_one_failed_terminal_reply() {
+        the_end_answer_is_one_failed_terminal_reply_to_the_owed_peer(
+            meerkat_core::PeerInputEndOutcome::EndedUnfinished,
+            serde_json::json!({
+                "outcome": "ended_unfinished",
+                "detail": "The receiver accepted this input and took it up, and it ended before a run finished with it. It may have been processed in part; the receiver's runtime will not take it up again.",
+            }),
+        )
+        .await;
+    }
+
+    /// One answer, to the owed peer, with `expected_result`. The entry is
+    /// claimed before the frame leaves, and a second call finds nothing owed
+    /// and sends nothing.
+    #[cfg(feature = "workspace-tests")]
+    async fn the_end_answer_is_one_failed_terminal_reply_to_the_owed_peer(
+        outcome: meerkat_core::PeerInputEndOutcome,
+        expected_result: serde_json::Value,
+    ) {
+        let (ender, handle, peer, _peer_name, interaction) =
+            ended_input_pair("end-answer", outcome).await;
+        let corr_id = meerkat_core::PeerCorrelationId::from_uuid(interaction.0);
+
+        let sending = Arc::clone(&ender);
+        let mut send = tokio::spawn(async move {
+            CoreCommsRuntime::send_peer_input_end_answer(sending.as_ref(), interaction).await
+        });
+        let claim = timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(claim) = try_claim_queued(peer.as_ref()).await {
+                    break claim;
+                }
+                if send.is_finished() {
+                    if let Some(claim) = try_claim_queued(peer.as_ref()).await {
+                        break claim;
+                    }
+                    let result = (&mut send).await;
+                    panic!("the send ended before the peer held a claim: {result:?}");
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the peer holds the answer's claim");
+        let candidate = claim
+            .candidate()
+            .cloned()
+            .expect("the answer is a classified candidate");
+        assert_eq!(
+            (
+                candidate.class(),
+                candidate.from_peer_id(),
+                candidate.response_terminality,
+            ),
+            (
+                meerkat_core::PeerInputClass::ResponseTerminal,
+                Some(ender.public_key().to_peer_id()),
+                Some(meerkat_core::TerminalityClass::Terminal {
+                    disposition: meerkat_core::interaction::TerminalDisposition::Failed,
+                }),
+            ),
+            "(the answer's class, its verified signer, its terminality)"
+        );
+        match &candidate.interaction.content {
+            meerkat_core::interaction::InteractionContent::Response {
+                in_reply_to,
+                status,
+                result,
+                blocks,
+            } => assert_eq!(
+                (*in_reply_to, *status, result.clone(), blocks.is_none()),
+                (
+                    interaction,
+                    meerkat_core::ResponseStatus::Failed,
+                    expected_result,
+                    true,
+                ),
+                "(in reply to, status, result, no blocks)"
+            ),
+            other => panic!("the answer is a response, not {other:?}"),
+        }
+        drop(claim);
+        send.abort();
+        let _ = send.await;
+
+        assert_eq!(
+            (
+                handle.end_answers_claimed.lock().clone(),
+                meerkat_core::handles::PeerInteractionHandle::end_answer_owed(
+                    handle.as_ref(),
+                    corr_id
+                ),
+            ),
+            (vec![(corr_id, peer.public_key().to_peer_id())], None),
+            "(the claims made, what is still owed)"
+        );
+        let again = CoreCommsRuntime::send_peer_input_end_answer(ender.as_ref(), interaction).await;
+        assert!(
+            matches!(again, Err(SendError::Validation(ref message)) if message.contains("no answer is owed")),
+            "a second call sends nothing: {again:?}"
+        );
+        assert_eq!(
+            CoreCommsRuntime::peer_ingress_queue_snapshot(peer.as_ref())
+                .await
+                .expect("classified queue snapshot")
+                .total_count,
+            1,
+            "the peer received one frame (the claim above was released, not committed)"
+        );
+    }
+
+    /// Nothing is sent after the wire is gone: once the ending runtime no
+    /// longer trusts the peer, the answer is refused by the transport's own
+    /// routing, the peer receives nothing, and the owed entry, claimed before
+    /// the send, is not kept for a later attempt.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn no_end_answer_is_sent_once_the_wire_to_the_peer_is_gone() {
+        let suffix = Uuid::new_v4().simple().to_string();
+        let ender_name = format!("unrun-unwired-ender-{suffix}");
+        let peer_name = format!("unrun-unwired-peer-{suffix}");
+        let ender = Arc::new(CommsRuntime::inproc_only(&ender_name).expect("ender runtime"));
+        let peer = Arc::new(CommsRuntime::inproc_only(&peer_name).expect("peer runtime"));
+        let _finalizer = install_test_peer_ingress_runtime(peer.as_ref());
+        let peer_descriptor = trusted_descriptor(
+            &peer_name,
+            peer.public_key(),
+            &format!("inproc://{peer_name}"),
+        );
+        let ender_trust =
+            add_trusted_peer_with_generated_authority(ender.as_ref(), peer_descriptor.clone())
+                .await;
+        add_trusted_peer_with_generated_authority(
+            peer.as_ref(),
+            trusted_descriptor(
+                &ender_name,
+                ender.public_key(),
+                &format!("inproc://{ender_name}"),
+            ),
+        )
+        .await;
+        let handle = Arc::new(TestPeerInteractionHandle::default());
+        ender.install_peer_request_response_authority(PeerRequestResponseAuthority::new(
+            handle.clone(),
+            Arc::new(TestInteractionStreamHandle::default()),
+        ));
+        let interaction = InteractionId(Uuid::new_v4());
+        let corr_id = meerkat_core::PeerCorrelationId::from_uuid(interaction.0);
+        handle.end_answers_owed.lock().insert(
+            corr_id,
+            meerkat_core::OwedPeerEndAnswer::new(
+                peer.public_key().to_peer_id(),
+                meerkat_core::PeerInputEndOutcome::EndedWithoutRun,
+            ),
+        );
+
+        // The unwire: the ending runtime's trust of the peer is removed by
+        // the authority that added it.
+        let unwire = test_projection_remove_authority_with_dsl(ender_trust, &peer_descriptor);
+        let removed = CoreCommsRuntime::apply_trust_mutation(
+            ender.as_ref(),
+            CommsTrustMutation::RemoveTrustedPeer {
+                authority: unwire.authority,
+                peer_id: peer_descriptor.peer_id.to_string(),
+            },
+        )
+        .await
+        .expect("the trust is removed");
+        assert!(
+            matches!(removed, CommsTrustMutationResult::Removed { removed: true }),
+            "the peer was trusted before the unwire: {removed:?}"
+        );
+
+        let refused =
+            CoreCommsRuntime::send_peer_input_end_answer(ender.as_ref(), interaction).await;
+        assert!(
+            matches!(refused, Err(SendError::PeerNotFound(_))),
+            "the transport refuses a peer that is no longer trusted: {refused:?}"
+        );
+        assert!(
+            try_claim_queued(peer.as_ref()).await.is_none(),
+            "the peer received nothing"
+        );
+        assert_eq!(
+            (
+                handle.end_answers_claimed.lock().len(),
+                meerkat_core::handles::PeerInteractionHandle::end_answer_owed(
+                    handle.as_ref(),
+                    corr_id
+                ),
+            ),
+            (1, None),
+            "(claims made, what is still owed): the entry was claimed and is not owed again"
+        );
+        let again = CoreCommsRuntime::send_peer_input_end_answer(ender.as_ref(), interaction).await;
+        assert!(
+            matches!(again, Err(SendError::Validation(ref message)) if message.contains("no answer is owed")),
+            "nothing is sent later: {again:?}"
+        );
+    }
+
+    /// A plain message's addressee is recorded with the machine under the
+    /// envelope id the send's receipt carries, before the frame leaves; a
+    /// fenced message likewise. A runtime with no machine authority sends as
+    /// before.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_plain_message_send_records_its_addressee_under_its_envelope_id() {
+        for with_authority in [true, false] {
+            let (sender, receiver, receiver_name) = trusted_inproc_pair("message-record").await;
+            let handle = Arc::new(TestPeerInteractionHandle::default());
+            if with_authority {
+                sender.install_peer_request_response_authority(PeerRequestResponseAuthority::new(
+                    handle.clone(),
+                    Arc::new(TestInteractionStreamHandle::default()),
+                ));
+            }
+            let sends = enqueue_fenced_then_plain(
+                Arc::clone(&sender),
+                Arc::clone(&receiver),
+                &receiver_name,
+            )
+            .await;
+            // Both frames are queued at the receiver; the record was made
+            // before either left.
+            timeout(Duration::from_secs(30), async {
+                loop {
+                    let snapshot = CoreCommsRuntime::peer_ingress_queue_snapshot(receiver.as_ref())
+                        .await
+                        .expect("classified queue snapshot");
+                    if snapshot.total_count == 2 {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("both messages are queued at the receiver");
+            let recorded = handle.messages_sent.lock().clone();
+            let addressee = receiver.public_key().to_peer_id();
+            if with_authority {
+                assert_eq!(
+                    recorded.iter().map(|(_, peer)| *peer).collect::<Vec<_>>(),
+                    vec![addressee, addressee],
+                    "each of the two sends recorded its addressee"
+                );
+                // The fenced message was queued first, so it is the
+                // receiver's FIFO head and the first record.
+                let head = try_claim_queued(receiver.as_ref())
+                    .await
+                    .expect("the receiver's FIFO head");
+                let head_id = head
+                    .candidate()
+                    .map(|candidate| candidate.interaction.id.0)
+                    .expect("a classified message");
+                drop(head);
+                assert_eq!(
+                    recorded.first().map(|(corr_id, _)| *corr_id),
+                    Some(meerkat_core::PeerCorrelationId::from_uuid(head_id)),
+                    "the record is under the id the receiver's envelope carries"
+                );
+            } else {
+                assert!(
+                    recorded.is_empty(),
+                    "a runtime without authority records nothing"
+                );
+            }
+            for send in sends {
                 send.abort();
                 let _ = send.await;
             }

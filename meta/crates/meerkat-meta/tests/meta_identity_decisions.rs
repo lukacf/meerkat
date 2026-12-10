@@ -2062,17 +2062,22 @@ async fn the_driver_is_quiet_on_an_idle_host_and_carries_out_a_decided_change() 
         )
         .expect("the driver starts")
         .expect("a host that acts drives its executors");
+    // The first pass is waited for, not timed: a loaded host finishes it
+    // later. Only then is the host watched for a pass it must not make.
+    passes_reach(|| driver.passes(), 1, "the driver makes its first pass").await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(driver.passes(), 1, "an idle host makes its first pass only");
     assert_eq!(rig.model_requests(), 0, "the first pass wakes nobody");
 
     let (decision_id, _) = pending(&rig.ask_create(&host_facts(), "driven-1", &["scout"]).await);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let while_open = driver.passes();
-    assert!(
-        while_open >= 3,
-        "the driver passes while a decision waits for its deadline: {while_open}"
-    );
+    // The same count as ever (the first pass, the held change's, a tick's),
+    // reached whenever the host gets there.
+    passes_reach(
+        || driver.passes(),
+        3,
+        "the driver passes while a decision waits for its deadline",
+    )
+    .await;
     assert_eq!(rig.model_requests(), 0, "its passes wake nobody");
 
     rig.present(&decision_id);
@@ -2106,6 +2111,23 @@ async fn the_driver_is_quiet_on_an_idle_host_and_carries_out_a_decided_change() 
     }
     driver.shutdown().await;
     rig.shutdown().await;
+}
+
+/// Wait until `passes` reads `at_least` or more. The bound only catches a
+/// driver that never gets there; `what` says what the row was waiting for.
+async fn passes_reach(passes: impl Fn() -> u64, at_least: u64, what: &str) {
+    let deadline = std::time::Instant::now() + BOUND;
+    loop {
+        let made = passes();
+        if made >= at_least {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what}: {made} passes after {BOUND:?}, fewer than {at_least}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// A decision of an `identity.*` kind that the holder did not write, whose
@@ -2700,6 +2722,86 @@ fn the_rendering_names_an_mcp_server_and_never_shows_its_configuration() {
             rendering.as_str()
         );
         rendering.card().expect("a structured card");
+    }
+}
+
+/// The rendering shows a profile's tool discovery choice (`tools.discovery`)
+/// only when the profile states one: its mode after the denied tools, then
+/// the tools it pins inline, sorted. A profile that states none renders as
+/// it did. The digest covers the choice.
+#[test]
+fn the_rendering_shows_a_profiles_tool_discovery_choice_only_when_it_states_one() {
+    let definition = declaring_definition();
+    let request =
+        normalized_create(&approval_policy(1000), &host_facts(), &[spec("scout")]).request;
+    // The choice is written as a stored profile holds it: a sub-table of its
+    // tools.
+    let declared = |discovery: Option<serde_json::Value>| {
+        let mut stored = serde_json::to_value(declared_profile("tok-A-VALUE")).expect("stored");
+        if let Some(discovery) = discovery {
+            stored["tools"]["discovery"] = discovery;
+        }
+        let profile: meerkat_mob::Profile =
+            serde_json::from_value(stored).expect("a stored profile");
+        ProfileTools::of_profile("worker", &profile, &definition, None).expect("declared")
+    };
+    let rendered = |declared: &ProfileTools| {
+        let configurations = ToolConfigurations::of_request(
+            &request,
+            vec![AgentTools::new("scout", "worker")],
+            BTreeMap::from([("worker".to_owned(), declared.clone())]),
+        )
+        .expect("the profiles of the request");
+        render_held_v1(&request, None, &configurations)
+            .expect("renders")
+            .as_str()
+            .to_owned()
+    };
+
+    let unstated = declared(None);
+    let unstated_text = rendered(&unstated);
+    assert!(
+        !unstated_text.contains("Tool discovery") && !unstated_text.contains("Inline tools"),
+        "a profile that states no discovery choice shows none:\n{unstated_text}"
+    );
+
+    let stated = declared(Some(json!({
+        "mode": "deferred",
+        "inline": ["orders_refund", "orders_lookup"],
+    })));
+    let stated_text = rendered(&stated);
+    let shown = "Denied tools (1):\n- \"mob\\_wire\"\nTool discovery: deferred\nInline tools (2):\n- \"orders\\_lookup\"\n- \"orders\\_refund\"\n";
+    assert!(
+        stated_text.contains(shown),
+        "the mode and the pinned tools follow the denied tools, the tools sorted, as \
+         {shown:?}:\n{stated_text}"
+    );
+    assert_ne!(
+        unstated.digest(),
+        stated.digest(),
+        "the digest covers the choice"
+    );
+
+    // A mode alone shows no list, and pinned tools alone show no mode.
+    let mode_only = rendered(&declared(Some(json!({ "mode": "inline" }))));
+    assert!(
+        mode_only.contains("Tool discovery: inline\n") && !mode_only.contains("Inline tools"),
+        "a mode without pinned tools:\n{mode_only}"
+    );
+    let pins_only = rendered(&declared(Some(json!({ "inline": ["orders_lookup"] }))));
+    assert!(
+        pins_only.contains("Inline tools (1):\n- \"orders\\_lookup\"\n")
+            && !pins_only.contains("Tool discovery"),
+        "pinned tools without a mode:\n{pins_only}"
+    );
+
+    // Requests that differ only in the choice do not render alike: a person
+    // who is shown two of them can tell them apart, as the digests do.
+    let texts = [&unstated_text, &stated_text, &mode_only, &pins_only];
+    for (index, left) in texts.iter().enumerate() {
+        for right in &texts[index + 1..] {
+            assert_ne!(left, right, "two different choices render alike");
+        }
     }
 }
 

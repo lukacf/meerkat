@@ -189,6 +189,75 @@ pub enum MobFailureClass {
     MobRejected,
 }
 
+/// A command the controlling mob sends a member host about the host's own
+/// binding to the mob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MobHostCommand {
+    /// Bind the host to the mob.
+    BindHost,
+    /// End the host's binding to the mob.
+    RevokeHost,
+    /// Move a bound host to the supervisor authority `epoch`.
+    RebindHost { epoch: u64 },
+}
+
+impl MobHostCommand {
+    /// The command's name in structured data: `bind_host`, `revoke_host` or
+    /// `rebind_host`.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::BindHost => "bind_host",
+            Self::RevokeHost => "revoke_host",
+            Self::RebindHost { .. } => "rebind_host",
+        }
+    }
+}
+
+/// The text of [`MobError::HostCommandOutcomeUncertain`]: each command's own
+/// sentence around what left its outcome uncertain.
+struct HostCommandOutcomeUncertainText<'a> {
+    command: &'a MobHostCommand,
+    host_id: &'a str,
+    cause: &'a MobError,
+}
+
+impl std::fmt::Display for HostCommandOutcomeUncertainText<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            command,
+            host_id,
+            cause,
+        } = self;
+        match command {
+            MobHostCommand::BindHost => write!(
+                f,
+                "BindHost outcome for host '{host_id}' is uncertain after request send: {cause}; recipient trust and pending obligation retained for exact replay"
+            ),
+            MobHostCommand::RevokeHost => write!(
+                f,
+                "RevokeHost outcome for host '{host_id}' is uncertain after remote delivery or terminal acceptance: {cause}; Started anchor retained for cold exact replay"
+            ),
+            MobHostCommand::RebindHost { epoch } => write!(
+                f,
+                "RebindHost outcome for host '{host_id}' epoch {epoch} is uncertain after request delivery: {cause}; actor is fail-stopping for cold exact convergence"
+            ),
+        }
+    }
+}
+
+fn host_command_outcome_uncertain_text<'a>(
+    command: &'a MobHostCommand,
+    host_id: &'a str,
+    cause: &'a MobError,
+) -> HostCommandOutcomeUncertainText<'a> {
+    HostCommandOutcomeUncertainText {
+        command,
+        host_id,
+        cause,
+    }
+}
+
 /// Typed reason a durable definition authority and its spec projection cannot converge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MobDefinitionProjectionMismatchKind {
@@ -384,9 +453,27 @@ pub enum MemberWakeRefusal {
     /// on its own, a busy session, unavailable runtime authority, a hosting
     /// claim another owner holds, an external write authority that could not
     /// be checked without waiting, a provider credential whose source or
-    /// store cannot answer now or whose lookup is in flight), or the mob's
-    /// identity store could not serve the row of a store-owned member for
-    /// its build, or holds a row of it this build cannot read.
+    /// store cannot answer now or whose lookup is in flight, or, at a wake
+    /// that answers a caller for a member that owes no boot work, its limit
+    /// on sessions with live work, every place of which was taken), or the
+    /// mob's identity store could not serve the row of a
+    /// store-owned member for its build, or holds a row of it this build
+    /// cannot read, or the member's stored session was written again under
+    /// every resume verdict its restore took (a write that commits once is
+    /// read by the restore's next verdict, within the same wake). The member
+    /// is dormant again and its next wake starts from the session as it
+    /// then stands.
+    ///
+    /// The refusal names none of these causes, and the member is not
+    /// recorded broken. Where the restore of the member's session ends for
+    /// a retry (a session or a store that cannot serve it now, a session
+    /// written again under every verdict), at a wake, a start or the lift
+    /// of a stopped mob, the cause is written to the host's log: a warning
+    /// with the member, the cause and the error's text, each time. A cause
+    /// that never clears is retried without end: by the mob's own retry of
+    /// a member that owes boot work
+    /// ([`crate::MobBuilder::with_member_wake_retry_backoff`]), and by every
+    /// delivery to the member.
     ResumeGateUnavailable,
     /// The mob's wake bound (`MobBuilder::with_member_wake_timeout`) ended
     /// before the member was ready. The member is dormant again.
@@ -686,6 +773,17 @@ pub enum MobError {
     )]
     GovernedInputUnbound { member_id: AgentIdentity },
 
+    /// A WorkGraph attention continuation is handed to a member's session
+    /// only as a started attention turn: its overlay carries the start the
+    /// attention ledger recorded, and its key is that start's attempt key.
+    /// One that carries no readable start, or whose key is another, is
+    /// refused before anything is admitted; the mob never supplies or
+    /// substitutes either. Nothing was handed over.
+    #[error(
+        "a WorkGraph attention continuation for session {session_id} does not carry its started attention turn under that start's key"
+    )]
+    AttentionContinuationUnbound { session_id: meerkat_core::SessionId },
+
     /// A durable session could not serve a resume — typed so surfaces can
     /// distinguish archived-but-intact from genuinely absent instead of
     /// parsing prose out of an internal error.
@@ -983,6 +1081,48 @@ pub enum MobError {
     BridgeRequestTimedOut {
         request_envelope_id: String,
         timeout_ms: u64,
+    },
+
+    /// A command for a member host made no connection to the host's address:
+    /// the dial failed, was still waiting when the send's wait ended, or the
+    /// address is one that is never dialled. Nothing was sent to the host,
+    /// so the command had no effect there and can be sent again, to the same
+    /// address once it answers or to the right one.
+    #[error(
+        "host '{host_id}' could not be reached at '{address}', and nothing was sent to it: {detail}"
+    )]
+    HostUnreachable {
+        /// The host the command was for.
+        host_id: String,
+        /// The address that took no connection.
+        address: String,
+        /// What ended the send before any connection was made.
+        detail: String,
+    },
+
+    /// The outcome of a command for a member host stayed uncertain: the
+    /// command was handed to the host's address, or the host answered it,
+    /// and nothing settles whether the host applied it. `cause` is what left
+    /// it so: the failed send, or the host's answer.
+    ///
+    /// The mob's actor fail-stops on it (the mob's own record of that is
+    /// [`Self::DurabilityFailStop`]) and admits no command until the process
+    /// is restarted. The same command, sent again after the restart, is
+    /// answered by the host from what it recorded, and that settles it.
+    ///
+    /// Structured data: `kind` `mob_host_command_outcome_uncertain`,
+    /// `command` ([`MobHostCommand::as_str`]), `host_id`, `cause`,
+    /// `cause_data` (the cause's own structured data, when it has some) and
+    /// `actor_stopped`, which is `true`. It has no wire code of its own and
+    /// classifies as [`MobFailureClass::Internal`].
+    #[error("{}", host_command_outcome_uncertain_text(.command, .host_id, .cause))]
+    HostCommandOutcomeUncertain {
+        /// The command whose outcome is uncertain.
+        command: MobHostCommand,
+        /// The host the command was for.
+        host_id: String,
+        /// What left the outcome uncertain.
+        cause: Arc<MobError>,
     },
 
     /// The member failed to restore durable session state and is broken until repaired.
@@ -1775,6 +1915,58 @@ pub enum MobError {
     #[error("internal error: {0}")]
     Internal(String),
 
+    /// An operation on a member was refused because the operation registry
+    /// that owns the member's operations is retired: the runtime
+    /// registration that registry belonged to has ended.
+    ///
+    /// The registry owns this fact as
+    /// [`meerkat_core::ops_lifecycle::OpsLifecycleError::OwnerRetired`];
+    /// this variant re-carries it instead of flattening it into
+    /// `Internal(String)`, and is made only from that typed answer, never
+    /// from an error's text. It names no one: no member, no session and no
+    /// owner. Its text says only that, which holds wherever it is made.
+    ///
+    /// The mob's operation adapter makes it at three of its registry calls:
+    /// the registration of a new operation, a progress report, and the
+    /// move of a provisioning operation to running. Its other registry
+    /// calls still answer the internal error with the same text; two of
+    /// those sit inside the callers named below (marking a member
+    /// provisioned makes a move to running of its own, and the peer-ready
+    /// report makes the peer-ready call itself). The three calls are
+    /// reached by:
+    ///
+    /// - the report a dispatch door makes to the owner's registry. This is
+    ///   the case of a seated member that another session seated, after
+    ///   that session's registration ended;
+    /// - the peer-ready report made when a member's trust and wiring are
+    ///   computed (a wire with such a member as its local endpoint, for
+    ///   one);
+    /// - the two provision functions (preparing a member's provision
+    ///   operation, and marking a member provisioned), which a spawn, a
+    ///   revival, the restore of a member's operation binding and an
+    ///   explicit resume reach. That a provision meets a retired registry
+    ///   is read from the source and was not observed; one way is a
+    ///   registry that retires between the provision's start and that
+    ///   call.
+    ///
+    /// For a dispatch to a seated member, or its peer-ready report, the
+    /// same call does not succeed by being repeated. It succeeds once the
+    /// member's own session has been built again (a restart of the host, a
+    /// resume that finds the session not running, or a release followed by
+    /// the member's next delivery): the member then owns its own
+    /// operations. At a provision the refusal says only why that provision
+    /// failed. [`Self::structured_data`] carries
+    /// `{"kind": "member_operation_owner_ended", "retryable": false}` at
+    /// every one of them; its `retryable` describes the dispatch case.
+    ///
+    /// It has no wire code of its own and its class is
+    /// [`MobFailureClass::Internal`]: every surface answers it with the code
+    /// and status it gave the internal error this refusal used to be, plus
+    /// that data. Its text is the registry's own, `operation owner is
+    /// retired`, without the `internal error: ` prefix it had.
+    #[error("operation owner is retired")]
+    MemberOperationOwnerEnded,
+
     /// Publishing a comms participant name was refused because a *different*
     /// live public key already holds that route.
     ///
@@ -2114,19 +2306,30 @@ pub enum MobError {
     )]
     IdentityAdoptionRequiresPersistentRuntime { member_id: AgentIdentity },
 
-    /// Mob `mob_id`'s persisted store is quarantined: the restore of the
-    /// host's persisted mobs could not restore it, so the mob has no actor,
+    /// Mob `mob_id`'s persisted store is quarantined: the mob has no actor,
     /// its store is kept as found, and every other mob restores and serves.
+    /// A store is quarantined in one of two ways.
+    ///
+    /// The restore of the host's persisted mobs could not restore it.
     /// `class` says why ([`MobQuarantineClass`]): a store that could not
     /// serve a read now (`store_unavailable`, retryable: a verb that
     /// addresses the mob by id re-attempts its restore once, and the next
     /// start does too), a store or stored state that cannot be read
     /// (`store_unreadable`), or another typed refusal of its resume
     /// (`resume_refused`). `cause` is the failure the last restore attempt
-    /// met. An explicit retry re-attempts any class, for example after a
-    /// repair. Structured data: `kind` `mob_quarantined`, `class`,
-    /// `retryable`, `code`, `cause` and, when the cause has some,
-    /// `cause_data`.
+    /// met.
+    ///
+    /// Or a create failed after it wrote the mob's creation and could not
+    /// destroy that mob again. The create is answered this error with the
+    /// class `resume_refused`, and `cause` is why the destroy did not
+    /// complete; the create's own failure is logged with the mob's id.
+    ///
+    /// An explicit retry re-attempts any class, for example after a
+    /// repair. A quarantine is kept by the running process only: the next
+    /// start attempts the restore of every store again, a store that a
+    /// failed create kept among them. Structured data: `kind`
+    /// `mob_quarantined`, `class`, `retryable`, `code`, `cause` and, when
+    /// the cause has some, `cause_data`.
     #[error("mob '{mob_id}' is quarantined ({class}): {cause}")]
     MobQuarantined {
         mob_id: MobId,
@@ -2803,6 +3006,10 @@ impl MobError {
     /// Structured-data `kind` of [`Self::MobAlreadyExists`].
     pub const MOB_ALREADY_EXISTS_KIND: &'static str = "mob_already_exists";
 
+    /// Structured-data `kind` of [`Self::HostCommandOutcomeUncertain`].
+    pub const HOST_COMMAND_OUTCOME_UNCERTAIN_KIND: &'static str =
+        "mob_host_command_outcome_uncertain";
+
     /// The quarantine class of a persisted mob whose restore failed with
     /// this error ([`MobQuarantineClass`]): a store that could not serve a
     /// read now (a typed store read classed unavailable, the mob's own store
@@ -3101,6 +3308,21 @@ impl MobError {
                 "kind": "mob_durability_fail_stop",
                 "mob_id": mob_id.as_str(),
                 "reason": "durability_fail_stop",
+                "cause": cause.to_string(),
+                "cause_data": cause.structured_data(),
+                "actor_stopped": true,
+            })),
+            // The command and the host are this variant's own facts; what
+            // left the outcome uncertain keeps its structured data under
+            // "cause_data". The actor that hit it has stopped.
+            Self::HostCommandOutcomeUncertain {
+                command,
+                host_id,
+                cause,
+            } => Some(serde_json::json!({
+                "kind": Self::HOST_COMMAND_OUTCOME_UNCERTAIN_KIND,
+                "command": command.as_str(),
+                "host_id": host_id,
                 "cause": cause.to_string(),
                 "cause_data": cause.structured_data(),
                 "actor_stopped": true,
@@ -3449,6 +3671,13 @@ impl MobError {
             } => build_rejection
                 .provider_auth_failure()
                 .map(|failure| failure.structured_data()),
+            // Exactly these two facts: the refusal names no one, and a
+            // "code", "message" or "details" key here would be read by the
+            // SDKs as the error's own.
+            Self::MemberOperationOwnerEnded => Some(serde_json::json!({
+                "kind": "member_operation_owner_ended",
+                "retryable": false,
+            })),
             _ => None,
         }
     }
@@ -3816,6 +4045,8 @@ impl MobError {
             | Self::KickoffWaitTimedOut { .. }
             | Self::ReadyWaitTimedOut { .. }
             | Self::BridgeRequestTimedOut { .. }
+            // No connection to the host's address: nothing was sent.
+            | Self::HostUnreachable { .. }
             | Self::ActorCommandTimedOut { .. }
             | Self::MemberReloadRefused { .. }
             | Self::MemberReloadRepairBlocked { .. }
@@ -3827,8 +4058,15 @@ impl MobError {
             // A read the store did not answer yet: asking again is correct.
             | Self::MemberInputTerminalNotYetReadable { .. } => MobFailureClass::Transport,
             Self::Internal(_)
+            // The refusal this used to be was an internal error, and a
+            // consumer that maps the class (a schedule's failed delivery)
+            // keeps recording it as one.
+            | Self::MemberOperationOwnerEnded
             | Self::WorkInputCompletionUnavailable { .. }
             | Self::ExternalMemberCleanupUncertain { .. }
+            // The reply this was carried the internal class, and a consumer
+            // that maps the class keeps recording it as one.
+            | Self::HostCommandOutcomeUncertain { .. }
             // The store disagrees with itself, as
             // `ContradictoryDurableAuthority` above.
             | Self::IncarnationInconsistent { .. } => MobFailureClass::Internal,
@@ -3883,7 +4121,9 @@ impl MobError {
     /// - `CommsError(SendError::PeerOffline)` does NOT map to
     ///   `HostUnavailable` — it also names member↔member comms failures, so
     ///   laundering it into a host-liveness verdict would be a false typed
-    ///   claim.
+    ///   claim. A host command that made no connection to the host's own
+    ///   address is [`Self::HostUnreachable`], which does map to it and
+    ///   names the host: there the hop is known.
     /// - `SupervisorRotationIncomplete` keeps its bespoke
     ///   `mob_rotate_supervisor_error` renderer and richer data envelope.
     pub fn wire_detail(&self) -> Option<WireMobErrorDetail> {
@@ -3942,6 +4182,13 @@ impl MobError {
                     timeout_ms: Some(*timeout_ms),
                 }),
             ),
+            // The hop is the host's own address, so the host is named.
+            Self::HostUnreachable { host_id, .. } => Some(WireMobErrorDetail::HostUnavailable(
+                WireHostUnavailableDetail {
+                    host: Some(meerkat_contracts::wire::WireHostRef(host_id.clone())),
+                    timeout_ms: None,
+                },
+            )),
             Self::BridgeCommandRejected { cause, .. } => match cause {
                 // Remote `StaleFence` rejections carry no fence numbers on
                 // the cause — typed absence, never fabricated numbers.
@@ -5126,6 +5373,16 @@ mod tests {
                 cause: BridgeRejectionCause::NotBound,
                 reason: "bind required".to_string(),
             },
+            MobError::HostUnreachable {
+                host_id: "host".to_string(),
+                address: "tcp://198.51.100.7:4300".to_string(),
+                detail: "no connection was made".to_string(),
+            },
+            MobError::HostCommandOutcomeUncertain {
+                command: MobHostCommand::BindHost,
+                host_id: "host".to_string(),
+                cause: Arc::new(MobError::Internal("no answer".to_string())),
+            },
             MobError::MemberRestoreFailed {
                 member_id: AgentIdentity::from("m"),
                 session_id: Some(meerkat_core::types::SessionId::new()),
@@ -5645,6 +5902,109 @@ mod tests {
         }
     }
 
+    /// A host command that made no connection to the host's address answers
+    /// the host-unavailable code naming the host, classifies as a transport
+    /// failure, and names the address in its text.
+    #[test]
+    fn host_unreachable_names_the_host_and_the_address() {
+        let err = MobError::HostUnreachable {
+            host_id: "host-west".to_string(),
+            address: "tcp://198.51.100.7:4300".to_string(),
+            detail: "no connection was made: Connection refused (os error 111)".to_string(),
+        };
+        match err.wire_detail() {
+            Some(WireMobErrorDetail::HostUnavailable(detail)) => {
+                assert_eq!(
+                    detail.host.map(|host| host.0),
+                    Some("host-west".to_string())
+                );
+                assert_eq!(detail.timeout_ms, None);
+            }
+            other => panic!("HostUnreachable must project HostUnavailable, got {other:?}"),
+        }
+        assert_eq!(err.failure_class(), MobFailureClass::Transport);
+        let text = err.to_string();
+        assert!(
+            text.contains("host-west")
+                && text.contains("tcp://198.51.100.7:4300")
+                && text.contains("nothing was sent"),
+            "{text}"
+        );
+    }
+
+    /// A host command whose outcome stayed uncertain says which command, for
+    /// which host, and that the actor stopped, in its data. It has no wire
+    /// code, keeps the internal class, and its text is the command's own
+    /// sentence around the cause. The shared reply of the fail-stop carries
+    /// the same data.
+    #[test]
+    fn host_command_outcome_uncertain_names_the_command_the_host_and_the_stop() {
+        let cause = || {
+            Arc::new(MobError::BridgeCommandRejected {
+                cause: BridgeRejectionCause::Internal,
+                reason: "bind host failed".to_string(),
+            })
+        };
+        for (command, name, words) in [
+            (
+                MobHostCommand::BindHost,
+                "bind_host",
+                "BindHost outcome for host 'host-west' is uncertain after request send: ",
+            ),
+            (
+                MobHostCommand::RevokeHost,
+                "revoke_host",
+                "RevokeHost outcome for host 'host-west' is uncertain after remote delivery or terminal acceptance: ",
+            ),
+            (
+                MobHostCommand::RebindHost { epoch: 7 },
+                "rebind_host",
+                "RebindHost outcome for host 'host-west' epoch 7 is uncertain after request delivery: ",
+            ),
+        ] {
+            let err = MobError::HostCommandOutcomeUncertain {
+                command,
+                host_id: "host-west".to_string(),
+                cause: cause(),
+            };
+            assert_eq!(command.as_str(), name);
+            let data = err
+                .structured_data()
+                .expect("an uncertain outcome has data");
+            assert_eq!(
+                data,
+                serde_json::json!({
+                    "kind": "mob_host_command_outcome_uncertain",
+                    "command": name,
+                    "host_id": "host-west",
+                    "cause": "bridge command rejected (Internal): bind host failed",
+                    "cause_data": null,
+                    "actor_stopped": true,
+                }),
+            );
+            assert_eq!(data["kind"], MobError::HOST_COMMAND_OUTCOME_UNCERTAIN_KIND);
+            assert!(err.wire_detail().is_none(), "{name} has no wire detail");
+            assert!(err.wire_error_code().is_none(), "{name} has no wire code");
+            assert!(
+                err.bridge_rejection_cause().is_none(),
+                "{name}: an uncertain outcome is not read as the host's rejection"
+            );
+            assert!(err.durable_resume_hold().is_none());
+            assert_eq!(err.failure_class(), MobFailureClass::Internal);
+            let text = err.to_string();
+            assert!(
+                text.starts_with(words)
+                    && text.contains("bridge command rejected (Internal): bind host failed"),
+                "{text}"
+            );
+
+            let shared = MobError::SharedLifecycleFailure(Arc::new(err));
+            assert_eq!(shared.structured_data(), Some(data));
+            assert_eq!(shared.failure_class(), MobFailureClass::Internal);
+            assert_eq!(shared.to_string(), text);
+        }
+    }
+
     #[test]
     fn supervisor_v5_crossing_errors_report_exact_retry_authority() {
         let upgrade = MobError::SupervisorProtocolUpgradeRequired {
@@ -5912,5 +6272,56 @@ mod tests {
         assert_eq!(ErrorCode::CapabilityUnavailable.jsonrpc_code(), -32020);
         assert_eq!(ErrorCode::SessionRuntimeUnavailable.jsonrpc_code(), -32032);
         assert_eq!(ErrorCode::InternalError.jsonrpc_code(), -32603);
+    }
+
+    /// The typed refusal of a retired operation owner names no one: its
+    /// data is exactly its kind and that a repeat alone does not help. It
+    /// has no wire code and no detail envelope, as the internal error it
+    /// used to be had none, and its text is that error's without the
+    /// `internal error: ` prefix: the registry's own words, which hold at
+    /// every place the refusal is made.
+    #[test]
+    fn member_operation_owner_ended_names_no_one_and_keeps_the_answers_of_the_internal_error() {
+        let refusal = MobError::MemberOperationOwnerEnded;
+        assert_eq!(
+            refusal.structured_data(),
+            Some(serde_json::json!({
+                "kind": "member_operation_owner_ended",
+                "retryable": false,
+            })),
+            "the data holds no member, no session, no owner, and no key an SDK reads as the error's own"
+        );
+        assert!(!refusal.says_retryable());
+        assert_eq!(
+            refusal.to_string(),
+            "operation owner is retired",
+            "the text is the published phrase alone"
+        );
+
+        let before = MobError::Internal("operation owner is retired".to_string());
+        assert_eq!(
+            before.to_string(),
+            format!("internal error: {refusal}"),
+            "the text is the internal error's without its prefix"
+        );
+        assert!(refusal.wire_detail().is_none() && before.wire_detail().is_none());
+        assert_eq!(refusal.wire_error_code(), None);
+        assert_eq!(refusal.wire_error_code(), before.wire_error_code());
+        assert!(refusal.bridge_rejection_cause().is_none());
+        assert!(!refusal.is_missing_target());
+    }
+
+    /// Its failure class is the internal error's, so a consumer that maps
+    /// the class (a schedule's failed delivery) records what it recorded.
+    #[test]
+    fn member_operation_owner_ended_keeps_the_internal_failure_class() {
+        assert_eq!(
+            MobError::MemberOperationOwnerEnded.failure_class(),
+            MobFailureClass::Internal
+        );
+        assert_eq!(
+            MobError::MemberOperationOwnerEnded.failure_class(),
+            MobError::Internal("operation owner is retired".to_string()).failure_class()
+        );
     }
 }

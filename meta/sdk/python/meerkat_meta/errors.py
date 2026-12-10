@@ -92,6 +92,42 @@ TOOL_GRANT_REQUEST_REFUSAL_KINDS: frozenset[str] = frozenset(
         "invalid_page_limit",
     }
 )
+# ``meta/gating/decide`` refused a request for an open question set or alert
+# that is at fault in one field (JSON-RPC invalid params, ``-32602``);
+# nothing was decided or recorded, and the same ``pending_id`` takes the
+# corrected request. The error data is
+# ``{"kind": DECISION_FIELD_INVALID_KIND, "field": {"name", ...}, "reason"}``.
+DECISION_FIELD_INVALID_KIND: str = "decision_field_invalid"
+# The fields such a refusal names, a closed vocabulary: a new field is a
+# breaking change. ``answer`` is one entry of ``answers`` and carries the
+# ``question_id`` it answers.
+DECISION_FIELD_NAMES: frozenset[str] = frozenset(
+    {
+        "decision",
+        "presented_digest",
+        "answers",
+        "answer",
+        "approver_id",
+        "reason",
+    }
+)
+# The rules a named field breaks, a closed vocabulary: a new rule is a
+# breaking change.
+DECISION_FIELD_REASONS: frozenset[str] = frozenset(
+    {
+        "required",
+        "malformed",
+        "not_accepted",
+        "no_answers",
+        "unknown_question",
+        "repeated_question",
+        "unanswered_given",
+        "unknown_choice",
+        "free_text_not_allowed",
+        "empty_free_text",
+        "free_text_too_long",
+    }
+)
 # ``meta/realm_mcp/*`` refused a request (JSON-RPC invalid params,
 # ``-32602``); nothing was written. The error data is
 # ``{"kind": REALM_MCP_REFUSED_KIND, "realm_mcp_refusal": {"kind", ...}}``.
@@ -116,6 +152,9 @@ REALM_MCP_REFUSAL_KINDS: frozenset[str] = frozenset(
 REALM_MCP_UNAVAILABLE_KIND: str = "realm_mcp_unavailable"
 # A realm MCP write began and its result is not known (``-32603``).
 REALM_MCP_OUTCOME_UNKNOWN_KIND: str = "realm_mcp_outcome_unknown"
+# A command for a member host was sent and what the host did with it is not
+# known; the mob's actor has stopped (``-32602``).
+MOB_HOST_OUTCOME_UNCERTAIN_KIND: str = "mob_host_command_outcome_uncertain"
 # The refusal kinds, a closed vocabulary: a new kind is a breaking change.
 FLOW_ROLE_TARGET_REFUSAL_KINDS: frozenset[str] = frozenset(
     {
@@ -257,6 +296,98 @@ MOB_HOSTING_REFUSED_CODE: int = -32059
 # ``roster``, ``owner``), or the word ``unanswered``.
 MOB_HOSTING_REFUSAL_KINDS: frozenset[str] = frozenset(
     {"mob_exists", "invalid_mob_id", "default_mob", "mob_not_stopped", "mob_busy"}
+)
+# An exchange call (``meta/workgraph/exchanges/*``) was refused or failed.
+# The error data is ``{"kind", "detail", ...the kind's own members}``.
+WORK_ORDER_EXCHANGE_REFUSED_CODE: int = -32060
+# The kinds of an exchange error this SDK knows. Every kind but
+# ``exchange_outcome_not_known`` says that nothing changed.
+# ``exchange_apply_refused``: the apply was refused (``refusal`` says why).
+# ``exchange_declaration_invalid``: the declaration's text does not read.
+# ``exchange_declaration_unreadable``: the stored declaration cannot be read
+# by this release, and nothing is applied over it.
+# ``exchange_candidate_launch``: a candidate launch applies nothing.
+# ``exchange_records_keep_nothing``: the host's records would not keep a
+# declaration applied at run time; declare it at launch.
+# ``exchange_not_recorded``: the declaration could not be recorded; nothing
+# changed, and the gateway makes no apply of it by itself. An apply the
+# gateway still owes for an earlier declaration stays owed.
+# ``exchange_outcome_not_known``: the record was written with an outcome
+# that is not known; the rows in ``pending`` answer unknown until a
+# declaration is applied again. Where an apply's record write, or the swap
+# after it, ended so, the gateway makes that apply again by
+# itself, one attempt each pass; it stays owed until an attempt answers or
+# is refused for what the declaration is, or until an operator's apply
+# answers or ends with no known outcome itself (which takes its place).
+# An operator's apply that is refused, or that answers that nothing was
+# recorded, leaves it owed. The kind is also answered where the apply
+# ended by a fault before anything was marked: nothing is owed then, and
+# the declaration is applied again by the caller.
+# ``exchange_seats_not_known``: the apply could not read the seat of a
+# member the declaration names, or of a member of a mob whose every member
+# a row lets offer (``mob`` and ``member`` say which), or the gateway could
+# not read a mob's set at that moment (``mob`` alone); nobody was marked,
+# and the same declaration can be applied again.
+WORK_ORDER_EXCHANGE_ERROR_KINDS: frozenset[str] = frozenset(
+    {
+        "exchange_apply_refused",
+        "exchange_declaration_invalid",
+        "exchange_declaration_unreadable",
+        "exchange_candidate_launch",
+        "exchange_records_keep_nothing",
+        "exchange_not_recorded",
+        "exchange_outcome_not_known",
+        "exchange_seats_not_known",
+    }
+)
+# Why an apply was refused (``refusal`` of ``exchange_apply_refused``):
+# the declaration's revision is lower than the applied one, it has the
+# applied revision and other content, it puts a new row in force while
+# too many withdrawn rows would stand after it, or it holds a row whose
+# other mob is another gateway's, which the gateway does not serve
+# (``route_not_served``).
+WORK_ORDER_EXCHANGE_APPLY_REFUSALS: frozenset[str] = frozenset(
+    {"older_revision", "other_content", "too_many_withdrawn", "route_not_served"}
+)
+# An order call (``meta/workgraph/orders/*``) was refused by Core's order
+# service; nothing of it was written. One number for every refusal: the
+# error data is ``{"kind", ...the refusal's own fields}`` and ``kind`` is
+# Core's refusal code.
+WORK_ORDER_REFUSED_CODE: int = -32061
+# Core's refusal codes, as this SDK knows them. The list is Core's and may
+# gain codes: a code this SDK does not list is still the refusal, with its
+# token in ``kind`` and ``known_kind`` false.
+WORK_ORDER_REFUSAL_KINDS: frozenset[str] = frozenset(
+    {
+        "actor_required",
+        "not_intended_acceptor",
+        "not_offerer",
+        "not_holder",
+        "stale_order_version",
+        "order_state_mismatch",
+        "offer_expired",
+        "item_revision_moved",
+        "old_owner_mismatch",
+        "old_owner_lease_expired",
+        "item_not_transferable",
+        "acceptor_not_seated",
+        "parent_not_held",
+        "order_pending",
+        "order_held",
+        "order_close_required",
+        "evidence_required",
+        "evidence_unknown",
+        "attention_target_occupied",
+        "authority_not_live",
+        "authority_fence_unsupported",
+        "protocol_unsupported",
+        "custody_stays_local",
+        "counterpart_decides",
+        "order_not_found",
+        "operation_not_served",
+        "authority_not_installed",
+        "authority_not_known",
+    }
 )
 # A wake Core holds until an operator acts rides JSON-RPC's internal-error
 # code with structured data; the data ``kind`` names the hold.
@@ -974,6 +1105,90 @@ class ToolGrantRequestRefusedError(RpcError):
         self.refusal_kind: str | None = kind if isinstance(kind, str) else None
 
 
+class DecisionFieldInvalidError(RpcError):
+    """Raised when ``meta/gating/decide`` refused a request for an open
+    question set or alert that is at fault in one field.
+
+    Nothing was decided or recorded: the decision is as it was held, and the
+    same ``pending_id`` takes the corrected request.
+
+    The gateway answers invalid params (``-32602``) with data ``kind``
+    ``"decision_field_invalid"``, the field (``field``, an object tagged by
+    ``name``) and the rule the field breaks (``reason``). ``field`` is the
+    name of the field at fault, one of :data:`DECISION_FIELD_NAMES`; for
+    ``answer``, one entry of ``answers``, ``question_id`` is the question
+    that entry answers, and it is ``None`` for every other field. ``reason``
+    is the rule, one of :data:`DECISION_FIELD_REASONS`.
+
+    Both vocabularies are closed, and this error is raised only for a field
+    and a rule of them. An answer that names a field or a rule this SDK does
+    not list, as a later gateway may, stays a plain :class:`RpcError` with
+    the gateway's ``data`` kept, as does any other ``-32602`` answer.
+
+    A decision that is no longer open, and a caller who may not decide, are
+    refused in their own ways and name no field: this error says the decision
+    was open when the gateway read the request.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        field: str,
+        reason: str,
+        question_id: str | None = None,
+        request_id: str = "",
+        method: str = "",
+        data: Any | None = None,
+    ):
+        super().__init__(
+            -32602,
+            message,
+            request_id=request_id,
+            method=method,
+            data=data,
+        )
+        self.field: str = field
+        self.question_id: str | None = question_id
+        self.reason: str = reason
+
+    @classmethod
+    def from_rpc_error(cls, err: RpcError) -> DecisionFieldInvalidError | None:
+        """The typed form of ``err``; ``None`` unless it is an invalid params
+        answer (``-32602``) whose data is of kind ``decision_field_invalid``
+        and names a field and a rule of this SDK's vocabularies (an
+        ``answer`` with the question it answers)."""
+        data = err.data
+        if err.code != -32602 or not isinstance(data, dict):
+            return None
+        if data.get("kind") != DECISION_FIELD_INVALID_KIND:
+            return None
+        named = data.get("field")
+        reason = data.get("reason")
+        if not isinstance(named, dict):
+            return None
+        name = named.get("name")
+        if not isinstance(name, str) or name not in DECISION_FIELD_NAMES:
+            return None
+        if not isinstance(reason, str) or reason not in DECISION_FIELD_REASONS:
+            return None
+        question_id: str | None = None
+        if name == "answer":
+            answered = named.get("question_id")
+            if not isinstance(answered, str):
+                return None
+            question_id = answered
+        return cls(
+            str(err),
+            field=name,
+            reason=reason,
+            question_id=question_id,
+            request_id=err.request_id,
+            method=err.method,
+            data=data,
+        )
+
+
 # The members of a refusal that are not the kind's own details.
 _IDENTITY_REFUSAL_MEMBERS: frozenset[str] = frozenset(
     {"kind", "field", "detail", "retryable", "outcome"}
@@ -1226,6 +1441,301 @@ class MobHostingRefusedError(RpcError):
         return self.refusal.details
 
 
+@dataclasses.dataclass(frozen=True)
+class WorkOrderRefusal:
+    """Why Core's order service refused an order call
+    (``meta/workgraph/orders/*``).
+
+    ``kind`` is Core's refusal code, one of :data:`WORK_ORDER_REFUSAL_KINDS`.
+    ``details`` holds the refusal's own fields under the wire's names: for
+    example ``order_id``, ``expected`` and ``current`` for
+    ``stale_order_version``; ``order_id``, ``state``, ``version`` and
+    ``holder`` for ``order_state_mismatch``; ``order_id`` for
+    ``order_not_found``; none for ``authority_not_live``.
+
+    The list of codes is Core's and may gain codes. A code this SDK does
+    not list reaches you as the same type with its token in ``kind`` and
+    :attr:`known_kind` false: it is never an exception of another type and
+    never read as a code this SDK knows. Decide by ``kind`` and
+    ``details``; the error's message is for display only.
+    """
+
+    kind: str
+    details: Mapping[str, Any] = dataclasses.field(default_factory=dict)
+
+    @property
+    def known_kind(self) -> bool:
+        """Whether ``kind`` is one of :data:`WORK_ORDER_REFUSAL_KINDS`."""
+        return self.kind in WORK_ORDER_REFUSAL_KINDS
+
+    @classmethod
+    def from_dict(cls, data: Any) -> WorkOrderRefusal | None:
+        """The refusal ``data`` carries; ``None`` unless it is an object
+        whose ``kind`` is text."""
+        if not isinstance(data, dict):
+            return None
+        kind = data.get("kind")
+        if not isinstance(kind, str):
+            return None
+        return cls(
+            kind=kind,
+            details={key: value for key, value in data.items() if key != "kind"},
+        )
+
+
+class WorkOrderRefusedError(RpcError):
+    """Raised when Core's order service refused an order call
+    (``meta/workgraph/orders/*``); nothing of it was written.
+
+    This is the one refusal error of those calls. The gateway answers
+    :data:`WORK_ORDER_REFUSED_CODE` with the refusal as the error data;
+    both must match, and any other answer stays a plain :class:`RpcError`.
+    ``refusal`` is the :class:`WorkOrderRefusal`; ``kind``, ``known_kind``
+    and ``details`` read it. A kind this SDK does not list is still this
+    error.
+
+    Every failure on the acceptor's side of a new offer is one answer,
+    ``authority_not_live``, whatever its cause: a name no member holds, a
+    member no apply of the exchange declaration has reached, a member the
+    caller may not see. Why a declared member takes no offer is read on the
+    host's side, with ``workgraph_exchanges_get``.
+
+    ``authority_not_known`` is another answer and says nothing about either
+    party: the host could not read, at that moment, what the call stands on
+    (a mob it has not loaded and cannot read, a load in flight). Nothing
+    was written and no key was recorded: the same call with the same
+    ``operation_key`` may be made again. A call made while the mob's
+    roster is being changed (for example, a member is being placed or
+    retired) can be answered so: an offer, for one, is admitted under the
+    same key once the change is over. So can an offer or an accept where
+    the host could not read a member's seat or how the member stands under
+    the exchange declaration, and an offer to a member of a mob while an
+    apply that names a new acceptor in that mob is being recorded.
+
+    A key that was already recorded with other content is not a refusal:
+    it is the outcome ``conflict``. Params the gateway cannot read are
+    JSON-RPC invalid params (``-32602``), and a WorkGraph failure that is
+    no refusal keeps its own code with data ``kind`` ``workgraph_error``:
+    both stay plain :class:`RpcError`.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        refusal: WorkOrderRefusal,
+        request_id: str = "",
+        method: str = "",
+        data: Any | None = None,
+    ):
+        super().__init__(
+            WORK_ORDER_REFUSED_CODE,
+            message,
+            request_id=request_id,
+            method=method,
+            data=data,
+        )
+        self.refusal = refusal
+
+    @property
+    def kind(self) -> str:
+        return self.refusal.kind
+
+    @property
+    def known_kind(self) -> bool:
+        return self.refusal.known_kind
+
+    @property
+    def details(self) -> Mapping[str, Any]:
+        return self.refusal.details
+
+
+# The members of an exchange error's data that are not the kind's own.
+_WORK_ORDER_EXCHANGE_ERROR_MEMBERS: frozenset[str] = frozenset({"kind", "detail"})
+
+
+class WorkOrderExchangeError(RpcError):
+    """Raised when an exchange call (``meta/workgraph/exchanges/*``) was
+    refused or failed.
+
+    The gateway answers :data:`WORK_ORDER_EXCHANGE_REFUSED_CODE` with data
+    whose ``kind`` says which; both must match, and any other answer stays
+    a plain :class:`RpcError`. ``kind`` is one of
+    :data:`WORK_ORDER_EXCHANGE_ERROR_KINDS`; a kind this SDK does not list
+    is still this error, with its token in ``kind`` and ``known_kind``
+    false. ``detail`` is the gateway's sentence (the error's message when
+    it sent none), for display only. ``details`` holds the kind's own
+    members under the wire's names.
+
+    Three kinds have a class of their own:
+    :class:`WorkOrderExchangeApplyRefusedError` (``exchange_apply_refused``),
+    :class:`WorkOrderExchangeOutcomeNotKnownError`
+    (``exchange_outcome_not_known``) and
+    :class:`WorkOrderExchangeSeatsNotKnownError`
+    (``exchange_seats_not_known``). Every known kind but the second says
+    that nothing changed.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: str,
+        request_id: str = "",
+        method: str = "",
+        data: Any | None = None,
+    ):
+        super().__init__(
+            WORK_ORDER_EXCHANGE_REFUSED_CODE,
+            message,
+            request_id=request_id,
+            method=method,
+            data=data,
+        )
+        self.kind = kind
+
+    @property
+    def known_kind(self) -> bool:
+        """Whether ``kind`` is one of :data:`WORK_ORDER_EXCHANGE_ERROR_KINDS`."""
+        return self.kind in WORK_ORDER_EXCHANGE_ERROR_KINDS
+
+    @property
+    def detail(self) -> str:
+        detail = self.data.get("detail") if isinstance(self.data, dict) else None
+        return detail if isinstance(detail, str) else str(self)
+
+    @property
+    def details(self) -> Mapping[str, Any]:
+        if not isinstance(self.data, dict):
+            return {}
+        return {
+            key: value
+            for key, value in self.data.items()
+            if key not in _WORK_ORDER_EXCHANGE_ERROR_MEMBERS
+        }
+
+
+class WorkOrderExchangeApplyRefusedError(WorkOrderExchangeError):
+    """Raised when an apply of an exchange declaration was refused
+    (``kind`` ``exchange_apply_refused``); nothing changed.
+
+    ``refusal`` says why, one of
+    :data:`WORK_ORDER_EXCHANGE_APPLY_REFUSALS`: ``older_revision`` (the
+    declaration's revision is lower than the applied one) and
+    ``other_content`` (it has the applied revision and other content), both
+    with ``applied_revision``; ``too_many_withdrawn`` (it puts a new row in
+    force while too many withdrawn rows would stand), with ``withdrawn``;
+    ``route_not_served`` (it holds a row whose other mob is another
+    gateway's, which the gateway does not serve), with ``pair``, the id
+    of the first such row. A refusal this SDK does not list is kept as
+    the gateway sent it, with ``known_refusal`` false; ``None`` when the
+    gateway sent none.
+    """
+
+    @property
+    def refusal(self) -> str | None:
+        refusal = self.data.get("refusal") if isinstance(self.data, dict) else None
+        return refusal if isinstance(refusal, str) else None
+
+    @property
+    def known_refusal(self) -> bool:
+        """Whether ``refusal`` is one of
+        :data:`WORK_ORDER_EXCHANGE_APPLY_REFUSALS`."""
+        return self.refusal in WORK_ORDER_EXCHANGE_APPLY_REFUSALS
+
+    @property
+    def applied_revision(self) -> int | None:
+        return _whole_number(self.data, "applied_revision")
+
+    @property
+    def withdrawn(self) -> int | None:
+        return _whole_number(self.data, "withdrawn")
+
+    @property
+    def pair(self) -> str | None:
+        """The id of the row a ``route_not_served`` refusal names;
+        ``None`` for every other refusal."""
+        pair = self.data.get("pair") if isinstance(self.data, dict) else None
+        return pair if isinstance(pair, str) else None
+
+
+class WorkOrderExchangeOutcomeNotKnownError(WorkOrderExchangeError):
+    """Raised when an apply's record was written with an outcome that is
+    not known (``kind`` ``exchange_outcome_not_known``): the record may
+    hold what was written.
+
+    ``pending`` lists the rows the apply changes or removes, each
+    ``{"pair": id, "generation": n}``: they answer unknown until a
+    declaration is applied again, which reads the record first. Apply the
+    declaration again; do not read this as "nothing changed".
+    """
+
+    @property
+    def pending(self) -> tuple[Mapping[str, Any], ...]:
+        pending = self.data.get("pending") if isinstance(self.data, dict) else None
+        if not isinstance(pending, list):
+            return ()
+        return tuple(dict(row) for row in pending if isinstance(row, dict))
+
+
+class WorkOrderExchangeSeatsNotKnownError(WorkOrderExchangeError):
+    """Raised when an apply could not read the seat of a member its
+    declaration names, or of a member of a mob whose every member a row
+    lets offer (``kind`` ``exchange_seats_not_known``); nothing changed
+    and nobody was marked.
+
+    ``mob`` and ``member`` name the member whose seat could not be read;
+    ``member`` can be a name the declaration does not hold. Each is
+    ``None`` when the gateway sent none. ``member`` is ``None`` beside a
+    ``mob`` where the gateway could not read that mob's set at that moment:
+    that is a fact of the mob, and no member's seat was read. The same
+    declaration can be applied again.
+    """
+
+    @property
+    def mob(self) -> str | None:
+        mob = self.data.get("mob") if isinstance(self.data, dict) else None
+        return mob if isinstance(mob, str) else None
+
+    @property
+    def member(self) -> str | None:
+        member = self.data.get("member") if isinstance(self.data, dict) else None
+        return member if isinstance(member, str) else None
+
+
+def _whole_number(data: Any, member: str) -> int | None:
+    value = data.get(member) if isinstance(data, dict) else None
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def work_order_exchange_error_from_rpc(
+    message: str,
+    *,
+    request_id: str = "",
+    method: str = "",
+    data: Any | None = None,
+) -> WorkOrderExchangeError | None:
+    """The typed exchange error for the data of a
+    :data:`WORK_ORDER_EXCHANGE_REFUSED_CODE` answer; ``None`` unless the
+    data is an object whose ``kind`` is text. The class is chosen by
+    ``kind`` alone; the message is never read."""
+    if not isinstance(data, dict):
+        return None
+    kind = data.get("kind")
+    if not isinstance(kind, str):
+        return None
+    error_class: type[WorkOrderExchangeError] = WorkOrderExchangeError
+    if kind == "exchange_apply_refused":
+        error_class = WorkOrderExchangeApplyRefusedError
+    elif kind == "exchange_outcome_not_known":
+        error_class = WorkOrderExchangeOutcomeNotKnownError
+    elif kind == "exchange_seats_not_known":
+        error_class = WorkOrderExchangeSeatsNotKnownError
+    return error_class(message, kind=kind, request_id=request_id, method=method, data=data)
+
+
 class RealmMcpRefusedError(RpcError):
     """Raised when a ``meta/realm_mcp/*`` request was refused; nothing was written.
 
@@ -1293,6 +1803,48 @@ class RealmMcpOutcomeUnknownError(RpcError):
             method=method,
             data=data,
         )
+
+
+class MobHostOutcomeUncertainError(RpcError):
+    """Raised when a bind or a revoke of a member host was sent and what the
+    host did with it is not known.
+
+    The host took the request and no answer the mob can settle on came back:
+    none within the wait, or one that does not settle it. It is not a
+    refusal: the host may have carried the command out. Meerkat does not
+    guess, so the mob's actor has stopped and the mob takes no further
+    change until the gateway is started again. ``-32602`` with data ``kind``
+    ``"mob_host_command_outcome_uncertain"``; both must match, and any other
+    ``-32602`` answer stays a plain :class:`RpcError`.
+
+    ``command`` is the command whose outcome is not known (``"bind_host"``,
+    ``"revoke_host"`` or ``"rebind_host"``; a word this SDK does not know is
+    kept as it came) and ``host_id`` the host it was for, each ``None`` when
+    the gateway sent none. ``actor_stopped`` is true when the gateway said
+    that the mob's actor stopped.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        request_id: str = "",
+        method: str = "",
+        data: Any | None = None,
+    ):
+        super().__init__(
+            -32602,
+            message,
+            request_id=request_id,
+            method=method,
+            data=data,
+        )
+        payload = data if isinstance(data, dict) else {}
+        command = payload.get("command")
+        self.command: str | None = command if isinstance(command, str) else None
+        host_id = payload.get("host_id")
+        self.host_id: str | None = host_id if isinstance(host_id, str) else None
+        self.actor_stopped: bool = payload.get("actor_stopped") is True
 
 
 class FlowRunIdempotencyConflictError(RpcError):
@@ -1743,7 +2295,21 @@ class ContractMismatchError(MetaError):
     while reading a gateway answer, the request was sent. It can also
     reject a stored value with an unknown contract version without sending
     a request.
+
+    A finish-by mutation may already have committed. When the response has
+    a valid item identity and revision, read ``returned_item_id`` with
+    ``workgraph_get`` before deciding what to do next; do not repeat create.
     """
+
+    def __init__(
+        self,
+        *args: object,
+        returned_item_id: str | None = None,
+        returned_item_revision: int | None = None,
+    ) -> None:
+        super().__init__(*args)
+        self.returned_item_id = returned_item_id
+        self.returned_item_revision = returned_item_revision
 
 
 class NotConnectedError(MetaError):

@@ -13,7 +13,7 @@ import { parseInitResult } from './generated/runtime.js';
 import type { MobListResult as WireMobListResult } from './generated/mob.js';
 
 /** Expected WASM runtime version — must match the compiled binary. */
-const EXPECTED_VERSION = '0.9.19';
+const EXPECTED_VERSION = '0.9.22';
 
 /**
  * Convert a camelCase config object to the snake_case expected by WASM.
@@ -135,6 +135,7 @@ export interface WasmModule {
   mob_events: (mobId: string, afterCursor: string, limit: number) => Promise<string>;
   mob_spawn: (mobId: string, specsJson: string) => Promise<string>;
   mob_retire: (mobId: string, agentIdentity: string) => Promise<void>;
+  mob_release_member: (mobId: string, agentIdentity: string) => Promise<void>;
   mob_wire: (mobId: string, a: string, b: string) => Promise<void>;
   mob_unwire: (mobId: string, a: string, b: string) => Promise<void>;
   mob_wire_peer: (mobId: string, member: string, peerJson: string) => Promise<void>;
@@ -148,6 +149,7 @@ export interface WasmModule {
   ) => Promise<string>;
   mob_member_send: (mobId: string, agentIdentity: string, requestJson: string) => Promise<string>;
   mob_member_status: (mobId: string, agentIdentity: string) => Promise<string>;
+  mob_member_inbox: (mobId: string, agentIdentity: string, endedTail?: number) => Promise<string>;
   mob_respawn: (mobId: string, agentIdentity: string, initialMessage?: string) => Promise<string>;
   mob_force_cancel: (mobId: string, agentIdentity: string) => Promise<void>;
   mob_stop_member_run: (
@@ -188,7 +190,7 @@ export class MeerkatRuntime {
    *
    * const runtime = await MeerkatRuntime.init(wasm, {
    *   anthropicApiKey: 'sk-...',
-   *   model: 'claude-sonnet-4-5',
+   *   model: 'claude-sonnet-5-5',
    * });
    * ```
    */
@@ -370,6 +372,7 @@ export class MeerkatRuntime {
     return new Mob(mobId, {
       mob_spawn: this.wasm.mob_spawn,
       mob_retire: this.wasm.mob_retire,
+      mob_release_member: this.wasm.mob_release_member,
       mob_wire: this.wasm.mob_wire,
       mob_unwire: this.wasm.mob_unwire,
       mob_wire_peer: this.wasm.mob_wire_peer,
@@ -379,6 +382,7 @@ export class MeerkatRuntime {
       mob_append_system_context: this.wasm.mob_append_system_context,
       mob_member_send: this.wasm.mob_member_send,
       mob_member_status: this.wasm.mob_member_status,
+      mob_member_inbox: this.wasm.mob_member_inbox,
       mob_respawn: this.wasm.mob_respawn,
       mob_force_cancel: this.wasm.mob_force_cancel,
       mob_stop_member_run: this.wasm.mob_stop_member_run,

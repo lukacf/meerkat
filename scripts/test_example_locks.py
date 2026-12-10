@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline contract checks using real Cargo resolution, without compilation."""
 
+import importlib.util
 from pathlib import Path
 import os
 import subprocess
@@ -12,6 +13,35 @@ import unittest
 REPO = Path(__file__).resolve().parents[1]
 CARGO = REPO / "scripts/repo-cargo"
 HELPER = REPO / "scripts/example-locks.py"
+
+
+def load_helper():
+    """scripts/example-locks.py as a module: its `manifests` lists the
+    standalone example workspaces and its `tomllib` is the parser the lock
+    checks use."""
+    scripts = str(REPO / "scripts")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    spec = importlib.util.spec_from_file_location("example_locks", HELPER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def profile_differences(expected, actual, path):
+    """Each setting of `expected`, a profile table of the root manifest with
+    its nested tables, that `actual` lacks or sets to another value."""
+    differences = []
+    for key, value in expected.items():
+        here = f"{path}.{key}"
+        if isinstance(value, dict):
+            inner = actual.get(key)
+            differences.extend(profile_differences(value, inner if isinstance(inner, dict) else {}, here))
+        elif key not in actual:
+            differences.append(f"{here} is missing (the root sets {value!r})")
+        elif actual[key] != value:
+            differences.append(f"{here} is {actual[key]!r} (the root sets {value!r})")
+    return differences
 
 
 class ExampleLocksTests(unittest.TestCase):
@@ -80,6 +110,27 @@ class ExampleLocksTests(unittest.TestCase):
         refresh = 'CARGO="$CARGO" "$PYTHON" "$ROOT/scripts/example-locks.py" refresh --stage --root "$ROOT"'
         self.assertEqual(hook.count(refresh), 1)
         self.assertLess(hook.index(refresh), hook.index('echo "$VERSION" > "$SENTINEL"'))
+
+
+class ExampleProfilesTests(unittest.TestCase):
+    def test_standalone_example_workspaces_carry_the_roots_dev_and_test_profiles(self):
+        """An example with a [workspace] table of its own is a Cargo
+        workspace of its own, and the root manifest's profiles do not reach
+        it. Without them `cargo test` there builds every Meerkat crate with
+        Cargo's defaults, full debug information and incremental compilation,
+        which the root's test profile turns off. Each setting of the root's
+        dev and test profiles, package overrides included, must be in the
+        example's manifest with the same value; settings of its own may
+        stand beside them."""
+        helper = load_helper()
+        root = helper.tomllib.loads((REPO / "Cargo.toml").read_text())["profile"]
+        manifests = list(helper.manifests(REPO))
+        self.assertTrue(manifests, "no standalone example workspace found")
+        for manifest in manifests:
+            profiles = helper.tomllib.loads(manifest.read_text()).get("profile", {})
+            for name in ("dev", "test"):
+                with self.subTest(manifest=str(manifest.relative_to(REPO)), profile=name):
+                    self.assertEqual(profile_differences(root[name], profiles.get(name, {}), f"profile.{name}"), [])
 
 
 if __name__ == "__main__":

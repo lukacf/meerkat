@@ -367,7 +367,11 @@ async function liveModel() {
     assert(readyResults.some(frame => {
       assert.equal(frame.payload.is_error, false, "ready query succeeded");
       const value = parseToolResult(frame.payload);
-      return JSON.stringify(value.items?.map(item => item.id).sort()) === JSON.stringify(items.slice(0, 2).map(item => item.id).sort());
+      // To an agent the ready set is one short row for each item, as `rows`;
+      // a call that asked for `answer: "full"` gets the whole items, as
+      // `items`. Both carry each item's id.
+      const listed = value.rows ?? value.items;
+      return JSON.stringify(listed?.map(item => item.id).sort()) === JSON.stringify(items.slice(0, 2).map(item => item.id).sort());
     }), "live model received authoritative ready set after dependencies");
     const reply = await exactReply(page, terminal.payload.result, current, accepted);
     const table = reply.locator("table");

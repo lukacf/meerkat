@@ -1180,6 +1180,118 @@ fn no_immediate_append_starts_while_a_run_is_marked_resumable() {
     }
 }
 
+/// A retired session that takes a drain. `unsettled_completion` selects the
+/// drain's transition: with an earlier run's completion result still
+/// unresolved it is `DrainQueuedRunRetiredRetainingUnsettledCompletion`,
+/// otherwise `DrainQueuedRunRetired`.
+fn retired_drain_state(
+    unsettled_completion: bool,
+    resumable_run_id: Option<mm_dsl::RunId>,
+) -> mm_dsl::MeerkatMachineState {
+    mm_dsl::MeerkatMachineState {
+        lifecycle_phase: mm_dsl::MeerkatPhase::Retired,
+        session_id: Some(mm_dsl::SessionId("session-recovery".to_string())),
+        runtime_completion_result_run_id: unsettled_completion
+            .then(|| mm_dsl::RunId("run-earlier".to_string())),
+        runtime_completion_result_resolved: !unsettled_completion,
+        resumable_run_id,
+        ..Default::default()
+    }
+}
+
+/// In Retired a marked run is settled, never resumed, so while the mark
+/// stands a drain begins no run: under a run id of its own it would commit
+/// over the marked run's provisional tail, and under the marked run's id it
+/// would make that run current outside the resume step. The drain is refused
+/// and the state is as it was.
+fn assert_retired_drain_refused_while_a_run_is_marked(unsettled_completion: bool) {
+    let marked = mm_dsl::RunId("run-marked".to_string());
+    let queued = mm_dsl::RunId("run-queued".to_string());
+    // Every run id is asked before any is judged, so a failure names each
+    // run a drain began.
+    let mut begun = Vec::new();
+    for run_id in [&queued, &marked] {
+        let seed = retired_drain_state(unsettled_completion, Some(marked.clone()));
+        let mut authority = mm_dsl::MeerkatMachineAuthority::recover_from_state(seed.clone())
+            .unwrap_or_else(|err| panic!("retired seed state must be recoverable: {err:?}"));
+        if authority
+            .apply_signal(mm_dsl::MeerkatMachineSignal::DrainQueuedRun {
+                run_id: run_id.clone(),
+            })
+            .is_ok()
+        {
+            begun.push(run_id.clone());
+            continue;
+        }
+        let state = authority.state();
+        assert_eq!(state.resumable_run_id, Some(marked.clone()));
+        assert_eq!(state.current_run_id, None);
+        assert_eq!(state.lifecycle_phase, mm_dsl::MeerkatPhase::Retired);
+        assert_eq!(state.pre_run_phase, None);
+        assert_eq!(
+            state.runtime_completion_result_run_id,
+            seed.runtime_completion_result_run_id
+        );
+        assert_eq!(
+            state.runtime_completion_result_resolved,
+            seed.runtime_completion_result_resolved
+        );
+    }
+    assert_eq!(
+        begun,
+        Vec::<mm_dsl::RunId>::new(),
+        "no drain begins a run in Retired while a run is marked resumable"
+    );
+}
+
+#[test]
+fn a_retired_drain_begins_no_run_while_a_run_is_marked_resumable() {
+    assert_retired_drain_refused_while_a_run_is_marked(false);
+}
+
+#[test]
+fn a_retired_drain_retaining_an_unsettled_completion_begins_no_run_while_a_run_is_marked_resumable()
+{
+    assert_retired_drain_refused_while_a_run_is_marked(true);
+}
+
+/// With no run marked, both drains begin their run from Retired: the run is
+/// current, Retired stays its destination, and the earlier completion result
+/// is reset by the one and kept by the other.
+#[test]
+fn a_retired_drain_begins_its_run_when_no_run_is_marked() {
+    let queued = mm_dsl::RunId("run-queued".to_string());
+    for unsettled_completion in [false, true] {
+        let seed = retired_drain_state(unsettled_completion, None);
+        let mut authority = mm_dsl::MeerkatMachineAuthority::recover_from_state(seed.clone())
+            .unwrap_or_else(|err| panic!("retired seed state must be recoverable: {err:?}"));
+        authority
+            .apply_signal(mm_dsl::MeerkatMachineSignal::DrainQueuedRun {
+                run_id: queued.clone(),
+            })
+            .unwrap_or_else(|err| {
+                panic!(
+                    "with no run marked a drain begins its run (unsettled completion: {unsettled_completion}): {err:?}"
+                )
+            });
+        let state = authority.state();
+        assert_eq!(state.current_run_id, Some(queued.clone()));
+        assert_eq!(state.lifecycle_phase, mm_dsl::MeerkatPhase::Running);
+        assert_eq!(state.pre_run_phase, Some(mm_dsl::PreRunPhase::Retired));
+        assert_eq!(state.resumable_run_id, None);
+        if unsettled_completion {
+            assert_eq!(
+                state.runtime_completion_result_run_id,
+                seed.runtime_completion_result_run_id
+            );
+            assert!(!state.runtime_completion_result_resolved);
+        } else {
+            assert_eq!(state.runtime_completion_result_run_id, None);
+            assert!(state.runtime_completion_result_resolved);
+        }
+    }
+}
+
 /// A graceful requeue stop suspends a durable session's in-flight run: the
 /// run stops being current, the pre-run phase returns, and the run is marked
 /// resumable, with no turn terminal. A run whose turn terminal is already

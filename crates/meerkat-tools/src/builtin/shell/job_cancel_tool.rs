@@ -127,11 +127,9 @@ mod tests {
     use super::*;
     use crate::builtin::shell::config::ShellConfig;
     #[cfg(feature = "integration-real-tests")]
+    use crate::builtin::shell::real_shell_job_fixture::RealShellJobs;
+    #[cfg(feature = "integration-real-tests")]
     use crate::builtin::shell::types::JobStatus;
-    #[cfg(feature = "integration-real-tests")]
-    use std::time::Duration;
-    #[cfg(feature = "integration-real-tests")]
-    use tempfile::TempDir;
 
     // ==================== ShellJobCancelTool Struct Tests ====================
 
@@ -206,18 +204,17 @@ mod tests {
     #[cfg(feature = "integration-real-tests")]
     #[ignore = "integration-real: spawns shell processes"]
     async fn integration_real_shell_job_cancel_tool_output() {
-        let temp_dir = TempDir::new().unwrap();
-        let mut config = ShellConfig::with_project_root(temp_dir.path().to_path_buf());
-        config.shell = "sh".to_string();
+        let jobs = RealShellJobs::on_sh();
+        let tool = ShellJobCancelTool::new(Arc::clone(&jobs.manager));
 
-        let manager = Arc::new(JobManager::new(config));
-        let tool = ShellJobCancelTool::new(Arc::clone(&manager));
-
-        // Spawn a long-running job
-        let job_id = manager.spawn_job("sleep 60", None, 120).await.unwrap();
-
-        // Give it a moment to start
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Spawn a long-running job. This row is about a request for a job
+        // that runs, so it waits until a worker has claimed the job.
+        let job_id = jobs.manager.spawn_job("sleep 60", None, 120).await.unwrap();
+        let claimed = jobs.claimed_status(&job_id).await;
+        assert!(
+            matches!(claimed, JobStatus::Running { .. }),
+            "the job runs before it is cancelled: {claimed:?}"
+        );
 
         // Cancel it
         let result = tool
@@ -231,6 +228,14 @@ mod tests {
         let result = result.into_json().unwrap();
         assert_eq!(result["job_id"], job_id.0);
         assert_eq!(result["status"], "cancellation_requested");
+
+        // The request is then carried out: the job ends cancelled, long
+        // before `sleep 60` would end by itself.
+        let ended = jobs.terminal_status(&job_id).await;
+        assert!(
+            matches!(ended, JobStatus::Cancelled { .. }),
+            "the job the request was for ends cancelled: {ended:?}"
+        );
     }
 
     // ==================== Error Tests ====================
@@ -259,24 +264,18 @@ mod tests {
     #[cfg(feature = "integration-real-tests")]
     #[ignore = "integration-real: spawns shell processes"]
     async fn integration_real_shell_job_cancel_tool_not_running() {
-        let temp_dir = TempDir::new().unwrap();
-        let mut config = ShellConfig::with_project_root(temp_dir.path().to_path_buf());
-        config.shell = "sh".to_string();
+        let jobs = RealShellJobs::on_sh();
+        let tool = ShellJobCancelTool::new(Arc::clone(&jobs.manager));
 
-        let manager = Arc::new(JobManager::new(config));
-        let tool = ShellJobCancelTool::new(Arc::clone(&manager));
-
-        // Spawn a quick job that will complete fast
-        let job_id = manager.spawn_job("echo done", None, 30).await.unwrap();
-
-        // Wait for it to complete
-        tokio::time::sleep(Duration::from_secs(1)).await;
-
-        // Verify it completed
-        let job = manager.get_status(&job_id).await.unwrap().unwrap();
+        // Spawn a quick job and wait for its end
+        let job_id = jobs.manager.spawn_job("echo done", None, 30).await.unwrap();
+        let ended = jobs.terminal_status(&job_id).await;
         assert!(
-            matches!(job.status, JobStatus::Completed { .. }),
-            "Job should be completed for this test"
+            matches!(
+                &ended,
+                JobStatus::Completed { exit_code: Some(0), stdout, .. } if stdout.trim() == "done"
+            ),
+            "Job should be completed for this test: {ended:?}"
         );
 
         // Try to cancel already-completed job
@@ -286,14 +285,13 @@ mod tests {
             }))
             .await;
 
-        assert!(matches!(result, Err(BuiltinToolError::ExecutionFailed(_))));
-
-        if let Err(BuiltinToolError::ExecutionFailed(msg)) = result {
-            assert!(
-                msg.contains("already completed") || msg.contains("not running"),
-                "Expected 'already completed' in error message, got: {msg}"
-            );
-        }
+        assert!(
+            matches!(
+                &result,
+                Err(BuiltinToolError::ExecutionFailed(msg)) if msg == "Job is not running"
+            ),
+            "a completed job is not cancelled, and the tool says why: {result:?}"
+        );
     }
 
     #[tokio::test]

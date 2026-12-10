@@ -436,6 +436,74 @@ the host asserts, not authority. An ungoverned
 runtime, a runtime without a store, a store without the audit log, or a
 host whose composition does not enroll service originals, refuses.
 
+Two host-runnable names belong to a host that serves
+[WorkGraph waits](/reference/workgraph-reference#waits), and a caller cannot
+schedule on either:
+
+| Name | What runs on it | At a caller's schedule tools |
+|------|-----------------|------------------------------|
+| `meerkat.workgraph.wait.v1` | The host's own timer of one wait: a one-off named `workgraph wait <wait id>`, due at the wait's deadline | Does not exist: not listed, its id reads as an id that names nothing, and it cannot be updated, paused, resumed or deleted |
+| `meerkat.workgraph.wait.carrier.v1` | The host's own carrier of a wait's wakes to a mob member, named `workgraph wait wake <wait id>` | Does not exist: not listed, its id reads as an id that names nothing, and it cannot be updated, paused, resumed or deleted |
+
+Creating a schedule on either name, or updating a schedule so that it
+targets one, is refused with `host runnable '<name>' is reserved by the
+host: a caller cannot create a schedule on it or retarget one to it` (an
+invalid-arguments error from the schedule tools). Every schedule service
+keeps the two names as the host's own from its construction, whether or not
+its host serves waits. In Rust
+the names are `meerkat::surface::WORKGRAPH_WAIT_RUNNABLE` and
+`meerkat::surface::WORKGRAPH_WAIT_CARRIER_RUNNABLE`, and a host keeps a name
+of its own in one of two classes:
+`ScheduleService::reserve_host_runnable` (reserved: a caller cannot write a
+schedule on it) and `ScheduleService::reserve_host_owned_runnable` (the
+host's own: its schedules are hidden from a caller as well). Both names of
+the wait host are in the second class.
+
+## What a scheduled turn is told
+
+A turn that a schedule starts in a session is told which occurrence woke
+it. The host puts one line first in the turn's request-only context: the
+label `Scheduled wake: ` and one JSON object of the occurrence's own facts.
+
+```text
+Scheduled wake: {"schedule_id":"0193a1c4-5d2f-7000-8000-000000000002","schedule_revision":3,"occurrence_id":"0193a1c4-5d30-7000-8000-000000000003","occurrence_ordinal":4,"due_at_utc":"2026-12-02T09:00:00Z"}
+```
+
+| Member | Meaning |
+|--------|---------|
+| `schedule_id` | The schedule that fired |
+| `schedule_revision` | The revision of the schedule the occurrence was planned under |
+| `occurrence_id` | The occurrence that fired |
+| `occurrence_ordinal` | The occurrence's position in the schedule's sequence |
+| `due_at_utc` | When the occurrence was due |
+
+Each member is printed in the form the schedule tools print it, so an agent
+can match a wake against `meerkat_schedule_get` and
+`meerkat_schedule_occurrences`, and tell two wakes of one schedule apart
+without putting an id into its own prompt text. The line is the same for
+every delivery of the same occurrence.
+
+- It is written for a prompt action and for an event action alike.
+- It is request-only context: the model of the woken turn reads it, and it
+  is not written into the session's history. The authored prompt and the
+  event are delivered as written.
+- It is written for a delivery into a session: session targets, and an
+  identity target the session host resolves. A delivery a mob host makes (a
+  mob member's identity, a mob target) carries it for a turn-driven member
+  and not for an autonomous one (see
+  [What a wake tells its turn](#what-a-wake-tells-its-turn)).
+- It is for the model to read. Nothing reads it back, and it grants
+  nothing.
+
+In Rust the facts are `ScheduleWake` (`meerkat::ScheduleWake`,
+`ScheduleWake::for_occurrence`, `ScheduleWake::turn_context_line`), and a
+host that delivers a scheduled turn itself writes the context with
+`meerkat::surface::scheduled_turn_context`.
+
+The wake of a [WorkGraph wait](/guides/workgraph#wait-with-a-deadline) is a
+different line, `Work wait wake: `, with the wait's facts; a wait's wake is
+not a schedule's occurrence for the woken agent.
+
 ## Policies
 
 ### Misfire policy
@@ -444,6 +512,81 @@ What happens when an occurrence is materially late:
 
 - `{"type":"skip"}`: skip overdue work after the grace window
 - `{"type":"catch_up_within","window_seconds":300}`: catch up if still within the lateness window
+
+After downtime several occurrences of one schedule can be overdue at once and
+all still inside the catch-up window. By default each one fires. Give
+`"overdue": "latest_only"` beside the catch-up policy, as a member of
+`meerkat_schedule_create` or `meerkat_schedule_update` next to `misfire_policy`,
+to fire for the newest due one only:
+
+```json
+{
+  "misfire_policy": { "type": "catch_up_within", "window_seconds": 3600 },
+  "overdue": "latest_only"
+}
+```
+
+Each older occurrence that is still `pending` and was never claimed then ends
+`superseded`, and its `superseded_by_occurrence` names the occurrence that
+replaced it. Its `superseded_by_revision` holds its own schedule revision, the
+revision it ended under. Lateness past the window is still a misfire, and an
+occurrence that was already claimed is not ended this way: the overlap policy
+and the reclaim rules own it. `"overdue": "each"` is the default and need not be
+written. Use the default for a schedule that counts its runs.
+
+The choice holds for any outage and any planning horizon. Under it the planner
+resumes at the newest due time that has passed inside the window, so a missed
+due time that was never planned leaves no occurrence, and one tick after the
+outage fires once, for the newest. That occurrence says how many due times its
+wake replaces: once it fires, its `missed_due_times` is the number of due times
+before it that were never planned plus each stale occurrence that ended for it
+(and what that one stood for), and the wake's facts in the woken turn carry the
+same number. The member is absent when the wake replaces none. A schedule host plans a schedule before it claims the schedule's due
+occurrences; while a schedule's planning is still owed in a tick (many schedules
+are due at once, or its planning failed), none of its due occurrences is claimed
+for the first time and none is ended for a later one in that tick. The
+choice belongs beside `catch_up_within`: it is refused beside `skip`, the misfire
+policy object itself is unchanged, and the answers show `overdue` only for a
+schedule that set it. On update, leaving `overdue` out keeps the choice; an
+update to `skip` that names no choice gives it up. A host of an earlier release does not know
+the choice: it fires each overdue occurrence, and a schedule it rewrites loses
+the member.
+
+A schedule of any trigger can carry an expiry: give `expires_at_utc` (an RFC 3339
+UTC time) to `meerkat_schedule_create`, or set, move or remove it with
+`meerkat_schedule_update` (`null` removes it). No due time after the expiry is
+planned. A due time at or before it fires as the misfire policy allows. Once the
+expiry has passed and nothing before it is left to plan, the schedule reads
+`"ended": {"reason": "expired", "at_utc": ...}` and keeps its phase; a schedule
+whose trigger is used up (a `once` schedule that fired, an interval past its
+own end time) reads `"reason": "spent"` the same way, shortly after its last
+occurrence has ended. `meerkat_schedule_get` and each row of
+`meerkat_schedule_list` show `ended`; the phase stays `active` or `paused`,
+a pause and a resume keep the end, and an update that redefines the schedule
+clears it. The two ends
+differ in what can still be under way: a schedule that ended as `expired` can
+still have occurrences on their way (the ones planned for due times at or
+before the expiry fire or misfire as any other), while one that ended as
+`spent` has none left. A paused schedule is not planned, so a schedule whose
+expiry passes while it is paused reads as ended only after it is resumed.
+Changing the expiry is a new revision of the schedule.
+
+Limit: a schedule whose trigger was used up before this release was installed,
+or that a host of an earlier release wrote after it was used up, carries no end
+and asks for no visit. It reads as it did in the earlier release, `phase:
+active` with no `ended`, until a write of this release that plans it (a resume,
+for one) offers it a visit; the refill of that visit, some seconds later,
+records the end. Nothing fires again in between, and a host makes no pass over
+its stored schedules at start to find such schedules.
+
+The RPC methods `schedule/create` and `schedule/update` and the REST create and
+update take `expires_at_utc` and `overdue` as optional members of the requests
+they already took, and the schedule answers show them, and `ended`, as optional
+keys. In an answer `overdue` is an open value: a client reads a choice a later
+release added as it came, and the SDK clients refuse only to send one they do
+not know. The `reason` of `ended` is open in the same way: a client reads a
+reason a later release added as it came, and the schedule that carries it
+reads whole.
 
 ### Overlap policy
 
@@ -471,6 +614,227 @@ For most recurring jobs, start with:
 }
 ```
 
+## What a wake tells its turn
+
+A fired occurrence that delivers a prompt to a session or to an identity, or
+a message to a mob member, starts a turn. The host that delivers it writes a
+request-only context for that turn: text that is part of the turn's model
+requests and is never stored in the transcript. It is written again at every
+delivery, from typed facts and never from the authored prompt, which is sent
+as it was written.
+
+### The wake's own line
+
+The first line names the trigger that woke the turn: the `Scheduled wake: `
+line of [What a scheduled turn is told](#what-a-scheduled-turn-is-told).
+Under `"overdue": "latest_only"` the line also holds `missed_due_times` when
+the wake replaces earlier due times (see the misfire policy above).
+
+### What the wake reads: `read_at_wake`
+
+A schedule can hold up to 8 references to things its wakes read or name for
+the turn. `meerkat_schedule_create` and `meerkat_schedule_update` take them
+as `read_at_wake`, and the answers show the list for a schedule that has one:
+
+```json
+{
+  "read_at_wake": [
+    { "kind": "work_item", "id": "..." },
+    { "kind": "file", "path": "notes/handover.md" }
+  ]
+}
+```
+
+On update, leaving `read_at_wake` out keeps the list, an array replaces it,
+and `null` or an empty array removes it. A change to the list is not a new
+revision: each wake answers the references the schedule holds when it is
+delivered. Nothing is read when an occurrence is planned and nothing read is
+stored, so a redelivery reads again.
+
+After the wake's own line the context holds one section for each reference,
+in the schedule's order. A section is one line of typed facts and, where an
+item was read, the item's text after it (the JSON the target's own read
+answers):
+
+```text
+Read at wake: {"kind":"work_item","id":"...","outcome":"current","read_at_utc":"2026-12-01T02:00:03Z"}
+{...}
+```
+
+- **`work_item`** is read at the delivery, as the session the wake is
+  delivered to would read it: the text is what that session's own
+  `workgraph_get` answers at that moment, cut at 16 KiB (the facts then say
+  `"truncated":true`). The outcome is one of four words. `current`: the item
+  as it is now. `missing`: the target's own read finds no such item; an id
+  that names no item and an item out of the target's sight answer this one
+  word. `refused`: the target does not hold `workgraph_get`, so the item is
+  not read for it; a reference gives nobody a read their own tools do not
+  give them. `unavailable`: whether the item can be read cannot be told now,
+  which is never to be taken for "missing" or for "it may be read".
+- **`file`** names a file and does not carry it. The path goes to the turn as
+  it was given (`"outcome":"named"`), whether or not a file is there, and the
+  woken agent opens it with its own tools. The host opens no file for a wake.
+
+A reference of a kind a later release stored is kept as it is, and its
+section says `unavailable`. A write that names a kind other than these two is
+refused, as is an empty id or path, an id over 256 bytes and a path over
+1024 bytes.
+
+Each outcome is its own section's: one item that cannot be read costs only
+its section, and the wake fires. When the schedule itself cannot be read at
+the delivery, the wake fires with one line that says its references are not
+known.
+
+A work item is read through a live session's tools. Three things follow:
+
+- The host needs a reader. The stock hosts (`rkat`, `rkat-rpc`, `rkat-rest`,
+  the MCP server) attach one where they hold a WorkGraph service, over the
+  service their sessions' own tools read. A Rust host that composes its own
+  schedule adapter attaches it
+  with `SharedScheduleTargetAdapter::with_wake_reader`
+  (`meerkat::surface::workgraph_schedule_wake_reader` builds the stock one);
+  without a reader every work item answers `unavailable`.
+- A target the delivering process only stores has no tools to read through.
+  Before a work item is read for a session target, the adapter asks its
+  session host to make the target live
+  (`SurfaceScheduleSessionHost::make_wake_target_live`, a provided method
+  whose default does nothing). `rkat`, `rkat-rest` and the MCP server make
+  a stored target live by the step their own delivery runs for it, so its
+  item is read as for a live one. `rkat-rpc` does not make a stored target
+  live for the read: there, and on a host that keeps the default, the wake
+  is delivered as before and the item's section says `unavailable`; the turn
+  can still read the item with its own `workgraph_get` call. A refusal to
+  make the target live is logged and fails no wake.
+- Composing the context reads the schedule from the store once at each
+  delivery, whether or not the schedule holds references, and makes one read
+  through the tool surface for each work item it refers to.
+
+For a mob member the mob host delivers the wake itself and reads as the
+member's current session:
+
+- A turn-driven member's turn carries the wake's line and its sections.
+- A dormant member (seated, its session kept, no live session actor: the
+  ordinary state after a restart or under lazy loading) is woken before its
+  work items are read, by the same owner's wake a delivery to it makes. A
+  wake that reads no work item wakes nothing early. A refused wake is logged
+  and fails nothing: the items answer `unavailable` and the delivery is made
+  as before.
+- A member placed on another host is never live in the delivering process:
+  its wake carries the line, and each work item answers `unavailable`.
+- An autonomous member takes work through its inbox, which carries no turn
+  context. Its scheduled wake is the released delivery: the authored content
+  alone, with no line and no sections. The host logs one line for each such
+  delivery.
+
+### A condition the host checks: `condition`
+
+A schedule can name one condition, and its occurrences then fire only while
+the host says the condition is met. A condition is a name the host itself
+registered: it carries no condition text, nothing of it is evaluated, and it
+grants nothing.
+
+A condition exists only where the embedder's host registers a condition host
+(`ScheduleConditionHost`, attached with
+`ScheduleService::attach_condition_host` or
+`SharedScheduleTargetAdapter::with_condition_host`). No stock host (`rkat`,
+`rkat-rpc`, `rkat-rest`, the MCP server) registers one. The create
+and update tool schemas offer `condition` only where a condition host is
+registered. The offer follows the live host, so a host attached after
+sessions exist changes the two schemas from then on. A write that names a
+condition where none is registered, or a name the host did not register, is
+refused as an invalid schedule and stores nothing. On update, leaving
+`condition` out keeps it and `null` removes it.
+
+When an occurrence of such a schedule is claimed, the driver asks the host
+after the target probe and before the dispatch starts, for the condition the
+schedule holds then, and hands the verdict to the occurrence lifecycle
+machine, which decides:
+
+- **Met**: the delivery goes on.
+- **Not met**: the occurrence ends `skipped` and never fires. Its
+  `condition_not_met` is `true`, so a reader tells this skip from a misfire
+  policy's. No failure is recorded, and the schedule's next occurrence stays
+  planned.
+- **Cannot be told now**: a condition the host cannot judge ends nothing.
+  The claim is given back and the occurrence is asked again each tick until
+  its own misfire deadline ends it by the released rule.
+
+Only an occurrence's first dispatch is judged. An attempt whose earlier one
+recorded a dispatch start redelivers that dispatch under its recorded
+identity and asks no host.
+
+### After an expiry: `successor`
+
+A schedule with an expiry is a watch: once it has expired, nothing more comes
+of it. Give `successor`, the `schedule_id` of another schedule of the same
+store, to say what takes its place. The expired schedule's `ended` then
+names it, so a reader of the ended schedule finds its follow-up. Naming a
+successor is no redefinition: it starts, resumes and changes nothing on the
+named schedule. A successor that is deleted, that the store does not hold,
+or that is the schedule itself is refused. On update, leaving `successor`
+out keeps it and `null` removes it.
+
+A schedule that expires naming no successor owes one telling. With no
+configuration of the host, the schedule's own target is told: where the
+schedule targets a session (an exact or a resumable session), that session
+is woken once, with a short prompt and one line of the expired schedule's
+typed facts (its id, revision and name, its expiry and when the end was
+recorded). The wake says that a schedule targeting this session expired. It
+says nothing about who made the schedule: the schedule's record holds no
+maker, so the target is told whether it made the schedule or another party
+did. A target that has ended is not told: the session host states that as a
+typed fact, asked before any wake, and the expiry then stays recorded with
+nobody told. A session created separately for each occurrence, a mob action
+that names no member, and a host runnable also have nobody to tell.
+
+For a member or identity target, the mob host can deliver the wake directly.
+The wake has its own delivery key for the expired schedule and revision; a
+retry uses that key again and does not create an occurrence. If the mob host
+says it does not own the delivery, the host may resolve the identity to a
+session instead. An unavailable hosted member is not evidence that the member
+has ended. Meta also checks who held the member name between creation and the
+schedule's last write. It waits for an unread journal and does not wake a new
+holder in place of an ended private member.
+
+A host's own choice wins over that default. A Rust host attaches a
+`ScheduleExpiryHost` (`ScheduleService::attach_expiry_host`), or names one of
+its own sessions with `SharedScheduleTargetAdapter::with_expiry_fallback`:
+that session is then woken in the target's place. It is the host's own
+configuration; no schedule, tool argument or agent names it. Either way the
+telling is recorded with the schedule, so it is made once, also across a
+restart; a host whose delivery fails now is asked again thirty seconds
+later. A delivery that answers, when it is asked for the wake, that this
+host does not deliver the wake to the target session is asked again the same
+way. So a telling whose session is held from resume, is served by another
+runtime owner, or, on `rkat-mcp`, is the session of a member of a mob the
+server does not host, stays owed on this host and is asked again every thirty
+seconds, with no end while the hold stands, the other owner serves the
+session or the mob is not hosted there. A host that refuses the wake as one
+it does not deliver is not asked again.
+For session targets, these answers end a telling without making it: the host would not fire the
+schedule (the default telling is never a way around the host's schedule
+mandate gate, which is asked before anything of the target); the session
+host's typed standing says the target has ended; the target names no session
+to wake; the session host states, as the session's standing, that it never
+delivers a wake to the target session; the
+session host delivers no wake outside a fired occurrence (an embedder's own
+host that leaves that method as it is); the session host does not find the
+target session, or finds it archived, when it is asked for the wake. The
+expiry then stays recorded with nobody told, and the telling is asked for
+again only when a write of the schedule plans it again and so gives it a new
+visit. Every stock host (`rkat`,
+`rkat-rpc`, `rkat-rest`, the MCP server) composes the default and attaches
+no expiry host of its own.
+
+The RPC methods `schedule/create` and `schedule/update` and the REST create
+and update take `read_at_wake`, `condition` and `successor` as optional
+members of the requests they already took, the schedule answers show them
+for a schedule that holds them, and an occurrence answer shows
+`condition_not_met` when it is true. The Python and TypeScript clients send
+and read the same members. Unlike the tool schemas, the RPC and REST request
+schemas always name `condition`; the write is refused the same way where no
+condition host is registered.
+
 ## Schedule lifecycle
 
 Schedule phase is intentionally small:
@@ -496,12 +860,81 @@ pause.
 
 A pause for the target supersedes nothing, like a pause by name: a fire
 that was claimed and not yet dispatched is released, and a delivery already
-dispatched completes. Occurrences that came due during the pause are still
+dispatched completes. A delivery its target deferred is one of those: it is
+still asked again while its misfire window is open
+([Executor Lease And Crash Recovery](#executor-lease-and-crash-recovery)).
+Occurrences that came due during the pause are still
 pending at the resume and are resolved by the misfire policy at the first
 claim: `skip` marks them misfired, `catch_up_within` fires the ones inside
 its window. A resume by name is accepted while the target still takes no
 delivery: the schedule is active again and each fire ends as the delivery
 says.
+
+A pause, a resume and a delete name no revision: they act on the schedule
+as it is, and so do the two calls for a target. A schedule write carries
+the state it was made from, and a store refuses it when another writer
+(another process on the same store, for one) committed in between. Such an
+operation has no state of the schedule to lose, so the refusal is not its
+answer: the operation reads the schedule again and is applied again, to the
+schedule the other writer left, and a resume plans its occurrences again
+from the store. An operation the other writer already made answers what it
+answers for that state: a pause of a schedule that writer paused answers
+the paused schedule, a delete of one it deleted the deleted schedule.
+
+An update is applied again in the same way, and its caller's precondition
+is kept. Each time, the update is applied to the schedule as it is then
+read, and an update that names a revision (`expected_revision`) is refused
+when the schedule no longer holds that revision. So an update that another
+writer overtook goes on when that writer moved no revision (it renamed or
+described the schedule, for one), and both changes stand. When that writer
+revised the schedule (another trigger, target or policy), an update that
+names the earlier revision answers the revision mismatch, as it does
+without a race, and writes nothing. An update that names no revision is
+applied to the schedule the other writer left, a revise included: the
+later writer's fields stand, as they do when the two calls arrive one
+after the other.
+
+Each of these operations is applied once and at most three more times. A
+refusal of the last one is the answer, and nothing of the operation is
+written: the store's concurrency refusal
+(`ScheduleStoreError::Concurrency` from `ScheduleService`). It takes
+another writer's commit between each of the four reads and its commit to
+get there; making the call again is safe. What a caller of a surface reads
+then:
+
+| Surface | Answer after the last refusal |
+|---------|-------------------------------|
+| REST, the `/schedules` routes | `409` with the code `CONFLICT` and the store's text |
+| JSON-RPC, the `schedule/*` methods other than `schedule/call` | the internal error (`-32603`) with the store's text |
+| The schedule tools (`meerkat_schedule_*`): an agent's tool call, `schedule/call` over JSON-RPC, `POST /schedule/call` over REST, the MCP server | the tools' internal error (code `-32000`; `500` over REST) with the store's text |
+
+JSON-RPC and the schedule tools have no conflict answer of REST's kind, so
+they answer as they did before.
+
+A refusal that no other writer caused is not taken this way, and the
+service tells the two apart by a read, not by the refusal's text: after a
+refusal it reads again what the operation was applied to, the schedule and,
+for an operation that plans (a resume, an update), the schedule's pending
+occurrences. Where either differs, another writer changed it, and the
+operation is applied again to what that writer left: another planner that
+planned the same due time first, for one, or a pending occurrence written
+for it straight through the store. Where both are as the operation read
+them, it was overtaken by nobody: the store refused the write for a reason
+of its own, and neither another attempt nor a repeat of the call can change
+that. The store's rule of one occurrence for one due time is such a reason,
+for the occurrences a resume or an update plans (it takes a revision that
+already holds an occurrence, no longer pending, for a due time after its
+planning cursor; the planner of this release writes a new occurrence only
+together with that cursor, so it leaves none, and whether a store written
+by an earlier release can hold one was not established). That refusal is
+answered at once, after the one commit, as the service's internal error
+(`ScheduleDomainError::Internal`) with its own wording and the store's
+reason: REST answers `500` `INTERNAL_ERROR`, JSON-RPC `-32603`, the
+schedule tools `-32000`. So `409` on REST says one thing only: another
+writer was faster every time, and the request can be made again. The
+driver's claim of a pending occurrence between an operation's read and its
+commit refuses nothing: the occurrence was read as pending, so its due time
+is not planned again.
 
 Occurrence phase is more detailed:
 
@@ -523,6 +956,19 @@ back to the schedule, and the schedule's `superseded_ack_ids` lists the
 occurrences the latest revise or delete superseded; the next revise or delete
 replaces the list. A delivery that finishes after its occurrence was
 superseded is recorded on that occurrence and leaves the schedule as it is.
+Binding the session a schedule created into its target does not move the
+revision: the first session a `materialize_on_demand_session` target creates
+is recorded in the stored target at the revision the schedule has.
+
+The new revision's first plan starts one minute before the time it is made
+(the revise, or the resume of a schedule revised while paused). A due time at
+which an older revision already started a delivery is not planned again: it
+keeps its one occurrence, the older revision's, and its one delivery (the
+one exception, a delivery whose lease lapsed before the revise, is under
+[Executor Lease And Crash Recovery](#executor-lease-and-crash-recovery)). A due
+time whose older occurrence had no delivery started (pending, or claimed with
+no dispatch yet) is planned again under the new revision. A schedule that is
+due once and has fired plans nothing when it is revised.
 
 Use `schedule/occurrences` or `GET /schedules/{id}/occurrences` to inspect what actually fired and why.
 
@@ -588,6 +1034,58 @@ past the deadline. Only a claim with no recorded dispatch is given back. A
 reclaim of an occurrence whose earlier attempt recorded its dispatch keeps
 its claim when its dispatch cannot start, and lapses with its lease.
 
+A target can also defer a delivery after its dispatch start was recorded: it
+cannot take the delivery now and admitted nothing (a dormant mob member
+whose host is still starting, a member that takes no prompt at the moment),
+or it cannot say whether it admitted it. Through 0.9.19 such an occurrence
+kept its claim, and the target was not asked again, for the whole lease,
+which under the default 60 second lease and 30 second `skip` grace lapses
+past the misfire deadline: the occurrence ended `misfired` with nothing
+delivered. The driver now asks the target again under the same claim while
+the occurrence's misfire window is open: half a second after the deferral,
+then after twice the previous wait (1, 2, 4 seconds and so on), never after
+longer than the claim lease. Under the defaults five repeats start inside
+the window, about 0.5, 1.5, 3.5, 7.5 and 15.5 seconds after the first ask.
+Every repeat is the same attempt's: it carries the same delivery identity,
+which the target deduplicates, no claim is taken and `attempt_count` does
+not grow, so the claims an occurrence has past its misfire deadline (below)
+are all still there. No receipt is written for a deferral. The claim's lease
+is renewed while it waits, and before each repeat the driver proves, by one
+more renewal, that the claim is still its own: an occurrence whose claim has
+ended meanwhile (its schedule was deleted, for one) is asked nothing more. A
+pause does not stop the repeats: a deferred delivery is a delivery already
+dispatched, so a target that takes it inside the window gets it under the
+paused schedule too (through 0.9.19 it did not); past the window the
+occurrence waits like any other of a paused schedule, and the claim that
+follows the resume asks the late question. A deferred delivery counts as
+dispatched under `"overdue": "latest_only"` too: only pending occurrences
+are ended for a later one, so an older occurrence whose delivery was
+deferred can still be delivered inside its window when the target takes it,
+beside the later one at its own time. When the target takes the
+delivery, the admission is recorded and waited for as after a first ask. The
+tick that met the deferral succeeds, and the wait belongs to that occurrence
+alone: no other schedule's occurrence waits for it. The repeats have no cap
+of their own: each tick can claim up to its claim limit of further
+occurrences, and each one a target defers is asked again until its window
+closes, so a host with a long `catch_up_within` window and a target that is
+down asks at lease pace for every such occurrence. A driver that loses the
+executor lease keeps asking for the claims it holds, as a delivery in flight
+goes on; no other executor can take them while their leases are live. An
+occurrence a repeat ends (the target answers a failure) is counted in no
+tick report. The window is not
+widened: past the misfire deadline, which the driver reads against the
+store's time before each repeat, it asks no more, the claim lapses with its
+lease, and the rules below decide as before: the late claim asks the target
+whether it admitted the delivery. Each repeat renewed the lease, so that
+lapse comes up to one lease after the last repeat: under the defaults up to
+75.5 seconds after the claim, where through 0.9.19 it came 60 seconds after
+it. The repeats belong to the driver's process and nothing of them is
+stored. They end when the driver stops; if the process ends while a deferred
+delivery waits, the claim lapses with its lease and the late question is
+asked, as through 0.9.19. A target that defers for a long time under a long
+`catch_up_within` window is asked at lease pace once the wait has grown to
+the lease, for as long as the window is open.
+
 A reclaim after a lapsed lease follows the misfire policy unless an earlier
 attempt recorded its dispatch. With `skip`, a lapse after the grace window
 ends `misfired`. When an earlier attempt did record its dispatch:
@@ -617,6 +1115,14 @@ ends `misfired`. When an earlier attempt did record its dispatch:
 - A crash before the dispatch start was recorded leaves no evidence, and the
   policy applies as before: keeping crash recovery then needs
   `catch_up_within` with a window longer than the lease.
+
+A revise does not carry that evidence to the new revision. An occurrence
+whose delivery started, whose lease then lapsed and which is pending again
+when the schedule is revised counts, for the revise, as one with no delivery
+started: it is superseded, and the new revision plans its due time as a new
+occurrence with a delivery identity of its own. A target that admitted the
+earlier attempt can then receive that due time a second time. This is the
+at-least-once rule of a lost lease, and a revise does not narrow it.
 
 With a runtime that keeps no store, an input that completed and was archived
 looks the same as one that was never admitted: a late redelivery with only a
@@ -651,11 +1157,23 @@ When scheduling is exposed inside a running agent, the canonical tool names are:
 
 These are distinct from the host APIs (`schedule/*` over RPC and `/schedules/*` over REST).
 
-Every schedule tool that returns one schedule (`meerkat_schedule_get`, `meerkat_schedule_create`, `meerkat_schedule_update`, `meerkat_schedule_pause`, `meerkat_schedule_resume` and `meerkat_schedule_delete`) returns it in the public shape of `schedule/get`: the full trigger and target, policies, planning state and configuration, without the persistence machine state.
+`meerkat_schedule_get` returns one schedule in the public shape of `schedule/get`: the full trigger and target, policies, planning state and configuration, without the persistence machine state.
 
-`meerkat_schedule_list` returns one page of summaries, in creation order: `schedule_id`, `name`, `phase`, `revision`, `trigger` (only its `type` and `timezone`, with `trigger_chars`, when its serialized form is over 1,024 bytes), the target's kind and ids (each cut to its first 200 characters), the first 160 characters of the action text (`action_head`, with its full length in `action_chars`), and the created and updated times. Deleted schedules are not listed. The page holds 50 schedules unless `limit` asks for another size, at most 200 (a larger `limit` returns 200, and `page.has_more` says more follow); pass the reply's opaque `page.next_cursor` as `cursor` to continue. To list fewer, pass `phase` (`active` or `paused`) and/or `target_id`, an id the schedule's target names (its session, bound session, identity, mob, member, source member, flow or host runnable id), matched exactly after surrounding whitespace is trimmed; the filters apply before the page cut, and a cursor continues the same filtered listing, so pass the same filters with it. A schedule a mob member made for its own session (`current_session`) targets the member's identity, `mob_member:` followed by a JSON key, for example `mob_member:{"schema":"meerkat.schedule.mob_member_identity.v2","mob_id":"team","member":"agent-a"}`: pass that whole identity, as the schedule's `target.identity` shows it; the member id alone does not match it. A `limit` of 0, a negative or non-integer `limit`, a cursor this listing did not write, `phase: "deleted"`, or a `target_id` that is empty or only whitespace is refused. Read a schedule's whole action, policies and options with `meerkat_schedule_get`. The host listings (`schedule/list` over RPC and `GET /schedules` over REST) are unchanged: every schedule, whole. Bulk readers use them and the typed occurrence listing (`schedule/occurrences`, `GET /schedules/{id}/occurrences`) rather than the agent tools.
+A tool that writes a schedule (`meerkat_schedule_create`, `meerkat_schedule_update`, `meerkat_schedule_pause`, `meerkat_schedule_resume` and `meerkat_schedule_delete`) answers one of two things, and its `answer` argument names which: `receipt`, a short receipt of the write, or `full`, the whole schedule in the shape `meerkat_schedule_get` returns. The receipt is flat: `schedule_id`, `phase`, `revision` and `next_occurrence_ordinal`, under the names and with the values the whole schedule gives them after the write, and `changed`, whose `kind` is `created`, `updated`, `paused`, `resumed` or `deleted` (an update's `changed.fields` names the fields it set). It carries no trigger, policy or configuration, and nothing of the target's action. A create, and an update that sets the target, also answer `target`: the kind and ids of the target as the schedule holds it after the write, which is the `target` of the schedule's row in `meerkat_schedule_list`. A host can store a target in another form than the call wrote (a session that a mob member holds is stored as that member's target), so the receipt says where the schedule is aimed. Where a host keeps a schedule off an agent's own `meerkat_schedule_get`, the receipt of that agent's write is answered without `target`. A call that names no `answer` gets the answer of its surface: an agent's own tool call gets the receipt, and a host's direct call (`schedule/call` over RPC, `POST /schedule/call` over REST, the MCP server's schedule tools) gets the whole schedule, as before. An `answer` other than `receipt` or `full` is refused and nothing is written.
+
+`meerkat_schedule_list` returns one page of summaries, in creation order: `schedule_id`, `name`, `phase`, `revision`, `trigger` (only its `type` and `timezone`, with `trigger_chars`, when its serialized form is over 1,024 bytes), the target's kind and ids (each cut to its first 200 characters), the first 160 characters of the action text (`action_head`, with its full length in `action_chars`), and the created and updated times. Deleted schedules are not listed. The page holds 50 schedules unless `limit` asks for another size, at most 200 (a larger `limit` returns 200, and `page.has_more` says more follow); pass the reply's opaque `page.next_cursor` as `cursor` to continue. To list fewer, pass `phase` (`active` or `paused`) and/or `target_id`, an id the schedule's target names (its session, bound session, identity, mob, member, source member, flow or host runnable id), matched exactly after surrounding whitespace is trimmed; the filters apply before the page cut, and a cursor continues the same filtered listing, so pass the same filters with it. A schedule a mob member made for its own session (`current_session`) targets the member's identity, `mob_member:` followed by a JSON key, for example `mob_member:{"schema":"meerkat.schedule.mob_member_identity.v2","mob_id":"team","member":"agent-a"}`: pass that whole identity, as the schedule's `target.identity` shows it; the member id alone does not match it. A `limit` of 0, a negative or non-integer `limit`, a cursor this listing did not write, `phase: "deleted"`, or a `target_id` that is empty or only whitespace is refused. Read a schedule's whole action, policies and options with `meerkat_schedule_get`. The host listings (`schedule/list` over RPC and `GET /schedules` over REST) return each schedule whole. They leave out the schedules the host keeps as its own, the timers and carriers of WorkGraph [waits](/reference/workgraph-reference#waits): such a schedule is absent from a list, and a read, a change or an occurrence read that names it by id is answered exactly as an id that names nothing. Bulk readers use them and the typed occurrence listing (`schedule/occurrences`, `GET /schedules/{id}/occurrences`) rather than the agent tools.
 
 A schedule with many occurrences has a long history, and `meerkat_schedule_occurrences` returns it one page of summaries at a time, in due order: 50 occurrences unless `limit` asks for another size, at most 200 (a larger `limit` returns 200), with the opaque `cursor` from `page.next_cursor` to continue. A summary (`view: "summary"`, the default for a page) carries the occurrence's identity, timing and delivery state, the target's kind and ids, the last receipt summarized, and the first 160 characters of a runtime outcome or failure detail (`runtime_outcome.detail_head`, `failure_detail_head`): no trigger, target action or prompt. `view: "full"` returns each occurrence whole, with its trigger and target once. To read less, pass `occurrence_id` (that one occurrence whole, with all of its delivery receipts; add `view: "summary"` to shorten it), `due_after_utc` / `due_before_utc` (inclusive, RFC 3339 with any offset) or `phase`. To cover one local day, pass its first instant and its last instant, for example `2026-03-29T00:00:00+01:00` and `2026-03-29T23:59:59.999+02:00`. A receipt with stage `completed` means delivery finished, not that the target's work succeeded.
+
+The timer of a [WorkGraph wait](/guides/workgraph#wait-with-a-deadline) is
+not in a list. A wait the agent, or another caller of the same store, opened
+with `workgraph_wait` has its deadline armed by the host as a schedule of
+the host's own: a one-off named `workgraph wait <wait id>` on the host
+runnable `meerkat.workgraph.wait.v1`, due at the wait's deadline, with the
+wait's id in its label `meerkat.workgraph.wait_id`. The schedule tools do
+not list it, and a read or write of it by id answers as for an id that
+names nothing. The host deletes it when the wait's last wake has ended. How
+a wait stands is read with `workgraph_wait_status`.
 
 An agent writes a `spawn_helper` or `fork_helper` schedule only when it holds
 the mob tools as well as the schedule tools (a mob profile with both

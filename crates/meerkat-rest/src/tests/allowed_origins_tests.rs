@@ -22,7 +22,7 @@ use tower::ServiceExt as _;
 /// Bound on one request: it only turns a hang into a failure.
 const DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
-const REALM: &str = "allowed-origins";
+pub(super) const REALM: &str = "allowed-origins";
 /// A page served by another local server: another origin.
 const OTHER_ORIGIN: &str = "http://localhost:5173";
 const ALLOWED_ORIGIN: &str = "https://app.example.com";

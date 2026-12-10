@@ -84,6 +84,10 @@ pub struct IdentityImport {
     pub requester: IdentityChangeRequesterInput,
     pub export: CreatedIdentitySetExport,
     pub mode: IdentityImportMode,
+    /// The gate on tool choices the import is made under
+    /// ([`crate::identity::IdentityToolChoiceGate`]): closed, unless the
+    /// host that judged the writer handed an open one in with the write.
+    pub tool_choice_gate: crate::identity::IdentityToolChoiceGate,
 }
 
 impl IdentityImport {
@@ -98,7 +102,16 @@ impl IdentityImport {
             requester,
             export,
             mode: IdentityImportMode::Restore,
+            tool_choice_gate: crate::identity::IdentityToolChoiceGate::closed(),
         }
+    }
+
+    /// The import, under the gate on tool choices `gate`
+    /// ([`Self::tool_choice_gate`]).
+    #[must_use]
+    pub fn with_tool_choice_gate(mut self, gate: crate::identity::IdentityToolChoiceGate) -> Self {
+        self.tool_choice_gate = gate;
+        self
     }
 }
 
@@ -384,6 +397,13 @@ impl super::MobHandle {
     /// ([`IdentityChangeRefusal::AdmissionUnsettled`], retryable), a purge
     /// the mob has not restarted since, and every refusal of a change's
     /// admission.
+    ///
+    /// An import of an export one of whose records holds a tool choice
+    /// ([`crate::identity::CreatedIdentitySpec::tool_overrides`]) is
+    /// refused [`IdentityChangeRefusal::Unsupported`], naming
+    /// [`crate::identity::IDENTITY_TOOL_CHOICE_NOT_TAKEN`], with nothing
+    /// written, while the gate it is made under is closed
+    /// ([`IdentityImport::tool_choice_gate`]).
     pub async fn import_created_identities(
         &self,
         import: IdentityImport,
@@ -394,6 +414,7 @@ impl super::MobHandle {
             requester,
             export,
             mode: IdentityImportMode::Restore,
+            tool_choice_gate,
         } = import;
         if self.identity_member.is_none() {
             return Err(refused(IdentityChangeRefusal::StorageUnsupported));
@@ -421,6 +442,18 @@ impl super::MobHandle {
         }
         if export.identities.is_empty() {
             return Err(invalid("the export holds no record to restore".to_string()));
+        }
+        // A closed gate on tool choices lets through only an export none
+        // of whose records holds a tool choice: the import is refused
+        // whole, whether or not the store holds that record's row already.
+        if export.identities.iter().any(|exported| {
+            exported
+                .record
+                .spec
+                .as_ref()
+                .is_some_and(|spec| !tool_choice_gate.admits(None, &spec.tool_overrides))
+        }) {
+            return Err(refused(super::identity_change::tool_choice_not_taken()));
         }
         if export.identities.len() > crate::identity::IDENTITY_CHANGE_BATCH_MAX {
             return Err(refused(IdentityChangeRefusal::BatchTooLarge {

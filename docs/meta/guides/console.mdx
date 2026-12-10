@@ -4,7 +4,7 @@ description: "Embedded Meta console with configurable branding, grouped roster, 
 icon: "desktop"
 ---
 
-*Mirrored from Meerkat Meta main at [8a276c1512a0](https://github.com/lukacf/meerkat/commit/8a276c1512a096373abdbc56596bbe2cb4454261) on 2026-11-27; Meta version 0.9.19 at that commit.*
+*Mirrored from Meerkat Meta main at [2626efda51ba](https://github.com/lukacf/meerkat/commit/2626efda51ba7188621d8d6440d51aaedc1bf970) on 2026-12-10; Meta version 0.9.22 at that commit.*
 
 <Note>
 Folded Q&A history and the chat-only reasoning-notice filter are available starting in Meta 0.9.19. In Meta 0.9.18, neither feature is available.
@@ -253,6 +253,8 @@ The bundled console uses a small set of stable protocol surfaces:
 
 The console contract version is `0.6.0` in `console/src/lib/contract.ts` and `docs/rct/console-rest-sse-contract-v0.6.0.json`. The runtime JSON-RPC contract is separately versioned by `META_CONTRACT_VERSION`.
 
+Contract `0.6.0` also lists `meta/agent_memory/forget_in_scope` and `meta/agent_memory/purge`: a client detects them through the methods the gateway advertises in `meta/capabilities`, does not infer them from the version `0.6.0`, and does not probe by trying a destructive call.
+
 On a gateway that hosts more than one mob, a mob that is not loaded reads
 "Asleep". A mob that is asleep stays asleep while the Console shows it: the
 Console asks nothing of it until someone opens it, writes to one of its
@@ -279,6 +281,40 @@ the gating state follow the metadata store the same way: durable for
 `rpc_gateway` over persistent state or a host store realm and for
 `meta_gateway` with persistent sessions, kept for the process otherwise.
 Both reads report it as `retention`.
+
+### Session history during an active run
+
+A message or notice delivered during a run can be appended at a round
+boundary. In 0.9.21, background history reads asked the runtime store about
+every recorded append again. In 0.9.22, only unresolved appends
+need that lookup. Once a read sees a terminal input whose completion is
+finalized, its notice stays settled while the runtime remains registered
+and the member holds that session. A later failed lookup does not make it
+provisional again.
+
+Background reads for one session run one at a time, with at most one more
+pass queued. After a pass, the normal delay before another is four times the
+duration of the last pass, capped at five seconds. Consecutive retries because
+the Console log changed back off up to thirty seconds. These are delays
+between reads, not a deadline for a message to appear or for a tool round
+to finish. A restart still needs a first scan, evicted histories can be
+scanned again, and each pass that reads its session still assembles the
+settled entries for its notice snapshots.
+
+A background read that a request for a member's newest timeline page or the
+end of a run asks for ends early when the session is unchanged: its
+committed boundary, its notices and answers in the Console log and the
+outcomes of its appends are what the last complete read saw, and the member
+is settled. Such a read asks for the member's status and reads neither the
+session's document nor a page of the member's stored frames. Anything that
+moved, an append that can still settle, or a member that is not settled
+makes it read the session as before.
+
+A commit to the SQLite Console log by another connection (a checkpoint,
+ANALYZE, a write from outside) no longer makes the next read scan the
+member's stored frames from the first, or fail to be run again. The read
+asks the log to count the member's frames up to where it had read, and
+scans from the first only when one of them is gone.
 
 ## Layout
 
@@ -407,9 +443,10 @@ mob of its own, served by its own id beside the gateway's own mob: it is
 not listed there as a group and none of its members is. Its members are
 reached by a request that names it in `mob_id`, and a read over every mob
 (`mobs=*`) lists it to a caller who may address it. A mob's place comes from its creation record, so it stays
-under its creator's mob after that member was reset or left, while the
-gateway runs: a mob of a member whose session was archived is removed with
-its store at the gateway's next start. A mob created
+under its creator's mob after that member was reset or left, until it is
+removed: a mob of a member whose session was archived is removed with its
+store at its next load, at the latest the gateway's next start, unless a
+member release recorded it as kept. A mob created
 for a session that is no member's is not listed, and neither are its members:
 a temporary council's mob is such a mob. A member of a nested mob has its own
 row, chat, transcript, send, schedules and retire, and a dormant member is
@@ -656,15 +693,39 @@ calls a set timed out by the browser's clock.
 | The card says | When |
 |---------------|------|
 | **Answer needed** | The set is open and you can answer it |
-| **Sending** | Your answers, or your dismissal, are on their way; both buttons are disabled |
+| **Sending** | Your answers, or your dismissal, are on their way; both buttons are disabled. Where the gateway refused them, or its answer was lost, the card stays so until the Console has tried to read the questions again, and while another reply from this page is on its way, until that one is over too; on a slow read that takes as long as the read. If the set is still listed the card then says **Not confirmed** where the answer was lost, and **Not accepted** where the reply was refused (after a read that failed, **May be out of date** first, until the questions are read again). Three refusals are shown at once: a set that was already answered, closed or timed out (its card leaves), a part of the reply that the gateway named, and what the gateway said of you ("only a signed-in person can answer", "you no longer have permission") |
 | **Answered** ("Your answers were sent to" the agent, "which continues with them.") | The gateway confirmed your answers; the card lists what was chosen for each question |
 | **Dismissed** ("Dismissed: no answer is coming, and" the agent "was told so.") | The gateway confirmed your dismissal |
-| **Not accepted**, with one sentence that says why and what to do | The reply did not reach the agent and the set is still listed. You can change the answers and send again as soon as the card offers Send: at once, except after "only a signed-in person can answer" and "you no longer have permission", when every card stays locked until the Console has read the questions again (its next successful read; it reads every 15 seconds while the page is visible). The sentences: the questions changed after you opened them (read them again, then answer); you are not one of the people who can answer this question; only a signed-in person can answer (sign in as yourself, then send again); you no longer have permission to answer questions here (ask an administrator for the permission to decide); this browser is now signed in as someone else, or your sign-in ended (nothing was changed); the reply was not accepted and nothing was changed (the request was stopped before the gateway took it up: sign in again if you are asked to, then send again); the gateway did not accept the reply (its own sentence is under **Details**) or did not take it (the kind of its refusal is under **Details**) |
-| **Not confirmed** | The gateway's answer was lost: the Console could not confirm that your answer, or your dismissal, arrived. If the question is still listed after the next refresh, send or dismiss it again. A retry that is stopped before the gateway takes it up leaves the card as it is: it says nothing about the first reply, which may have arrived. A caller who can no longer reply on the card is told why instead |
+| **Not accepted**, with one sentence that says why and what to do | The reply did not reach the agent and the set is still listed. You can change the answers and send again as soon as the card offers Send: at once, except after "only a signed-in person can answer" and "you no longer have permission", when every card stays locked until the Console has read the questions again (its next successful read; it reads every 15 seconds while the page is visible). The sentences: part of the reply was not accepted (the gateway named the part at fault: [correct it and send again](#correcting-an-answer)); the questions changed after you opened them (read them again, then answer); you are not one of the people who can answer this question; only a signed-in person can answer (sign in as yourself, then send again); you no longer have permission to answer questions here (ask an administrator for the permission to decide); this browser is now signed in as someone else, or your sign-in ended (nothing was changed); the reply was not accepted and nothing was changed (the request was stopped before the gateway took it up: sign in again if you are asked to, then send again); the gateway did not accept the reply (its own sentence is under **Details**) or did not take it (the kind of its refusal is under **Details**) |
+| **Not confirmed** | The gateway's answer was lost: the Console could not confirm that your answer, or your dismissal, arrived. The card says so once the Console has tried to read the questions again and no other reply from this page is on its way. If the question is still listed after the next refresh, send or dismiss it again: the buttons work as soon as the questions have been read, and are disabled while they cannot be read, since nothing is sent on a list that may be out of date. A retry that is stopped before the gateway takes it up puts the card back to **Not confirmed**: it says nothing about the first reply, which may have arrived. A caller who can no longer reply on the card is told why instead |
 | **May be out of date** | The list is not current. Either a read failed ("The Console could not read the questions again just now ... It keeps trying"), or no list was read for a while, as while a reply is on its way or when the tab just came back ("The Console has not read the questions for a while ... It is reading them again"). A caller who can answer is told they can once it has |
 | **Sign in to answer** | The caller is not a signed-in person: the questions are shown and nothing can be sent. Sign in as yourself |
 | **No permission** | The gateway said you may no longer decide: no card offers Send until the Console has read the questions again. Ask an administrator for the permission to decide |
 | **Read only** | Your access to this Console is read-only: you can read the questions but not answer them |
+
+#### Correcting an answer
+
+A reply the gateway does not take because of one answer does not end the
+question set, and there is nothing to start again. The gateway names the
+answer at fault, and the card marks that question: what to correct stands
+under its prompt (for example "This choice is not one of the question's
+choices. Pick one of them, then send again." or "The written reply is too
+long: it may hold at most 280 bytes. Shorten it, then send again."), the
+question's choices are outlined, and the focus moves to the answer.
+Everything you picked and wrote stays on the card. Changing the marked
+answer removes the mark, and **Send answers** sends the corrected reply for
+the same request. The agent is told once, with the answers the gateway took.
+
+The mark is on the card the reply was sent from, and on any other card of
+the same set that holds the same answer. When the gateway names a part of
+the reply that is not the answer to a question the card shows, no question
+is marked: the card says that part of the reply was not accepted, and the
+gateway's own sentence is under **Details**. A part or a rule this Console
+does not know by name, as a later gateway may write, is shown as a reply
+the gateway did not accept, with its sentence under **Details**: no question
+is marked, and you can change the answers and send again. A set that closed
+or timed out while you were answering is never shown this way: its card
+leaves, with the line that says so (below).
 
 A set the gateway no longer lists leaves the screen with everything of it,
 whatever the reason: the Console keeps none of its text. Where its card was,
@@ -701,6 +762,52 @@ or dismissed from the Console: a reply attests the whole set, and the card
 shows only part of it. The card reads **Read only** and says to reply to the
 agent in its chat instead. A gateway older than question sets (no
 `meta/gating/questions`) shows no cards and no error.
+
+### Alerts
+
+An agent can raise an alert to a person with the `alert_user` tool (see
+[Alerts](/meta/concepts/gating#alerts)). The console shows each open alert as one
+card, in the two places a question set is shown: at the top of the
+**Pending** tab of **Approvals**, above the question sets, and in the raising
+agent's chat, above that chat's question sets. Both read the same alert. The
+Pending tab's count, the badge of **Approvals** and **Needs you** count the
+open alerts with the approvals and the question sets ("1 pending approval, 2
+alerts, 1 question set"); with an alert waiting, **Needs you** opens the
+Pending list. As for question sets, only the alerts of a list that was read
+are counted.
+
+The card is titled "Alert from" the agent, names who raised it, its status
+and its deadline, and shows the alert's words as plain text with their line
+breaks. It has one button, **Acknowledge**, and says what pressing it does:
+the agent "is told that it was acknowledged and when, not by whom", and
+that with no acknowledgement by the deadline the agent is told the alert
+timed out. Pressing the button is what tells the agent that a person read
+the alert. Opening the page, the tab or the chat tells it nothing. An alert
+cannot be dismissed or rejected. The agent's identity, the request id and
+the presented digest are under **Technical details**.
+
+| The card says | When |
+|---------------|------|
+| **Needs acknowledgement** | The alert is open and you can acknowledge it |
+| **Sending** | Your acknowledgement is on its way; the button is disabled. Where the gateway refused it, or its answer was lost, the card stays so until the Console has tried to read the alerts again, and while another acknowledgement from this page is on its way, until that one is over too; on a slow read that takes as long as the read. If the alert is still listed the card then says **Not confirmed** where the answer was lost, and **Not accepted** where the acknowledgement was refused (after a read that failed, **May be out of date** first, until the alerts are read again). Two refusals are shown at once: an alert that was already acknowledged, closed or timed out (its card leaves), and what the gateway said of you ("only a signed-in person can acknowledge", "you no longer have permission") |
+| **Acknowledged** ("You acknowledged this alert at" the time) | The gateway confirmed your acknowledgement, with its own time |
+| **Not accepted**, with one sentence that says why and what to do | The acknowledgement was not taken and the alert is still listed: the alert changed after you opened it; you are not one of the people who can acknowledge it; only a signed-in person can acknowledge; you no longer have permission; this browser is now signed in as someone else, or your sign-in ended; the request was stopped before the gateway took it up. The gateway's own sentence, where it gave one, is under **Details** |
+| **Not confirmed** | The gateway's answer was lost: the Console could not confirm that your acknowledgement arrived. The card says so once the Console has tried to read the alerts again and no other acknowledgement from this page is on its way. If the alert is still listed after the next refresh, acknowledge it again: the button works as soon as the alerts have been read, and is disabled while they cannot be read, since nothing is sent on a list that may be out of date |
+| **May be out of date** | The list of alerts is not current; the button is disabled until the Console has read it again |
+| **Sign in to acknowledge** | The caller is not a signed-in person: the alert is shown and nothing can be sent |
+| **No permission** | The gateway said you may no longer decide. Ask an administrator for the permission to decide |
+| **Read only** | Your access to this Console is read-only, or the alert's text is longer than the Console shows (the card then says so: an acknowledgement says a person read the whole alert) |
+
+An alert the gateway no longer lists leaves the screen with everything of
+it; where its card was, one line stays for about a minute ("This alert is no
+longer listed here."), and says so when the gateway refused your
+acknowledgement because the alert had just been acknowledged, withdrawn or
+timed out. An alert you acknowledged here keeps its card as **Acknowledged**,
+on the Pending tab and in the agent's chat, until the page is reloaded (the
+20 most recent). The console reads the open alerts every 15 seconds while
+the page is visible and again after each acknowledgement. A person who may
+not view the raising agent is shown no alert of it and no count. A gateway
+older than alerts (no `meta/gating/alerts`) shows no cards and no error.
 
 ### Dock — Chat panels
 
@@ -883,6 +990,35 @@ log is: across restarts for `rpc_gateway` over a state directory or a host
 store realm and for `meta_gateway` with persistent sessions, and for the
 life of the process otherwise.
 
+### Inbox
+
+An agent's details pane has an **Inbox** section: what the agent was sent
+and has not finished. It lists what is queued for the agent, what waits for
+a run and what a run has taken, what was delivered and what ended recently,
+with the sender's name first and a count per sender. It shows no text of any
+message. Ids show with **Show technical IDs**.
+
+- You see what you may see. Unless you are a named access administrator the
+  section reads "May be incomplete" on every read and lists only what agents
+  you are shown have sent that is queued, waiting or running now. A message
+  a person sent from the console, a flow step, an event or the system's
+  own input, anything from a peer outside the team, a notice that one of
+  the agent's peers was added, retired or unwired, a row whose sender is not
+  known and anything sent by an agent you are not shown are left out, and
+  the section does not say whether there is any; the delivered and recently
+  ended parts read "Not shown to you". On a console with no named
+  administrator that holds for everyone: you do not see your own message to
+  an agent in its Inbox.
+- A part that could not be read reads "Not read" with the cause. It is never
+  shown as an empty list, and a sender's count that was not read is never
+  shown as a zero.
+- The section is there for the agents of the console's own team, of a team
+  hosted beside it, and of a team an agent of the console's own team made.
+  A sender is shown as the agent of the inbox's own team, never as another
+  team's agent of the same name. The section does not wake a team: for an
+  agent whose team is not loaded it is not shown. An agent of a team nested
+  under a hosted team has no Inbox section in this version.
+
 ### Schedules
 
 An agent's details pane (**Details** in the roster, or **Inspect agent** in
@@ -976,6 +1112,13 @@ by how it came to exist.
   where you changed them. An edit can change how an agent runs but cannot
   hand it back to the profile, so Edit lists "As its profile says" only
   for an agent whose record names no way.
+- New agent and Edit have a **Tools** section: the agent's tools, by
+  family (for a new agent, those of the chosen profile). Each family
+  reads what the profile gives, what is stored for this agent, what its
+  next build mounts and what the agent has now. Under a family are its
+  single tools, each by its name. See
+  [Tools of one agent](#tools-of-one-agent) for what a person can
+  change there.
 - **Edit**, **Archive** and **Remove** are on an agent, in its roster drawer
   and in the menu of its details. Edit changes the display name, the
   instructions, the context, the labels, the profile, the peers and the
@@ -994,7 +1137,8 @@ by how it came to exist.
   so, and a new agent is created in that profile instead.
 - **Archive** stops the agent and keeps its name, its record, its
   conversation and its memory; **Unarchive** brings it back. An archive or a
-  removal of an agent that still owns mobs it created is refused: the
+  removal of an agent that still owns mobs it created (a mob a member
+  release recorded as kept does not count) is refused: the
   result says that the agent still has teams it created and that archiving
   or removing it would remove them, and its Details hold the gateway's own
   sentence. Have the agent destroy its mobs first, or keep the agent.
@@ -1094,6 +1238,74 @@ Every change carries a `request_id`: the same request under the same id
 answers the same state again and writes nothing twice (the reference states
 the limits:
 [Requests, operations and retries](/meta/api/rpc#requests-operations-and-retries)).
+
+#### Tools of one agent
+
+A profile gives every agent of it the same tools. The Tools section of
+New agent and Edit lets one agent have more than that, one tool at a
+time.
+
+- **Add a tool.** A person can add a single tool to this one agent,
+  beyond what its profile gives. The tool is chosen from the tools the
+  host makes available, by its name. The profile is not changed,
+  and no other agent of it gets the tool.
+- **Hand a tool back.** A tool that was added for this agent can be
+  handed back. The agent then has what its profile gives again, as far as
+  that tool goes.
+- **Switch a whole family on.** Where the gateway offers a family's
+  switch, an administrator can switch that family on for this one agent.
+  Nobody else can, whatever rule they are given: a person who is no
+  administrator is offered no such switch, and the section says who can
+  switch a family on. A family is never switched off for one agent.
+- **Nothing is removed.** A tool the profile gives cannot be taken from
+  one agent. The section says that removal is not supported and offers no
+  control for it.
+- A change reaches the agent the next time it is built, not in the middle
+  of what it is doing now.
+- On a host that records the tools of its members (the host of an
+  installed application does), and for a member it holds a record for, a
+  change reaches the agent only for the tools the member's record names.
+  A tool the record does not name is left out when the agent is built.
+  The save is not refused and the choice stays stored as it was saved.
+  What the agent has now is shown for a family, not for each single
+  tool, so the section does not say whether a single added tool was left
+  out; the host's log does.
+
+Who may add a tool:
+
+- An administrator of the access configuration (a person listed under
+  `admins`) can add any tool the host makes available.
+- Anyone else needs two things from the access rules: a grant for that
+  tool by name, written as the action `agent.tools.assign:<tool name>`,
+  and `agent.tool_grants.manage` on the agent. The action without a tool
+  name gives no tool. The name is compared as written: a misspelt name
+  names no tool, and a name with space at either end is refused when the
+  access configuration is validated.
+- Handing a tool back needs `agent.tool_grants.manage` on the agent, and
+  no grant for the tool.
+
+A person who may see the agent but may not add a given tool is shown the
+tool all the same, with a sentence that says why it cannot be added and
+no control. A tool of a family the profile has switched on says that
+the profile gives it already. For now only the built-in tools
+can be added one by one, where the profile has that family switched off;
+the tools of the other families the profile has off are listed and say
+that they cannot be added singly yet. An administrator can switch such a
+family on whole.
+
+Where the host lists no administrator, nobody can add a tool or hand one
+back yet, and the section says so. It does not say that someone else can: no person can,
+whatever rules they are given. An operator changes that by listing an
+administrator in the access configuration (`admins`, see
+[Access control](/meta/concepts/access-control#configuration)). After that the
+administrator can add tools, and can give other people a grant for single
+tools.
+
+The section goes by the gateway's read of the agent's tools
+([`meta/identity/tools`](/meta/api/rpc#meta%2Fidentity%2Ftools)) and saves an
+agent's choice with the agent's create or update (see
+[Tool overrides](/meta/api/rpc#tool-overrides)). A save that is refused is said
+in a sentence, with the gateway's own words under Details.
 
 ### Local action feedback
 
@@ -1196,7 +1408,7 @@ Credentials stay on the server. The console checks readiness for the selected
 agent before offering voice and checks it again before microphone capture;
 registration or model availability alone does not enable the button.
 
-Click the waveform button to start a `gpt-live-1` conversation with the
+Click the waveform button to start a `gpt-live-1.1` conversation with the
 selected agent as its background agent. Audio connects without waiting for a
 summary of that agent's context; it does not change the background agent's text model.
 The voice strip above the composer names the voice agent and shows separate
@@ -1281,7 +1493,7 @@ unrecoverable audio connection loss ends voice.
 
 The offline browser lane uses real local WebRTC peers without paid provider
 calls. The opt-in live lane starts a separate authenticated console and uses
-real `gpt-live-1`, real `gpt-5.5` background/peer calls, and original synthetic
+real `gpt-live-1.1`, real `gpt-5.5` background/peer calls, and original synthetic
 speech fixtures instead of capturing a person's microphone:
 
 ```bash
@@ -1320,13 +1532,232 @@ checks a five-second summary budget while retaining exact context values:
   console_voice_summary_live_latency_and_context_retention -- --ignored --nocapture
 ```
 
+### Work orders
+
+The **Work orders** panel (the nav entry beside WorkGraph, shown where the
+gateway serves work orders to you) lists the work orders the gateway shows
+you in one list, with one order in a detail view beside it. Agents make
+work orders, with their own tools: the panel has no form to offer work.
+[Work orders](/meta/guides/work-orders) describes what an order is.
+
+- **What is listed.** Your own orders, newest first, with the offers that
+  wait for your answer on top. An operator of the host is also listed every
+  other order of the team (see [Who sees which](#who-sees-which-work-orders)).
+- **A row** says what the work is, who offered it and who took it (or who it
+  was offered to), how it stands and when it last changed. People and agents
+  are named: an agent by its name in the roster, or by its own name where
+  the roster no longer has it, and a person by the name they sign in with.
+  Your own side of an order reads "you". Ids are technical details of the
+  detail view.
+- **The work's name.** An order about new work is named by the title its
+  offer gave. An order about a work item is named by the item's title, and
+  an order that was accepted is about the item its acceptance created. The
+  Console takes that title from the work items its WorkGraph view holds.
+  It holds none in a page that never showed WorkGraph, none of another
+  team, and by default no finished one: WorkGraph reads finished items only
+  while they are shown there. For an item it does not hold the panel
+  asks the gateway for that one item (`meta/workgraph/get`), once in the
+  session of the page, for the orders it lists, right after it read them:
+  one read by id for each such item, four at a time. Until the answer is
+  there, and where you may not read the item, the order reads "A work
+  item", never the item's id.
+- **Filters.** **Waiting for an answer**, **In progress** and **Ended**
+  filter the list by how an order stands, each with its count. **Mine**,
+  offered where every order of the team is listed, shows your own orders
+  only.
+- **The detail view** adds how the order stands in words (what was offered,
+  and what became of it), the holder's
+  result where the order was closed as completed (their own report, not a
+  check of it), the work that was asked for (the description its offer gave
+  of new work, or the description of the item the order is about, which
+  comes with the panel's read of that item; where the Console already
+  holds the item's title, the panel reads the item when the detail opens),
+  the terms of the offer, and the order's history: who did what, and when.
+- **What you can do** is in the detail view: accept or decline an offer made
+  to you, take back an offer you made, close what you accepted (naming
+  evidence recorded on the item), and end an order you offered whose holder
+  is gone. An operator ends an accepted order it is no party of where its
+  holder is gone, and can do nothing else to such an order. Ending an order
+  cannot be taken back, so the panel asks first. Every request names the
+  version of the order the panel showed, and the panel says what the gateway
+  answered.
+- **Nothing to show.** A team without orders says so in the list's place, as
+  does a filter that shows none. A list that could not be read says why and
+  offers **Retry**; a team whose mob has no work ledger says that it keeps
+  no work orders.
+- A read-only console and a candidate launch list the orders and offer no
+  action.
+
+With hosted teams the panel shows one team at a time, chosen in its header
+(see [Work orders](/meta/guides/work-orders#what-works-in-this-release)).
+
+#### Who sees which work orders
+
+The panel shows what the gateway's reads answer, and the gateway decides
+that for the signed-in caller:
+
+| Caller | Listed |
+|--------|--------|
+| A person who is no operator | The orders they are a party of: offered by them or to them. An order between two other parties is not listed, and reads as one that does not exist |
+| An operator of the host | Every order of the team: their own, and the orders between agents and other people |
+
+An operator is a caller the host's access rules give `runtime.admin`; on a
+Console whose host enforces no access control every signed-in caller is one.
+It is the caller that could already read any one order by its id: the list
+(`meta/workgraph/orders/list` with `all: true`) is that read made for each
+order of the team, and reaches no order that read does not. The gateway
+names the feature `work_orders.all.v1` in `meta/capabilities` to an
+operator, and the panel asks for the list only then; a caller who is no
+operator and asks for it is refused (`access denied: runtime.admin`). The
+gateway judges every request: a caller whose right is taken away while the
+panel is open is refused the next read of that list, a next page included,
+and the panel then shows that caller's own orders and keeps nothing it had
+read as an operator.
+
 ### Signals rail - event feed
 
 The right column shows user-meaningful signals: requests, assistant replies, peer messages, image events, relevant tool activity, and alert levels. Low-level transport envelopes, scaffold prompts, raw checksum tokens, and raw tool metadata are filtered out before reaching the user-facing view.
 
-### WorkGraph panel - Tree and Graph views
+### WorkGraph panel - Outline and Graph views
 
-The WorkGraph panel (sidebar nav entry, visible when the runtime wires a WorkGraph service) reads `meta/workgraph/snapshot` and offers two views of the same data via the Tree | Graph toggle in the panel head. Tree is the default: an indented item list with claim/close actions plus the attention-binding and recent-event sections. Graph draws a read-only layered DAG - roots leftmost, one column per parent-edge depth, solid arrows into parents, dashed amber `blocks` edges, node borders/dots in the item-status palette (pulsing blue in progress, green completed, red failed, amber blocked, struck-through cancelled). Drag to pan, wheel to zoom, Fit resets, clicking a node shows its id/status/owner detail underneath. The view caps at 200 nodes and reports the overflow; all mutations stay in the tree and attention sections.
+The WorkGraph panel (sidebar nav entry, visible when the runtime wires a
+WorkGraph service) shows the shared work ledger in two views, switched by the
+Graph | Outline toggle in the panel head. Both views show the same items.
+
+**What is shown.** The panel opens on open work: items that are open, in
+progress or blocked. Completed, cancelled and failed items are hidden, and
+the panel does not read them: the gateway counts them. The line under the
+filters says how many items are shown, how many finished ones are hidden and
+how many of those failed ("7 finished items hidden (1 failed)"), and **Show
+finished** reads and shows them, then counted by status (**Hide finished**
+hides them again). The choice holds while the page is open; a reload starts
+from the default. "Show finished items" on a goal's card reads the finished
+items too and opens that goal's in place. The figures in the strip above the
+filters count the whole ledger, whatever is shown: in progress, blocked,
+ready, to finish, and first "Finished N of M" while finished items are
+hidden (the gateway says how many finished, not how each one ended) or
+"Done N of M" with them shown. While finished items are hidden, a goal's card
+and frame say how many of its items are open ("3 open"); with them shown
+they say how many are done ("1 of 4 done"). An item is ready when the gateway
+calls it ready at the read, unless a link among the items read shows it as
+still blocked; the blocker count an item stores, which the runtime writes
+when it checks that item, is not read.
+
+While finished items are hidden the panel holds none of them, and three
+things read differently than with them shown. An open item that waits on a
+failed or cancelled item, which still holds it back, cannot name that item:
+its row, card and drawer say "Waits on an item that is not shown". The panel
+says so for an open item the gateway did not call ready when nothing it holds
+says why (no blocker among the items, every child done, its time window open
+at the time of the read); it does not say it for an item in
+progress or one whose own status is blocked. The item it waits on is most
+often a failed or cancelled one, and may also be one the signed-in person is
+not shown, or one beyond a read that was cut: the drawer names the likely
+cause as likely. An unfinished
+item under a finished goal is listed without that goal, among the other
+work. And "To finish" counts unfinished steps only, where a failed item on
+the way counted as a step. **Show finished** brings all three back. The item
+a person has open is the exception: it stays in its drawer when it finishes,
+and a link from another panel to a finished item opens it, because the panel
+reads that one item by its ID.
+
+**Filters.** The filter row narrows both views: a search over title,
+description, label, holder name and item ID; status chips with counts (In
+progress, Blocked and Ready, and Completed, Cancelled and Failed once
+finished items are shown); a Holder menu by name, with Unassigned; and a
+Label menu. Filters combine, and Clear removes them. When an item matches and
+its goal does not, the goal stays in view as a quiet context row. While
+finished items are shown, a goal whose every item is finished is listed by
+its card alone (the Graph draws its header) until it is opened; while a
+filter is set it is listed open, so that a match under it is on screen.
+Items under no goal are never folded, in either view. A filter
+only narrows what the gateway answered for the signed-in person: it cannot
+show an item that person was not given.
+
+**Outline.** Goals are cards, the ones in progress first, then blocked, open
+and (when shown) finished ones. Under a goal its items are listed by status
+and then age. A row reads the item's title, what it waits on, its priority,
+who holds it (or Unassigned), its status and its age. A row, or a goal's
+title, opens the item's drawer beside the list: its description, what blocks
+it and what it unblocks, its holder and timing, evidence, activity and
+actions. Claim and Done are on the rows too; the agents on a goal and the
+activity have their own sections. The Outline lists 200 rows and
+offers the rest with "Show all".
+
+**Graph.** Each goal is a frame holding its items. Items that depend on one
+another read left to right along their `blocks` links; items with no
+dependency wrap in rows across the pane. A link between items of two goals
+is not drawn until one of them is selected: the number on a card's corner
+counts such links, and "Draw every link between goals" in the panel menu
+draws them all. Selecting a card opens the same drawer. A link in the drawer
+to another item opens that item and brings its card into view, at the same
+zoom. **Show its
+dependencies** in the drawer (from either view) redraws the picture as that
+one item with everything that blocks it and everything it blocks, across
+goals. That picture opens as Fit shows it.
+On a pane too narrow to hold the drawer beside it (under 900 px) the drawer
+closes as the picture opens; on a wider pane the drawer stays beside the
+picture. An item that finishes while its picture is shown with the drawer
+closed is hidden with the finished items, and the picture ends at the next
+refresh; where its drawer is open the item stays, and the picture with it.
+**Back to all work** returns, with the item brought back into view.
+The keyboard focus follows each way: to the item's card, or to the drawer
+where one opens with the picture. A click on a card, or Enter on it, opens
+that item's drawer again. The wheel scrolls the picture, Ctrl
+or Cmd with the wheel zooms, dragging the background pans, and Fit shows the
+whole picture down to a quarter of full size (of a picture taller than that,
+its top). The Graph draws at most 300 cards: when more are shown it
+draws the most pressing first (in progress, blocked, the critical path,
+ready) and says how many it left out, and the filters bring the rest within
+reach.
+
+**Activity.** The ledger's events are read on request, never with the items.
+**Show activity** (under the Graph, and in the Outline's Activity section)
+reads the newest 200 events and shows a week of created and closed items,
+the latest events and the full list; **Read again** reads them anew, and so
+does a person's own refresh (the refresh button, a change made in the panel,
+docking the panel) once activity was asked for. Opening an item
+reads them for its drawer, unless they were read in the last 30 seconds. When
+the gateway cuts a page of events, the panel follows it for up to four pages
+and otherwise says that newer activity may exist; a read that was cut is
+never shown as "No activity yet". A read that found no event says "No
+activity in the recent window." unless it began at the start of the ledger:
+the window is the newest 200 sequence numbers, and those also count events
+the panel does not list.
+
+**What the panel reads, and when.** By default: the unfinished items
+(`meta/workgraph/snapshot`, up to 1,000), and the number of all items and of
+failed ones in two reads that return no item (each read is a pass over the
+ledger on the gateway, which is why there are two and not one for each
+status). The counts
+are read again when an item joined or left the unfinished ones, and for a
+person's own refresh: the refresh button, a change they make in the panel,
+docking the panel. An item that is created and finished between two reads
+never joins the unfinished ones as the panel sees them: it is counted with the
+next count. While signals that the ledger changed keep coming, the finished
+items are counted again once the last count is a minute old; the refresh
+button counts at once. A change of the layout while the panel stays on screen
+reads the unfinished items once. With finished items shown: the 1,000 most recently updated
+items of every status and, when the ledger holds more, the unfinished items
+in a second read, so that open work is never left out for a long history; a
+notice then says which finished items the panel holds. Hiding finished items
+again, or closing the last WorkGraph pane, reads nothing: the rows that are
+held are hidden, and the next refresh reads the unfinished items. An item a person has
+open that the read does not hold is read by its ID (`meta/workgraph/get`) at
+each refresh while it is open. When the WorkGraph answers that read with its
+own error the drawer closes: the gateway answers an ID no item holds, an item
+the signed-in person is not shown and a fault of the WorkGraph's store alike.
+When the read fails without the WorkGraph's answer, the item stays as an
+earlier read by its ID gave it; where no such read was made yet (the item
+finished while it was open) the drawer closes until a read gives the item,
+and then opens again by itself. When more than 1,000
+items are open the panel says that it shows a part of them. While the panel
+is docked, a change of the ledger (a WorkGraph frame, a completed WorkGraph
+tool call) reads the items again a quarter of a second later, with at most
+one read under way and one owed, and at least 2 seconds, or four times as
+long as the last read took, between two. Other activity in the Console owes
+the panel a read at most every 15 seconds. The refresh button and a
+person's own change read at once.
 
 ## Agent grouping
 
@@ -1687,10 +2118,29 @@ Primary RPC methods on `/console/rpc`:
   `meta/member_health` is the matching read (`agent.view`): lifecycle
   state, last delivery error class, and the actor-loop probe verdict with the
   open `stall_id`, from in-process reads that answer during a stall.
+- `meta/mob_status` - one read of the members of a mob the caller may view:
+  each member's work in flight, the deliveries parked behind its admission
+  and its health class, beside the limit that bounds the parked deliveries.
+  A named member the caller is shown no member under reads `hidden`, with no
+  fact, and a fact that was not read is never spelled as a zero. See
+  [`meta/mob_status`](/meta/api/rpc#meta%2Fmob_status-console).
+- `meta/member_inbox` - what one agent of a mob the caller may address was
+  sent and has not finished, by sender, as the caller is shown it
+  (`agent.view`). A name
+  the caller is not shown is answered exactly as a name no member holds. See
+  [`meta/member_inbox`](/meta/api/rpc#meta%2Fmember_inbox-console).
 - `meta/identity/warm` - builds one identity's member without a turn and
   writes its tool record, with the result and error codes of the stdio
   gateway's [`meta/identity/warm`](/meta/api/rpc#meta%2Fidentity%2Fwarm). Gated by the
   `agent.respawn` action.
+- `meta/identity/launch_preview` - a preview, which promises nothing about a
+  later start, of what the next start of the mob would do with each listed
+  agent the caller may view (create it, keep it or change its role) and of
+  where each one's session stands, read without starting anything
+  (`agent.view`). An agent the caller is not shown is not in the answer, and
+  the revision of the stored definition is answered to an administrator
+  only. See
+  [`meta/identity/launch_preview`](/meta/api/rpc#meta%2Fidentity%2Flaunch_preview).
 - `meta/retire`, `meta/respawn`, `meta/reset`, and `meta/reset_all` -
   operator lifecycle actions. Known issue, noted 2026-11-13: on Meta 0.9.9 through 0.9.14, respawning an identity on a gateway that keeps its state on disk, or on an embedding host that keeps its state on disk and uses identities, can destroy the mobs it created and its delegates. See the
   [known issue on the Meta 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/meta-v0.9.14)

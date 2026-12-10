@@ -1564,6 +1564,7 @@ fn lower_gemini_function_parameters_schema(value: &mut Value) {
             normalize_nullable_composition(obj, "oneOf");
             normalize_nullable_composition(obj, "anyOf");
             rewrite_one_of_as_any_of(obj);
+            complete_required_only_union_branches(obj);
             fold_all_of_into_parent(obj);
             retain_gemini_schema_fields(obj);
         }
@@ -1757,6 +1758,62 @@ fn rewrite_one_of_as_any_of(obj: &mut Map<String, Value>) {
         _ => {
             obj.insert("anyOf".to_string(), Value::Array(variants));
         }
+    }
+}
+
+/// "Exactly one of these properties" is commonly written as a union of
+/// branches that carry only `required` (`oneOf: [{required: ["a"]},
+/// {required: ["b"]}]` beside the parent's `properties`). The Schema proto
+/// allows `required` only on an OBJECT schema that declares the named
+/// properties itself, so Gemini refuses the whole request for such a branch
+/// (`any_of[0].required: only allowed for OBJECT type`, `property is not
+/// defined`). Each such branch is completed from the parent: it becomes an
+/// object whose `properties` are copies of the parent's (already lowered)
+/// schemas for the names it requires. A branch that requires a name the
+/// parent does not declare cannot be completed and is dropped; the dispatcher
+/// validates the real constraint at call time. An emptied union is removed.
+fn complete_required_only_union_branches(obj: &mut Map<String, Value>) {
+    let parent_properties = match obj.get("properties") {
+        Some(Value::Object(properties)) => properties.clone(),
+        _ => Map::new(),
+    };
+    let Some(Value::Array(variants)) = obj.get_mut("anyOf") else {
+        return;
+    };
+    variants.retain_mut(|variant| {
+        let Value::Object(variant) = variant else {
+            return true;
+        };
+        if variant.contains_key("properties") {
+            return true;
+        }
+        let Some(Value::Array(required)) = variant.get("required") else {
+            return true;
+        };
+        match variant.get("type") {
+            None => {}
+            Some(Value::String(kind)) if kind.eq_ignore_ascii_case("object") => {}
+            Some(_) => return true,
+        }
+        let mut properties = Map::new();
+        for name in required {
+            let Some(name) = name.as_str() else {
+                return false;
+            };
+            let Some(schema) = parent_properties.get(name) else {
+                return false;
+            };
+            properties.insert(name.to_string(), schema.clone());
+        }
+        if properties.is_empty() {
+            return false;
+        }
+        variant.insert("type".to_string(), Value::String("object".to_string()));
+        variant.insert("properties".to_string(), Value::Object(properties));
+        true
+    });
+    if variants.is_empty() {
+        obj.remove("anyOf");
     }
 }
 
@@ -2021,12 +2078,18 @@ fn inline_local_schema_refs(
                         }
                         inlined_obj.insert(
                             key.clone(),
-                            inline_local_schema_refs(
+                            meerkat_core::schema::map_schema_keyword_value(
+                                key,
                                 value,
-                                root,
-                                active_refs,
-                                depth + 1,
-                                unresolved_refs,
+                                |child, levels| {
+                                    inline_local_schema_refs(
+                                        child,
+                                        root,
+                                        active_refs,
+                                        depth + levels,
+                                        unresolved_refs,
+                                    )
+                                },
                             ),
                         );
                     }
@@ -2043,19 +2106,19 @@ fn inline_local_schema_refs(
             for (key, value) in obj {
                 mapped.insert(
                     key.clone(),
-                    inline_local_schema_refs(value, root, active_refs, depth + 1, unresolved_refs),
+                    meerkat_core::schema::map_schema_keyword_value(key, value, |child, levels| {
+                        inline_local_schema_refs(
+                            child,
+                            root,
+                            active_refs,
+                            depth + levels,
+                            unresolved_refs,
+                        )
+                    }),
                 );
             }
             Value::Object(mapped)
         }
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| {
-                    inline_local_schema_refs(item, root, active_refs, depth + 1, unresolved_refs)
-                })
-                .collect(),
-        ),
         _ => node.clone(),
     }
 }
@@ -2088,68 +2151,20 @@ fn text_event_for_part(
 
 fn validate_gemini_response_json_schema(schema: &Value, provider: Provider) -> Vec<SchemaWarning> {
     let mut warnings = Vec::new();
-    inspect_gemini_json_schema_node(schema, "", provider, &mut warnings);
+    meerkat_core::schema::visit_schema_objects(schema, |path, obj| {
+        for key in obj
+            .keys()
+            .filter(|key| !is_gemini_supported_schema_keyword(key))
+        {
+            let token = key.replace('~', "~0").replace('/', "~1");
+            warnings.push(SchemaWarning {
+                provider,
+                path: format!("{path}/{token}"),
+                message: format!("Keyword '{key}' may be ignored by Gemini responseJsonSchema"),
+            });
+        }
+    });
     warnings
-}
-
-fn inspect_gemini_json_schema_node(
-    value: &Value,
-    path: &str,
-    provider: Provider,
-    warnings: &mut Vec<SchemaWarning>,
-) {
-    match value {
-        Value::Object(obj) => {
-            for key in obj.keys() {
-                if !is_gemini_supported_schema_keyword(key) {
-                    warnings.push(SchemaWarning {
-                        provider,
-                        path: join_path(path, key),
-                        message: format!(
-                            "Keyword '{key}' may be ignored by Gemini responseJsonSchema"
-                        ),
-                    });
-                }
-            }
-
-            for (key, child) in obj {
-                match key.as_str() {
-                    // Map values are schemas keyed by arbitrary names.
-                    "properties" | "$defs" => {
-                        inspect_schema_map(child, &join_path(path, key), provider, warnings);
-                    }
-                    _ => inspect_gemini_json_schema_node(
-                        child,
-                        &join_path(path, key),
-                        provider,
-                        warnings,
-                    ),
-                }
-            }
-        }
-        Value::Array(items) => {
-            for (index, item) in items.iter().enumerate() {
-                inspect_gemini_json_schema_node(item, &join_index(path, index), provider, warnings);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn inspect_schema_map(
-    value: &Value,
-    path: &str,
-    provider: Provider,
-    warnings: &mut Vec<SchemaWarning>,
-) {
-    match value {
-        Value::Object(map) => {
-            for (name, child) in map {
-                inspect_gemini_json_schema_node(child, &join_path(path, name), provider, warnings);
-            }
-        }
-        other => inspect_gemini_json_schema_node(other, path, provider, warnings),
-    }
 }
 
 fn is_gemini_supported_schema_keyword(key: &str) -> bool {
@@ -2184,22 +2199,6 @@ fn is_gemini_supported_schema_keyword(key: &str) -> bool {
             | "propertyOrdering"
             | "nullable"
     )
-}
-
-fn join_path(prefix: &str, key: &str) -> String {
-    if prefix.is_empty() {
-        format!("/{key}")
-    } else {
-        format!("{prefix}/{key}")
-    }
-}
-
-fn join_index(prefix: &str, index: usize) -> String {
-    if prefix.is_empty() {
-        format!("/{index}")
-    } else {
-        format!("{prefix}/{index}")
-    }
 }
 
 impl GeminiClient {
@@ -2283,12 +2282,14 @@ impl GeminiClient {
                 message: "could not construct model request".to_owned(),
             })?;
             let mut diagnostics = Vec::new();
-            let response = http::execute_with_authorization(
+            let response = http::execute_with_authorization_counted(
                 http, req, check.as_ref(), &mut diagnostics,
+                prepared.and_then(meerkat_llm_core::PreparedLlmRequest::model_request_counter),
                 |_| LlmError::NetworkTimeout { duration_ms: 30000 },
             ).await;
             for diagnostic in diagnostics { yield diagnostic; }
             let response = response?;
+            let dispatch = http::response_model_request_dispatch(&response);
 
             let status_code = response.status().as_u16();
             let stream_result = if (200..=299).contains(&status_code) {
@@ -2326,6 +2327,12 @@ impl GeminiClient {
                             resp.candidates.as_deref(),
                         );
                         if let Some(usage) = resp.usage_metadata {
+                            if let Some(dispatch) = &dispatch {
+                                let mut report = meerkat_core::ModelRequestTokenUsage::new(usage.prompt_token_count, usage.candidates_token_count);
+                                report.reasoning_tokens = usage.thoughts_token_count;
+                                report.cache_read_tokens = usage.cached_content_token_count;
+                                dispatch.record_reported_usage(report);
+                            }
                             chunk_yielded.set(true);
                             yield LlmEvent::UsageUpdate {
                                 usage: meerkat_core::TurnUsage::try_from_usage(Usage {
@@ -2388,11 +2395,18 @@ impl GeminiClient {
                                                     })),
                                                     None => meta,
                                                 };
+                                                let args = match fc.args {
+                                                    Some(arguments) => serde_json::from_str::<Value>(arguments.get())
+                                                        .map_err(|error| LlmError::StreamParseError {
+                                                            message: format!("invalid Gemini function call arguments JSON: {error}"),
+                                                        })?,
+                                                    None => json!({}),
+                                                };
                                                 chunk_yielded.set(true);
                                                 yield LlmEvent::ToolCallComplete {
                                                     id,
                                                     name: fc.name,
-                                                    args: fc.args.unwrap_or(json!({})),
+                                                    args,
                                                     meta,
                                                 };
                                             }
@@ -2422,6 +2436,16 @@ impl GeminiClient {
                                                     ),
                                                 ),
                                             )
+                                        }
+                                        // Gemini finishes a candidate that calls a
+                                        // function with `STOP`, as it does a final
+                                        // answer. A response that yielded a function
+                                        // call is a tool round, and its stop says so.
+                                        // The counter is the response's: one candidate
+                                        // is requested (the request never sets
+                                        // `candidateCount`) and so one is read.
+                                        Ok(StopReason::EndTurn) if tool_call_index > 0 => {
+                                            LlmDoneOutcome::success(StopReason::ToolUse)
                                         }
                                         Ok(stop_reason) => LlmDoneOutcome::success(stop_reason),
                                         Err(error) => LlmDoneOutcome::Error { error },
@@ -2505,6 +2529,11 @@ fn gemini_blocked_categories(ratings: Option<&Value>) -> Vec<String> {
 
 /// Map one Gemini `finishReason`.
 ///
+/// `STOP` says only that the candidate ended: Gemini sends it for a final
+/// answer and for a candidate that calls a function alike. This maps the
+/// reason alone, to an end of turn; the stream turns that into a tool-use
+/// stop when the response yielded a function call.
+///
 /// The safety family (the candidate was blocked or flagged for safety,
 /// recitation, a blocklisted term or sensitive data) is a content filter.
 /// `LANGUAGE` (the candidate was flagged for an unsupported language) is not
@@ -2541,6 +2570,10 @@ fn gemini_finish_reason_stop(reason: &str) -> Result<StopReason, LlmError> {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl LlmClient for GeminiClient {
+    fn counts_model_requests(&self, _request: &meerkat_llm_core::PreparedLlmRequest) -> bool {
+        cfg!(not(target_arch = "wasm32"))
+    }
+
     async fn prepare_controller_credential(&self) -> Result<(), meerkat_core::auth::AuthError> {
         let authorizer = self
             .authorizer
@@ -2716,7 +2749,18 @@ struct GeminiFileResource {
 struct FunctionCall {
     id: Option<String>,
     name: String,
-    args: Option<Value>,
+    /// The call's arguments, kept as the JSON text the response holds.
+    ///
+    /// The text is read as a value where the call is handed on, and that
+    /// value goes to the stream adapter, which refuses arguments in which an
+    /// object uses a key the JSON layer reserves for itself
+    /// (`meerkat_core::ToolArgumentsRefusal`): such a key stays a key of the
+    /// value. The layer's own token as the first key of an object never
+    /// reaches the value: read as a value with the response, the layer
+    /// would put the JSON that key's string holds in the object's place;
+    /// kept as text, the layer refuses such an object, and the response
+    /// fails as one that is not JSON.
+    args: Option<Box<serde_json::value::RawValue>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3085,6 +3129,97 @@ mod tests {
             meerkat_models::capabilities_for(Provider::Gemini, MODEL)
                 .is_some_and(|caps| !caps.supports_mid_conversation_system_messages),
             "{MODEL}: the catalog row refuses mid-conversation System rows"
+        );
+    }
+
+    /// An operator-instruction entry of a session of a Gemini model, on this
+    /// wire. The session appends the entry at its transcript tail and its
+    /// model request places it at the end of the leading System prefix: that
+    /// request lowers, with the entry as a part of `systemInstruction` after
+    /// the prompt. The rows as the transcript holds them, which is what a
+    /// release that does not place entries sends, are refused before the
+    /// provider is called.
+    #[test]
+    fn a_placed_operator_instruction_entry_lowers_and_the_unplaced_rows_are_refused() {
+        const MODEL: &str = "gemini-3.5-flash";
+        const HEAD: &str = "You are the calendar domain agent.";
+        let client = GeminiClient::new("test-key".to_string());
+        let lower = |messages: Vec<Message>| -> Result<Value, LlmError> {
+            let mut request = LlmRequest::new(MODEL, messages);
+            request.messages = client.project_replay_messages(&request.messages)?;
+            client.build_request_body(&request)
+        };
+        let mut session = meerkat_core::Session::new();
+        session.append_system_message(HEAD);
+        session.push(Message::User(UserMessage::text("note tomorrow's agenda")));
+        session.push(Message::BlockAssistant(BlockAssistantMessage::new(
+            vec![AssistantBlock::Text {
+                text: "Tomorrow: standup at 9, dentist at 14.".to_string(),
+                meta: None,
+            }],
+            StopReason::EndTurn,
+        )));
+        session
+            .set_session_instruction(meerkat_core::SessionInstructionWrite {
+                slot: meerkat_core::InstructionSlot {
+                    namespace: meerkat_core::types::InstructionNamespace::new("app.example")
+                        .unwrap(),
+                    key: meerkat_core::types::InstructionKey::new("times").unwrap(),
+                },
+                revision: meerkat_core::InstructionRevision::new(1).unwrap(),
+                change: meerkat_core::SessionInstructionChange::Activate {
+                    body: "Give every time in 24-hour form.".to_string(),
+                    content_sha256: None,
+                },
+            })
+            .unwrap();
+        let applied = session
+            .apply_run_start_instructions(
+                meerkat_core::InstructionRunStart::FreshRun,
+                meerkat_core::InstructionLowering::LeadingPrefixOnly,
+                None,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                applied,
+                meerkat_core::RunStartInstructionOutcome::Applied { .. }
+            ),
+            "{applied:?}"
+        );
+        session.push(Message::User(UserMessage::text(
+            "what is left for tomorrow?",
+        )));
+
+        let placed = session
+            .messages_for_model_request(meerkat_core::InstructionLowering::LeadingPrefixOnly)
+            .unwrap();
+        let body = lower(placed).expect("the placed request lowers");
+        let parts = body["systemInstruction"]["parts"]
+            .as_array()
+            .expect("system instruction parts");
+        assert_eq!(parts.len(), 2, "the prompt, then the entry: {parts:?}");
+        assert_eq!(parts[0]["text"], HEAD);
+        assert!(
+            parts[1]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Give every time in 24-hour form.")),
+            "{parts:?}"
+        );
+        assert_eq!(
+            body["contents"].as_array().map(Vec::len),
+            Some(3),
+            "the conversation keeps its rows and their order"
+        );
+
+        let unplaced = session.messages_for_model_boundary().unwrap();
+        let error = lower(unplaced).expect_err("the rows as the transcript holds them are refused");
+        let LlmError::InvalidInputShape { message } = &error else {
+            panic!("expected an input-shape refusal, got {error:?}");
+        };
+        assert!(
+            message.contains("System rows must form a leading prefix"),
+            "{message}"
         );
     }
 
@@ -5200,7 +5335,11 @@ mod tests {
             vec![Message::User(UserMessage::text("hello".to_string()))],
         );
 
-        let mut stream = client.stream(&request);
+        let counter = meerkat_core::ModelRequestCounter::default();
+        let projection = client.project_replay_request(&request.messages)?;
+        let prepared = meerkat_llm_core::PreparedLlmRequest::from_projection(request, projection)
+            .with_model_request_counter(counter.clone());
+        let mut stream = client.stream_prepared(&prepared);
         let mut usage_update = None;
         while let Some(event) = stream.next().await {
             match event? {
@@ -5216,6 +5355,10 @@ mod tests {
         assert_eq!(usage.output_tokens, 5);
         assert_eq!(usage.cache_read_tokens, Some(64));
         assert_eq!(usage.cache_creation_tokens, None);
+        let mut report = meerkat_core::ModelRequestTokenUsage::new(Some(100), Some(5));
+        report.cache_read_tokens = Some(64);
+        assert_eq!(counter.count(), Some(1));
+        assert_eq!(counter.observed_requests()[0].reported_usage, Some(report));
         Ok(())
     }
 
@@ -5233,7 +5376,10 @@ mod tests {
             .ok_or("missing parts")?;
         let fc = parts[0].function_call.as_ref().ok_or("missing fc")?;
         assert_eq!(fc.name, "get_weather");
-        assert_eq!(fc.args.as_ref().ok_or("missing args")?["city"], "Tokyo");
+        assert_eq!(
+            fc.args.as_ref().ok_or("missing args")?.get(),
+            r#"{"city":"Tokyo"}"#
+        );
         Ok(())
     }
 
@@ -5573,6 +5719,129 @@ mod tests {
             done_success(&events),
             Some((StopReason::EndTurn, None)),
             "{:?}",
+            events.last()
+        );
+    }
+
+    /// Gemini finishes a candidate that calls a function with `STOP`, the
+    /// same reason it gives a final answer: it has no finish reason of its
+    /// own for a tool round. A response that yielded a function call and
+    /// finishes with `STOP` is a tool-use stop, as the same turn is on the
+    /// other providers: the stored assistant row then carries the stop of the
+    /// round it is, and the turn's completion event says `tool_use`. The
+    /// function call may arrive in the chunk that carries the finish reason
+    /// or in an earlier one. A `STOP` with text only stays an end of turn.
+    #[tokio::test]
+    async fn a_stop_finish_after_a_function_call_is_a_tool_use_stop() {
+        let function_call = r#"{"functionCall":{"name":"weather","args":{"city":"Oslo"}},"thoughtSignature":"opaque-signature"}"#;
+        let one_chunk = format!(
+            "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{function_call}]}},\"finishReason\":\"STOP\"}}],\"usageMetadata\":{{\"promptTokenCount\":3,\"candidatesTokenCount\":4}}}}\n"
+        );
+        let two_chunks = format!(
+            "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":\"Looking it up.\"}},{function_call}]}}}}]}}\n\
+             data: {{\"candidates\":[{{\"finishReason\":\"STOP\"}}],\"usageMetadata\":{{\"promptTokenCount\":3,\"candidatesTokenCount\":4}}}}\n"
+        );
+        for (shape, payload) in [
+            ("the call beside the finish reason", one_chunk),
+            ("the call in an earlier chunk", two_chunks),
+        ] {
+            let events = gemini_stream_events(payload).await;
+            let calls = events
+                .iter()
+                .filter(|event| matches!(event, LlmEvent::ToolCallComplete { .. }))
+                .count();
+            assert_eq!(calls, 1, "{shape}: the fixture yields its function call");
+            assert_eq!(
+                done_success(&events),
+                Some((StopReason::ToolUse, None)),
+                "{shape}: {:?}",
+                events.last()
+            );
+        }
+
+        let text_only = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"done\"}]},\"finishReason\":\"STOP\"}]}\n";
+        let events = gemini_stream_events(text_only.to_string()).await;
+        assert_eq!(
+            done_success(&events),
+            Some((StopReason::EndTurn, None)),
+            "a STOP with no function call stays an end of turn: {:?}",
+            events.last()
+        );
+    }
+
+    /// Where a function call's arguments go: the value read of them is
+    /// handed to the stream adapter, which refuses arguments that use a key
+    /// the JSON layer reserves for itself. The call is reported as refused,
+    /// with the size of its arguments, and its block holds neither the
+    /// arguments nor an empty object.
+    ///
+    /// Arguments in which the layer's own token is the first key of an
+    /// object never reach that value: the response fails as one that is
+    /// not JSON.
+    #[tokio::test]
+    async fn a_function_call_with_a_reserved_key_in_its_arguments_is_reported_refused() {
+        use meerkat_core::AgentLlmClient as _;
+
+        fn payload(arguments: &str) -> String {
+            format!(
+                "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"functionCall\":{{\"name\":\"weather\",\"args\":{arguments}}}}}]}},\"finishReason\":\"STOP\"}}],\"usageMetadata\":{{\"promptTokenCount\":3,\"candidatesTokenCount\":4}}}}\n"
+            )
+        }
+
+        let refused = r#"{"city":"Oslo","$serde_json::private::RawValue":"{}"}"#;
+        let (base_url, handle) = spawn_gemini_stream_stub(
+            "gemini-3.5-flash",
+            payload(refused),
+            Arc::new(Mutex::new(Vec::new())),
+        )
+        .await;
+        let client = GeminiClient::new_with_base_url("test-key".to_string(), base_url);
+        let result = meerkat_llm_core::LlmClientAdapter::new(
+            Arc::new(client),
+            "gemini-3.5-flash".to_string(),
+        )
+        .stream_response(
+            &[Message::User(UserMessage::text("hello".to_string()))],
+            &[],
+            1024,
+            None,
+            None,
+        )
+        .await
+        .expect("the response is assembled");
+        handle.abort();
+        let [reported] = result.refused_tool_arguments() else {
+            panic!("one refused call: {:?}", result.refused_tool_arguments());
+        };
+        assert_eq!(
+            reported.refusal(),
+            &meerkat_core::ToolArgumentsRefusal::ReservedKey
+        );
+        assert_eq!(reported.arguments_bytes(), refused.len());
+        let [AssistantBlock::ToolUse { id, args, .. }] = result.blocks() else {
+            panic!("one tool-use block: {:?}", result.blocks());
+        };
+        assert_eq!(reported.tool_use_id(), id.as_str());
+        assert_eq!(args.get(), "null");
+
+        let own_token = r#"{"$serde_json::private::RawValue":"{\"city\":\"Oslo\"}"}"#;
+        let events = gemini_stream_events(payload(own_token)).await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, LlmEvent::ToolCallComplete { .. })),
+            "no call is handed on: {events:?}"
+        );
+        assert!(
+            matches!(
+                events.last(),
+                Some(LlmEvent::Done {
+                    outcome: LlmDoneOutcome::Error {
+                        error: LlmError::StreamParseError { message },
+                    },
+                }) if message.contains("invalid Gemini SSE data event JSON")
+            ),
+            "the response fails as one that is not JSON: {:?}",
             events.last()
         );
     }
@@ -7528,6 +7797,90 @@ mod tests {
             "string"
         );
         assert_gemini_schema_fields_only(&parameters);
+        Ok(())
+    }
+
+    #[test]
+    fn root_union_tool_parameters_keep_every_target_shape() -> Result<(), LlmError> {
+        let path = serde_json::json!({"type": "string"});
+        let inline =
+            serde_json::json!({"type": "object", "properties": {"body": {"type": "string"}}});
+        for keyword in ["oneOf", "anyOf"] {
+            for (first, second) in [(&path, &inline), (&inline, &path)] {
+                let branches = serde_json::json!([
+                    {"type": "object", "properties": {"target": first}, "required": ["target"]},
+                    {"type": "object", "properties": {"target": second}, "required": ["target"]}
+                ]);
+                let parameters = lower_tool_parameters_via_request_builder(serde_json::json!({
+                    "type": "object", (keyword): branches
+                }))?;
+                assert_eq!(
+                    parameters,
+                    serde_json::json!({"type": "object", "anyOf": branches})
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// A union of `required`-only branches (the "exactly one of these
+    /// properties" idiom) is completed from the parent's properties so that
+    /// each branch is an OBJECT declaring what it requires; Gemini refuses
+    /// `required` on a branch without them. A branch naming an undeclared
+    /// property is dropped, and a union emptied that way disappears.
+    #[test]
+    fn test_tool_schema_parameters_complete_required_only_union_branches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "entity_id": {"type": "string", "description": "entity"},
+                "source_id": {"type": "string"},
+                "definition": {"const": "profile"}
+            },
+            "oneOf": [
+                {"required": ["entity_id"]},
+                {"required": ["source_id"]},
+                {"required": ["definition"]},
+                {"required": ["not_declared"]}
+            ]
+        });
+
+        let parameters = lower_tool_parameters_via_request_builder(schema)?;
+
+        assert!(parameters.get("oneOf").is_none(), "{parameters}");
+        let variants = parameters["anyOf"].as_array().ok_or("anyOf array")?;
+        assert_eq!(
+            variants.len(),
+            3,
+            "undeclared branch is dropped: {parameters}"
+        );
+        for (variant, name) in variants
+            .iter()
+            .zip(["entity_id", "source_id", "definition"])
+        {
+            assert_eq!(variant["type"], "object");
+            assert_eq!(variant["required"], serde_json::json!([name]));
+            assert_eq!(
+                variant["properties"][name], parameters["properties"][name],
+                "branch property is the parent's lowered schema"
+            );
+            assert_eq!(variant["properties"].as_object().map(Map::len), Some(1));
+        }
+        assert_eq!(
+            variants[2]["properties"]["definition"]["enum"],
+            serde_json::json!(["profile"])
+        );
+        assert_gemini_schema_fields_only(&parameters);
+
+        let only_undeclared = serde_json::json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "anyOf": [{"required": ["missing"]}]
+        });
+        let parameters = lower_tool_parameters_via_request_builder(only_undeclared)?;
+        assert!(parameters.get("anyOf").is_none(), "{parameters}");
+        assert_eq!(parameters["properties"]["a"]["type"], "string");
         Ok(())
     }
 

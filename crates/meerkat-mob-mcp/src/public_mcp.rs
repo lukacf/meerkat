@@ -120,6 +120,20 @@ struct MeerkatMobMemberInput {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct MeerkatMobReleaseMemberInput {
+    mob_id: String,
+    agent_identity: String,
+    /// The session the caller expects the member to be on. With it the
+    /// member is released only while it is on that session; when the seat's
+    /// occupant is on another session, or the seat is empty, the call
+    /// releases nobody and does nothing else (`release` is `stale`). A
+    /// member that holds the seat with no session is refused.
+    #[serde(default)]
+    expected_session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct MeerkatMobRespawnInput {
     mob_id: String,
     agent_identity: String,
@@ -442,12 +456,17 @@ static PUBLIC_TOOLS: &[PublicTool] = &[
     },
     PublicTool {
         name: "meerkat_mob_retire",
-        description: "Retire a mob member.",
+        description: "Retire a mob member. The answer's reporting_members names the members that reported their work to it: each is refused until it is released (meerkat_mob_release_member).",
         schema: typed_schema::<MeerkatMobMemberInput>,
     },
     PublicTool {
+        name: "meerkat_mob_release_member",
+        description: "Release an idle mob member's live session in this process. The member stays seated on its session and its next delivery wakes it, as its own operation owner. A member with work in flight is refused and nothing is interrupted. With expected_session_id the member is released only while it is on that session; when the seat's occupant is on another session, or the seat is empty, the call releases nobody and does nothing else (release is stale). A member that holds the seat and has no session (a peer-only member, or a member whose retire is under way) cannot be matched: the call is refused with the capability-unavailable error and releases nobody; a caller that is refused reads the seat again. A read of the seat that fails is answered as an error, never as stale. The answer's release says what the call did to the member (released, nothing_to_release, stale) and session_id is that member's session; reporting_members names the members that reported their work to it: each is refused until it is released too. mob_kept is true when the release recorded that the member's mob stands although the session of the member that created it is archived; keep_not_recorded says why when the call went on to the keep and did not record it: on a mob that is running the release made again, without expected_session_id, records it.",
+        schema: typed_schema::<MeerkatMobReleaseMemberInput>,
+    },
+    PublicTool {
         name: "meerkat_mob_respawn",
-        description: "Respawn a mob member with topology restore. A worker's successor starts on a new session: the mobs its earlier session created and its delegates are not carried over and end at the next start of the host.",
+        description: "Respawn a mob member with topology restore. A worker's successor starts on a new session: the mobs its earlier session created and its delegates are not carried over and end each at its next load, at the latest the next start of the host.",
         schema: typed_schema::<MeerkatMobRespawnInput>,
     },
     PublicTool {
@@ -652,6 +671,7 @@ const DISPATCH_TOOL_NAMES: &[&str] = &[
     "meerkat_mob_spawn",
     "meerkat_mob_spawn_many",
     "meerkat_mob_retire",
+    "meerkat_mob_release_member",
     "meerkat_mob_respawn",
     "meerkat_mob_wire",
     "meerkat_mob_wire_members_batch",
@@ -688,6 +708,17 @@ pub async fn handle_public_tools_call(
     name: &str,
     arguments: &Value,
 ) -> Result<Value, McpToolError> {
+    // Arguments that use a key the JSON layer reserves for itself, or that
+    // nest deeper than a value is kept, are refused where the call enters,
+    // whatever the tool: a value with such a key is not read back as it was
+    // written, a value nested near the depth the layer reads is kept in a
+    // document that cannot be read back, and a call's arguments carry
+    // values that are kept (a flow's parameters, a definition).
+    if let Some(found) = meerkat_core::JsonEntryFault::in_json_value(arguments) {
+        return Err(McpToolError::invalid_params(format!(
+            "invalid arguments: the arguments use {found}; the call was not run"
+        )));
+    }
     state.start_workgraph_flow_reconciler();
     match name {
         "meerkat_mob_create" => {
@@ -830,14 +861,33 @@ pub async fn handle_public_tools_call(
         "meerkat_mob_retire" => {
             let input: MeerkatMobMemberInput = parse_args(arguments)?;
             let mob_id = parse_mob_id(&input.mob_id)?;
-            state
-                .mob_retire(
+            let reporting = state
+                .mob_retire_reporting(
                     &mob_id,
                     meerkat_mob::AgentIdentity::from(input.agent_identity.as_str()),
                 )
                 .await
                 .map_err(|err| McpToolError::from_mob(&err))?;
-            Ok(json!(meerkat_contracts::MobRetireResult { retired: true }))
+            Ok(json!(meerkat_contracts::MobRetireMemberResult::new(
+                true,
+                reporting_members_wire(reporting),
+            )))
+        }
+        "meerkat_mob_release_member" => {
+            let input: MeerkatMobReleaseMemberInput = parse_args(arguments)?;
+            let mob_id = parse_mob_id(&input.mob_id)?;
+            let identity = meerkat_mob::AgentIdentity::from(input.agent_identity.as_str());
+            let released = state
+                .mob_release_member_expecting_wire(
+                    &mob_id,
+                    &identity,
+                    input.expected_session_id.as_deref(),
+                )
+                .await
+                .map_err(|err| McpToolError::from_mob(&err))?;
+            Ok(json!(
+                released.into_wire(input.mob_id, input.agent_identity)
+            ))
         }
         "meerkat_mob_respawn" => {
             let input: MeerkatMobRespawnInput = parse_args(arguments)?;
@@ -1454,6 +1504,20 @@ fn decode_public_profile_input(mut profile: Value) -> Result<meerkat_mob::Profil
     Ok(profile)
 }
 
+/// The wire form of the members a retire or a release leaves refused until
+/// each is released.
+fn reporting_members_wire(
+    reporting: Vec<(meerkat_mob::MobId, meerkat_mob::AgentIdentity)>,
+) -> Vec<meerkat_contracts::MobReportingMember> {
+    reporting
+        .into_iter()
+        .map(|(mob_id, member)| meerkat_contracts::MobReportingMember {
+            mob_id: mob_id.to_string(),
+            agent_identity: member.to_string(),
+        })
+        .collect()
+}
+
 fn parse_mob_id(raw: &str) -> Result<meerkat_mob::MobId, McpToolError> {
     if raw.trim().is_empty() {
         return Err(McpToolError::invalid_params("mob_id must not be empty"));
@@ -1738,10 +1802,14 @@ mod tests {
                 "{name} must be routable, advertised, and dispatched"
             );
         }
+        assert!(
+            table_names.contains("meerkat_mob_release_member"),
+            "meerkat_mob_release_member must be routable, advertised, and dispatched"
+        );
         assert_eq!(
             table_names.len(),
-            36,
-            "expected exactly 36 public tools across all surfaces"
+            37,
+            "expected exactly 37 public tools across all surfaces"
         );
     }
 
@@ -1779,6 +1847,125 @@ mod tests {
                 "{name} must fail closed as method-not-found"
             );
         }
+    }
+
+    /// A call whose arguments use a key that begins with
+    /// `$serde_json::private::` is refused where it enters this surface,
+    /// whatever the tool and wherever the key stands (a flow's activation
+    /// parameters are one place where such a value would be kept): the
+    /// answer is the invalid-params error, names the namespace and holds
+    /// nothing of the arguments. Arguments that only resemble such a key
+    /// are taken as before.
+    #[tokio::test]
+    async fn a_public_call_whose_arguments_use_a_reserved_key_is_refused_where_it_enters() {
+        let state = MobMcpState::new_in_memory();
+        for (case, arguments) in [
+            (
+                "the key behind another key in a flow's parameters",
+                json!({
+                    "mob_id": "private-notes",
+                    "flow_id": "review",
+                    "params": { "item": 1, "$serde_json::private::RawValue": "{}" }
+                }),
+            ),
+            (
+                "the key alone",
+                json!({
+                    "mob_id": "private-notes",
+                    "params": { "$serde_json::private::RawValue": "{}" }
+                }),
+            ),
+            (
+                "another key of the namespace inside an array",
+                json!({ "mob_id": "private-notes", "list": [1, { "$serde_json::private::Other": 2 }] }),
+            ),
+            (
+                "the bare namespace as a key",
+                json!({ "$serde_json::private::": "private-notes" }),
+            ),
+        ] {
+            for name in [
+                "meerkat_mob_flow_run",
+                "meerkat_mob_list",
+                "a_tool_this_surface_does_not_have",
+            ] {
+                let error = match handle_public_tools_call(&state, name, &arguments).await {
+                    Err(error) => error,
+                    Ok(answer) => panic!("{case}, {name}: the call is refused, not run: {answer}"),
+                };
+                assert_eq!(error.code, -32602, "{case}, {name}: {}", error.message);
+                assert!(
+                    error
+                        .message
+                        .contains("a key that begins with `$serde_json::private::`"),
+                    "{case}, {name}: the answer names the reserved namespace: {}",
+                    error.message
+                );
+                assert!(
+                    !error.message.contains("private-notes") && !error.message.contains("RawValue"),
+                    "{case}, {name}: the answer holds nothing of the arguments: {}",
+                    error.message
+                );
+            }
+        }
+
+        handle_public_tools_call(
+            &state,
+            "meerkat_mob_list",
+            &json!({
+                "$serde_json": 1,
+                "$serde_json::private": 2,
+                "$SERDE_JSON::PRIVATE::RawValue": 3,
+                "text": "$serde_json::private::RawValue"
+            }),
+        )
+        .await
+        .expect("arguments that only resemble such a key are taken");
+    }
+
+    /// A call whose arguments nest arrays and objects deeper than a value
+    /// is kept is refused where it enters this surface, whatever the tool:
+    /// the answer is the invalid-params error and names the bound.
+    /// Arguments nested to the bound are taken as before.
+    #[tokio::test]
+    async fn a_public_call_whose_arguments_nest_past_the_bound_is_refused_where_it_enters() {
+        /// The deepest nesting of arrays and objects that is taken.
+        const NESTING_BOUND: usize = meerkat_core::MAX_JSON_NESTING;
+
+        /// Arguments whose arrays and objects nest `depth` deep: the
+        /// arguments' object, a flow's parameters, and arrays in them.
+        fn arguments_nested(depth: usize) -> serde_json::Value {
+            let mut value = json!(1);
+            for _ in 2..depth {
+                value = serde_json::Value::Array(vec![value]);
+            }
+            json!({ "params": { "rows": value } })
+        }
+
+        let state = MobMcpState::new_in_memory();
+        for name in [
+            "meerkat_mob_flow_run",
+            "meerkat_mob_list",
+            "a_tool_this_surface_does_not_have",
+        ] {
+            let arguments = arguments_nested(NESTING_BOUND + 1);
+            let error = match handle_public_tools_call(&state, name, &arguments).await {
+                Err(error) => error,
+                Ok(answer) => panic!("{name}: the call is refused, not run: {answer}"),
+            };
+            assert_eq!(error.code, -32602, "{name}: {}", error.message);
+            assert!(
+                error.message.contains(&format!(
+                    "arrays and objects nested more than {NESTING_BOUND} deep"
+                )),
+                "{name}: the answer names the bound: {}",
+                error.message
+            );
+        }
+
+        handle_public_tools_call(&state, "meerkat_mob_list", &arguments_nested(NESTING_BOUND))
+            .await
+            .expect("arguments nested to the bound are taken");
     }
 
     /// W4 laundering ratchet: after the §17.4 sweep, every remaining
@@ -1860,6 +2047,127 @@ mod tests {
             data,
             json!({ "required": "subscribe_events", "presented": [] }),
             "data is the bare typed {{required, presented}} pair"
+        );
+    }
+
+    /// `meerkat_mob_release_member` reaches the shared mob state under the
+    /// retire scope: the owner's call answers the member it was asked for,
+    /// and a principal without the scope is denied with the typed pair.
+    #[tokio::test]
+    async fn public_release_member_reaches_the_state_under_the_retire_scope() {
+        let owner = MobMcpState::new_in_memory();
+        handle_public_tools_call(
+            &owner,
+            "meerkat_mob_create",
+            &json!({
+                "definition": {
+                    "id": "public-release-member",
+                    "profiles": {
+                        "worker": {
+                            "model": "gpt-5.4",
+                            "tools": {"comms": true}
+                        }
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("owner creates mob");
+        handle_public_tools_call(
+            &owner,
+            "meerkat_mob_spawn",
+            &json!({
+                "mob_id": "public-release-member",
+                "profile": "worker",
+                "agent_identity": "w-a",
+                "runtime_mode": "turn_driven"
+            }),
+        )
+        .await
+        .expect("spawn local member");
+
+        let member = json!({"mob_id": "public-release-member", "agent_identity": "w-a"});
+        // A member that seated nobody leaves nobody refused.
+        let answer = json!({
+            "mob_id": "public-release-member",
+            "agent_identity": "w-a",
+            // This host keeps no durable sessions: the member stays live.
+            "release": "nothing_to_release",
+            "reporting_members": [],
+            "mob_kept": false
+        });
+        // A member right after its spawn is refused retryably until its
+        // runtime binding has landed.
+        let released = tokio::time::timeout(std::time::Duration::from_mins(1), async {
+            loop {
+                let call =
+                    handle_public_tools_call(&owner, "meerkat_mob_release_member", &member).await;
+                if let Ok(released) = call {
+                    return released;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the idle member's release is admitted");
+        let mut released = released;
+        let session = released
+            .as_object_mut()
+            .and_then(|released| released.remove("session_id"));
+        assert!(
+            session.as_ref().is_some_and(serde_json::Value::is_string),
+            "the release answers the session of the member it released: {session:?}"
+        );
+        assert_eq!(
+            released, answer,
+            "the release answers the member it was asked for"
+        );
+
+        // The tool reads the expectation: a session that is not the member's
+        // releases nobody, and the member's own session is not stale.
+        let mut expecting = member.clone();
+        expecting["expected_session_id"] = json!(meerkat_core::SessionId::new().to_string());
+        let stale = handle_public_tools_call(&owner, "meerkat_mob_release_member", &expecting)
+            .await
+            .expect("a stale expectation is answered, not refused");
+        assert_eq!(
+            stale,
+            json!({
+                "mob_id": "public-release-member",
+                "agent_identity": "w-a",
+                "release": "stale",
+                "reporting_members": [],
+                "mob_kept": false
+            }),
+            "a session that is not the member's releases nobody and names no session"
+        );
+        expecting["expected_session_id"] = session.clone().expect("the member's session");
+        let matching = handle_public_tools_call(&owner, "meerkat_mob_release_member", &expecting)
+            .await
+            .expect("the member's own session is answered");
+        assert_eq!(matching["release"], "nothing_to_release");
+        assert_eq!(Some(&matching["session_id"]), session.as_ref());
+
+        let viewer = MobMcpState::new_in_memory_as(meerkat_mob::MobControlPrincipal::External(
+            meerkat_core::auth::PrincipalId::new("viewer").expect("principal id"),
+        ));
+        let mob_id = meerkat_mob::MobId::from("public-release-member");
+        let handle = owner
+            .handle_for(&mob_id)
+            .await
+            .expect("owner handle for seeded mob");
+        viewer.mob_insert_handle(mob_id, handle).await;
+        let err = handle_public_tools_call(&viewer, "meerkat_mob_release_member", &member)
+            .await
+            .expect_err("a principal without the retire scope is denied");
+        assert_eq!(
+            err.code,
+            meerkat_contracts::ErrorCode::ScopeDenied.jsonrpc_code()
+        );
+        assert_eq!(
+            err.data,
+            Some(json!({ "required": "retire", "presented": [] })),
+            "the release asks the retire scope"
         );
     }
 

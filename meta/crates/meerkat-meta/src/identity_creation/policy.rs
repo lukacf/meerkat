@@ -15,6 +15,7 @@ use super::config::{
     AuthorityFieldConfig, ChangeClass, IdentityCreationConfig, MAX_DECISION_TIMEOUT_MS,
     PeerOutcome, PeerRuleConfig, PeersConfig, PreparationConfig, PreparationMode, RequesterKind,
     RequesterSelectorConfig, ReservedKeysConfig, SelectorConfig, TimeoutsConfig,
+    ToolsApprovalConfig, ToolsRuleConfig,
 };
 use super::digest::{Sha256Digest, canonical_digest};
 use super::refusal::{PolicyRefusal, PolicyRefusalKind};
@@ -272,8 +273,22 @@ impl ApprovalRule {
         profile: &str,
         labels: &BTreeMap<String, String>,
     ) -> bool {
-        self.changes.contains(&change)
-            && self.requester.matches(requester)
+        self.changes.contains(&change) && self.selects(requester, identity, profile, labels)
+    }
+
+    /// Whether the rule's selectors select `requester` and the identity
+    /// `identity` of profile `profile` and with the authority labels
+    /// `labels`, whatever it governs. A rule for a change of an agent's
+    /// tools ([`ApprovalPolicy::tools_rules`]) names no change class and
+    /// governs by its selectors alone.
+    pub(crate) fn selects(
+        &self,
+        requester: &RequesterFacts,
+        identity: &str,
+        profile: &str,
+        labels: &BTreeMap<String, String>,
+    ) -> bool {
+        self.requester.matches(requester)
             && self.target.matches(Some(identity), Some(profile), labels)
     }
 
@@ -341,12 +356,34 @@ pub struct ApprovalPolicy {
     /// Whether a rule that names agents may only tighten
     /// ([`IdentityCreationPolicy::for_a_mob_beside_the_launch_mob`]).
     names_only_tighten: bool,
+    /// The rules for a change of an agent's tools (`approval.tools.rules`),
+    /// in declaration order: none where the policy does not hold the
+    /// member. Each names no change class.
+    tools_rules: Vec<ApprovalRule>,
+    /// The timeout of a decision on a change of tools, for a rule that
+    /// gives none of its own.
+    tools_timeout_ms: u64,
 }
 
 impl ApprovalPolicy {
     /// The rules, in declaration order.
     pub fn rules(&self) -> &[ApprovalRule] {
         &self.rules
+    }
+
+    /// The rules for a change of an agent's tools, in declaration order.
+    /// They are apart from [`Self::rules`]: such a change is no change
+    /// class, no rule of [`Self::rules`] governs it and
+    /// [`Self::default_outcome`] is never read for it. Where none of these
+    /// governs it, it is refused.
+    pub fn tools_rules(&self) -> &[ApprovalRule] {
+        &self.tools_rules
+    }
+
+    /// The timeout of a decision on a change of an agent's tools, for a
+    /// rule that gives none of its own.
+    pub fn tools_timeout_ms(&self) -> u64 {
+        self.tools_timeout_ms
     }
 
     /// The outcome when no rule governs a change.
@@ -585,6 +622,14 @@ impl IdentityCreationPolicy {
                 ));
             }
         }
+        for (index, rule) in self.approval.tools_rules.iter().enumerate() {
+            if let Some(feature) = not_served(rule.outcome.kind) {
+                return Err(refused(
+                    format!("approval.tools.rules[{index}].outcome.kind"),
+                    feature,
+                ));
+            }
+        }
         if let Some(feature) = not_served(self.approval.default.kind) {
             return Err(refused("approval.default.kind".to_owned(), feature));
         }
@@ -625,6 +670,18 @@ impl IdentityCreationPolicy {
                 &rule.target,
                 profiles,
                 &format!("approval.rules[{index}].target"),
+            )?;
+        }
+        for (index, rule) in self.approval.tools_rules.iter().enumerate() {
+            known_profiles(
+                &rule.requester.agent,
+                profiles,
+                &format!("approval.tools.rules[{index}].requester"),
+            )?;
+            known_profiles(
+                &rule.target,
+                profiles,
+                &format!("approval.tools.rules[{index}].target"),
             )?;
         }
         Ok(())
@@ -720,6 +777,14 @@ fn locate_malformed(value: &Value) -> Option<(String, String)> {
             "approval" => member
                 .get("rules")
                 .and_then(|rules| list_shape_error::<ApprovalRuleConfig>(rules, "approval.rules"))
+                .or_else(|| {
+                    member
+                        .get("tools")
+                        .and_then(|tools| tools.get("rules"))
+                        .and_then(|rules| {
+                            list_shape_error::<ToolsRuleConfig>(rules, "approval.tools.rules")
+                        })
+                })
                 .or_else(|| shape_error::<ApprovalConfig>(member, key)),
             _ => Some((String::new(), format!("unknown field `{key}`"))),
         };
@@ -897,13 +962,14 @@ fn selector_keys(peers: &PeerPolicy, approval: &ApprovalPolicy) -> BTreeSet<Stri
     for rule in &peers.rules {
         keys.extend(rule.target.labels.keys().cloned());
     }
-    for rule in &approval.rules {
+    for rule in approval.rules.iter().chain(&approval.tools_rules) {
         keys.extend(rule.requester.agent.labels.keys().cloned());
         keys.extend(rule.target.labels.keys().cloned());
     }
     let outcomes = approval
         .rules
         .iter()
+        .chain(&approval.tools_rules)
         .map(|rule| &rule.outcome)
         .chain([&approval.default]);
     for outcome in outcomes {
@@ -1188,13 +1254,49 @@ fn approval_policy(config: &ApprovalConfig) -> Result<ApprovalPolicy, PolicyRefu
         });
     }
     let default = outcome_rule(&config.default, "approval.default", &timeouts)?;
+    // The rules for a change of an agent's tools: none where the policy
+    // does not hold the member. Each names no change class.
+    let no_tools = ToolsApprovalConfig::default();
+    let tools = config.tools.as_ref().unwrap_or(&no_tools);
+    let mut tools_rules = Vec::with_capacity(tools.rules.len());
+    for (index, rule) in tools.rules.iter().enumerate() {
+        let path = format!("approval.tools.rules[{index}]");
+        tools_rules.push(ApprovalRule {
+            changes: BTreeSet::new(),
+            requester: requester_selector(&rule.requester, &format!("{path}.requester"))?,
+            target: selector(&rule.target, &format!("{path}.target"))?,
+            outcome: outcome_rule(&rule.outcome, &format!("{path}.outcome"), &timeouts)?,
+        });
+    }
+    // Absent, the timeout is the smaller of its default and the policy's
+    // maximum, which is in range whatever the maximum is. Given, it is
+    // checked like the timeouts of the change classes.
+    let tools_timeout_ms = tools
+        .timeout_ms
+        .unwrap_or(TOOLS_TIMEOUT_DEFAULT_MS.min(timeouts.max));
+    if !(1..=timeouts.max).contains(&tools_timeout_ms) {
+        return Err(refusal(
+            "approval.tools.timeout_ms",
+            PolicyRefusalKind::OutOfRange {
+                value: tools_timeout_ms,
+                min: 1,
+                max: timeouts.max,
+            },
+        ));
+    }
     Ok(ApprovalPolicy {
         rules,
         default,
         timeouts,
         names_only_tighten: false,
+        tools_rules,
+        tools_timeout_ms,
     })
 }
+
+/// The timeout of a decision on a change of an agent's tools where a
+/// policy gives none, before the policy's maximum bounds it: four hours.
+const TOOLS_TIMEOUT_DEFAULT_MS: u64 = 4 * 60 * 60 * 1000;
 
 fn outcome_rule(
     config: &ApprovalOutcomeConfig,

@@ -448,6 +448,7 @@ fn thread_reference_of(record: &ConsoleFrame) -> Option<ConsoleThreadReference> 
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod member_keyed_frame_tests {
     use super::*;
     use crate::console_aggregator::{ConsoleFrameSource, ConsoleFrameSourceKind};

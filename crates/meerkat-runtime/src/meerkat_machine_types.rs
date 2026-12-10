@@ -460,9 +460,10 @@ pub trait SessionLlmReconfigureHost: Send + Sync {
     /// first, then the preflight, and answers
     /// [`TargetSessionLlmInspection::LegacyUnverified`]; the runtime says so
     /// in a warning once per session registration. A judge's refusal that
-    /// says the levels cannot be read now is handed back after the preflight
-    /// has passed, never before: a target that cannot be built fails with
-    /// the preflight's error. Such a host may build two clients for one look
+    /// says the levels cannot be read now and may be read later (the
+    /// refusal's own `is_retryable`) is handed back after the preflight has
+    /// passed, never before: a target that cannot be built fails with the
+    /// preflight's error. Such a host may build two clients for one look
     /// (one in its judge, one in its preflight).
     async fn inspect_target_session_llm_identity(
         &self,
@@ -473,10 +474,11 @@ pub trait SessionLlmReconfigureHost: Send + Sync {
             .provider_params
             .as_ref()
             .is_some_and(|params| params.reasoning_effort.is_some());
-        // The judge's refusal that says the levels cannot be read now waits
-        // for the preflight: handed back, it lets a committed handoff be
-        // carried out, and that must be a handoff onto a target whose client
-        // can be built.
+        // The judge's refusal that says the levels cannot be read now, and
+        // may be read later, waits for the preflight: handed back, it lets a
+        // committed handoff be carried out, and that must be a handoff onto
+        // a target whose client can be built. A refusal that cannot pass by
+        // itself is handed back at once, as any definite refusal is.
         let levels_unreadable = if carries_level {
             match self
                 .judge_requested_target_session_llm_identity(session_id, target_identity)
@@ -484,7 +486,7 @@ pub trait SessionLlmReconfigureHost: Send + Sync {
             {
                 Ok(()) => None,
                 Err(RuntimeDriverError::ReasoningEffortRefused(refusal))
-                    if refusal.reason.is_transient() =>
+                    if refusal.is_retryable() =>
                 {
                     Some(refusal)
                 }
@@ -723,6 +725,14 @@ pub(crate) enum MeerkatMachineCommand {
     ListActiveInputs {
         session_id: SessionId,
     },
+    // The whole session's inputs as rows without content: the same witness
+    // read as the terminal-status reads (live snapshot when registered,
+    // durable rows otherwise), listed and counted. A runtime read riding the
+    // `ListActiveInputs` catalog input; it adds no machine input.
+    ListSessionInputs {
+        session_id: SessionId,
+        ended_tail: usize,
+    },
     ReconfigureSessionLlmIdentity {
         session_id: SessionId,
         previous_identity: Box<meerkat_core::SessionLlmIdentity>,
@@ -880,6 +890,11 @@ pub(crate) enum MeerkatMachineCommand {
         admission_requirement: crate::accept::AdmissionRequirement,
         member_residency: MemberResidencyExpectation,
         expected_attachment: Option<RuntimeExecutorAttachmentWitness>,
+        /// The delivery marks the claim of a peer message held, kept on the
+        /// accepted input's row. Empty for every other input.
+        peer_message_marks: meerkat_core::comms::PeerMessageMarks,
+        /// Set by the host's urgent operator notice entries only.
+        operator_notice: Option<crate::input::OperatorNoticeMark>,
     },
     AcceptWithoutWake {
         session_id: SessionId,
@@ -927,6 +942,10 @@ pub(crate) enum MeerkatMachineCommandResult {
         #[cfg_attr(not(test), allow(dead_code))]
         admission_signal: crate::driver::ephemeral::PostAdmissionSignal,
     },
+    /// The accept command's input stands admitted and a later step of the
+    /// command failed. Only the unflattened ingress dispatch answers it: the
+    /// command door every other caller uses turns it into the error.
+    AcceptAdmittedThenFailed(crate::meerkat_machine::AdmittedThenFailed),
     Unit,
     Bool(bool),
     Spawned(bool),
@@ -938,6 +957,7 @@ pub(crate) enum MeerkatMachineCommandResult {
     ),
     RunTerminalStatus(crate::terminal_status::Sourced<crate::terminal_status::RunTerminalReport>),
     ActiveInputs(Vec<InputId>),
+    SessionInputs(crate::session_inputs::SessionInputsRead),
     LlmReconfigured(SessionLlmReconfigureReport),
     VisibilityRevision(meerkat_core::ToolScopeRevision),
     VisibilityPublished(meerkat_core::SessionToolVisibilityState),
@@ -985,6 +1005,10 @@ pub fn canonical_meerkat_machine_runtime_internal_manifest() -> IndexSet<&'stati
         .collect()
 }
 
+/// The manifest of the machine's runtime-internal inputs: the published
+/// list ([`MeerkatMachineRuntimeInternalInput`]) and the inputs classified
+/// after it ([`MeerkatMachineLaterRuntimeInternalInput`]), each from its
+/// typed classification records.
 #[doc(hidden)]
 #[must_use]
 pub fn canonical_meerkat_machine_runtime_internal_input_variant_manifest()
@@ -992,6 +1016,11 @@ pub fn canonical_meerkat_machine_runtime_internal_input_variant_manifest()
     canonical_meerkat_machine_runtime_internal_classifications()
         .into_iter()
         .map(|record| record.input.input_variant())
+        .chain(
+            canonical_meerkat_machine_later_runtime_internal_classifications()
+                .into_iter()
+                .map(|record| record.input.input_variant()),
+        )
         .collect()
 }
 
@@ -1574,6 +1603,214 @@ meerkat_machine_runtime_internal_inputs!(
     ],
 );
 
+/// One runtime-internal input classified after the published list
+/// ([`MeerkatMachineLaterRuntimeInternalInput`]), with its owner group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MeerkatMachineLaterRuntimeInternalClassificationRecord {
+    pub input: MeerkatMachineLaterRuntimeInternalInput,
+    pub reason: MeerkatMachineRuntimeInternalReason,
+}
+
+macro_rules! meerkat_machine_later_runtime_internal_inputs {
+    ($($reason:ident => [$($variant:ident),+ $(,)?]),+ $(,)?) => {
+        /// The runtime-internal inputs the MeerkatMachine gained after
+        /// 0.9.19.
+        ///
+        /// [`MeerkatMachineRuntimeInternalInput`] is a published,
+        /// exhaustive enum: a consumer may match it with one arm for each
+        /// member and no wildcard arm, so it holds the members it was
+        /// published with and gains none. A runtime-internal input the
+        /// machine gains is classified HERE, with the same typed record of
+        /// its owner group. This list is `#[non_exhaustive]`: it grows
+        /// without breaking a consumer's match. The two lists are
+        /// disjoint, and together they are the manifest of the machine's
+        /// runtime-internal inputs
+        /// ([`canonical_meerkat_machine_runtime_internal_input_variant_manifest`]),
+        /// which the parity rows hold against the machine's declaration
+        /// member for member.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[non_exhaustive]
+        pub enum MeerkatMachineLaterRuntimeInternalInput {
+            $($($variant),+),+
+        }
+
+        impl MeerkatMachineLaterRuntimeInternalInput {
+            pub const ALL: &'static [Self] = &[
+                $($(Self::$variant),+),+
+            ];
+
+            pub const CLASSIFICATIONS: &'static [MeerkatMachineLaterRuntimeInternalClassificationRecord] = &[
+                $($(
+                    MeerkatMachineLaterRuntimeInternalClassificationRecord {
+                        input: Self::$variant,
+                        reason: MeerkatMachineRuntimeInternalReason::$reason,
+                    },
+                )+)+
+            ];
+
+            #[must_use]
+            pub const fn input_variant(self) -> MeerkatMachineInputVariant {
+                match self {
+                    $($(Self::$variant => MeerkatMachineInputVariant::$variant,)+)+
+                }
+            }
+
+            #[must_use]
+            pub const fn reason(self) -> MeerkatMachineRuntimeInternalReason {
+                match self {
+                    $(
+                        $(Self::$variant)|+ => MeerkatMachineRuntimeInternalReason::$reason,
+                    )+
+                }
+            }
+        }
+    };
+}
+
+meerkat_machine_later_runtime_internal_inputs!(
+    // The outcome of an accepted peer input that ended unfinished: the
+    // session's peer interaction handle applies the sender's and the
+    // receiver's records, the claim and the settlement; the session's
+    // driver reports the end where it abandons the input.
+    PeerRequestLifecycle => [
+        PeerMessageSent,
+        PeerMessageEndAnswerArrived,
+        PeerMessageReceived,
+        PeerInputEnded,
+        PeerEndAnswerClaimed,
+        PeerMessageInputSettled,
+        PeerMarkedInputSessionEnded,
+    ],
+    // A failed live-context bootstrap forgoes its reserved history prefix:
+    // the channel's context drain applies it before the rows queued during
+    // the call.
+    LiveExecutionLifecycle => [
+        ForgoLiveContextBootstrap,
+    ],
+    // An agent's declaration that it takes no action: the session's
+    // turn-state handle records it for the running turn, and takes a
+    // resumed run that had declared to its boundary without a model
+    // request.
+    RunExecutionLifecycle => [
+        DeclareNoAction,
+        ResumeDeclaredNoAction,
+    ],
+    // The replay a live channel's close started: begun by the close's own
+    // task before its first await (`MeerkatMachine::begin_live_close_replay`)
+    // and ended by that replay's custody, on every way out.
+    LiveTopologyReconfiguration => [
+        BeginLiveCloseReplay,
+        EndLiveCloseReplay,
+    ],
+    // The starter fact of a background operation and its classifier, applied
+    // by the operations registry on its own instance: declared for the
+    // agent's own fresh start, settled before every end (the machine keeps
+    // the fact only for an end the job's own attempt observed), asked when a
+    // completion is about to wake the session.
+    OperationLifecycle => [
+        ClassifyOperationStarterContinuation,
+        DeclareOperationStarterJob,
+        SettleOperationStarterJob,
+    ],
+    // The reset of the job-end turn chain: the session's driver hands every
+    // admitted input's kind and origin, and the machine decides.
+    InputQueueLifecycle => [
+        ResetStarterContinuationChain,
+    ],
+    // Whether a job of the session's own agent is still owed its end's turn,
+    // asked by the operations registry of its own instance.
+    OperationLifecycle => [
+        ClassifyOperationStarterOutstanding,
+    ],
+    // Whether an ended starter job's turn may be asked as a resume of the
+    // starting run's retained work, asked by the operations registry of its
+    // own instance.
+    OperationLifecycle => [
+        ClassifyOperationStarterResume,
+    ],
+    // The reservation of a job-end turn that the retained-work carrier
+    // delivers, applied by the session's driver under the continuation
+    // arm's bound, one per wake that hands an end over.
+    InputQueueLifecycle => [
+        ReserveStarterJobEndedTurn,
+    ],
+    // The settle of a job-end turn's open reservation, applied by the
+    // session's driver: the place is kept when the wake committed a new
+    // delivery and given back when it did not.
+    InputQueueLifecycle => [
+        SettleStarterJobEndedTurnReservation,
+    ],
+    // The delivery owner's refusal of an ended starter job's committed
+    // delivery, applied by the operations registry on its own instance.
+    OperationLifecycle => [
+        ReleaseOperationStarterDelivery,
+    ],
+    // The admission plan of a job-end continuation, asked by the runtime's
+    // admission in place of `ResolveAdmissionPlan`.
+    InputQueueLifecycle => [
+        ResolveStarterJobEndAdmissionPlan,
+    ],
+    // The empty-resume verdict while a job of the session's own agent is
+    // still owed its end's turn: the registration keeps serving.
+    SessionUnregisterDrainLifecycle => [
+        KeepEmptyResumeForStarterJob,
+    ],
+    // The job ends a model boundary placed in a request and no completed run
+    // has taken yet, applied by the operations registry on its own instance:
+    // where a run's boundary lists from, the carry of what the boundary
+    // placed in a request, and the take when the run that carried commits
+    // as completed.
+    OperationLifecycle => [
+        ClassifyAgentCompletionToldThrough,
+        CarryAgentCompletionCursor,
+        CommitAgentCarriedCompletions,
+        ClassifyAgentCompletionCarryOutstanding,
+    ],
+    // The empty-resume verdict while a job end that a run carried is
+    // still taken by no completed run: the registration keeps serving.
+    SessionUnregisterDrainLifecycle => [
+        KeepEmptyResumeForCarriedJobEnd,
+    ],
+    // The urgent operator notice and the acknowledgement of an input,
+    // applied by the session's driver: the notice's admission beside the
+    // queue admission, the acknowledgement through
+    // `MeerkatMachine::acknowledge_input`, and the two recovery inputs when
+    // a stored row carries the facts.
+    InputQueueLifecycle => [
+        AdmitUrgentOperatorNotice,
+        AcknowledgeInput,
+        RecoverOperatorNotice,
+        RecoverInputAcknowledgement,
+    ],
+    // Whether an end is still untold (a completion that wakes stands on the
+    // feed above the agent's applied cursor), asked by the operations
+    // registry of its own instance when its registration ends.
+    OperationLifecycle => [
+        ClassifyCompletionNoticeOwed,
+    ],
+    // The durability verdict of an unregister whose operations registry
+    // answered that an end is untold: the operations snapshot is kept for
+    // the next registration. Asked in place of
+    // `ResolveRuntimeOpsLifecycleDurability`.
+    OperationLifecycle => [
+        ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd,
+    ],
+    // A sender's record of its own peer sends and of what their addressees
+    // reported, applied by the session's comms runtime through the
+    // peer-interaction handle.
+    PeerRequestLifecycle => [
+        PeerSendRecorded,
+        PeerSendStateObserved,
+    ],
+    // A registration's input recovery records, on its live authority, an
+    // input of the stored run cursor that it discarded while the cursor's
+    // run was marked resumable (`recover_inputs_after_runtime_authority`).
+    RunExecutionLifecycle => [
+        RecordRecoveryDiscardedCursorInput,
+    ],
+);
+
 macro_rules! meerkat_machine_fieldless_runtime_internal_inputs {
     ($($authority:ident => [$($variant:ident),+ $(,)?]),+ $(,)?) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1686,6 +1923,15 @@ pub fn canonical_meerkat_machine_runtime_internal_classifications()
     MeerkatMachineRuntimeInternalInput::CLASSIFICATIONS.to_vec()
 }
 
+/// The typed classification records of the runtime-internal inputs
+/// classified after the published list.
+#[doc(hidden)]
+#[must_use]
+pub fn canonical_meerkat_machine_later_runtime_internal_classifications()
+-> Vec<MeerkatMachineLaterRuntimeInternalClassificationRecord> {
+    MeerkatMachineLaterRuntimeInternalInput::CLASSIFICATIONS.to_vec()
+}
+
 /// Closed typed manifest of supervisor bridge wire command kinds
 /// (`meerkat_contracts::wire::supervisor_bridge::BridgeCommand` variants).
 ///
@@ -1753,6 +1999,10 @@ pub enum SupervisorBridgeCommandKind {
     // admitted and served by the host daemon, as `ReleaseMember` is.
     RecordMemberInstructionTarget,
     ReleaseMemberInstructionTarget,
+    // Protocol V7 (a placed member that is being retired): the
+    // host-addressed quiesce of its session, admitted and served by the
+    // host daemon, as `ReleaseMember` is.
+    QuiesceMember,
 }
 
 impl SupervisorBridgeCommandKind {
@@ -1796,6 +2046,7 @@ impl SupervisorBridgeCommandKind {
         Self::ReadMemberVisibleTools,
         Self::RecordMemberInstructionTarget,
         Self::ReleaseMemberInstructionTarget,
+        Self::QuiesceMember,
     ];
 
     /// Wire enum variant identifier this kind mirrors.
@@ -1841,6 +2092,7 @@ impl SupervisorBridgeCommandKind {
             Self::ReadMemberVisibleTools => "ReadMemberVisibleTools",
             Self::RecordMemberInstructionTarget => "RecordMemberInstructionTarget",
             Self::ReleaseMemberInstructionTarget => "ReleaseMemberInstructionTarget",
+            Self::QuiesceMember => "QuiesceMember",
         }
     }
 
@@ -1890,9 +2142,8 @@ impl SupervisorBridgeCommandKind {
             | Self::MemberOperatorRequest
             | Self::HostFeatures
             | Self::RecordMemberInstructionTarget
-            | Self::ReleaseMemberInstructionTarget => {
-                SupervisorBridgeCommandAdmissionRoute::NotMemberAddressed
-            }
+            | Self::ReleaseMemberInstructionTarget
+            | Self::QuiesceMember => SupervisorBridgeCommandAdmissionRoute::NotMemberAddressed,
         }
     }
 
@@ -1953,10 +2204,12 @@ impl SupervisorBridgeCommandKind {
             // V7: the effect-free feature probe, answered by the host
             // daemon's serving loop like `HostStatus`, and a placed member's
             // operator-instruction record and release, served by it like
-            // `ReleaseMember`.
+            // `ReleaseMember`. So is the quiesce of a placed member that is
+            // being retired.
             | Self::HostFeatures
             | Self::RecordMemberInstructionTarget
-            | Self::ReleaseMemberInstructionTarget => {
+            | Self::ReleaseMemberInstructionTarget
+            | Self::QuiesceMember => {
                 SupervisorBridgeCommandRealization::RealizedOffDrain {
                 by: OffDrainResponder::HostDaemon,
                 }
@@ -2375,6 +2628,7 @@ impl MeerkatMachineCommandVariant {
             Self::InteractionTerminalStatus => Some(MeerkatMachineCatalogInput::InputState),
             Self::RunTerminalStatus => Some(MeerkatMachineCatalogInput::InputState),
             Self::ListActiveInputs => Some(MeerkatMachineCatalogInput::ListActiveInputs),
+            Self::ListSessionInputs => Some(MeerkatMachineCatalogInput::ListActiveInputs),
             Self::ReconfigureSessionLlmIdentity => {
                 Some(MeerkatMachineCatalogInput::ReconfigureSessionLlmIdentity)
             }
@@ -2567,7 +2821,8 @@ const fn meerkat_machine_command_classification(
                 MeerkatMachineCatalogInput::InputState,
             )
         }
-        MeerkatMachineCommandVariant::ListActiveInputs => {
+        MeerkatMachineCommandVariant::ListActiveInputs
+        | MeerkatMachineCommandVariant::ListSessionInputs => {
             MeerkatMachineCommandClassification::CatalogInput(
                 MeerkatMachineCatalogInput::ListActiveInputs,
             )

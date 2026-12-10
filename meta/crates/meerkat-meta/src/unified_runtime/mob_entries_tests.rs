@@ -2119,3 +2119,182 @@ async fn the_read_of_a_stores_creation_changes_nothing_of_a_store_an_earlier_rel
         "the ordinary open changes the bytes of the store"
     );
 }
+
+/// One mob's cross-gateway link documents are named so that no other mob's
+/// start with its prefix, and one member's so that no other member's start
+/// with its key: each name is given with its length first.
+#[test]
+fn a_mobs_link_documents_are_not_the_start_of_another_mobs() {
+    use super::cross_mob::{cross_gateway_link_key, cross_gateway_link_prefix};
+
+    let of_the_shorter = cross_gateway_link_prefix("desk");
+    assert!(cross_gateway_link_key("desk", "alice", "peer").starts_with(&of_the_shorter));
+    for other in ["desk-b", "desks", "desk/"] {
+        let key = cross_gateway_link_key(other, "alice", "peer");
+        assert!(
+            !key.starts_with(&of_the_shorter),
+            "{key} is not under {of_the_shorter}"
+        );
+    }
+    assert_ne!(
+        cross_gateway_link_key("desk", "a/b", "c"),
+        cross_gateway_link_key("desk", "a", "b/c"),
+        "a member and a peer that spell the same text name two links"
+    );
+}
+
+/// A mob created under an id finds no cross-gateway link an earlier mob of
+/// that id left with the host: the release before the create removes them
+/// by the id's own prefix, and the links of a mob whose id starts with that
+/// id stay. The documents here are of a format this build does not read,
+/// so the new mob's first load leaves them alone and only the release can
+/// have removed one.
+#[tokio::test]
+async fn a_mob_created_under_an_id_finds_no_link_an_earlier_mob_of_that_id_left() {
+    use super::cross_mob::{CROSS_GATEWAY_LINK_PREFIX, cross_gateway_link_key};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let host = host(&temp, definition("host")).await;
+    let store = Arc::clone(host.persistent_metadata());
+    let created = definition("second");
+    let id = created.id.to_string();
+    let left = cross_gateway_link_key(&id, "alice", "peer");
+    let of_another_mob = cross_gateway_link_key(&format!("{id}-b"), "alice", "peer");
+    for key in [&left, &of_another_mob] {
+        store
+            .set_realm_document(key, Some(r#"{"v":0}"#))
+            .await
+            .expect("the host's store keeps realm documents");
+    }
+
+    let second_id = second_mob(&host, created).await;
+    assert_eq!(second_id.to_string(), id);
+
+    let kept = store
+        .realm_document_keys(CROSS_GATEWAY_LINK_PREFIX)
+        .await
+        .expect("read the link documents");
+    assert_eq!(
+        kept,
+        vec![of_another_mob],
+        "the earlier mob's link is gone and the other mob's stays"
+    );
+}
+
+/// A mob is handed the links its gateway recorded at its entry's load
+/// whether it runs or not. A second mob of the host is stopped before the
+/// host holds an entry for it (the table's follower is held, so no pass
+/// makes the entry while the mob still runs), and the store holds one link
+/// document of this build's format that names a member the mob does not
+/// hold. The first request for the mob loads its entry, and the document is
+/// gone: the load judged it, so the mob that does not run was handed its
+/// links. (No start hands them again.)
+#[tokio::test]
+async fn a_mob_that_does_not_run_is_handed_its_recorded_links_at_its_entrys_load() {
+    use super::cross_mob::{
+        CROSS_GATEWAY_LINK_PREFIX, CROSS_GATEWAY_LINK_VERSION, CrossGatewayLink,
+        cross_gateway_link_key,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let host = host(&temp, definition("host")).await;
+    let store = Arc::clone(host.persistent_metadata());
+    host.hold_the_follower_of_host_mobs_in_tests().await;
+    let second_id = second_mob(&host, definition("second")).await;
+    set_of(&host)
+        .mob_stop(&second_id)
+        .await
+        .expect("the second mob is stopped");
+    assert!(
+        host.mob_entry_in_tests(&second_id).is_none(),
+        "the host holds no entry for the second mob before the first request for it"
+    );
+
+    let peer = meerkat_core::comms::TrustedPeerDescriptor::test_only_unsigned(
+        "other-gateway/worker/peer",
+        "6f1c0c9e-5d0b-4a7e-9d1a-3b2f4c5d6e7f",
+        "inproc://other-gateway/worker/peer",
+    )
+    .expect("a peer descriptor");
+    let link = CrossGatewayLink {
+        v: CROSS_GATEWAY_LINK_VERSION,
+        mob_id: second_id.to_string(),
+        member: "nobody".to_string(),
+        peer_name: "other-gateway/worker/peer".to_string(),
+        peer_id: peer.peer_id,
+        peer_address: peer.address.clone(),
+        contact: peer,
+    };
+    let key = cross_gateway_link_key(second_id.as_str(), "nobody", "other-gateway/worker/peer");
+    let document = serde_json::to_string(&link).expect("the link as a document");
+    store
+        .set_realm_document(&key, Some(&document))
+        .await
+        .expect("the host's store keeps realm documents");
+
+    assert!(
+        host.resolve_mob(Some(&second_id)).await.is_ok(),
+        "the mob that does not run resolves"
+    );
+    let kept = store
+        .realm_document_keys(CROSS_GATEWAY_LINK_PREFIX)
+        .await
+        .expect("read the link documents");
+    assert_eq!(
+        kept,
+        Vec::<String>::new(),
+        "the load judged the link of a mob that does not run and removed it"
+    );
+    shut_down(&host, &[&second_id]).await;
+}
+
+/// The slot a mob runtime carries for its gateway's link records. A slot
+/// that was never filled (a runtime composed without a gateway's metadata
+/// store) removes nothing and fails nothing: an unwire through it is the
+/// unwire it was. A filled slot removes the link's document, from the
+/// store it was filled with first.
+#[tokio::test]
+async fn an_unfilled_link_slot_removes_nothing_and_a_filled_one_removes_its_link() {
+    use super::cross_mob::{CrossGatewayLinkRecords, cross_gateway_link_key};
+    use crate::runtime::PersistentMetadataStore;
+
+    let store: Arc<dyn PersistentMetadataStore> = Arc::new(InMemoryMetadataStore::new());
+    let key = cross_gateway_link_key("desk", "alice", "peer");
+    store
+        .set_realm_document(&key, Some("{}"))
+        .await
+        .expect("the store keeps realm documents");
+
+    let unfilled = CrossGatewayLinkRecords::default();
+    unfilled
+        .forget("desk", "alice", "peer")
+        .await
+        .expect("an unfilled slot fails nothing");
+    assert_eq!(
+        store.realm_document(&key).await.expect("read").as_deref(),
+        Some("{}"),
+        "an unfilled slot removes nothing"
+    );
+
+    let filled = CrossGatewayLinkRecords::default();
+    filled.attach(Arc::clone(&store));
+    filled.attach(Arc::new(InMemoryMetadataStore::new()));
+    filled
+        .forget("desk", "bob", "peer")
+        .await
+        .expect("forget a link that was never recorded");
+    assert_eq!(
+        store.realm_document(&key).await.expect("read").as_deref(),
+        Some("{}"),
+        "another member's link stays"
+    );
+    filled
+        .forget("desk", "alice", "peer")
+        .await
+        .expect("forget the link");
+    assert_eq!(
+        store.realm_document(&key).await.expect("read"),
+        None,
+        "the filled slot removes the link's document from its first store"
+    );
+}

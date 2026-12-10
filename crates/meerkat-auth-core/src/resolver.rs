@@ -1112,6 +1112,32 @@ fn credential_phase_from_snapshot(
         .flatten()
 }
 
+/// Take the stored record `loaded` over the credential the lease holds,
+/// when the AuthMachine says so
+/// ([`meerkat_core::take_marked_tokens_over_refused_credential_for_identity`]).
+/// Offered only for a record of this credential that is valid and newer
+/// than the lease's publication by its durable marker; the machine answers
+/// from the record's publication time and its own state, and its restore of
+/// the lease from this record is the same step. Answers whether it was
+/// taken.
+#[cfg(not(target_arch = "wasm32"))]
+fn take_stored_publication_over_a_refused_credential(
+    auth_lease: &meerkat_core::handles::GeneratedAuthLeaseHandle,
+    binding: &ValidatedBinding,
+    loaded: &PersistedTokens,
+) -> Result<bool, ProviderAuthError> {
+    meerkat_core::take_marked_tokens_over_refused_credential_for_identity(
+        auth_lease,
+        binding.credential_identity(),
+        loaded,
+    )
+    .map_err(|error| {
+        ProviderAuthError::SourceResolutionFailed(format!(
+            "AuthMachine stored-publication take failed: {error}"
+        ))
+    })
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
 async fn restore_marked_token_lifecycle_if_absent(
@@ -1138,6 +1164,21 @@ async fn restore_marked_token_lifecycle_if_absent(
             &snapshot,
             &TokenKey::from_credential_identity(binding.credential_identity()),
         ) == durable_marker::AuthLeaseDurableMarkerRelation::TokenNewer;
+    // A lease that requires a new sign-in takes a record of its credential
+    // published after the credential it holds: another process's later
+    // sign-in. The AuthMachine decides, from the record's publication time
+    // alone, and restores the lease from this very record in the same step
+    // (the store is not read again). The record is this credential's own
+    // (the marker relation refuses a record that names another token key or
+    // whose expiry is not the stored one), and it is taken at most once:
+    // the restore makes its time the lease's own, so when its credential is
+    // refused in turn the same record is no longer later.
+    if !absent
+        && !later_than_withdrawn
+        && take_stored_publication_over_a_refused_credential(auth_lease, binding, loaded)?
+    {
+        return Ok(());
+    }
     if !(absent || later_than_withdrawn) {
         return Ok(());
     }
@@ -4244,8 +4285,522 @@ mod tests {
         let snapshot = auth_lease.snapshot(&lease_key);
         assert!(snapshot.credential_present);
         assert_eq!(
-            snapshot.generation, 1,
-            "the lease generation never goes back"
+            snapshot.generation, 2,
+            "another publication than the withdrawn one advances the lease's generation"
+        );
+    }
+
+    /// Wait until the wall clock has passed `published_at_millis`, the
+    /// publication time of a lease or a record: a publication made after
+    /// this returns is strictly later. A wait on that fact, not a pause.
+    #[cfg(feature = "workspace-tests")]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wait_until_the_clock_passes(published_at_millis: Option<u64>) {
+        let Some(published_at_millis) = published_at_millis else {
+            return;
+        };
+        while (chrono::Utc::now().timestamp_millis().max(0) as u64) <= published_at_millis {
+            std::thread::yield_now();
+        }
+    }
+
+    /// A lease that requires a new sign-in, and the stored records of its
+    /// credential. The fixture: this process published a sign-in, stored it,
+    /// and the provider then refused it.
+    #[cfg(feature = "workspace-tests")]
+    #[cfg(not(target_arch = "wasm32"))]
+    struct RefusedSignIn {
+        store: Arc<EphemeralTokenStore>,
+        binding: ValidatedBinding,
+        key: TokenKey,
+        lease_key: LeaseKey,
+        auth_lease: Arc<MutableAuthLeaseHandle>,
+        env: ResolverEnvironment,
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    #[cfg(not(target_arch = "wasm32"))]
+    impl RefusedSignIn {
+        async fn new(realm: &str) -> Self {
+            let store = Arc::new(EphemeralTokenStore::new());
+            let binding = simple_secret_binding_in(
+                realm,
+                CredentialSourceSpec::ManagedStore,
+                "managed_chatgpt_oauth",
+            );
+            let key = TokenKey::from_auth_binding(binding.auth_binding_ref());
+            let lease_key = LeaseKey::from_credential_identity(binding.credential_identity());
+            let own = chatgpt_oauth_tokens("refused-own-access");
+            let auth_lease = MutableAuthLeaseHandle::from_snapshot_for(
+                lease_key.clone(),
+                AuthLeaseSnapshot {
+                    phase: Some(AuthLeasePhase::ReauthRequired),
+                    expires_at: Some(meerkat_core::persisted_token_expires_at_epoch_secs(&own)),
+                    credential_present: true,
+                    generation: 1,
+                    credential_published_at_millis: None,
+                    adopted_marker_generation: None,
+                    released_publication_at_millis: None,
+                },
+            );
+            store
+                .save(
+                    &meerkat_core::AdmissionGuard::none(),
+                    &key,
+                    &auth_lease.mark_tokens_lifecycle_published_for_test(&own),
+                )
+                .await
+                .unwrap();
+            let env = ResolverEnvironment::testing()
+                .with_provider_auth_persistence(test_provider_auth_persistence(store.clone()))
+                .with_auth_lease_handle(auth_lease.generated());
+            Self {
+                store,
+                binding,
+                key,
+                lease_key,
+                auth_lease,
+                env,
+            }
+        }
+
+        /// Another process signs in and stores its sign-in: a record of
+        /// this credential published by that process's own lease, later
+        /// than everything before it (the publication the host's lease
+        /// holds, which is the latest record it took).
+        async fn another_process_stores(&self, secret: &str) {
+            wait_until_the_clock_passes(
+                self.auth_lease
+                    .snapshot(&self.lease_key)
+                    .credential_published_at_millis,
+            );
+            self.store
+                .save(
+                    &meerkat_core::AdmissionGuard::none(),
+                    &self.key,
+                    &mark_lease_tokens_lifecycle_published_for_test(
+                        &self.lease_key,
+                        &chatgpt_oauth_tokens(secret),
+                        1,
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+
+        async fn resolve(&self) -> Result<String, ProviderAuthError> {
+            resolve_simple_secret(
+                &self.binding.auth_profile().source,
+                &self.env,
+                &self.binding,
+            )
+            .await
+        }
+
+        fn phase(&self) -> Option<AuthLeasePhase> {
+            self.auth_lease.snapshot(&self.lease_key).phase
+        }
+
+        /// The provider refuses the credential the lease holds now.
+        fn refuse(&self) {
+            self.auth_lease
+                .generated()
+                .mark_reauth_required(&self.lease_key)
+                .expect("the lease is marked");
+        }
+    }
+
+    /// A provider lease that requires a new sign-in takes a sign-in another
+    /// process stored after the refused one, and serves it. Its own stored
+    /// record, the one that was refused, is not such a record: before the
+    /// other process signs in the lease stays refused.
+    ///
+    /// No loop: when the provider refuses the taken sign-in too, the lease
+    /// is marked again and the same record is not taken a second time,
+    /// however often it is read. A still later sign-in is taken in its turn.
+    #[cfg(feature = "workspace-tests")]
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn managed_store_oauth_lease_requiring_a_new_sign_in_takes_a_later_publication_once() {
+        let fixture = RefusedSignIn::new("refused-later-publication").await;
+        let refused = fixture.auth_lease.snapshot(&fixture.lease_key);
+
+        // Only the refused sign-in is stored.
+        for _ in 0..2 {
+            let error = fixture
+                .resolve()
+                .await
+                .expect_err("the sign-in was refused");
+            assert!(
+                matches!(
+                    error,
+                    ProviderAuthError::Auth(AuthError::UserReauthRequired)
+                ),
+                "{error:?}"
+            );
+            assert_eq!(fixture.auth_lease.snapshot(&fixture.lease_key), refused);
+        }
+
+        // Another process signs in.
+        fixture.another_process_stores("later-sign-in-access").await;
+        assert_eq!(
+            fixture
+                .resolve()
+                .await
+                .expect("the later sign-in is served"),
+            "later-sign-in-access"
+        );
+        let taken = fixture.auth_lease.snapshot(&fixture.lease_key);
+        assert_eq!(taken.phase, Some(AuthLeasePhase::Valid));
+        assert!(taken.credential_present);
+        assert_eq!(
+            taken.generation,
+            refused.generation + 1,
+            "another sign-in over a refused one advances the generation, as a sign-in made \
+             in this process does"
+        );
+        assert_eq!(
+            taken.adopted_marker_generation,
+            Some(1),
+            "the record keeps the generation its own process marked it with"
+        );
+        let (Some(taken_at), Some(refused_at)) = (
+            taken.credential_published_at_millis,
+            refused.credential_published_at_millis,
+        ) else {
+            panic!("both publications carry a time: {taken:?} {refused:?}");
+        };
+        assert!(
+            taken_at > refused_at,
+            "the lease's publication is the record's: {taken:?}"
+        );
+
+        // The provider refuses that sign-in too: the same record is not
+        // taken again.
+        fixture.refuse();
+        let refused_again = fixture.auth_lease.snapshot(&fixture.lease_key);
+        assert_eq!(refused_again.phase, Some(AuthLeasePhase::ReauthRequired));
+        for _ in 0..3 {
+            let error = fixture.resolve().await.expect_err("a record is taken once");
+            assert!(
+                matches!(
+                    error,
+                    ProviderAuthError::Auth(AuthError::UserReauthRequired)
+                ),
+                "{error:?}"
+            );
+            assert_eq!(
+                fixture.auth_lease.snapshot(&fixture.lease_key),
+                refused_again,
+                "reading the refused record again changes nothing"
+            );
+        }
+
+        // A still later sign-in is taken in its turn.
+        fixture.another_process_stores("third-sign-in-access").await;
+        assert_eq!(
+            fixture
+                .resolve()
+                .await
+                .expect("the third sign-in is served"),
+            "third-sign-in-access"
+        );
+        assert_eq!(fixture.phase(), Some(AuthLeasePhase::Valid));
+    }
+
+    /// A record that names another credential is never offered to the
+    /// lease: stored under this credential's key but published for another
+    /// account's lease, it is refused as stale before the lease is asked,
+    /// and the lease keeps requiring a new sign-in, although the record is
+    /// later than the refused sign-in.
+    #[cfg(feature = "workspace-tests")]
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn managed_store_oauth_lease_requiring_a_new_sign_in_never_takes_another_accounts_record()
+    {
+        let fixture = RefusedSignIn::new("refused-other-account").await;
+        let refused = fixture.auth_lease.snapshot(&fixture.lease_key);
+        let other = simple_secret_binding_in(
+            "refused-other-account-b",
+            CredentialSourceSpec::ManagedStore,
+            "managed_chatgpt_oauth",
+        );
+        let other_lease_key = LeaseKey::from_credential_identity(other.credential_identity());
+        assert_ne!(other_lease_key, fixture.lease_key);
+        wait_until_the_clock_passes(refused.credential_published_at_millis);
+        fixture
+            .store
+            .save(
+                &meerkat_core::AdmissionGuard::none(),
+                &fixture.key,
+                &mark_lease_tokens_lifecycle_published_for_test(
+                    &other_lease_key,
+                    &chatgpt_oauth_tokens("another-accounts-access"),
+                    1,
+                ),
+            )
+            .await
+            .unwrap();
+
+        let error = fixture
+            .resolve()
+            .await
+            .expect_err("another account's record serves nothing");
+        assert!(
+            matches!(error, ProviderAuthError::Auth(AuthError::StaleCredential)),
+            "{error:?}"
+        );
+        assert_eq!(
+            fixture.auth_lease.snapshot(&fixture.lease_key),
+            refused,
+            "the lease is not touched"
+        );
+    }
+
+    /// A stored secret that is not an OAuth sign-in (an API key in the
+    /// managed store), refused by its provider: the lease requires a new
+    /// credential and holds the refused one. The fixture stores records of
+    /// that credential as another process would.
+    #[cfg(feature = "workspace-tests")]
+    #[cfg(not(target_arch = "wasm32"))]
+    struct RefusedStoredSecret {
+        binding: ValidatedBinding,
+        key: TokenKey,
+        lease_key: LeaseKey,
+        auth_lease: Arc<meerkat_runtime::RuntimeAuthLeaseHandle>,
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    #[cfg(not(target_arch = "wasm32"))]
+    impl RefusedStoredSecret {
+        fn new(realm: &str) -> Self {
+            let binding =
+                simple_secret_binding_in(realm, CredentialSourceSpec::ManagedStore, "api_key");
+            let key = TokenKey::from_auth_binding(binding.auth_binding_ref());
+            let lease_key = LeaseKey::from_credential_identity(binding.credential_identity());
+            let auth_lease = Arc::new(meerkat_runtime::RuntimeAuthLeaseHandle::new());
+            auth_lease
+                .acquire_lease(
+                    &lease_key,
+                    meerkat_core::persisted_token_expires_at_epoch_secs(&PersistedTokens::api_key(
+                        "sk-refused",
+                    )),
+                )
+                .expect("the host publishes its own key");
+            auth_lease
+                .mark_reauth_required(&lease_key)
+                .expect("the provider refuses it");
+            Self {
+                binding,
+                key,
+                lease_key,
+                auth_lease,
+            }
+        }
+
+        /// A record of this credential as another process publishes it
+        /// after the host's own publication: marked by that process's lease.
+        fn later_record(&self, secret: &str) -> PersistedTokens {
+            wait_until_the_clock_passes(
+                self.auth_lease
+                    .snapshot(&self.lease_key)
+                    .credential_published_at_millis,
+            );
+            mark_lease_tokens_lifecycle_published_for_test(
+                &self.lease_key,
+                &PersistedTokens::api_key(secret),
+                1,
+            )
+        }
+
+        fn env(&self, store: Arc<dyn TokenStore>) -> ResolverEnvironment {
+            ResolverEnvironment::testing()
+                .with_provider_auth_persistence(test_provider_auth_persistence(store))
+                .with_auth_lease_handle(generated_auth_lease_handle_for_test(Arc::clone(
+                    &self.auth_lease,
+                )))
+        }
+
+        async fn resolve(&self, env: &ResolverEnvironment) -> Result<String, ProviderAuthError> {
+            resolve_simple_secret(&self.binding.auth_profile().source, env, &self.binding).await
+        }
+    }
+
+    /// The take's own fence, for a stored secret outside the OAuth sign-in
+    /// modes (no earlier check reads its marker): a later record whose
+    /// durable marker does not cover the stored bytes (the marker's expiry
+    /// is not the record's) is not offered to the lease, which keeps
+    /// requiring a new credential and is not touched. The same secret under
+    /// a marker that covers it is taken and served, so the row does reach
+    /// the take.
+    #[cfg(feature = "workspace-tests")]
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn managed_store_secret_lease_requiring_a_new_credential_refuses_a_later_record_its_marker_does_not_cover()
+     {
+        let fixture = RefusedStoredSecret::new("refused-secret-fence");
+        let refused = fixture.auth_lease.snapshot(&fixture.lease_key);
+        assert_eq!(refused.phase, Some(AuthLeasePhase::ReauthRequired));
+        let store = Arc::new(EphemeralTokenStore::new());
+        let env = fixture.env(store.clone());
+
+        // Later, and marked for this credential, but the marker names
+        // another expiry than the record carries.
+        let covered = fixture.later_record("sk-later");
+        let mut uncovered = covered.clone();
+        uncovered.expires_at =
+            Some(chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("a representable time"));
+        store
+            .save(
+                &meerkat_core::AdmissionGuard::none(),
+                &fixture.key,
+                &uncovered,
+            )
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let error = fixture
+                .resolve(&env)
+                .await
+                .expect_err("a record its marker does not cover serves nothing");
+            assert!(
+                matches!(
+                    error,
+                    ProviderAuthError::Auth(AuthError::UserReauthRequired)
+                ),
+                "{error:?}"
+            );
+            assert_eq!(
+                fixture.auth_lease.snapshot(&fixture.lease_key),
+                refused,
+                "the lease is not touched"
+            );
+        }
+
+        // The same later record under the marker that covers it.
+        store
+            .save(
+                &meerkat_core::AdmissionGuard::none(),
+                &fixture.key,
+                &covered,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture
+                .resolve(&env)
+                .await
+                .expect("the later key is served"),
+            "sk-later"
+        );
+        let taken = fixture.auth_lease.snapshot(&fixture.lease_key);
+        assert_eq!(taken.phase, Some(AuthLeasePhase::Valid));
+        assert_eq!(
+            taken.credential_published_at_millis,
+            Some(marker_credential_published_at_for_test(&covered))
+        );
+    }
+
+    /// A token store that answers its first read with one record and every
+    /// later read with another, and counts its reads.
+    #[cfg(feature = "workspace-tests")]
+    #[cfg(not(target_arch = "wasm32"))]
+    struct ChangingTokenStore {
+        key: TokenKey,
+        first: PersistedTokens,
+        later: PersistedTokens,
+        loads: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    #[cfg(not(target_arch = "wasm32"))]
+    #[async_trait]
+    impl TokenStore for ChangingTokenStore {
+        async fn load(&self, key: &TokenKey) -> Result<Option<PersistedTokens>, TokenStoreError> {
+            if key != &self.key {
+                return Ok(None);
+            }
+            let read = self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Some(if read == 0 {
+                self.first.clone()
+            } else {
+                self.later.clone()
+            }))
+        }
+
+        async fn save(
+            &self,
+            _fence: &meerkat_core::AdmissionGuard,
+            _key: &TokenKey,
+            _tokens: &PersistedTokens,
+        ) -> Result<(), TokenStoreError> {
+            Ok(())
+        }
+
+        async fn clear(
+            &self,
+            _fence: &meerkat_core::AdmissionGuard,
+            _key: &TokenKey,
+        ) -> Result<(), TokenStoreError> {
+            Ok(())
+        }
+
+        async fn list(&self) -> Result<Vec<TokenKey>, TokenStoreError> {
+            Ok(vec![self.key.clone()])
+        }
+
+        fn backend_name(&self) -> &'static str {
+            "changing-token-test"
+        }
+    }
+
+    /// The lease is restored from the record that was classified, not from
+    /// one read later. The store answers the resolution's read with one
+    /// later record and any further read with another, still later one:
+    /// the lease takes the first, the one the resolution serves, and holds
+    /// that record's publication; the store is read once.
+    #[cfg(feature = "workspace-tests")]
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn managed_store_secret_lease_takes_the_record_it_classified_and_reads_the_store_once() {
+        let fixture = RefusedStoredSecret::new("refused-secret-classified-record");
+        let first = fixture.later_record("sk-classified");
+        wait_until_the_clock_passes(Some(marker_credential_published_at_for_test(&first)));
+        let later = mark_lease_tokens_lifecycle_published_for_test(
+            &fixture.lease_key,
+            &PersistedTokens::api_key("sk-read-later"),
+            1,
+        );
+        assert!(
+            marker_credential_published_at_for_test(&later)
+                > marker_credential_published_at_for_test(&first)
+        );
+        let store = Arc::new(ChangingTokenStore {
+            key: fixture.key.clone(),
+            first: first.clone(),
+            later,
+            loads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let env = fixture.env(store.clone());
+
+        assert_eq!(
+            fixture
+                .resolve(&env)
+                .await
+                .expect("the later key is served"),
+            "sk-classified"
+        );
+        let taken = fixture.auth_lease.snapshot(&fixture.lease_key);
+        assert_eq!(taken.phase, Some(AuthLeasePhase::Valid));
+        assert_eq!(
+            taken.credential_published_at_millis,
+            Some(marker_credential_published_at_for_test(&first)),
+            "the lease holds the publication of the record it was asked about"
+        );
+        assert_eq!(
+            store.loads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the take reads no second record"
         );
     }
 

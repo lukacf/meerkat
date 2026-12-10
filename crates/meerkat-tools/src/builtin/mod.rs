@@ -36,10 +36,13 @@ pub const COMMS_TOOL_NAMES: &[&str] = &[
     "send_request",
     "send_response",
     "peers",
+    "acknowledge_arrival",
+    "send_status",
 ];
 
 /// Tool names of the builtin utilities on every target: `datetime`, the
-/// native-only `apply_patch` and `view_image`, and the blob file tools.
+/// native-only `apply_patch` and `view_image`, the blob file tools, and
+/// `no_action`, which ends the agent's turn with a typed declaration.
 pub const UTILITY_TOOL_NAMES: &[&str] = &[
     "datetime",
     "apply_patch",
@@ -47,6 +50,7 @@ pub const UTILITY_TOOL_NAMES: &[&str] = &[
     "blob_save_file",
     "blob_load_file",
     "blob_inspect",
+    "no_action",
 ];
 
 /// Tool names of the skills family, available whatever the compiled
@@ -93,7 +97,7 @@ pub mod web_search;
 
 // Re-export core types for convenience
 #[cfg(feature = "comms")]
-pub use comms::CommsToolSurface;
+pub use comms::{CommsToolSurface, RuntimeArrivalAcknowledger};
 pub use composite::{CompositeDispatcher, CompositeDispatcherError};
 pub use config::{
     BuiltinToolConfig, EnforcedToolPolicy, ResolvedToolPolicy, ToolMode, ToolPolicyLayer,
@@ -160,7 +164,14 @@ pub trait BuiltinTool: Send + Sync {
     /// Returns the unique name of this tool
     fn name(&self) -> &'static str;
 
-    /// Returns the tool definition for the LLM
+    /// Returns the tool definition for the LLM.
+    ///
+    /// The definition must not change while the tool stays registered: the
+    /// composite that lists the tool builds it once for a registration and
+    /// lists that one from then on. A tool whose definition reads anything
+    /// that can change while it is registered must be left out of the
+    /// composite's kept definitions by name, as the image generation tool
+    /// is, so that it is built at every listing.
     fn def(&self) -> ToolDef;
 
     /// Returns whether this tool is enabled by default
@@ -253,6 +264,22 @@ pub trait BuiltinTool: Send + Sync {
     /// - `AsyncOpRef::detached(id)` — runs independently, does not block
     fn async_ops_for_output(&self, _output: &ToolOutput) -> Vec<AsyncOpRef> {
         Vec::new()
+    }
+
+    /// The declaration that the agent takes no action, when this call's
+    /// output states one.
+    ///
+    /// Default is none: only the declaring tool states a declaration. Its
+    /// registration owner (the composite dispatcher) attaches it to the
+    /// dispatch's outcome
+    /// ([`meerkat_core::ToolDispatchOutcome::with_no_action_declaration`]),
+    /// and the turn's owner records it or answers the call with a typed
+    /// refusal.
+    fn no_action_declaration_for_output(
+        &self,
+        _output: &ToolOutput,
+    ) -> Option<meerkat_core::KnownNoActionReason> {
+        None
     }
 }
 

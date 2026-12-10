@@ -207,8 +207,9 @@ expose the opt-in `rkat-rpc --live-webrtc` host. When that flag is enabled and
 no WebSocket listener is configured, `live/open` selects WebRTC.
 
 `ModelCapabilities.realtime` gates model eligibility, not host composition.
-The catalog contains OpenAI `gpt-realtime-2` (Realtime), `gpt-live-1` (stable
-public Live), and `gpt-live-1-codex` (experimental/private Live).
+The catalog contains OpenAI `gpt-realtime-2` (Realtime), `gpt-live-1.1` and
+`gpt-live-1` (stable public Live), and `gpt-live-1-codex`
+(experimental/private Live).
 `gpt-realtime-2` uses `openai-realtime`; its vision capability projects to
 `LiveOpenResult.capabilities.image_in`, and it supports both provider-managed
 and explicit-commit turns.

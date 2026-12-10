@@ -590,6 +590,25 @@ pub enum PeerResponseAddresseeVerdict {
     NotRequester,
 }
 
+/// How an accepted peer input ended when its receiver owes its sender an
+/// answer, mirroring [`meerkat_core::PeerInputEndOutcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum PeerInputEndOutcome {
+    #[default]
+    EndedWithoutRun,
+    EndedUnfinished,
+}
+
+/// Machine-owned verdict on who holds an inbound peer interaction's id,
+/// mirroring [`meerkat_core::InboundIdClaim`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum InboundPeerIdClaimVerdict {
+    #[default]
+    Unclaimed,
+    ClaimedBySender,
+    ClaimedByAnother,
+}
+
 /// Machine-owned verdict on the sender of a response to an outbound peer
 /// request, mirroring [`meerkat_core::PeerResponseSenderVerdict`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -607,6 +626,22 @@ pub enum PeerTerminalDisposition {
     #[default]
     Completed,
     Failed,
+}
+
+/// What the addressee last reported for a peer input this session sent it
+/// (`peer_send_last_states_*`), mirroring [`meerkat_core::PeerSendState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum PeerSendState {
+    #[default]
+    Queued,
+    Running,
+    Finished,
+    RunFailed,
+    EndedWithoutRun,
+    EndedUnfinished,
+    Superseded,
+    Coalesced,
+    OutcomeUnknown,
 }
 
 /// Typed lifecycle state of an interaction stream reservation (U6 / dogma #5).
@@ -1477,6 +1512,25 @@ pub enum LiveClosePublicStatus {
     Closed,
 }
 
+/// How the replay a live channel's close detached ended. A close can leave
+/// rows the member's held turn boundary deferred; the close's host realization
+/// replays them on a task of its own after the close result is recorded. The
+/// owner of that task reports its end here, once per replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum LiveCloseReplayOutcome {
+    /// Every row the replay held was applied, or the close detached none.
+    #[default]
+    Clean,
+    /// The replay ran to its end, and the session refused at least one row:
+    /// that row is not in the transcript.
+    RowsUnrecorded,
+    /// The replay's owner went away before it reported an end (its task was
+    /// cancelled or panicked, or the close's realization failed after the
+    /// close was recorded). Nothing of it runs any more; whether every row
+    /// landed is not known.
+    Interrupted,
+}
+
 /// Closed classifier for live adapter commands whose queue acceptance backs a
 /// public RPC result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -1798,6 +1852,10 @@ pub enum LiveContextDeliveryReadiness {
     #[default]
     Ready,
     Pending,
+    /// A released value that the machine no longer answers: a failed
+    /// bootstrap forgoes its history prefix and observes as `Ready`. It
+    /// keeps its released place so that code written against the released
+    /// values still builds and the values after it keep their order.
     Failed,
     Revoked,
 }
@@ -2177,6 +2235,20 @@ pub enum TurnCancellationReason {
     Observed,
 }
 
+/// The reason an agent declared for taking no action in its turn. Closed
+/// mirror of [`meerkat_core::no_action::NoActionReason`]. `DeclareNoAction`
+/// records it on the open turn; a completed terminal keeps it, every other
+/// terminal and every run start clears it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum NoActionReason {
+    #[default]
+    NothingToDo,
+    AlreadyDone,
+    NotAddressedToMe,
+    WaitingOnAnother,
+    Superseded,
+}
+
 /// Typed recoverable LLM retry failure classifier. Closed mirror of
 /// [`meerkat_core::retry::LlmRetryFailureKind`] so retry authority records the
 /// retry cause as data, not as a parsed diagnostic string.
@@ -2509,6 +2581,14 @@ pub enum InputAbandonReason {
     /// supply a controller client for again. Resolves to the public
     /// `Abandoned` class.
     ResumeRefused,
+    /// The input was bound to a run that resumed from its committed rounds
+    /// after a restart, and the resumed run failed in a way an ordinary
+    /// run's failure replays. Those rounds hold the input's content and may
+    /// have carried out calls, so what the run did for the input is not
+    /// known: the reason says neither that the input ran nor that it did
+    /// not. The input ends with the run and never returns to a work lane.
+    /// Resolves to the public `Abandoned` class.
+    ResumedRunFailed,
 }
 
 /// Typed work-lane assignment for admitted inputs. Replaces the former
@@ -2688,6 +2768,42 @@ pub enum AdmissionInputOriginKind {
     Flow,
     System,
     External,
+}
+
+/// The kind of end a background job's producer is about to apply to the
+/// job's operation, as the job's own record states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum StarterJobEndKind {
+    #[default]
+    Completed,
+    Failed,
+    Cancelled,
+    WorkerLost,
+    NeedsAttention,
+}
+
+/// Who applies a background job's end to the job's operation: the attempt
+/// that ran the job, a recovery pass that found the end in the job store, a
+/// cancel entry that ended a job no attempt was running, or the start call
+/// whose process could not be started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum StarterJobEndApplier {
+    #[default]
+    LiveAttempt,
+    RecoveryPass,
+    CancelEntry,
+    StartCall,
+}
+
+/// What the run that started a background job holds for its work: nothing a
+/// later turn could be asked under (`Unbound`, every ungoverned run), or the
+/// retained work of a governed run (`Retained`), which a job-end turn may be
+/// asked to resume. A raw fact the shell reads from its dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum StarterWorkKind {
+    #[default]
+    Unbound,
+    Retained,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -2955,6 +3071,39 @@ pub enum QueuedInputAbandonDisposition {
     AlreadyTerminal,
     #[default]
     Untracked,
+}
+
+/// The standing of an urgent operator notice (`input_operator_notice`):
+/// pending (admitted, no turn of the member has shown it) or told (a turn
+/// showed it at least once: a run applied it, or the member acknowledged it
+/// inside its turn). Told never goes back, also when the run that showed it
+/// fails and the notice waits again. Whether the member acknowledged it is
+/// the session's one acknowledgement fact (`input_acknowledged`), not a
+/// phase of the notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum OperatorNoticePhase {
+    #[default]
+    Pending,
+    Told,
+}
+
+/// What `AcknowledgeInput` did with one input: acknowledged (a run of the
+/// session had taken the input, or it is a notice a turn showed, and it is
+/// now acknowledged), already acknowledged (nothing changed), not told (no
+/// run holds it: it waits in the queue or ended without running, and it is
+/// not a notice a turn showed; nothing changed), untracked (the machine
+/// does not hold the input: never admitted here, or archived after its
+/// durable terminal; nothing changed), or closed (the runtime is not
+/// serving: it has not started or it has ended, so an input it holds
+/// unacknowledged can no longer be acknowledged; nothing changed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum InputAcknowledgeDisposition {
+    Acknowledged,
+    AlreadyAcknowledged,
+    NotTold,
+    #[default]
+    Untracked,
+    Closed,
 }
 
 /// What an unregister does with inputs still queued behind the session's
@@ -4182,6 +4331,14 @@ macro_rules! meerkat_catalog_machine_dsl {
             input_aggregate_id: Map<String, String>,
             input_abandon_reason: Map<String, Enum<InputAbandonReason>>,
             input_abandon_attempt_count: Map<String, u64>,
+            // The phase an abandoned input was in when it was abandoned,
+            // recorded by the abandoning transition itself from
+            // `input_phases` before it sets `Abandoned`, and released
+            // with the abandon's reason. The machine reads it to decide
+            // what the end of a peer input owes (`PeerInputEnded`): no
+            // caller hands the machine a phase. An abandoned input that
+            // was recovered from a store holds none.
+            input_abandoned_from_phase: Map<String, InputPhase>,
             input_attempt_counts: Map<String, u64>,
             max_stage_attempts: u64,
             input_run_associations: Map<String, RunId>,
@@ -4720,6 +4877,53 @@ macro_rules! meerkat_catalog_machine_dsl {
             // to the request goes only to this peer
             // (`ResolvePeerResponseAddressee`).
             inbound_peer_request_requesters: Map<PeerCorrelationId, PeerId>,
+            // Machine-owned sender of each admitted inbound plain peer
+            // message whose input has not ended: the canonical peer id of
+            // the envelope's signing key that ingress admitted, never a
+            // field of the message. Recorded when the message is handed to
+            // the runtime (`PeerMessageReceived`) and removed when its input
+            // ends: by `PeerInputEnded`, which makes it an owed answer, or
+            // by `PeerMessageInputSettled` for an end that owes none.
+            inbound_peer_message_senders: Map<PeerCorrelationId, PeerId>,
+            // The answers this runtime owes for accepted peer inputs that
+            // ended here before a run finished with them: for each such
+            // request or plain message, the peer that sent it, and which
+            // of the two ends it was (`peer_end_answer_outcomes`, same
+            // keys). An entry exists from the end of the input
+            // (`PeerInputEnded`), which also ends the input's own record,
+            // until the shell claims it to send the one terminal reply
+            // (`PeerEndAnswerClaimed`). Claiming removes the entry before
+            // any transport, so the answer is sent at most once and a send
+            // the wire refuses leaves nothing owed. An id holds at most
+            // one of: an inbound request, a message's sender record, an
+            // owed answer.
+            peer_end_answers_owed: Map<PeerCorrelationId, PeerId>,
+            peer_end_answer_outcomes: Map<PeerCorrelationId, Enum<PeerInputEndOutcome>>,
+            // The inbound requests and plain messages whose input was
+            // abandoned with its effect already in the session's history
+            // (a committed round had applied it) while the session lives
+            // on: the session can still act on such an input, so no
+            // answer is owed and its record stands, marked here
+            // (`PeerInputEnded`). A reply ends the record and the mark
+            // (`PeerResponseReplied`). When the session is retired,
+            // destroyed or stopped while the mark stands, the marked
+            // record becomes the owed unfinished answer
+            // (`PeerMarkedInputSessionEnded`). Every mark names an id
+            // that an inbound request or a message's sender record
+            // holds.
+            peer_inputs_ended_in_history: Set<PeerCorrelationId>,
+            // Machine-owned addressee of the plain peer messages this
+            // session sent last, so that the receiver's answer for a
+            // message it ended without a run is admitted only from the peer
+            // the message was sent to (`PeerMessageEndAnswerArrived`).
+            // Two generations bound the record: sends are recorded in one
+            // map until it holds 256, then the other map is emptied and
+            // takes over. The last 256 sends are always on record and at
+            // most 512 are. An answer for a send no longer on record
+            // enables no transition and is refused unseen.
+            sent_peer_message_addressees_a: Map<PeerCorrelationId, PeerId>,
+            sent_peer_message_addressees_b: Map<PeerCorrelationId, PeerId>,
+            sent_peer_messages_recording_b: bool,
 
             // --- Session-context advancement (W2-E / issue #264) ---
             //
@@ -4873,6 +5077,244 @@ macro_rules! meerkat_catalog_machine_dsl {
             // it. A re-registration of the same session keeps it, as it keeps
             // the session's run-start holds; a new session binding clears it.
             compaction_requested: bool,
+
+            // The inputs the machine's own staged rollback resolution ended
+            // instead of returning to a lane, for the run whose failed batch
+            // was resolved last (`staged_rollback_ended_run`):
+            // `ResolveStagedRollbackMaxAttemptsExhausted` and
+            // `ResolveStagedRollbackRunStopped` write them. A
+            // persistent driver archives such an input with its receipt
+            // before the runtime puts the failed batch behind the queued
+            // work, and `ArchiveTerminalInput` removes every per-input
+            // member, so this is the one record that the input ended there:
+            // `DeferInputBehindBacklogEndedByStagedRollback` reads it, for
+            // that run only. The set starts over when a resolution names
+            // another run and is cleared when an input is staged again
+            // (`StageForRun`), so it holds one failed batch at most and does
+            // not outlive the sweep it is for. An input without a run
+            // association is never recorded. A fact of this process: never
+            // persisted, and empty after a restart, when no sweep of an
+            // earlier batch can come.
+            staged_rollback_ended_run: Option<RunId>,
+            staged_rollback_ended_inputs: Set<String>,
+            // The reason the agent declared for taking no action in the
+            // open turn (`DeclareNoAction`, or `ResumeDeclaredNoAction` for
+            // a resumed run). While it is set the turn cannot continue
+            // past its next boundary (`BoundaryContinueToCalling`,
+            // `EnterExtraction`), so the declaration ends the turn without
+            // another model request. `BoundaryCompleteCompleted` keeps it
+            // beside the completed terminal. It is a fact of the bound
+            // run, and these end it: the binding of a run (the four
+            // `Prepare*` arms and the two `DrainQueuedRun*` arms that bind
+            // one), a turn start (`StartConversationRun*`,
+            // `StartImmediateAppend*`), every cancel (`CancelNow`,
+            // `CancellationObserved`, `BoundaryContinueToCancelled`,
+            // `BoundaryCompleteCancelled`,
+            // `PrimitiveAppliedImmediateCancelled`, `ForceCancelNoRun`,
+            // `RunCancelled`), every failure (`RecoverableFailure`,
+            // `FatalFailure`, `TurnLimitReached`, `BudgetExhausted`,
+            // `TimeBudgetExceeded`, `RunFailed`), every other end of a
+            // turn (`PrimitiveAppliedImmediateCompleted`,
+            // `CallbackPendingCompleted`, `ExtractionValidationPassed`,
+            // `ExtractionValidationFailedExhausted`,
+            // `ExtractionFailedTerminal`), the terminal's acknowledgement
+            // (`AcknowledgeTerminal`), a run suspended for a stop (the two
+            // `SuspendRunForStopFenceGap*` arms), and a recovered terminal
+            // outcome (`RecoverRuntimeCompletionResultCorrelation`, where
+            // it is given one). A fact of the turn in this process: a
+            // recovered completion reads the declaration from its stored
+            // result.
+            turn_no_action_reason: Option<Enum<NoActionReason>>,
+
+            // The replay a live channel's close detaches (the live channel
+            // facts above hold the close itself). These three are declared
+            // after every field an earlier release published: the published
+            // kernel state is a struct with public fields, and that
+            // release's fields stay a prefix of this one's.
+            //
+            // Channels whose close detached a replay of deferred rows that
+            // has not ended yet. A channel enters while it is still bound,
+            // before its close is recorded, and leaves when the replay's
+            // owner reports the end, once.
+            live_close_replay_running_channels: Set<String>,
+            // How the replay of a channel's close ended, kept with its
+            // channel: written by the end of a replay whose channel is gone
+            // (closed, or its open abandoned), never by the end of a replay
+            // whose close was not recorded. A channel id is never bound
+            // again once it is gone, so an entry is written once and no later
+            // channel's replay touches it.
+            live_close_replay_outcome_by_channel: Map<String, Enum<LiveCloseReplayOutcome>>,
+            // The channel admitted last: the one whose close a read of the
+            // outcome speaks of. An earlier channel's outcome stays with
+            // that channel and is not what is read after a later open,
+            // whenever its replay ends.
+            live_close_replay_subject_channel: Option<String>,
+
+            // --- A job's end that wakes the agent that started it ---
+            //
+            // Facts of this process, appended after the earlier fields: none is persisted, and
+            // each starts at its default after a restart.
+            //
+            // Consecutive job-end turns admitted since the last
+            // `ResetStarterContinuationChain` (the chain bound).
+            starter_continuation_chain: u64,
+            // A job-end turn's place is reserved and not settled yet
+            // (`ReserveStarterJobEndedTurn`, then
+            // `SettleStarterJobEndedTurnReservation`): the place the chain
+            // counts for it is kept or given back by that settle alone.
+            starter_turn_reservation_open: bool,
+            // The serial of the last reservation asked (reserved or reused):
+            // a settle names the serial it settles, and only the current one
+            // is taken.
+            starter_turn_reservation_serial: u64,
+            // The job an operation was started for by the session's own
+            // agent, by operation id: declared right after registration,
+            // withdrawn before an end its producer's live attempt did not
+            // observe, and kept until its operation is collected or evicted.
+            // Recovery never writes it: a record read back after a restart
+            // names no starter.
+            op_starter_jobs: Map<String, String>,
+            // The kind of work the starting run of each such job holds
+            // (`DeclareOperationStarterJob`), kept and removed with the fact.
+            op_starter_work: Map<String, Enum<StarterWorkKind>>,
+            // The ended starter jobs whose committed delivery the delivery
+            // owner refused for good (`ReleaseOperationStarterDelivery`), by
+            // operation id: no resume is owed for them any more. A mark is
+            // kept only beside a starter fact and is removed with it. The
+            // bounded retention of ended operations holds an operation
+            // exactly while the resume classifier would answer yes for it and
+            // it is not in this set. Recovery never writes it.
+            op_starter_delivery_refused: Set<String>,
+            // Operations slice, beside `completion_agent_applied_cursor`:
+            // the job ends a model boundary placed in a request and no
+            // completed run has taken yet. The applied cursor is what
+            // completed runs have taken; these two members say how far a
+            // request has been told and which run's requests hold it.
+            //
+            // The highest completion-feed sequence a boundary of this
+            // registration placed in a request (`CarryAgentCompletionCursor`).
+            // It only rises. An end above it has been placed in no request.
+            completion_agent_carried_cursor: u64,
+            // The run whose requests hold the ends above the applied cursor:
+            // set by that run's carry, cleared when that run commits as
+            // completed (`CommitAgentCarriedCompletions`), which is the one
+            // thing that takes them. A run that fails, is cancelled or never
+            // commits leaves it, and the next run's carry takes it over, so
+            // its ends stay above the applied cursor for that run. A fact of
+            // this process: never persisted, none after a restart.
+            completion_agent_carried_run: Option<RunId>,
+
+            // Urgent operator notices. An input id is a key only when the
+            // input was admitted as an urgent notice of the host operator
+            // (`AdmitUrgentOperatorNotice`, whose guards are the rule: a
+            // prompt of a host origin, queued in the Queue lane). The value
+            // is the notice's standing: `Pending` until a turn shows it (a
+            // run applies the input, `MarkApplied`, or its member
+            // acknowledges it inside its turn), then `Told`, which never
+            // goes back. A notice takes its admission sequence from
+            // `next_operator_notice_seq`, which counts up from 1 and stays
+            // below every front-of-backlog token
+            // (`next_priority_admission_seq`), so notices run before all
+            // other queued work, in the order they were admitted. A notice
+            // keeps that sequence while it waits: a deferral behind the
+            // backlog and a staging refusal leave it, and it takes no
+            // front-of-backlog token.
+            // `ArchiveTerminalInput` removes the key; the stored row keeps
+            // the facts, and `RecoverOperatorNotice` re-enters them.
+            input_operator_notice: Map<String, Enum<OperatorNoticePhase>>,
+            next_operator_notice_seq: u64,
+            // The inputs the session's member acknowledged
+            // (`AcknowledgeInput`): an arrival it was told of, an urgent
+            // operator notice. One fact for every kind of input, set only
+            // for an input a run of the session took or a notice a turn
+            // showed. `ArchiveTerminalInput` removes the id; the stored row
+            // keeps the time, and `RecoverInputAcknowledgement` re-enters
+            // the id.
+            input_acknowledged: Set<String>,
+            // The highest sequence of a completion on the feed that the
+            // agent's boundary owes its next model request: a completion
+            // whose kind wakes (a background tool operation, a detached job
+            // wait) and whose end no durable job record tells
+            // (`op_end_told_from_record`). An operation the teardown itself
+            // terminated does not
+            // count: that end is the registry's own. Above
+            // `completion_agent_applied_cursor` it says that an
+            // end is still untold (`ClassifyCompletionNoticeOwed`, asked of
+            // the operations registry's instance, which is the one that
+            // writes it). A registration that ends with an untold end keeps
+            // its operations snapshot, so the next registration recovers the
+            // feed and tells the end. It is no stored member of its own:
+            // recovery raises it again from the records it restores.
+            completion_notice_owed_through: u64,
+            // The operations whose end a durable job record tells: a
+            // background tool operation whose typed source is a detached job
+            // (a shell job's operation, stated by the job manager at its
+            // registration). The job's own record tells such an end to the
+            // session, so it is never an untold end of this registry, and
+            // the snapshot a registration keeps for an untold end is written
+            // without these operations. A detached job wait carries the same
+            // source and is not in the set: its own end has no record.
+            // Entered where the operation is registered or recovered, left
+            // where it is removed.
+            op_end_told_from_record: Set<String>,
+
+            // --- A sender's record of its own peer sends ---
+            //
+            // For the plain peer messages and peer requests this session
+            // sent last: the peer each went to, when the send returned (the
+            // sending host's clock, milliseconds since the Unix epoch), and
+            // the last state that peer reported for the input, if it
+            // reported one. A later read of a send by the id its send
+            // returned finds here whom to ask and when the send happened,
+            // and what to answer when the peer cannot be asked. Recorded by
+            // `PeerSendRecorded` once the send returned its receipt or an
+            // ambiguous delivery; a state is kept
+            // only from the recorded addressee (`PeerSendStateObserved`).
+            // Two generations bound the record: sends are recorded in one
+            // generation until it holds 256, then the other is emptied and
+            // takes over. The last 256 sends are always on record and at
+            // most 512 are; a send no longer on record reads as not
+            // recorded. A fact of this process: never persisted, and empty
+            // after a restart.
+            peer_send_addressees_a: Map<PeerCorrelationId, PeerId>,
+            peer_send_addressees_b: Map<PeerCorrelationId, PeerId>,
+            peer_send_sent_at_ms_a: Map<PeerCorrelationId, u64>,
+            peer_send_sent_at_ms_b: Map<PeerCorrelationId, u64>,
+            peer_send_last_states_a: Map<PeerCorrelationId, Enum<PeerSendState>>,
+            peer_send_last_states_b: Map<PeerCorrelationId, Enum<PeerSendState>>,
+            peer_sends_recording_b: bool,
+            // The inputs of the stored run cursor that this registration's
+            // input recovery discarded while the cursor's run was marked
+            // resumable (RecordRecoveryDiscardedCursorInput). A restart
+            // discards an ephemeral input and deletes its stored row, so
+            // afterwards the store cannot say why the cursor names an input
+            // it holds no row of. This registration can: the recovery drive
+            // and the same-process resume read these and continue the run on
+            // the inputs the recovery kept, with a cursor that names none of
+            // them. The record arm refuses an input the machine tracks
+            // (its guard input_not_tracked). Nothing in the machine stops a
+            // recorded input from being tracked afterwards. No recovery
+            // path does that: a registration's recovery applies no recover
+            // input to a row it discards and deletes that row with the same
+            // recovery, the load of settlement rows takes terminal stored
+            // rows only, and the adoption of terminal carriers acts only on
+            // an input the driver already holds. An admission tracks an
+            // input under the id it carries, and the record does not
+            // refuse it. What follows from that: the recovery drive reads
+            // the record only for the marked run's cursor, as before, and
+            // an input admitted under a recorded id runs by its own
+            // admission. Live only: never stored, never sent, and gone with
+            // the registration. Never cleared: the stored cursor names such an
+            // input until the continued run commits a round of its own,
+            // which the machine does not see, and an entry the cursor no
+            // longer names is read by nobody. A later registration starts
+            // with none, so until that round commit it finds the cursor
+            // naming an input that is not bound and the run is committed as
+            // interrupted. The registration that follows the runtime loop's
+            // keep of the continued run for the next start (a resumed run
+            // whose executor answers that the session is unavailable) is
+            // such a later registration: this one is torn down with the keep.
+            recovery_discarded_cursor_inputs: Set<String>,
         }
 
         init(Initializing) {
@@ -5030,6 +5472,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             input_aggregate_id = EmptyMap,
             input_abandon_reason = EmptyMap,
             input_abandon_attempt_count = EmptyMap,
+            input_abandoned_from_phase = EmptyMap,
             input_attempt_counts = EmptyMap,
             max_stage_attempts = 3,
             input_run_associations = EmptyMap,
@@ -5043,6 +5486,9 @@ macro_rules! meerkat_catalog_machine_dsl {
             input_runtime_execution_kind = EmptyMap,
             input_runtime_peer_response_terminal_apply_intent = EmptyMap,
             input_is_prompt = EmptyMap,
+            starter_continuation_chain = 0,
+            starter_turn_reservation_open = false,
+            starter_turn_reservation_serial = 0,
             input_lane = EmptyMap,
             input_recovery_lanes = EmptyMap,
             admission_authorized_lanes = EmptyMap,
@@ -5069,6 +5515,9 @@ macro_rules! meerkat_catalog_machine_dsl {
             completion_feed_sequences = EmptyMap,
             completion_feed_kinds = EmptyMap,
             completion_feed_terminal_outcomes = EmptyMap,
+            op_starter_jobs = EmptyMap,
+            op_starter_work = EmptyMap,
+            op_starter_delivery_refused = EmptySet,
             completion_feed_terminal_payload = EmptyMap,
             op_terminal_outcomes = EmptyMap,
             op_terminal_payload = EmptyMap,
@@ -5084,6 +5533,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             wait_operation_id_tokens = EmptySet,
             next_completion_seq = 0,
             completion_agent_applied_cursor = 0,
+            completion_notice_owed_through = 0,
+            op_end_told_from_record = EmptySet,
             completion_runtime_observed_cursor = 0,
             completion_runtime_injected_cursor = 0,
             // Surface request lifecycle substate
@@ -5241,6 +5692,9 @@ macro_rules! meerkat_catalog_machine_dsl {
             live_close_observation_sequence_by_channel = EmptyMap,
             live_close_status_by_channel = EmptyMap,
             live_close_settlement_deferred_channels = EmptySet,
+            live_close_replay_running_channels = EmptySet,
+            live_close_replay_outcome_by_channel = EmptyMap,
+            live_close_replay_subject_channel = None,
             live_command_result_sequence = 0,
             live_command_acceptance_sequence_by_channel = EmptyMap,
             live_command_kind_by_channel = EmptyMap,
@@ -5312,6 +5766,13 @@ macro_rules! meerkat_catalog_machine_dsl {
             inbound_peer_requests = EmptyMap,
             inbound_peer_request_lanes = EmptyMap,
             inbound_peer_request_requesters = EmptyMap,
+            inbound_peer_message_senders = EmptyMap,
+            peer_end_answers_owed = EmptyMap,
+            peer_end_answer_outcomes = EmptyMap,
+            peer_inputs_ended_in_history = EmptySet,
+            sent_peer_message_addressees_a = EmptyMap,
+            sent_peer_message_addressees_b = EmptyMap,
+            sent_peer_messages_recording_b = false,
             last_session_context_updated_at_ms = 0,
             reserved_interaction_streams = EmptySet,
             attached_interaction_streams = EmptySet,
@@ -5370,6 +5831,22 @@ macro_rules! meerkat_catalog_machine_dsl {
             peer_projection_epoch = 0,
             mob_overlay_epoch = 0,
             compaction_requested = false,
+            staged_rollback_ended_run = None,
+            staged_rollback_ended_inputs = EmptySet,
+            turn_no_action_reason = None,
+            completion_agent_carried_cursor = 0,
+            completion_agent_carried_run = None,
+            input_operator_notice = EmptyMap,
+            next_operator_notice_seq = 1,
+            input_acknowledged = EmptySet,
+            peer_send_addressees_a = EmptyMap,
+            peer_send_addressees_b = EmptyMap,
+            peer_send_sent_at_ms_a = EmptyMap,
+            peer_send_sent_at_ms_b = EmptyMap,
+            peer_send_last_states_a = EmptyMap,
+            peer_send_last_states_b = EmptyMap,
+            peer_sends_recording_b = false,
+            recovery_discarded_cursor_inputs = EmptySet,
         }
 
         terminal [Destroyed]
@@ -6286,6 +6763,13 @@ macro_rules! meerkat_catalog_machine_dsl {
                 terminal_outcome_present: bool,
                 terminal_payload_present: bool,
                 completion_sequence_present: bool,
+                // The stored record's typed source, as the snapshot holds
+                // it. It says whose record tells the operation's end: a
+                // background tool operation whose source is a detached job
+                // is told from that job's own record
+                // (`op_end_told_from_record`), so its stored record is not
+                // restored.
+                source: Option<OperationSource>,
             },
             RecoverCompletionFeedEntry {
                 operation_id: String,
@@ -7516,7 +8000,9 @@ macro_rules! meerkat_catalog_machine_dsl {
             // An empty resume (the resume batch ended with no pending
             // boundary) asks whether the registration retires: only a
             // Session-owned registration with nothing queued does.
-            ResolveEmptyResumeRetirement { queued_input_present: bool },
+            ResolveEmptyResumeRetirement {
+                queued_input_present: bool,
+            },
             // The composition re-claims residency of a recovered registration
             // it placed: the boot rebind of its signal dispatcher applies no
             // placement, so it claims the exact recovered binding directly.
@@ -7601,6 +8087,252 @@ macro_rules! meerkat_catalog_machine_dsl {
                 input_id: String,
                 reason: Enum<InputAbandonReason>,
             },
+            // The outcome of an accepted peer input that ended before a run
+            // finished with it. Appended last: every input before them
+            // keeps its place.
+            //
+            // Sender side: a plain peer message leaves for `addressee`
+            // (PeerMessageSent), and the addressee's answer that the
+            // message ended there arrives from `responder`, the answer
+            // frame's verified signer (PeerMessageEndAnswerArrived).
+            PeerMessageSent { corr_id: PeerCorrelationId, addressee: PeerId },
+            PeerMessageEndAnswerArrived { corr_id: PeerCorrelationId, responder: PeerId },
+            // Receiver side: a plain peer message from `sender`, its
+            // envelope's verified signer, is handed to the runtime
+            // (PeerMessageReceived); the runtime abandoned the input
+            // `input_id` of a peer request or message, naming the peer
+            // the input came from and whether it was a request; what
+            // the end was (the phase it was abandoned from, its attempt
+            // count, the abandon's reason) the machine reads from its
+            // own state for that input (PeerInputEnded); the shell
+            // claims the owed answer for `addressee` before it sends it
+            // (PeerEndAnswerClaimed); a message's input from `sender`
+            // ended in a way that owes no answer
+            // (PeerMessageInputSettled); the runtime swept its inputs
+            // or retired for `reason`, reported for one marked record
+            // (PeerMarkedInputSessionEnded).
+            PeerMessageReceived { corr_id: PeerCorrelationId, sender: PeerId },
+            PeerInputEnded {
+                corr_id: PeerCorrelationId,
+                sender: PeerId,
+                is_request: bool,
+                input_id: String,
+            },
+            PeerEndAnswerClaimed { corr_id: PeerCorrelationId, addressee: PeerId },
+            PeerMessageInputSettled { corr_id: PeerCorrelationId, sender: PeerId },
+            PeerMarkedInputSessionEnded {
+                corr_id: PeerCorrelationId,
+                reason: Enum<InputAbandonReason>,
+            },
+            // Appended last: every input before it keeps its place.
+            //
+            // A failed live-context bootstrap forgoes its reserved history
+            // prefix (see the transition). The retained maps are the exact
+            // complement of the outbox, as on the delivered resolution.
+            ForgoLiveContextBootstrap {
+                session_id: String, channel_id: String, lease_id: String,
+                reserved_cursor: u64,
+                retained_sessions: Map<String, String>,
+                retained_cursors: Map<String, u64>,
+                retained_digests: Map<String, String>,
+                retained_commits: Map<String, String>,
+                retained_dispositions: Map<String, Enum<LiveContextRowDisposition>>,
+                retained_append_by_cursor: Map<u64, String>,
+            },
+            // The agent of run `run_id` declared, through the `no_action`
+            // tool, that it takes no action, with `reason`. The machine
+            // records the reason on the open turn.
+            DeclareNoAction {
+                run_id: RunId,
+                reason: Enum<NoActionReason>,
+            },
+            // Run `run_id` is resumed after a restart, and the round it
+            // committed last carried the agent's declaration of no action
+            // with `reason`: the machine records it again and takes the
+            // turn to its boundary without a model request.
+            ResumeDeclaredNoAction {
+                run_id: RunId,
+                reason: Enum<NoActionReason>,
+            },
+            // The replay a live channel's close detaches (declared after
+            // every input an earlier release published, so no published
+            // input moves): its begin, recorded while the channel is still
+            // bound, and its one end.
+            BeginLiveCloseReplay { session_id: String, channel_id: String },
+            EndLiveCloseReplay {
+                session_id: String,
+                channel_id: String,
+                outcome: Enum<LiveCloseReplayOutcome>,
+            },
+            // Whether an ended operation continues the agent that started it,
+            // asked by the registry of its own instance and answered from
+            // what that instance holds for the operation.
+            ClassifyOperationStarterContinuation { operation_id: String },
+            // The session's own agent started this operation for `job_id`:
+            // applied by the shell right after it registered the operation
+            // for the agent's own fresh start of a background job.
+            // `work` is what the starting run holds for its work, as the
+            // shell read it from its dispatch.
+            DeclareOperationStarterJob {
+                operation_id: String,
+                job_id: String,
+                work: Enum<StarterWorkKind>,
+            },
+            // The shell is about to apply an end to this operation: the kind
+            // of end the job's record states and who applies it, as the shell
+            // read them. The machine decides whether that end is one the
+            // job's own attempt observed (the operation keeps its starter
+            // fact) or not (the fact is withdrawn while the operation has
+            // not ended).
+            SettleOperationStarterJob {
+                operation_id: String,
+                end_kind: Enum<StarterJobEndKind>,
+                applied_by: Enum<StarterJobEndApplier>,
+            },
+            // An input was admitted (`input_id`), with its kind and its
+            // origin as the driver read them from the input: the machine
+            // decides whether the chain of job-end turns starts again at zero.
+            ResetStarterContinuationChain {
+                input_id: String,
+                input_kind: Enum<AdmissionInputKind>,
+                input_origin: Enum<AdmissionInputOriginKind>,
+            },
+            // Whether a job the session's own agent started is still owed its
+            // end's turn, asked by the registry of its own instance for one
+            // operation that holds the starter fact.
+            ClassifyOperationStarterOutstanding { operation_id: String },
+            // Whether the turn an ended starter job is owed may be asked as a
+            // resume of the starting run's retained work, asked by the
+            // registry of its own instance.
+            ClassifyOperationStarterResume { operation_id: String },
+            // The runtime is about to hand a job's end to the retained-work
+            // carrier instead of admitting the job-end continuation: the
+            // wake's place is reserved under the continuation arm's bound,
+            // and with the raw fact `runtime_running` its resolution is given.
+            ReserveStarterJobEndedTurn { runtime_running: bool },
+            // The wake that reserved a job-end turn settles its open
+            // reservation with one raw fact: whether it committed a new
+            // delivery (one governed turn comes of it, the place is kept) or
+            // not (its hand-over failed, an earlier attempt had committed
+            // the end, or an earlier delivery is pending: the place is given
+            // back). `reservation` is the serial the reserve answered: only
+            // the reservation that is open now is settled.
+            SettleStarterJobEndedTurnReservation { reservation: u64, committed: bool },
+            // The delivery owner refused the committed delivery of this
+            // ended starter job's end for good, asked by the registry of its
+            // own instance.
+            ReleaseOperationStarterDelivery { operation_id: String },
+            // The admission plan of the continuation a job's end gives the
+            // agent that started the job, asked in place of
+            // `ResolveAdmissionPlan`: the shell read from the input that it is
+            // that continuation (its typed turn append is the jobs' durable
+            // completion records) and reports nothing else about it. The
+            // other members are the raw facts `ResolveAdmissionPlan` takes.
+            ResolveStarterJobEndAdmissionPlan {
+                input_id: String,
+                authority_binding: Option<String>,
+                authority_batch_key: Option<String>,
+                existing_superseded_input_id: Option<String>,
+                runtime_running: bool,
+                active_turn_boundary_available: bool,
+                without_wake: bool,
+            },
+            // An empty resume while a job of the session's own agent is still
+            // owed its end's turn (the operations registry's own
+            // classification): the registration keeps serving.
+            KeepEmptyResumeForStarterJob,
+            // A model boundary of `run_id` asks from which completion-feed
+            // sequence it lists job ends, asked by the operations registry of
+            // its own instance: the machine answers where this run has been
+            // told through, and above which sequence an end has been placed
+            // in no request yet.
+            ClassifyAgentCompletionToldThrough { run_id: RunId },
+            // A model boundary of `run_id` placed the job ends through
+            // `cursor` in a request: they are carried by that run, and taken
+            // by nothing yet.
+            CarryAgentCompletionCursor { run_id: RunId, cursor: u64 },
+            // The run `run_id` committed as completed: the ends it carried
+            // are taken. Applied by whoever commits the run. A failed, a
+            // cancelled and a rolled-back run apply nothing.
+            CommitAgentCarriedCompletions { run_id: RunId },
+            // The session's empty-resume verdict asks, through the operations
+            // registry of its own instance, whether a run of the agent
+            // carried a job end that no completed run has taken. A
+            // registration that holds such an end is not retired: its
+            // unregister deletes this state, and a session built again would
+            // be told the end by no carry.
+            ClassifyAgentCompletionCarryOutstanding,
+            // An empty resume while a job end that a run of the agent
+            // carried is still taken by no completed run (the operations
+            // registry's own classification,
+            // `ClassifyAgentCompletionCarryOutstanding`): the registration
+            // keeps serving.
+            KeepEmptyResumeForCarriedJobEnd,
+            // Admit one queued input as an urgent notice of the host
+            // operator: it takes the next notice sequence, ahead of every
+            // other queued input, and the machine records it as a pending
+            // notice. The transition's guards are the rule; the shell cannot
+            // choose it for any other input.
+            AdmitUrgentOperatorNotice {
+                input_id: String,
+                input_origin: Enum<AdmissionInputOriginKind>,
+            },
+            // The session's member acknowledges one input: the machine
+            // answers what it did (`InputAcknowledgeResolved`). Only an
+            // input a run of the session took is acknowledged.
+            AcknowledgeInput { input_id: String },
+            // Recovery re-enters the notice standing a stored row carries.
+            RecoverOperatorNotice {
+                input_id: String,
+                phase: Enum<OperatorNoticePhase>,
+                admission_sequence: Option<u64>,
+            },
+            // Recovery re-enters the acknowledgement a stored row carries.
+            RecoverInputAcknowledgement { input_id: String },
+            // Whether an end is still untold: a completion whose kind wakes
+            // stands on the feed above the agent's applied cursor. Asked of
+            // the operations registry's own instance when a registration
+            // ends.
+            ClassifyCompletionNoticeOwed,
+            // The durability verdict of an unregister whose operations
+            // registry answered that an end is untold: the operations
+            // snapshot is kept for the next registration, whatever the
+            // teardown said. The members are those of
+            // `ResolveRuntimeOpsLifecycleDurability`.
+            ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd {
+                session_id: SessionId,
+                agent_runtime_id: Option<AgentRuntimeId>,
+                fence_token: Option<FenceToken>,
+                generation: Option<Generation>,
+                runtime_epoch_id: Option<RuntimeEpochId>,
+            },
+            // A sender's read of its own peer send. Appended after the
+            // inputs above: every input before them keeps its place.
+            //
+            // This session sent the peer message or request `corr_id` (the
+            // id its send returned) to `addressee`, and the send returned at
+            // `sent_at_ms` by the sending host's clock: the shell records
+            // it once the send returned its receipt or an ambiguous
+            // delivery (`PeerSendRecorded`).
+            PeerSendRecorded {
+                corr_id: PeerCorrelationId,
+                addressee: PeerId,
+                sent_at_ms: u64,
+            },
+            // The peer `responder`, the verified signer of the report,
+            // reported `state` for the input this session sent it as
+            // `corr_id` (`PeerSendStateObserved`). It is kept only when
+            // `responder` is the send's recorded addressee.
+            PeerSendStateObserved {
+                corr_id: PeerCorrelationId,
+                responder: PeerId,
+                state: Enum<PeerSendState>,
+            },
+            // A registration's input recovery discarded `input_id`, an
+            // input the stored cursor of the run it marked resumable
+            // (`run_id`) names. The machine records it
+            // (`recovery_discarded_cursor_inputs`) for the recovery drive.
+            RecordRecoveryDiscardedCursorInput { run_id: RunId, input_id: String },
         }
 
         surface_only [
@@ -7646,6 +8378,20 @@ macro_rules! meerkat_catalog_machine_dsl {
             ResolvePeerResponseSender { corr_id: PeerCorrelationId, responder: PeerId },
             ClassifyPlainEvent { source_name: String },
             EnsureDrainRunning,
+            // Appended last: every signal before it keeps its place.
+            //
+            // Read-only classification, before admission, of who holds
+            // the interaction id a peer candidate arrives under: an
+            // inbound request, a queued plain message's sender record
+            // or an owed answer, and whether the holder is `sender`,
+            // the candidate's admitted sender (`None` for a candidate
+            // without one). `is_message` says the candidate is a plain
+            // peer message.
+            ResolveInboundPeerIdClaim {
+                corr_id: PeerCorrelationId,
+                sender: Option<PeerId>,
+                is_message: bool,
+            },
         }
 
         effect MeerkatMachineEffect {
@@ -9003,6 +9749,52 @@ macro_rules! meerkat_catalog_machine_dsl {
                 disposition: Enum<QueuedInputAbandonDisposition>,
                 phase: Option<Enum<InputPhase>>,
             },
+            // Appended last: every effect before it keeps its place.
+            //
+            // The answer to `ResolveInboundPeerIdClaim`: who holds the
+            // interaction id the candidate arrived under.
+            InboundPeerIdClaimResolved {
+                verdict: Enum<InboundPeerIdClaimVerdict>,
+            },
+            // The begin and the end of the replay a live channel's close
+            // detaches (at the end of the list, so no published effect
+            // moves).
+            LiveCloseReplayBegun { session_id: String, channel_id: String },
+            LiveCloseReplayEnded {
+                session_id: String,
+                channel_id: String,
+                outcome: Enum<LiveCloseReplayOutcome>,
+            },
+            // The answer to `ClassifyOperationStarterContinuation`.
+            OperationStarterContinuationClassified { operation_id: String, continues: bool },
+            // The answer to `ClassifyOperationStarterOutstanding`.
+            OperationStarterOutstandingClassified { operation_id: String, outstanding: bool },
+            // The answer to `ClassifyOperationStarterResume`.
+            OperationStarterResumeClassified { operation_id: String, admissible: bool },
+            // The answer to `ReserveStarterJobEndedTurn`.
+            // `reservation` is the serial the settle must name.
+            StarterJobEndedTurnReservation { reserved: bool, reservation: u64 },
+            // The answer to `EvictCompletedOp` for an operation the bounded
+            // retention does not take yet: the resume of its starting run's
+            // retained work is still owed for its end.
+            CompletedOpEvictionHeld { operation_id: String },
+            // The answer to `ClassifyAgentCompletionToldThrough`: the asking
+            // run lists job ends above `cursor`, and an end above
+            // `first_told_after` has been placed in no request before.
+            AgentCompletionToldThrough { cursor: u64, first_told_after: u64 },
+            // The answer to `CarryAgentCompletionCursor`: the carried cursor
+            // after the carry.
+            AgentCompletionCursorCarried { cursor: u64 },
+            // The answer to `ClassifyAgentCompletionCarryOutstanding`.
+            AgentCompletionCarryOutstandingClassified { outstanding: bool },
+            // The answer to `AcknowledgeInput`: what the machine did with
+            // the input.
+            InputAcknowledgeResolved {
+                input_id: String,
+                disposition: Enum<InputAcknowledgeDisposition>,
+            },
+            // The answer to `ClassifyCompletionNoticeOwed`.
+            CompletionNoticeOwedClassified { owed: bool },
         }
 
         // =====================================================================
@@ -9177,6 +9969,8 @@ macro_rules! meerkat_catalog_machine_dsl {
         disposition LiveDelegationRequeued => local seam OwnerRealizationOnly,
         disposition LiveCloseSettlementDeferred => local seam OwnerRealizationOnly,
         disposition LiveCloseSettlementResolved => local seam OwnerRealizationOnly,
+        disposition LiveCloseReplayBegun => local seam OwnerRealizationOnly,
+        disposition LiveCloseReplayEnded => local seam OwnerRealizationOnly,
         disposition LiveDelegationQueuedCancelled => local seam OwnerRealizationOnly,
         disposition LiveDelegationNarrationAuthorized => external seam OwnerRealizationOnly,
         disposition LiveDelegationSteerAuthorized => external seam OwnerRealizationOnly,
@@ -9232,6 +10026,7 @@ macro_rules! meerkat_catalog_machine_dsl {
         disposition PeerResponseReplyClassified => local seam NoOwnerRealization,
         disposition PeerResponseAddresseeResolved => local seam NoOwnerRealization,
         disposition PeerResponseSenderResolved => local seam NoOwnerRealization,
+        disposition InboundPeerIdClaimResolved => local seam NoOwnerRealization,
         disposition PeerIngressReceiveResolved => local seam NoOwnerRealization,
         disposition PeerIngressDequeueResolved => local seam NoOwnerRealization,
         disposition SpawnDrainTask => local seam NoOwnerRealization,
@@ -9299,10 +10094,35 @@ macro_rules! meerkat_catalog_machine_dsl {
         // The driver that asks the machine to abandon a queued input reads
         // the answer from its own transition.
         disposition QueuedInputAbandonResolved => local seam SurfaceResultAlignment,
+        // The registry that asks reads the answer from its own transition.
+        disposition OperationStarterContinuationClassified => local seam SurfaceResultAlignment,
+        disposition OperationStarterOutstandingClassified => local seam SurfaceResultAlignment,
+        disposition OperationStarterResumeClassified => local seam SurfaceResultAlignment,
+        disposition StarterJobEndedTurnReservation => local seam SurfaceResultAlignment,
+        disposition CompletedOpEvictionHeld => local seam SurfaceResultAlignment,
+        disposition AgentCompletionToldThrough => local seam SurfaceResultAlignment,
+        disposition AgentCompletionCursorCarried => local seam SurfaceResultAlignment,
+        disposition AgentCompletionCarryOutstandingClassified => local seam SurfaceResultAlignment,
+        // The driver that asks the machine to acknowledge an input reads the
+        // answer from its own transition.
+        disposition InputAcknowledgeResolved => local seam SurfaceResultAlignment,
+        disposition CompletionNoticeOwedClassified => local seam SurfaceResultAlignment,
 
         // =====================================================================
         // Helpers
         // =====================================================================
+
+        // How far the agent's requests have been told job ends: the larger of
+        // what completed runs have taken (`applied`) and what a boundary has
+        // placed in a request (`carried`). Recovery and the direct advance
+        // raise the applied cursor alone, so either can be the larger.
+        helper agent_completion_told_reach(applied: u64, carried: u64) -> u64 {
+            if applied >= carried {
+                applied
+            } else {
+                carried
+            }
+        }
 
         // One total, pure classifier over a freshly observed runtime-authority
         // row. Observed lifecycle is realization evidence, never authority to
@@ -10101,6 +10921,15 @@ macro_rules! meerkat_catalog_machine_dsl {
                     == self.live_provider_turn_channel_by_ref.get_cloned(provider_turn_ref))
         }
 
+        // A provider-turn start records the conversation start in the same
+        // transition. Later actions may remove provider turns, while the
+        // conversation-start map only grows. This separates context delivery
+        // deferred by an active turn from delivery awaiting a conversation.
+        invariant live_provider_turn_requires_started_conversation {
+            for_all(channel_id in self.live_provider_turn_by_channel.keys(),
+                self.live_conversation_started_channels.contains_key(channel_id))
+        }
+
         invariant live_assistant_turn_has_frozen_typed_attribution {
             self.live_assistant_interaction_by_turn.keys()
                 == self.live_assistant_turn_channel_by_ref.keys()
@@ -10282,10 +11111,42 @@ macro_rules! meerkat_catalog_machine_dsl {
                             self.live_result_recovery_replacement_by_channel.get_cloned(source).get("value")))))
         }
 
+        // Closed status is retained only after revoking the channel identity
+        // and removing its session binding. New binding rejects revoked ids.
+        // Besides post-transition checks, this is a hard recovery contract
+        // in every build: custom/copied full states must preserve both facts.
+        // Durable bridge recovery restores neither this close projection nor
+        // channel/session bindings; it is not full-state deserialization.
+        invariant live_closed_channels_are_revoked_and_unbound {
+            for_all(channel_id in self.live_close_status_by_channel.keys(),
+                self.live_close_status_by_channel.get_copied(channel_id)
+                    != Some(LiveClosePublicStatus::Closed)
+                || (self.live_revoked_execution_channels.contains(channel_id)
+                    && !self.live_channel_session_by_channel.contains_key(channel_id)))
+        }
+
         invariant live_close_settlement_deferral_is_for_closed_channels {
             for_all(channel_id in self.live_close_settlement_deferred_channels,
                 !self.live_execution_runtime_id_by_channel.contains_key(channel_id)
                 && !self.live_channel_session_by_channel.contains_key(channel_id))
+        }
+
+        // A replay is begun only for a bound channel, and a channel leaves
+        // its binding only by a close or an abandoned open, both of which
+        // revoke its id for good.
+        invariant live_close_replay_running_channel_is_bound_or_revoked {
+            for_all(channel_id in self.live_close_replay_running_channels,
+                self.live_channel_session_by_channel.contains_key(channel_id)
+                || self.live_revoked_execution_channels.contains(channel_id))
+        }
+
+        // An outcome is kept only for a channel that is gone, and only by
+        // the end that takes the channel out of the running set: a channel
+        // with an outcome is neither bound nor running.
+        invariant live_close_replay_outcome_is_of_a_gone_channel_whose_replay_ended {
+            for_all(channel_id in self.live_close_replay_outcome_by_channel.keys(),
+                !self.live_channel_session_by_channel.contains_key(channel_id)
+                && !self.live_close_replay_running_channels.contains(channel_id))
         }
 
         invariant live_delegation_operation_has_exact_join_identity {
@@ -10439,10 +11300,17 @@ macro_rules! meerkat_catalog_machine_dsl {
                 == self.live_context_preparation_phase_by_channel.keys()
             && self.live_context_bootstrap_append_by_channel.keys()
                 == self.live_context_bootstrap_digest_by_channel.keys()
+            // The context cursor leaves 0 only once the reserved prefix is
+            // closed: summarized (the acknowledgement) or forgone (a failed
+            // bootstrap, ForgoLiveContextBootstrap), and a forgone prefix is
+            // crossed whole.
             && for_all(channel_id in self.live_context_preparation_phase_by_channel.keys(),
                 (self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::ProviderAcknowledged)
                     || !self.live_context_cursor_by_channel.contains_key(channel_id)
-                    || self.live_context_cursor_by_channel.get_copied(channel_id) == Some(0))
+                    || self.live_context_cursor_by_channel.get_copied(channel_id) == Some(0)
+                    || (self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::Failed)
+                        && self.live_context_cursor_by_channel.get_copied(channel_id).get("value")
+                            >= self.live_context_reserved_cursor_by_channel.get_copied(channel_id).get("value")))
                 && (self.live_context_preparation_phase_by_channel.get_copied(channel_id) != Some(LiveContextPreparationPhase::Failed)
                     || self.live_context_preparation_failure_by_channel.contains_key(channel_id)))
         }
@@ -10628,6 +11496,17 @@ macro_rules! meerkat_catalog_machine_dsl {
             self.active_runtime_id == None
             || self.active_runtime_generation != None
             || self.active_runtime_epoch_id != None
+        }
+
+        // A finite request is staged only without an active finite override;
+        // activation consumes the pending request atomically. Until-changed
+        // requests have no pending turn count and may coexist with that override
+        // while their persistent reconfigure is in flight. Recovery rejects a
+        // constructed finite overlap instead of choosing an admission arm.
+        invariant finite_pending_switch_excludes_active_turn {
+            self.model_routing_pending_switch_request_id == None
+            || self.model_routing_pending_switch_turns == None
+            || self.model_routing_turn_override_id == None
         }
 
         invariant running_has_current_run {
@@ -10975,6 +11854,18 @@ macro_rules! meerkat_catalog_machine_dsl {
                     == Some(SupervisorRotationPhase::Rejected))
         }
 
+        // Pending rotation and retained terminal history have disjoint IDs.
+        // Completion may retain the current terminal ID; only pending phases
+        // exclude a terminal receipt. Both raw recovery orders enforce this
+        // boundary, matching the validated persisted snapshot contract.
+        invariant supervisor_rotation_pending_excludes_terminal_receipt {
+            (self.supervisor_rotation_phase != Some(SupervisorRotationPhase::PreviousRevokePending)
+                && self.supervisor_rotation_phase != Some(SupervisorRotationPhase::NextPublishPending))
+            || self.supervisor_rotation_operation_id == None
+            || !self.supervisor_rotation_terminal_phases.contains_key(
+                self.supervisor_rotation_operation_id.get("value"))
+        }
+
         invariant supervisor_rotation_phase_shape {
             self.supervisor_rotation_phase == None
             || (self.supervisor_rotation_phase == Some(SupervisorRotationPhase::PreviousRevokePending)
@@ -11024,6 +11915,31 @@ macro_rules! meerkat_catalog_machine_dsl {
         invariant tool_grant_ungated_servers_are_not_gated {
             for_all(server in self.tool_grant_ungated_servers,
                 !self.tool_grant_gated_servers.contains(server))
+        }
+
+        // A declared reason of no action stands only where the turn can
+        // still end with it or has ended with it: while the declaring
+        // round's tools are collected, at the round's boundary, and beside
+        // the completed terminal. Every move to another phase clears it,
+        // so no model request is ever made with a reason recorded.
+        invariant no_action_reason_stands_only_at_a_round_end {
+            self.turn_no_action_reason == None
+            || self.turn_phase == TurnPhase::WaitingForOps
+            || self.turn_phase == TurnPhase::DrainingBoundary
+            || self.turn_phase == TurnPhase::Completed
+        }
+
+        // The job-end turn bound as facts of every state: the chain is
+        // never above its eight places, and an open reservation always
+        // holds a counted place (its not-committed settle always has one
+        // to give back).
+        invariant starter_continuation_chain_is_within_its_bound {
+            self.starter_continuation_chain <= 8
+        }
+
+        invariant open_starter_turn_reservation_holds_a_place {
+            self.starter_turn_reservation_open == false
+            || self.starter_continuation_chain > 0
         }
 
 
@@ -13863,6 +14779,32 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
         }
 
+        // The verdict of an unregister whose operations registry answered
+        // that an end is untold (`ClassifyCompletionNoticeOwed`): the
+        // snapshot is kept. The registration that ends has told the agent
+        // nothing of that end; the next one recovers the feed and its
+        // cursors, and its first model request tells it. Only the exact
+        // binding is answered, as for `ResolveRuntimeOpsLifecycleDurability`.
+        transition ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd { session_id, agent_runtime_id, fence_token, generation, runtime_epoch_id }
+            guard "session_matches_current" { self.session_id == Some(session_id) }
+            guard "runtime_binding_matches_observation" { self.active_runtime_id == agent_runtime_id }
+            guard "fence_binding_matches_observation" { self.active_fence_token == fence_token }
+            guard "generation_binding_matches_observation" { self.active_runtime_generation == generation }
+            guard "epoch_binding_matches_observation" { self.active_runtime_epoch_id == runtime_epoch_id }
+            update {}
+            to Idle
+            emit RuntimeOpsLifecycleDurabilityResolved {
+                session_id: session_id,
+                agent_runtime_id: agent_runtime_id,
+                fence_token: fence_token,
+                generation: generation,
+                runtime_epoch_id: runtime_epoch_id,
+                action: RuntimeOpsLifecycleDurabilityAction::RetainSnapshot
+            }
+        }
+
         // 4. Current session LLM/capability authority. Host hydration and
         // live hot-swap mechanics must enter through generated inputs before
         // projection caches or public capability reads may observe them.
@@ -14548,6 +15490,16 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "held_effort_not_refused" {
                 target_reasoning_effort != Some(TargetReasoningEffortVerdict::Refused)
             }
+            // Preserve the earlier approval arms' first-match priority. The
+            // baseline and reason boundaries must still reach scoped conflict.
+            guard "approval_unavailable_not_selected" {
+                !(self.model_routing_baseline_model != None
+                    && requires_approval && !approval_available)
+            }
+            guard "approval_denial_not_selected" {
+                !(requires_approval && approval_available && approval_denied
+                    && approval_reason != None)
+            }
             guard "scoped_conflict" {
                 self.model_routing_turn_override_id != None
                 || self.model_routing_operation_override_id != None
@@ -14931,6 +15883,9 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && observed.phase == RoutingHandoffPhase::Realized
                 && handoff_record_binds_same_request(observed, record)
             }
+            // Realized and Claimed records differ already; spelling this out
+            // also makes the earlier exact-claim replay structurally exclusive.
+            guard "observed_is_not_the_proposed_claim" { observed != record }
             guard "proposed_is_claim_shaped" {
                 record.phase == RoutingHandoffPhase::Claimed
                 && handoff_record_outcome_free(record)
@@ -15112,7 +16067,11 @@ macro_rules! meerkat_catalog_machine_dsl {
             update {
                 self.model_routing_switch_terminal.insert(self.model_routing_turn_request_id.get("value"), RoutingSwitchTurnTerminal::ConsumedAndRestored);
                 self.model_routing_turn_override_id = None;
-                self.model_routing_turn_request_id = None;
+                // `model_routing_turn_request_id` stays: the restore effect
+                // below names the request it restored, and an effect reads
+                // the state these updates leave, so a cleared id would reach
+                // it absent. Nothing reads the kept id without a present
+                // turn override id, and the next activation replaces it.
                 self.model_routing_turn_target_model = None;
                 self.model_routing_turn_realtime = None;
                 self.model_routing_turn_remaining_turns = None;
@@ -15147,6 +16106,8 @@ macro_rules! meerkat_catalog_machine_dsl {
                 requires_approval, approval_available, approval_denied,
                 approval_reason, realtime_detach_allowed, requires_scoped_override
             }
+            // Nested image operations retain the existing scoped-conflict priority.
+            guard "no_operation_in_operation" { self.model_routing_operation_override_id == None }
             guard "approval_unavailable" { requires_approval && !approval_available }
             update {
                 self.model_routing_image_operation_phases.insert(operation_id, RoutingImageOperationPhase::Terminal);
@@ -15164,6 +16125,8 @@ macro_rules! meerkat_catalog_machine_dsl {
                 requires_approval, approval_available, approval_denied,
                 approval_reason, realtime_detach_allowed, requires_scoped_override
             }
+            // Nested image operations retain the existing scoped-conflict priority.
+            guard "no_operation_in_operation" { self.model_routing_operation_override_id == None }
             guard "approval_denied" { requires_approval && approval_available && approval_denied }
             guard "approval_reason_present" { approval_reason != None }
             update {
@@ -15324,6 +16287,12 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "operation_recorded" { self.model_routing_image_operation_phases.contains_key(operation_id) }
             guard "provider_http_error" { observation == RoutingImageTerminalObservation::ProviderHttpError }
             guard "cancelled_status" { http_status_code == Some(499) }
+            // Preserve the existing first-match priority of Timeout.
+            guard "not_timeout" {
+                http_status_code != Some(408)
+                && http_status_code != Some(504)
+                && error_code != RoutingImageProviderErrorCode::GeminiDeadlineExceeded
+            }
             update {
                 self.model_routing_image_classified_terminals.insert(operation_id, RoutingImageTerminal::Cancelled);
                 self.model_routing_image_classified_provider_text.insert(operation_id, provider_text);
@@ -15348,6 +16317,18 @@ macro_rules! meerkat_catalog_machine_dsl {
                 error_code == RoutingImageProviderErrorCode::OpenAiContentFilter
                 || error_code == RoutingImageProviderErrorCode::GeminiSafety
             }
+            // Preserve the existing first-match priority of Timeout.
+            guard "not_timeout" {
+                http_status_code != Some(408)
+                && http_status_code != Some(504)
+                && error_code != RoutingImageProviderErrorCode::GeminiDeadlineExceeded
+            }
+            // Only HTTP 499 is Cancelled; a native error carrying that raw
+            // status still follows its provider code, as it did before.
+            guard "not_cancelled" {
+                observation != RoutingImageTerminalObservation::ProviderHttpError
+                || http_status_code != Some(499)
+            }
             update {
                 self.model_routing_image_classified_terminals.insert(operation_id, RoutingImageTerminal::SafetyFiltered);
                 self.model_routing_image_classified_provider_text.insert(operation_id, provider_text);
@@ -15371,6 +16352,18 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "refusal_code" {
                 error_code == RoutingImageProviderErrorCode::OpenAiModelRefusal
                 || error_code == RoutingImageProviderErrorCode::GeminiModelRefusal
+            }
+            // Preserve the existing first-match priority of Timeout.
+            guard "not_timeout" {
+                http_status_code != Some(408)
+                && http_status_code != Some(504)
+                && error_code != RoutingImageProviderErrorCode::GeminiDeadlineExceeded
+            }
+            // Only HTTP 499 is Cancelled; a native error carrying that raw
+            // status still follows its provider code, as it did before.
+            guard "not_cancelled" {
+                observation != RoutingImageTerminalObservation::ProviderHttpError
+                || http_status_code != Some(499)
             }
             update {
                 self.model_routing_image_classified_terminals.insert(operation_id, RoutingImageTerminal::RefusedByProvider);
@@ -15751,6 +16744,39 @@ macro_rules! meerkat_catalog_machine_dsl {
                 queued_input_present == true
                 || self.residency_owner == SessionResidencyOwner::Composition
             }
+            update {}
+            to Idle
+            emit EmptyResumeRetirementResolved { verdict: EmptyResumeRetirementVerdict::KeepServing }
+        }
+
+        // The same verdict for an empty resume while a job of the session's
+        // own agent is still owed its end's turn (it has not ended, or its
+        // end has not been taken by the wake yet). The runtime sends this
+        // input, not `ResolveEmptyResumeRetirement`, when the operations
+        // registry's own classification answers that such a job is
+        // outstanding: a notice-only wake for something else (a host's job,
+        // a monitor, a job-end past the chain bound) must not retire the
+        // registration that agent is waiting in. Whatever is queued and
+        // whoever owns the residency, the registration keeps serving.
+        transition KeepEmptyResumeForStarterJob {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input KeepEmptyResumeForStarterJob
+            update {}
+            to Idle
+            emit EmptyResumeRetirementResolved { verdict: EmptyResumeRetirementVerdict::KeepServing }
+        }
+
+        // The same verdict for an empty resume while a job end that a run of
+        // the agent carried is still taken by no completed run. The runtime
+        // sends this input, not `ResolveEmptyResumeRetirement`, when the
+        // operations registry's own classification answers that such an end
+        // is outstanding: the end is owed to the session's next run, and an
+        // unregister would delete the carry, so a session built again would
+        // be told the end by no carry. Whatever is queued and whoever owns
+        // the residency, the registration keeps serving.
+        transition KeepEmptyResumeForCarriedJobEnd {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input KeepEmptyResumeForCarriedJobEnd
             update {}
             to Idle
             emit EmptyResumeRetirementResolved { verdict: EmptyResumeRetirementVerdict::KeepServing }
@@ -17266,6 +18292,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.runtime_completion_result_resolved = false;
                 if terminal_outcome != None {
                     self.terminal_outcome = terminal_outcome;
+                    self.turn_no_action_reason = None;
                     self.terminal_cause_kind = terminal_cause_kind;
                 }
             }
@@ -18029,11 +19056,16 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
         }
 
-        // 17. Destroy: from all non-Destroyed bound runtime phases → Destroyed.
+        // 17. Destroy: every phase but Destroyed moves to Destroyed;
+        // Initializing only with a whole runtime binding. A destroyed runtime
+        // is announced by its id and its fence, so only a registration that
+        // holds both announces one: the binding guards are the Retire arms'.
         transition DestroyInitializing {
             on input Destroy { session_id }
             guard { self.lifecycle_phase == Phase::Initializing }
-            guard "runtime_is_bound" { self.active_runtime_id != None }
+            guard "runtime_binding_present" {
+                self.active_runtime_id != None && self.active_fence_token != None
+            }
             update {
                 self.current_run_id = None;
                 self.pre_run_phase = None;
@@ -18052,6 +19084,9 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || self.lifecycle_phase == Phase::Running
                 || self.lifecycle_phase == Phase::Retired
                 || self.lifecycle_phase == Phase::Stopped
+            }
+            guard "runtime_binding_present" {
+                self.active_runtime_id != None && self.active_fence_token != None
             }
             update {
                 self.input_live_boundary_join_run = EmptyMap;
@@ -18072,6 +19107,39 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
             to Destroyed
             emit RuntimeDestroyed { agent_runtime_id: self.active_runtime_id.get("value"), fence_token: self.active_fence_token.get("value") }
+        }
+        // Without the runtime id, or without the fence, there is no runtime
+        // to name: the registration is destroyed by the same state change
+        // and nothing is announced.
+        transition DestroyUnbound {
+            on input Destroy { session_id }
+            guard {
+                self.lifecycle_phase == Phase::Idle
+                || self.lifecycle_phase == Phase::Attached
+                || self.lifecycle_phase == Phase::Running
+                || self.lifecycle_phase == Phase::Retired
+                || self.lifecycle_phase == Phase::Stopped
+            }
+            guard "runtime_binding_absent" {
+                self.active_runtime_id == None || self.active_fence_token == None
+            }
+            update {
+                self.input_live_boundary_join_run = EmptyMap;
+                self.input_live_boundary_join_phase = EmptyMap;
+                self.current_run_id = None;
+                self.pre_run_phase = None;
+                self.runtime_stop_deferred = false;
+                self.silent_intent_overrides = EmptySet;
+                self.registration_phase = RegistrationPhase::Queuing;
+                // As in Destroy: no open drain obligation outlives it.
+                self.unregister_runtime_loop_drain_pending = false;
+                self.unregister_comms_drain_exit_pending = false;
+                self.unregister_completion_waiter_drain_pending = false;
+                self.unregister_teardown_retains_snapshot = false;
+                self.unregister_queued_inputs = UnregisterQueuedInputsDisposition::Stop;
+                self.unregister_requeue_max_age_ms = 0;
+            }
+            to Destroyed
         }
 
         // 18. Recover: preserve coarse phase while replaying runtime state.
@@ -18225,6 +19293,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                 (phase == SupervisorRotationPhase::Rejected && rejection != None)
                 || (phase != SupervisorRotationPhase::Rejected && rejection == None)
             }
+            guard "pending_operation_not_terminal" {
+                (phase != SupervisorRotationPhase::PreviousRevokePending
+                    && phase != SupervisorRotationPhase::NextPublishPending)
+                || !self.supervisor_rotation_terminal_phases.contains_key(operation_id)
+            }
             update {
                 self.supervisor_rotation_operation_id = Some(operation_id);
                 self.supervisor_rotation_phase = Some(phase);
@@ -18314,6 +19387,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || (phase == SupervisorRotationPhase::Completed && rejection == None)
             }
             guard "receipt_not_recovered" { !self.supervisor_rotation_terminal_phases.contains_key(operation_id) }
+            guard "receipt_does_not_complete_pending_operation" {
+                self.supervisor_rotation_operation_id != Some(operation_id)
+                || (self.supervisor_rotation_phase != Some(SupervisorRotationPhase::PreviousRevokePending)
+                    && self.supervisor_rotation_phase != Some(SupervisorRotationPhase::NextPublishPending))
+            }
             update {
                 self.supervisor_rotation_terminal_phases.insert(operation_id, phase);
                 if phase == SupervisorRotationPhase::Rejected {
@@ -20247,7 +21325,7 @@ macro_rules! meerkat_catalog_machine_dsl {
         }
 
         transition ResolveAdmissionPlanRequestedTerminalQueue {
-            per_phase [Idle, Attached, Running]
+            per_phase [Idle, Attached]
             on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
             // An ungoverned input carries no binding. It carries a batch key
             // only when its host supplied a requester: the key is that
@@ -20274,8 +21352,102 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || self.input_authority_batch_keys.get_cloned(existing_superseded_input_id.get("value")) == authority_batch_key
             }
             guard "runtime_running_matches_phase" {
-                (runtime_running == true && self.lifecycle_phase == Phase::Running)
-                || (runtime_running == false && self.lifecycle_phase != Phase::Running)
+                runtime_running == false
+            }
+            guard "turn_append_shape_matches_kind" {
+                ((input_kind == AdmissionInputKind::Prompt
+                    || input_kind == AdmissionInputKind::PeerMessage
+                    || input_kind == AdmissionInputKind::PeerRequest
+                    || input_kind == AdmissionInputKind::ExternalEvent
+                    || input_kind == AdmissionInputKind::FlowStep)
+                    && turn_append_shape != AdmissionTurnAppendShape::Untyped)
+                || (input_kind != AdmissionInputKind::Prompt
+                    && input_kind != AdmissionInputKind::PeerMessage
+                    && input_kind != AdmissionInputKind::PeerRequest
+                    && input_kind != AdmissionInputKind::ExternalEvent
+                    && input_kind != AdmissionInputKind::FlowStep
+                    && turn_append_shape == AdmissionTurnAppendShape::Untyped)
+            }
+            guard "terminal_queue_override" {
+                input_kind == AdmissionInputKind::PeerResponseTerminal
+                && requested_lane == Some(InputLane::Queue)
+                && silent_intent_match == false
+            }
+            update {
+                if authority_binding != None {
+                    self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
+                }
+                if authority_batch_key != None {
+                    self.input_authority_batch_keys.insert(input_id, authority_batch_key.get("value"));
+                }
+                self.admission_authorized_live_boundary_delivery.remove(input_id);
+                self.admission_authorized_lanes.insert(input_id, InputLane::Queue);
+                self.admission_authorized_plans.insert(input_id, AdmissionPlanKind::Queued);
+                self.admission_authorized_existing_actions.remove(input_id);
+                self.admission_authorized_existing_targets.remove(input_id);
+                self.input_runtime_boundary.insert(input_id, RecoveredRunApplyBoundary::RunStart);
+                self.input_runtime_execution_kind.insert(input_id, RecoveredRuntimeExecutionKind::ContentTurn);
+                self.input_runtime_peer_response_terminal_apply_intent.insert(input_id, RecoveredPeerResponseTerminalApplyIntent::AppendContentAndRun);
+                self.input_is_prompt.insert(input_id, false);
+            }
+            to Idle
+            emit AdmissionResolved {
+                input_id: input_id,
+                policy_version: 1,
+                policy_apply_mode: AdmissionPolicyApplyMode::StageRunStart,
+                policy_wake_mode: if without_wake { AdmissionPolicyWakeMode::None } else { AdmissionPolicyWakeMode::WakeIfIdle },
+                policy_queue_mode: AdmissionPolicyQueueMode::Fifo,
+                policy_consume_point: AdmissionPolicyConsumePoint::OnRunComplete,
+                policy_drain_policy: AdmissionPolicyDrainPolicy::QueueNextTurn,
+                policy_routing_disposition: AdmissionRoutingDisposition::Queue,
+                lane: InputLane::Queue,
+                plan: AdmissionPlanKind::Queued,
+                queue_action: AdmissionQueueActionKind::EnqueueTo,
+                existing_action: AdmissionExistingQueuedActionKind::None,
+                existing_input_id: None,
+                requires_active_pre_admission: without_wake == false,
+                runtime_boundary: AdmissionRunApplyBoundary::RunStart,
+                runtime_execution_kind: AdmissionRuntimeExecutionKind::ContentTurn,
+                runtime_peer_response_terminal_apply_intent: Some(AdmissionPeerResponseTerminalApplyIntent::AppendContentAndRun),
+                record_transcript: true,
+                request_immediate_processing: false,
+                interrupt_yielding: false,
+                wake_if_idle: without_wake == false,
+                execution_handling_mode: None,
+                live_interrupt_required: false,
+                live_boundary_delivery: None
+            }
+        }
+
+        transition ResolveAdmissionPlanRequestedTerminalQueue {
+            per_phase [Running]
+            on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
+            // An ungoverned input carries no binding. It carries a batch key
+            // only when its host supplied a requester: the key is that
+            // requester's, so inputs of different requesters never share a run.
+            guard "exact_input_authority_binding" {
+                (authority_binding == None
+                    && !self.input_authority_bindings.contains_key(input_id)
+                    && ((authority_batch_key == None
+                            && !self.input_authority_batch_keys.contains_key(input_id))
+                        || (authority_batch_key != None
+                            && authority_batch_key.get("value") != ""
+                            && (!self.input_authority_batch_keys.contains_key(input_id)
+                                || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))))
+                || (authority_binding != None && authority_batch_key != None
+                    && authority_binding.get("value") != ""
+                    && authority_batch_key.get("value") != ""
+                    && (!self.input_authority_bindings.contains_key(input_id)
+                        || self.input_authority_bindings.get_cloned(input_id) == authority_binding)
+                    && (!self.input_authority_batch_keys.contains_key(input_id)
+                        || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))
+            }
+            guard "same_authority_supersession" {
+                existing_superseded_input_id == None
+                || self.input_authority_batch_keys.get_cloned(existing_superseded_input_id.get("value")) == authority_batch_key
+            }
+            guard "runtime_running_matches_phase" {
+                runtime_running == true
             }
             guard "turn_append_shape_matches_kind" {
                 ((input_kind == AdmissionInputKind::Prompt
@@ -20343,7 +21515,7 @@ macro_rules! meerkat_catalog_machine_dsl {
         }
 
         transition ResolveAdmissionPlanRequestedTerminalSteer {
-            per_phase [Idle, Attached, Running]
+            per_phase [Idle, Attached]
             on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
             // An ungoverned input carries no binding. It carries a batch key
             // only when its host supplied a requester: the key is that
@@ -20373,8 +21545,117 @@ macro_rules! meerkat_catalog_machine_dsl {
                 authority_binding == None || runtime_running == false
             }
             guard "runtime_running_matches_phase" {
-                (runtime_running == true && self.lifecycle_phase == Phase::Running)
-                || (runtime_running == false && self.lifecycle_phase != Phase::Running)
+                runtime_running == false
+            }
+            guard "turn_append_shape_matches_kind" {
+                ((input_kind == AdmissionInputKind::Prompt
+                    || input_kind == AdmissionInputKind::PeerMessage
+                    || input_kind == AdmissionInputKind::PeerRequest
+                    || input_kind == AdmissionInputKind::ExternalEvent
+                    || input_kind == AdmissionInputKind::FlowStep)
+                    && turn_append_shape != AdmissionTurnAppendShape::Untyped)
+                || (input_kind != AdmissionInputKind::Prompt
+                    && input_kind != AdmissionInputKind::PeerMessage
+                    && input_kind != AdmissionInputKind::PeerRequest
+                    && input_kind != AdmissionInputKind::ExternalEvent
+                    && input_kind != AdmissionInputKind::FlowStep
+                    && turn_append_shape == AdmissionTurnAppendShape::Untyped)
+            }
+            guard "terminal_steer_override" {
+                input_kind == AdmissionInputKind::PeerResponseTerminal
+                && requested_lane == Some(InputLane::Steer)
+                && silent_intent_match == false
+            }
+            update {
+                if authority_binding != None {
+                    self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
+                }
+                if authority_batch_key != None {
+                    self.input_authority_batch_keys.insert(input_id, authority_batch_key.get("value"));
+                }
+                self.admission_authorized_live_boundary_delivery.insert(input_id, LiveBoundaryDelivery::RequestOnly);
+                self.admission_authorized_lanes.insert(input_id, InputLane::Steer);
+                self.admission_authorized_plans.insert(input_id, AdmissionPlanKind::Queued);
+                self.admission_authorized_existing_actions.remove(input_id);
+                self.admission_authorized_existing_targets.remove(input_id);
+                self.input_runtime_boundary.insert(input_id, RecoveredRunApplyBoundary::RunStart);
+                self.input_runtime_execution_kind.insert(input_id, RecoveredRuntimeExecutionKind::ContentTurn);
+                self.input_runtime_peer_response_terminal_apply_intent.insert(input_id, RecoveredPeerResponseTerminalApplyIntent::AppendContentAndRun);
+                self.input_is_prompt.insert(input_id, false);
+            }
+            to Idle
+            emit AdmissionResolved {
+                input_id: input_id,
+                policy_version: 1,
+                policy_apply_mode: AdmissionPolicyApplyMode::StageRunStart,
+                policy_wake_mode: if without_wake {
+                    AdmissionPolicyWakeMode::None
+                } else {
+                    if runtime_running || active_turn_boundary_available {
+                        AdmissionPolicyWakeMode::InterruptYielding
+                    } else {
+                        AdmissionPolicyWakeMode::WakeIfIdle
+                    }
+                },
+                policy_queue_mode: AdmissionPolicyQueueMode::Fifo,
+                policy_consume_point: AdmissionPolicyConsumePoint::OnRunComplete,
+                policy_drain_policy: AdmissionPolicyDrainPolicy::SteerBatch,
+                policy_routing_disposition: AdmissionRoutingDisposition::Steer,
+                lane: InputLane::Steer,
+                plan: AdmissionPlanKind::Queued,
+                queue_action: AdmissionQueueActionKind::EnqueueTo,
+                existing_action: AdmissionExistingQueuedActionKind::None,
+                existing_input_id: None,
+                requires_active_pre_admission: true,
+                runtime_boundary: AdmissionRunApplyBoundary::RunStart,
+                runtime_execution_kind: AdmissionRuntimeExecutionKind::ContentTurn,
+                runtime_peer_response_terminal_apply_intent: Some(AdmissionPeerResponseTerminalApplyIntent::AppendContentAndRun),
+                record_transcript: true,
+                request_immediate_processing: true,
+                interrupt_yielding: false,
+                wake_if_idle: false,
+                execution_handling_mode: if runtime_running == false {
+                    Some(InputLane::Queue)
+                } else {
+                    None
+                },
+                live_interrupt_required: true,
+                live_boundary_delivery: Some(LiveBoundaryDelivery::RequestOnly)
+            }
+        }
+
+        transition ResolveAdmissionPlanRequestedTerminalSteer {
+            per_phase [Running]
+            on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
+            // An ungoverned input carries no binding. It carries a batch key
+            // only when its host supplied a requester: the key is that
+            // requester's, so inputs of different requesters never share a run.
+            guard "exact_input_authority_binding" {
+                (authority_binding == None
+                    && !self.input_authority_bindings.contains_key(input_id)
+                    && ((authority_batch_key == None
+                            && !self.input_authority_batch_keys.contains_key(input_id))
+                        || (authority_batch_key != None
+                            && authority_batch_key.get("value") != ""
+                            && (!self.input_authority_batch_keys.contains_key(input_id)
+                                || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))))
+                || (authority_binding != None && authority_batch_key != None
+                    && authority_binding.get("value") != ""
+                    && authority_batch_key.get("value") != ""
+                    && (!self.input_authority_bindings.contains_key(input_id)
+                        || self.input_authority_bindings.get_cloned(input_id) == authority_binding)
+                    && (!self.input_authority_batch_keys.contains_key(input_id)
+                        || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))
+            }
+            guard "same_authority_supersession" {
+                existing_superseded_input_id == None
+                || self.input_authority_batch_keys.get_cloned(existing_superseded_input_id.get("value")) == authority_batch_key
+            }
+            guard "governed_live_steer_unavailable" {
+                authority_binding == None || runtime_running == false
+            }
+            guard "runtime_running_matches_phase" {
+                runtime_running == true
             }
             guard "turn_append_shape_matches_kind" {
                 ((input_kind == AdmissionInputKind::Prompt
@@ -20454,7 +21735,7 @@ macro_rules! meerkat_catalog_machine_dsl {
         }
 
         transition ResolveAdmissionPlanRequestedQueue {
-            per_phase [Idle, Attached, Running]
+            per_phase [Idle, Attached]
             on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
             // An ungoverned input carries no binding. It carries a batch key
             // only when its host supplied a requester: the key is that
@@ -20481,8 +21762,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || self.input_authority_batch_keys.get_cloned(existing_superseded_input_id.get("value")) == authority_batch_key
             }
             guard "runtime_running_matches_phase" {
-                (runtime_running == true && self.lifecycle_phase == Phase::Running)
-                || (runtime_running == false && self.lifecycle_phase != Phase::Running)
+                runtime_running == false
             }
             guard "turn_append_shape_matches_kind" {
                 ((input_kind == AdmissionInputKind::Prompt
@@ -20515,8 +21795,26 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.admission_authorized_live_boundary_delivery.remove(input_id);
                 self.admission_authorized_lanes.insert(input_id, InputLane::Queue);
                 self.admission_authorized_plans.insert(input_id, AdmissionPlanKind::Queued);
-                self.admission_authorized_existing_actions.remove(input_id);
-                self.admission_authorized_existing_targets.remove(input_id);
+                // A peer message that carries a supersession key is its sender's
+                // brief: it supersedes that sender's earlier brief on the topic
+                // only while the earlier one is still unread, that is tracked,
+                // in a work lane and not joined to a live boundary.
+                // The plan is written only for an input that is not tracked yet:
+                // its accept step applies the plan or drops it, and a tracked
+                // input has no accept step left.
+                if existing_superseded_input_id != None
+                    && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
+                    && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+                    && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
+                    && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
+                {
+                    self.admission_authorized_existing_actions.insert(input_id, AdmissionExistingQueuedActionKind::Supersede);
+                    self.admission_authorized_existing_targets.insert(input_id, existing_superseded_input_id.get("value"));
+                } else {
+                    self.admission_authorized_existing_actions.remove(input_id);
+                    self.admission_authorized_existing_targets.remove(input_id);
+                }
                 self.input_runtime_boundary.insert(input_id, RecoveredRunApplyBoundary::RunStart);
                 self.input_runtime_execution_kind.insert(input_id, if input_kind == AdmissionInputKind::Continuation {
                     RecoveredRuntimeExecutionKind::ResumePending
@@ -20547,8 +21845,185 @@ macro_rules! meerkat_catalog_machine_dsl {
                 lane: InputLane::Queue,
                 plan: AdmissionPlanKind::Queued,
                 queue_action: AdmissionQueueActionKind::EnqueueTo,
-                existing_action: AdmissionExistingQueuedActionKind::None,
-                existing_input_id: None,
+                existing_action: if existing_superseded_input_id != None
+                    && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
+                    && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+                    && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
+                    && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
+                {
+                    AdmissionExistingQueuedActionKind::Supersede
+                } else {
+                    AdmissionExistingQueuedActionKind::None
+                },
+                existing_input_id: if existing_superseded_input_id != None
+                    && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
+                    && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+                    && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
+                    && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
+                {
+                    existing_superseded_input_id
+                } else {
+                    None
+                },
+                requires_active_pre_admission: without_wake == false
+                    && silent_intent_match == false
+                    && runtime_running == false
+                    && active_turn_boundary_available == false,
+                runtime_boundary: AdmissionRunApplyBoundary::RunStart,
+                runtime_execution_kind: if input_kind == AdmissionInputKind::Continuation {
+                    AdmissionRuntimeExecutionKind::ResumePending
+                } else {
+                    AdmissionRuntimeExecutionKind::ContentTurn
+                },
+                runtime_peer_response_terminal_apply_intent: None,
+                record_transcript: input_kind != AdmissionInputKind::Continuation && input_kind != AdmissionInputKind::Operation,
+                request_immediate_processing: false,
+                interrupt_yielding: false,
+                wake_if_idle: without_wake == false
+                    && silent_intent_match == false
+                    && runtime_running == false
+                    && active_turn_boundary_available == false,
+                execution_handling_mode: None,
+                live_interrupt_required: false,
+                live_boundary_delivery: None
+            }
+        }
+
+        transition ResolveAdmissionPlanRequestedQueue {
+            per_phase [Running]
+            on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
+            // An ungoverned input carries no binding. It carries a batch key
+            // only when its host supplied a requester: the key is that
+            // requester's, so inputs of different requesters never share a run.
+            guard "exact_input_authority_binding" {
+                (authority_binding == None
+                    && !self.input_authority_bindings.contains_key(input_id)
+                    && ((authority_batch_key == None
+                            && !self.input_authority_batch_keys.contains_key(input_id))
+                        || (authority_batch_key != None
+                            && authority_batch_key.get("value") != ""
+                            && (!self.input_authority_batch_keys.contains_key(input_id)
+                                || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))))
+                || (authority_binding != None && authority_batch_key != None
+                    && authority_binding.get("value") != ""
+                    && authority_batch_key.get("value") != ""
+                    && (!self.input_authority_bindings.contains_key(input_id)
+                        || self.input_authority_bindings.get_cloned(input_id) == authority_binding)
+                    && (!self.input_authority_batch_keys.contains_key(input_id)
+                        || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))
+            }
+            guard "same_authority_supersession" {
+                existing_superseded_input_id == None
+                || self.input_authority_batch_keys.get_cloned(existing_superseded_input_id.get("value")) == authority_batch_key
+            }
+            guard "runtime_running_matches_phase" {
+                runtime_running == true
+            }
+            guard "turn_append_shape_matches_kind" {
+                ((input_kind == AdmissionInputKind::Prompt
+                    || input_kind == AdmissionInputKind::PeerMessage
+                    || input_kind == AdmissionInputKind::PeerRequest
+                    || input_kind == AdmissionInputKind::ExternalEvent
+                    || input_kind == AdmissionInputKind::FlowStep)
+                    && turn_append_shape != AdmissionTurnAppendShape::Untyped)
+                || (input_kind != AdmissionInputKind::Prompt
+                    && input_kind != AdmissionInputKind::PeerMessage
+                    && input_kind != AdmissionInputKind::PeerRequest
+                    && input_kind != AdmissionInputKind::ExternalEvent
+                    && input_kind != AdmissionInputKind::FlowStep
+                    && turn_append_shape == AdmissionTurnAppendShape::Untyped)
+            }
+            guard "queue_override" {
+                requested_lane == Some(InputLane::Queue)
+                && input_kind != AdmissionInputKind::PeerResponseProgress
+                && input_kind != AdmissionInputKind::PeerResponseTerminal
+                && continuation_kind == AdmissionContinuationKind::Ordinary
+                && (silent_intent_match == false || input_kind == AdmissionInputKind::PeerRequest)
+            }
+            update {
+                if authority_binding != None {
+                    self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
+                }
+                if authority_batch_key != None {
+                    self.input_authority_batch_keys.insert(input_id, authority_batch_key.get("value"));
+                }
+                self.admission_authorized_live_boundary_delivery.remove(input_id);
+                self.admission_authorized_lanes.insert(input_id, InputLane::Queue);
+                self.admission_authorized_plans.insert(input_id, AdmissionPlanKind::Queued);
+                // A peer message that carries a supersession key is its sender's
+                // brief: it supersedes that sender's earlier brief on the topic
+                // only while the earlier one is still unread, that is tracked,
+                // in a work lane and not joined to a live boundary.
+                // The plan is written only for an input that is not tracked yet:
+                // its accept step applies the plan or drops it, and a tracked
+                // input has no accept step left.
+                if existing_superseded_input_id != None
+                    && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
+                    && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+                    && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
+                    && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
+                {
+                    self.admission_authorized_existing_actions.insert(input_id, AdmissionExistingQueuedActionKind::Supersede);
+                    self.admission_authorized_existing_targets.insert(input_id, existing_superseded_input_id.get("value"));
+                } else {
+                    self.admission_authorized_existing_actions.remove(input_id);
+                    self.admission_authorized_existing_targets.remove(input_id);
+                }
+                self.input_runtime_boundary.insert(input_id, RecoveredRunApplyBoundary::RunStart);
+                self.input_runtime_execution_kind.insert(input_id, if input_kind == AdmissionInputKind::Continuation {
+                    RecoveredRuntimeExecutionKind::ResumePending
+                } else {
+                    RecoveredRuntimeExecutionKind::ContentTurn
+                });
+                self.input_runtime_peer_response_terminal_apply_intent.remove(input_id);
+                self.input_is_prompt.insert(input_id, input_kind == AdmissionInputKind::Prompt);
+            }
+            to Idle
+            emit AdmissionResolved {
+                input_id: input_id,
+                policy_version: 1,
+                policy_apply_mode: AdmissionPolicyApplyMode::StageRunStart,
+                policy_wake_mode: if without_wake || silent_intent_match {
+                    AdmissionPolicyWakeMode::None
+                } else {
+                    if runtime_running || active_turn_boundary_available {
+                        AdmissionPolicyWakeMode::None
+                    } else {
+                        AdmissionPolicyWakeMode::WakeIfIdle
+                    }
+                },
+                policy_queue_mode: AdmissionPolicyQueueMode::Fifo,
+                policy_consume_point: AdmissionPolicyConsumePoint::OnRunComplete,
+                policy_drain_policy: AdmissionPolicyDrainPolicy::QueueNextTurn,
+                policy_routing_disposition: AdmissionRoutingDisposition::Queue,
+                lane: InputLane::Queue,
+                plan: AdmissionPlanKind::Queued,
+                queue_action: AdmissionQueueActionKind::EnqueueTo,
+                existing_action: if existing_superseded_input_id != None
+                    && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
+                    && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+                    && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
+                    && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
+                {
+                    AdmissionExistingQueuedActionKind::Supersede
+                } else {
+                    AdmissionExistingQueuedActionKind::None
+                },
+                existing_input_id: if existing_superseded_input_id != None
+                    && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
+                    && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+                    && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
+                    && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
+                {
+                    existing_superseded_input_id
+                } else {
+                    None
+                },
                 requires_active_pre_admission: without_wake == false
                     && silent_intent_match == false
                     && runtime_running == false
@@ -20574,7 +22049,7 @@ macro_rules! meerkat_catalog_machine_dsl {
         }
 
         transition ResolveAdmissionPlanRequestedSteer {
-            per_phase [Idle, Attached, Running]
+            per_phase [Idle, Attached]
             on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
             // An ungoverned input carries no binding. It carries a batch key
             // only when its host supplied a requester: the key is that
@@ -20604,8 +22079,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 authority_binding == None || runtime_running == false
             }
             guard "runtime_running_matches_phase" {
-                (runtime_running == true && self.lifecycle_phase == Phase::Running)
-                || (runtime_running == false && self.lifecycle_phase != Phase::Running)
+                runtime_running == false
             }
             guard "turn_append_shape_matches_kind" {
                 ((input_kind == AdmissionInputKind::Prompt
@@ -20648,8 +22122,26 @@ macro_rules! meerkat_catalog_machine_dsl {
                 });
                 self.admission_authorized_lanes.insert(input_id, InputLane::Steer);
                 self.admission_authorized_plans.insert(input_id, AdmissionPlanKind::Queued);
-                self.admission_authorized_existing_actions.remove(input_id);
-                self.admission_authorized_existing_targets.remove(input_id);
+                // A peer message that carries a supersession key is its sender's
+                // brief: it supersedes that sender's earlier brief on the topic
+                // only while the earlier one is still unread, that is tracked,
+                // in a work lane and not joined to a live boundary.
+                // The plan is written only for an input that is not tracked yet:
+                // its accept step applies the plan or drops it, and a tracked
+                // input has no accept step left.
+                if existing_superseded_input_id != None
+                    && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
+                    && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+                    && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
+                    && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
+                {
+                    self.admission_authorized_existing_actions.insert(input_id, AdmissionExistingQueuedActionKind::Supersede);
+                    self.admission_authorized_existing_targets.insert(input_id, existing_superseded_input_id.get("value"));
+                } else {
+                    self.admission_authorized_existing_actions.remove(input_id);
+                    self.admission_authorized_existing_targets.remove(input_id);
+                }
                 self.input_runtime_boundary.insert(input_id, if silent_intent_match {
                     RecoveredRunApplyBoundary::RunStart
                 } else {
@@ -20684,8 +22176,213 @@ macro_rules! meerkat_catalog_machine_dsl {
                 lane: InputLane::Steer,
                 plan: AdmissionPlanKind::Queued,
                 queue_action: AdmissionQueueActionKind::EnqueueTo,
-                existing_action: AdmissionExistingQueuedActionKind::None,
-                existing_input_id: None,
+                existing_action: if existing_superseded_input_id != None
+                    && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
+                    && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+                    && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
+                    && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
+                {
+                    AdmissionExistingQueuedActionKind::Supersede
+                } else {
+                    AdmissionExistingQueuedActionKind::None
+                },
+                existing_input_id: if existing_superseded_input_id != None
+                    && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
+                    && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+                    && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
+                    && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
+                {
+                    existing_superseded_input_id
+                } else {
+                    None
+                },
+                requires_active_pre_admission: true,
+                runtime_boundary: if silent_intent_match { AdmissionRunApplyBoundary::RunStart } else { AdmissionRunApplyBoundary::RunCheckpoint },
+                runtime_execution_kind: if input_kind == AdmissionInputKind::Continuation {
+                    AdmissionRuntimeExecutionKind::ResumePending
+                } else {
+                    AdmissionRuntimeExecutionKind::ContentTurn
+                },
+                runtime_peer_response_terminal_apply_intent: None,
+                record_transcript: input_kind != AdmissionInputKind::Continuation && input_kind != AdmissionInputKind::Operation,
+                request_immediate_processing: true,
+                interrupt_yielding: false,
+                wake_if_idle: false,
+                execution_handling_mode: if (input_kind == AdmissionInputKind::PeerMessage
+                    || input_kind == AdmissionInputKind::PeerRequest)
+                    && runtime_running == false
+                {
+                    Some(InputLane::Queue)
+                } else {
+                    None
+                },
+                live_interrupt_required: true,
+                live_boundary_delivery: if turn_append_shape == AdmissionTurnAppendShape::InTurnEligible
+                    && silent_intent_match == false
+                {
+                    Some(LiveBoundaryDelivery::DurableAppend)
+                } else {
+                    if turn_append_shape == AdmissionTurnAppendShape::FollowUpOnly {
+                        Some(LiveBoundaryDelivery::FollowUpOnly)
+                    } else {
+                        Some(LiveBoundaryDelivery::RequestOnly)
+                    }
+                }
+            }
+        }
+
+        transition ResolveAdmissionPlanRequestedSteer {
+            per_phase [Running]
+            on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
+            // An ungoverned input carries no binding. It carries a batch key
+            // only when its host supplied a requester: the key is that
+            // requester's, so inputs of different requesters never share a run.
+            guard "exact_input_authority_binding" {
+                (authority_binding == None
+                    && !self.input_authority_bindings.contains_key(input_id)
+                    && ((authority_batch_key == None
+                            && !self.input_authority_batch_keys.contains_key(input_id))
+                        || (authority_batch_key != None
+                            && authority_batch_key.get("value") != ""
+                            && (!self.input_authority_batch_keys.contains_key(input_id)
+                                || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))))
+                || (authority_binding != None && authority_batch_key != None
+                    && authority_binding.get("value") != ""
+                    && authority_batch_key.get("value") != ""
+                    && (!self.input_authority_bindings.contains_key(input_id)
+                        || self.input_authority_bindings.get_cloned(input_id) == authority_binding)
+                    && (!self.input_authority_batch_keys.contains_key(input_id)
+                        || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))
+            }
+            guard "same_authority_supersession" {
+                existing_superseded_input_id == None
+                || self.input_authority_batch_keys.get_cloned(existing_superseded_input_id.get("value")) == authority_batch_key
+            }
+            guard "governed_live_steer_unavailable" {
+                authority_binding == None || runtime_running == false
+            }
+            guard "runtime_running_matches_phase" {
+                runtime_running == true
+            }
+            guard "turn_append_shape_matches_kind" {
+                ((input_kind == AdmissionInputKind::Prompt
+                    || input_kind == AdmissionInputKind::PeerMessage
+                    || input_kind == AdmissionInputKind::PeerRequest
+                    || input_kind == AdmissionInputKind::ExternalEvent
+                    || input_kind == AdmissionInputKind::FlowStep)
+                    && turn_append_shape != AdmissionTurnAppendShape::Untyped)
+                || (input_kind != AdmissionInputKind::Prompt
+                    && input_kind != AdmissionInputKind::PeerMessage
+                    && input_kind != AdmissionInputKind::PeerRequest
+                    && input_kind != AdmissionInputKind::ExternalEvent
+                    && input_kind != AdmissionInputKind::FlowStep
+                    && turn_append_shape == AdmissionTurnAppendShape::Untyped)
+            }
+            guard "steer_override" {
+                requested_lane == Some(InputLane::Steer)
+                && input_kind != AdmissionInputKind::PeerResponseProgress
+                && input_kind != AdmissionInputKind::PeerResponseTerminal
+                && continuation_kind == AdmissionContinuationKind::Ordinary
+                && (silent_intent_match == false || input_kind == AdmissionInputKind::PeerRequest)
+            }
+            update {
+                if authority_binding != None {
+                    self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
+                }
+                if authority_batch_key != None {
+                    self.input_authority_batch_keys.insert(input_id, authority_batch_key.get("value"));
+                }
+                self.admission_authorized_live_boundary_delivery.insert(input_id, if turn_append_shape == AdmissionTurnAppendShape::InTurnEligible
+                    && silent_intent_match == false
+                {
+                    LiveBoundaryDelivery::DurableAppend
+                } else {
+                    if turn_append_shape == AdmissionTurnAppendShape::FollowUpOnly {
+                        LiveBoundaryDelivery::FollowUpOnly
+                    } else {
+                        LiveBoundaryDelivery::RequestOnly
+                    }
+                });
+                self.admission_authorized_lanes.insert(input_id, InputLane::Steer);
+                self.admission_authorized_plans.insert(input_id, AdmissionPlanKind::Queued);
+                // A peer message that carries a supersession key is its sender's
+                // brief: it supersedes that sender's earlier brief on the topic
+                // only while the earlier one is still unread, that is tracked,
+                // in a work lane and not joined to a live boundary.
+                // The plan is written only for an input that is not tracked yet:
+                // its accept step applies the plan or drops it, and a tracked
+                // input has no accept step left.
+                if existing_superseded_input_id != None
+                    && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
+                    && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+                    && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
+                    && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
+                {
+                    self.admission_authorized_existing_actions.insert(input_id, AdmissionExistingQueuedActionKind::Supersede);
+                    self.admission_authorized_existing_targets.insert(input_id, existing_superseded_input_id.get("value"));
+                } else {
+                    self.admission_authorized_existing_actions.remove(input_id);
+                    self.admission_authorized_existing_targets.remove(input_id);
+                }
+                self.input_runtime_boundary.insert(input_id, if silent_intent_match {
+                    RecoveredRunApplyBoundary::RunStart
+                } else {
+                    RecoveredRunApplyBoundary::RunCheckpoint
+                });
+                self.input_runtime_execution_kind.insert(input_id, if input_kind == AdmissionInputKind::Continuation {
+                    RecoveredRuntimeExecutionKind::ResumePending
+                } else {
+                    RecoveredRuntimeExecutionKind::ContentTurn
+                });
+                self.input_runtime_peer_response_terminal_apply_intent.remove(input_id);
+                self.input_is_prompt.insert(input_id, input_kind == AdmissionInputKind::Prompt);
+            }
+            to Idle
+            emit AdmissionResolved {
+                input_id: input_id,
+                policy_version: 1,
+                policy_apply_mode: if silent_intent_match { AdmissionPolicyApplyMode::StageRunStart } else { AdmissionPolicyApplyMode::StageRunBoundary },
+                policy_wake_mode: if without_wake || silent_intent_match {
+                    AdmissionPolicyWakeMode::None
+                } else {
+                    if runtime_running || active_turn_boundary_available {
+                        AdmissionPolicyWakeMode::InterruptYielding
+                    } else {
+                        AdmissionPolicyWakeMode::WakeIfIdle
+                    }
+                },
+                policy_queue_mode: AdmissionPolicyQueueMode::Fifo,
+                policy_consume_point: AdmissionPolicyConsumePoint::OnRunComplete,
+                policy_drain_policy: AdmissionPolicyDrainPolicy::SteerBatch,
+                policy_routing_disposition: AdmissionRoutingDisposition::Steer,
+                lane: InputLane::Steer,
+                plan: AdmissionPlanKind::Queued,
+                queue_action: AdmissionQueueActionKind::EnqueueTo,
+                existing_action: if existing_superseded_input_id != None
+                    && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
+                    && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+                    && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
+                    && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
+                {
+                    AdmissionExistingQueuedActionKind::Supersede
+                } else {
+                    AdmissionExistingQueuedActionKind::None
+                },
+                existing_input_id: if existing_superseded_input_id != None
+                    && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
+                    && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+                    && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
+                    && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
+                {
+                    existing_superseded_input_id
+                } else {
+                    None
+                },
                 requires_active_pre_admission: true,
                 runtime_boundary: if silent_intent_match { AdmissionRunApplyBoundary::RunStart } else { AdmissionRunApplyBoundary::RunCheckpoint },
                 runtime_execution_kind: if input_kind == AdmissionInputKind::Continuation {
@@ -20722,7 +22419,7 @@ macro_rules! meerkat_catalog_machine_dsl {
         }
 
         transition ResolveAdmissionPlanDefaultQueueKind {
-            per_phase [Idle, Attached, Running]
+            per_phase [Idle, Attached]
             on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
             // An ungoverned input carries no binding. It carries a batch key
             // only when its host supplied a requester: the key is that
@@ -20749,8 +22446,116 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || self.input_authority_batch_keys.get_cloned(existing_superseded_input_id.get("value")) == authority_batch_key
             }
             guard "runtime_running_matches_phase" {
-                (runtime_running == true && self.lifecycle_phase == Phase::Running)
-                || (runtime_running == false && self.lifecycle_phase != Phase::Running)
+                runtime_running == false
+            }
+            guard "turn_append_shape_matches_kind" {
+                ((input_kind == AdmissionInputKind::Prompt
+                    || input_kind == AdmissionInputKind::PeerMessage
+                    || input_kind == AdmissionInputKind::PeerRequest
+                    || input_kind == AdmissionInputKind::ExternalEvent
+                    || input_kind == AdmissionInputKind::FlowStep)
+                    && turn_append_shape != AdmissionTurnAppendShape::Untyped)
+                || (input_kind != AdmissionInputKind::Prompt
+                    && input_kind != AdmissionInputKind::PeerMessage
+                    && input_kind != AdmissionInputKind::PeerRequest
+                    && input_kind != AdmissionInputKind::ExternalEvent
+                    && input_kind != AdmissionInputKind::FlowStep
+                    && turn_append_shape == AdmissionTurnAppendShape::Untyped)
+            }
+            guard "default_queue_kind" {
+                requested_lane == None
+                && silent_intent_match == false
+                && (input_kind == AdmissionInputKind::Prompt
+                    || input_kind == AdmissionInputKind::FlowStep
+                    || input_kind == AdmissionInputKind::ExternalEvent)
+            }
+            update {
+                if authority_binding != None {
+                    self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
+                }
+                if authority_batch_key != None {
+                    self.input_authority_batch_keys.insert(input_id, authority_batch_key.get("value"));
+                }
+                self.admission_authorized_live_boundary_delivery.remove(input_id);
+                self.admission_authorized_lanes.insert(input_id, InputLane::Queue);
+                self.admission_authorized_plans.insert(input_id, AdmissionPlanKind::Queued);
+                self.admission_authorized_existing_actions.remove(input_id);
+                self.admission_authorized_existing_targets.remove(input_id);
+                self.input_runtime_boundary.insert(input_id, RecoveredRunApplyBoundary::RunStart);
+                self.input_runtime_execution_kind.insert(input_id, RecoveredRuntimeExecutionKind::ContentTurn);
+                self.input_runtime_peer_response_terminal_apply_intent.remove(input_id);
+                self.input_is_prompt.insert(input_id, input_kind == AdmissionInputKind::Prompt);
+            }
+            to Idle
+            emit AdmissionResolved {
+                input_id: input_id,
+                policy_version: 1,
+                policy_apply_mode: AdmissionPolicyApplyMode::StageRunStart,
+                policy_wake_mode: if without_wake {
+                    AdmissionPolicyWakeMode::None
+                } else {
+                    if runtime_running || active_turn_boundary_available {
+                        AdmissionPolicyWakeMode::None
+                    } else {
+                        AdmissionPolicyWakeMode::WakeIfIdle
+                    }
+                },
+                policy_queue_mode: AdmissionPolicyQueueMode::Fifo,
+                policy_consume_point: AdmissionPolicyConsumePoint::OnRunComplete,
+                policy_drain_policy: AdmissionPolicyDrainPolicy::QueueNextTurn,
+                policy_routing_disposition: AdmissionRoutingDisposition::Queue,
+                lane: InputLane::Queue,
+                plan: AdmissionPlanKind::Queued,
+                queue_action: AdmissionQueueActionKind::EnqueueTo,
+                existing_action: AdmissionExistingQueuedActionKind::None,
+                existing_input_id: None,
+                requires_active_pre_admission: without_wake == false
+                    && runtime_running == false
+                    && active_turn_boundary_available == false,
+                runtime_boundary: AdmissionRunApplyBoundary::RunStart,
+                runtime_execution_kind: AdmissionRuntimeExecutionKind::ContentTurn,
+                runtime_peer_response_terminal_apply_intent: None,
+                record_transcript: true,
+                request_immediate_processing: false,
+                interrupt_yielding: false,
+                wake_if_idle: without_wake == false
+                    && runtime_running == false
+                    && active_turn_boundary_available == false,
+                execution_handling_mode: None,
+                live_interrupt_required: false,
+                live_boundary_delivery: None
+            }
+        }
+
+        transition ResolveAdmissionPlanDefaultQueueKind {
+            per_phase [Running]
+            on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
+            // An ungoverned input carries no binding. It carries a batch key
+            // only when its host supplied a requester: the key is that
+            // requester's, so inputs of different requesters never share a run.
+            guard "exact_input_authority_binding" {
+                (authority_binding == None
+                    && !self.input_authority_bindings.contains_key(input_id)
+                    && ((authority_batch_key == None
+                            && !self.input_authority_batch_keys.contains_key(input_id))
+                        || (authority_batch_key != None
+                            && authority_batch_key.get("value") != ""
+                            && (!self.input_authority_batch_keys.contains_key(input_id)
+                                || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))))
+                || (authority_binding != None && authority_batch_key != None
+                    && authority_binding.get("value") != ""
+                    && authority_batch_key.get("value") != ""
+                    && (!self.input_authority_bindings.contains_key(input_id)
+                        || self.input_authority_bindings.get_cloned(input_id) == authority_binding)
+                    && (!self.input_authority_batch_keys.contains_key(input_id)
+                        || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))
+            }
+            guard "same_authority_supersession" {
+                existing_superseded_input_id == None
+                || self.input_authority_batch_keys.get_cloned(existing_superseded_input_id.get("value")) == authority_batch_key
+            }
+            guard "runtime_running_matches_phase" {
+                runtime_running == true
             }
             guard "turn_append_shape_matches_kind" {
                 ((input_kind == AdmissionInputKind::Prompt
@@ -20832,7 +22637,7 @@ macro_rules! meerkat_catalog_machine_dsl {
         }
 
         transition ResolveAdmissionPlanDefaultPeerMessageOrRequest {
-            per_phase [Idle, Attached, Running]
+            per_phase [Idle, Attached]
             on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
             // An ungoverned input carries no binding. It carries a batch key
             // only when its host supplied a requester: the key is that
@@ -20859,8 +22664,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || self.input_authority_batch_keys.get_cloned(existing_superseded_input_id.get("value")) == authority_batch_key
             }
             guard "runtime_running_matches_phase" {
-                (runtime_running == true && self.lifecycle_phase == Phase::Running)
-                || (runtime_running == false && self.lifecycle_phase != Phase::Running)
+                runtime_running == false
             }
             guard "turn_append_shape_matches_kind" {
                 ((input_kind == AdmissionInputKind::Prompt
@@ -20892,8 +22696,26 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.admission_authorized_live_boundary_delivery.remove(input_id);
                 self.admission_authorized_lanes.insert(input_id, InputLane::Queue);
                 self.admission_authorized_plans.insert(input_id, AdmissionPlanKind::Queued);
-                self.admission_authorized_existing_actions.remove(input_id);
-                self.admission_authorized_existing_targets.remove(input_id);
+                // A peer message that carries a supersession key is its sender's
+                // brief: it supersedes that sender's earlier brief on the topic
+                // only while the earlier one is still unread, that is tracked,
+                // in a work lane and not joined to a live boundary.
+                // The plan is written only for an input that is not tracked yet:
+                // its accept step applies the plan or drops it, and a tracked
+                // input has no accept step left.
+                if existing_superseded_input_id != None
+                    && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
+                    && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+                    && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
+                    && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
+                {
+                    self.admission_authorized_existing_actions.insert(input_id, AdmissionExistingQueuedActionKind::Supersede);
+                    self.admission_authorized_existing_targets.insert(input_id, existing_superseded_input_id.get("value"));
+                } else {
+                    self.admission_authorized_existing_actions.remove(input_id);
+                    self.admission_authorized_existing_targets.remove(input_id);
+                }
                 self.input_runtime_boundary.insert(input_id, RecoveredRunApplyBoundary::RunStart);
                 self.input_runtime_execution_kind.insert(input_id, RecoveredRuntimeExecutionKind::ContentTurn);
                 self.input_runtime_peer_response_terminal_apply_intent.remove(input_id);
@@ -20920,8 +22742,175 @@ macro_rules! meerkat_catalog_machine_dsl {
                 lane: InputLane::Queue,
                 plan: AdmissionPlanKind::Queued,
                 queue_action: AdmissionQueueActionKind::EnqueueTo,
-                existing_action: AdmissionExistingQueuedActionKind::None,
-                existing_input_id: None,
+                existing_action: if existing_superseded_input_id != None
+                    && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
+                    && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+                    && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
+                    && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
+                {
+                    AdmissionExistingQueuedActionKind::Supersede
+                } else {
+                    AdmissionExistingQueuedActionKind::None
+                },
+                existing_input_id: if existing_superseded_input_id != None
+                    && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
+                    && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+                    && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
+                    && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
+                {
+                    existing_superseded_input_id
+                } else {
+                    None
+                },
+                requires_active_pre_admission: without_wake == false && silent_intent_match == false,
+                runtime_boundary: AdmissionRunApplyBoundary::RunStart,
+                runtime_execution_kind: AdmissionRuntimeExecutionKind::ContentTurn,
+                runtime_peer_response_terminal_apply_intent: None,
+                record_transcript: true,
+                request_immediate_processing: false,
+                interrupt_yielding: without_wake == false
+                    && silent_intent_match == false
+                    && (runtime_running == true || active_turn_boundary_available == true),
+                wake_if_idle: without_wake == false
+                    && silent_intent_match == false
+                    && runtime_running == false
+                    && active_turn_boundary_available == false,
+                execution_handling_mode: None,
+                live_interrupt_required: false,
+                live_boundary_delivery: None
+            }
+        }
+
+        transition ResolveAdmissionPlanDefaultPeerMessageOrRequest {
+            per_phase [Running]
+            on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
+            // An ungoverned input carries no binding. It carries a batch key
+            // only when its host supplied a requester: the key is that
+            // requester's, so inputs of different requesters never share a run.
+            guard "exact_input_authority_binding" {
+                (authority_binding == None
+                    && !self.input_authority_bindings.contains_key(input_id)
+                    && ((authority_batch_key == None
+                            && !self.input_authority_batch_keys.contains_key(input_id))
+                        || (authority_batch_key != None
+                            && authority_batch_key.get("value") != ""
+                            && (!self.input_authority_batch_keys.contains_key(input_id)
+                                || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))))
+                || (authority_binding != None && authority_batch_key != None
+                    && authority_binding.get("value") != ""
+                    && authority_batch_key.get("value") != ""
+                    && (!self.input_authority_bindings.contains_key(input_id)
+                        || self.input_authority_bindings.get_cloned(input_id) == authority_binding)
+                    && (!self.input_authority_batch_keys.contains_key(input_id)
+                        || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))
+            }
+            guard "same_authority_supersession" {
+                existing_superseded_input_id == None
+                || self.input_authority_batch_keys.get_cloned(existing_superseded_input_id.get("value")) == authority_batch_key
+            }
+            guard "runtime_running_matches_phase" {
+                runtime_running == true
+            }
+            guard "turn_append_shape_matches_kind" {
+                ((input_kind == AdmissionInputKind::Prompt
+                    || input_kind == AdmissionInputKind::PeerMessage
+                    || input_kind == AdmissionInputKind::PeerRequest
+                    || input_kind == AdmissionInputKind::ExternalEvent
+                    || input_kind == AdmissionInputKind::FlowStep)
+                    && turn_append_shape != AdmissionTurnAppendShape::Untyped)
+                || (input_kind != AdmissionInputKind::Prompt
+                    && input_kind != AdmissionInputKind::PeerMessage
+                    && input_kind != AdmissionInputKind::PeerRequest
+                    && input_kind != AdmissionInputKind::ExternalEvent
+                    && input_kind != AdmissionInputKind::FlowStep
+                    && turn_append_shape == AdmissionTurnAppendShape::Untyped)
+            }
+            guard "default_peer_message_or_request" {
+                requested_lane == None
+                && (input_kind == AdmissionInputKind::PeerMessage
+                    || input_kind == AdmissionInputKind::PeerRequest)
+                && (silent_intent_match == false || input_kind == AdmissionInputKind::PeerRequest)
+            }
+            update {
+                if authority_binding != None {
+                    self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
+                }
+                if authority_batch_key != None {
+                    self.input_authority_batch_keys.insert(input_id, authority_batch_key.get("value"));
+                }
+                self.admission_authorized_live_boundary_delivery.remove(input_id);
+                self.admission_authorized_lanes.insert(input_id, InputLane::Queue);
+                self.admission_authorized_plans.insert(input_id, AdmissionPlanKind::Queued);
+                // A peer message that carries a supersession key is its sender's
+                // brief: it supersedes that sender's earlier brief on the topic
+                // only while the earlier one is still unread, that is tracked,
+                // in a work lane and not joined to a live boundary.
+                // The plan is written only for an input that is not tracked yet:
+                // its accept step applies the plan or drops it, and a tracked
+                // input has no accept step left.
+                if existing_superseded_input_id != None
+                    && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
+                    && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+                    && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
+                    && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
+                {
+                    self.admission_authorized_existing_actions.insert(input_id, AdmissionExistingQueuedActionKind::Supersede);
+                    self.admission_authorized_existing_targets.insert(input_id, existing_superseded_input_id.get("value"));
+                } else {
+                    self.admission_authorized_existing_actions.remove(input_id);
+                    self.admission_authorized_existing_targets.remove(input_id);
+                }
+                self.input_runtime_boundary.insert(input_id, RecoveredRunApplyBoundary::RunStart);
+                self.input_runtime_execution_kind.insert(input_id, RecoveredRuntimeExecutionKind::ContentTurn);
+                self.input_runtime_peer_response_terminal_apply_intent.remove(input_id);
+                self.input_is_prompt.insert(input_id, false);
+            }
+            to Idle
+            emit AdmissionResolved {
+                input_id: input_id,
+                policy_version: 1,
+                policy_apply_mode: AdmissionPolicyApplyMode::StageRunStart,
+                policy_wake_mode: if without_wake || silent_intent_match {
+                    AdmissionPolicyWakeMode::None
+                } else {
+                    if runtime_running || active_turn_boundary_available {
+                        AdmissionPolicyWakeMode::InterruptYielding
+                    } else {
+                        AdmissionPolicyWakeMode::WakeIfIdle
+                    }
+                },
+                policy_queue_mode: AdmissionPolicyQueueMode::Fifo,
+                policy_consume_point: AdmissionPolicyConsumePoint::OnRunComplete,
+                policy_drain_policy: AdmissionPolicyDrainPolicy::QueueNextTurn,
+                policy_routing_disposition: AdmissionRoutingDisposition::Queue,
+                lane: InputLane::Queue,
+                plan: AdmissionPlanKind::Queued,
+                queue_action: AdmissionQueueActionKind::EnqueueTo,
+                existing_action: if existing_superseded_input_id != None
+                    && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
+                    && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+                    && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
+                    && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
+                {
+                    AdmissionExistingQueuedActionKind::Supersede
+                } else {
+                    AdmissionExistingQueuedActionKind::None
+                },
+                existing_input_id: if existing_superseded_input_id != None
+                    && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
+                    && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+                    && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
+                    && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
+                {
+                    existing_superseded_input_id
+                } else {
+                    None
+                },
                 requires_active_pre_admission: without_wake == false && silent_intent_match == false,
                 runtime_boundary: AdmissionRunApplyBoundary::RunStart,
                 runtime_execution_kind: AdmissionRuntimeExecutionKind::ContentTurn,
@@ -20942,7 +22931,7 @@ macro_rules! meerkat_catalog_machine_dsl {
         }
 
         transition ResolveAdmissionPlanPeerResponseProgress {
-            per_phase [Idle, Attached, Running]
+            per_phase [Idle, Attached]
             on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
             // An ungoverned input carries no binding. It carries a batch key
             // only when its host supplied a requester: the key is that
@@ -20972,8 +22961,117 @@ macro_rules! meerkat_catalog_machine_dsl {
                 authority_binding == None || runtime_running == false
             }
             guard "runtime_running_matches_phase" {
-                (runtime_running == true && self.lifecycle_phase == Phase::Running)
-                || (runtime_running == false && self.lifecycle_phase != Phase::Running)
+                runtime_running == false
+            }
+            guard "turn_append_shape_matches_kind" {
+                ((input_kind == AdmissionInputKind::Prompt
+                    || input_kind == AdmissionInputKind::PeerMessage
+                    || input_kind == AdmissionInputKind::PeerRequest
+                    || input_kind == AdmissionInputKind::ExternalEvent
+                    || input_kind == AdmissionInputKind::FlowStep)
+                    && turn_append_shape != AdmissionTurnAppendShape::Untyped)
+                || (input_kind != AdmissionInputKind::Prompt
+                    && input_kind != AdmissionInputKind::PeerMessage
+                    && input_kind != AdmissionInputKind::PeerRequest
+                    && input_kind != AdmissionInputKind::ExternalEvent
+                    && input_kind != AdmissionInputKind::FlowStep
+                    && turn_append_shape == AdmissionTurnAppendShape::Untyped)
+            }
+            guard "peer_response_progress" {
+                input_kind == AdmissionInputKind::PeerResponseProgress
+                && silent_intent_match == false
+            }
+            guard "coalesce_target_tracked_if_present" {
+                existing_superseded_input_id == None
+                || self.input_phases.contains_key(existing_superseded_input_id.get("value"))
+            }
+            update {
+                if authority_binding != None {
+                    self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
+                }
+                if authority_batch_key != None {
+                    self.input_authority_batch_keys.insert(input_id, authority_batch_key.get("value"));
+                }
+                self.admission_authorized_live_boundary_delivery.insert(input_id, LiveBoundaryDelivery::RequestOnly);
+                self.admission_authorized_lanes.insert(input_id, InputLane::Steer);
+                self.admission_authorized_plans.insert(input_id, AdmissionPlanKind::Queued);
+                if existing_superseded_input_id != None {
+                    self.admission_authorized_existing_actions.insert(input_id, AdmissionExistingQueuedActionKind::Coalesce);
+                    self.admission_authorized_existing_targets.insert(input_id, existing_superseded_input_id.get("value"));
+                } else {
+                    self.admission_authorized_existing_actions.remove(input_id);
+                    self.admission_authorized_existing_targets.remove(input_id);
+                }
+                self.input_runtime_boundary.insert(input_id, RecoveredRunApplyBoundary::RunCheckpoint);
+                self.input_runtime_execution_kind.insert(input_id, RecoveredRuntimeExecutionKind::ContentTurn);
+                self.input_runtime_peer_response_terminal_apply_intent.remove(input_id);
+                self.input_is_prompt.insert(input_id, false);
+            }
+            to Idle
+            emit AdmissionResolved {
+                input_id: input_id,
+                policy_version: 1,
+                policy_apply_mode: AdmissionPolicyApplyMode::StageRunBoundary,
+                policy_wake_mode: AdmissionPolicyWakeMode::None,
+                policy_queue_mode: AdmissionPolicyQueueMode::Coalesce,
+                policy_consume_point: AdmissionPolicyConsumePoint::OnRunComplete,
+                policy_drain_policy: AdmissionPolicyDrainPolicy::SteerBatch,
+                policy_routing_disposition: AdmissionRoutingDisposition::Steer,
+                lane: InputLane::Steer,
+                plan: AdmissionPlanKind::Queued,
+                queue_action: AdmissionQueueActionKind::EnqueueTo,
+                existing_action: if existing_superseded_input_id != None { AdmissionExistingQueuedActionKind::Coalesce } else { AdmissionExistingQueuedActionKind::None },
+                existing_input_id: existing_superseded_input_id,
+                requires_active_pre_admission: false,
+                runtime_boundary: AdmissionRunApplyBoundary::RunCheckpoint,
+                runtime_execution_kind: AdmissionRuntimeExecutionKind::ContentTurn,
+                runtime_peer_response_terminal_apply_intent: None,
+                record_transcript: true,
+                request_immediate_processing: false,
+                interrupt_yielding: false,
+                wake_if_idle: false,
+                execution_handling_mode: if runtime_running == false {
+                    Some(InputLane::Queue)
+                } else {
+                    None
+                },
+                live_interrupt_required: true,
+                live_boundary_delivery: Some(LiveBoundaryDelivery::RequestOnly)
+            }
+        }
+
+        transition ResolveAdmissionPlanPeerResponseProgress {
+            per_phase [Running]
+            on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
+            // An ungoverned input carries no binding. It carries a batch key
+            // only when its host supplied a requester: the key is that
+            // requester's, so inputs of different requesters never share a run.
+            guard "exact_input_authority_binding" {
+                (authority_binding == None
+                    && !self.input_authority_bindings.contains_key(input_id)
+                    && ((authority_batch_key == None
+                            && !self.input_authority_batch_keys.contains_key(input_id))
+                        || (authority_batch_key != None
+                            && authority_batch_key.get("value") != ""
+                            && (!self.input_authority_batch_keys.contains_key(input_id)
+                                || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))))
+                || (authority_binding != None && authority_batch_key != None
+                    && authority_binding.get("value") != ""
+                    && authority_batch_key.get("value") != ""
+                    && (!self.input_authority_bindings.contains_key(input_id)
+                        || self.input_authority_bindings.get_cloned(input_id) == authority_binding)
+                    && (!self.input_authority_batch_keys.contains_key(input_id)
+                        || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))
+            }
+            guard "same_authority_supersession" {
+                existing_superseded_input_id == None
+                || self.input_authority_batch_keys.get_cloned(existing_superseded_input_id.get("value")) == authority_batch_key
+            }
+            guard "governed_live_steer_unavailable" {
+                authority_binding == None || runtime_running == false
+            }
+            guard "runtime_running_matches_phase" {
+                runtime_running == true
             }
             guard "turn_append_shape_matches_kind" {
                 ((input_kind == AdmissionInputKind::Prompt
@@ -21053,7 +23151,7 @@ macro_rules! meerkat_catalog_machine_dsl {
         }
 
         transition ResolveAdmissionPlanDefaultPeerResponseTerminal {
-            per_phase [Idle, Attached, Running]
+            per_phase [Idle, Attached]
             on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
             // An ungoverned input carries no binding. It carries a batch key
             // only when its host supplied a requester: the key is that
@@ -21080,8 +23178,102 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || self.input_authority_batch_keys.get_cloned(existing_superseded_input_id.get("value")) == authority_batch_key
             }
             guard "runtime_running_matches_phase" {
-                (runtime_running == true && self.lifecycle_phase == Phase::Running)
-                || (runtime_running == false && self.lifecycle_phase != Phase::Running)
+                runtime_running == false
+            }
+            guard "turn_append_shape_matches_kind" {
+                ((input_kind == AdmissionInputKind::Prompt
+                    || input_kind == AdmissionInputKind::PeerMessage
+                    || input_kind == AdmissionInputKind::PeerRequest
+                    || input_kind == AdmissionInputKind::ExternalEvent
+                    || input_kind == AdmissionInputKind::FlowStep)
+                    && turn_append_shape != AdmissionTurnAppendShape::Untyped)
+                || (input_kind != AdmissionInputKind::Prompt
+                    && input_kind != AdmissionInputKind::PeerMessage
+                    && input_kind != AdmissionInputKind::PeerRequest
+                    && input_kind != AdmissionInputKind::ExternalEvent
+                    && input_kind != AdmissionInputKind::FlowStep
+                    && turn_append_shape == AdmissionTurnAppendShape::Untyped)
+            }
+            guard "default_peer_response_terminal" {
+                input_kind == AdmissionInputKind::PeerResponseTerminal
+                && requested_lane == None
+                && silent_intent_match == false
+            }
+            update {
+                if authority_binding != None {
+                    self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
+                }
+                if authority_batch_key != None {
+                    self.input_authority_batch_keys.insert(input_id, authority_batch_key.get("value"));
+                }
+                self.admission_authorized_live_boundary_delivery.remove(input_id);
+                self.admission_authorized_lanes.insert(input_id, InputLane::Queue);
+                self.admission_authorized_plans.insert(input_id, AdmissionPlanKind::Queued);
+                self.admission_authorized_existing_actions.remove(input_id);
+                self.admission_authorized_existing_targets.remove(input_id);
+                self.input_runtime_boundary.insert(input_id, RecoveredRunApplyBoundary::RunStart);
+                self.input_runtime_execution_kind.insert(input_id, RecoveredRuntimeExecutionKind::ContentTurn);
+                self.input_runtime_peer_response_terminal_apply_intent.insert(input_id, RecoveredPeerResponseTerminalApplyIntent::AppendContentAndRun);
+                self.input_is_prompt.insert(input_id, false);
+            }
+            to Idle
+            emit AdmissionResolved {
+                input_id: input_id,
+                policy_version: 1,
+                policy_apply_mode: AdmissionPolicyApplyMode::StageRunStart,
+                policy_wake_mode: if without_wake { AdmissionPolicyWakeMode::None } else { AdmissionPolicyWakeMode::WakeIfIdle },
+                policy_queue_mode: AdmissionPolicyQueueMode::Fifo,
+                policy_consume_point: AdmissionPolicyConsumePoint::OnRunComplete,
+                policy_drain_policy: AdmissionPolicyDrainPolicy::QueueNextTurn,
+                policy_routing_disposition: AdmissionRoutingDisposition::Queue,
+                lane: InputLane::Queue,
+                plan: AdmissionPlanKind::Queued,
+                queue_action: AdmissionQueueActionKind::EnqueueTo,
+                existing_action: AdmissionExistingQueuedActionKind::None,
+                existing_input_id: None,
+                requires_active_pre_admission: without_wake == false,
+                runtime_boundary: AdmissionRunApplyBoundary::RunStart,
+                runtime_execution_kind: AdmissionRuntimeExecutionKind::ContentTurn,
+                runtime_peer_response_terminal_apply_intent: Some(AdmissionPeerResponseTerminalApplyIntent::AppendContentAndRun),
+                record_transcript: true,
+                request_immediate_processing: false,
+                interrupt_yielding: false,
+                wake_if_idle: without_wake == false,
+                execution_handling_mode: None,
+                live_interrupt_required: false,
+                live_boundary_delivery: None
+            }
+        }
+
+        transition ResolveAdmissionPlanDefaultPeerResponseTerminal {
+            per_phase [Running]
+            on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
+            // An ungoverned input carries no binding. It carries a batch key
+            // only when its host supplied a requester: the key is that
+            // requester's, so inputs of different requesters never share a run.
+            guard "exact_input_authority_binding" {
+                (authority_binding == None
+                    && !self.input_authority_bindings.contains_key(input_id)
+                    && ((authority_batch_key == None
+                            && !self.input_authority_batch_keys.contains_key(input_id))
+                        || (authority_batch_key != None
+                            && authority_batch_key.get("value") != ""
+                            && (!self.input_authority_batch_keys.contains_key(input_id)
+                                || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))))
+                || (authority_binding != None && authority_batch_key != None
+                    && authority_binding.get("value") != ""
+                    && authority_batch_key.get("value") != ""
+                    && (!self.input_authority_bindings.contains_key(input_id)
+                        || self.input_authority_bindings.get_cloned(input_id) == authority_binding)
+                    && (!self.input_authority_batch_keys.contains_key(input_id)
+                        || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))
+            }
+            guard "same_authority_supersession" {
+                existing_superseded_input_id == None
+                || self.input_authority_batch_keys.get_cloned(existing_superseded_input_id.get("value")) == authority_batch_key
+            }
+            guard "runtime_running_matches_phase" {
+                runtime_running == true
             }
             guard "turn_append_shape_matches_kind" {
                 ((input_kind == AdmissionInputKind::Prompt
@@ -21149,7 +23341,7 @@ macro_rules! meerkat_catalog_machine_dsl {
         }
 
         transition ResolveAdmissionPlanDefaultContinuation {
-            per_phase [Idle, Attached, Running]
+            per_phase [Idle, Attached]
             on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
             // An ungoverned input carries no binding. It carries a batch key
             // only when its host supplied a requester: the key is that
@@ -21179,8 +23371,117 @@ macro_rules! meerkat_catalog_machine_dsl {
                 authority_binding == None || runtime_running == false
             }
             guard "runtime_running_matches_phase" {
-                (runtime_running == true && self.lifecycle_phase == Phase::Running)
-                || (runtime_running == false && self.lifecycle_phase != Phase::Running)
+                runtime_running == false
+            }
+            guard "turn_append_shape_matches_kind" {
+                ((input_kind == AdmissionInputKind::Prompt
+                    || input_kind == AdmissionInputKind::PeerMessage
+                    || input_kind == AdmissionInputKind::PeerRequest
+                    || input_kind == AdmissionInputKind::ExternalEvent
+                    || input_kind == AdmissionInputKind::FlowStep)
+                    && turn_append_shape != AdmissionTurnAppendShape::Untyped)
+                || (input_kind != AdmissionInputKind::Prompt
+                    && input_kind != AdmissionInputKind::PeerMessage
+                    && input_kind != AdmissionInputKind::PeerRequest
+                    && input_kind != AdmissionInputKind::ExternalEvent
+                    && input_kind != AdmissionInputKind::FlowStep
+                    && turn_append_shape == AdmissionTurnAppendShape::Untyped)
+            }
+            guard "default_continuation" {
+                input_kind == AdmissionInputKind::Continuation
+                && requested_lane == None
+                && continuation_kind == AdmissionContinuationKind::Ordinary
+                && silent_intent_match == false
+            }
+            update {
+                if authority_binding != None {
+                    self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
+                }
+                if authority_batch_key != None {
+                    self.input_authority_batch_keys.insert(input_id, authority_batch_key.get("value"));
+                }
+                self.admission_authorized_live_boundary_delivery.insert(input_id, LiveBoundaryDelivery::RequestOnly);
+                self.admission_authorized_lanes.insert(input_id, InputLane::Steer);
+                self.admission_authorized_plans.insert(input_id, AdmissionPlanKind::Queued);
+                self.admission_authorized_existing_actions.remove(input_id);
+                self.admission_authorized_existing_targets.remove(input_id);
+                self.input_runtime_boundary.insert(input_id, RecoveredRunApplyBoundary::RunCheckpoint);
+                self.input_runtime_execution_kind.insert(input_id, RecoveredRuntimeExecutionKind::ResumePending);
+                self.input_runtime_peer_response_terminal_apply_intent.remove(input_id);
+                self.input_is_prompt.insert(input_id, false);
+            }
+            to Idle
+            emit AdmissionResolved {
+                input_id: input_id,
+                policy_version: 1,
+                policy_apply_mode: AdmissionPolicyApplyMode::StageRunBoundary,
+                policy_wake_mode: if without_wake {
+                    AdmissionPolicyWakeMode::None
+                } else {
+                    if runtime_running || active_turn_boundary_available {
+                        AdmissionPolicyWakeMode::InterruptYielding
+                    } else {
+                        AdmissionPolicyWakeMode::WakeIfIdle
+                    }
+                },
+                policy_queue_mode: AdmissionPolicyQueueMode::Fifo,
+                policy_consume_point: AdmissionPolicyConsumePoint::OnRunComplete,
+                policy_drain_policy: AdmissionPolicyDrainPolicy::SteerBatch,
+                policy_routing_disposition: AdmissionRoutingDisposition::Steer,
+                lane: InputLane::Steer,
+                plan: AdmissionPlanKind::Queued,
+                queue_action: AdmissionQueueActionKind::EnqueueTo,
+                existing_action: AdmissionExistingQueuedActionKind::None,
+                existing_input_id: None,
+                requires_active_pre_admission: without_wake == false,
+                runtime_boundary: AdmissionRunApplyBoundary::RunCheckpoint,
+                runtime_execution_kind: AdmissionRuntimeExecutionKind::ResumePending,
+                runtime_peer_response_terminal_apply_intent: None,
+                record_transcript: false,
+                request_immediate_processing: false,
+                interrupt_yielding: without_wake == false
+                    && (runtime_running == true || active_turn_boundary_available == true),
+                wake_if_idle: without_wake == false
+                    && runtime_running == false
+                    && active_turn_boundary_available == false,
+                execution_handling_mode: None,
+                live_interrupt_required: true,
+                live_boundary_delivery: Some(LiveBoundaryDelivery::RequestOnly)
+            }
+        }
+
+        transition ResolveAdmissionPlanDefaultContinuation {
+            per_phase [Running]
+            on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
+            // An ungoverned input carries no binding. It carries a batch key
+            // only when its host supplied a requester: the key is that
+            // requester's, so inputs of different requesters never share a run.
+            guard "exact_input_authority_binding" {
+                (authority_binding == None
+                    && !self.input_authority_bindings.contains_key(input_id)
+                    && ((authority_batch_key == None
+                            && !self.input_authority_batch_keys.contains_key(input_id))
+                        || (authority_batch_key != None
+                            && authority_batch_key.get("value") != ""
+                            && (!self.input_authority_batch_keys.contains_key(input_id)
+                                || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))))
+                || (authority_binding != None && authority_batch_key != None
+                    && authority_binding.get("value") != ""
+                    && authority_batch_key.get("value") != ""
+                    && (!self.input_authority_bindings.contains_key(input_id)
+                        || self.input_authority_bindings.get_cloned(input_id) == authority_binding)
+                    && (!self.input_authority_batch_keys.contains_key(input_id)
+                        || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))
+            }
+            guard "same_authority_supersession" {
+                existing_superseded_input_id == None
+                || self.input_authority_batch_keys.get_cloned(existing_superseded_input_id.get("value")) == authority_batch_key
+            }
+            guard "governed_live_steer_unavailable" {
+                authority_binding == None || runtime_running == false
+            }
+            guard "runtime_running_matches_phase" {
+                runtime_running == true
             }
             guard "turn_append_shape_matches_kind" {
                 ((input_kind == AdmissionInputKind::Prompt
@@ -21266,7 +23567,7 @@ macro_rules! meerkat_catalog_machine_dsl {
         // by the machine; the runtime shell no longer forces a queue lane or
         // overrides the projected runtime semantics.
         transition ResolveAdmissionPlanWorkgraphAttentionContinuation {
-            per_phase [Idle, Attached, Running]
+            per_phase [Idle, Attached]
             on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
             // An ungoverned input carries no binding. It carries a batch key
             // only when its host supplied a requester: the key is that
@@ -21293,8 +23594,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || self.input_authority_batch_keys.get_cloned(existing_superseded_input_id.get("value")) == authority_batch_key
             }
             guard "runtime_running_matches_phase" {
-                (runtime_running == true && self.lifecycle_phase == Phase::Running)
-                || (runtime_running == false && self.lifecycle_phase != Phase::Running)
+                runtime_running == false
             }
             guard "turn_append_shape_matches_kind" {
                 ((input_kind == AdmissionInputKind::Prompt
@@ -21325,8 +23625,20 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.admission_authorized_live_boundary_delivery.remove(input_id);
                 self.admission_authorized_lanes.insert(input_id, InputLane::Queue);
                 self.admission_authorized_plans.insert(input_id, AdmissionPlanKind::Queued);
-                self.admission_authorized_existing_actions.remove(input_id);
-                self.admission_authorized_existing_targets.remove(input_id);
+                // A later continuation supersedes the earlier one the shell
+                // names for its key, only while that one still waits and is
+                // another input. Otherwise it is admitted beside it and
+                // supersedes nothing: never a refusal.
+                if existing_superseded_input_id != None
+                    && existing_superseded_input_id.get("value") != input_id
+                    && self.input_phases.get_cloned(existing_superseded_input_id.get("value")) == Some(InputPhase::Queued)
+                {
+                    self.admission_authorized_existing_actions.insert(input_id, AdmissionExistingQueuedActionKind::Supersede);
+                    self.admission_authorized_existing_targets.insert(input_id, existing_superseded_input_id.get("value"));
+                } else {
+                    self.admission_authorized_existing_actions.remove(input_id);
+                    self.admission_authorized_existing_targets.remove(input_id);
+                }
                 self.input_runtime_boundary.insert(input_id, RecoveredRunApplyBoundary::RunStart);
                 self.input_runtime_execution_kind.insert(input_id, RecoveredRuntimeExecutionKind::ContentTurn);
                 self.input_runtime_peer_response_terminal_apply_intent.remove(input_id);
@@ -21346,15 +23658,29 @@ macro_rules! meerkat_catalog_machine_dsl {
                         AdmissionPolicyWakeMode::WakeIfIdle
                     }
                 },
-                policy_queue_mode: AdmissionPolicyQueueMode::Fifo,
+                policy_queue_mode: AdmissionPolicyQueueMode::Supersede,
                 policy_consume_point: AdmissionPolicyConsumePoint::OnRunComplete,
                 policy_drain_policy: AdmissionPolicyDrainPolicy::QueueNextTurn,
                 policy_routing_disposition: AdmissionRoutingDisposition::Queue,
                 lane: InputLane::Queue,
                 plan: AdmissionPlanKind::Queued,
                 queue_action: AdmissionQueueActionKind::EnqueueTo,
-                existing_action: AdmissionExistingQueuedActionKind::None,
-                existing_input_id: None,
+                existing_action: if existing_superseded_input_id != None
+                    && existing_superseded_input_id.get("value") != input_id
+                    && self.input_phases.get_cloned(existing_superseded_input_id.get("value")) == Some(InputPhase::Queued)
+                {
+                    AdmissionExistingQueuedActionKind::Supersede
+                } else {
+                    AdmissionExistingQueuedActionKind::None
+                },
+                existing_input_id: if existing_superseded_input_id != None
+                    && existing_superseded_input_id.get("value") != input_id
+                    && self.input_phases.get_cloned(existing_superseded_input_id.get("value")) == Some(InputPhase::Queued)
+                {
+                    existing_superseded_input_id
+                } else {
+                    None
+                },
                 requires_active_pre_admission: without_wake == false
                     && runtime_running == false
                     && active_turn_boundary_available == false,
@@ -21373,8 +23699,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
         }
 
-        transition ResolveAdmissionPlanOperation {
-            per_phase [Idle, Attached, Running]
+        transition ResolveAdmissionPlanWorkgraphAttentionContinuation {
+            per_phase [Running]
             on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
             // An ungoverned input carries no binding. It carries a batch key
             // only when its host supplied a requester: the key is that
@@ -21401,8 +23727,517 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || self.input_authority_batch_keys.get_cloned(existing_superseded_input_id.get("value")) == authority_batch_key
             }
             guard "runtime_running_matches_phase" {
-                (runtime_running == true && self.lifecycle_phase == Phase::Running)
-                || (runtime_running == false && self.lifecycle_phase != Phase::Running)
+                runtime_running == true
+            }
+            guard "turn_append_shape_matches_kind" {
+                ((input_kind == AdmissionInputKind::Prompt
+                    || input_kind == AdmissionInputKind::PeerMessage
+                    || input_kind == AdmissionInputKind::PeerRequest
+                    || input_kind == AdmissionInputKind::ExternalEvent
+                    || input_kind == AdmissionInputKind::FlowStep)
+                    && turn_append_shape != AdmissionTurnAppendShape::Untyped)
+                || (input_kind != AdmissionInputKind::Prompt
+                    && input_kind != AdmissionInputKind::PeerMessage
+                    && input_kind != AdmissionInputKind::PeerRequest
+                    && input_kind != AdmissionInputKind::ExternalEvent
+                    && input_kind != AdmissionInputKind::FlowStep
+                    && turn_append_shape == AdmissionTurnAppendShape::Untyped)
+            }
+            guard "workgraph_attention_continuation" {
+                input_kind == AdmissionInputKind::Continuation
+                && continuation_kind == AdmissionContinuationKind::WorkgraphAttention
+                && silent_intent_match == false
+            }
+            update {
+                if authority_binding != None {
+                    self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
+                }
+                if authority_batch_key != None {
+                    self.input_authority_batch_keys.insert(input_id, authority_batch_key.get("value"));
+                }
+                self.admission_authorized_live_boundary_delivery.remove(input_id);
+                self.admission_authorized_lanes.insert(input_id, InputLane::Queue);
+                self.admission_authorized_plans.insert(input_id, AdmissionPlanKind::Queued);
+                // A later continuation supersedes the earlier one the shell
+                // names for its key, only while that one still waits and is
+                // another input. Otherwise it is admitted beside it and
+                // supersedes nothing: never a refusal.
+                if existing_superseded_input_id != None
+                    && existing_superseded_input_id.get("value") != input_id
+                    && self.input_phases.get_cloned(existing_superseded_input_id.get("value")) == Some(InputPhase::Queued)
+                {
+                    self.admission_authorized_existing_actions.insert(input_id, AdmissionExistingQueuedActionKind::Supersede);
+                    self.admission_authorized_existing_targets.insert(input_id, existing_superseded_input_id.get("value"));
+                } else {
+                    self.admission_authorized_existing_actions.remove(input_id);
+                    self.admission_authorized_existing_targets.remove(input_id);
+                }
+                self.input_runtime_boundary.insert(input_id, RecoveredRunApplyBoundary::RunStart);
+                self.input_runtime_execution_kind.insert(input_id, RecoveredRuntimeExecutionKind::ContentTurn);
+                self.input_runtime_peer_response_terminal_apply_intent.remove(input_id);
+                self.input_is_prompt.insert(input_id, false);
+            }
+            to Idle
+            emit AdmissionResolved {
+                input_id: input_id,
+                policy_version: 1,
+                policy_apply_mode: AdmissionPolicyApplyMode::StageRunStart,
+                policy_wake_mode: if without_wake {
+                    AdmissionPolicyWakeMode::None
+                } else {
+                    if runtime_running || active_turn_boundary_available {
+                        AdmissionPolicyWakeMode::None
+                    } else {
+                        AdmissionPolicyWakeMode::WakeIfIdle
+                    }
+                },
+                policy_queue_mode: AdmissionPolicyQueueMode::Supersede,
+                policy_consume_point: AdmissionPolicyConsumePoint::OnRunComplete,
+                policy_drain_policy: AdmissionPolicyDrainPolicy::QueueNextTurn,
+                policy_routing_disposition: AdmissionRoutingDisposition::Queue,
+                lane: InputLane::Queue,
+                plan: AdmissionPlanKind::Queued,
+                queue_action: AdmissionQueueActionKind::EnqueueTo,
+                existing_action: if existing_superseded_input_id != None
+                    && existing_superseded_input_id.get("value") != input_id
+                    && self.input_phases.get_cloned(existing_superseded_input_id.get("value")) == Some(InputPhase::Queued)
+                {
+                    AdmissionExistingQueuedActionKind::Supersede
+                } else {
+                    AdmissionExistingQueuedActionKind::None
+                },
+                existing_input_id: if existing_superseded_input_id != None
+                    && existing_superseded_input_id.get("value") != input_id
+                    && self.input_phases.get_cloned(existing_superseded_input_id.get("value")) == Some(InputPhase::Queued)
+                {
+                    existing_superseded_input_id
+                } else {
+                    None
+                },
+                requires_active_pre_admission: without_wake == false
+                    && runtime_running == false
+                    && active_turn_boundary_available == false,
+                runtime_boundary: AdmissionRunApplyBoundary::RunStart,
+                runtime_execution_kind: AdmissionRuntimeExecutionKind::ContentTurn,
+                runtime_peer_response_terminal_apply_intent: None,
+                record_transcript: false,
+                request_immediate_processing: false,
+                interrupt_yielding: false,
+                wake_if_idle: without_wake == false
+                    && runtime_running == false
+                    && active_turn_boundary_available == false,
+                execution_handling_mode: None,
+                live_interrupt_required: false,
+                live_boundary_delivery: None
+            }
+        }
+
+        // The end of a background job the session's own agent started re-enters
+        // as a fresh queued content turn, like a WorkGraph attention
+        // continuation: the turn carries the job's completion record. The
+        // chain is bounded: after eight such turns in a row the next one is
+        // admitted as an ordinary continuation (no turn of its own) until the
+        // chain is reset (`ResetStarterContinuationChain`).
+        transition ResolveAdmissionPlanStarterJobEndedContinuation {
+            per_phase [Idle, Attached]
+            on input ResolveStarterJobEndAdmissionPlan { input_id, authority_binding, authority_batch_key, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
+            // An ungoverned input carries no binding. It carries a batch key
+            // only when its host supplied a requester: the key is that
+            // requester's, so inputs of different requesters never share a run.
+            guard "exact_input_authority_binding" {
+                (authority_binding == None
+                    && !self.input_authority_bindings.contains_key(input_id)
+                    && ((authority_batch_key == None
+                            && !self.input_authority_batch_keys.contains_key(input_id))
+                        || (authority_batch_key != None
+                            && authority_batch_key.get("value") != ""
+                            && (!self.input_authority_batch_keys.contains_key(input_id)
+                                || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))))
+                || (authority_binding != None && authority_batch_key != None
+                    && authority_binding.get("value") != ""
+                    && authority_batch_key.get("value") != ""
+                    && (!self.input_authority_bindings.contains_key(input_id)
+                        || self.input_authority_bindings.get_cloned(input_id) == authority_binding)
+                    && (!self.input_authority_batch_keys.contains_key(input_id)
+                        || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))
+            }
+            guard "same_authority_supersession" {
+                existing_superseded_input_id == None
+                || self.input_authority_batch_keys.get_cloned(existing_superseded_input_id.get("value")) == authority_batch_key
+            }
+            guard "runtime_running_matches_phase" {
+                runtime_running == false
+            }
+            guard "chain_below_bound" { self.starter_continuation_chain < 8 }
+            // A turn of its own only while no turn is active. Below the bound
+            // with a run in flight or an active turn boundary no arm admits
+            // the continuation: the producer keeps the completion and asks
+            // again, and the active turn's own next request may take it.
+            guard "no_active_turn" {
+                runtime_running == false && active_turn_boundary_available == false
+            }
+            update {
+                self.starter_continuation_chain = self.starter_continuation_chain + 1;
+                if authority_binding != None {
+                    self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
+                }
+                if authority_batch_key != None {
+                    self.input_authority_batch_keys.insert(input_id, authority_batch_key.get("value"));
+                }
+                self.admission_authorized_live_boundary_delivery.remove(input_id);
+                self.admission_authorized_lanes.insert(input_id, InputLane::Queue);
+                self.admission_authorized_plans.insert(input_id, AdmissionPlanKind::Queued);
+                self.admission_authorized_existing_actions.remove(input_id);
+                self.admission_authorized_existing_targets.remove(input_id);
+                self.input_runtime_boundary.insert(input_id, RecoveredRunApplyBoundary::RunStart);
+                self.input_runtime_execution_kind.insert(input_id, RecoveredRuntimeExecutionKind::ContentTurn);
+                self.input_runtime_peer_response_terminal_apply_intent.remove(input_id);
+                self.input_is_prompt.insert(input_id, false);
+            }
+            to Idle
+            emit AdmissionResolved {
+                input_id: input_id,
+                policy_version: 1,
+                policy_apply_mode: AdmissionPolicyApplyMode::StageRunStart,
+                policy_wake_mode: if without_wake {
+                    AdmissionPolicyWakeMode::None
+                } else {
+                    AdmissionPolicyWakeMode::WakeIfIdle
+                },
+                policy_queue_mode: AdmissionPolicyQueueMode::Fifo,
+                policy_consume_point: AdmissionPolicyConsumePoint::OnRunComplete,
+                policy_drain_policy: AdmissionPolicyDrainPolicy::QueueNextTurn,
+                policy_routing_disposition: AdmissionRoutingDisposition::Queue,
+                lane: InputLane::Queue,
+                plan: AdmissionPlanKind::Queued,
+                queue_action: AdmissionQueueActionKind::EnqueueTo,
+                existing_action: AdmissionExistingQueuedActionKind::None,
+                existing_input_id: None,
+                requires_active_pre_admission: without_wake == false,
+                runtime_boundary: AdmissionRunApplyBoundary::RunStart,
+                runtime_execution_kind: AdmissionRuntimeExecutionKind::ContentTurn,
+                runtime_peer_response_terminal_apply_intent: None,
+                record_transcript: false,
+                request_immediate_processing: false,
+                interrupt_yielding: false,
+                wake_if_idle: without_wake == false,
+                execution_handling_mode: None,
+                live_interrupt_required: false,
+                live_boundary_delivery: None
+            }
+        }
+
+        // Past the chain bound the continuation is admitted as the ordinary
+        // detached wake, whatever the phase: this arm is the default
+        // continuation's whole update and emit. Like that arm it has no
+        // answer for a governed input while a run is in flight, which is
+        // refused and kept by its producer as an ordinary continuation is.
+        transition ResolveAdmissionPlanStarterJobEndedContinuationWithheld {
+            per_phase [Idle, Attached]
+            on input ResolveStarterJobEndAdmissionPlan { input_id, authority_binding, authority_batch_key, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
+            // An ungoverned input carries no binding. It carries a batch key
+            // only when its host supplied a requester: the key is that
+            // requester's, so inputs of different requesters never share a run.
+            guard "exact_input_authority_binding" {
+                (authority_binding == None
+                    && !self.input_authority_bindings.contains_key(input_id)
+                    && ((authority_batch_key == None
+                            && !self.input_authority_batch_keys.contains_key(input_id))
+                        || (authority_batch_key != None
+                            && authority_batch_key.get("value") != ""
+                            && (!self.input_authority_batch_keys.contains_key(input_id)
+                                || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))))
+                || (authority_binding != None && authority_batch_key != None
+                    && authority_binding.get("value") != ""
+                    && authority_batch_key.get("value") != ""
+                    && (!self.input_authority_bindings.contains_key(input_id)
+                        || self.input_authority_bindings.get_cloned(input_id) == authority_binding)
+                    && (!self.input_authority_batch_keys.contains_key(input_id)
+                        || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))
+            }
+            guard "same_authority_supersession" {
+                existing_superseded_input_id == None
+                || self.input_authority_batch_keys.get_cloned(existing_superseded_input_id.get("value")) == authority_batch_key
+            }
+            guard "governed_live_steer_unavailable" {
+                authority_binding == None || runtime_running == false
+            }
+            guard "runtime_running_matches_phase" {
+                runtime_running == false
+            }
+            guard "chain_at_bound" { self.starter_continuation_chain >= 8 }
+            update {
+                if authority_binding != None {
+                    self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
+                }
+                if authority_batch_key != None {
+                    self.input_authority_batch_keys.insert(input_id, authority_batch_key.get("value"));
+                }
+                self.admission_authorized_live_boundary_delivery.insert(input_id, LiveBoundaryDelivery::RequestOnly);
+                self.admission_authorized_lanes.insert(input_id, InputLane::Steer);
+                self.admission_authorized_plans.insert(input_id, AdmissionPlanKind::Queued);
+                self.admission_authorized_existing_actions.remove(input_id);
+                self.admission_authorized_existing_targets.remove(input_id);
+                self.input_runtime_boundary.insert(input_id, RecoveredRunApplyBoundary::RunCheckpoint);
+                self.input_runtime_execution_kind.insert(input_id, RecoveredRuntimeExecutionKind::ResumePending);
+                self.input_runtime_peer_response_terminal_apply_intent.remove(input_id);
+                self.input_is_prompt.insert(input_id, false);
+            }
+            to Idle
+            emit AdmissionResolved {
+                input_id: input_id,
+                policy_version: 1,
+                policy_apply_mode: AdmissionPolicyApplyMode::StageRunBoundary,
+                policy_wake_mode: if without_wake {
+                    AdmissionPolicyWakeMode::None
+                } else {
+                    if runtime_running || active_turn_boundary_available {
+                        AdmissionPolicyWakeMode::InterruptYielding
+                    } else {
+                        AdmissionPolicyWakeMode::WakeIfIdle
+                    }
+                },
+                policy_queue_mode: AdmissionPolicyQueueMode::Fifo,
+                policy_consume_point: AdmissionPolicyConsumePoint::OnRunComplete,
+                policy_drain_policy: AdmissionPolicyDrainPolicy::SteerBatch,
+                policy_routing_disposition: AdmissionRoutingDisposition::Steer,
+                lane: InputLane::Steer,
+                plan: AdmissionPlanKind::Queued,
+                queue_action: AdmissionQueueActionKind::EnqueueTo,
+                existing_action: AdmissionExistingQueuedActionKind::None,
+                existing_input_id: None,
+                requires_active_pre_admission: without_wake == false,
+                runtime_boundary: AdmissionRunApplyBoundary::RunCheckpoint,
+                runtime_execution_kind: AdmissionRuntimeExecutionKind::ResumePending,
+                runtime_peer_response_terminal_apply_intent: None,
+                record_transcript: false,
+                request_immediate_processing: false,
+                interrupt_yielding: without_wake == false
+                    && (runtime_running == true || active_turn_boundary_available == true),
+                wake_if_idle: without_wake == false
+                    && runtime_running == false
+                    && active_turn_boundary_available == false,
+                execution_handling_mode: None,
+                live_interrupt_required: true,
+                live_boundary_delivery: Some(LiveBoundaryDelivery::RequestOnly)
+            }
+        }
+
+        transition ResolveAdmissionPlanStarterJobEndedContinuationWithheld {
+            per_phase [Running]
+            on input ResolveStarterJobEndAdmissionPlan { input_id, authority_binding, authority_batch_key, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
+            // An ungoverned input carries no binding. It carries a batch key
+            // only when its host supplied a requester: the key is that
+            // requester's, so inputs of different requesters never share a run.
+            guard "exact_input_authority_binding" {
+                (authority_binding == None
+                    && !self.input_authority_bindings.contains_key(input_id)
+                    && ((authority_batch_key == None
+                            && !self.input_authority_batch_keys.contains_key(input_id))
+                        || (authority_batch_key != None
+                            && authority_batch_key.get("value") != ""
+                            && (!self.input_authority_batch_keys.contains_key(input_id)
+                                || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))))
+                || (authority_binding != None && authority_batch_key != None
+                    && authority_binding.get("value") != ""
+                    && authority_batch_key.get("value") != ""
+                    && (!self.input_authority_bindings.contains_key(input_id)
+                        || self.input_authority_bindings.get_cloned(input_id) == authority_binding)
+                    && (!self.input_authority_batch_keys.contains_key(input_id)
+                        || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))
+            }
+            guard "same_authority_supersession" {
+                existing_superseded_input_id == None
+                || self.input_authority_batch_keys.get_cloned(existing_superseded_input_id.get("value")) == authority_batch_key
+            }
+            guard "governed_live_steer_unavailable" {
+                authority_binding == None || runtime_running == false
+            }
+            guard "runtime_running_matches_phase" {
+                runtime_running == true
+            }
+            guard "chain_at_bound" { self.starter_continuation_chain >= 8 }
+            update {
+                if authority_binding != None {
+                    self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
+                }
+                if authority_batch_key != None {
+                    self.input_authority_batch_keys.insert(input_id, authority_batch_key.get("value"));
+                }
+                self.admission_authorized_live_boundary_delivery.insert(input_id, LiveBoundaryDelivery::RequestOnly);
+                self.admission_authorized_lanes.insert(input_id, InputLane::Steer);
+                self.admission_authorized_plans.insert(input_id, AdmissionPlanKind::Queued);
+                self.admission_authorized_existing_actions.remove(input_id);
+                self.admission_authorized_existing_targets.remove(input_id);
+                self.input_runtime_boundary.insert(input_id, RecoveredRunApplyBoundary::RunCheckpoint);
+                self.input_runtime_execution_kind.insert(input_id, RecoveredRuntimeExecutionKind::ResumePending);
+                self.input_runtime_peer_response_terminal_apply_intent.remove(input_id);
+                self.input_is_prompt.insert(input_id, false);
+            }
+            to Idle
+            emit AdmissionResolved {
+                input_id: input_id,
+                policy_version: 1,
+                policy_apply_mode: AdmissionPolicyApplyMode::StageRunBoundary,
+                policy_wake_mode: if without_wake {
+                    AdmissionPolicyWakeMode::None
+                } else {
+                    if runtime_running || active_turn_boundary_available {
+                        AdmissionPolicyWakeMode::InterruptYielding
+                    } else {
+                        AdmissionPolicyWakeMode::WakeIfIdle
+                    }
+                },
+                policy_queue_mode: AdmissionPolicyQueueMode::Fifo,
+                policy_consume_point: AdmissionPolicyConsumePoint::OnRunComplete,
+                policy_drain_policy: AdmissionPolicyDrainPolicy::SteerBatch,
+                policy_routing_disposition: AdmissionRoutingDisposition::Steer,
+                lane: InputLane::Steer,
+                plan: AdmissionPlanKind::Queued,
+                queue_action: AdmissionQueueActionKind::EnqueueTo,
+                existing_action: AdmissionExistingQueuedActionKind::None,
+                existing_input_id: None,
+                requires_active_pre_admission: without_wake == false,
+                runtime_boundary: AdmissionRunApplyBoundary::RunCheckpoint,
+                runtime_execution_kind: AdmissionRuntimeExecutionKind::ResumePending,
+                runtime_peer_response_terminal_apply_intent: None,
+                record_transcript: false,
+                request_immediate_processing: false,
+                interrupt_yielding: without_wake == false
+                    && (runtime_running == true || active_turn_boundary_available == true),
+                wake_if_idle: without_wake == false
+                    && runtime_running == false
+                    && active_turn_boundary_available == false,
+                execution_handling_mode: None,
+                live_interrupt_required: true,
+                live_boundary_delivery: Some(LiveBoundaryDelivery::RequestOnly)
+            }
+        }
+
+        transition ResolveAdmissionPlanOperation {
+            per_phase [Idle, Attached]
+            on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
+            // An ungoverned input carries no binding. It carries a batch key
+            // only when its host supplied a requester: the key is that
+            // requester's, so inputs of different requesters never share a run.
+            guard "exact_input_authority_binding" {
+                (authority_binding == None
+                    && !self.input_authority_bindings.contains_key(input_id)
+                    && ((authority_batch_key == None
+                            && !self.input_authority_batch_keys.contains_key(input_id))
+                        || (authority_batch_key != None
+                            && authority_batch_key.get("value") != ""
+                            && (!self.input_authority_batch_keys.contains_key(input_id)
+                                || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))))
+                || (authority_binding != None && authority_batch_key != None
+                    && authority_binding.get("value") != ""
+                    && authority_batch_key.get("value") != ""
+                    && (!self.input_authority_bindings.contains_key(input_id)
+                        || self.input_authority_bindings.get_cloned(input_id) == authority_binding)
+                    && (!self.input_authority_batch_keys.contains_key(input_id)
+                        || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))
+            }
+            guard "same_authority_supersession" {
+                existing_superseded_input_id == None
+                || self.input_authority_batch_keys.get_cloned(existing_superseded_input_id.get("value")) == authority_batch_key
+            }
+            guard "runtime_running_matches_phase" {
+                runtime_running == false
+            }
+            guard "turn_append_shape_matches_kind" {
+                ((input_kind == AdmissionInputKind::Prompt
+                    || input_kind == AdmissionInputKind::PeerMessage
+                    || input_kind == AdmissionInputKind::PeerRequest
+                    || input_kind == AdmissionInputKind::ExternalEvent
+                    || input_kind == AdmissionInputKind::FlowStep)
+                    && turn_append_shape != AdmissionTurnAppendShape::Untyped)
+                || (input_kind != AdmissionInputKind::Prompt
+                    && input_kind != AdmissionInputKind::PeerMessage
+                    && input_kind != AdmissionInputKind::PeerRequest
+                    && input_kind != AdmissionInputKind::ExternalEvent
+                    && input_kind != AdmissionInputKind::FlowStep
+                    && turn_append_shape == AdmissionTurnAppendShape::Untyped)
+            }
+            guard "operation" {
+                input_kind == AdmissionInputKind::Operation
+                && requested_lane == None
+                && silent_intent_match == false
+            }
+            update {
+                if authority_binding != None {
+                    self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
+                }
+                if authority_batch_key != None {
+                    self.input_authority_batch_keys.insert(input_id, authority_batch_key.get("value"));
+                }
+                self.admission_authorized_live_boundary_delivery.remove(input_id);
+                self.admission_authorized_lanes.insert(input_id, InputLane::Queue);
+                self.admission_authorized_plans.insert(input_id, AdmissionPlanKind::ConsumedOnAccept);
+                self.admission_authorized_existing_actions.remove(input_id);
+                self.admission_authorized_existing_targets.remove(input_id);
+                self.input_runtime_boundary.insert(input_id, RecoveredRunApplyBoundary::RunStart);
+                self.input_runtime_execution_kind.insert(input_id, RecoveredRuntimeExecutionKind::ContentTurn);
+                self.input_runtime_peer_response_terminal_apply_intent.remove(input_id);
+                self.input_is_prompt.insert(input_id, false);
+            }
+            to Idle
+            emit AdmissionResolved {
+                input_id: input_id,
+                policy_version: 1,
+                policy_apply_mode: AdmissionPolicyApplyMode::Ignore,
+                policy_wake_mode: AdmissionPolicyWakeMode::None,
+                policy_queue_mode: AdmissionPolicyQueueMode::Priority,
+                policy_consume_point: AdmissionPolicyConsumePoint::OnAccept,
+                policy_drain_policy: AdmissionPolicyDrainPolicy::Ignore,
+                policy_routing_disposition: AdmissionRoutingDisposition::Drop,
+                lane: InputLane::Queue,
+                plan: AdmissionPlanKind::ConsumedOnAccept,
+                queue_action: AdmissionQueueActionKind::None,
+                existing_action: AdmissionExistingQueuedActionKind::None,
+                existing_input_id: None,
+                requires_active_pre_admission: false,
+                runtime_boundary: AdmissionRunApplyBoundary::RunStart,
+                runtime_execution_kind: AdmissionRuntimeExecutionKind::ContentTurn,
+                runtime_peer_response_terminal_apply_intent: None,
+                record_transcript: false,
+                request_immediate_processing: false,
+                interrupt_yielding: false,
+                wake_if_idle: false,
+                execution_handling_mode: None,
+                live_interrupt_required: false,
+                live_boundary_delivery: None
+            }
+        }
+
+        transition ResolveAdmissionPlanOperation {
+            per_phase [Running]
+            on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
+            // An ungoverned input carries no binding. It carries a batch key
+            // only when its host supplied a requester: the key is that
+            // requester's, so inputs of different requesters never share a run.
+            guard "exact_input_authority_binding" {
+                (authority_binding == None
+                    && !self.input_authority_bindings.contains_key(input_id)
+                    && ((authority_batch_key == None
+                            && !self.input_authority_batch_keys.contains_key(input_id))
+                        || (authority_batch_key != None
+                            && authority_batch_key.get("value") != ""
+                            && (!self.input_authority_batch_keys.contains_key(input_id)
+                                || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))))
+                || (authority_binding != None && authority_batch_key != None
+                    && authority_binding.get("value") != ""
+                    && authority_batch_key.get("value") != ""
+                    && (!self.input_authority_bindings.contains_key(input_id)
+                        || self.input_authority_bindings.get_cloned(input_id) == authority_binding)
+                    && (!self.input_authority_batch_keys.contains_key(input_id)
+                        || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))
+            }
+            guard "same_authority_supersession" {
+                existing_superseded_input_id == None
+                || self.input_authority_batch_keys.get_cloned(existing_superseded_input_id.get("value")) == authority_batch_key
+            }
+            guard "runtime_running_matches_phase" {
+                runtime_running == true
             }
             guard "turn_append_shape_matches_kind" {
                 ((input_kind == AdmissionInputKind::Prompt
@@ -23059,6 +25894,12 @@ macro_rules! meerkat_catalog_machine_dsl {
                 }
                 self.pre_run_phase = Some(PreRunPhase::Idle);
                 self.turn_terminal_run_id = None;
+                // A declared reason of no action is the bound run's: binding
+                // a run drops the reason an earlier run left beside its
+                // completed terminal, so a run that ends without a turn of
+                // its own never carries it. Every arm that binds a run does
+                // this.
+                self.turn_no_action_reason = None;
                 self.runtime_completion_result_run_id = None;
                 self.runtime_completion_result_resolved = true;
             }
@@ -23084,6 +25925,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 }
                 self.pre_run_phase = Some(PreRunPhase::Idle);
                 self.turn_terminal_run_id = None;
+                self.turn_no_action_reason = None;
             }
             to Running
             emit SubmitRunPrimitive
@@ -23116,6 +25958,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 }
                 self.pre_run_phase = Some(PreRunPhase::Attached);
                 self.turn_terminal_run_id = None;
+                self.turn_no_action_reason = None;
                 self.runtime_completion_result_run_id = None;
                 self.runtime_completion_result_resolved = true;
             }
@@ -23141,6 +25984,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 }
                 self.pre_run_phase = Some(PreRunPhase::Attached);
                 self.turn_terminal_run_id = None;
+                self.turn_no_action_reason = None;
             }
             to Running
             emit SubmitRunPrimitive
@@ -23164,6 +26008,14 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || self.runtime_completion_result_resolved == true
             }
             guard "run_starts_not_held" { self.run_start_holds == EmptySet }
+            // While a run is marked resumable no drain begins a run. In
+            // Retired the marked run is settled or released, never resumed
+            // (the resume step prepares it from Idle or Attached), so the
+            // marked run's own id is refused too: a drain under another id
+            // would commit over the marked run's provisional tail, and one
+            // under its id would make it current outside `ResumeRun`. The
+            // retire ends the marked run before its drain begins.
+            guard "no_other_resumable_run" { self.resumable_run_id == None }
             update {
                 self.current_run_id = Some(run_id);
                 if self.run_stop_requested != Some(run_id) {
@@ -23171,6 +26023,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 }
                 self.pre_run_phase = Some(PreRunPhase::Retired);
                 self.turn_terminal_run_id = None;
+                self.turn_no_action_reason = None;
                 self.runtime_completion_result_run_id = None;
                 self.runtime_completion_result_resolved = true;
             }
@@ -23185,6 +26038,8 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && self.runtime_completion_result_resolved == false
             }
             guard "run_starts_not_held" { self.run_start_holds == EmptySet }
+            // As for `DrainQueuedRunRetired`.
+            guard "no_other_resumable_run" { self.resumable_run_id == None }
             update {
                 self.current_run_id = Some(run_id);
                 if self.run_stop_requested != Some(run_id) {
@@ -23192,6 +26047,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 }
                 self.pre_run_phase = Some(PreRunPhase::Retired);
                 self.turn_terminal_run_id = None;
+                self.turn_no_action_reason = None;
             }
             to Running
             emit SubmitRunPrimitive
@@ -23251,6 +26107,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.boundary_cancel_dispatch_pending = false;
                 self.turn_terminal_run_id = None;
                 self.terminal_outcome = None;
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = None;
                 // The stored cause is the cause of the run whose result is held
                 // open. While an earlier run's result is still unresolved the
@@ -23320,6 +26177,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.boundary_cancel_dispatch_pending = false;
                 self.turn_terminal_run_id = None;
                 self.terminal_outcome = None;
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = None;
                 // The stored cause is the cause of the run whose result is held
                 // open. While an earlier run's result is still unresolved the
@@ -23389,6 +26247,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.boundary_cancel_dispatch_pending = false;
                 self.turn_terminal_run_id = None;
                 self.terminal_outcome = None;
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = None;
                 // The stored cause is the cause of the run whose result is held
                 // open. While an earlier run's result is still unresolved the
@@ -23458,6 +26317,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.boundary_cancel_dispatch_pending = false;
                 self.turn_terminal_run_id = None;
                 self.terminal_outcome = None;
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = None;
                 // The stored cause is the cause of the run whose result is held
                 // open. While an earlier run's result is still unresolved the
@@ -23515,6 +26375,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.boundary_cancel_dispatch_pending = false;
                 self.turn_terminal_run_id = None;
                 self.terminal_outcome = None;
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = None;
                 // The stored cause is the cause of the run whose result is held
                 // open. While an earlier run's result is still unresolved the
@@ -23580,6 +26441,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.boundary_cancel_dispatch_pending = false;
                 self.turn_terminal_run_id = None;
                 self.terminal_outcome = None;
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = None;
                 // The stored cause is the cause of the run whose result is held
                 // open. While an earlier run's result is still unresolved the
@@ -23644,6 +26506,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.boundary_cancel_dispatch_pending = false;
                 self.turn_terminal_run_id = None;
                 self.terminal_outcome = None;
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = None;
                 // The stored cause is the cause of the run whose result is held
                 // open. While an earlier run's result is still unresolved the
@@ -23697,6 +26560,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(TurnTerminalOutcome::Completed);
+                self.turn_no_action_reason = None;
             }
             to Running
             emit TurnBoundaryApplied { run_id: self.current_run_id.get("value"), boundary_sequence: self.boundary_count }
@@ -23720,6 +26584,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(TurnTerminalOutcome::Cancelled);
+                self.turn_no_action_reason = None;
             }
             to Running
             emit TurnBoundaryApplied { run_id: self.current_run_id.get("value"), boundary_sequence: self.boundary_count }
@@ -23767,6 +26632,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(TurnTerminalOutcome::Completed);
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = None;
             }
             to Running
@@ -23809,6 +26675,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "run_matches_current" { self.current_run_id == Some(run_id) }
             guard "turn_waiting_for_ops" { self.turn_phase == TurnPhase::WaitingForOps }
             guard "barrier_not_satisfied" { self.barrier_satisfied == false }
+            guard "no_action_not_declared" { self.turn_no_action_reason == None }
             update {
                 self.turn_phase = TurnPhase::CallingLlm;
             }
@@ -23849,6 +26716,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "run_matches_current" { self.current_run_id == Some(run_id) }
             guard "turn_draining_boundary" { self.turn_phase == TurnPhase::DrainingBoundary }
             guard "cancel_after_boundary_not_requested" { self.cancel_after_boundary == false }
+            guard "no_action_not_declared" { self.turn_no_action_reason == None }
             update {
                 self.boundary_count = self.boundary_count + 1;
                 self.turn_phase = TurnPhase::CallingLlm;
@@ -23872,6 +26740,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(TurnTerminalOutcome::Cancelled);
+                self.turn_no_action_reason = None;
             }
             to Running
             emit TurnBoundaryApplied { run_id: self.current_run_id.get("value"), boundary_sequence: self.boundary_count }
@@ -23910,6 +26779,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(TurnTerminalOutcome::Cancelled);
+                self.turn_no_action_reason = None;
             }
             to Running
             emit TurnBoundaryApplied { run_id: self.current_run_id.get("value"), boundary_sequence: self.boundary_count }
@@ -23921,6 +26791,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard { self.lifecycle_phase == Phase::Running }
             guard "run_matches_current" { self.current_run_id == Some(run_id) }
             guard "turn_draining_boundary" { self.turn_phase == TurnPhase::DrainingBoundary }
+            guard "no_action_not_declared" { self.turn_no_action_reason == None }
             update {
                 self.turn_phase = TurnPhase::Extracting;
                 self.max_extraction_retries = max_extraction_retries;
@@ -23951,6 +26822,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(TurnTerminalOutcome::Completed);
+                self.turn_no_action_reason = None;
             }
             to Running
             emit TurnRunCompleted { run_id: self.current_run_id.get("value"), outcome: TurnTerminalOutcome::Completed }
@@ -23982,6 +26854,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(TurnTerminalOutcome::Completed);
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = None;
             }
             to Running
@@ -24006,6 +26879,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(TurnTerminalOutcome::Completed);
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = None;
             }
             to Running
@@ -24045,6 +26919,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "retries_remaining" { retry_attempt <= max_retries }
             update {
                 self.turn_phase = TurnPhase::ErrorRecovery;
+                self.turn_no_action_reason = None;
                 self.llm_retry_attempt = retry_attempt;
                 self.llm_retry_max_retries = max_retries;
                 self.llm_retry_selected_delay_ms = selected_delay_ms;
@@ -24065,6 +26940,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(if terminal_failure_source == RunFailureSourceKind::TokenBudgetExceeded || terminal_failure_source == RunFailureSourceKind::ToolCallBudgetExceeded { TurnTerminalOutcome::BudgetExhausted } else { if terminal_failure_source == RunFailureSourceKind::TimeBudgetExceeded { TurnTerminalOutcome::TimeBudgetExceeded } else { if terminal_failure_source == RunFailureSourceKind::StructuredOutputValidationFailed || terminal_failure_source == RunFailureSourceKind::InvalidOutputSchema { TurnTerminalOutcome::StructuredOutputValidationFailed } else { TurnTerminalOutcome::Failed } } });
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = Some(if terminal_failure_source == RunFailureSourceKind::HookDenied { TurnTerminalCauseKind::HookDenied } else { if terminal_failure_source == RunFailureSourceKind::HookTimeout || terminal_failure_source == RunFailureSourceKind::HookExecutionFailed || terminal_failure_source == RunFailureSourceKind::HookConfigInvalid { TurnTerminalCauseKind::HookFailure } else { if terminal_failure_source == RunFailureSourceKind::Llm { TurnTerminalCauseKind::LlmFailure } else { if terminal_failure_source == RunFailureSourceKind::ToolError || terminal_failure_source == RunFailureSourceKind::InvalidToolAccess { TurnTerminalCauseKind::ToolFailure } else { if terminal_failure_source == RunFailureSourceKind::StructuredOutputValidationFailed || terminal_failure_source == RunFailureSourceKind::InvalidOutputSchema { TurnTerminalCauseKind::StructuredOutputValidationFailed } else { if terminal_failure_source == RunFailureSourceKind::TokenBudgetExceeded || terminal_failure_source == RunFailureSourceKind::ToolCallBudgetExceeded { TurnTerminalCauseKind::BudgetExhausted } else { if terminal_failure_source == RunFailureSourceKind::TimeBudgetExceeded { TurnTerminalCauseKind::TimeBudgetExceeded } else { if terminal_failure_source == RunFailureSourceKind::LlmRetryExhausted { TurnTerminalCauseKind::RetryExhausted } else { if terminal_failure_source == RunFailureSourceKind::MaxTurnsReached { TurnTerminalCauseKind::TurnLimitReached } else { TurnTerminalCauseKind::FatalFailure } } } } } } } } });
             }
             to Running
@@ -24100,6 +26976,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
             update {
                 self.turn_phase = TurnPhase::Cancelling;
+                self.turn_no_action_reason = None;
             }
             to Running
         }
@@ -24130,6 +27007,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(TurnTerminalOutcome::Cancelled);
+                self.turn_no_action_reason = None;
             }
             to Running
             emit TurnRunCancelled { run_id: self.current_run_id.get("value"), reason: TurnCancellationReason::Observed }
@@ -24159,6 +27037,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.cancel_after_boundary = false;
                 self.boundary_cancel_dispatch_pending = false;
                 self.terminal_outcome = Some(outcome);
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = None;
                 self.extraction_attempts = 0;
                 self.extraction_active = false;
@@ -24182,6 +27061,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(TurnTerminalOutcome::Failed);
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = Some(TurnTerminalCauseKind::TurnLimitReached);
             }
             to Running
@@ -24202,6 +27082,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(TurnTerminalOutcome::BudgetExhausted);
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = Some(TurnTerminalCauseKind::BudgetExhausted);
             }
             to Running
@@ -24222,6 +27103,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(TurnTerminalOutcome::TimeBudgetExceeded);
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = Some(TurnTerminalCauseKind::TimeBudgetExceeded);
             }
             to Running
@@ -24242,6 +27124,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = None;
                 self.terminal_outcome = Some(TurnTerminalOutcome::Cancelled);
+                self.turn_no_action_reason = None;
             }
             to Running
         }
@@ -24289,6 +27172,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "standalone_terminal_effect_matches" { self.turn_phase == terminal_phase }
             guard "standalone_turn_terminal" { self.turn_phase == TurnPhase::Completed || self.turn_phase == TurnPhase::Failed || self.turn_phase == TurnPhase::Cancelled }
             guard "standalone_completed_coherent" { self.turn_phase != TurnPhase::Completed || (self.terminal_outcome == Some(TurnTerminalOutcome::Completed) && self.terminal_cause_kind == None) }
+            guard "standalone_no_action_only_beside_completed" { self.turn_no_action_reason == None || self.turn_phase == TurnPhase::Completed }
             guard "standalone_cancelled_coherent" { self.turn_phase != TurnPhase::Cancelled || (self.terminal_outcome == Some(TurnTerminalOutcome::Cancelled) && self.terminal_cause_kind == None) }
             guard "standalone_failed_specific" { self.turn_phase != TurnPhase::Failed || (self.terminal_cause_kind != None && self.terminal_cause_kind != Some(TurnTerminalCauseKind::Unknown)) }
             guard "standalone_failed_coherent" { self.turn_phase != TurnPhase::Failed || self.terminal_outcome == Some(if self.terminal_cause_kind == Some(TurnTerminalCauseKind::BudgetExhausted) { TurnTerminalOutcome::BudgetExhausted } else { if self.terminal_cause_kind == Some(TurnTerminalCauseKind::TimeBudgetExceeded) { TurnTerminalOutcome::TimeBudgetExceeded } else { if self.terminal_cause_kind == Some(TurnTerminalCauseKind::StructuredOutputValidationFailed) { TurnTerminalOutcome::StructuredOutputValidationFailed } else { TurnTerminalOutcome::Failed } } }) }
@@ -24315,6 +27199,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "run_matches_binding" { self.current_run_id == Some(run_id) }
             guard "turn_completed_or_failed" { self.turn_phase == TurnPhase::Completed || self.turn_phase == TurnPhase::Failed }
             guard "completed_terminal_is_coherent" { self.turn_phase != TurnPhase::Completed || (self.terminal_outcome == Some(TurnTerminalOutcome::Completed) && self.terminal_cause_kind == None) }
+            guard "no_action_only_beside_completed" { self.turn_no_action_reason == None || self.turn_phase == TurnPhase::Completed }
             guard "failed_terminal_has_specific_cause" { self.turn_phase != TurnPhase::Failed || (self.terminal_cause_kind != None && self.terminal_cause_kind != Some(TurnTerminalCauseKind::Unknown)) }
             guard "failed_terminal_outcome_matches_cause" { self.turn_phase != TurnPhase::Failed || self.terminal_outcome == Some(if self.terminal_cause_kind == Some(TurnTerminalCauseKind::BudgetExhausted) { TurnTerminalOutcome::BudgetExhausted } else { if self.terminal_cause_kind == Some(TurnTerminalCauseKind::TimeBudgetExceeded) { TurnTerminalOutcome::TimeBudgetExceeded } else { if self.terminal_cause_kind == Some(TurnTerminalCauseKind::StructuredOutputValidationFailed) { TurnTerminalOutcome::StructuredOutputValidationFailed } else { TurnTerminalOutcome::Failed } } }) }
             update {
@@ -24332,6 +27217,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "run_matches_binding" { self.current_run_id == Some(run_id) }
             guard "turn_completed_or_failed" { self.turn_phase == TurnPhase::Completed || self.turn_phase == TurnPhase::Failed }
             guard "completed_terminal_is_coherent" { self.turn_phase != TurnPhase::Completed || (self.terminal_outcome == Some(TurnTerminalOutcome::Completed) && self.terminal_cause_kind == None) }
+            guard "no_action_only_beside_completed" { self.turn_no_action_reason == None || self.turn_phase == TurnPhase::Completed }
             guard "failed_terminal_has_specific_cause" { self.turn_phase != TurnPhase::Failed || (self.terminal_cause_kind != None && self.terminal_cause_kind != Some(TurnTerminalCauseKind::Unknown)) }
             guard "failed_terminal_outcome_matches_cause" { self.turn_phase != TurnPhase::Failed || self.terminal_outcome == Some(if self.terminal_cause_kind == Some(TurnTerminalCauseKind::BudgetExhausted) { TurnTerminalOutcome::BudgetExhausted } else { if self.terminal_cause_kind == Some(TurnTerminalCauseKind::TimeBudgetExceeded) { TurnTerminalOutcome::TimeBudgetExceeded } else { if self.terminal_cause_kind == Some(TurnTerminalCauseKind::StructuredOutputValidationFailed) { TurnTerminalOutcome::StructuredOutputValidationFailed } else { TurnTerminalOutcome::Failed } } }) }
             update {
@@ -24349,6 +27235,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "run_matches_binding" { self.current_run_id == Some(run_id) }
             guard "turn_completed_or_failed" { self.turn_phase == TurnPhase::Completed || self.turn_phase == TurnPhase::Failed }
             guard "completed_terminal_is_coherent" { self.turn_phase != TurnPhase::Completed || (self.terminal_outcome == Some(TurnTerminalOutcome::Completed) && self.terminal_cause_kind == None) }
+            guard "no_action_only_beside_completed" { self.turn_no_action_reason == None || self.turn_phase == TurnPhase::Completed }
             guard "failed_terminal_has_specific_cause" { self.turn_phase != TurnPhase::Failed || (self.terminal_cause_kind != None && self.terminal_cause_kind != Some(TurnTerminalCauseKind::Unknown)) }
             guard "failed_terminal_outcome_matches_cause" { self.turn_phase != TurnPhase::Failed || self.terminal_outcome == Some(if self.terminal_cause_kind == Some(TurnTerminalCauseKind::BudgetExhausted) { TurnTerminalOutcome::BudgetExhausted } else { if self.terminal_cause_kind == Some(TurnTerminalCauseKind::TimeBudgetExceeded) { TurnTerminalOutcome::TimeBudgetExceeded } else { if self.terminal_cause_kind == Some(TurnTerminalCauseKind::StructuredOutputValidationFailed) { TurnTerminalOutcome::StructuredOutputValidationFailed } else { TurnTerminalOutcome::Failed } } }) }
             update {
@@ -24374,6 +27261,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.turn_phase = TurnPhase::Failed;
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
+                // A failed run keeps no declared reason, whatever terminal
+                // outcome is already recorded: a completed declared turn
+                // whose run then fails, and a later run that fails before
+                // its turn starts, both arrive here with a reason standing.
+                self.turn_no_action_reason = None;
                 if self.terminal_outcome == None || self.terminal_outcome == Some(TurnTerminalOutcome::None) {
                     self.terminal_outcome = Some(
                         if terminal_failure_source == Some(RunFailureSourceKind::TokenBudgetExceeded)
@@ -24476,6 +27368,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(TurnTerminalOutcome::Cancelled);
+                self.turn_no_action_reason = None;
                 self.runtime_completion_result_run_id = Some(run_id);
                 // This run's result is now the one held open, and this run has
                 // no apply failure cause: the stored cause of an earlier run is
@@ -26510,6 +29403,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.pre_run_phase = None;
                 self.resumable_run_id = Some(run_id);
                 self.turn_phase = TurnPhase::Ready;
+                self.turn_no_action_reason = None;
                 if self.cancel_after_boundary == true || self.boundary_cancel_dispatch_pending == true {
                     self.run_stop_requested = Some(run_id);
                 }
@@ -26544,6 +29438,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.pre_run_phase = None;
                 self.resumable_run_id = Some(run_id);
                 self.turn_phase = TurnPhase::Ready;
+                self.turn_no_action_reason = None;
                 if self.cancel_after_boundary == true || self.boundary_cancel_dispatch_pending == true {
                     self.run_stop_requested = Some(run_id);
                 }
@@ -26581,6 +29476,13 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
             guard "session_registered" { self.session_id != None }
             guard "recycle_requires_registered_epoch" { self.active_runtime_epoch_id != None }
+            // A recycle's recovery rebuilds the driver from its ledger and
+            // names no resumable run: the marked run's bound inputs would go
+            // back to the queue while the mark still stood, so the run could
+            // no longer begin and no other run could start beside it. A
+            // recycle is refused until the marked run has resumed, or was
+            // released or settled.
+            guard "no_run_marked_resumable" { self.resumable_run_id == None }
             update {
                 self.active_runtime_id = None;
                 self.active_fence_token = None;
@@ -26601,6 +29503,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard { self.lifecycle_phase == Phase::Attached }
             guard "session_registered" { self.session_id != None }
             guard "recycle_requires_registered_epoch" { self.active_runtime_epoch_id != None }
+            // As for RecycleFromIdleOrRetired.
+            guard "no_run_marked_resumable" { self.resumable_run_id == None }
             update {
                 self.active_runtime_id = None;
                 self.active_fence_token = None;
@@ -26635,9 +29539,17 @@ macro_rules! meerkat_catalog_machine_dsl {
                 runtime_peer_response_terminal_apply_intent,
                 lane
             }
+            // The stored kind and the stored execution kind agree, in three
+            // cases, each a pair an admission writes: a continuation stored
+            // as resume-pending resumes the pending run; a continuation
+            // stored as a content turn at a run's start is taken as that
+            // content turn; every other kind is a content turn.
             guard "recovered_execution_kind_matches_input" {
                 (input_kind == RecoveredInputKind::Continuation
                     && runtime_execution_kind == RecoveredRuntimeExecutionKind::ResumePending)
+                || (input_kind == RecoveredInputKind::Continuation
+                    && runtime_execution_kind == RecoveredRuntimeExecutionKind::ContentTurn
+                    && runtime_boundary == RecoveredRunApplyBoundary::RunStart)
                 || (input_kind != RecoveredInputKind::Continuation
                     && runtime_execution_kind == RecoveredRuntimeExecutionKind::ContentTurn)
             }
@@ -26844,6 +29756,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                     self.input_abandon_attempt_count.insert(input_id, abandon_attempt_count);
                 } else {
                     self.input_abandon_reason.remove(input_id);
+                    self.input_abandoned_from_phase.remove(input_id);
                     self.input_abandon_attempt_count.remove(input_id);
                 }
 
@@ -26929,6 +29842,37 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.next_admission_seq += 1;
                 self.input_live_boundary_delivery.remove(input_id);
                 self.admission_authorized_live_boundary_delivery.remove(input_id);
+                // A plan to supersede an earlier input is applied here, in the
+                // step that makes its planner tracked and queued, or not at
+                // all: the earlier input must still be tracked, wait in a work
+                // lane, not be joined to a live boundary and be of the same
+                // authority batch. The plan does not outlive this step, so no
+                // later step can end an input a run has taken meanwhile, and
+                // an input that never became live ends nothing.
+                if self.admission_authorized_existing_actions.contains_key(input_id)
+                    && self.admission_authorized_existing_actions.get_cloned(input_id).get("value") == AdmissionExistingQueuedActionKind::Supersede
+                    && self.admission_authorized_existing_targets.contains_key(input_id)
+                {
+                    if self.input_phases.contains_key(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"))
+                        && self.input_lane.contains_key(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"))
+                        && !self.input_live_boundary_join_run.contains_key(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"))
+                        && self.input_authority_batch_keys.get_cloned(self.admission_authorized_existing_targets.get_cloned(input_id).get("value")) == self.input_authority_batch_keys.get_cloned(input_id)
+                    {
+                        self.input_phases.insert(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"), InputPhase::Superseded);
+                        self.input_controller_holds.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_recovery_lanes.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_terminal_kind.insert(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"), InputTerminalKind::Superseded);
+                        self.input_superseded_by.insert(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"), input_id);
+                        self.input_aggregate_id.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_abandon_reason.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_abandoned_from_phase.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_abandon_attempt_count.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_live_boundary_delivery.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_lane.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                    }
+                    self.admission_authorized_existing_actions.remove(input_id);
+                    self.admission_authorized_existing_targets.remove(input_id);
+                }
                 // Live work: the registration keeps nothing at its
                 // unregister (registration_live_input_seen).
                 self.registration_live_input_seen = true;
@@ -26968,6 +29912,37 @@ macro_rules! meerkat_catalog_machine_dsl {
                     self.input_live_boundary_delivery.remove(input_id);
                 }
                 self.admission_authorized_live_boundary_delivery.remove(input_id);
+                // A plan to supersede an earlier input is applied here, in the
+                // step that makes its planner tracked and queued, or not at
+                // all: the earlier input must still be tracked, wait in a work
+                // lane, not be joined to a live boundary and be of the same
+                // authority batch. The plan does not outlive this step, so no
+                // later step can end an input a run has taken meanwhile, and
+                // an input that never became live ends nothing.
+                if self.admission_authorized_existing_actions.contains_key(input_id)
+                    && self.admission_authorized_existing_actions.get_cloned(input_id).get("value") == AdmissionExistingQueuedActionKind::Supersede
+                    && self.admission_authorized_existing_targets.contains_key(input_id)
+                {
+                    if self.input_phases.contains_key(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"))
+                        && self.input_lane.contains_key(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"))
+                        && !self.input_live_boundary_join_run.contains_key(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"))
+                        && self.input_authority_batch_keys.get_cloned(self.admission_authorized_existing_targets.get_cloned(input_id).get("value")) == self.input_authority_batch_keys.get_cloned(input_id)
+                    {
+                        self.input_phases.insert(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"), InputPhase::Superseded);
+                        self.input_controller_holds.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_recovery_lanes.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_terminal_kind.insert(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"), InputTerminalKind::Superseded);
+                        self.input_superseded_by.insert(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"), input_id);
+                        self.input_aggregate_id.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_abandon_reason.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_abandoned_from_phase.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_abandon_attempt_count.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_live_boundary_delivery.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_lane.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                    }
+                    self.admission_authorized_existing_actions.remove(input_id);
+                    self.admission_authorized_existing_targets.remove(input_id);
+                }
                 // Live work, as for QueueAccepted.
                 self.registration_live_input_seen = true;
                 if self.unregister_queued_inputs == UnregisterQueuedInputsDisposition::Keep {
@@ -26993,6 +29968,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_phases.get_cloned(input_id) == Some(InputPhase::Queued)
                 && self.input_lane.contains_key(input_id)
             }
+            // An urgent operator notice waits in the Queue lane for its
+            // member's next run: its lane does not change.
+            guard "not_an_operator_notice" {
+                !self.input_operator_notice.contains_key(input_id)
+            }
             update {
                 self.input_lane.insert(input_id, new_lane);
                 self.input_recovery_lanes.insert(input_id, new_lane);
@@ -27007,7 +29987,16 @@ macro_rules! meerkat_catalog_machine_dsl {
             per_phase [Idle, Attached, Running, Retired, Stopped]
             on input PrioritizeInput { input_id }
             guard "input_queued" { self.input_lane.contains_key(input_id) }
-            guard "priority_sequence_available" { self.next_priority_admission_seq > 0 }
+            // An urgent operator notice already stands ahead of every
+            // front-of-backlog token: it takes none.
+            guard "not_an_operator_notice" {
+                !self.input_operator_notice.contains_key(input_id)
+            }
+            // The front tokens count down and the notice sequences count
+            // up: neither may reach the other.
+            guard "priority_sequence_available" {
+                self.next_priority_admission_seq > self.next_operator_notice_seq
+            }
             update {
                 self.input_admission_seq.insert(input_id, self.next_priority_admission_seq);
                 self.next_priority_admission_seq -= 1;
@@ -27024,8 +30013,16 @@ macro_rules! meerkat_catalog_machine_dsl {
             on input DeferInputBehindBacklog { input_id, cancelled_run_id }
             guard "input_queued" { self.input_lane.contains_key(input_id) }
             update {
-                self.input_admission_seq.insert(input_id, self.next_admission_seq);
-                self.next_admission_seq += 1;
+                // An urgent operator notice is not deferred: it keeps its
+                // sequence, so it is still the next input, ahead of the
+                // notices admitted after it and of all ordinary work. The
+                // stage-attempt budget bounds a notice that can never run.
+                // The step stays total for a notice: a guard rejection here
+                // would stop the failed batch's sweep.
+                if !self.input_operator_notice.contains_key(input_id) {
+                    self.input_admission_seq.insert(input_id, self.next_admission_seq);
+                    self.next_admission_seq += 1;
+                }
             }
             to Idle
         }
@@ -27097,6 +30094,48 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && !self.input_lane.contains_key(input_id)
                 && !self.input_recovery_lanes.contains_key(input_id)
                 && !self.input_run_associations.contains_key(input_id)
+            }
+            update {}
+            to Idle
+        }
+
+        // The machine's own staged rollback resolution can end a member of
+        // the failed batch instead of returning it to a lane (the attempt
+        // cap, or a stop of the run the member was staged for), and a
+        // persistent driver archives that input with its receipt
+        // before the defer sweep of the failed run. The archive removes every
+        // per-input member, so the sweep is answered from the record the
+        // resolution wrote: an input named in `staged_rollback_ended_inputs`
+        // and absent from every live input index is a no-op, for a sweep
+        // that is not a cancellation's, while the run that record is for is
+        // the run whose terminal the machine holds (the failed run the
+        // sweep follows; a sweep that is not a cancellation's names no run).
+        // Nothing is re-queued, started again
+        // or returned to tracking, and nothing is said about the ended run.
+        // An untracked input the record does not name stays a rejection.
+        // The last guard keeps this arm apart from the refused-run arm
+        // above, which answers the sweep of a refused request.
+        transition DeferInputBehindBacklogEndedByStagedRollback {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input DeferInputBehindBacklog { input_id, cancelled_run_id }
+            guard "sweep_is_not_a_cancellations" { cancelled_run_id == None }
+            guard "input_ended_by_staged_rollback" {
+                self.staged_rollback_ended_inputs.contains(input_id)
+            }
+            guard "ended_in_the_run_whose_terminal_is_held" {
+                self.staged_rollback_ended_run != None
+                && self.turn_terminal_run_id == self.staged_rollback_ended_run
+            }
+            guard "input_not_live" {
+                !self.input_phases.contains_key(input_id)
+                && !self.input_lane.contains_key(input_id)
+                && !self.input_recovery_lanes.contains_key(input_id)
+                && !self.input_run_associations.contains_key(input_id)
+            }
+            guard "not_the_refused_run_sweep" {
+                self.terminal_outcome != Some(TurnTerminalOutcome::Failed)
+                || self.terminal_cause_kind != Some(TurnTerminalCauseKind::RuntimeApplyFailure)
+                || self.last_runtime_apply_failure_cause != Some(RuntimeApplyFailureCause::RequestRefused)
             }
             update {}
             to Idle
@@ -27196,6 +30235,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_lane.remove(input_id);
                 self.input_attempt_counts.increment(input_id, 1);
                 self.input_live_boundary_delivery.remove(input_id);
+                // The defer sweep of a failed batch comes before anything is
+                // staged again, so the record of the inputs that batch's
+                // staged rollback ended is over here.
+                self.staged_rollback_ended_run = None;
+                self.staged_rollback_ended_inputs = EmptySet;
             }
             to Idle
             emit RecordRunAssociation
@@ -27329,6 +30373,23 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_attempt_counts.get(input_id).get("value") >= self.max_stage_attempts
             }
             update {
+                // Record that this resolution ended the input, for the defer
+                // sweep that follows the failed batch: the record outlives
+                // the input's archive. A resolution for another run starts
+                // the record over. An input with no run association is not
+                // recorded: the record is one run's, and the sweep's arm
+                // matches that run.
+                if self.input_run_associations.contains_key(input_id) {
+                    if self.staged_rollback_ended_run != self.input_run_associations.get_cloned(input_id) {
+                        self.staged_rollback_ended_run = self.input_run_associations.get_cloned(input_id);
+                        self.staged_rollback_ended_inputs = EmptySet;
+                    }
+                    self.staged_rollback_ended_inputs.insert(input_id);
+                }
+                self.input_abandoned_from_phase.insert(
+                    input_id,
+                    self.input_phases.get(input_id).get("value")
+                );
                 self.input_phases.insert(input_id, InputPhase::Abandoned);
                 self.input_controller_holds.remove(input_id);
                 self.input_lane.remove(input_id);
@@ -27376,6 +30437,20 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && self.input_run_associations.get_cloned(input_id) == self.run_stop_requested
             }
             update {
+                // As at the attempt cap: this resolution ended the input, and
+                // the record tells the defer sweep of the failed batch so
+                // after the input's archive.
+                if self.input_run_associations.contains_key(input_id) {
+                    if self.staged_rollback_ended_run != self.input_run_associations.get_cloned(input_id) {
+                        self.staged_rollback_ended_run = self.input_run_associations.get_cloned(input_id);
+                        self.staged_rollback_ended_inputs = EmptySet;
+                    }
+                    self.staged_rollback_ended_inputs.insert(input_id);
+                }
+                self.input_abandoned_from_phase.insert(
+                    input_id,
+                    self.input_phases.get(input_id).get("value")
+                );
                 self.input_phases.insert(input_id, InputPhase::Abandoned);
                 self.input_controller_holds.remove(input_id);
                 self.input_lane.remove(input_id);
@@ -27427,8 +30502,12 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
             update {
                 self.input_attempt_counts.increment(input_id, 1);
-                self.input_admission_seq.insert(input_id, self.next_admission_seq);
-                self.next_admission_seq += 1;
+                // As for DeferInputBehindBacklog: an urgent operator
+                // notice keeps its sequence; the attempt still counts.
+                if !self.input_operator_notice.contains_key(input_id) {
+                    self.input_admission_seq.insert(input_id, self.next_admission_seq);
+                    self.next_admission_seq += 1;
+                }
                 self.input_live_boundary_delivery.remove(input_id);
             }
             to Idle
@@ -27458,6 +30537,10 @@ macro_rules! meerkat_catalog_machine_dsl {
                 // exactly as `ResolveStagedRollbackMaxAttemptsExhausted` keeps
                 // it: the run this input last contributed to stays readable as
                 // a terminal witness (`terminal_status::evaluate_run`).
+                self.input_abandoned_from_phase.insert(
+                    input_id,
+                    self.input_phases.get(input_id).get("value")
+                );
                 self.input_phases.insert(input_id, InputPhase::Abandoned);
                 self.input_controller_holds.remove(input_id);
                 self.input_lane.remove(input_id);
@@ -27497,6 +30580,11 @@ macro_rules! meerkat_catalog_machine_dsl {
             update {
                 self.input_phases.insert(input_id, InputPhase::Applied);
                 self.input_live_boundary_delivery.remove(input_id);
+                // A run applied an urgent operator notice: its turn was
+                // told of it.
+                if self.input_operator_notice.contains_key(input_id) {
+                    self.input_operator_notice.insert(input_id, OperatorNoticePhase::Told);
+                }
             }
             to Idle
             emit InputLifecycleNotice
@@ -27895,6 +30983,10 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "not_retained" { observation != LiveBoundaryJoinObservation::AppliedRetained }
             guard "attempt_count_tracked" { self.input_attempt_counts.contains_key(input_id) }
             update {
+                self.input_abandoned_from_phase.insert(
+                    input_id,
+                    self.input_phases.get(input_id).get("value")
+                );
                 self.input_phases.insert(input_id, InputPhase::Abandoned);
                 self.input_controller_holds.remove(input_id);
                 self.input_lane.remove(input_id);
@@ -27936,6 +31028,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_superseded_by.remove(input_id);
                 self.input_aggregate_id.remove(input_id);
                 self.input_abandon_reason.remove(input_id);
+                self.input_abandoned_from_phase.remove(input_id);
                 self.input_abandon_attempt_count.remove(input_id);
                 self.input_live_boundary_delivery.remove(input_id);
             }
@@ -27991,6 +31084,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_superseded_by.remove(input_id);
                 self.input_aggregate_id.remove(input_id);
                 self.input_abandon_reason.remove(input_id);
+                self.input_abandoned_from_phase.remove(input_id);
                 self.input_abandon_attempt_count.remove(input_id);
                 self.input_live_boundary_delivery.remove(input_id);
                 self.input_live_boundary_join_run.remove(input_id);
@@ -28010,6 +31104,17 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "input_not_live_boundary_joined" {
                 !self.input_live_boundary_join_run.contains_key(input_id)
             }
+            // An input a run has taken has left its lane and is never
+            // superseded, and only a tracked input that itself waits can
+            // supersede. A plan to supersede is applied and removed in its
+            // planner's accept step (QueueAccepted, SteerAccepted), so no
+            // plan stands once its planner is tracked: this transition is
+            // not enabled by any admission of today's machine.
+            guard "input_waits_in_a_lane" { self.input_lane.contains_key(input_id) }
+            guard "superseder_tracked_and_waiting" {
+                self.input_phases.contains_key(superseded_by)
+                && self.input_lane.contains_key(superseded_by)
+            }
             guard "live_admission_authorized_supersede_target" {
                 self.admission_authorized_existing_actions.contains_key(superseded_by)
                 && self.admission_authorized_existing_actions.get_cloned(superseded_by).get("value") == AdmissionExistingQueuedActionKind::Supersede
@@ -28028,6 +31133,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_superseded_by.insert(input_id, superseded_by);
                 self.input_aggregate_id.remove(input_id);
                 self.input_abandon_reason.remove(input_id);
+                self.input_abandoned_from_phase.remove(input_id);
                 self.input_abandon_attempt_count.remove(input_id);
                 self.input_live_boundary_delivery.remove(input_id);
                 self.admission_authorized_existing_actions.remove(superseded_by);
@@ -28064,6 +31170,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_aggregate_id.insert(input_id, aggregate_id);
                 self.input_superseded_by.remove(input_id);
                 self.input_abandon_reason.remove(input_id);
+                self.input_abandoned_from_phase.remove(input_id);
                 self.input_abandon_attempt_count.remove(input_id);
                 self.input_live_boundary_delivery.remove(input_id);
                 self.admission_authorized_existing_actions.remove(aggregate_id);
@@ -28087,6 +31194,10 @@ macro_rules! meerkat_catalog_machine_dsl {
                     != Some(LiveBoundaryJoinPhase::Retained)
             }
             update {
+                self.input_abandoned_from_phase.insert(
+                    input_id,
+                    self.input_phases.get(input_id).get("value")
+                );
                 self.input_phases.insert(input_id, InputPhase::Abandoned);
                 self.input_controller_holds.remove(input_id);
                 self.input_lane.remove(input_id);
@@ -28114,7 +31225,169 @@ macro_rules! meerkat_catalog_machine_dsl {
             // lifecycle+input-row commit. The post-commit archival self-loop
             // must therefore remain available in Destroyed as cleanup-only
             // bookkeeping; it cannot resurrect or accept new work.
-            per_phase [Idle, Attached, Running, Retired, Stopped, Destroyed]
+            per_phase [Idle, Attached]
+            on input ArchiveTerminalInput {
+                input_id,
+                phase,
+                terminal_kind,
+                superseded_by,
+                aggregate_id,
+                abandon_reason,
+                abandon_attempt_count,
+                attempt_count,
+                run_id,
+                boundary_sequence,
+                admission_sequence,
+                idempotency_key
+            }
+            guard "archive_phase_is_terminal" {
+                phase == InputPhase::Consumed
+                || phase == InputPhase::Superseded
+                || phase == InputPhase::Coalesced
+                || phase == InputPhase::Abandoned
+            }
+            guard "archive_exact_phase" {
+                self.input_phases.contains_key(input_id)
+                && self.input_phases.get_cloned(input_id).get("value") == phase
+            }
+            guard "archive_exact_terminal_kind" {
+                self.input_terminal_kind.contains_key(input_id)
+                && self.input_terminal_kind.get_cloned(input_id).get("value") == terminal_kind
+            }
+            guard "archive_exact_superseded_by" {
+                (superseded_by == None && !self.input_superseded_by.contains_key(input_id))
+                || (
+                    superseded_by != None
+                    && self.input_superseded_by.contains_key(input_id)
+                    && self.input_superseded_by.get_cloned(input_id).get("value") == superseded_by.get("value")
+                )
+            }
+            guard "archive_exact_aggregate_id" {
+                (aggregate_id == None && !self.input_aggregate_id.contains_key(input_id))
+                || (
+                    aggregate_id != None
+                    && self.input_aggregate_id.contains_key(input_id)
+                    && self.input_aggregate_id.get_cloned(input_id).get("value") == aggregate_id.get("value")
+                )
+            }
+            guard "archive_exact_abandon_reason" {
+                (abandon_reason == None && !self.input_abandon_reason.contains_key(input_id))
+                || (
+                    abandon_reason != None
+                    && self.input_abandon_reason.contains_key(input_id)
+                    && self.input_abandon_reason.get_cloned(input_id).get("value") == abandon_reason.get("value")
+                )
+            }
+            guard "archive_exact_abandon_attempt_count" {
+                (abandon_attempt_count == None && !self.input_abandon_attempt_count.contains_key(input_id))
+                || (
+                    abandon_attempt_count != None
+                    && self.input_abandon_attempt_count.contains_key(input_id)
+                    && self.input_abandon_attempt_count.get_cloned(input_id).get("value") == abandon_attempt_count.get("value")
+                )
+            }
+            guard "archive_exact_attempt_count" {
+                self.input_attempt_counts.contains_key(input_id)
+                && self.input_attempt_counts.get_cloned(input_id).get("value") == attempt_count
+            }
+            guard "archive_exact_run" {
+                (run_id == None && !self.input_run_associations.contains_key(input_id))
+                || (
+                    run_id != None
+                    && self.input_run_associations.contains_key(input_id)
+                    && self.input_run_associations.get_cloned(input_id).get("value") == run_id.get("value")
+                )
+            }
+            guard "archive_exact_boundary_sequence" {
+                (boundary_sequence == None && !self.input_boundary_sequences.contains_key(input_id))
+                || (
+                    boundary_sequence != None
+                    && self.input_boundary_sequences.contains_key(input_id)
+                    && self.input_boundary_sequences.get_cloned(input_id).get("value") == boundary_sequence.get("value")
+                )
+            }
+            guard "archive_exact_admission_sequence" {
+                (admission_sequence == None && !self.input_admission_seq.contains_key(input_id))
+                || (
+                    admission_sequence != None
+                    && self.input_admission_seq.contains_key(input_id)
+                    && self.input_admission_seq.get_cloned(input_id).get("value") == admission_sequence.get("value")
+                )
+            }
+            guard "archive_exact_idempotency_binding" {
+                (
+                    idempotency_key == None
+                    && !self.input_idempotency_keys.contains_key(input_id)
+                )
+                || (
+                    idempotency_key != None
+                    && self.input_idempotency_keys.contains_key(input_id)
+                    && self.input_idempotency_keys.get_cloned(input_id).get("value") == idempotency_key.get("value")
+                    && self.admission_idempotency_inputs.contains_key(idempotency_key.get("value"))
+                    && self.admission_idempotency_inputs.get_cloned(idempotency_key.get("value")).get("value") == input_id
+                )
+            }
+            guard "archive_not_live_in_lane" {
+                !self.input_lane.contains_key(input_id)
+                && !self.input_recovery_lanes.contains_key(input_id)
+            }
+            // A terminal original can still contribute to an unfinished run.
+            // Keep its controller custody until that exact run settles. The
+            // current run id remains populated after completion, so correlate
+            // the existing terminal witness rather than treating it as live.
+            guard "archive_governed_run_settled" {
+                true
+            }
+            update {
+                self.input_authority_bindings.remove(input_id);
+                self.input_authority_batch_keys.remove(input_id);
+                self.input_context_targets.remove(input_id);
+                self.input_phases.remove(input_id);
+                self.input_terminal_kind.remove(input_id);
+                self.input_superseded_by.remove(input_id);
+                self.input_aggregate_id.remove(input_id);
+                self.input_abandon_reason.remove(input_id);
+                self.input_abandoned_from_phase.remove(input_id);
+                self.input_abandon_attempt_count.remove(input_id);
+                self.input_attempt_counts.remove(input_id);
+                self.input_run_associations.remove(input_id);
+                self.input_boundary_sequences.remove(input_id);
+                self.input_completion_boundaries.remove(input_id);
+                self.input_admission_seq.remove(input_id);
+                self.input_runtime_boundary.remove(input_id);
+                self.input_runtime_execution_kind.remove(input_id);
+                self.input_runtime_peer_response_terminal_apply_intent.remove(input_id);
+                self.input_is_prompt.remove(input_id);
+                self.input_operator_notice.remove(input_id);
+                self.input_acknowledged.remove(input_id);
+                self.input_lane.remove(input_id);
+                self.input_recovery_lanes.remove(input_id);
+                self.admission_authorized_lanes.remove(input_id);
+                self.admission_authorized_plans.remove(input_id);
+                self.admission_authorized_existing_actions.remove(input_id);
+                self.admission_authorized_existing_targets.remove(input_id);
+                self.recovered_admitted_inputs.remove(input_id);
+                self.input_controller_holds.remove(input_id);
+                self.recovered_admitted_lanes.remove(input_id);
+                self.admission_authorized_live_boundary_delivery.remove(input_id);
+                self.input_live_boundary_delivery.remove(input_id);
+                self.input_live_boundary_join_run.remove(input_id);
+                self.input_live_boundary_join_phase.remove(input_id);
+                if idempotency_key != None {
+                    self.admission_idempotency_inputs.remove(idempotency_key.get("value"));
+                }
+                self.input_idempotency_keys.remove(input_id);
+            }
+            to Idle
+            emit InputLifecycleNotice
+        }
+
+        transition ArchiveTerminalInput {
+            // Destroy stages its terminal lifecycle before the durable
+            // lifecycle+input-row commit. The post-commit archival self-loop
+            // must therefore remain available in Destroyed as cleanup-only
+            // bookkeeping; it cannot resurrect or accept new work.
+            per_phase [Running]
             on input ArchiveTerminalInput {
                 input_id,
                 phase,
@@ -28230,7 +31503,6 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || run_id == None
                 || self.current_run_id != run_id
                 || self.turn_terminal_run_id == run_id
-                || self.lifecycle_phase != Phase::Running
             }
             update {
                 self.input_authority_bindings.remove(input_id);
@@ -28241,6 +31513,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_superseded_by.remove(input_id);
                 self.input_aggregate_id.remove(input_id);
                 self.input_abandon_reason.remove(input_id);
+                self.input_abandoned_from_phase.remove(input_id);
                 self.input_abandon_attempt_count.remove(input_id);
                 self.input_attempt_counts.remove(input_id);
                 self.input_run_associations.remove(input_id);
@@ -28251,6 +31524,170 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_runtime_execution_kind.remove(input_id);
                 self.input_runtime_peer_response_terminal_apply_intent.remove(input_id);
                 self.input_is_prompt.remove(input_id);
+                self.input_operator_notice.remove(input_id);
+                self.input_acknowledged.remove(input_id);
+                self.input_lane.remove(input_id);
+                self.input_recovery_lanes.remove(input_id);
+                self.admission_authorized_lanes.remove(input_id);
+                self.admission_authorized_plans.remove(input_id);
+                self.admission_authorized_existing_actions.remove(input_id);
+                self.admission_authorized_existing_targets.remove(input_id);
+                self.recovered_admitted_inputs.remove(input_id);
+                self.input_controller_holds.remove(input_id);
+                self.recovered_admitted_lanes.remove(input_id);
+                self.admission_authorized_live_boundary_delivery.remove(input_id);
+                self.input_live_boundary_delivery.remove(input_id);
+                self.input_live_boundary_join_run.remove(input_id);
+                self.input_live_boundary_join_phase.remove(input_id);
+                if idempotency_key != None {
+                    self.admission_idempotency_inputs.remove(idempotency_key.get("value"));
+                }
+                self.input_idempotency_keys.remove(input_id);
+            }
+            to Idle
+            emit InputLifecycleNotice
+        }
+
+        transition ArchiveTerminalInput {
+            // Destroy stages its terminal lifecycle before the durable
+            // lifecycle+input-row commit. The post-commit archival self-loop
+            // must therefore remain available in Destroyed as cleanup-only
+            // bookkeeping; it cannot resurrect or accept new work.
+            per_phase [Retired, Stopped, Destroyed]
+            on input ArchiveTerminalInput {
+                input_id,
+                phase,
+                terminal_kind,
+                superseded_by,
+                aggregate_id,
+                abandon_reason,
+                abandon_attempt_count,
+                attempt_count,
+                run_id,
+                boundary_sequence,
+                admission_sequence,
+                idempotency_key
+            }
+            guard "archive_phase_is_terminal" {
+                phase == InputPhase::Consumed
+                || phase == InputPhase::Superseded
+                || phase == InputPhase::Coalesced
+                || phase == InputPhase::Abandoned
+            }
+            guard "archive_exact_phase" {
+                self.input_phases.contains_key(input_id)
+                && self.input_phases.get_cloned(input_id).get("value") == phase
+            }
+            guard "archive_exact_terminal_kind" {
+                self.input_terminal_kind.contains_key(input_id)
+                && self.input_terminal_kind.get_cloned(input_id).get("value") == terminal_kind
+            }
+            guard "archive_exact_superseded_by" {
+                (superseded_by == None && !self.input_superseded_by.contains_key(input_id))
+                || (
+                    superseded_by != None
+                    && self.input_superseded_by.contains_key(input_id)
+                    && self.input_superseded_by.get_cloned(input_id).get("value") == superseded_by.get("value")
+                )
+            }
+            guard "archive_exact_aggregate_id" {
+                (aggregate_id == None && !self.input_aggregate_id.contains_key(input_id))
+                || (
+                    aggregate_id != None
+                    && self.input_aggregate_id.contains_key(input_id)
+                    && self.input_aggregate_id.get_cloned(input_id).get("value") == aggregate_id.get("value")
+                )
+            }
+            guard "archive_exact_abandon_reason" {
+                (abandon_reason == None && !self.input_abandon_reason.contains_key(input_id))
+                || (
+                    abandon_reason != None
+                    && self.input_abandon_reason.contains_key(input_id)
+                    && self.input_abandon_reason.get_cloned(input_id).get("value") == abandon_reason.get("value")
+                )
+            }
+            guard "archive_exact_abandon_attempt_count" {
+                (abandon_attempt_count == None && !self.input_abandon_attempt_count.contains_key(input_id))
+                || (
+                    abandon_attempt_count != None
+                    && self.input_abandon_attempt_count.contains_key(input_id)
+                    && self.input_abandon_attempt_count.get_cloned(input_id).get("value") == abandon_attempt_count.get("value")
+                )
+            }
+            guard "archive_exact_attempt_count" {
+                self.input_attempt_counts.contains_key(input_id)
+                && self.input_attempt_counts.get_cloned(input_id).get("value") == attempt_count
+            }
+            guard "archive_exact_run" {
+                (run_id == None && !self.input_run_associations.contains_key(input_id))
+                || (
+                    run_id != None
+                    && self.input_run_associations.contains_key(input_id)
+                    && self.input_run_associations.get_cloned(input_id).get("value") == run_id.get("value")
+                )
+            }
+            guard "archive_exact_boundary_sequence" {
+                (boundary_sequence == None && !self.input_boundary_sequences.contains_key(input_id))
+                || (
+                    boundary_sequence != None
+                    && self.input_boundary_sequences.contains_key(input_id)
+                    && self.input_boundary_sequences.get_cloned(input_id).get("value") == boundary_sequence.get("value")
+                )
+            }
+            guard "archive_exact_admission_sequence" {
+                (admission_sequence == None && !self.input_admission_seq.contains_key(input_id))
+                || (
+                    admission_sequence != None
+                    && self.input_admission_seq.contains_key(input_id)
+                    && self.input_admission_seq.get_cloned(input_id).get("value") == admission_sequence.get("value")
+                )
+            }
+            guard "archive_exact_idempotency_binding" {
+                (
+                    idempotency_key == None
+                    && !self.input_idempotency_keys.contains_key(input_id)
+                )
+                || (
+                    idempotency_key != None
+                    && self.input_idempotency_keys.contains_key(input_id)
+                    && self.input_idempotency_keys.get_cloned(input_id).get("value") == idempotency_key.get("value")
+                    && self.admission_idempotency_inputs.contains_key(idempotency_key.get("value"))
+                    && self.admission_idempotency_inputs.get_cloned(idempotency_key.get("value")).get("value") == input_id
+                )
+            }
+            guard "archive_not_live_in_lane" {
+                !self.input_lane.contains_key(input_id)
+                && !self.input_recovery_lanes.contains_key(input_id)
+            }
+            // A terminal original can still contribute to an unfinished run.
+            // Keep its controller custody until that exact run settles. The
+            // current run id remains populated after completion, so correlate
+            // the existing terminal witness rather than treating it as live.
+            guard "archive_governed_run_settled" {
+                true
+            }
+            update {
+                self.input_authority_bindings.remove(input_id);
+                self.input_authority_batch_keys.remove(input_id);
+                self.input_context_targets.remove(input_id);
+                self.input_phases.remove(input_id);
+                self.input_terminal_kind.remove(input_id);
+                self.input_superseded_by.remove(input_id);
+                self.input_aggregate_id.remove(input_id);
+                self.input_abandon_reason.remove(input_id);
+                self.input_abandoned_from_phase.remove(input_id);
+                self.input_abandon_attempt_count.remove(input_id);
+                self.input_attempt_counts.remove(input_id);
+                self.input_run_associations.remove(input_id);
+                self.input_boundary_sequences.remove(input_id);
+                self.input_completion_boundaries.remove(input_id);
+                self.input_admission_seq.remove(input_id);
+                self.input_runtime_boundary.remove(input_id);
+                self.input_runtime_execution_kind.remove(input_id);
+                self.input_runtime_peer_response_terminal_apply_intent.remove(input_id);
+                self.input_is_prompt.remove(input_id);
+                self.input_operator_notice.remove(input_id);
+                self.input_acknowledged.remove(input_id);
                 self.input_lane.remove(input_id);
                 self.input_recovery_lanes.remove(input_id);
                 self.admission_authorized_lanes.remove(input_id);
@@ -28327,6 +31764,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.op_kinds.insert(operation_id, kind);
                 if source != None {
                     self.op_sources.insert(operation_id, source.get("value"));
+                }
+                if kind == OperationKind::BackgroundToolOp
+                    && source != None
+                    && source.get("value").kind == OperationSourceKind::DetachedJob {
+                    self.op_end_told_from_record.insert(operation_id);
                 }
                 self.op_peer_ready.insert(operation_id, false);
                 self.op_progress_counts.insert(operation_id, 0);
@@ -28454,11 +31896,17 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retiring)
             }
             update {
+                // A refused delivery's mark does not outlive this operation's
+                // starter fact.
+                self.op_starter_delivery_refused.remove(operation_id);
                 self.op_statuses.remove(operation_id);
                 self.op_kinds.remove(operation_id);
+                self.op_end_told_from_record.remove(operation_id);
                 self.op_sources.remove(operation_id);
                 self.op_peer_ready.remove(operation_id);
                 self.op_progress_counts.remove(operation_id);
+                self.op_starter_jobs.remove(operation_id);
+                self.op_starter_work.remove(operation_id);
                 self.active_op_count -= 1;
             }
             to Idle
@@ -28494,6 +31942,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                     );
                     self.completion_feed_terminal_outcomes.insert(operation_id, outcome);
                     self.completion_feed_terminal_payload.insert(operation_id, payload);
+                }
+                if (self.op_kinds.get_copied(operation_id) == Some(OperationKind::BackgroundToolOp)
+                        || self.op_kinds.get_copied(operation_id) == Some(OperationKind::DetachedJobWait))
+                    && !self.op_end_told_from_record.contains(operation_id) {
+                    self.completion_notice_owed_through = self.next_completion_seq;
                 }
             }
             to Idle
@@ -28536,6 +31989,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                     self.completion_feed_terminal_outcomes.insert(operation_id, outcome);
                     self.completion_feed_terminal_payload.insert(operation_id, payload);
                 }
+                if (self.op_kinds.get_copied(operation_id) == Some(OperationKind::BackgroundToolOp)
+                        || self.op_kinds.get_copied(operation_id) == Some(OperationKind::DetachedJobWait))
+                    && !self.op_end_told_from_record.contains(operation_id) {
+                    self.completion_notice_owed_through = self.next_completion_seq;
+                }
             }
             to Idle
             emit SubmitOpEvent { operation_id: operation_id }
@@ -28572,6 +32030,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                     );
                     self.completion_feed_terminal_outcomes.insert(operation_id, outcome);
                     self.completion_feed_terminal_payload.insert(operation_id, payload);
+                }
+                if (self.op_kinds.get_copied(operation_id) == Some(OperationKind::BackgroundToolOp)
+                        || self.op_kinds.get_copied(operation_id) == Some(OperationKind::DetachedJobWait))
+                    && !self.op_end_told_from_record.contains(operation_id) {
+                    self.completion_notice_owed_through = self.next_completion_seq;
                 }
             }
             to Idle
@@ -28610,6 +32073,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                     );
                     self.completion_feed_terminal_outcomes.insert(operation_id, outcome);
                     self.completion_feed_terminal_payload.insert(operation_id, payload);
+                }
+                if (self.op_kinds.get_copied(operation_id) == Some(OperationKind::BackgroundToolOp)
+                        || self.op_kinds.get_copied(operation_id) == Some(OperationKind::DetachedJobWait))
+                    && !self.op_end_told_from_record.contains(operation_id) {
+                    self.completion_notice_owed_through = self.next_completion_seq;
                 }
             }
             to Idle
@@ -28705,6 +32173,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                     self.completion_feed_terminal_outcomes.insert(operation_id, outcome);
                     self.completion_feed_terminal_payload.insert(operation_id, payload);
                 }
+                if (self.op_kinds.get_copied(operation_id) == Some(OperationKind::BackgroundToolOp)
+                        || self.op_kinds.get_copied(operation_id) == Some(OperationKind::DetachedJobWait))
+                    && !self.op_end_told_from_record.contains(operation_id) {
+                    self.completion_notice_owed_through = self.next_completion_seq;
+                }
             }
             to Idle
             emit SubmitOpEvent { operation_id: operation_id }
@@ -28747,6 +32220,10 @@ macro_rules! meerkat_catalog_machine_dsl {
                     self.completion_feed_terminal_outcomes.insert(operation_id, outcome);
                     self.completion_feed_terminal_payload.insert(operation_id, payload);
                 }
+                // `completion_notice_owed_through` is not raised here: this
+                // end is the teardown's own (the registry terminates what
+                // still lives when its registration ends), not an end the
+                // agent was owed a notice of.
             }
             to Idle
             emit SubmitOpEvent { operation_id: operation_id }
@@ -28837,6 +32314,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                 if source != None {
                     self.op_sources.insert(operation_id, source.get("value"));
                 }
+                if kind == OperationKind::BackgroundToolOp
+                    && source != None
+                    && source.get("value").kind == OperationSourceKind::DetachedJob {
+                    self.op_end_told_from_record.insert(operation_id);
+                }
                 self.op_peer_ready.insert(operation_id, peer_ready);
                 self.op_progress_counts.insert(operation_id, progress_count);
                 if terminal_outcome != None {
@@ -28873,6 +32355,14 @@ macro_rules! meerkat_catalog_machine_dsl {
                 if completion_sequence != None
                     && self.next_completion_seq < completion_sequence.get("value") {
                     self.next_completion_seq = completion_sequence.get("value");
+                }
+                if completion_sequence != None
+                    && (kind == OperationKind::BackgroundToolOp
+                        || kind == OperationKind::DetachedJobWait)
+                    && !(terminal_outcome == Some(OperationTerminalOutcomeKind::Terminated))
+                    && !self.op_end_told_from_record.contains(operation_id)
+                    && self.completion_notice_owed_through < completion_sequence.get("value") {
+                    self.completion_notice_owed_through = completion_sequence.get("value");
                 }
             }
             to Idle
@@ -29070,6 +32560,488 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
         }
 
+        // An ended operation continues its starter exactly when this instance
+        // still holds the starter fact for it (declared for the agent's own
+        // fresh start, never withdrawn, never restored by recovery) and its
+        // stored end is completed, failed or cancelled. An end the registry
+        // made itself (aborted, retired, terminated), an end applied after a
+        // withdrawal, a record read back after a restart and every other
+        // operation continue nothing. Two arms, so the answer is a fact of
+        // which arm is enabled, not only a value of the emitted effect.
+        transition ClassifyOperationStarterContinuationContinues {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyOperationStarterContinuation { operation_id }
+            guard "holds_starter_fact" { self.op_starter_jobs.contains_key(operation_id) }
+            guard "end_its_attempt_observed" {
+                self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                    == Some(OperationTerminalOutcomeKind::Completed)
+                || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                    == Some(OperationTerminalOutcomeKind::Failed)
+                || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                    == Some(OperationTerminalOutcomeKind::Cancelled)
+            }
+            update {}
+            to Idle
+            emit OperationStarterContinuationClassified {
+                operation_id: operation_id,
+                continues: true
+            }
+        }
+
+        transition ClassifyOperationStarterContinuationDeclines {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyOperationStarterContinuation { operation_id }
+            guard "no_starter_fact_or_no_such_end" {
+                !self.op_starter_jobs.contains_key(operation_id)
+                || !(self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Completed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Failed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Cancelled))
+            }
+            update {}
+            to Idle
+            emit OperationStarterContinuationClassified {
+                operation_id: operation_id,
+                continues: false
+            }
+        }
+
+        // A job the session's own agent started is still owed its end's turn
+        // while the operation holds the starter fact and either has not ended
+        // or has ended (completed, failed or cancelled) with a completion that
+        // neither the runtime's wake nor the agent's own boundary has taken:
+        // its feed sequence is past both cursors. The empty-resume verdict of
+        // the session takes this answer, so a notice-only wake for something
+        // else does not retire the registration the agent is waiting in.
+        transition ClassifyOperationStarterOutstandingOwed {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyOperationStarterOutstanding { operation_id }
+            guard "holds_starter_fact" { self.op_starter_jobs.contains_key(operation_id) }
+            guard "not_ended_or_end_not_taken" {
+                self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Provisioning)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Running)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retiring)
+                || ((self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                            == Some(OperationTerminalOutcomeKind::Completed)
+                        || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                            == Some(OperationTerminalOutcomeKind::Failed)
+                        || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                            == Some(OperationTerminalOutcomeKind::Cancelled))
+                    && self.completion_feed_sequences.contains_key(operation_id)
+                    && self.completion_feed_sequences.get_copied(operation_id).get("value")
+                        > self.completion_runtime_injected_cursor
+                    && self.completion_feed_sequences.get_copied(operation_id).get("value")
+                        > self.completion_agent_applied_cursor)
+            }
+            update {}
+            to Idle
+            emit OperationStarterOutstandingClassified {
+                operation_id: operation_id,
+                outstanding: true
+            }
+        }
+
+        transition ClassifyOperationStarterOutstandingSettled {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyOperationStarterOutstanding { operation_id }
+            guard "no_starter_fact_or_end_taken" {
+                !self.op_starter_jobs.contains_key(operation_id)
+                || !(self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Provisioning)
+                    || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Running)
+                    || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retiring)
+                    || ((self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                                == Some(OperationTerminalOutcomeKind::Completed)
+                            || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                                == Some(OperationTerminalOutcomeKind::Failed)
+                            || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                                == Some(OperationTerminalOutcomeKind::Cancelled))
+                        && self.completion_feed_sequences.contains_key(operation_id)
+                        && self.completion_feed_sequences.get_copied(operation_id).get("value")
+                            > self.completion_runtime_injected_cursor
+                        && self.completion_feed_sequences.get_copied(operation_id).get("value")
+                            > self.completion_agent_applied_cursor))
+            }
+            update {}
+            to Idle
+            emit OperationStarterOutstandingClassified {
+                operation_id: operation_id,
+                outstanding: false
+            }
+        }
+
+        // Whether an end is still untold: a completion whose kind wakes
+        // stands on the feed above the agent's applied cursor. The operations
+        // registry's instance answers, and the unregister of the session
+        // takes the answer for the snapshot's durability verdict
+        // (`ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd`). Two arms, so
+        // the answer is which arm is enabled.
+        transition ClassifyCompletionNoticeOwedOwed {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyCompletionNoticeOwed
+            guard "an_end_is_untold" {
+                self.completion_notice_owed_through > self.completion_agent_applied_cursor
+            }
+            update {}
+            to Idle
+            emit CompletionNoticeOwedClassified { owed: true }
+        }
+
+        transition ClassifyCompletionNoticeOwedTold {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyCompletionNoticeOwed
+            guard "every_end_is_told" {
+                !(self.completion_notice_owed_through > self.completion_agent_applied_cursor)
+            }
+            update {}
+            to Idle
+            emit CompletionNoticeOwedClassified { owed: false }
+        }
+
+        // The starter fact is declared only for a registered background tool
+        // operation that has not ended, and names a job.
+        transition DeclareOperationStarterJob {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input DeclareOperationStarterJob { operation_id, job_id, work }
+            guard "background_tool_operation" {
+                self.op_kinds.get_copied(operation_id) == Some(OperationKind::BackgroundToolOp)
+            }
+            guard "operation_not_ended" {
+                self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Provisioning)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Running)
+            }
+            guard "job_named" { job_id != "" }
+            // An id that already has a completion-feed entry (one recovered
+            // for an earlier operation of the same id) takes no fact: that
+            // entry's outcome is not this operation's end.
+            guard "no_feed_entry_yet" {
+                !self.completion_feed_sequences.contains_key(operation_id)
+            }
+            update {
+                self.op_starter_jobs.insert(operation_id, job_id);
+                self.op_starter_work.insert(operation_id, work);
+            }
+            to Idle
+        }
+
+        // The turn an ended starter job is owed may be asked as a resume of
+        // the starting run's retained work only while this registration holds
+        // the fact with retained work, the stored end is one the job's own
+        // attempt observed, and no turn of the agent has taken that end yet
+        // (its feed sequence is past the agent-applied cursor). A record read
+        // back after a restart, a withdrawn fact, an unbound starter and an
+        // end the agent already saw answer no: the delivery owner then
+        // refuses the committed row for good. Two arms, so the answer is
+        // which arm is enabled.
+        transition ClassifyOperationStarterResumeAdmissible {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyOperationStarterResume { operation_id }
+            guard "holds_starter_fact" { self.op_starter_jobs.contains_key(operation_id) }
+            guard "work_retained" {
+                self.op_starter_work.get_copied(operation_id) == Some(StarterWorkKind::Retained)
+            }
+            guard "end_its_attempt_observed_and_not_taken" {
+                (self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Completed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Failed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Cancelled))
+                && self.completion_feed_sequences.contains_key(operation_id)
+                && self.completion_feed_sequences.get_copied(operation_id).get("value")
+                    > self.completion_agent_applied_cursor
+            }
+            update {}
+            to Idle
+            emit OperationStarterResumeClassified {
+                operation_id: operation_id,
+                admissible: true
+            }
+        }
+
+        transition ClassifyOperationStarterResumeRefused {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyOperationStarterResume { operation_id }
+            // The negation of the admissible arm's three guards, written as
+            // the plain disjunction of their single negations: the
+            // same-trigger exclusivity contract refutes the pair case by
+            // case and has no rule for a negated conjunction.
+            guard "no_retained_starter_or_end_taken" {
+                !self.op_starter_jobs.contains_key(operation_id)
+                || self.op_starter_work.get_copied(operation_id) != Some(StarterWorkKind::Retained)
+                || !(self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Completed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Failed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Cancelled))
+                || !self.completion_feed_sequences.contains_key(operation_id)
+                || !(self.completion_feed_sequences.get_copied(operation_id).get("value")
+                    > self.completion_agent_applied_cursor)
+            }
+            update {}
+            to Idle
+            emit OperationStarterResumeClassified {
+                operation_id: operation_id,
+                admissible: false
+            }
+        }
+
+        // Which end keeps the starter fact. Only an end the job's own
+        // attempt observed does: a completed or failed end is the fenced
+        // attempt's settlement whether the attempt or a recovery pass applies
+        // it; a cancellation only when the attempt applies it. A lost
+        // worker, a job that needs attention, an end applied by a cancel
+        // entry and a process the start call could not start are ends nobody
+        // watched happen (or that the start call itself reports): the fact is
+        // withdrawn. Withdrawal removes the fact only while the operation has
+        // not ended: once an end is stored the fact is what the classifier
+        // answers from, so a late settlement cannot change the answer for
+        // that end. The three arms answer every input.
+        transition SettleOperationStarterJobKeeps {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input SettleOperationStarterJob { operation_id, end_kind, applied_by }
+            guard "end_its_attempt_observed" {
+                ((end_kind == StarterJobEndKind::Completed || end_kind == StarterJobEndKind::Failed)
+                    && (applied_by == StarterJobEndApplier::LiveAttempt
+                        || applied_by == StarterJobEndApplier::RecoveryPass))
+                || (end_kind == StarterJobEndKind::Cancelled
+                    && applied_by == StarterJobEndApplier::LiveAttempt)
+            }
+            update {}
+            to Idle
+        }
+
+        transition SettleOperationStarterJobWithdraws {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input SettleOperationStarterJob { operation_id, end_kind, applied_by }
+            guard "end_not_its_attempts" {
+                !(((end_kind == StarterJobEndKind::Completed || end_kind == StarterJobEndKind::Failed)
+                        && (applied_by == StarterJobEndApplier::LiveAttempt
+                            || applied_by == StarterJobEndApplier::RecoveryPass))
+                    || (end_kind == StarterJobEndKind::Cancelled
+                        && applied_by == StarterJobEndApplier::LiveAttempt))
+            }
+            guard "operation_not_ended" {
+                self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Provisioning)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Running)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retiring)
+            }
+            update {
+                // A refused delivery's mark does not outlive this operation's
+                // starter fact.
+                self.op_starter_delivery_refused.remove(operation_id);
+                self.op_starter_jobs.remove(operation_id);
+                self.op_starter_work.remove(operation_id);
+            }
+            to Idle
+        }
+
+        transition SettleOperationStarterJobAfterEnd {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input SettleOperationStarterJob { operation_id, end_kind, applied_by }
+            guard "end_not_its_attempts" {
+                !(((end_kind == StarterJobEndKind::Completed || end_kind == StarterJobEndKind::Failed)
+                        && (applied_by == StarterJobEndApplier::LiveAttempt
+                            || applied_by == StarterJobEndApplier::RecoveryPass))
+                    || (end_kind == StarterJobEndKind::Cancelled
+                        && applied_by == StarterJobEndApplier::LiveAttempt))
+            }
+            guard "operation_ended_or_not_held" {
+                !(self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Provisioning)
+                    || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Running)
+                    || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retiring))
+            }
+            update {}
+            to Idle
+        }
+
+        // The driver hands every admitted input's kind and origin here, as it
+        // read them from the input, and the machine decides: a prompt, peer
+        // message or request, external event or flow step whose origin is not
+        // the system lets the chain of job-end turns start again at zero. A
+        // system-origin input (another mechanism of the runtime's own, such
+        // as a detached job's durable completion prompt) and every other
+        // kind keep the chain, so two system mechanisms cannot keep each
+        // other going. Both arms require that the id holds an admitted plan:
+        // the driver applies the input right after the admission that wrote
+        // the plan, and an id that was never admitted is refused. The two
+        // arms answer every admitted input.
+        transition ResetStarterContinuationChain {
+            per_phase [Idle, Attached, Running]
+            on input ResetStarterContinuationChain { input_id, input_kind, input_origin }
+            guard "input_admitted" { self.admission_authorized_plans.contains_key(input_id) }
+            guard "content_kind" {
+                input_kind == AdmissionInputKind::Prompt
+                || input_kind == AdmissionInputKind::PeerMessage
+                || input_kind == AdmissionInputKind::PeerRequest
+                || input_kind == AdmissionInputKind::ExternalEvent
+                || input_kind == AdmissionInputKind::FlowStep
+            }
+            guard "not_the_systems_own" { input_origin != AdmissionInputOriginKind::System }
+            guard "no_reservation_open" { self.starter_turn_reservation_open == false }
+            update {
+                self.starter_continuation_chain = 0;
+            }
+            to Idle
+        }
+
+        // The same restart while a job-end turn's reservation is open: the
+        // open reservation keeps its place across the restart, so the chain
+        // restarts at one. The turn that reservation stands for, if its wake
+        // commits, is a job-end turn after this reset, and a settle that did
+        // not commit takes back that place and no other. So at every state
+        // the chain is the job-end turns since the last restart plus the
+        // open place.
+        transition ResetStarterContinuationChainHoldingReservation {
+            per_phase [Idle, Attached, Running]
+            on input ResetStarterContinuationChain { input_id, input_kind, input_origin }
+            guard "input_admitted" { self.admission_authorized_plans.contains_key(input_id) }
+            guard "content_kind" {
+                input_kind == AdmissionInputKind::Prompt
+                || input_kind == AdmissionInputKind::PeerMessage
+                || input_kind == AdmissionInputKind::PeerRequest
+                || input_kind == AdmissionInputKind::ExternalEvent
+                || input_kind == AdmissionInputKind::FlowStep
+            }
+            guard "not_the_systems_own" { input_origin != AdmissionInputOriginKind::System }
+            guard "one_reservation_open" { self.starter_turn_reservation_open == true }
+            update {
+                self.starter_continuation_chain = 1;
+            }
+            to Idle
+        }
+
+        transition ResetStarterContinuationChainKept {
+            per_phase [Idle, Attached, Running]
+            on input ResetStarterContinuationChain { input_id, input_kind, input_origin }
+            guard "input_admitted" { self.admission_authorized_plans.contains_key(input_id) }
+            guard "other_kind_or_the_systems_own" {
+                input_origin == AdmissionInputOriginKind::System
+                || !(input_kind == AdmissionInputKind::Prompt
+                    || input_kind == AdmissionInputKind::PeerMessage
+                    || input_kind == AdmissionInputKind::PeerRequest
+                    || input_kind == AdmissionInputKind::ExternalEvent
+                    || input_kind == AdmissionInputKind::FlowStep)
+            }
+            update {}
+            to Idle
+        }
+
+        // A job-end turn delivered by the retained-work carrier is not
+        // admitted as the job-end continuation, so its arm cannot count it.
+        // The runtime reserves the turn here first, under that arm's own
+        // rules: below the bound and with no turn active the chain grows by
+        // one and the end is handed over; at the bound nothing is handed over
+        // (the end stays a notice); below the bound with a turn active no arm
+        // answers, the runtime keeps the completion and asks again. One
+        // reservation is asked per wake, and a wake hands over one retained
+        // end. The two arms agree with the continuation's on the bound
+        // and on `runtime_running`, the same raw fact its resolution is
+        // given. They do not read whether an active turn boundary is
+        // available, which the continuation arm also requires: the only
+        // caller is the feed wake, which found the driver quiescent (no
+        // active turn boundary) in an earlier hold of the driver's lock and
+        // reserves in a later one, both under the wake's authority guard.
+        // The reserved place stays OPEN until the wake settles it, so the
+        // chain never gives back the place of a turn that ran: a settle
+        // takes back only the open place, and with nothing open no arm
+        // answers it. Every reserve takes the next serial and answers it; a
+        // settle names its serial and is taken only for the current one, so
+        // a repeated settle and a late settle of an earlier reservation find
+        // no arm. A reserve while a reservation is still open (its wake
+        // ended before it settled) counts a NEW place: the machine cannot
+        // know whether that wake committed, so the earlier place stays
+        // counted and the earlier reservation can no longer be settled. The
+        // count can run high by such a wake and never low. An open
+        // reservation therefore always holds a counted place.
+        transition ReserveStarterJobEndedTurnReserved {
+            per_phase [Idle, Attached]
+            on input ReserveStarterJobEndedTurn { runtime_running }
+            guard "chain_below_bound" { self.starter_continuation_chain < 8 }
+            guard "no_active_turn" { runtime_running == false }
+            update {
+                self.starter_continuation_chain = self.starter_continuation_chain + 1;
+                self.starter_turn_reservation_open = true;
+                self.starter_turn_reservation_serial = self.starter_turn_reservation_serial + 1;
+            }
+            to Idle
+            emit StarterJobEndedTurnReservation {
+                reserved: true,
+                reservation: self.starter_turn_reservation_serial
+            }
+        }
+
+        transition ReserveStarterJobEndedTurnWithheld {
+            per_phase [Idle, Attached, Running]
+            on input ReserveStarterJobEndedTurn { runtime_running }
+            guard "chain_at_bound" { self.starter_continuation_chain >= 8 }
+            update {}
+            to Idle
+            emit StarterJobEndedTurnReservation {
+                reserved: false,
+                reservation: self.starter_turn_reservation_serial
+            }
+        }
+
+        // The settle of the open reservation, by the serial its reserve
+        // answered. Committed: one governed turn comes of the wake, and the
+        // place stays counted. Not committed: no turn comes of it, and the
+        // place is given back, so the attempt after a failed hand-over takes
+        // the same place and not a second one. Two arms, so the answer is
+        // which arm is enabled; with nothing open, or for another serial,
+        // none is. Neither arm answers a retired or stopped runtime: one
+        // that retires or stops between a wake's reserve and its settle
+        // refuses the settle, so the place stays counted and the
+        // reservation open, as for a wake that was cut off.
+        transition SettleStarterJobEndedTurnReservationKept {
+            per_phase [Idle, Attached, Running]
+            on input SettleStarterJobEndedTurnReservation { reservation, committed }
+            guard "one_open" { self.starter_turn_reservation_open == true }
+            guard "its_own" { reservation == self.starter_turn_reservation_serial }
+            guard "committed" { committed == true }
+            update {
+                self.starter_turn_reservation_open = false;
+            }
+            to Idle
+        }
+
+        transition SettleStarterJobEndedTurnReservationReleased {
+            per_phase [Idle, Attached, Running]
+            on input SettleStarterJobEndedTurnReservation { reservation, committed }
+            guard "one_open" { self.starter_turn_reservation_open == true }
+            guard "its_own" { reservation == self.starter_turn_reservation_serial }
+            guard "not_committed" { committed == false }
+            guard "holds_a_place" { self.starter_continuation_chain > 0 }
+            update {
+                self.starter_continuation_chain = self.starter_continuation_chain - 1;
+                self.starter_turn_reservation_open = false;
+            }
+            to Idle
+        }
+
+        // The delivery owner refused the committed delivery of an ended
+        // starter job's end for good: no turn comes of it and no resume is
+        // owed for it any more. The mark is taken only for an operation that
+        // holds a starter fact and has ended with a completion-feed entry (a
+        // delivery exists only for an end), and it goes with that fact. It
+        // changes nothing but the eviction below: the resume classifier's
+        // own answer is not touched, and nothing can hold a refused end
+        // again. The arm answers every input.
+        transition ReleaseOperationStarterDelivery {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ReleaseOperationStarterDelivery { operation_id }
+            update {
+                if self.op_starter_jobs.contains_key(operation_id)
+                    && self.completion_feed_sequences.contains_key(operation_id)
+                {
+                    self.op_starter_delivery_refused.insert(operation_id);
+                }
+            }
+            to Idle
+        }
+
         transition ClassifyOperationDurabilityDiscard {
             per_phase [Idle]
             on input ClassifyOperationDurability { operation_id, kind }
@@ -29108,7 +33080,8 @@ macro_rules! meerkat_catalog_machine_dsl {
                 kind,
                 terminal_outcome_present,
                 terminal_payload_present,
-                completion_sequence_present
+                completion_sequence_present,
+                source
             }
             guard "capacity_slot" {
                 kind == OperationKind::BackgroundToolCapacitySlot
@@ -29126,7 +33099,8 @@ macro_rules! meerkat_catalog_machine_dsl {
                 kind,
                 terminal_outcome_present,
                 terminal_payload_present,
-                completion_sequence_present
+                completion_sequence_present,
+                source
             }
             guard "recoverable_record" {
                 ((kind == OperationKind::BackgroundToolOp
@@ -29147,6 +33121,14 @@ macro_rules! meerkat_catalog_machine_dsl {
                     && terminal_payload_present == false
                     && completion_sequence_present == false)
             }
+            // A background tool operation whose source is a detached job is
+            // told from that job's record: its stored record is discarded
+            // (`ClassifyRecoveredOperationRecordToldFromRecordDiscard`).
+            guard "end_not_told_from_a_job_record" {
+                kind != OperationKind::BackgroundToolOp
+                || source == None
+                || source.get("value").kind != OperationSourceKind::DetachedJob
+            }
             update {}
             to Idle
             emit RetainTerminalRecord { operation_id: operation_id }
@@ -29160,7 +33142,12 @@ macro_rules! meerkat_catalog_machine_dsl {
                 kind,
                 terminal_outcome_present,
                 terminal_payload_present,
-                completion_sequence_present
+                completion_sequence_present,
+                source
+            }
+            // Capacity slots already receive this discard from the first arm.
+            guard "not_capacity_slot" {
+                kind != OperationKind::BackgroundToolCapacitySlot
             }
             guard "status_non_terminal" {
                 status == OperationStatus::Absent
@@ -29176,6 +33163,46 @@ macro_rules! meerkat_catalog_machine_dsl {
                 terminal_outcome_present == false
                 && terminal_payload_present == false
                 && completion_sequence_present == false
+            }
+            update {}
+            to Idle
+            emit DiscardRecoveredOperationRecord { operation_id: operation_id }
+        }
+
+        // An ended record whose end a durable job record tells is not
+        // restored, whatever verdict kept the snapshot that holds it. A
+        // shell job's operation states the job as its typed source; the
+        // job's own record tells its end to a session built again, and the
+        // stored record may hold the end the teardown gave the operation
+        // while the job ran on. So nothing of it comes back: the registry
+        // drops the record and its feed row, and the job manager registers
+        // the operation anew when the job's record holds an end.
+        transition ClassifyRecoveredOperationRecordToldFromRecordDiscard {
+            per_phase [Idle]
+            on input ClassifyRecoveredOperationRecord {
+                operation_id,
+                status,
+                kind,
+                terminal_outcome_present,
+                terminal_payload_present,
+                completion_sequence_present,
+                source
+            }
+            guard "ended_record_with_its_witnesses" {
+                (status == OperationStatus::Completed
+                    || status == OperationStatus::Failed
+                    || status == OperationStatus::Aborted
+                    || status == OperationStatus::Cancelled
+                    || status == OperationStatus::Retired
+                    || status == OperationStatus::Terminated)
+                && terminal_outcome_present == true
+                && terminal_payload_present == true
+                && completion_sequence_present == true
+            }
+            guard "end_told_from_a_job_record" {
+                kind == OperationKind::BackgroundToolOp
+                && source != None
+                && source.get("value").kind == OperationSourceKind::DetachedJob
             }
             update {}
             to Idle
@@ -29227,11 +33254,28 @@ macro_rules! meerkat_catalog_machine_dsl {
                     && terminal_payload.is_data_variant(OpTerminalPayload::Terminated))
             }
             update {
+                // A refused delivery's mark does not outlive this operation's
+                // starter fact.
+                self.op_starter_delivery_refused.remove(operation_id);
+                // A recovered entry is not an end this registration's own
+                // attempt observed: an operation of the same id that holds a
+                // starter fact loses it, so the entry's outcome continues
+                // nothing. The registry recovers entries only into a new
+                // instance, which holds no fact; the remove makes that true
+                // of the machine by itself.
+                self.op_starter_jobs.remove(operation_id);
+                self.op_starter_work.remove(operation_id);
                 self.completion_sequence_claims.insert(completion_sequence);
                 self.completion_feed_sequences.insert(operation_id, completion_sequence);
                 self.completion_feed_kinds.insert(operation_id, kind);
                 self.completion_feed_terminal_outcomes.insert(operation_id, terminal_outcome);
                 self.completion_feed_terminal_payload.insert(operation_id, terminal_payload);
+                if (kind == OperationKind::BackgroundToolOp
+                        || kind == OperationKind::DetachedJobWait)
+                    && !(terminal_outcome == OperationTerminalOutcomeKind::Terminated)
+                    && self.completion_notice_owed_through < completion_sequence {
+                    self.completion_notice_owed_through = completion_sequence;
+                }
             }
             to Idle
             emit CompletionFeedEntryRecovered {
@@ -29306,6 +33350,165 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
         }
 
+        // A job end is carried by a run when a model boundary of that run
+        // places it in a request, and taken only when that run commits as
+        // completed. The applied cursor is what completed runs have taken;
+        // the carried cursor is how far any request was told; the carried
+        // run is whose requests hold the ends between the two.
+        //
+        // Where a boundary of `run_id` lists from. The run that carries has
+        // been told through the carry, so it lists each end once. Every
+        // other run lists from the applied cursor: it is told each end no
+        // completed run has taken, whichever run was told it before. Two
+        // arms, so the answer is which arm is enabled. `first_told_after` is
+        // the same in both: an end above it has been placed in no request.
+        //
+        // The order the answer rests on. A model boundary asks this, lists
+        // the feed from `cursor`, and carries what it listed, as three steps
+        // of one boundary of one run, with no other boundary of the session
+        // between them: so `first_told_after`, answered before that
+        // boundary's own carry raises the carried cursor, still names what
+        // earlier requests held when the boundary chooses which ends are
+        // told for the first time. And the commit of the run before
+        // (`CommitAgentCarriedCompletions`) is applied before the next run's
+        // first boundary asks: an end that run took is at or below `cursor`
+        // for every later run.
+        transition ClassifyAgentCompletionToldThroughCarriedByThisRun {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyAgentCompletionToldThrough { run_id }
+            guard "carried_by_this_run" { self.completion_agent_carried_run == Some(run_id) }
+            update {}
+            to Idle
+            emit AgentCompletionToldThrough {
+                cursor: agent_completion_told_reach(
+                    self.completion_agent_applied_cursor,
+                    self.completion_agent_carried_cursor
+                ),
+                first_told_after: agent_completion_told_reach(
+                    self.completion_agent_applied_cursor,
+                    self.completion_agent_carried_cursor
+                )
+            }
+        }
+
+        transition ClassifyAgentCompletionToldThroughNotCarriedByThisRun {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyAgentCompletionToldThrough { run_id }
+            guard "not_carried_by_this_run" { self.completion_agent_carried_run != Some(run_id) }
+            update {}
+            to Idle
+            emit AgentCompletionToldThrough {
+                cursor: self.completion_agent_applied_cursor,
+                first_told_after: agent_completion_told_reach(
+                    self.completion_agent_applied_cursor,
+                    self.completion_agent_carried_cursor
+                )
+            }
+        }
+
+        // The carry. Both arms raise the carried cursor to at least `cursor`
+        // and never lower it, and both leave the applied cursor alone: a
+        // carry takes nothing. The arms differ only in whose carry it was
+        // before, kept apart so that the take-over of a carry no run
+        // committed has a name of its own. The completion feed's watermark
+        // never falls, so a later run's carry reaches at least the earlier
+        // one's.
+        transition CarryAgentCompletionCursorSameRun {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input CarryAgentCompletionCursor { run_id, cursor }
+            guard "carried_by_this_run" { self.completion_agent_carried_run == Some(run_id) }
+            update {
+                if self.completion_agent_carried_cursor < cursor {
+                    self.completion_agent_carried_cursor = cursor;
+                }
+            }
+            to Idle
+            emit AgentCompletionCursorCarried {
+                cursor: self.completion_agent_carried_cursor
+            }
+        }
+
+        transition CarryAgentCompletionCursorNewRun {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input CarryAgentCompletionCursor { run_id, cursor }
+            guard "not_carried_by_this_run" { self.completion_agent_carried_run != Some(run_id) }
+            update {
+                if self.completion_agent_carried_cursor < cursor {
+                    self.completion_agent_carried_cursor = cursor;
+                }
+                self.completion_agent_carried_run = Some(run_id);
+            }
+            to Idle
+            emit AgentCompletionCursorCarried {
+                cursor: self.completion_agent_carried_cursor
+            }
+        }
+
+        // The take. Only the run that carries takes: the applied cursor
+        // rises to the carried cursor and the carry is closed. A commit of
+        // any other run, and a commit with nothing carried, moves no cursor.
+        // There is no input for a run that failed, was cancelled or was
+        // rolled back: such a run never raises the applied cursor, so its
+        // ends stay above it for the next run.
+        transition CommitAgentCarriedCompletionsCarried {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input CommitAgentCarriedCompletions { run_id }
+            guard "carried_by_this_run" { self.completion_agent_carried_run == Some(run_id) }
+            update {
+                if self.completion_agent_applied_cursor < self.completion_agent_carried_cursor {
+                    self.completion_agent_applied_cursor = self.completion_agent_carried_cursor;
+                }
+                self.completion_agent_carried_run = None;
+            }
+            to Idle
+            emit AgentCompletionCursorAdvanced {
+                cursor: self.completion_agent_applied_cursor
+            }
+        }
+
+        transition CommitAgentCarriedCompletionsNothingCarried {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input CommitAgentCarriedCompletions { run_id }
+            guard "not_carried_by_this_run" { self.completion_agent_carried_run != Some(run_id) }
+            update {}
+            to Idle
+        }
+
+        // Whether an end is carried and not taken. The carried cursor is
+        // above the applied cursor exactly while a boundary has placed an
+        // end in a request and no completed run has taken it: the take
+        // raises the applied cursor to the carried one, and recovery and the
+        // direct advance raise the applied cursor alone. Read-only. When
+        // the answer is that an end is outstanding, the session's empty
+        // resume applies `KeepEmptyResumeForCarriedJobEnd` in place of
+        // `ResolveEmptyResumeRetirement`, so a notice-only wake does not
+        // retire a registration whose next run is owed the end: an
+        // unregister deletes this state, and with it the only record that
+        // the end was told and not taken. Two arms, so the answer is which
+        // arm is enabled; the second guard is the single negation of the
+        // first.
+        transition ClassifyAgentCompletionCarryOutstandingOwed {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyAgentCompletionCarryOutstanding
+            guard "carried_above_applied" {
+                self.completion_agent_carried_cursor > self.completion_agent_applied_cursor
+            }
+            update {}
+            to Idle
+            emit AgentCompletionCarryOutstandingClassified { outstanding: true }
+        }
+
+        transition ClassifyAgentCompletionCarryOutstandingSettled {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyAgentCompletionCarryOutstanding
+            guard "carried_not_above_applied" {
+                !(self.completion_agent_carried_cursor > self.completion_agent_applied_cursor)
+            }
+            update {}
+            to Idle
+            emit AgentCompletionCarryOutstandingClassified { outstanding: false }
+        }
+
         transition AdvanceRuntimeObservedCompletionCursor {
             per_phase [Idle, Attached, Running, Retired, Stopped]
             on input AdvanceRuntimeObservedCompletionCursor { cursor }
@@ -29334,6 +33537,22 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
         }
 
+        // The bounded retention of ended operations asks for the oldest one.
+        // Two arms, so the answer is which arm is enabled: the operation is
+        // evicted, or it is held. It is held from the moment the resume of
+        // its starting run's retained work becomes owed for its end, and for
+        // exactly as long: while the resume classifier would answer yes (the
+        // same three guards: the starter fact, retained work, an end its
+        // attempt observed that no turn of the agent has taken) and the
+        // delivery owner has not refused its delivery. So the hold does not
+        // wait for a wake to hand the end over, and nothing is named that an
+        // arm could overwrite. The held operations are this registration's
+        // retained starter jobs whose end no turn has taken and whose
+        // delivery was not refused, and nothing else; one turn boundary takes
+        // every such end at once. The held arm's guards are negated in the
+        // evicting arm as the plain disjunction of their single negations
+        // (the same-trigger exclusivity contract refutes the pair case by
+        // case).
         transition EvictCompletedOp {
             per_phase [Idle, Attached, Running, Retired, Stopped]
             on input EvictCompletedOp { operation_id }
@@ -29345,6 +33564,20 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Cancelled)
                 || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retired)
                 || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Terminated)
+            }
+            guard "delivery_refused_or_no_resume_owed" {
+                self.op_starter_delivery_refused.contains(operation_id)
+                || !self.op_starter_jobs.contains_key(operation_id)
+                || self.op_starter_work.get_copied(operation_id) != Some(StarterWorkKind::Retained)
+                || !(self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Completed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Failed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Cancelled))
+                || !self.completion_feed_sequences.contains_key(operation_id)
+                || !(self.completion_feed_sequences.get_copied(operation_id).get("value")
+                    > self.completion_agent_applied_cursor)
             }
             update {
                 if self.completion_feed_sequences.contains_key(operation_id) {
@@ -29358,8 +33591,16 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.completion_feed_kinds.remove(operation_id);
                 self.completion_feed_terminal_outcomes.remove(operation_id);
                 self.completion_feed_terminal_payload.remove(operation_id);
+                self.op_starter_jobs.remove(operation_id);
+                self.op_starter_work.remove(operation_id);
+                self.op_starter_delivery_refused.remove(operation_id);
                 self.op_statuses.remove(operation_id);
                 self.op_kinds.remove(operation_id);
+                // The typed source goes with the record. Every fact of an
+                // evicted operation leaves here: one that stayed would be
+                // read as an operation the registry still holds.
+                self.op_sources.remove(operation_id);
+                self.op_end_told_from_record.remove(operation_id);
                 self.op_peer_ready.remove(operation_id);
                 self.op_progress_counts.remove(operation_id);
                 self.op_terminal_outcomes.remove(operation_id);
@@ -29370,6 +33611,52 @@ macro_rules! meerkat_catalog_machine_dsl {
             emit EvictCompletedRecord { operation_id: operation_id }
         }
 
+        transition EvictCompletedOpHeld {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input EvictCompletedOp { operation_id }
+            guard "op_registered" { self.op_statuses.contains_key(operation_id) }
+            guard "op_terminal" {
+                self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Completed)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Failed)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Aborted)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Cancelled)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retired)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Terminated)
+            }
+            guard "delivery_not_refused" {
+                !self.op_starter_delivery_refused.contains(operation_id)
+            }
+            guard "holds_starter_fact" { self.op_starter_jobs.contains_key(operation_id) }
+            guard "work_retained" {
+                self.op_starter_work.get_copied(operation_id) == Some(StarterWorkKind::Retained)
+            }
+            guard "end_its_attempt_observed_and_not_taken" {
+                (self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Completed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Failed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Cancelled))
+                && self.completion_feed_sequences.contains_key(operation_id)
+                && self.completion_feed_sequences.get_copied(operation_id).get("value")
+                    > self.completion_agent_applied_cursor
+            }
+            update {}
+            to Idle
+            emit CompletedOpEvictionHeld { operation_id: operation_id }
+        }
+
+        // A host's drain of the ended operations asks for each of them. It
+        // answers as the bounded retention does, by the same two sets of
+        // guards: an operation whose end still owes the resume of its
+        // starting run's retained work, and whose delivery was not refused,
+        // is held and nothing changes; any other ended operation is
+        // collected. So a drain never removes the record an owed end is
+        // answered from. A collected operation's starter entries (its fact,
+        // its work kind and its refused mark) go with its record, as they
+        // go with an eviction. Its completion-feed entry stays, as a drain
+        // leaves it for every kind of operation: the public feed may still
+        // list the row.
         transition CollectCompletedOp {
             per_phase [Idle, Attached, Running, Retired, Stopped]
             on input CollectCompletedOp { operation_id }
@@ -29382,17 +33669,72 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retired)
                 || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Terminated)
             }
+            guard "delivery_refused_or_no_resume_owed" {
+                self.op_starter_delivery_refused.contains(operation_id)
+                || !self.op_starter_jobs.contains_key(operation_id)
+                || self.op_starter_work.get_copied(operation_id) != Some(StarterWorkKind::Retained)
+                || !(self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Completed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Failed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Cancelled))
+                || !self.completion_feed_sequences.contains_key(operation_id)
+                || !(self.completion_feed_sequences.get_copied(operation_id).get("value")
+                    > self.completion_agent_applied_cursor)
+            }
             update {
                 self.op_statuses.remove(operation_id);
                 self.op_kinds.remove(operation_id);
+                // The typed source goes with the record, as at an eviction.
+                self.op_sources.remove(operation_id);
+                self.op_end_told_from_record.remove(operation_id);
                 self.op_peer_ready.remove(operation_id);
                 self.op_progress_counts.remove(operation_id);
                 self.op_terminal_outcomes.remove(operation_id);
                 self.op_terminal_payload.remove(operation_id);
                 self.op_completion_seq.remove(operation_id);
+                self.op_starter_jobs.remove(operation_id);
+                self.op_starter_work.remove(operation_id);
+                self.op_starter_delivery_refused.remove(operation_id);
             }
             to Idle
             emit CollectCompletedResult
+        }
+
+        transition CollectCompletedOpHeld {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input CollectCompletedOp { operation_id }
+            guard "op_registered" { self.op_statuses.contains_key(operation_id) }
+            guard "op_terminal" {
+                self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Completed)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Failed)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Aborted)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Cancelled)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retired)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Terminated)
+            }
+            guard "delivery_not_refused" {
+                !self.op_starter_delivery_refused.contains(operation_id)
+            }
+            guard "holds_starter_fact" { self.op_starter_jobs.contains_key(operation_id) }
+            guard "work_retained" {
+                self.op_starter_work.get_copied(operation_id) == Some(StarterWorkKind::Retained)
+            }
+            guard "end_its_attempt_observed_and_not_taken" {
+                (self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Completed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Failed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Cancelled))
+                && self.completion_feed_sequences.contains_key(operation_id)
+                && self.completion_feed_sequences.get_copied(operation_id).get("value")
+                    > self.completion_agent_applied_cursor
+            }
+            update {}
+            to Idle
+            emit CompletedOpEvictionHeld { operation_id: operation_id }
         }
 
         // Surface request lifecycle authority. The surface executor owns
@@ -29717,6 +34059,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.live_active_channel_by_session.insert(session_id, channel_id);
                 self.live_channel_session_by_channel.insert(channel_id, session_id);
                 self.live_channel_identity_by_channel.insert(channel_id, llm_identity);
+                // A new channel: from here on the replay outcome that is
+                // read is this channel's. An earlier channel's outcome stays
+                // with it, and its replay, if still running, stays in the
+                // running set and reports its own end.
+                self.live_close_replay_subject_channel = Some(channel_id);
                 if member_turn_reasoning != None {
                     self.live_member_turn_reasoning_by_channel.insert(
                         channel_id,
@@ -32901,11 +37248,14 @@ macro_rules! meerkat_catalog_machine_dsl {
                 disposition
             }
             guard "result_digest_present" { result_digest != "" }
-            // Results follow the bootstrap summary only; queued context rows
-            // do not hold them (the ObserveLiveContextDeliveryReadiness rule).
-            guard "bootstrap_summary_is_acknowledged" {
+            // Results follow the bootstrap summary's settlement only (its
+            // acknowledgement, or a failure after which none will come);
+            // queued context rows do not hold them (the
+            // ObserveLiveContextDeliveryReadiness rule).
+            guard "bootstrap_summary_is_settled" {
                 !self.live_context_preparation_phase_by_channel.contains_key(channel_id)
                 || self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::ProviderAcknowledged)
+                || self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::Failed)
             }
             guard "runtime_binding_matches" {
                 self.live_execution_runtime_id_by_channel.get_cloned(channel_id) == Some(runtime_id)
@@ -34170,11 +38520,14 @@ macro_rules! meerkat_catalog_machine_dsl {
                 operation_id, provider_call_ref, output_kind, output_digest
             }
             guard "output_digest_present" { output_digest != "" }
-            // Results follow the bootstrap summary only; queued context rows
-            // do not hold them (the ObserveLiveContextDeliveryReadiness rule).
-            guard "bootstrap_summary_is_acknowledged" {
+            // Results follow the bootstrap summary's settlement only (its
+            // acknowledgement, or a failure after which none will come);
+            // queued context rows do not hold them (the
+            // ObserveLiveContextDeliveryReadiness rule).
+            guard "bootstrap_summary_is_settled" {
                 !self.live_context_preparation_phase_by_channel.contains_key(channel_id)
                 || self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::ProviderAcknowledged)
+                || self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::Failed)
             }
             guard "active_binding_matches" {
                 self.live_execution_phase_by_channel.get_copied(channel_id)
@@ -34449,9 +38802,14 @@ macro_rules! meerkat_catalog_machine_dsl {
         // provider-side send is attempted. The sealed runtime bridge accepts
         // only SessionDocument/store commit authority, so surfaces cannot
         // manufacture an append obligation or infer provenance from content.
-        // Delegation results wait only for the bootstrap summary's provider
-        // acknowledgement: the summary is the history a newer result must
-        // follow. Queued context rows do not hold results. They are the
+        // Delegation results wait only for the bootstrap summary to settle:
+        // its provider acknowledgement (the summary is the history a newer
+        // result must follow), or a failed preparation. A failure is
+        // terminal for the channel's one lease, so no summary will arrive
+        // for a result to follow, and a result held for it was held for the
+        // rest of the call: the work ran, its answer reached the text
+        // conversation, and the voice kept saying it would report back.
+        // Queued context rows do not hold results. They are the
         // user's own speech the provider already heard, replayed quietly
         // after the summary with explicit earlier-speech framing, plus typed
         // and runtime-work rows that ride their own generated edges. Those
@@ -34459,7 +38817,7 @@ macro_rules! meerkat_catalog_machine_dsl {
         // them would block results for as long as the user keeps speaking.
         // AuthorizeLiveDelegationResultDelivery and
         // AuthorizeLiveBridgeSubmission guard on the same rule
-        // ("bootstrap_summary_is_acknowledged"); readiness and authorization
+        // ("bootstrap_summary_is_settled"); readiness and authorization
         // must never disagree.
         transition ObserveLiveContextDeliveryReadiness {
             per_phase [Idle, Attached, Running, Retired, Stopped]
@@ -34472,11 +38830,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                 session_id: session_id, channel_id: channel_id,
                 readiness:
                     if self.live_revoked_execution_channels.contains(channel_id) { LiveContextDeliveryReadiness::Revoked }
-                    else { if self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::Failed) { LiveContextDeliveryReadiness::Failed }
                     else { if !self.live_context_preparation_phase_by_channel.contains_key(channel_id)
                         || self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::ProviderAcknowledged)
+                        || self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::Failed)
                     { LiveContextDeliveryReadiness::Ready }
-                    else { LiveContextDeliveryReadiness::Pending } } }
+                    else { LiveContextDeliveryReadiness::Pending } }
             }
         }
 
@@ -34945,9 +39303,16 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "runtime_binding_matches" {
                 self.live_execution_runtime_id_by_channel.get_cloned(channel_id) == Some(runtime_id)
             }
-            guard "bootstrap_is_acknowledged" {
+            // The reserved prefix is closed: summarized, or forgone after a
+            // failed bootstrap (ForgoLiveContextBootstrap moved the cursor
+            // across it).
+            guard "bootstrap_is_settled" {
                 !self.live_context_preparation_phase_by_channel.contains_key(channel_id)
                 || self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::ProviderAcknowledged)
+                || (self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::Failed)
+                    && self.live_context_cursor_by_channel.contains_key(channel_id)
+                    && self.live_context_cursor_by_channel.get_copied(channel_id).get("value")
+                        >= self.live_context_reserved_cursor_by_channel.get_copied(channel_id).get("value"))
             }
             guard "fence_binding_matches" {
                 self.live_execution_fence_by_channel.get_copied(channel_id) == Some(fence_token)
@@ -34997,9 +39362,16 @@ macro_rules! meerkat_catalog_machine_dsl {
                 previous_cursor, next_cursor
             }
             guard "append_present" { append_id != "" }
-            guard "bootstrap_is_acknowledged" {
+            // The reserved prefix is closed: summarized, or forgone after a
+            // failed bootstrap (ForgoLiveContextBootstrap moved the cursor
+            // across it).
+            guard "bootstrap_is_settled" {
                 !self.live_context_preparation_phase_by_channel.contains_key(channel_id)
                 || self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::ProviderAcknowledged)
+                || (self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::Failed)
+                    && self.live_context_cursor_by_channel.contains_key(channel_id)
+                    && self.live_context_cursor_by_channel.get_copied(channel_id).get("value")
+                        >= self.live_context_reserved_cursor_by_channel.get_copied(channel_id).get("value"))
             }
             guard "runtime_binding_matches" {
                 self.live_execution_runtime_id_by_channel.get_cloned(channel_id) == Some(runtime_id)
@@ -35141,9 +39513,16 @@ macro_rules! meerkat_catalog_machine_dsl {
                 previous_cursor, next_cursor, tail_cursors
             }
             guard "append_present" { append_id != "" }
-            guard "bootstrap_is_acknowledged" {
+            // The reserved prefix is closed: summarized, or forgone after a
+            // failed bootstrap (ForgoLiveContextBootstrap moved the cursor
+            // across it).
+            guard "bootstrap_is_settled" {
                 !self.live_context_preparation_phase_by_channel.contains_key(channel_id)
                 || self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::ProviderAcknowledged)
+                || (self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::Failed)
+                    && self.live_context_cursor_by_channel.contains_key(channel_id)
+                    && self.live_context_cursor_by_channel.get_copied(channel_id).get("value")
+                        >= self.live_context_reserved_cursor_by_channel.get_copied(channel_id).get("value"))
             }
             guard "runtime_binding_matches" {
                 self.live_execution_runtime_id_by_channel.get_cloned(channel_id) == Some(runtime_id)
@@ -35240,9 +39619,16 @@ macro_rules! meerkat_catalog_machine_dsl {
                 previous_cursor, next_cursor
             }
             guard "append_present" { append_id != "" }
-            guard "bootstrap_is_acknowledged" {
+            // The reserved prefix is closed: summarized, or forgone after a
+            // failed bootstrap (ForgoLiveContextBootstrap moved the cursor
+            // across it).
+            guard "bootstrap_is_settled" {
                 !self.live_context_preparation_phase_by_channel.contains_key(channel_id)
                 || self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::ProviderAcknowledged)
+                || (self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::Failed)
+                    && self.live_context_cursor_by_channel.contains_key(channel_id)
+                    && self.live_context_cursor_by_channel.get_copied(channel_id).get("value")
+                        >= self.live_context_reserved_cursor_by_channel.get_copied(channel_id).get("value"))
             }
             guard "runtime_binding_matches" {
                 self.live_execution_runtime_id_by_channel.get_cloned(channel_id) == Some(runtime_id)
@@ -35643,6 +40029,9 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
             guard "append_present" { append_id != "" }
             guard "ambiguity_observed" { observation == LiveContextAppendObservation::Ambiguous }
+            guard "channel_close_custody_is_not_revoked" {
+                !self.live_revoked_execution_channels.contains(channel_id)
+            }
             guard "replacement_channel_present" { replacement_channel_id != "" }
             guard "replacement_channel_is_fresh" {
                 !self.live_channel_session_by_channel.contains_key(replacement_channel_id)
@@ -35727,6 +40116,52 @@ macro_rules! meerkat_catalog_machine_dsl {
                 runtime_id: runtime_id,
                 fence_token: fence_token,
                 generation: generation
+            }
+        }
+
+        // The channel's close already owns its end. The provider may have
+        // consumed part of this append: spend it without advancing the cursor,
+        // retrying it, or using the proposed replacement identity and seed.
+        transition ResolveLiveContextAppendAmbiguousRevoked {
+            per_phase [Idle, Attached, Running]
+            on input ResolveLiveContextAppend {
+                channel_id, runtime_id, fence_token, generation, append_id,
+                previous_cursor, next_cursor, replacement_channel_id, canonical_seed_cursor, observation
+            }
+            guard "append_present" { append_id != "" }
+            guard "ambiguity_observed" { observation == LiveContextAppendObservation::Ambiguous }
+            guard "channel_close_custody_is_revoked" {
+                self.live_revoked_execution_channels.contains(channel_id)
+            }
+            guard "exact_binding" {
+                self.live_execution_runtime_id_by_channel.get_cloned(channel_id) == Some(runtime_id)
+                && self.live_execution_fence_by_channel.get_copied(channel_id) == Some(fence_token)
+                && self.live_execution_generation_by_channel.get_copied(channel_id) == Some(generation)
+            }
+            guard "pending_append_matches" {
+                self.live_context_pending_append_by_channel.get_cloned(channel_id) == Some(append_id)
+                && self.live_context_pending_channel_by_append.get_cloned(append_id) == Some(channel_id)
+                && self.live_context_pending_previous_cursor_by_append.get_copied(append_id) == Some(previous_cursor)
+                && self.live_context_pending_next_cursor_by_append.get_copied(append_id) == Some(next_cursor)
+            }
+            guard "cursor_matches_without_advance" {
+                self.live_context_cursor_by_channel.get_copied(channel_id) == Some(previous_cursor)
+                && next_cursor > previous_cursor
+            }
+            guard "ambiguity_not_recorded" { !self.live_context_ambiguous_no_retry.contains(append_id) }
+            guard "append_not_already_delivered" { !self.live_context_delivered_append_ids.contains(append_id) }
+            update {
+                self.live_context_ambiguous_no_retry.insert(append_id);
+                self.live_context_pending_append_by_channel.remove(channel_id);
+                self.live_context_pending_channel_by_append.remove(append_id);
+                self.live_context_pending_previous_cursor_by_append.remove(append_id);
+                self.live_context_pending_next_cursor_by_append.remove(append_id);
+            }
+            to Idle
+            emit LiveContextAppendResolved {
+                channel_id: channel_id, append_id: append_id,
+                cursor: previous_cursor, observation: LiveContextAppendObservation::Ambiguous,
+                retry_allowed: false
             }
         }
 
@@ -35826,6 +40261,14 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && self.live_result_recovery_session_by_channel.get_cloned(closing_channel_id) == Some(session_id)
                 && !self.live_cancelled_recovery_channels.contains(replacement_channel_id)
                 && !self.live_channel_session_by_channel.contains_key(replacement_channel_id)
+            }
+            // The context arm has priority if both recovery kinds name this
+            // exact obligation. Both emit the same cancellation and updates.
+            guard "not_the_context_obligation" {
+                self.live_context_recovery_replacement_by_channel.get_cloned(closing_channel_id)
+                    != Some(replacement_channel_id)
+                || self.live_context_recovery_session_by_channel.get_cloned(closing_channel_id)
+                    != Some(session_id)
             }
             // A row stays only while it is still owed: to another live
             // obligation, or above the active channel's bound cursor or staged
@@ -36369,6 +40812,89 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
         }
 
+        // A close can detach a replay of rows the member's held turn
+        // boundary deferred: it runs on a task of its own after the close
+        // result is recorded, with no bound on its wait. The close's host
+        // realization records that debt here while the channel is still
+        // bound, before the close is recorded, so no instant shows the
+        // channel closed with a replay to come and no record of it. A
+        // close that detaches nothing ends the replay at once. The machine
+        // refuses a begin for a channel that is not bound; that the close
+        // begins before it records the close is the host's order (the
+        // shipped close's first statement), shown by its rows.
+        transition BeginLiveCloseReplay {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input BeginLiveCloseReplay { session_id, channel_id }
+            guard "session_id_present" { session_id != "" }
+            guard "channel_id_present" { channel_id != "" }
+            guard "channel_is_bound_to_session" {
+                self.live_channel_session_by_channel.get_cloned(channel_id) == Some(session_id)
+            }
+            guard "replay_not_running" {
+                !self.live_close_replay_running_channels.contains(channel_id)
+            }
+            update {
+                self.live_close_replay_running_channels.insert(channel_id);
+            }
+            to Idle
+            emit LiveCloseReplayBegun {
+                session_id: session_id,
+                channel_id: channel_id
+            }
+        }
+
+        // The owner of a close's replay reports its end, once: the channel
+        // leaves the running set. An end is an end whatever the outcome; a
+        // second report for the channel is refused. When the channel is gone
+        // (its close was recorded, or its open abandoned) the outcome is
+        // kept with the channel.
+        transition EndLiveCloseReplayChannelGone {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input EndLiveCloseReplay { session_id, channel_id, outcome }
+            guard "session_id_present" { session_id != "" }
+            guard "replay_is_running" {
+                self.live_close_replay_running_channels.contains(channel_id)
+            }
+            guard "channel_is_gone" {
+                !self.live_channel_session_by_channel.contains_key(channel_id)
+            }
+            update {
+                self.live_close_replay_running_channels.remove(channel_id);
+                self.live_close_replay_outcome_by_channel.insert(channel_id, outcome);
+            }
+            to Idle
+            emit LiveCloseReplayEnded {
+                session_id: session_id,
+                channel_id: channel_id,
+                outcome: outcome
+            }
+        }
+
+        // The end of a replay whose channel is still bound: the close that
+        // began it was not recorded (it failed first), so nothing was
+        // detached. The channel leaves the running set and no outcome is
+        // kept: the channel is open, and its next close begins anew.
+        transition EndLiveCloseReplayChannelStillBound {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input EndLiveCloseReplay { session_id, channel_id, outcome }
+            guard "session_id_present" { session_id != "" }
+            guard "replay_is_running" {
+                self.live_close_replay_running_channels.contains(channel_id)
+            }
+            guard "channel_is_still_bound" {
+                self.live_channel_session_by_channel.contains_key(channel_id)
+            }
+            update {
+                self.live_close_replay_running_channels.remove(channel_id);
+            }
+            to Idle
+            emit LiveCloseReplayEnded {
+                session_id: session_id,
+                channel_id: channel_id,
+                outcome: outcome
+            }
+        }
+
         transition RecordLiveCommandAccepted {
             per_phase [Idle, Attached, Running, Retired, Stopped]
             on input RecordLiveCommandAccepted {
@@ -36639,6 +41165,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "channel_id_present" { channel_id != "" }
             guard "token_present" { token != "" }
             guard "observed_at_present" { observed_at_ms > 0 }
+            // Unknown tokens retain the released binding/not-found priority.
+            guard "token_known" { self.live_webrtc_token_channel_by_token.contains_key(token) }
             guard "token_consumed" { self.live_webrtc_consumed_tokens.contains(token) }
             update {
                 self.live_webrtc_answer_admission_sequence += 1;
@@ -37036,6 +41564,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "channel_id_present" { channel_id != "" }
             guard "token_present" { token != "" }
             guard "observed_at_present" { observed_at_ms > 0 }
+            // Unknown tokens retain the released binding/not-found priority.
+            guard "token_known" { self.live_websocket_token_channel_by_token.contains_key(token) }
             guard "token_consumed" { self.live_websocket_consumed_tokens.contains(token) }
             update {
                 self.live_websocket_token_admission_sequence += 1;
@@ -38487,6 +43017,14 @@ macro_rules! meerkat_catalog_machine_dsl {
             on input PeerRequestReceived { corr_id, handling_mode, requester }
             guard "session_registered" { self.session_id != None }
             guard "not_already_inbound" { !self.inbound_peer_requests.contains_key(corr_id) }
+            // An id under which a queued plain message's sender is on
+            // record, or an answer is owed for an input that ended, is
+            // that peer's: a request recorded beside it would take the
+            // answer the other peer is owed.
+            guard "id_holds_no_message_or_owed_answer" {
+                !self.inbound_peer_message_senders.contains_key(corr_id)
+                && !self.peer_end_answers_owed.contains_key(corr_id)
+            }
             update {
                 self.inbound_peer_requests.insert(corr_id, InboundPeerRequestState::Received);
                 self.inbound_peer_request_lanes.insert(corr_id, handling_mode);
@@ -38505,6 +43043,10 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.inbound_peer_requests.remove(corr_id);
                 self.inbound_peer_request_lanes.remove(corr_id);
                 self.inbound_peer_request_requesters.remove(corr_id);
+                // A request whose input was abandoned with its effect
+                // in history is answered by this reply: its mark ends
+                // with its record.
+                self.peer_inputs_ended_in_history.remove(corr_id);
             }
             to Idle
             emit InboundPeerInteractionStateChanged { corr_id: corr_id, new_state: InboundPeerRequestState::Replied }
@@ -40041,6 +44583,39 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.supervisor_binding_kind != SupervisorBindingKind::Bound
                 || sender_peer_id != self.supervisor_bound_peer_id
                 || sender_signing_public_key != self.supervisor_bound_signing_public_key
+            }
+            // A revoke clears the rotation in flight and keeps the terminal
+            // receipts, and so does a later bind. A replay that matches a
+            // retained receipt is answered by that receipt (the two Existing
+            // terminal arms), whoever is bound now, so it is not refused
+            // here. These are the Conflict arm's own terminal exclusions: an
+            // operation id that is only known, with another target or from
+            // another sender, is still refused.
+            guard "not_exact_authorized_terminal" {
+                !((self.supervisor_rotation_terminal_phases.get_copied(operation_id)
+                            == Some(SupervisorRotationPhase::Completed)
+                        && self.supervisor_rotation_terminal_next_names.get_cloned(operation_id) == Some(next_name)
+                        && self.supervisor_rotation_terminal_next_peer_ids.get_cloned(operation_id) == Some(next_peer_id)
+                        && self.supervisor_rotation_terminal_next_addresses.get_cloned(operation_id) == Some(next_address)
+                        && self.supervisor_rotation_terminal_next_signing_public_keys.get_cloned(operation_id) == Some(next_signing_public_key)
+                        && self.supervisor_rotation_terminal_next_epochs.get_copied(operation_id) == Some(next_epoch)
+                        && ((sender_peer_id == self.supervisor_rotation_terminal_next_peer_ids.get_cloned(operation_id)
+                                && sender_signing_public_key == self.supervisor_rotation_terminal_next_signing_public_keys.get_cloned(operation_id))
+                            || (self.supervisor_binding_kind == SupervisorBindingKind::Bound
+                                && sender_peer_id == self.supervisor_bound_peer_id
+                                && sender_signing_public_key == self.supervisor_bound_signing_public_key)))
+                    || (self.supervisor_rotation_terminal_phases.get_copied(operation_id)
+                            == Some(SupervisorRotationPhase::Rejected)
+                        && self.supervisor_rotation_terminal_next_names.get_cloned(operation_id) == Some(next_name)
+                        && self.supervisor_rotation_terminal_next_peer_ids.get_cloned(operation_id) == Some(next_peer_id)
+                        && self.supervisor_rotation_terminal_next_addresses.get_cloned(operation_id) == Some(next_address)
+                        && self.supervisor_rotation_terminal_next_signing_public_keys.get_cloned(operation_id) == Some(next_signing_public_key)
+                        && self.supervisor_rotation_terminal_next_epochs.get_copied(operation_id) == Some(next_epoch)
+                        && ((sender_peer_id == self.supervisor_rotation_terminal_previous_peer_ids.get_cloned(operation_id)
+                                && sender_signing_public_key == self.supervisor_rotation_terminal_previous_signing_public_keys.get_cloned(operation_id))
+                            || (self.supervisor_binding_kind == SupervisorBindingKind::Bound
+                                && sender_peer_id == self.supervisor_bound_peer_id
+                                && sender_signing_public_key == self.supervisor_bound_signing_public_key))))
             }
             update {}
             to Idle
@@ -41781,9 +46356,15 @@ macro_rules! meerkat_catalog_machine_dsl {
         // stopped. Retain needs an unregister that began with the Requeue
         // disposition and an eligible input: still queued, in the Queue lane,
         // a prompt, not directed, not bound to an objective, and durable. A
-        // staged or applied input belongs to the cancelled run and is never
-        // kept, so it cannot run twice. An objective-bound input is never
-        // kept either: its objective's owner records its outcome in the
+        // staged or applied input is not kept by this arm: it belongs to
+        // its run. The arm below keeps the staged and applied inputs of a
+        // run marked resumable, with their run
+        // (ClassifyStopInputDispositionRetainResumable): that run goes on
+        // from its committed rounds at the next registration, and one with
+        // no committed round starts again from its inputs, so its model
+        // request is sent again. The inputs of any other run end with it.
+        // A queued input that is bound to an objective is not kept
+        // either: its objective's owner records its outcome in the
         // stopping process (a mob records a member's kickoff, which is
         // objective-bound, as failed when it does not run there), so a kept
         // one would run after a restart that record already settled. Every
@@ -42344,6 +46925,10 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_phases.get_cloned(input_id) == Some(InputPhase::Queued)
             }
             update {
+                self.input_abandoned_from_phase.insert(
+                    input_id,
+                    self.input_phases.get(input_id).get("value")
+                );
                 self.input_phases.insert(input_id, InputPhase::Abandoned);
                 self.input_controller_holds.remove(input_id);
                 self.input_lane.remove(input_id);
@@ -42420,6 +47005,1070 @@ macro_rules! meerkat_catalog_machine_dsl {
                 disposition: QueuedInputAbandonDisposition::Untracked,
                 phase: None
             }
+        }
+
+        // =====================================================================
+        // The outcome of an accepted peer input that ended unfinished
+        // =====================================================================
+        //
+        // A receiver that abandons the input of a peer request or of a
+        // plain peer message owes the peer that sent it one answer: the
+        // terminal reply "failed", in reply to the input's interaction id,
+        // whose result says which of two ends it was. `EndedWithoutRun`:
+        // the input was queued and no attempt was counted, so nothing ever
+        // took it up. `EndedUnfinished`: it had been taken up (a run held
+        // it, or an attempt had been counted and it was queued again) and
+        // ended before a run finished with it. The machine decides which
+        // from the phase and attempt count the driver observed; the driver
+        // decides nothing. The receiver's machine holds who is owed
+        // (`peer_end_answers_owed`) and which end (`peer_end_answer_outcomes`)
+        // from the end until the shell claims the entry to send the answer;
+        // the sender's machine holds who each of its plain messages was
+        // sent to, so the answer is admitted only from that peer. A
+        // request's answer needs nothing new on the sender's side: it is a
+        // terminal reply to a pending request
+        // (`PeerResponseTerminalArrivedFailed`).
+        //
+        // Sender side. The record is bounded by two generations: one map
+        // takes sends until it holds 256, then the other is emptied and
+        // takes over. An id already on record is not recorded again.
+        transition PeerMessageSentRecordingA {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerMessageSent { corr_id, addressee }
+            guard "session_registered" { self.session_id != None }
+            guard "recording_a" { !self.sent_peer_messages_recording_b }
+            guard "not_recorded" {
+                !self.sent_peer_message_addressees_a.contains_key(corr_id)
+                && !self.sent_peer_message_addressees_b.contains_key(corr_id)
+            }
+            update {
+                if 256 > self.sent_peer_message_addressees_a.len() {
+                    self.sent_peer_message_addressees_a.insert(corr_id, addressee);
+                } else {
+                    self.sent_peer_message_addressees_b = EmptyMap;
+                    self.sent_peer_message_addressees_b.insert(corr_id, addressee);
+                    self.sent_peer_messages_recording_b = true;
+                }
+            }
+            to Idle
+        }
+
+        transition PeerMessageSentRecordingB {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerMessageSent { corr_id, addressee }
+            guard "session_registered" { self.session_id != None }
+            guard "recording_b" { self.sent_peer_messages_recording_b }
+            guard "not_recorded" {
+                !self.sent_peer_message_addressees_a.contains_key(corr_id)
+                && !self.sent_peer_message_addressees_b.contains_key(corr_id)
+            }
+            update {
+                if 256 > self.sent_peer_message_addressees_b.len() {
+                    self.sent_peer_message_addressees_b.insert(corr_id, addressee);
+                } else {
+                    self.sent_peer_message_addressees_a = EmptyMap;
+                    self.sent_peer_message_addressees_a.insert(corr_id, addressee);
+                    self.sent_peer_messages_recording_b = false;
+                }
+            }
+            to Idle
+        }
+
+        // The addressee's answer for a message that ended there. It moves
+        // the record only when the answer frame's verified signer is the
+        // peer the message was sent to; a frame from any other peer, and
+        // one for a send not on record, enables no transition here and is
+        // refused. The entry is removed, so a second answer for the same
+        // send is refused too.
+        transition PeerMessageEndAnswerArrivedRecordedA {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerMessageEndAnswerArrived { corr_id, responder }
+            guard "session_registered" { self.session_id != None }
+            guard "responder_is_addressee" {
+                self.sent_peer_message_addressees_a.contains_key(corr_id)
+                && self.sent_peer_message_addressees_a.get(corr_id).get("value") == responder
+            }
+            update {
+                self.sent_peer_message_addressees_a.remove(corr_id);
+            }
+            to Idle
+        }
+
+        transition PeerMessageEndAnswerArrivedRecordedB {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerMessageEndAnswerArrived { corr_id, responder }
+            guard "session_registered" { self.session_id != None }
+            guard "not_recorded_in_a" {
+                !self.sent_peer_message_addressees_a.contains_key(corr_id)
+            }
+            guard "responder_is_addressee" {
+                self.sent_peer_message_addressees_b.contains_key(corr_id)
+                && self.sent_peer_message_addressees_b.get(corr_id).get("value") == responder
+            }
+            update {
+                self.sent_peer_message_addressees_b.remove(corr_id);
+            }
+            to Idle
+        }
+
+        // Receiver side. A plain message's verified sender is recorded when
+        // the message is handed to the runtime. An id an inbound request,
+        // an owed answer or an earlier message already holds is not
+        // recorded again. There is no arm in `Destroyed`: no input is
+        // admitted there, so no message can be queued and end.
+        transition PeerMessageReceived {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerMessageReceived { corr_id, sender }
+            guard "session_registered" { self.session_id != None }
+            guard "not_already_recorded" {
+                !self.inbound_peer_message_senders.contains_key(corr_id)
+                && !self.inbound_peer_requests.contains_key(corr_id)
+                && !self.peer_end_answers_owed.contains_key(corr_id)
+            }
+            update {
+                self.inbound_peer_message_senders.insert(corr_id, sender);
+            }
+            to Idle
+        }
+
+        // The runtime abandoned the input `input_id` of this request or
+        // message. What the end was the machine reads from its own state
+        // for that input, never from the caller: that it holds the input
+        // abandoned, the phase it was abandoned from
+        // (`input_abandoned_from_phase`, which the abandoning transition
+        // recorded), its attempt count and the abandon's reason. Two ends
+        // owe an answer, and each has its arms:
+        //
+        // - never taken up: abandoned from queued, with no attempt counted;
+        // - taken up and unfinished: a run had staged it and no committed
+        //   round had applied it, or it was queued again after an attempt
+        //   was counted (an attempt is counted when a run stages the input
+        //   and also when its staging is tried and refused), or a
+        //   committed round had applied it and the abandon's reason is one
+        //   under which the session cannot act any more (`Retired`,
+        //   `Destroyed`, `Stopped`).
+        //
+        // An answer is owed only for an input the session can no longer
+        // act on. An input a committed round had applied (applied, or
+        // applied and waiting to be consumed) is in the session's
+        // history: abandoned for any other reason (its run was
+        // cancelled, for one), the session lives on and can still answer
+        // it. Such an end owes nothing, its record stands, and the
+        // `InHistory` arms mark it. A reply then ends the record and the
+        // mark; if the session is retired, destroyed or stopped while the
+        // mark stands, `PeerMarkedInputSessionEnded` makes the marked
+        // record the owed unfinished answer.
+        //
+        // An input the machine does not hold abandoned, or one consumed,
+        // superseded or coalesced, enables no arm. The answer is owed to
+        // the requester the request's admission recorded, or to the sender
+        // the message's admission recorded, and the record ends in the same
+        // step. A request whose record ended this way can no longer be
+        // replied to (`PeerResponseReplied` and `ResolvePeerResponseAddressee`
+        // read the record), and a request that was replied to has no record
+        // left, so its end enables no arm: one request gets a reply or this
+        // answer, never both. An input the machine holds no peer record for
+        // enables no arm either: nothing is owed.
+        //
+        // The input names the peer the abandoned input came from and its
+        // kind, and each arm requires the record under the id to be that
+        // peer's and of that kind. An interaction id identifies nothing
+        // alone: an input another peer sent under the same id, or the same
+        // peer's input of the other kind, can never make the recorded peer
+        // owed an answer for an input of its own that did not end.
+        //
+        // The phases are `AbandonInput`'s, which has no arm in `Destroyed`:
+        // a destroy abandons its inputs before the machine enters that
+        // phase, so every end is recorded before it and the answer it owes
+        // is claimed and sent afterwards (the claim is open in `Destroyed`).
+        // No arm reads the session, because the facts it joins are the
+        // machine's own records.
+        transition PeerInputEndedUnrunRequest {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerInputEnded { corr_id, sender, is_request, input_id }
+            guard "request_input" { is_request == true }
+            guard "abandoned_never_taken_up" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Abandoned)
+                && self.input_abandoned_from_phase.contains_key(input_id)
+                && self.input_attempt_counts.contains_key(input_id)
+                && self.input_abandon_reason.contains_key(input_id)
+                && self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Queued
+                && self.input_attempt_counts.get(input_id).get("value") == 0
+            }
+            guard "request_on_record_for_sender" {
+                self.inbound_peer_requests.contains_key(corr_id)
+                && self.inbound_peer_request_requesters.contains_key(corr_id)
+                && self.inbound_peer_request_requesters.get(corr_id).get("value") == sender
+            }
+            guard "answer_not_owed_yet" { !self.peer_end_answers_owed.contains_key(corr_id) }
+            update {
+                self.peer_end_answers_owed.insert(
+                    corr_id,
+                    self.inbound_peer_request_requesters.get(corr_id).get("value")
+                );
+                self.peer_end_answer_outcomes.insert(corr_id, PeerInputEndOutcome::EndedWithoutRun);
+                self.inbound_peer_requests.remove(corr_id);
+                self.inbound_peer_request_requesters.remove(corr_id);
+            }
+            to Idle
+        }
+
+        transition PeerInputEndedUnfinishedRequest {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerInputEnded { corr_id, sender, is_request, input_id }
+            guard "request_input" { is_request == true }
+            guard "abandoned_taken_up_and_out_of_reach" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Abandoned)
+                && self.input_abandoned_from_phase.contains_key(input_id)
+                && self.input_attempt_counts.contains_key(input_id)
+                && self.input_abandon_reason.contains_key(input_id)
+                && ((self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Queued
+                    && self.input_attempt_counts.get(input_id).get("value") != 0)
+                    || self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Staged
+                    || ((self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Applied
+                        || self.input_abandoned_from_phase.get(input_id).get("value")
+                            == InputPhase::AppliedPendingConsumption)
+                        && (self.input_abandon_reason.get(input_id).get("value") == InputAbandonReason::Retired
+                            || self.input_abandon_reason.get(input_id).get("value") == InputAbandonReason::Destroyed
+                            || self.input_abandon_reason.get(input_id).get("value") == InputAbandonReason::Stopped)))
+            }
+            guard "request_on_record_for_sender" {
+                self.inbound_peer_requests.contains_key(corr_id)
+                && self.inbound_peer_request_requesters.contains_key(corr_id)
+                && self.inbound_peer_request_requesters.get(corr_id).get("value") == sender
+            }
+            guard "answer_not_owed_yet" { !self.peer_end_answers_owed.contains_key(corr_id) }
+            update {
+                self.peer_end_answers_owed.insert(
+                    corr_id,
+                    self.inbound_peer_request_requesters.get(corr_id).get("value")
+                );
+                self.peer_end_answer_outcomes.insert(corr_id, PeerInputEndOutcome::EndedUnfinished);
+                self.inbound_peer_requests.remove(corr_id);
+                self.inbound_peer_request_requesters.remove(corr_id);
+            }
+            to Idle
+        }
+
+        transition PeerInputEndedUnrunMessage {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerInputEnded { corr_id, sender, is_request, input_id }
+            guard "message_input" { is_request == false }
+            guard "abandoned_never_taken_up" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Abandoned)
+                && self.input_abandoned_from_phase.contains_key(input_id)
+                && self.input_attempt_counts.contains_key(input_id)
+                && self.input_abandon_reason.contains_key(input_id)
+                && self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Queued
+                && self.input_attempt_counts.get(input_id).get("value") == 0
+            }
+            guard "message_on_record_for_sender" {
+                self.inbound_peer_message_senders.contains_key(corr_id)
+                && self.inbound_peer_message_senders.get(corr_id).get("value") == sender
+            }
+            guard "not_a_request" { !self.inbound_peer_requests.contains_key(corr_id) }
+            guard "answer_not_owed_yet" { !self.peer_end_answers_owed.contains_key(corr_id) }
+            update {
+                self.peer_end_answers_owed.insert(
+                    corr_id,
+                    self.inbound_peer_message_senders.get(corr_id).get("value")
+                );
+                self.peer_end_answer_outcomes.insert(corr_id, PeerInputEndOutcome::EndedWithoutRun);
+                self.inbound_peer_message_senders.remove(corr_id);
+            }
+            to Idle
+        }
+
+        transition PeerInputEndedUnfinishedMessage {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerInputEnded { corr_id, sender, is_request, input_id }
+            guard "message_input" { is_request == false }
+            guard "abandoned_taken_up_and_out_of_reach" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Abandoned)
+                && self.input_abandoned_from_phase.contains_key(input_id)
+                && self.input_attempt_counts.contains_key(input_id)
+                && self.input_abandon_reason.contains_key(input_id)
+                && ((self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Queued
+                    && self.input_attempt_counts.get(input_id).get("value") != 0)
+                    || self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Staged
+                    || ((self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Applied
+                        || self.input_abandoned_from_phase.get(input_id).get("value")
+                            == InputPhase::AppliedPendingConsumption)
+                        && (self.input_abandon_reason.get(input_id).get("value") == InputAbandonReason::Retired
+                            || self.input_abandon_reason.get(input_id).get("value") == InputAbandonReason::Destroyed
+                            || self.input_abandon_reason.get(input_id).get("value") == InputAbandonReason::Stopped)))
+            }
+            guard "message_on_record_for_sender" {
+                self.inbound_peer_message_senders.contains_key(corr_id)
+                && self.inbound_peer_message_senders.get(corr_id).get("value") == sender
+            }
+            guard "not_a_request" { !self.inbound_peer_requests.contains_key(corr_id) }
+            guard "answer_not_owed_yet" { !self.peer_end_answers_owed.contains_key(corr_id) }
+            update {
+                self.peer_end_answers_owed.insert(
+                    corr_id,
+                    self.inbound_peer_message_senders.get(corr_id).get("value")
+                );
+                self.peer_end_answer_outcomes.insert(corr_id, PeerInputEndOutcome::EndedUnfinished);
+                self.inbound_peer_message_senders.remove(corr_id);
+            }
+            to Idle
+        }
+
+        // The shell claims the owed answer for `addressee` before any
+        // transport. The entry is removed here, so the answer is sent at
+        // most once, and a send the wire refuses leaves nothing owed and is
+        // not repeated. A request's lane, kept until now so the answer is
+        // handled as the request asked, ends with the claim. Open in every
+        // phase a record can outlive, registered or not, `Destroyed`
+        // included: the abandon that made the entry may be the last act of
+        // a registration, and a destroyed session still answers what it
+        // owes.
+        transition PeerEndAnswerClaimed {
+            per_phase [Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on input PeerEndAnswerClaimed { corr_id, addressee }
+            guard "answer_owed_to_addressee" {
+                self.peer_end_answers_owed.contains_key(corr_id)
+                && self.peer_end_answers_owed.get(corr_id).get("value") == addressee
+            }
+            update {
+                self.peer_end_answers_owed.remove(corr_id);
+                self.peer_end_answer_outcomes.remove(corr_id);
+                self.inbound_peer_request_lanes.remove(corr_id);
+            }
+            to Idle
+        }
+
+        // A plain message's delivery from `sender` recorded its sender and
+        // nothing was admitted with an input to end: its sender record
+        // ends, on the shell's word, since the machine holds no input to
+        // judge. The record of an admitted input does not end here: it ends
+        // with the input, by `PeerInputEndedSettledMessage` (a run finished
+        // with it, a later input superseded it, an aggregate absorbed it)
+        // or by the arms of an abandon. The record must be that sender's:
+        // an id identifies nothing alone here either. Same phases as the
+        // claim.
+        transition PeerMessageInputSettled {
+            per_phase [Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on input PeerMessageInputSettled { corr_id, sender }
+            guard "message_on_record_for_sender" {
+                self.inbound_peer_message_senders.contains_key(corr_id)
+                && self.inbound_peer_message_senders.get(corr_id).get("value") == sender
+            }
+            guard "not_marked" { !self.peer_inputs_ended_in_history.contains(corr_id) }
+            update {
+                self.inbound_peer_message_senders.remove(corr_id);
+            }
+            to Idle
+        }
+
+        // The input of this request or message was abandoned with its effect
+        // in the session's history, for a reason under which the session
+        // lives on: nothing is owed, the record stands and is marked.
+        transition PeerInputEndedInHistoryRequest {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerInputEnded { corr_id, sender, is_request, input_id }
+            guard "request_input" { is_request == true }
+            guard "abandoned_in_history_and_session_lives_on" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Abandoned)
+                && self.input_abandoned_from_phase.contains_key(input_id)
+                && self.input_attempt_counts.contains_key(input_id)
+                && self.input_abandon_reason.contains_key(input_id)
+                && (self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Applied
+                    || self.input_abandoned_from_phase.get(input_id).get("value")
+                        == InputPhase::AppliedPendingConsumption)
+                && self.input_abandon_reason.get(input_id).get("value") != InputAbandonReason::Retired
+                && self.input_abandon_reason.get(input_id).get("value") != InputAbandonReason::Destroyed
+                && self.input_abandon_reason.get(input_id).get("value") != InputAbandonReason::Stopped
+            }
+            guard "request_on_record_for_sender" {
+                self.inbound_peer_requests.contains_key(corr_id)
+                && self.inbound_peer_request_requesters.contains_key(corr_id)
+                && self.inbound_peer_request_requesters.get(corr_id).get("value") == sender
+            }
+            guard "not_marked_yet" { !self.peer_inputs_ended_in_history.contains(corr_id) }
+            update {
+                self.peer_inputs_ended_in_history.insert(corr_id);
+            }
+            to Idle
+        }
+
+        transition PeerInputEndedInHistoryMessage {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerInputEnded { corr_id, sender, is_request, input_id }
+            guard "message_input" { is_request == false }
+            guard "abandoned_in_history_and_session_lives_on" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Abandoned)
+                && self.input_abandoned_from_phase.contains_key(input_id)
+                && self.input_attempt_counts.contains_key(input_id)
+                && self.input_abandon_reason.contains_key(input_id)
+                && (self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Applied
+                    || self.input_abandoned_from_phase.get(input_id).get("value")
+                        == InputPhase::AppliedPendingConsumption)
+                && self.input_abandon_reason.get(input_id).get("value") != InputAbandonReason::Retired
+                && self.input_abandon_reason.get(input_id).get("value") != InputAbandonReason::Destroyed
+                && self.input_abandon_reason.get(input_id).get("value") != InputAbandonReason::Stopped
+            }
+            guard "message_on_record_for_sender" {
+                self.inbound_peer_message_senders.contains_key(corr_id)
+                && self.inbound_peer_message_senders.get(corr_id).get("value") == sender
+            }
+            guard "not_a_request" { !self.inbound_peer_requests.contains_key(corr_id) }
+            guard "not_marked_yet" { !self.peer_inputs_ended_in_history.contains(corr_id) }
+            update {
+                self.peer_inputs_ended_in_history.insert(corr_id);
+            }
+            to Idle
+        }
+
+        // The runtime swept its inputs, or retired, for `reason`, and the
+        // driver reports that for one marked record. Under a reason by which
+        // the session cannot act any more, the marked record becomes the
+        // owed unfinished answer, to the peer its admission recorded, and
+        // its record and mark end in the same step. Any other reason enables
+        // no arm: the session lives on and the mark stands. Same phases as
+        // the sweeps (`AbandonInput`'s).
+        transition PeerMarkedInputSessionEndedRequest {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerMarkedInputSessionEnded { corr_id, reason }
+            guard "session_cannot_act_any_more" {
+                reason == InputAbandonReason::Retired
+                || reason == InputAbandonReason::Destroyed
+                || reason == InputAbandonReason::Stopped
+            }
+            guard "marked_request_on_record" {
+                self.peer_inputs_ended_in_history.contains(corr_id)
+                && self.inbound_peer_requests.contains_key(corr_id)
+                && self.inbound_peer_request_requesters.contains_key(corr_id)
+            }
+            guard "answer_not_owed_yet" { !self.peer_end_answers_owed.contains_key(corr_id) }
+            update {
+                self.peer_end_answers_owed.insert(
+                    corr_id,
+                    self.inbound_peer_request_requesters.get(corr_id).get("value")
+                );
+                self.peer_end_answer_outcomes.insert(corr_id, PeerInputEndOutcome::EndedUnfinished);
+                self.inbound_peer_requests.remove(corr_id);
+                self.inbound_peer_request_requesters.remove(corr_id);
+                self.peer_inputs_ended_in_history.remove(corr_id);
+            }
+            to Idle
+        }
+
+        transition PeerMarkedInputSessionEndedMessage {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerMarkedInputSessionEnded { corr_id, reason }
+            guard "session_cannot_act_any_more" {
+                reason == InputAbandonReason::Retired
+                || reason == InputAbandonReason::Destroyed
+                || reason == InputAbandonReason::Stopped
+            }
+            guard "marked_message_on_record" {
+                self.peer_inputs_ended_in_history.contains(corr_id)
+                && self.inbound_peer_message_senders.contains_key(corr_id)
+                && !self.inbound_peer_requests.contains_key(corr_id)
+            }
+            guard "answer_not_owed_yet" { !self.peer_end_answers_owed.contains_key(corr_id) }
+            update {
+                self.peer_end_answers_owed.insert(
+                    corr_id,
+                    self.inbound_peer_message_senders.get(corr_id).get("value")
+                );
+                self.peer_end_answer_outcomes.insert(corr_id, PeerInputEndOutcome::EndedUnfinished);
+                self.inbound_peer_message_senders.remove(corr_id);
+                self.peer_inputs_ended_in_history.remove(corr_id);
+            }
+            to Idle
+        }
+
+        // Who holds the interaction id a peer candidate arrives under.
+        // Read-only, asked once before admission; the shell obeys the
+        // verdict. An id holds at most one of an inbound request, a queued
+        // plain message's sender record and an owed answer, and the arms
+        // read them in that order, so exactly one arm is enabled for every
+        // state and every candidate:
+        //
+        // - a request holds it: its requester may send under it again (a
+        //   redelivery, which admission deduplicates), any other candidate
+        //   is another's;
+        // - a message's sender record or an owed answer holds it: only that
+        //   peer's own plain message (its redelivery) is the sender's, any
+        //   other candidate, that peer's request included, is another's;
+        // - nothing holds it: unclaimed.
+        //
+        // A candidate with no admitted sender is never the holder. Open in
+        // every phase and without reading the session: the verdict joins
+        // only the machine's own records.
+        transition ResolveInboundPeerIdClaimRequestBySender {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on signal ResolveInboundPeerIdClaim { corr_id, sender, is_message }
+            guard "request_holds_id_for_sender" {
+                self.inbound_peer_request_requesters.contains_key(corr_id)
+                && sender == Some(self.inbound_peer_request_requesters.get_cloned(corr_id).get("value"))
+            }
+            update {}
+            to Idle
+            emit InboundPeerIdClaimResolved { verdict: InboundPeerIdClaimVerdict::ClaimedBySender }
+        }
+
+        transition ResolveInboundPeerIdClaimRequestByAnother {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on signal ResolveInboundPeerIdClaim { corr_id, sender, is_message }
+            guard "request_holds_id_for_another" {
+                self.inbound_peer_request_requesters.contains_key(corr_id)
+                && sender != Some(self.inbound_peer_request_requesters.get_cloned(corr_id).get("value"))
+            }
+            update {}
+            to Idle
+            emit InboundPeerIdClaimResolved { verdict: InboundPeerIdClaimVerdict::ClaimedByAnother }
+        }
+
+        transition ResolveInboundPeerIdClaimMessageBySender {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on signal ResolveInboundPeerIdClaim { corr_id, sender, is_message }
+            guard "no_request_holds_id" { !self.inbound_peer_request_requesters.contains_key(corr_id) }
+            guard "message_holds_id_for_senders_message" {
+                self.inbound_peer_message_senders.contains_key(corr_id)
+                && is_message == true
+                && sender == Some(self.inbound_peer_message_senders.get_cloned(corr_id).get("value"))
+            }
+            update {}
+            to Idle
+            emit InboundPeerIdClaimResolved { verdict: InboundPeerIdClaimVerdict::ClaimedBySender }
+        }
+
+        transition ResolveInboundPeerIdClaimMessageByAnother {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on signal ResolveInboundPeerIdClaim { corr_id, sender, is_message }
+            guard "no_request_holds_id" { !self.inbound_peer_request_requesters.contains_key(corr_id) }
+            guard "message_holds_id_for_another" {
+                self.inbound_peer_message_senders.contains_key(corr_id)
+                && (is_message == false
+                    || sender != Some(self.inbound_peer_message_senders.get_cloned(corr_id).get("value")))
+            }
+            update {}
+            to Idle
+            emit InboundPeerIdClaimResolved { verdict: InboundPeerIdClaimVerdict::ClaimedByAnother }
+        }
+
+        transition ResolveInboundPeerIdClaimOwedBySender {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on signal ResolveInboundPeerIdClaim { corr_id, sender, is_message }
+            guard "no_request_or_message_holds_id" {
+                !self.inbound_peer_request_requesters.contains_key(corr_id)
+                && !self.inbound_peer_message_senders.contains_key(corr_id)
+            }
+            guard "owed_answer_holds_id_for_senders_message" {
+                self.peer_end_answers_owed.contains_key(corr_id)
+                && is_message == true
+                && sender == Some(self.peer_end_answers_owed.get_cloned(corr_id).get("value"))
+            }
+            update {}
+            to Idle
+            emit InboundPeerIdClaimResolved { verdict: InboundPeerIdClaimVerdict::ClaimedBySender }
+        }
+
+        transition ResolveInboundPeerIdClaimOwedByAnother {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on signal ResolveInboundPeerIdClaim { corr_id, sender, is_message }
+            guard "no_request_or_message_holds_id" {
+                !self.inbound_peer_request_requesters.contains_key(corr_id)
+                && !self.inbound_peer_message_senders.contains_key(corr_id)
+            }
+            guard "owed_answer_holds_id_for_another" {
+                self.peer_end_answers_owed.contains_key(corr_id)
+                && (is_message == false
+                    || sender != Some(self.peer_end_answers_owed.get_cloned(corr_id).get("value")))
+            }
+            update {}
+            to Idle
+            emit InboundPeerIdClaimResolved { verdict: InboundPeerIdClaimVerdict::ClaimedByAnother }
+        }
+
+        transition ResolveInboundPeerIdClaimUnclaimed {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on signal ResolveInboundPeerIdClaim { corr_id, sender, is_message }
+            guard "nothing_holds_id" {
+                !self.inbound_peer_request_requesters.contains_key(corr_id)
+                && !self.inbound_peer_message_senders.contains_key(corr_id)
+                && !self.peer_end_answers_owed.contains_key(corr_id)
+            }
+            update {}
+            to Idle
+            emit InboundPeerIdClaimResolved { verdict: InboundPeerIdClaimVerdict::Unclaimed }
+        }
+
+        // Appended last. The input of this plain message reached a terminal
+        // phase that is no abandon: a run took it and finished with it, a
+        // later input superseded it, or an aggregate absorbed it. Nothing
+        // is owed for it and its sender's record ends. The driver reports
+        // this end as it reports an abandon, and the machine reads the
+        // phase from its own record of the input. An input whose run
+        // failed and that went back to its lane has not ended: no report
+        // is made for it, its record stands, and its later end is judged
+        // by the arms above. A request has no such arm: its record ends
+        // with its reply or with its input's abandon. Same phases as
+        // `AbandonInput`'s.
+        transition PeerInputEndedSettledMessage {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerInputEnded { corr_id, sender, is_request, input_id }
+            guard "message_input" { is_request == false }
+            guard "ended_with_no_abandon" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Consumed)
+                || self.input_phases.get_cloned(input_id) == Some(InputPhase::Superseded)
+                || self.input_phases.get_cloned(input_id) == Some(InputPhase::Coalesced)
+            }
+            guard "message_on_record_for_sender" {
+                self.inbound_peer_message_senders.contains_key(corr_id)
+                && self.inbound_peer_message_senders.get(corr_id).get("value") == sender
+            }
+            guard "not_a_request" { !self.inbound_peer_requests.contains_key(corr_id) }
+            guard "not_marked" { !self.peer_inputs_ended_in_history.contains(corr_id) }
+            update {
+                self.inbound_peer_message_senders.remove(corr_id);
+            }
+            to Idle
+        }
+
+        // Appended last: every transition before it keeps its place.
+        //
+        // A failed bootstrap forgoes its reserved history prefix. The
+        // failure is terminal for the channel's one lease, so no summary
+        // will be delivered here and nothing remains for later rows to
+        // follow. The context cursor crosses the reserved prefix exactly as
+        // the summary's acknowledgement moves it, and the outbox keeps the
+        // same complement, so rows committed during the call (typed turns,
+        // another member's answer, runtime work) are delivered as on a
+        // channel that never asked for a summary. Without this edge a failed
+        // summary left the cursor at 0 with no row that could cross the
+        // prefix, and every such row waited for the rest of the call.
+        // Speech the channel heard while the summary was pending stays
+        // queued as reassertions and replays quietly, as after a late
+        // summary: the typed rows it superseded are ordered against it.
+        transition ForgoLiveContextBootstrap {
+            per_phase [Idle, Attached, Running]
+            on input ForgoLiveContextBootstrap {
+                session_id, channel_id, lease_id, reserved_cursor,
+                retained_sessions, retained_cursors, retained_digests, retained_commits,
+                retained_dispositions, retained_append_by_cursor
+            }
+            guard "exact_failed_preparation" {
+                self.live_channel_session_by_channel.get_cloned(channel_id) == Some(session_id)
+                && self.live_active_channel_by_session.get_cloned(session_id) == Some(channel_id)
+                && self.live_context_preparation_lease_by_channel.get_cloned(channel_id) == Some(lease_id)
+                && self.live_context_reserved_cursor_by_channel.get_copied(channel_id) == Some(reserved_cursor)
+                && self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::Failed)
+                && self.live_experimental_execution_channels.contains(channel_id)
+                && !self.live_revoked_execution_channels.contains(channel_id)
+                && !self.live_context_pending_append_by_channel.contains_key(channel_id)
+            }
+            guard "reserved_prefix_is_not_yet_crossed" {
+                reserved_cursor > 0
+                && self.live_context_cursor_by_channel.get_copied(channel_id) == Some(0)
+            }
+            guard "retained_outbox_is_exact_forgone_complement" {
+                for_all(queued in self.live_context_queued_cursor_by_append.keys(),
+                    if self.live_context_queued_session_by_append.get_cloned(queued) == Some(session_id)
+                        && self.live_context_queued_cursor_by_append.get_copied(queued).get("value") <= reserved_cursor
+                    { !retained_cursors.contains_key(queued) }
+                    else { retained_cursors.get_copied(queued)
+                        == self.live_context_queued_cursor_by_append.get_copied(queued) })
+                && for_all(queued in retained_cursors.keys(),
+                    self.live_context_queued_cursor_by_append.contains_key(queued))
+                && retained_sessions.keys() == retained_cursors.keys()
+                && retained_digests.keys() == retained_cursors.keys()
+                && retained_commits.keys() == retained_cursors.keys()
+                && retained_dispositions.keys() == retained_cursors.keys()
+                && for_all(queued in retained_cursors.keys(),
+                    retained_sessions.get_cloned(queued)
+                        == self.live_context_queued_session_by_append.get_cloned(queued)
+                    && retained_digests.get_cloned(queued)
+                        == self.live_context_queued_digest_by_append.get_cloned(queued)
+                    && retained_commits.get_cloned(queued)
+                        == self.live_context_queued_commit_token_by_append.get_cloned(queued)
+                    && retained_dispositions.get_copied(queued)
+                        == self.live_context_queued_disposition_by_append.get_copied(queued)
+                    && retained_append_by_cursor.get_cloned(retained_cursors.get_copied(queued).get("value"))
+                        == Some(queued))
+                && for_all(cursor in retained_append_by_cursor.keys(),
+                    retained_cursors.get_copied(retained_append_by_cursor.get_cloned(cursor).get("value"))
+                        == Some(cursor))
+            }
+            update {
+                self.live_context_queued_session_by_append = retained_sessions;
+                self.live_context_queued_cursor_by_append = retained_cursors;
+                self.live_context_queued_digest_by_append = retained_digests;
+                self.live_context_queued_commit_token_by_append = retained_commits;
+                self.live_context_queued_disposition_by_append = retained_dispositions;
+                self.live_context_queued_append_by_cursor = retained_append_by_cursor;
+                self.live_context_cursor_by_channel.insert(channel_id, reserved_cursor);
+            }
+            to Idle
+        }
+
+        // An agent ends its turn by declaring that it takes no action.
+        // The machine records the declared reason while the tool batch
+        // that carried the declaration is in flight. The turn then ends
+        // at its next boundary: `BoundaryContinueToCalling` and
+        // `EnterExtraction` refuse while a reason is recorded, so no
+        // further model request follows, and `BoundaryCompleteCompleted`
+        // keeps the reason beside the completed terminal. A second
+        // declaration in the same turn replaces the first. The reason is
+        // what the agent declared: the machine does not judge whether
+        // the turn's other tool calls changed anything.
+        transition DeclareNoActionRecorded {
+            on input DeclareNoAction { run_id, reason }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "run_matches_current" { self.current_run_id == Some(run_id) }
+            guard "turn_waiting_for_ops" { self.turn_phase == TurnPhase::WaitingForOps }
+            update {
+                self.turn_no_action_reason = Some(reason);
+            }
+            to Running
+        }
+
+        // A run resumed after a restart whose last committed round carried
+        // the agent's declaration ends as it declared. The declaring round
+        // is in the transcript with its results; the run cursor carried the
+        // reason with that round's commit. The resumed run would make its
+        // next model request from `CallingLlm`: instead the machine records
+        // the reason again and takes the turn to its boundary, from where
+        // only the completed boundary leads on. Nothing is read from the
+        // transcript and the model is not asked again.
+        transition ResumeDeclaredNoActionToBoundary {
+            on input ResumeDeclaredNoAction { run_id, reason }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "run_matches_current" { self.current_run_id == Some(run_id) }
+            guard "turn_calling_llm" { self.turn_phase == TurnPhase::CallingLlm }
+            update {
+                self.turn_phase = TurnPhase::DrainingBoundary;
+                self.turn_no_action_reason = Some(reason);
+            }
+            to Running
+        }
+
+        // AdmitUrgentOperatorNotice: a queued prompt of the host operator
+        // becomes an urgent notice. The guards are the rule: a host origin
+        // (the operator's own send, or the system origin a keyed host send is
+        // delivered with; never a peer's, a flow's or an external one), a
+        // prompt, queued in the Queue lane, not a notice yet. The notice
+        // takes the next notice sequence, which sorts before every
+        // front-of-backlog token and every ordinary admission sequence, so
+        // the member's next run takes it first; two notices keep the order
+        // they were admitted in.
+        transition AdmitUrgentOperatorNotice {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input AdmitUrgentOperatorNotice { input_id, input_origin }
+            guard "host_origin" {
+                input_origin == AdmissionInputOriginKind::Operator
+                || input_origin == AdmissionInputOriginKind::System
+            }
+            guard "input_queued_in_the_queue_lane" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Queued)
+                && self.input_lane.get_cloned(input_id) == Some(InputLane::Queue)
+            }
+            guard "input_is_a_prompt" {
+                self.input_is_prompt.get_cloned(input_id) == Some(true)
+            }
+            guard "not_yet_a_notice" { !self.input_operator_notice.contains_key(input_id) }
+            guard "notice_sequence_available" {
+                self.next_operator_notice_seq < self.next_priority_admission_seq
+            }
+            update {
+                self.input_operator_notice.insert(input_id, OperatorNoticePhase::Pending);
+                self.input_admission_seq.insert(input_id, self.next_operator_notice_seq);
+                self.next_operator_notice_seq += 1;
+            }
+            to Idle
+        }
+
+        // RecoverOperatorNotice: recovery re-enters the notice standing of
+        // a stored row, after `RecoverInputLifecycle` restored the input and
+        // its admission sequence. The notice counter moves past a recovered
+        // notice's sequence, so a notice admitted after the restart stays
+        // behind the recovered ones.
+        transition RecoverOperatorNotice {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input RecoverOperatorNotice { input_id, phase, admission_sequence }
+            guard "input_tracked" { self.input_phases.contains_key(input_id) }
+            update {
+                self.input_operator_notice.insert(input_id, phase);
+                if admission_sequence != None {
+                    if self.next_operator_notice_seq <= admission_sequence.get("value") {
+                        self.next_operator_notice_seq = admission_sequence.get("value") + 1;
+                    }
+                }
+            }
+            to Idle
+        }
+
+        // RecoverInputAcknowledgement: recovery re-enters the acknowledgement
+        // a stored row carries.
+        transition RecoverInputAcknowledgement {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input RecoverInputAcknowledgement { input_id }
+            guard "input_tracked" { self.input_phases.contains_key(input_id) }
+            update {
+                self.input_acknowledged.insert(input_id);
+            }
+            to Idle
+        }
+
+        // AcknowledgeInput: the session's member acknowledges one input.
+        // Five transitions answer it, one per case, so the machine always
+        // says what it did. An input a run of the session took is
+        // acknowledged (staged, applied, or consumed and still held), and
+        // so is an urgent operator notice a turn already showed (`Told`),
+        // wherever it stands now. Acknowledging a notice makes it `Told` in
+        // the same step: the member answers what its turn showed it, also
+        // when the run's boundary is applied later or never. An ordinary
+        // input that waits in the queue (a failed run returned it there,
+        // or no run took it yet) or ended without running answers "not
+        // told"; a `Told` notice never does.
+        //
+        // The machine acknowledges only while the runtime serves. In
+        // Initializing and Destroyed an input it holds unacknowledged
+        // answers `Closed` and nothing is written.
+        transition AcknowledgeInput {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input AcknowledgeInput { input_id }
+            guard "not_yet_acknowledged" { !self.input_acknowledged.contains(input_id) }
+            // Keeps this arm apart from the untracked arm: a notice's
+            // standing is held only for an input the machine tracks.
+            guard "input_tracked" { self.input_phases.contains_key(input_id) }
+            guard "a_run_took_the_input" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Staged)
+                || self.input_phases.get_cloned(input_id) == Some(InputPhase::Applied)
+                || self.input_phases.get_cloned(input_id)
+                    == Some(InputPhase::AppliedPendingConsumption)
+                || self.input_phases.get_cloned(input_id) == Some(InputPhase::Consumed)
+                || self.input_operator_notice.get_cloned(input_id)
+                    == Some(OperatorNoticePhase::Told)
+            }
+            update {
+                self.input_acknowledged.insert(input_id);
+                if self.input_operator_notice.contains_key(input_id) {
+                    self.input_operator_notice.insert(input_id, OperatorNoticePhase::Told);
+                }
+            }
+            to Idle
+            emit InputAcknowledgeResolved {
+                input_id: input_id,
+                disposition: InputAcknowledgeDisposition::Acknowledged
+            }
+        }
+
+        transition AcknowledgeInputAlreadyAcknowledged {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on input AcknowledgeInput { input_id }
+            guard "already_acknowledged" { self.input_acknowledged.contains(input_id) }
+            update {}
+            to Idle
+            emit InputAcknowledgeResolved {
+                input_id: input_id,
+                disposition: InputAcknowledgeDisposition::AlreadyAcknowledged
+            }
+        }
+
+        transition AcknowledgeInputNotTold {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on input AcknowledgeInput { input_id }
+            guard "not_yet_acknowledged" { !self.input_acknowledged.contains(input_id) }
+            guard "no_run_took_the_input" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Queued)
+                || self.input_phases.get_cloned(input_id) == Some(InputPhase::Superseded)
+                || self.input_phases.get_cloned(input_id) == Some(InputPhase::Coalesced)
+                || self.input_phases.get_cloned(input_id) == Some(InputPhase::Abandoned)
+            }
+            guard "not_a_told_notice" {
+                self.input_operator_notice.get_cloned(input_id)
+                    != Some(OperatorNoticePhase::Told)
+            }
+            update {}
+            to Idle
+            emit InputAcknowledgeResolved {
+                input_id: input_id,
+                disposition: InputAcknowledgeDisposition::NotTold
+            }
+        }
+
+        transition AcknowledgeInputUntracked {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on input AcknowledgeInput { input_id }
+            guard "not_yet_acknowledged" { !self.input_acknowledged.contains(input_id) }
+            guard "input_untracked" { !self.input_phases.contains_key(input_id) }
+            update {}
+            to Idle
+            emit InputAcknowledgeResolved {
+                input_id: input_id,
+                disposition: InputAcknowledgeDisposition::Untracked
+            }
+        }
+
+        // The acknowledging arm's case where the runtime does not serve:
+        // the same guards, no write, a typed answer.
+        transition AcknowledgeInputClosed {
+            per_phase [Initializing, Destroyed]
+            on input AcknowledgeInput { input_id }
+            guard "not_yet_acknowledged" { !self.input_acknowledged.contains(input_id) }
+            // As for the acknowledging arm: apart from the untracked arm.
+            guard "input_tracked" { self.input_phases.contains_key(input_id) }
+            guard "a_run_took_the_input" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Staged)
+                || self.input_phases.get_cloned(input_id) == Some(InputPhase::Applied)
+                || self.input_phases.get_cloned(input_id)
+                    == Some(InputPhase::AppliedPendingConsumption)
+                || self.input_phases.get_cloned(input_id) == Some(InputPhase::Consumed)
+                || self.input_operator_notice.get_cloned(input_id)
+                    == Some(OperatorNoticePhase::Told)
+            }
+            update {}
+            to Idle
+            emit InputAcknowledgeResolved {
+                input_id: input_id,
+                disposition: InputAcknowledgeDisposition::Closed
+            }
+        }
+
+        // =====================================================================
+        // A sender's record of its own peer sends
+        // =====================================================================
+        //
+        // A session that sent a plain peer message or a peer request can
+        // read, later, what became of it, by the id the send returned. The
+        // receiving runtime answers that read from the row it keeps for the
+        // input; this machine holds only what the sender itself knows: whom
+        // the send went to, when it returned, and the last state that
+        // peer reported. The read asks the recorded addressee and nobody
+        // else, and a send not on record is never asked about.
+        //
+        // The record is bounded by two generations: one takes sends until it
+        // holds 256, then the other is emptied, with its clocks and states,
+        // and takes over. An id already on record is not recorded again.
+        transition PeerSendRecordedRecordingA {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerSendRecorded { corr_id, addressee, sent_at_ms }
+            guard "session_registered" { self.session_id != None }
+            guard "recording_a" { !self.peer_sends_recording_b }
+            guard "not_recorded" {
+                !self.peer_send_addressees_a.contains_key(corr_id)
+                && !self.peer_send_addressees_b.contains_key(corr_id)
+            }
+            update {
+                if 256 > self.peer_send_addressees_a.len() {
+                    self.peer_send_addressees_a.insert(corr_id, addressee);
+                    self.peer_send_sent_at_ms_a.insert(corr_id, sent_at_ms);
+                } else {
+                    self.peer_send_addressees_b = EmptyMap;
+                    self.peer_send_sent_at_ms_b = EmptyMap;
+                    self.peer_send_last_states_b = EmptyMap;
+                    self.peer_send_addressees_b.insert(corr_id, addressee);
+                    self.peer_send_sent_at_ms_b.insert(corr_id, sent_at_ms);
+                    self.peer_sends_recording_b = true;
+                }
+            }
+            to Idle
+        }
+
+        transition PeerSendRecordedRecordingB {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerSendRecorded { corr_id, addressee, sent_at_ms }
+            guard "session_registered" { self.session_id != None }
+            guard "recording_b" { self.peer_sends_recording_b }
+            guard "not_recorded" {
+                !self.peer_send_addressees_a.contains_key(corr_id)
+                && !self.peer_send_addressees_b.contains_key(corr_id)
+            }
+            update {
+                if 256 > self.peer_send_addressees_b.len() {
+                    self.peer_send_addressees_b.insert(corr_id, addressee);
+                    self.peer_send_sent_at_ms_b.insert(corr_id, sent_at_ms);
+                } else {
+                    self.peer_send_addressees_a = EmptyMap;
+                    self.peer_send_sent_at_ms_a = EmptyMap;
+                    self.peer_send_last_states_a = EmptyMap;
+                    self.peer_send_addressees_a.insert(corr_id, addressee);
+                    self.peer_send_sent_at_ms_a.insert(corr_id, sent_at_ms);
+                    self.peer_sends_recording_b = false;
+                }
+            }
+            to Idle
+        }
+
+        // The addressee's report of what became of a send. It is kept only
+        // when the report's verified signer is the peer the send went to; a
+        // report from any other peer, and one for a send not on record,
+        // enables no transition here and changes nothing. A later report
+        // replaces an earlier one, with one exception: an end is not walked
+        // back. Once a state other than `Queued` or `Running` is on record,
+        // a report of `Queued` or `Running` (a read answered before the end
+        // and observed after it) enables no transition; an end may still
+        // replace an end.
+        transition PeerSendStateObservedInA {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerSendStateObserved { corr_id, responder, state }
+            guard "session_registered" { self.session_id != None }
+            guard "responder_is_addressee" {
+                self.peer_send_addressees_a.contains_key(corr_id)
+                && self.peer_send_addressees_a.get(corr_id).get("value") == responder
+            }
+            guard "an_end_is_not_walked_back" {
+                (state != PeerSendState::Queued && state != PeerSendState::Running)
+                || !self.peer_send_last_states_a.contains_key(corr_id)
+                || self.peer_send_last_states_a.get_cloned(corr_id) == Some(PeerSendState::Queued)
+                || self.peer_send_last_states_a.get_cloned(corr_id) == Some(PeerSendState::Running)
+            }
+            update {
+                self.peer_send_last_states_a.insert(corr_id, state);
+            }
+            to Idle
+        }
+
+        transition PeerSendStateObservedInB {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerSendStateObserved { corr_id, responder, state }
+            guard "session_registered" { self.session_id != None }
+            guard "not_recorded_in_a" {
+                !self.peer_send_addressees_a.contains_key(corr_id)
+            }
+            guard "responder_is_addressee" {
+                self.peer_send_addressees_b.contains_key(corr_id)
+                && self.peer_send_addressees_b.get(corr_id).get("value") == responder
+            }
+            guard "an_end_is_not_walked_back" {
+                (state != PeerSendState::Queued && state != PeerSendState::Running)
+                || !self.peer_send_last_states_b.contains_key(corr_id)
+                || self.peer_send_last_states_b.get_cloned(corr_id) == Some(PeerSendState::Queued)
+                || self.peer_send_last_states_b.get_cloned(corr_id) == Some(PeerSendState::Running)
+            }
+            update {
+                self.peer_send_last_states_b.insert(corr_id, state);
+            }
+            to Idle
+        }
+
+        // Declared after every transition 0.9.19 published. A registration's
+        // input recovery discards an
+        // unfinished ephemeral input: it ends with its host, and its stored
+        // row is deleted. When the stored cursor of the run the registration
+        // marked resumable names that input, the run goes on without it (its
+        // content already stands in the run's committed rounds), and the
+        // registration records it here, after MarkRunResumable and in its
+        // phases: the recovery drive reads the record and continues the run
+        // on the inputs the recovery kept. Only for the marked run, and
+        // never for an input the machine tracks (a discarded input is not
+        // recovered into it). Recording an input already recorded changes
+        // nothing. The record is live only and never cleared (see
+        // `recovery_discarded_cursor_inputs`).
+        transition RecordRecoveryDiscardedCursorInput {
+            per_phase [Initializing, Idle, Attached]
+            on input RecordRecoveryDiscardedCursorInput { run_id, input_id }
+            guard "run_is_resumable" { self.resumable_run_id == Some(run_id) }
+            guard "input_not_tracked" { !self.input_phases.contains_key(input_id) }
+            update {
+                self.recovery_discarded_cursor_inputs.insert(input_id);
+            }
+            to Idle
         }
     }
         }

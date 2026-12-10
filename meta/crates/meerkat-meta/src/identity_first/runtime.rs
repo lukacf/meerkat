@@ -56,23 +56,109 @@ use super::types::{
 };
 use crate::actor_loop_health::{ActorLoopHealth, ActorLoopHealthKind, ActorLoopHealthReport};
 use crate::memory::records::{
-    ManifestTier, MemoryAuthor, MemoryId, MemoryKind, MemoryScope, NewMemoryRecord, RecordMeta,
-    UsageEvent,
+    ManifestTier, MemoryAuthor, MemoryId, MemoryKind, MemoryRecordEdit, MemoryScope,
+    NewMemoryRecord, RecordMeta, UsageEvent,
 };
+
+/// Which record a memory request addresses.
+///
+/// `memory_id` is the id of one revision, with the meaning it has always
+/// had: an update of it replaces that revision and is refused when it is not
+/// the record's active one, a forget of it tombstones that revision.
+/// `record_id` is the record's id, which stays the same across updates (the
+/// id of its first revision; the id of any of its revisions names the record
+/// where one is taken): an update edits the record's active revision, a
+/// forget forgets the record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AgentMemoryTarget {
+    /// The request names `memory_id` alone.
+    Revision(MemoryId),
+    /// The request names `record_id` alone.
+    Record(MemoryId),
+    /// The request names both. They must name one record; the request is
+    /// then served as its `memory_id` alone is.
+    Both {
+        memory_id: MemoryId,
+        record_id: MemoryId,
+    },
+}
+
+impl AgentMemoryTarget {
+    /// A stored revision to look up when selecting the request's scope.
+    /// This lookup never replaces the scope check on the actual write.
+    pub(crate) fn scope_lookup_id(&self) -> &str {
+        match self {
+            Self::Revision(id) | Self::Record(id) | Self::Both { memory_id: id, .. } => id,
+        }
+    }
+}
+
+/// Why a memory request that names a target is not served.
+#[derive(Debug)]
+pub(crate) enum AgentMemoryTargetError {
+    /// The request's `memory_id` and `record_id` name different records.
+    Mismatch {
+        memory_id: MemoryId,
+        record_id: MemoryId,
+    },
+    /// The memory provider's own refusal or failure.
+    Memory(AgentMemoryError),
+}
+
+impl From<AgentMemoryError> for AgentMemoryTargetError {
+    fn from(error: AgentMemoryError) -> Self {
+        Self::Memory(error)
+    }
+}
+
+/// What an update of an agent memory record answers
+/// ([`IdentityRuntime::revise_agent_memory_by`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RevisedAgentMemory {
+    /// The id of the revision the update wrote.
+    pub(crate) memory_id: MemoryId,
+    /// The revision the update replaced: the `memory_id` the request named,
+    /// or for a request by `record_id` the record's active revision.
+    pub(crate) supersedes: MemoryId,
+    /// The record's id, where the provider keeps record ids.
+    pub(crate) record_id: Option<MemoryId>,
+}
+
+/// What a forget of an agent memory record answers
+/// ([`IdentityRuntime::forget_agent_memory_target_by`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ForgottenAgentMemory {
+    /// The provider's answer: the revision the forget named or reached, and
+    /// whether it was withdrawn.
+    pub(crate) result: AgentMemoryForgetResult,
+    /// The record's id, where something was withdrawn and the provider keeps
+    /// record ids.
+    pub(crate) record_id: Option<MemoryId>,
+}
 
 mod build_preparation;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod core_views_tests;
 mod created;
 mod declare;
 mod identity_family;
 pub(crate) use identity_family::UNSEATED_RECORD_MAX_AGE;
 mod instruction_append;
+mod launch_preview;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod launch_preview_tests;
 mod lifecycle_projection;
+mod memory_purge;
+mod memory_verdicts;
 mod records;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod roster_pass_tests;
+mod scoped_memory;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod seat_tests;
 mod tool_grant_seat;
 use build_preparation::{admission_door_refusal_of, door_refusal_of};
@@ -80,6 +166,10 @@ pub(crate) use declare::HostedIdentities;
 pub use instruction_append::{
     INSTRUCTIONS_NAMESPACE, RESERVED_INSTRUCTION_NAMESPACE_PREFIX,
     is_reserved_instruction_namespace,
+};
+pub use launch_preview::{
+    LaunchChange, LaunchChangeKind, LaunchChangeReason, LaunchPreview, LaunchPreviewEntry,
+    LaunchRole, LaunchSession, LaunchSessionReason, LaunchSessionState,
 };
 pub(crate) use records::host_pending_members_before_build;
 
@@ -339,6 +429,10 @@ struct SendRequest<'a> {
     /// the input's origin: checked current again under this identity's
     /// lifecycle lock, just before delivery.
     sender: Option<&'a MemberAliasLifecycleTarget>,
+    /// Where the host established a delivery from another mob to come from
+    /// (`None` for every other send): the member's model reads the host row
+    /// for it right before the content.
+    source: Option<crate::cross_mob_source::ReceivingReport>,
 }
 
 /// Budget for ONE managed-topology wiring call to the session bridge (a wire,
@@ -476,6 +570,14 @@ struct ConsoleHumanSend<'a> {
     /// The sender label the agent's model reads right before the message
     /// (only on the local host-human lane).
     sender_label: Option<&'a meerkat_mob::SenderLabel>,
+    /// The operator's urgent notice mark, carried to the member's
+    /// admission (only on the local host-human lane; every other lane
+    /// refuses the send).
+    operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
+    /// Who waits on the send's turn: a person, or no one for a schedule's
+    /// fire (only on the local host-human lane; every other lane delivers
+    /// the content as it does without it).
+    waiter: crate::console_aggregator::ConsoleSendWaiter,
 }
 
 enum DeliveryPreparation<'a> {
@@ -1931,6 +2033,11 @@ const CANDIDATE_RESUME_MEMBER: &str =
 /// The operation a candidate launch refuses a pending fresh first-boot row
 /// with.
 const CANDIDATE_FIRST_BOOT_FRESH: &str = "carrying it out on a candidate launch";
+/// The operation a candidate launch whose mob reads stopped refuses each
+/// identity of its roster with: nothing was weighed
+/// ([`DeferredIdentityReason::MobStopped`]).
+const CANDIDATE_MOB_STOPPED: &str =
+    "apply the roster, on a candidate launch whose mob reads stopped, to";
 
 /// Why a candidate launch deferred an identity to the authoritative launch,
 /// when `error` is the candidate's refusal of a roster change; `None` for
@@ -1945,6 +2052,7 @@ pub(super) fn candidate_deferral_of(
             CANDIDATE_MOVE_ROLE => Some(DeferredIdentityReason::MoveRole),
             CANDIDATE_FRESH_SESSION => Some(DeferredIdentityReason::FreshSession),
             CANDIDATE_RESUME_MEMBER => Some(DeferredIdentityReason::ResumeMember),
+            CANDIDATE_MOB_STOPPED => Some(DeferredIdentityReason::MobStopped),
             _ => None,
         },
         IdentityRuntimeError::FirstBootRowPending { operation, .. }
@@ -1953,6 +2061,32 @@ pub(super) fn candidate_deferral_of(
             Some(DeferredIdentityReason::FirstBootFresh)
         }
         _ => None,
+    }
+}
+
+/// The one predicate of a candidate launch whose mob reads stopped:
+/// `candidate` says the launch does not speak for its composition, and
+/// `mob` is its mob. A candidate lifts no stopped mob, and a stopped mob
+/// declares, seats and ends nothing, so such a launch asks Core for none of
+/// it: its roster pass defers every identity to the authoritative launch
+/// unweighed ([`DeferredIdentityReason::MobStopped`]), and neither it nor
+/// the activation without an identity context asks Core to seat the
+/// identities owed their seat. `false` when the mob's phase does not read.
+pub(crate) async fn candidate_launch_over_stopped_mob(
+    candidate: bool,
+    mob: &meerkat_mob::MobHandle,
+) -> bool {
+    candidate && matches!(mob.status().await, Ok(meerkat_mob::MobState::Stopped))
+}
+
+/// The refusal a candidate launch whose mob reads stopped answers
+/// `identity` with: its roster was not weighed
+/// ([`DeferredIdentityReason::MobStopped`]).
+pub(super) fn candidate_mob_stopped(identity: &AgentIdentity) -> IdentityRuntimeError {
+    IdentityRuntimeError::InvalidState {
+        identity: identity.clone(),
+        state: IdentityLifecycleState::Dormant,
+        operation: CANDIDATE_MOB_STOPPED,
     }
 }
 
@@ -1971,7 +2105,8 @@ fn log_candidate_deferral_census(status: &IdentityBootstrapStatus) {
         deferred = deferred.len(),
         identities = %deferred.join(", "),
         "candidate launch roster census: these identities are deferred to the authoritative \
-         launch, whose wake creates, moves, freshly starts or resumes them; they are not broken"
+         launch, whose wake creates, moves, freshly starts or resumes them, or which lifts the \
+         stopped mob the roster was not weighed against; they are not broken"
     );
 }
 
@@ -2480,14 +2615,15 @@ impl IdentityFirstRuntimeContext {
         &self,
     ) -> Result<(Vec<DurableAgentSpec>, Vec<ManagedPeerEdge>), IdentityRuntimeError> {
         let previous_identities = self.runtime.registered_identities().await;
-        let roster = self
-            .roster_provider
-            .roster(&RosterContext {
+        let roster = super::contracts::taken_roster(
+            self.roster_provider.as_ref(),
+            &RosterContext {
                 mob_definition: self.mob_definition.clone(),
                 previous_identities,
-            })
-            .await
-            .map_err(|error| IdentityRuntimeError::Internal(format!("roster provider: {error}")))?;
+            },
+        )
+        .await
+        .map_err(|error| IdentityRuntimeError::Internal(format!("roster provider: {error}")))?;
         // Every identity the runtime serves: the roster's, and the ones
         // registered from their rows in the mob's identity store, each once
         // (a row is its identity's one owner, also while the roster still
@@ -3324,6 +3460,44 @@ impl IdentityFirstRuntimeContext {
         self.runtime
             .begin_identity_bootstrap(generation, self.bootstrap_mode.clone(), &tracked)
             .await;
+        // A candidate launch whose mob reads stopped weighs nothing: Core
+        // is asked for no declaration, since a stopped mob refuses the apply
+        // at its opening, which would read every identity broken from an
+        // apply that was never made. Every identity the pass tracks is
+        // deferred to the authoritative launch, which lifts the mob and
+        // applies the roster. A held setup is not this case: it creates its
+        // members held or fails, and a candidate creates none, so it goes
+        // on to its own refusal.
+        if self.runtime.held_create_pass().is_none()
+            && self.runtime.candidate_over_stopped_mob().await
+        {
+            let result = match super::orchestrator::defer_roster_over_stopped_mob(
+                &self.runtime,
+                roster,
+                &row_specs,
+                self.topology_provider.as_deref(),
+            )
+            .await
+            {
+                Ok(mut result) => {
+                    result.roster_listings_superseded = roster_listings_superseded;
+                    result
+                }
+                Err(error) => {
+                    self.runtime.fail_identity_bootstrap(generation, &error);
+                    return Err(error);
+                }
+            };
+            self.runtime
+                .install_identity_bootstrap(
+                    generation,
+                    self.bootstrap_mode.clone(),
+                    &tracked,
+                    &result,
+                )
+                .await;
+            return Ok(result);
+        }
         // A candidate launch applies no roster change: Core refuses its
         // declarations, and the pass logs what the authoritative launch
         // would retire or move.
@@ -3421,13 +3595,14 @@ impl IdentityFirstRuntimeContext {
             self.runtime.fail_identity_bootstrap(generation, &error);
             return Err(error);
         }
-        let roster = match self
-            .roster_provider
-            .roster(&RosterContext {
+        let roster = match super::contracts::taken_roster(
+            self.roster_provider.as_ref(),
+            &RosterContext {
                 mob_definition: self.mob_definition.clone(),
                 previous_identities: Vec::new(),
-            })
-            .await
+            },
+        )
+        .await
         {
             Ok(roster) => roster,
             Err(err) => {
@@ -3821,6 +3996,17 @@ pub struct IdentityRuntime {
     unseated_records: StdMutex<identity_family::UnseatedRecords>,
     bootstrap_status: watch::Sender<IdentityBootstrapStatus>,
     bootstrap_generation: StdMutex<u64>,
+    /// The head of Core's member lifecycle journal that the pass which
+    /// published the current bootstrap snapshot read before it read Core's
+    /// entries. A seat Core journaled at or below it told that pass nothing
+    /// new; a seat above it is one Core made after the pass's reads
+    /// ([`Self::raise_bootstrap_entry_at_core_seat`]). `None` from the
+    /// moment a pass is pending until it publishes its snapshot (so also
+    /// after a pass that failed before it published), and for a pass whose
+    /// read of the head failed: no seat raises an entry of such a snapshot.
+    /// Set with the snapshot, and dropped by the pending step, under the
+    /// generation's lock.
+    bootstrap_seen_through: StdMutex<Option<super::bridge::MemberLifecycleJournalHead>>,
     bootstrap_controller: Mutex<()>,
     /// The held bootstrap pass in progress, if any: fresh creations of its
     /// roster identities are held until the pass decides them.
@@ -3865,6 +4051,17 @@ pub struct IdentityRuntime {
     /// The records of [`Self::identity_records`] for a runtime without a
     /// durable store, and the rotation intents this process is driving.
     process_identity_records: Arc<crate::runtime::InMemoryMetadataStore>,
+    /// What this runtime remembers of the tool records it wrote for each
+    /// identity while a build preparer was bound to it, kept in this process
+    /// only: the record a warm answers at once for a member inside a run,
+    /// when it is of the member's session (`tool_record_of_session`), and
+    /// how often it was dropped because the member was built again or its
+    /// customizer tools were published (`forget_written_tools`). The store
+    /// is not read for that answer. Other processes over the same state
+    /// directory write it too (the launch before this one, a candidate
+    /// launch), and a record of theirs describes a member this process did
+    /// not build.
+    written_tools: StdMutex<BTreeMap<AgentIdentity, records::WrittenTools>>,
     /// Test seam: runs in a held bootstrap right after its freshness read.
     #[cfg(test)]
     held_after_freshness_hook: StdMutex<Option<HeldFreshnessHook>>,
@@ -4229,6 +4426,36 @@ pub(crate) struct DispatchOutcome {
     pub(crate) incarnation: CapturedIncarnation,
     /// `Some` exactly when the dispatch asked to track its turn.
     turn: Option<TurnTracking>,
+}
+
+/// A reader of one delivery to an identity's member, asked before the
+/// delivery is prepared or admitted
+/// ([`IdentityRuntime::dispatch_member_alias_read_before_admission`]).
+///
+/// The reader is asked under the identity's lifecycle lock, once Core's
+/// member for the delivery is known: the member the delivery is then made
+/// to, by its runtime id. So what the reader says of that member holds for
+/// the member the delivery reaches, or Core refuses the delivery.
+#[async_trait::async_trait]
+pub(crate) trait DeliveryReader: Send + Sync {
+    /// Whether the delivery goes on to the member seated at `generation`.
+    /// `None`: Core binds the member to no session scope, so its
+    /// generation is not told here. A reader that answers `false` keeps
+    /// why itself: nothing is prepared or admitted for the delivery.
+    async fn lets_through(&self, generation: Option<meerkat_mob::Generation>) -> bool;
+}
+
+/// What became of a delivery a [`DeliveryReader`] was asked about.
+pub(crate) enum ReadDelivery<T> {
+    /// The reader let it through and it was made.
+    Made(T),
+    /// The reader stopped it: nothing was prepared or admitted.
+    Stopped,
+    /// Core's member for the delivery changed while it was read (the scope
+    /// Core answered is another member's than the member the delivery is
+    /// bound to): the reader was not asked, and nothing was prepared or
+    /// admitted.
+    MemberChanged,
 }
 
 /// Exact result of the one wake door shared by eager boot, lazy foreground
@@ -4841,6 +5068,7 @@ impl IdentityRuntime {
             unseated_records: StdMutex::new(identity_family::UnseatedRecords::default()),
             bootstrap_status,
             bootstrap_generation: StdMutex::new(0),
+            bootstrap_seen_through: StdMutex::new(None),
             bootstrap_controller: Mutex::new(()),
             held_create_pass: StdMutex::new(None),
             host_held: StdMutex::new(BTreeSet::new()),
@@ -4854,6 +5082,7 @@ impl IdentityRuntime {
             first_boot_status: StdMutex::new(Vec::new()),
             identity_records: StdRwLock::new(None),
             process_identity_records: Arc::new(crate::runtime::InMemoryMetadataStore::new()),
+            written_tools: StdMutex::new(BTreeMap::new()),
             #[cfg(test)]
             held_after_freshness_hook: StdMutex::new(None),
             #[cfg(test)]
@@ -5061,10 +5290,15 @@ impl IdentityRuntime {
         true
     }
 
+    /// Publish a pass's snapshot, with the head of Core's member lifecycle
+    /// journal the pass read before its reads of Core's entries
+    /// (`seen_through`; `None` for a pending snapshot and for a head that did
+    /// not read), in one step under the generation's lock.
     fn replace_bootstrap_status(
         &self,
         expected_generation: u64,
         mut status: IdentityBootstrapStatus,
+        seen_through: Option<super::bridge::MemberLifecycleJournalHead>,
     ) -> bool {
         let current_generation = self
             .bootstrap_generation
@@ -5079,6 +5313,10 @@ impl IdentityRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        *self
+            .bootstrap_seen_through
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = seen_through;
         self.bootstrap_status.send_replace(status);
         true
     }
@@ -5167,7 +5405,8 @@ impl IdentityRuntime {
         // the aggregate states themselves happen to look ready.
         status.complete = false;
         status.ready = false;
-        self.replace_bootstrap_status(generation, status);
+        // A pending snapshot: no seat raises an entry of it.
+        self.replace_bootstrap_status(generation, status, None);
     }
 
     fn begin_identity_bootstrap_pending(&self, mode: IdentityBootstrapMode) -> u64 {
@@ -5180,6 +5419,14 @@ impl IdentityRuntime {
             *generation = 1;
         }
         let current_generation = *generation;
+        // The head the previous pass read goes with that pass's standing:
+        // from here until this pass publishes its own snapshot, no seat
+        // raises an entry. A pass that fails before its reads so keeps no
+        // earlier head beside its failure stamps.
+        *self
+            .bootstrap_seen_through
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.bootstrap_status.send_modify(|snapshot| {
             snapshot.mode = mode;
             snapshot.complete = false;
@@ -5327,6 +5574,16 @@ impl IdentityRuntime {
             first_boot_pending: Vec::new(),
             deferred: Vec::new(),
         };
+        // The head of Core's member lifecycle journal, read before the pass
+        // reads Core's entries: a seat Core journals after it is one those
+        // reads may not show, and the lifecycle projection raises the
+        // identity's entry at such a seat
+        // ([`Self::raise_bootstrap_entry_at_core_seat`]). A head that does
+        // not read leaves the snapshot to the next pass.
+        let seen_through = match self.bridge.as_ref() {
+            Some(bridge) => bridge.member_lifecycle_journal_head().await.ok(),
+            None => None,
+        };
         // One read of Core's member history serves every identity of the
         // pass, beside one read of Core's entry of each. A failed read is the
         // pass's own error, so the snapshot is never ready on a read that
@@ -5349,6 +5606,14 @@ impl IdentityRuntime {
                 None
             }
         };
+        // The identities whose wake this pass met refused for a cause that
+        // clears on its own: broken in the pass's snapshot, and asked again
+        // by the pass's warm.
+        let mut asked_again_by_warm = BTreeSet::new();
+        // The identities the pass settles broken because Core holds no
+        // member of them (below): Core's entry of each is read once more
+        // after the snapshot is published.
+        let mut settled_unseated = Vec::new();
         for spec in roster {
             let refusal = result.outcomes.get(&spec.identity).and_then(|outcome| {
                 if let super::orchestrator::RestoreOutcome::Refused(error) = outcome {
@@ -5368,6 +5633,12 @@ impl IdentityRuntime {
                 continue;
             }
             let broken_outcome = refusal.map(ToString::to_string);
+            // A refused wake settles the identity broken for this pass
+            // (below). When the refusal clears on its own, the same request
+            // made again can succeed, so the pass's warm makes it once more.
+            if refusal.is_some_and(|error| error.clears_on_its_own()) {
+                asked_again_by_warm.insert(spec.identity.clone());
+            }
             let facts = match history.as_ref() {
                 Some(history) => match self.core_view_facts(&spec.identity, history.as_ref()).await
                 {
@@ -5408,6 +5679,7 @@ impl IdentityRuntime {
                 && !result.outcomes.contains_key(&spec.identity)
                 && let Some(refusal) = self.unseated_refusal(&spec.identity).await
             {
+                settled_unseated.push(spec.identity.clone());
                 (IdentityBootstrapState::Broken, Some(refusal.to_string()))
             } else {
                 (state, error)
@@ -5435,8 +5707,24 @@ impl IdentityRuntime {
             .sort_by(|left, right| left.identity.cmp(&right.identity));
         status.refresh_aggregates();
         log_candidate_deferral_census(&status);
-        if !self.replace_bootstrap_status(generation, status.clone()) {
+        if !self.replace_bootstrap_status(generation, status.clone(), seen_through) {
             return;
+        }
+        // The pass read Core's entry of each identity it settled broken for
+        // the member Core did not hold, and published only now. A seat Core
+        // made in between is one the lifecycle projection may have run before
+        // this snapshot existed, and no later journal fact comes for it. So
+        // Core's entry of each is read once more: an identity Core now holds
+        // a member of reads active. Core's entry is the state Core last
+        // published, which can trail its journal by the step it is
+        // committing: a seat inside that one step is left to the next pass.
+        for identity in &settled_unseated {
+            if matches!(
+                self.core_entry_state(identity).await,
+                Ok(IdentityLifecycleState::Active)
+            ) {
+                self.raise_bootstrap_entry_of_live_member(identity);
+            }
         }
 
         let Some(concurrency) = warm_concurrency else {
@@ -5448,11 +5736,18 @@ impl IdentityRuntime {
         // reads active, so the warm leaves its bootstrap entry as it is and
         // the pass is ready without it; an identity the pass left unseated
         // (a placed or externally bound one under a lazy mode) reads active
-        // once the warm makes it a member.
+        // once the warm makes it a member. An identity whose wake the pass
+        // met refused for a cause that clears on its own is asked once more:
+        // it reads active when Core now makes or answers it live, and stays
+        // broken with the pass's cause when Core refuses again. Every other
+        // broken identity is left as the pass settled it.
         let identities = status
             .identities
             .iter()
-            .filter(|(_, entry)| entry.state != IdentityBootstrapState::Broken)
+            .filter(|(identity, entry)| {
+                entry.state != IdentityBootstrapState::Broken
+                    || asked_again_by_warm.contains(*identity)
+            })
             .map(|(identity, _)| identity.clone())
             .collect::<Vec<_>>();
         if identities.is_empty() {
@@ -5791,6 +6086,24 @@ impl IdentityRuntime {
         identity: &AgentIdentity,
         draft: &mut AgentBuildDraft,
     ) {
+        self.publish_customizer_tools_recording(identity, draft, None)
+            .await;
+    }
+
+    /// [`Self::publish_customizer_tools`] for a member Core built on
+    /// `held_session`: when Core holds the member for unpublished tools, what
+    /// the member offers now that they are published is written to its tool
+    /// record before the hold is released (the build preparer's
+    /// `record_live_tools`). A held member starts no run, so its session
+    /// takes that read; once released, its session takes no read until the
+    /// run the release let start has ended, so a read made after the release
+    /// could wait for that whole run.
+    async fn publish_customizer_tools_recording(
+        &self,
+        identity: &AgentIdentity,
+        draft: &mut AgentBuildDraft,
+        held_session: Option<&SessionId>,
+    ) {
         self.publish_customizer_tools_unreleased(identity, draft)
             .await;
         // A candidate launch releases nothing: its members' runs belong to
@@ -5825,6 +6138,15 @@ impl IdentityRuntime {
             }
         };
         if held && let Some(bridge) = self.bridge.as_ref() {
+            // Before the release: the member is held, so its session is not
+            // inside a run and answers the read.
+            if let Some(session_id) = held_session
+                && let Some(preparer) = self.member_build_preparer()
+            {
+                preparer
+                    .record_live_tools(self, identity, session_id.clone())
+                    .await;
+            }
             let member_id = crate::member_comms_id::mob_member_id(identity.as_str());
             if let Err(error) = bridge
                 .release_member_run_starts_for_published_tools(&member_id)
@@ -5849,7 +6171,10 @@ impl IdentityRuntime {
 
     /// [`Self::publish_customizer_tools`] without the release: for a build
     /// Core is about to perform, which starts with no hold. The publication
-    /// clears the identity's last customizer failure.
+    /// clears the identity's last customizer failure, and drops the tool
+    /// record this runtime remembered writing for the identity
+    /// ([`Self::forget_written_tools`]): what the member offers changed with
+    /// the publication.
     async fn publish_customizer_tools_unreleased(
         &self,
         identity: &AgentIdentity,
@@ -5859,6 +6184,7 @@ impl IdentityRuntime {
             return;
         };
         let entry = registry.publish(identity, draft.local_external_tools.dispatcher());
+        self.forget_written_tools(identity);
         draft.local_external_tools = super::types::LocalExternalToolOverlay::new(entry);
         self.customizer_failures
             .write()
@@ -5976,7 +6302,10 @@ impl IdentityRuntime {
     /// yet. Core holds its run starts until they are published, and nothing
     /// rebuilds a live member, so no build preparation reaches it: the next
     /// composition, its build's report, or its wake or delivery here,
-    /// publishes them. The publication releases the hold.
+    /// publishes them. The publication writes what the member then offers to
+    /// its tool record, when `session_id` names the member's session, and
+    /// releases the hold after that
+    /// ([`Self::publish_customizer_tools_recording`]).
     ///
     /// While they cannot be published the wake or delivery is refused, so
     /// nothing is admitted behind the hold: a refused build answers
@@ -6068,7 +6397,8 @@ impl IdentityRuntime {
         };
         match customize_result {
             Ok(()) => {
-                self.publish_customizer_tools(identity, &mut draft).await;
+                self.publish_customizer_tools_recording(identity, &mut draft, session_id)
+                    .await;
                 // A release that failed keeps the identity pending (and the
                 // member held): nothing is admitted behind it.
                 match self.customizer_tools_pending_for(identity) {
@@ -6118,6 +6448,12 @@ impl IdentityRuntime {
     /// respawns none, creates none and moves none to another role, and
     /// logs what it would have changed
     /// ([`Self::census_roster_changes_for_candidate`]).
+    ///
+    /// The unified runtime marks it when an identity context is installed
+    /// on a runtime that does not speak for its composition, so the mark
+    /// follows the runtime's own authority whoever built the context. The
+    /// builder and the gateway also mark the runtimes they build; those
+    /// marks say the same and are harmless.
     pub(crate) fn mark_candidate_launch(&self) {
         self.candidate_launch.store(true, Ordering::Release);
     }
@@ -6126,6 +6462,20 @@ impl IdentityRuntime {
     /// ([`Self::mark_candidate_launch`]).
     pub(crate) fn is_candidate_launch(&self) -> bool {
         self.candidate_launch.load(Ordering::Acquire)
+    }
+
+    /// Whether this runtime serves a candidate launch whose mob reads
+    /// stopped ([`candidate_launch_over_stopped_mob`]), read from the mob
+    /// handle its runtime services hold. `false` when the services hold no
+    /// handle.
+    pub(crate) async fn candidate_over_stopped_mob(&self) -> bool {
+        if !self.is_candidate_launch() {
+            return false;
+        }
+        let Some(mob) = self.runtime_services.mob_handle() else {
+            return false;
+        };
+        candidate_launch_over_stopped_mob(true, &mob).await
     }
 
     pub async fn set_agent_memory(&self, injector: Option<AgentMemoryRuntimeInjector>) {
@@ -6287,18 +6637,437 @@ impl IdentityRuntime {
             realm: realm.to_string(),
             identity: identity.as_str().to_string(),
         };
-        let record = NewMemoryRecord {
-            kind: MemoryKind::Fact,
-            title: memory.title,
-            description: String::new(),
-            body: memory.body,
-            tags: memory.tags,
-            evidence: Vec::new(),
-            verification: None,
-        };
-        provider
-            .supersede_by(&scope, memory_id, record, author)
+        Self::replace_revision(&provider, &scope, memory_id, memory, author)
             .await
+            .map(|revised| revised.memory_id)
+    }
+
+    /// Replace the revision `memory_id` with one that holds `memory`'s title,
+    /// body and tags: the update of a request by `memory_id`.
+    ///
+    /// The store's own supersede writes it, so `memory_id` must be the
+    /// record's active revision, and the answer names the new revision.
+    /// Where the provider keeps whole records and `memory_id` is the active
+    /// revision, every field the request cannot name (the kind, the
+    /// description, and what backs an unchanged body) is carried from it by
+    /// the store's own edit rule ([`MemoryRecordEdit::applied_to`]).
+    /// Otherwise the new revision holds kind `fact` and no description, and
+    /// the store refuses or takes it as it always did.
+    async fn replace_revision(
+        provider: &Arc<dyn AgentMemoryProvider>,
+        scope: &MemoryScope,
+        memory_id: &str,
+        memory: NewAgentMemory,
+        author: MemoryAuthor,
+    ) -> Result<RevisedAgentMemory, AgentMemoryError> {
+        let active = if provider.supports_whole_records() {
+            provider
+                .read_whole(scope, memory_id)
+                .await?
+                .filter(|whole| whole.record.id == memory_id)
+        } else {
+            None
+        };
+        let (record, record_id) = match active {
+            Some(whole) => (
+                Self::edit_of(memory).applied_to(&whole.record),
+                Some(whole.record_id),
+            ),
+            None => (
+                NewMemoryRecord {
+                    kind: MemoryKind::Fact,
+                    title: memory.title,
+                    description: String::new(),
+                    body: memory.body,
+                    tags: memory.tags,
+                    evidence: Vec::new(),
+                    verification: None,
+                },
+                None,
+            ),
+        };
+        let new_id = provider
+            .supersede_by(scope, memory_id, record, author)
+            .await?;
+        Ok(RevisedAgentMemory {
+            memory_id: new_id,
+            supersedes: memory_id.to_string(),
+            record_id,
+        })
+    }
+
+    /// The field-level edit an update request names: its title, body and
+    /// tags.
+    fn edit_of(memory: NewAgentMemory) -> MemoryRecordEdit {
+        MemoryRecordEdit {
+            title: Some(memory.title),
+            body: Some(memory.body),
+            tags: Some(memory.tags),
+            ..MemoryRecordEdit::default()
+        }
+    }
+
+    /// Whether a request that names both a `memory_id` and a `record_id`
+    /// names one record of `scope` with them.
+    ///
+    /// Each id is resolved in the requested scope alone
+    /// ([`Self::record_id_in_scope`]), so two ids of another identity's
+    /// record are answered as two ids no record has.
+    async fn name_one_record(
+        provider: &Arc<dyn AgentMemoryProvider>,
+        scope: &MemoryScope,
+        memory_id: &str,
+        record_id: &str,
+    ) -> Result<(), AgentMemoryTargetError> {
+        let of_the_revision = Self::record_id_in_scope(provider, scope, memory_id).await?;
+        let of_the_record = Self::record_id_in_scope(provider, scope, record_id).await?;
+        if of_the_revision == of_the_record {
+            return Ok(());
+        }
+        Err(AgentMemoryTargetError::Mismatch {
+            memory_id: memory_id.to_string(),
+            record_id: record_id.to_string(),
+        })
+    }
+
+    /// The id of the record `id` names in `scope`: the record's id when `id`
+    /// is a revision of `scope`, and `id` itself when it is no revision of
+    /// that scope (no record has it, or a record of another scope does).
+    ///
+    /// The provider must prove the lineage in this scope. A store that can
+    /// read only active whole records need not identify inactive revisions.
+    async fn record_id_in_scope(
+        provider: &Arc<dyn AgentMemoryProvider>,
+        scope: &MemoryScope,
+        id: &str,
+    ) -> Result<MemoryId, AgentMemoryError> {
+        Ok(provider
+            .record_id_of_scope_revision(scope, id)
+            .await?
+            .unwrap_or_else(|| id.to_string()))
+    }
+
+    /// The revision a forget by `record_id` withdrew, read after the store's
+    /// own operation: the store resolves the record's active revision again
+    /// when it forgets, so an update that lands between this runtime's read
+    /// and the forget makes it withdraw a later revision than `read_active`.
+    /// The withdrawn one is the tombstoned revision at the end of the
+    /// `superseded by` steps from `read_active`. `None` when the provider
+    /// cannot read one revision, or the steps end elsewhere.
+    async fn withdrawn_revision(
+        provider: &Arc<dyn AgentMemoryProvider>,
+        scope: &MemoryScope,
+        read_active: &str,
+    ) -> Option<MemoryId> {
+        use crate::memory::records::RecordStatus;
+
+        /// More updates than can land between one read and one forget.
+        const STEPS: usize = 32;
+        let revisions = provider.as_memory_panel_store()?;
+        let mut revision = read_active.to_string();
+        for _ in 0..STEPS {
+            let row = revisions
+                .record_by_id(scope.realm(), &revision)
+                .await
+                .ok()??;
+            if row.scope != *scope || row.id != revision {
+                return None;
+            }
+            match row.status {
+                RecordStatus::Tombstoned => return Some(revision),
+                RecordStatus::Superseded { by } => revision = by,
+                RecordStatus::Active | RecordStatus::Quarantined { .. } => return None,
+            }
+        }
+        None
+    }
+
+    /// A request by `record_id` needs a provider that keeps record ids.
+    fn record_ids_kept(provider: &Arc<dyn AgentMemoryProvider>) -> Result<(), AgentMemoryError> {
+        if provider.supports_whole_records() {
+            return Ok(());
+        }
+        Err(AgentMemoryError::Unsupported(
+            "the memory provider keeps no record ids: name the record by `memory_id`".to_string(),
+        ))
+    }
+
+    /// Update the record a request addresses, recorded as written by
+    /// `author`: the revision it wrote, the one it replaced and the record's
+    /// id.
+    ///
+    /// A request by `memory_id` is the update it always was
+    /// ([`Self::replace_revision`]). A request by `record_id` edits the
+    /// record's active revision, whichever revision's id it holds; a record
+    /// that has none (unknown, forgotten, held for review, another
+    /// identity's) is refused. A request that names both is served by its
+    /// `memory_id` once both name one record.
+    pub(crate) async fn revise_agent_memory_by(
+        &self,
+        realm: &str,
+        identity: &AgentIdentity,
+        target: &AgentMemoryTarget,
+        memory: NewAgentMemory,
+        author: MemoryAuthor,
+    ) -> Result<RevisedAgentMemory, AgentMemoryTargetError> {
+        let provider = self.agent_memory_for_write(identity).await?;
+        let scope = MemoryScope::Identity {
+            realm: realm.to_string(),
+            identity: identity.as_str().to_string(),
+        };
+        let memory_id = match target {
+            AgentMemoryTarget::Revision(memory_id) => memory_id,
+            AgentMemoryTarget::Both {
+                memory_id,
+                record_id,
+            } => {
+                Self::record_ids_kept(&provider)?;
+                Self::name_one_record(&provider, &scope, memory_id, record_id).await?;
+                memory_id
+            }
+            AgentMemoryTarget::Record(record_id) => {
+                Self::record_ids_kept(&provider)?;
+                let whole = provider
+                    .read_whole(&scope, record_id)
+                    .await?
+                    .ok_or_else(|| {
+                        AgentMemoryError::InvalidRecord(format!(
+                            "record '{record_id}' has no active revision in the requested \
+                             scope: it is unknown, was forgotten or is held for review"
+                        ))
+                    })?;
+                // The store's supersede names the exact revision that was
+                // read: an edit that lands between the read and the write
+                // leaves it not active, and the write is refused.
+                let superseded = whole.record.id.clone();
+                let record = Self::edit_of(memory).applied_to(&whole.record);
+                let new_id = provider
+                    .supersede_by(&scope, &superseded, record, author)
+                    .await?;
+                return Ok(RevisedAgentMemory {
+                    memory_id: new_id,
+                    supersedes: superseded,
+                    record_id: Some(whole.record_id),
+                });
+            }
+        };
+        Ok(Self::replace_revision(&provider, &scope, memory_id, memory, author).await?)
+    }
+
+    /// Forget what a request addresses, recorded as done by `author`.
+    ///
+    /// A request by `memory_id` is the forget it always was: that revision
+    /// is tombstoned, whether or not it is the record's active one. A
+    /// request by `record_id` forgets the record: its active revision,
+    /// whichever revision's id it holds (or the named revision itself while
+    /// it is held for review). A request that names both is served by its
+    /// `memory_id` once both name one record.
+    pub(crate) async fn forget_agent_memory_target_by(
+        &self,
+        realm: &str,
+        identity: &AgentIdentity,
+        target: &AgentMemoryTarget,
+        author: MemoryAuthor,
+    ) -> Result<ForgottenAgentMemory, AgentMemoryTargetError> {
+        let provider = self.agent_memory_for_write(identity).await?;
+        let scope = MemoryScope::Identity {
+            realm: realm.to_string(),
+            identity: identity.as_str().to_string(),
+        };
+        Self::forget_resolved_target(provider, scope, Some(identity), target, author).await
+    }
+
+    pub(crate) async fn forget_scoped_agent_memory_target_by(
+        &self,
+        scope: &MemoryScope,
+        target: &AgentMemoryTarget,
+        author: MemoryAuthor,
+    ) -> Result<ForgottenAgentMemory, AgentMemoryTargetError> {
+        let provider = self.scoped_agent_memory().await?;
+        Self::forget_resolved_target(provider, scope.clone(), None, target, author).await
+    }
+
+    async fn forget_resolved_target(
+        provider: Arc<dyn AgentMemoryProvider>,
+        scope: MemoryScope,
+        plain_identity: Option<&AgentIdentity>,
+        target: &AgentMemoryTarget,
+        author: MemoryAuthor,
+    ) -> Result<ForgottenAgentMemory, AgentMemoryTargetError> {
+        let realm = scope.realm();
+        let memory_id = match target {
+            AgentMemoryTarget::Revision(memory_id) => memory_id,
+            AgentMemoryTarget::Both {
+                memory_id,
+                record_id,
+            } => {
+                Self::record_ids_kept(&provider)?;
+                Self::name_one_record(&provider, &scope, memory_id, record_id).await?;
+                memory_id
+            }
+            AgentMemoryTarget::Record(record_id) => {
+                Self::record_ids_kept(&provider)?;
+                // An older provider can only identify a withdrawn revision
+                // from the read before its operation and a later readback.
+                let active = provider.read_whole(&scope, record_id).await?;
+                let (forgotten, withdrawn) = provider
+                    .forget_record_with_revision_authored(&scope, record_id, author)
+                    .await?;
+                if !forgotten.deleted {
+                    return Ok(ForgottenAgentMemory {
+                        result: forgotten,
+                        record_id: None,
+                    });
+                }
+                // Prefer the write's own receipt, even when an edit changed
+                // the active revision since the read above.
+                if let Some(revision) = withdrawn {
+                    return Ok(ForgottenAgentMemory {
+                        result: AgentMemoryForgetResult {
+                            memory_id: revision,
+                            deleted: true,
+                        },
+                        record_id: Some(forgotten.memory_id),
+                    });
+                }
+                // A record that was held for review has no active revision:
+                // the store names the held revision it withdrew, which is
+                // the record's only one. Otherwise the answer names the
+                // revision the store did withdraw, read back after its
+                // operation, or the id the request named when the provider
+                // cannot say which one that was.
+                let (revision, record) = match active {
+                    Some(whole) => (
+                        Self::withdrawn_revision(&provider, &scope, &whole.record.id)
+                            .await
+                            .unwrap_or_else(|| record_id.clone()),
+                        whole.record_id,
+                    ),
+                    None => (forgotten.memory_id.clone(), forgotten.memory_id),
+                };
+                return Ok(ForgottenAgentMemory {
+                    result: AgentMemoryForgetResult {
+                        memory_id: revision,
+                        deleted: true,
+                    },
+                    record_id: Some(record),
+                });
+            }
+        };
+        let result = match plain_identity {
+            Some(identity) => {
+                provider
+                    .forget_by(realm, identity, memory_id, author)
+                    .await?
+            }
+            None => provider.forget_authored(&scope, memory_id, author).await?,
+        };
+        let record_id = if result.deleted {
+            Self::record_ids_among(&provider, realm, std::slice::from_ref(&result.memory_id))
+                .await
+                .and_then(|mut record_ids| record_ids.pop())
+        } else {
+            None
+        };
+        Ok(ForgottenAgentMemory { result, record_id })
+    }
+
+    /// The record id of each of the revisions `revisions` of `realm`, in
+    /// order. `None` when the provider keeps no record ids or cannot say
+    /// now: an answer then carries no record id, and is otherwise whole.
+    async fn record_ids_among(
+        provider: &Arc<dyn AgentMemoryProvider>,
+        realm: &str,
+        revisions: &[MemoryId],
+    ) -> Option<Vec<MemoryId>> {
+        if revisions.is_empty() || !provider.supports_whole_records() {
+            return None;
+        }
+        match provider.record_ids(realm, revisions).await {
+            Ok(record_ids) if record_ids.len() == revisions.len() => Some(record_ids),
+            Ok(record_ids) => {
+                tracing::warn!(
+                    asked = revisions.len(),
+                    answered = record_ids.len(),
+                    "agent memory answer carries no record ids: the provider answered another \
+                     number of ids than it was asked"
+                );
+                None
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "agent memory answer carries no record ids: the provider could not read them"
+                );
+                None
+            }
+        }
+    }
+
+    /// [`Self::record_ids_among`] over this runtime's memory provider.
+    pub(crate) async fn agent_memory_record_ids(
+        &self,
+        realm: &str,
+        revisions: &[MemoryId],
+    ) -> Option<Vec<MemoryId>> {
+        let provider = self
+            .agent_memory
+            .read()
+            .await
+            .as_ref()
+            .map(AgentMemoryRuntimeInjector::provider)?;
+        Self::record_ids_among(&provider, realm, revisions).await
+    }
+
+    /// The one record `record_id` names in `identity`'s memory, as a recall
+    /// answers a record: its active revision. `None` when the record has
+    /// none (unknown, forgotten, held for review, another identity's).
+    pub(crate) async fn recall_agent_memory_record(
+        &self,
+        realm: &str,
+        identity: &AgentIdentity,
+        record_id: &str,
+    ) -> Result<Option<AgentMemoryRecord>, AgentMemoryError> {
+        self.status(identity)
+            .await
+            .map_err(|err| AgentMemoryError::InvalidConfig(err.to_string()))?;
+        let provider = self
+            .agent_memory
+            .read()
+            .await
+            .as_ref()
+            .map(AgentMemoryRuntimeInjector::provider)
+            .ok_or_else(|| {
+                AgentMemoryError::InvalidConfig("agent memory is not configured".to_string())
+            })?;
+        Self::record_ids_kept(&provider)?;
+        let scope = MemoryScope::Identity {
+            realm: realm.to_string(),
+            identity: identity.as_str().to_string(),
+        };
+        let Some(whole) = provider.read_whole(&scope, record_id).await? else {
+            return Ok(None);
+        };
+        // An explicit read marks usage on the revision that was read, as a
+        // recall does; telemetry never fails the read.
+        if let Err(err) = provider
+            .mark_usage(
+                std::slice::from_ref(&whole.record.id),
+                UsageEvent::ExplicitRecall,
+            )
+            .await
+        {
+            tracing::debug!(error = %err, "agent memory explicit-recall usage marking skipped");
+        }
+        let record = whole.record;
+        Ok(Some(AgentMemoryRecord {
+            memory_id: record.id,
+            title: record.title,
+            body: record.body,
+            tags: record.tags,
+            created_at_ms: record.created_at_ms,
+            updated_at_ms: record.updated_at_ms,
+        }))
     }
 
     /// Tiered metadata manifest for the identity's own scope (§8.3).
@@ -6325,6 +7094,50 @@ impl IdentityRuntime {
             identity: identity.as_str().to_string(),
         };
         provider.manifest(&[scope], tier).await
+    }
+
+    /// Set, move or clear (`None`) the review-by time of the record
+    /// `memory_id` names in `identity`'s own memory, recorded as done by
+    /// `author`. Any revision's id names its record.
+    pub(crate) async fn set_agent_memory_review_by(
+        &self,
+        realm: &str,
+        identity: &AgentIdentity,
+        memory_id: &str,
+        review_by_ms: Option<u64>,
+        author: MemoryAuthor,
+    ) -> Result<crate::identity_first::ReviewByOutcome, AgentMemoryError> {
+        let scope = MemoryScope::Identity {
+            realm: realm.to_string(),
+            identity: identity.as_str().to_string(),
+        };
+        self.agent_memory_for_write(identity)
+            .await?
+            .set_review_by(&scope, memory_id, review_by_ms, author)
+            .await
+    }
+
+    /// The review-by times of the records of `identity`'s own memory that
+    /// hold one. A runtime without agent memory answers none.
+    pub(crate) async fn agent_memory_review_by(
+        &self,
+        realm: &str,
+        identity: &AgentIdentity,
+    ) -> Result<Vec<crate::identity_first::RecordReviewBy>, AgentMemoryError> {
+        let Some(provider) = self
+            .agent_memory
+            .read()
+            .await
+            .as_ref()
+            .map(AgentMemoryRuntimeInjector::provider)
+        else {
+            return Ok(Vec::new());
+        };
+        let scope = MemoryScope::Identity {
+            realm: realm.to_string(),
+            identity: identity.as_str().to_string(),
+        };
+        provider.review_by_of(&scope).await
     }
 
     pub async fn recall_agent_memory(
@@ -9733,17 +10546,7 @@ impl IdentityRuntime {
             entry.wake_refusal = None;
         }
         self.entries.notify_binding_changed();
-        // An identity the bootstrap reported dormant (a hosted identity a
-        // lazy pass left for its first use) is a member of Core's mob now.
-        self.modify_bootstrap_status(None, |snapshot| {
-            if let Some(entry) = snapshot.identities.get_mut(identity)
-                && entry.state == IdentityBootstrapState::Dormant
-            {
-                entry.state = IdentityBootstrapState::Active;
-                entry.error = None;
-                snapshot.refresh_aggregates();
-            }
-        });
+        self.raise_bootstrap_entry_of_live_member(identity);
         self.emit_event(
             identity,
             IdentityEvent::StateChanged {
@@ -9752,6 +10555,157 @@ impl IdentityRuntime {
             },
         )
         .await;
+    }
+
+    /// The bootstrap snapshot's entry of an identity whose wake just
+    /// succeeded, or that Core just answered live: it reads Active with no
+    /// cause left, whatever it read. That is an identity the bootstrap
+    /// reported dormant (a hosted identity a lazy pass left for its first
+    /// use), and one it reported broken (a pass settles every refused wake
+    /// broken, also a refusal that clears on its own, and Core may have held
+    /// the member broken): the member is live now, so neither describes it.
+    ///
+    /// An entry that reads Warming belongs to an explicit materialization
+    /// still running, which ends it by its own path
+    /// ([`Self::mark_bootstrap_materialization_finished`]); raising it here
+    /// would let the bootstrap read ready before that materialization's later
+    /// steps. It stays Warming, and what that materialization puts back if it
+    /// then ends refused for a cause that clears on its own is Active, never
+    /// the entry it had replaced.
+    ///
+    /// Nothing is published when the entry already reads Active.
+    fn raise_bootstrap_entry_of_live_member(&self, identity: &AgentIdentity) {
+        self.raise_bootstrap_entry(identity, None);
+    }
+
+    /// [`Self::raise_bootstrap_entry_of_live_member`]'s body. With `seat`
+    /// (the incarnation of Core's member lifecycle journal and the cursor of
+    /// a seat in it), the entry is raised only while that seat is news to
+    /// the snapshot ([`Self::seat_is_news_to_the_bootstrap`]), judged under
+    /// the lock the snapshot is replaced under.
+    fn raise_bootstrap_entry(&self, identity: &AgentIdentity, seat: Option<(&str, u64)>) {
+        let mut warming = false;
+        {
+            // Serialized with pass supersession, as every status mutation.
+            let _generation = self
+                .bootstrap_generation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((incarnation, cursor)) = seat
+                && !self.seat_is_news_to_the_bootstrap(incarnation, cursor)
+            {
+                return;
+            }
+            self.bootstrap_status.send_if_modified(|snapshot| {
+                let Some(entry) = snapshot.identities.get_mut(identity) else {
+                    return false;
+                };
+                match entry.state {
+                    IdentityBootstrapState::Active => false,
+                    IdentityBootstrapState::Warming => {
+                        warming = true;
+                        false
+                    }
+                    IdentityBootstrapState::Dormant | IdentityBootstrapState::Broken => {
+                        entry.state = IdentityBootstrapState::Active;
+                        entry.error = None;
+                        // The eager pass's record of the refused restore
+                        // carries the same refusal.
+                        if matches!(entry.restore, Some(IdentityRestoreProgress::Refused { .. })) {
+                            entry.restore = None;
+                        }
+                        snapshot.refresh_aggregates();
+                        true
+                    }
+                }
+            });
+        }
+        if warming
+            && let Some(replaced) = self
+                .bootstrap_warming_replaced
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_mut(identity)
+        {
+            *replaced = (IdentityBootstrapState::Active, None);
+        }
+    }
+
+    /// Whether the seat at `cursor` of Core's member lifecycle journal
+    /// `incarnation` is one Core made after the reads of the pass that
+    /// published the current bootstrap snapshot: it is a seat of the journal
+    /// whose head that pass read first, and its cursor lies past that head.
+    /// A seat of another journal (the mob was made again between the two
+    /// reads) is not: the next pass reads that journal's head. Never while
+    /// the snapshot carries no head: a pass is pending or failed before it
+    /// published, or the pass's read of the head failed.
+    fn seat_is_news_to_the_bootstrap(&self, incarnation: &str, cursor: u64) -> bool {
+        self.bootstrap_seen_through
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|head| head.incarnation == incarnation && cursor > head.cursor)
+    }
+
+    /// Whether the bootstrap snapshot tracks `identity` with an entry that
+    /// does not read Active, which a seat of its member may raise
+    /// ([`Self::raise_bootstrap_entry_at_core_seat`]). A read of the snapshot
+    /// alone.
+    pub(super) fn bootstrap_entry_may_be_raised(&self, identity: &AgentIdentity) -> bool {
+        self.bootstrap_status
+            .borrow()
+            .identities
+            .get(identity)
+            .is_some_and(|entry| entry.state != IdentityBootstrapState::Active)
+    }
+
+    /// The bootstrap snapshot's entry of `identity` at a seat of its member
+    /// that the lifecycle projection reached in Core's member lifecycle
+    /// journal (at `cursor`, of the journal `incarnation`) and that the
+    /// journal still holds current. A roster pass settles an identity Core
+    /// holds no member of as broken (it awaits its host's preparation, its
+    /// held creation or its seat), and the seat Core makes later, in a step
+    /// of its own, tells that pass's snapshot nothing: the entry reads Active
+    /// here, as after a successful wake
+    /// ([`Self::raise_bootstrap_entry_of_live_member`]).
+    ///
+    /// A seat is not a member Core vouches for, so three things must hold.
+    /// The seat is news to the snapshot
+    /// ([`Self::seat_is_news_to_the_bootstrap`]): a seat Core journaled
+    /// before the pass's reads told that pass nothing new, and must not undo
+    /// what the pass settled for a wake it met refused. Core's entry of the
+    /// identity, read here, does not read Broken: Core holds the member
+    /// Broken, or refused the identity's declaration for good. And that
+    /// entry can be read. An entry that shows no member yet raises: it is the
+    /// state Core last published, trailing the journal's seat by the step
+    /// Core is committing. (A member that ended after the projection found
+    /// its seat current reads the same and is raised too; the next pass
+    /// settles it.)
+    pub(super) async fn raise_bootstrap_entry_at_core_seat(
+        &self,
+        identity: &AgentIdentity,
+        incarnation: &str,
+        cursor: u64,
+    ) {
+        if !self.bootstrap_entry_may_be_raised(identity)
+            || !self.seat_is_news_to_the_bootstrap(incarnation, cursor)
+        {
+            return;
+        }
+        match self.core_entry_state(identity).await {
+            Ok(IdentityLifecycleState::Broken) => {}
+            Ok(IdentityLifecycleState::Active | IdentityLifecycleState::Dormant) => {
+                self.raise_bootstrap_entry(identity, Some((incarnation, cursor)));
+            }
+            Err(error) => {
+                tracing::debug!(
+                    %identity,
+                    %error,
+                    "Core's entry of the identity did not read at its member's seat; its \
+                     bootstrap entry stays as it is"
+                );
+            }
+        }
     }
 
     /// The view state of `identity`, which Core held no live member of a
@@ -9834,8 +10788,14 @@ impl IdentityRuntime {
             Ok(outcome) => {
                 if !outcome.already_active || successor_seated {
                     self.settle_successful_wake(identity).await;
-                } else if let Some(entry) = self.entries.write().await.get_mut(identity) {
-                    entry.wake_refusal = None;
+                } else {
+                    if let Some(entry) = self.entries.write().await.get_mut(identity) {
+                        entry.wake_refusal = None;
+                    }
+                    // Core answered the member live: no subscriber is told
+                    // anything new, but a bootstrap entry a pass settled
+                    // broken (or left dormant) no longer describes it.
+                    self.raise_bootstrap_entry_of_live_member(identity);
                 }
             }
             Err(error) => self.record_wake_refusal(identity, error).await,
@@ -10578,12 +11538,14 @@ impl IdentityRuntime {
         identity: &AgentIdentity,
         mob_definition: Option<meerkat_mob::MobDefinition>,
     ) -> Result<(), IdentityRuntimeError> {
-        match roster_provider
-            .roster(&RosterContext {
+        match super::contracts::taken_roster(
+            roster_provider.as_ref(),
+            &RosterContext {
                 mob_definition,
                 previous_identities: Vec::new(),
-            })
-            .await
+            },
+        )
+        .await
         {
             Ok(specs) => {
                 if let Some(spec) = specs.into_iter().find(|s| &s.identity == identity)
@@ -10597,8 +11559,9 @@ impl IdentityRuntime {
                 }
             }
             // An authoritative refusal (a prepared application's projection
-            // failed) must not rebuild on the stored spec: that could
-            // revive a member the application removed.
+            // failed, or the answer holds a row that is not taken) must not
+            // rebuild on the stored spec: that could revive a member the
+            // application removed.
             Err(super::types::RosterError::Refused(detail)) => {
                 return Err(IdentityRuntimeError::Internal(format!(
                     "roster provider refused the reset of {identity}: {detail}"
@@ -10716,6 +11679,7 @@ impl IdentityRuntime {
                 console_human: None,
                 expected_spec_digest: None,
                 sender: None,
+                source: None,
             },
         )
         .await
@@ -10749,6 +11713,7 @@ impl IdentityRuntime {
                 console_human: None,
                 expected_spec_digest: None,
                 sender: None,
+                source: None,
             },
         )
         .await
@@ -10920,6 +11885,7 @@ impl IdentityRuntime {
                     &content,
                     handling_mode,
                     &idempotency_key,
+                    None,
                 )
                 .await?;
             Ok(receipt)
@@ -10927,7 +11893,53 @@ impl IdentityRuntime {
         .await
     }
 
-    /// The commit of [`Self::send_keyed_tracked`].
+    /// [`Self::send_keyed_tracked`] for the operator's urgent notice
+    /// ([`crate::operator_notice`]): the content is committed with `mark`
+    /// through the host's keyed notice door, and the member's session
+    /// admits it as a notice at its next turn. A notice never steers, so
+    /// it has no handling mode. The mark is part of what the key commits:
+    /// the same key and content without it is refused as other content
+    /// is.
+    ///
+    /// # Errors
+    /// As [`Self::send_keyed_tracked`], and
+    /// [`IdentityRuntimeError::HostHumanInput`] for an identity that is
+    /// externally bound or placed on another host: nothing is committed.
+    pub(crate) async fn send_keyed_operator_notice_tracked(
+        self: &Arc<Self>,
+        mob: &crate::mob_handle_runtime::MobRuntime,
+        identity: &AgentIdentity,
+        expected_alias: Option<&str>,
+        content: &meerkat_core::ContentInput,
+        mark: meerkat_runtime::OperatorNoticeMark,
+        idempotency_key: &str,
+    ) -> Result<meerkat_contracts::WireContinuationReceipt, IdentityRuntimeError> {
+        let runtime = Arc::clone(self);
+        let mob = mob.clone();
+        let identity = identity.clone();
+        let expected_alias = expected_alias.map(ToString::to_string);
+        let content = content.clone();
+        let idempotency_key = idempotency_key.to_string();
+        self.run_tracked_foreground(async move {
+            let receipt = runtime
+                .send_keyed_admit(
+                    &mob,
+                    &identity,
+                    expected_alias.as_deref(),
+                    &content,
+                    HandlingMode::Queue,
+                    &idempotency_key,
+                    Some(mark),
+                )
+                .await?;
+            Ok(receipt)
+        })
+        .await
+    }
+
+    /// The commit of [`Self::send_keyed_tracked`], and with
+    /// `operator_notice` of [`Self::send_keyed_operator_notice_tracked`].
+    #[allow(clippy::too_many_arguments)]
     async fn send_keyed_admit(
         &self,
         mob: &crate::mob_handle_runtime::MobRuntime,
@@ -10936,6 +11948,7 @@ impl IdentityRuntime {
         content: &meerkat_core::ContentInput,
         handling_mode: HandlingMode,
         idempotency_key: &str,
+        operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
     ) -> Result<meerkat_contracts::WireContinuationReceipt, IdentityRuntimeError> {
         self.refuse_unless_addressable(identity).await?;
         // A delivery is a use of the agent: one this process has not
@@ -10986,6 +11999,19 @@ impl IdentityRuntime {
                 .get(identity)
                 .ok_or_else(|| IdentityRuntimeError::UnknownIdentity(identity.clone()))?;
             refuse_unless_registered_row(identity, &entry.spec, None)?;
+            // A notice reaches only a member whose session this host
+            // serves: an externally bound or placed identity is refused
+            // before anything is committed.
+            if operator_notice.is_some()
+                && (durable_spec_uses_external_binding(&entry.spec)
+                    || entry.spec.placement.is_some())
+            {
+                return Err(IdentityRuntimeError::HostHumanInput(
+                    super::bridge::HostHumanInputError::Unsupported(
+                        crate::operator_notice::LANE_REFUSAL.to_string(),
+                    ),
+                ));
+            }
         }
         let (live, scope) = self.live_delivery_target(identity, "send").await?;
         let memory_session_key = live.session_id.as_ref().map(ToString::to_string);
@@ -11008,19 +12034,37 @@ impl IdentityRuntime {
         // The host's own keyed door: Core's external keyed send refuses an
         // identity entry, as its unkeyed send does.
         let mob_handle = mob.handle();
-        mob_tools
-            .mob_member_send_keyed_as_host(
-                mob_handle.mob_id(),
-                member.clone(),
-                content_to_deliver,
-                handling_mode,
-                idempotency_key,
-            )
-            .await
-            .map_err(|error| IdentityRuntimeError::KeyedSendRefused {
-                identity: identity.clone(),
-                error: Box::new(error),
-            })
+        let committed = match operator_notice {
+            // The host's keyed notice door: the mark is committed with
+            // the content, and the member's session admits it as a
+            // notice or not at all.
+            Some(mark) => {
+                mob_tools
+                    .mob_member_send_keyed_notice_as_host(
+                        mob_handle.mob_id(),
+                        member.clone(),
+                        content_to_deliver,
+                        mark,
+                        idempotency_key,
+                    )
+                    .await
+            }
+            None => {
+                mob_tools
+                    .mob_member_send_keyed_as_host(
+                        mob_handle.mob_id(),
+                        member.clone(),
+                        content_to_deliver,
+                        handling_mode,
+                        idempotency_key,
+                    )
+                    .await
+            }
+        };
+        committed.map_err(|error| IdentityRuntimeError::KeyedSendRefused {
+            identity: identity.clone(),
+            error: Box::new(error),
+        })
     }
 
     /// The state of an input in a session `identity` has had (its current
@@ -11040,6 +12084,55 @@ impl IdentityRuntime {
         session_id: &SessionId,
         input_id: &meerkat_core::lifecycle::InputId,
     ) -> Result<meerkat_contracts::SessionInputStateResult, IdentityRuntimeError> {
+        let stored = self
+            .held_input_row(mob, identity, session_id, input_id)
+            .await?;
+        let state = stored
+            .map(meerkat::surface::wire_input_state)
+            .transpose()
+            .map_err(|error| {
+                IdentityRuntimeError::Internal(format!("input state projection failed: {error}"))
+            })?;
+        Ok(meerkat_contracts::SessionInputStateResult { state })
+    }
+
+    /// The facts of an input in a session `identity` has had, read as
+    /// [`Self::send_status`] reads its state: whether the input is an
+    /// urgent operator notice and whether the member was told of it (the
+    /// turn that shows it completed, or the member acknowledged it inside
+    /// that turn), and whether the member acknowledged it. `facts` is
+    /// `None` when the session holds no such input. A copy the runtime
+    /// released without those facts reads not known on both. Nothing else
+    /// is answered: no sequence, no position, no count of other inputs.
+    ///
+    /// # Errors
+    /// Exactly those of [`Self::send_status`], decided by the same checks
+    /// in the same order.
+    pub(crate) async fn input_facts(
+        &self,
+        mob: &crate::mob_handle_runtime::MobRuntime,
+        identity: &AgentIdentity,
+        session_id: &SessionId,
+        input_id: &meerkat_core::lifecycle::InputId,
+    ) -> Result<super::types::InputFactsResult, IdentityRuntimeError> {
+        let stored = self
+            .held_input_row(mob, identity, session_id, input_id)
+            .await?;
+        Ok(super::types::InputFactsResult {
+            facts: stored.map(|stored| super::types::InputFacts::of_stored_row(&stored.state)),
+        })
+    }
+
+    /// The stored row of an input in a session `identity` has had: the one
+    /// read of [`Self::send_status`] and [`Self::input_facts`], so the two
+    /// refuse alike. `None` when the session holds no such input.
+    async fn held_input_row(
+        &self,
+        mob: &crate::mob_handle_runtime::MobRuntime,
+        identity: &AgentIdentity,
+        session_id: &SessionId,
+        input_id: &meerkat_core::lifecycle::InputId,
+    ) -> Result<Option<meerkat_runtime::input_state::StoredInputState>, IdentityRuntimeError> {
         use meerkat_runtime::SessionServiceRuntimeExt as _;
 
         self.refuse_unless_addressable(identity).await?;
@@ -11065,19 +12158,12 @@ impl IdentityRuntime {
                     "identity '{identity}': this runtime has no input ledger to read"
                 ))
             })?;
-        let stored = machine
+        machine
             .input_state(session_id, input_id)
             .await
             .map_err(|error| {
                 IdentityRuntimeError::Internal(format!("input state read failed: {error}"))
-            })?;
-        let state = stored
-            .map(meerkat::surface::wire_input_state)
-            .transpose()
-            .map_err(|error| {
-                IdentityRuntimeError::Internal(format!("input state projection failed: {error}"))
-            })?;
-        Ok(meerkat_contracts::SessionInputStateResult { state })
+            })
     }
 
     /// Cancellation-safe send whose admitted turn is tracked by ticket.
@@ -11125,6 +12211,7 @@ impl IdentityRuntime {
                         console_human: None,
                         expected_spec_digest: None,
                         sender: None,
+                        source: None,
                     },
                 )
                 .await?;
@@ -11187,6 +12274,7 @@ impl IdentityRuntime {
                         console_human: None,
                         expected_spec_digest: Some(&expected_spec_digest),
                         sender: None,
+                        source: None,
                     },
                 )
                 .await?;
@@ -11365,7 +12453,6 @@ impl IdentityRuntime {
             GovernedBindError, GovernedBindRefusal, GovernedDoor, GovernedHold, GovernedInputError,
             GovernedWaitBudget,
         };
-        let budget = binder.wait_budget();
         // An identity created at runtime that this runtime has not registered
         // yet is registered from its row, and one it registered is read again
         // from its row, as at the other delivery doors.
@@ -11376,7 +12463,12 @@ impl IdentityRuntime {
             .await;
         // One deadline and one set of free rebinds for the whole send, armed
         // by its first wait and never re-armed (Core's owner-change churn),
-        // taken at the send's first "not now".
+        // taken at the send's first "not now". The door's budget is read
+        // there too, once: a door that answers what is left of a deadline of
+        // its own is asked when the wait begins, not at the send's start, so
+        // the time this send spent before its first bind answered is not
+        // waited a second time past that deadline.
+        let mut door_budget = None;
         let mut churn = None;
         let mut waited = std::time::Duration::ZERO;
         let mut binds: u32 = 0;
@@ -11536,6 +12628,9 @@ impl IdentityRuntime {
                     idempotency_key: input.header().idempotency_key.clone(),
                 }))
             };
+            // No await stands between this read and the first poll of the
+            // wait below, which arms the churn's deadline from it.
+            let budget = *door_budget.get_or_insert_with(|| binder.wait_budget());
             let GovernedWaitBudget::Bounded(within) = budget else {
                 return Err(held(waited));
             };
@@ -11941,23 +13036,20 @@ impl IdentityRuntime {
     /// identity's current incarnation under its lifecycle lock. Answers the
     /// session the identity is bound to after the send, empty when none
     /// reads (as `meta/send_message` reports it).
+    ///
+    /// `source` is where the host established the delivery to come from,
+    /// for a delivery from another mob: the member's model reads the host
+    /// row for it right before the content
+    /// ([`crate::cross_mob_source::CrossMobSource::context_row`]).
     pub(crate) async fn send_through_identity_door(
         self: &Arc<Self>,
         identity: &AgentIdentity,
         member_alias: &str,
         content: &meerkat_core::ContentInput,
+        source: Option<crate::cross_mob_source::ReceivingReport>,
     ) -> Result<String, IdentityRuntimeError> {
-        let expected_alias = crate::member_comms_id::is_reserved_generated_alias(member_alias)
-            .then_some(member_alias);
-        self.send_admission_tracked(identity, expected_alias, content, HandlingMode::Queue, None)
-            .await?;
-        Ok(self
-            .status(identity)
+        self.send_through_the_door(identity, member_alias, content, None, source)
             .await
-            .ok()
-            .and_then(|status| status.session_id)
-            .map(|session_id| session_id.to_string())
-            .unwrap_or_default())
     }
 
     /// [`Self::send_through_identity_door`] for a cross-mob send whose
@@ -11970,6 +13062,20 @@ impl IdentityRuntime {
         member_alias: &str,
         content: &meerkat_core::ContentInput,
         sender: MemberAliasLifecycleTarget,
+        source: Option<crate::cross_mob_source::ReceivingReport>,
+    ) -> Result<String, IdentityRuntimeError> {
+        self.send_through_the_door(identity, member_alias, content, Some(sender), source)
+            .await
+    }
+
+    /// The one body of the identity door's two forms.
+    async fn send_through_the_door(
+        self: &Arc<Self>,
+        identity: &AgentIdentity,
+        member_alias: &str,
+        content: &meerkat_core::ContentInput,
+        sender: Option<MemberAliasLifecycleTarget>,
+        source: Option<crate::cross_mob_source::ReceivingReport>,
     ) -> Result<String, IdentityRuntimeError> {
         let expected_alias = crate::member_comms_id::is_reserved_generated_alias(member_alias)
             .then(|| member_alias.to_string());
@@ -11989,7 +13095,8 @@ impl IdentityRuntime {
                         commit_mode: SendCommitMode::Ingress,
                         console_human: None,
                         expected_spec_digest: None,
-                        sender: Some(&sender),
+                        sender: sender.as_ref(),
+                        source,
                     },
                 )
                 .await
@@ -12093,6 +13200,16 @@ impl IdentityRuntime {
         attribution: &crate::console_aggregator::ConsoleHumanAttribution,
         governed: Option<Arc<dyn super::bridge::GovernedInputBinder>>,
     ) -> Result<FencingToken, IdentityRuntimeError> {
+        if governed.is_some() && attribution.operator_notice.is_some() {
+            // The host's binder admits the governed input itself: the
+            // mark cannot ride there, so the send is refused, never
+            // delivered as ordinary work.
+            return Err(IdentityRuntimeError::GovernedInput(
+                super::bridge::GovernedInputError::Unsupported(
+                    crate::operator_notice::GOVERNED_REFUSAL.to_string(),
+                ),
+            ));
+        }
         if let Some(binder) = governed {
             return self
                 .send_console_governed_input(
@@ -12141,9 +13258,12 @@ impl IdentityRuntime {
                             skill_references: &skill_references,
                             requester: attribution.requester.as_ref(),
                             sender_label: attribution.sender_label.as_ref(),
+                            operator_notice: attribution.operator_notice,
+                            waiter: attribution.waiter,
                         }),
                         expected_spec_digest: None,
                         sender: None,
+                        source: None,
                     },
                 )
                 .await
@@ -12267,6 +13387,7 @@ impl IdentityRuntime {
                 console_human: None,
                 expected_spec_digest: None,
                 sender: None,
+                source: None,
             },
         )
         .await
@@ -12313,6 +13434,7 @@ impl IdentityRuntime {
             console_human,
             expected_spec_digest,
             sender,
+            source,
         } = request;
         self.refuse_unless_addressable(identity).await?;
         // A delivery is a use of the agent: one this process has not
@@ -12387,6 +13509,28 @@ impl IdentityRuntime {
                 durable_spec_uses_external_binding(&entry.spec),
             )
         };
+        let operator_notice = console_human
+            .as_ref()
+            .and_then(|human| human.operator_notice);
+        if operator_notice.is_some()
+            && (!local_human
+                || commit_mode != SendCommitMode::Ingress
+                || handling_mode == HandlingMode::Steer)
+        {
+            // An externally bound identity, a lane that is not the local
+            // host-human ingress, or a steer: the mark cannot ride, so
+            // the send is refused before delivery, never delivered as
+            // ordinary work.
+            return Err(IdentityRuntimeError::HostHumanInput(
+                super::bridge::HostHumanInputError::Unsupported(
+                    if handling_mode == HandlingMode::Steer {
+                        crate::operator_notice::STEER_REFUSAL.to_string()
+                    } else {
+                        crate::operator_notice::LANE_REFUSAL.to_string()
+                    },
+                ),
+            ));
+        }
         if !local_human
             && console_human
                 .as_ref()
@@ -12417,7 +13561,7 @@ impl IdentityRuntime {
         // external delivery and gets none.
         let PreparedMemberDelivery {
             content: content_to_deliver,
-            injected_context,
+            mut injected_context,
             request_only_context,
         } = self
             .prepare_member_delivery(
@@ -12435,6 +13579,21 @@ impl IdentityRuntime {
                 },
             )
             .await?;
+        // The host row of a delivery from another mob is the last injected
+        // row, right before the content. Core refuses injected context on
+        // generic autonomous work and on a steer, and that refusal is the
+        // whole turn, so such a delivery carries the content without the
+        // row.
+        if let Some(row) = crate::cross_mob_source::CrossMobSource::host_row(
+            source.as_ref().map(|report| report.source),
+            handling_mode == HandlingMode::Steer,
+            matches!(
+                memory_runtime_mode,
+                meerkat_mob::MobRuntimeMode::AutonomousHost
+            ),
+        ) {
+            injected_context.push(row);
+        }
 
         // Deliver through the session bridge when available.
         //
@@ -12443,6 +13602,18 @@ impl IdentityRuntime {
         // completion lane must NOT - silently taking the ingress path would
         // return success for a turn that was never awaited, which is the exact
         // false-success this API exists to remove.
+        if source
+            .as_ref()
+            .is_some_and(crate::cross_mob_source::ReceivingReport::tagged)
+            && (self.bridge.is_none() || runtime_id.is_none())
+        {
+            return Err(self.ingress_error(
+                identity,
+                super::bridge::BridgeError::Unsupported {
+                    operation: super::bridge::RECIPIENT_RECEIPT_DELIVERY,
+                },
+            ));
+        }
         if (commit_mode == SendCommitMode::AwaitCommit || local_human)
             && (self.bridge.is_none() || runtime_id.is_none())
         {
@@ -12601,9 +13772,66 @@ impl IdentityRuntime {
                             delivery.sender_label = console_human
                                 .as_ref()
                                 .and_then(|human| human.sender_label.cloned());
-                            bridge
-                                .deliver_host_human_input(rid, session, delivery)
+                            // A schedule's fire is no one's to wait on: its
+                            // own bridge door says so to the member's
+                            // admission. A notice is a person's, always.
+                            let no_one_waits = console_human.as_ref().is_some_and(|human| {
+                                human.waiter == crate::console_aggregator::ConsoleSendWaiter::NoOne
+                            });
+                            match operator_notice {
+                                Some(mark) => {
+                                    bridge
+                                        .deliver_host_human_operator_notice(
+                                            rid, session, delivery, mark,
+                                        )
+                                        .await
+                                }
+                                None if no_one_waits => {
+                                    bridge
+                                        .deliver_host_human_scheduled_send(rid, session, delivery)
+                                        .await
+                                }
+                                None => {
+                                    bridge
+                                        .deliver_host_human_input(rid, session, delivery)
+                                        .await
+                                }
+                            }
+                        } else if let Some(report) = &source {
+                            let mut delivery = super::bridge::BridgeDelivery::new(
+                                content_to_deliver.clone(),
+                                handling_mode,
+                            );
+                            delivery.system_prompt = system_prompt.map(ToString::to_string);
+                            delivery.injected_context = injected_context.clone();
+                            delivery.interaction_id =
+                                bridge_interaction_id.map(ToString::to_string);
+                            use crate::cross_mob_source::ReceivingError;
+                            match report
+                                .deliver_to_member(bridge.as_ref(), identity, rid, delivery)
                                 .await
+                            {
+                                Ok(session) => Ok(session),
+                                Err(ReceivingError::Bridge(BridgeError::CompletionFailed(
+                                    detail,
+                                ))) => {
+                                    let error = IdentityRuntimeError::CompletionFailed {
+                                        identity: identity.clone(),
+                                        detail,
+                                    };
+                                    self.record_delivery_error(identity, &error).await;
+                                    return Err(error);
+                                }
+                                Err(ReceivingError::Bridge(error)) => Err(error),
+                                Err(ReceivingError::MissingSession(evidence)) => {
+                                    // This is neither a classified failure nor a successful
+                                    // delivery. Leave the last recorded failure intact.
+                                    return Err(IdentityRuntimeError::Internal(format!(
+                                        "cross-mob input for '{identity}' {}; turn outcome unknown; do not resend",
+                                        evidence.detail()
+                                    )));
+                                }
+                            }
                         } else {
                             // External delivery keeps its established wire semantics.
                             // It is not a claim of local canonical human authorship.
@@ -13554,7 +14782,7 @@ impl IdentityRuntime {
         expected: Option<&CapturedIncarnation>,
         input: &DispatchInput,
     ) -> Result<DispatchOutcome, IdentityRuntimeError> {
-        self.dispatch_core(identity, expected_alias, expected, input, false)
+        self.dispatch_core(identity, expected_alias, expected, input, false, None)
             .await
     }
 
@@ -13568,13 +14796,41 @@ impl IdentityRuntime {
         expected: Option<&CapturedIncarnation>,
         input: &DispatchInput,
         track_turn: bool,
+        wake_context: Option<&meerkat_core::lifecycle::TurnRequestContext>,
     ) -> Result<DispatchOutcome, IdentityRuntimeError> {
-        self.dispatch_core_admit(identity, expected_alias, expected, input, track_turn)
-            .await
+        match self
+            .dispatch_core_admit(
+                identity,
+                expected_alias,
+                expected,
+                input,
+                track_turn,
+                wake_context,
+                None,
+            )
+            .await?
+        {
+            ReadDelivery::Made(outcome) => Ok(outcome),
+            // Only a reader stops a delivery before its admission, and this
+            // door hands none in.
+            ReadDelivery::Stopped | ReadDelivery::MemberChanged => {
+                Err(IdentityRuntimeError::Internal(
+                    "a dispatch with no reader was stopped before its admission".to_string(),
+                ))
+            }
+        }
     }
 
     /// Admission for [`Self::dispatch_core`]; the same admission-first
     /// contract as [`Self::send_core_admit`].
+    ///
+    /// With `reader`, the delivery is read before anything is prepared or
+    /// admitted for it ([`DeliveryReader`]): once Core's member for the
+    /// delivery is known, under the identity's lifecycle lock. The delivery
+    /// is made to that member by its runtime id, so a member seated under
+    /// the identity's name since is not reached by a delivery the reader
+    /// let through for another.
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_core_admit(
         &self,
         identity: &AgentIdentity,
@@ -13582,7 +14838,9 @@ impl IdentityRuntime {
         expected: Option<&CapturedIncarnation>,
         input: &DispatchInput,
         track_turn: bool,
-    ) -> Result<DispatchOutcome, IdentityRuntimeError> {
+        wake_context: Option<&meerkat_core::lifecycle::TurnRequestContext>,
+        reader: Option<&dyn DeliveryReader>,
+    ) -> Result<ReadDelivery<DispatchOutcome>, IdentityRuntimeError> {
         // An identity created at runtime that this runtime has not registered
         // yet is registered from its row, and one it registered is read again
         // from its row; any other name it has not registered is answered with
@@ -13616,6 +14874,23 @@ impl IdentityRuntime {
                 .await?;
         }
         let (live, scope) = self.live_delivery_target(identity, "dispatch").await?;
+        // The delivery is bound to `live` from here on: it is made to that
+        // member by its runtime id. A reader of the delivery is asked about
+        // that member now, before anything is prepared or admitted for it.
+        if let Some(reader) = reader {
+            let generation = match scope.as_ref() {
+                Some(scope) if meta_runtime_id(scope.runtime_id())? == live.agent_runtime_id => {
+                    Some(scope.generation())
+                }
+                // The scope Core answered is another member's: Core's member
+                // changed between its two reads.
+                Some(_) => return Ok(ReadDelivery::MemberChanged),
+                None => None,
+            };
+            if !reader.lets_through(generation).await {
+                return Ok(ReadDelivery::Stopped);
+            }
+        }
         let mut token = Self::scope_fence(scope.as_ref());
         // Same pre-delivery baseline contract as the send path - see
         // `send_with_mode_and_interaction_with_expected_member_alias`.
@@ -13866,7 +15141,7 @@ impl IdentityRuntime {
                                 .unwrap_or("no session was resolved"),
                         )
                         .await;
-                        return Ok(DispatchOutcome {
+                        return Ok(ReadDelivery::Made(DispatchOutcome {
                             admission: DispatchAdmission {
                                 fencing_token: token,
                                 durable: is_durable,
@@ -13875,13 +15150,36 @@ impl IdentityRuntime {
                             session_id: None,
                             incarnation: self.capture_incarnation(identity).await?,
                             turn,
-                        });
+                        }));
                     }
                 }
             } else {
                 let mut door_retried = false;
                 let attempt = loop {
-                    let attempt = bridge.deliver_admitted(rid, delivery.clone()).await;
+                    // A scheduled wake's context goes with the delivery. A
+                    // bridge that carries none refuses typed before it
+                    // delivers anything, and the released delivery is made
+                    // under the same delivery identity.
+                    let attempt = match wake_context {
+                        Some(context) => {
+                            match bridge
+                                .deliver_admitted_with_wake_context(
+                                    rid,
+                                    delivery.clone(),
+                                    context.clone(),
+                                )
+                                .await
+                            {
+                                Err(BridgeError::Unsupported { operation })
+                                    if operation == super::bridge::WAKE_CONTEXT_DELIVERY =>
+                                {
+                                    bridge.deliver_admitted(rid, delivery.clone()).await
+                                }
+                                attempt => attempt,
+                            }
+                        }
+                        None => bridge.deliver_admitted(rid, delivery.clone()).await,
+                    };
                     if let Err(error) = &attempt
                         && self
                             .door_retries(identity, &mut door_retried, door_refusal_of(error))
@@ -13936,7 +15234,7 @@ impl IdentityRuntime {
             }
         }
 
-        Ok(DispatchOutcome {
+        Ok(ReadDelivery::Made(DispatchOutcome {
             admission: DispatchAdmission {
                 fencing_token: token,
                 durable: is_durable,
@@ -13945,7 +15243,7 @@ impl IdentityRuntime {
             session_id: dispatched_session_id,
             incarnation: self.capture_incarnation(identity).await?,
             turn,
-        })
+        }))
     }
 
     /// Cancellation-safe dispatch for RPC/host request boundaries.
@@ -14025,7 +15323,14 @@ impl IdentityRuntime {
         let input = input.clone();
         self.run_tracked_foreground(async move {
             runtime
-                .dispatch_core(&identity, expected_alias.as_deref(), None, &input, true)
+                .dispatch_core(
+                    &identity,
+                    expected_alias.as_deref(),
+                    None,
+                    &input,
+                    true,
+                    None,
+                )
                 .await
                 .map(|outcome| Ticketed {
                     admission: outcome.admission,
@@ -14037,11 +15342,17 @@ impl IdentityRuntime {
 
     /// Scheduler delivery pinned to a generated alias, returning the exact
     /// bridge session that accepted the work while the lifecycle lock held.
-    pub(crate) async fn dispatch_member_alias_with_session_tracked(
+    ///
+    /// `wake_context`, where the delivery is a scheduled wake's, is the
+    /// request-only context the schedule host composed for the turn the
+    /// wake starts, handed to the session bridge with the admitted delivery
+    /// ([`SessionBridge::deliver_admitted_with_wake_context`]).
+    pub(crate) async fn dispatch_member_alias_with_session_tracked_and_wake(
         self: &Arc<Self>,
         identity: &AgentIdentity,
         expected_alias: &str,
         input: &DispatchInput,
+        wake_context: Option<meerkat_core::lifecycle::TurnRequestContext>,
     ) -> Result<Option<SessionId>, IdentityRuntimeError> {
         let runtime = Arc::clone(self);
         let identity = identity.clone();
@@ -14049,9 +15360,56 @@ impl IdentityRuntime {
         let input = input.clone();
         self.run_tracked_foreground(async move {
             runtime
-                .dispatch_with_expected_member_alias(&identity, Some(&expected_alias), &input)
+                .dispatch_core(
+                    &identity,
+                    Some(&expected_alias),
+                    None,
+                    &input,
+                    false,
+                    wake_context.as_ref(),
+                )
                 .await
                 .map(|outcome| outcome.session_id)
+        })
+        .await
+    }
+
+    /// [`Self::dispatch_member_alias_with_session_tracked_and_wake`] with a
+    /// reader of the delivery ([`DeliveryReader`]): the reader is asked
+    /// about the member the delivery is bound to, under the identity's
+    /// lifecycle lock, before anything is prepared or admitted for it.
+    /// `Made` carries the bridge session that accepted the work.
+    pub(crate) async fn dispatch_member_alias_read_before_admission(
+        self: &Arc<Self>,
+        identity: &AgentIdentity,
+        expected_alias: &str,
+        input: &DispatchInput,
+        wake_context: Option<meerkat_core::lifecycle::TurnRequestContext>,
+        reader: Arc<dyn DeliveryReader>,
+    ) -> Result<ReadDelivery<Option<SessionId>>, IdentityRuntimeError> {
+        let runtime = Arc::clone(self);
+        let identity = identity.clone();
+        let expected_alias = expected_alias.to_string();
+        let input = input.clone();
+        self.run_tracked_foreground(async move {
+            Ok(
+                match runtime
+                    .dispatch_core_admit(
+                        &identity,
+                        Some(&expected_alias),
+                        None,
+                        &input,
+                        false,
+                        wake_context.as_ref(),
+                        Some(reader.as_ref()),
+                    )
+                    .await?
+                {
+                    ReadDelivery::Made(outcome) => ReadDelivery::Made(outcome.session_id),
+                    ReadDelivery::Stopped => ReadDelivery::Stopped,
+                    ReadDelivery::MemberChanged => ReadDelivery::MemberChanged,
+                },
+            )
         })
         .await
     }
@@ -17173,6 +18531,7 @@ mod seat_double {
 /// identity management) from it, so a unit test drives the identity runtime
 /// against the facts Core would hold without standing up a mob.
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod reset_reprofile_tests {
     use super::*;
     use std::sync::Arc;
@@ -19066,6 +20425,7 @@ mod reset_reprofile_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod turn_ticket_tests {
     use super::*;
@@ -19266,6 +20626,7 @@ mod turn_ticket_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod completion_wait_tests {
     use super::*;
     use crate::identity_first::{ContinuityStoreError, LocalContinuityStore, LocalLeaseProvider};
@@ -19425,6 +20786,7 @@ mod completion_wait_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod retire_held_name_tests {
     use super::*;
     use crate::identity_first::core_test_bridge::{CoreReadsBridge, bind_live, register_live};
@@ -19500,6 +20862,95 @@ mod retire_held_name_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod candidate_tool_record_tests {
+    use super::*;
+    use crate::identity_first::{LocalContinuityStore, LocalLeaseProvider};
+    use crate::runtime::{InMemoryMetadataStore, PersistentMetadataStore};
+
+    const MOB: &str = "tool-record-mob";
+
+    /// An identity runtime that keeps its identity records in `store`, as
+    /// every launch of one state directory does.
+    fn runtime_over(
+        store: &Arc<dyn PersistentMetadataStore>,
+        instance: &str,
+    ) -> Result<IdentityRuntime, Box<dyn std::error::Error>> {
+        let runtime = IdentityRuntime::new(IdentityRuntimeConfig {
+            continuity_store: Arc::new(LocalContinuityStore::in_memory()?),
+            lease_provider: Arc::new(LocalLeaseProvider::new()),
+            runtime_instance_id: instance.to_string(),
+            has_runtime_store: true,
+            durability_policy: DurabilityPolicy::SyncWriteThrough,
+            bridge: None,
+            default_timeout: None,
+        });
+        runtime.set_identity_records(Arc::clone(store), MOB.to_string());
+        Ok(runtime)
+    }
+
+    /// A candidate launch records no build of a member, and no tools read
+    /// from one: the tool record is kept in the metadata store it shares
+    /// with the authoritative launch, and it stays as that launch's last
+    /// build wrote it, with its revision and its time. The launch that
+    /// speaks for the composition records the build.
+    #[tokio::test]
+    async fn a_candidate_launch_records_no_build_of_a_member()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store: Arc<dyn PersistentMetadataStore> = Arc::new(InMemoryMetadataStore::new());
+        let identity = AgentIdentity::parse("agent:desk")?;
+        let session = SessionId::new();
+
+        let speaks = runtime_over(&store, "tool-record-speaks")?;
+        speaks
+            .record_built_tools(&identity, &session, vec!["lookup".to_string()], true)
+            .await;
+        let written = store
+            .identity_tool_record(MOB, identity.as_str())
+            .await?
+            .ok_or("control: the launch that speaks records the build")?;
+        assert_eq!(written.tools, vec!["lookup".to_string()]);
+
+        let candidate = runtime_over(&store, "tool-record-candidate")?;
+        candidate.mark_candidate_launch();
+        // The report of a build, and the tools read from a member once its
+        // customizer tools are published: the two doors a record is written
+        // through without an answer.
+        candidate
+            .record_built_tools(&identity, &session, vec!["lookup_other".to_string()], true)
+            .await;
+        let read_at = candidate.tools_read_mark(&identity);
+        candidate
+            .record_tools_read_at(
+                &identity,
+                &session,
+                vec!["lookup_other".to_string()],
+                read_at,
+            )
+            .await;
+        // What a warm calls with the tools it read from a live member: the
+        // answer is the record as it would be written.
+        let read_at = candidate.tools_read_mark(&identity);
+        let answered = candidate
+            .write_tools_read_at(
+                &identity,
+                &session,
+                vec!["lookup_other".to_string()],
+                read_at,
+            )
+            .await?;
+        assert_eq!(answered.tools, vec!["lookup_other".to_string()]);
+        assert_eq!(
+            store.identity_tool_record(MOB, identity.as_str()).await?,
+            Some(written),
+            "a candidate launch wrote a member's tool record"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod foreground_shutdown_tests {
     use super::*;
     use crate::identity_first::{ContinuityStoreError, LocalContinuityStore, LocalLeaseProvider};
@@ -19581,6 +21032,7 @@ mod foreground_shutdown_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod bootstrap_failure_attribution_tests {
     use super::*;
     use crate::identity_first::{ContinuityStoreError, LocalContinuityStore, LocalLeaseProvider};
@@ -19812,6 +21264,7 @@ mod bootstrap_failure_attribution_tests {
 /// build, and a binding change during wiring replans instead of committing a
 /// stale plan.
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod admission_first_topology_tests {
     use super::*;
     use std::sync::Mutex as StdTestMutex;
@@ -21560,6 +23013,7 @@ model = "gpt-5.5"
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod wake_refusal_classifier_tests {
     //! Per reason: each of Core's answers to
@@ -22202,6 +23656,7 @@ mod wake_refusal_classifier_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod wake_per_reason_tests {
     //! A host that refuses a member's creation itself (its realm backend is
@@ -23254,6 +24709,7 @@ mod wake_per_reason_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod respawn_window_tests {
     //! The respawn window: Core retires the member and then seats it again
@@ -23569,6 +25025,7 @@ mod respawn_window_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod history_read_fault_tests {
     //! No default-healthy status: a view of an identity reads Core's
@@ -23797,6 +25254,34 @@ impl super::PublicIdentityRuntime {
             .await
     }
 
+    /// [`Self::send_keyed`] as the operator's urgent notice: `content` is
+    /// committed with `mark` under the caller's `idempotency_key`, and the
+    /// member's next turn takes it before every other queued input and
+    /// names it. A notice never steers. The mark is part of what the key
+    /// commits: a replay with the mark answers the first receipt, and the
+    /// same key and content without it is refused as other content is.
+    /// An identity that is externally bound or placed on another host is
+    /// refused and nothing is committed.
+    pub async fn send_keyed_operator_notice(
+        &self,
+        identity: &AgentIdentity,
+        expected_alias: Option<&str>,
+        content: &meerkat_core::ContentInput,
+        mark: meerkat_runtime::OperatorNoticeMark,
+        idempotency_key: &str,
+    ) -> Result<meerkat_contracts::WireContinuationReceipt, IdentityRuntimeError> {
+        self.runtime
+            .send_keyed_operator_notice_tracked(
+                &self.owner,
+                identity,
+                expected_alias,
+                content,
+                mark,
+                idempotency_key,
+            )
+            .await
+    }
+
     /// The state of an input in a session `identity` has had, as Core's
     /// `session/input_status` reports it; any other session is refused.
     pub async fn send_status(
@@ -23807,6 +25292,22 @@ impl super::PublicIdentityRuntime {
     ) -> Result<meerkat_contracts::SessionInputStateResult, IdentityRuntimeError> {
         self.runtime
             .send_status(&self.owner, identity, session_id, input_id)
+            .await
+    }
+
+    /// The facts of an input in a session `identity` has had: whether it
+    /// is an urgent operator notice and whether the member was told of it
+    /// (the turn that shows it completed, or the member acknowledged it
+    /// inside that turn), and whether the member acknowledged it. It is
+    /// refused exactly as [`Self::send_status`] is.
+    pub async fn input_facts(
+        &self,
+        identity: &AgentIdentity,
+        session_id: &SessionId,
+        input_id: &meerkat_core::lifecycle::InputId,
+    ) -> Result<super::types::InputFactsResult, IdentityRuntimeError> {
+        self.runtime
+            .input_facts(&self.owner, identity, session_id, input_id)
             .await
     }
 
@@ -24147,6 +25648,7 @@ pub(crate) enum ForegroundOwnerSource {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used)]
 mod candidate_deferral_tests {
     use super::super::local_lease::LocalLeaseProvider;
@@ -24239,6 +25741,7 @@ mod candidate_deferral_tests {
                 candidate_deferral_of(&invalid(CANDIDATE_FRESH_SESSION)),
                 candidate_deferral_of(&first_boot(CANDIDATE_FIRST_BOOT_FRESH)),
                 candidate_deferral_of(&invalid(CANDIDATE_RESUME_MEMBER)),
+                candidate_deferral_of(&invalid(CANDIDATE_MOB_STOPPED)),
             ],
             [
                 Some(DeferredIdentityReason::CreateMember),
@@ -24246,6 +25749,7 @@ mod candidate_deferral_tests {
                 Some(DeferredIdentityReason::FreshSession),
                 Some(DeferredIdentityReason::FirstBootFresh),
                 Some(DeferredIdentityReason::ResumeMember),
+                Some(DeferredIdentityReason::MobStopped),
             ]
         );
         assert_eq!(

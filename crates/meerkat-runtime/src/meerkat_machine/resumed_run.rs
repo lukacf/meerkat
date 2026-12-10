@@ -207,6 +207,27 @@ impl MeerkatMachine {
         driver.lock().await.resumable_run_id()
     }
 
+    /// The inputs of the stored run cursor that `session_id`'s current
+    /// registration discarded at its input recovery while it marked the
+    /// cursor's run resumable: an ephemeral input ends with its host, and
+    /// its stored row is deleted. The recovery drive and the same-process
+    /// resume read them to continue the run on the inputs the registration
+    /// kept. Empty for a session this machine has not registered. Live only:
+    /// never stored, and a later registration holds none.
+    pub(crate) async fn recovery_discarded_cursor_inputs(
+        &self,
+        session_id: &meerkat_core::types::SessionId,
+    ) -> std::collections::HashSet<meerkat_core::lifecycle::InputId> {
+        let driver = {
+            let sessions = self.sessions.read().await;
+            match sessions.get(session_id) {
+                Some(entry) => Arc::clone(&entry.driver),
+                None => return std::collections::HashSet::new(),
+            }
+        };
+        driver.lock().await.recovery_discarded_cursor_inputs()
+    }
+
     /// The run `session_id`'s current registration keeps resumable while its
     /// resumed-run admission could not decide, if any: the run stays marked,
     /// with its inputs bound and none ended, until a later lap of the
@@ -1002,6 +1023,24 @@ impl super::driver::DriverEntry {
                 crate::meerkat_machine::dsl::UnregisterQueuedInputsDisposition::Requeue
                     | crate::meerkat_machine::dsl::UnregisterQueuedInputsDisposition::Keep
             )
+    }
+
+    /// Whether this runtime's stop requeues its queued work for the next
+    /// start: the registration drains for an unregister that began with the
+    /// requeue disposition. Narrower than [`Self::stop_keeps_queued_work`],
+    /// which is also true for the rollback of a materialization that never
+    /// served. Such a stop keeps an eligible queued prompt queued, so an
+    /// input a failed run hands back to its lane under it is kept without
+    /// its run.
+    pub(crate) fn stop_requeues_queued_work(&self) -> bool {
+        let authority = self.shared_dsl_authority();
+        let authority = authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = authority.state();
+        state.registration_phase == crate::meerkat_machine::dsl::RegistrationPhase::Draining
+            && state.unregister_queued_inputs
+                == crate::meerkat_machine::dsl::UnregisterQueuedInputsDisposition::Requeue
     }
 
     /// The inputs still bound to the open `run_id`, in admission order.

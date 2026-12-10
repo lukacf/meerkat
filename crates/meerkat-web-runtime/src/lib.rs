@@ -28,12 +28,14 @@
 //! - `mob_events(mob_id, after_cursor, limit)` → JSON
 //! - `mob_spawn(mob_id, specs_json)` → JSON
 //! - `mob_retire(mob_id, agent_identity)`
+//! - `mob_release_member(mob_id, agent_identity)`
 //! - `mob_wire_peer(mob_id, member, peer_json)` / `mob_unwire_peer(mob_id, member, peer_json)` — canonical member/peer wiring
 //! - `mob_wire(mob_id, a, b)` / `mob_unwire(mob_id, a, b)` — low-level local-local wiring
 //! - `mob_list_members(mob_id)` → JSON
 //! - `mob_append_system_context(mob_id, agent_identity, request_json)` → JSON
 //! - `mob_member_send(mob_id, agent_identity, request_json)` → JSON delivery receipt
 //! - `mob_member_status(mob_id, agent_identity)` → JSON member snapshot
+//! - `mob_member_inbox(mob_id, agent_identity, ended_tail?)` → JSON `mob/member_inbox` answer
 //! - `mob_respawn(mob_id, agent_identity, initial_message?)` → JSON result envelope
 //! - `mob_force_cancel(mob_id, agent_identity)`
 //! - `mob_stop_member_run(mob_id, agent_identity, run_id, reason)` → JSON run-stop receipt
@@ -926,6 +928,27 @@ fn session_error_envelope(e: meerkat_core::SessionError) -> serde_json::Value {
                 map.insert(
                     "message".to_string(),
                     serde_json::Value::String(e.to_string()),
+                );
+            }
+            envelope
+        }
+        // A refusal for the session limit was an agent error before it was
+        // typed: its envelope keeps that code beside its message, and
+        // carries the refusal's typed data with them.
+        error @ meerkat_core::SessionError::FailedWithData { .. }
+            if error.is_session_limit_reached() =>
+        {
+            let mut envelope = error
+                .structured_data()
+                .unwrap_or_else(|| serde_json::json!({}));
+            if let serde_json::Value::Object(map) = &mut envelope {
+                map.insert(
+                    "code".to_string(),
+                    serde_json::Value::String(error.code().to_string()),
+                );
+                map.insert(
+                    "message".to_string(),
+                    serde_json::Value::String(error.to_string()),
                 );
             }
             envelope
@@ -2531,6 +2554,24 @@ pub async fn mob_retire(mob_id: &str, agent_identity: &str) -> Result<(), JsValu
     mob_state.mob_retire(&id, identity).await.map_err(err_mob)
 }
 
+/// Release an idle member of a mob.
+///
+/// This runtime's session service keeps no durable sessions, so a member's
+/// session exists only while the member is live: the call closes nothing
+/// and the member stays live. It answers once the member is idle and is
+/// refused, retryably (`mob_lifecycle_operation_pending`), while the member
+/// has work in flight.
+#[wasm_bindgen]
+pub async fn mob_release_member(mob_id: &str, agent_identity: &str) -> Result<(), JsValue> {
+    let mob_state = with_mob_state(Ok)?;
+    let id = MobId::from(mob_id);
+    let identity = AgentIdentity::from(agent_identity);
+    mob_state
+        .mob_release_member(&id, &identity)
+        .await
+        .map_err(err_mob)
+}
+
 /// Wire bidirectional trust between two members.
 #[wasm_bindgen]
 pub async fn mob_wire(mob_id: &str, a: &str, b: &str) -> Result<(), JsValue> {
@@ -2882,6 +2923,36 @@ pub async fn mob_member_status(mob_id: &str, agent_identity: &str) -> Result<JsV
     let result = snapshot
         .to_member_status_result(member_ref)
         .map_err(err_mob)?;
+    let json = serde_json::to_string(&result).map_err(|e| err_str("serialize", e))?;
+    Ok(JsValue::from_str(&json))
+}
+
+/// Read what a mob member was sent: the `mob/member_inbox` answer as JSON.
+///
+/// The read is made with no caller member, and the mob's member tool
+/// audience is asked as for any call made by no member. A member the
+/// audience hides and a member the mob does not hold answer the same error.
+/// `ended_tail` is how many of the most recently ended inputs to read; left
+/// out, it is 16.
+#[wasm_bindgen]
+pub async fn mob_member_inbox(
+    mob_id: &str,
+    agent_identity: &str,
+    ended_tail: Option<u32>,
+) -> Result<JsValue, JsValue> {
+    let mob_state = with_mob_state(Ok)?;
+    let id = MobId::from(mob_id);
+    let mid = AgentIdentity::from(agent_identity);
+    let ended_tail = ended_tail.map_or(
+        meerkat_mob_mcp::member_inbox_wire::MEMBER_INBOX_DEFAULT_ENDED_TAIL,
+        |tail| usize::try_from(tail).unwrap_or(usize::MAX),
+    );
+    let read = mob_state
+        .mob_member_inbox(&id, &mid, ended_tail)
+        .await
+        .map_err(err_mob)?;
+    let result = meerkat_mob_mcp::member_inbox_wire::member_inbox_result(&id, &read)
+        .map_err(|e| err_str("internal_error", e))?;
     let json = serde_json::to_string(&result).map_err(|e| err_str("serialize", e))?;
     Ok(JsValue::from_str(&json))
 }
@@ -4049,6 +4120,36 @@ capabilities = [{capability_values}]
         assert_eq!(value["data"]["provider"], "openai");
         assert_eq!(value["data"]["realm_id"], "project");
         assert_eq!(value["data"]["binding_id"], "openai");
+    }
+
+    /// The typed refusal of a retired operation owner keeps the envelope
+    /// code the internal error it used to be had (`mob_error`) and the
+    /// published phrase in its message; only `data` is new, and it names
+    /// no one.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn mob_error_value_keeps_the_code_of_a_retired_operation_owner_and_adds_its_data() {
+        let before = mob_error_value(&meerkat_mob::MobError::Internal(
+            "operation owner is retired".to_string(),
+        ));
+        assert_eq!(before["code"], "mob_error");
+        assert!(before.get("data").is_none());
+
+        let value = mob_error_value(&meerkat_mob::MobError::MemberOperationOwnerEnded);
+        assert_eq!(value["code"], before["code"]);
+        assert_eq!(
+            value["data"],
+            serde_json::json!({
+                "kind": "member_operation_owner_ended",
+                "retryable": false,
+            })
+        );
+        assert!(
+            value["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("operation owner is retired")),
+            "{value}"
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -5345,6 +5446,25 @@ capabilities = [{capability_values}]
         assert!(
             envelope.get("status").is_none(),
             "agent fault must not be laundered into an in-band status string"
+        );
+    }
+
+    /// A refusal for the session limit keeps the envelope members it had as
+    /// an agent error (`code`, `message`) and adds its typed data: the kind
+    /// and both counts.
+    #[test]
+    fn a_session_limit_refusal_keeps_its_envelope_code_and_carries_its_data() {
+        let envelope =
+            session_error_envelope(meerkat_core::SessionError::session_limit_reached(7, 7));
+        assert_eq!(
+            envelope,
+            serde_json::json!({
+                "code": "AGENT_ERROR",
+                "message": "Max sessions reached (7/7)",
+                "kind": "session_limit_reached",
+                "active": 7,
+                "max_sessions": 7,
+            })
         );
     }
 

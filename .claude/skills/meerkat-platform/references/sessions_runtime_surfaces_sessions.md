@@ -26,6 +26,7 @@ API changes, error codes, SDKs, prebuilt binaries and Rust embedding:
 | Stop one exact run | none | `turn/stop_run` | `POST /sessions/{id}/runs/{run_id}/stop` | `Session.stop_run(run_id, reason=...)` | `Session.stopRun(runId, reason)` |
 | Withdraw one queued input | none | `session/recall_input` | none | `Session.recall_input(input_id=...)` or `(idempotency_key=...)` | `Session.recallInput({ inputId })` or `({ idempotencyKey })` |
 | Read state | `rkat session show <id>` | `session/read` | `GET /sessions/{id}`, `GET /sessions/{id}/status` | `read_session(id)` | `readSession(id)` |
+| No-action record | `rkat session no-action-record <id> [--run-id RUN]` | `session/no_action_record` | `GET /sessions/{id}/no_action_record?run_id=` | `Session.no_action_record(run_id=None)` | `Session.noActionRecord({ runId })` |
 | History | none | `session/history` | `GET /sessions/{id}/history?offset=&limit=` | `read_session_history(id, offset=, limit=)` | `readSessionHistory(id, {offset, limit})` |
 | List | `rkat session list [--limit N] [--offset N] [--label K=V]` | `session/list` | `GET /sessions?limit=&offset=&label=k%3Dv` | `list_sessions(labels=, limit=, offset=)` | `listSessions({labels, limit, offset})` |
 | Archive | `rkat session delete <id>` | `session/archive` | `DELETE /sessions/{id}` | `Session.archive()` | `Session.archive()` |
@@ -129,7 +130,7 @@ JSON-RPC `turn/start` (SDK `Session.turn`) accepts:
   claude-opus-5, claude-opus-4-8, claude-sonnet-5-5, claude-haiku-5-5
   (0.9.1), and OpenAI
   API models except
-  `gpt-live-1` and `gpt-live-1-codex`. Gemini, other Anthropic models and the
+  `gpt-live-1.1`, `gpt-live-1` and `gpt-live-1-codex`. Gemini, other Anthropic models and the
   ChatGPT-account backend refuse the request as a non-retryable invalid
   request (`InvalidInputShape`); history is not rewritten. On create, `system_prompt` is a policy: omit or `null` to inherit,
   a string to set, `{"action": "disable"}` to suppress every prompt source.
@@ -291,13 +292,39 @@ settings before the turn, so REST can change build settings that RPC refuses.
   (`InstructionSetErrorCode`, on the wire `error.data.instruction_set_code`).
   A governed runtime refuses every write `prepared_authorization_required`.
   A model that lowers System rows only in its
-  leading prompt defers them (`leading_prefix_only`), and a backend whose
-  wire carries one leading System row keeps them pending
+  leading prompt (`leading_prefix_only`) takes them at its next fresh run
+  start too: its request carries the session's own entries ahead of the
+  conversation, and the transcript keeps each entry where its run started
+  (earlier releases deferred them on such a model until a compaction). A backend
+  whose wire carries one leading System row keeps them pending
   (`lowering_unavailable`). A mob member's session belongs to its mob
   (`MobHandle::set_operator_instruction`, `mob/set_instruction`), and its own
   host's writes are refused `owned_by_mob`. Instruction activations
   (`session/activate_instruction`) are deprecated since 0.9.11 in favour of
   operator instructions.
+- Product guidance: the product itself tells an agent how to use
+  work orders. The agent factory matches the builtin skill `work-orders` to
+  a build that mounts the eight tools the text names (seven of the nine
+  `workgraph_order_*` tools and `workgraph_add_evidence`) and shows the
+  model at least one of the nine order tools; no host or caller passes it.
+  A session that is shown none of the nine (its tool policy denies them
+  all, or the tool filter it inherited from the agent that spawned it
+  leaves them out) is told nothing. A new session reads the text in its
+  first prompt, or, when that prompt is pinned to a member's portable
+  spec, at its first fresh run, on a governed runtime too; a session that
+  already exists is given it once, at its next fresh run, as one typed
+  skill-context block (`skills_resolved` names it); a compaction that
+  folds the block away, and a new version of the text, give it once more.
+  Where a session stands is typed state in its document
+  (`Session::guidance_state()`), read without waking anything by JSON-RPC
+  `session/guidance_status`
+  (`SessionServiceGuidanceExt::read_session_guidance`, Python
+  `session.guidance_status()`, TypeScript `session.guidanceStatus()`): per
+  guidance a `version`, a `content_sha256` and a `status` (`given` with a
+  `road`, `deferred` or `unavailable` with a `reason`, `not_applicable`). A
+  governed runtime gives nothing to a session that already exists
+  (`unavailable`, `governed_host`), also after a fold or a replaced first
+  prompt; a session it creates is given the text.
 - System-row prune (0.9.9, Rust API):
   `SessionServiceTranscriptEditExt::prune_system_rows` removes ordinary
   System rows a host names (each by its 0-based index and the `sha256:`
@@ -393,9 +420,12 @@ Contract and limits: `docs/guides/durable-runs.mdx`.
   tool call without its result. The final round (no tool calls) ends with the
   normal end-of-run save, which clears the cursor. Structured-output
   extraction takes no round commits. A failed round commit ends the run; a
-  failed first commit dispatches nothing. Exception: a round whose model
-  response contains an image takes only the second commit (the cursor cannot
-  hold images); a crash during its tools re-asks the model for that round.
+  failed first commit dispatches nothing. Exceptions: a round whose model
+  response contains an image (the cursor cannot hold images), and a round
+  with a tool call whose arguments use a reserved key (an object key that
+  begins with `$serde_json::private::`; the call gets a tool error and is not
+  run), take only the second commit; a crash during the tools of such a
+  round re-asks the model for that round.
 - Cost: `sqlite` (HeadCanonical) writes the round's rows; `jsonl` and
   host-store realms (WholeBlob) write the whole session document at each
   commit, so the bytes grow with the square of the tool rounds. A compaction
@@ -502,6 +532,12 @@ Contract and limits: `docs/guides/durable-runs.mdx`.
   whose process custody shows the process may have run, a Core comms tool
   that sends to another agent (every comms tool but `peers`), and a call that
   would run detached under a runner that declares itself non-resumable.
+  Process custody is kept on Linux and macOS when the agent factory has a
+  runtime root (`AgentFactory::runtime_root`; the CLI, the RPC, REST and MCP
+  servers and Meerkat Meta's gateways set one). Without it (Windows, a Rust
+  embedding without a runtime root) nothing shows that a process may have
+  run, and a foreground shell call of the interrupted round is dispatched
+  again like any other.
 - Graceful stop for a deploy: an unregister with
   `UnregisterQueuedInputs::Requeue { max_age }` (or a mob Shutdown with
   `QueuedInputsOnShutdown::Requeue(max_age)`) keeps the run of a session

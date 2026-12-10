@@ -114,6 +114,15 @@ fn get_recent_evidence_schema_requires_explicit_opt_in() {
             .is_none()
     );
     assert_eq!(schema["properties"]["evidence_cursor"]["type"], "string");
+    assert_eq!(
+        schema["properties"]["evidence_order"]["enum"],
+        json!(["newest_first", "oldest_first"])
+    );
+    assert!(
+        schema["properties"]["evidence_order"]
+            .get("default")
+            .is_none()
+    );
     assert!(schema["properties"].get("cursor").is_none());
     assert!(
         tools

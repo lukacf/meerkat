@@ -79,7 +79,16 @@ pre-commit run --hook-stage manual cargo-clippy --from-ref origin/main --to-ref 
 pre-commit run --hook-stage manual cargo-test --from-ref origin/main --to-ref HEAD
 ```
 
-In the monorepo Meta's CI is two workflows. The root CI
+In the monorepo Meta's CI is two workflows. Only a release candidate runs
+their lanes: a pull request or push that changes the version stamp
+(`artifacts/schemas/version.json`, moved by the release hook) or
+`ci/release-candidate` (edited to declare a head the candidate). Every other
+change is carried by local validation: its push starts no run, and its pull
+request starts only the root CI's jobs that run on every event, so that
+`CI gate` reports; no lane runs for it. The one status check the rulesets on
+`main` require of a pull request is `Builder check`
+(`.github/workflows/builder-check.yml`), which checks formatting on a pull
+request and compiles each product on the push to `main`. The root CI
 (`.github/workflows/ci.yml`, planned by `scripts/ci-cargo-lanes.mjs`) runs
 Meta's Rust rows: rustfmt with the root's fmt check, Clippy on every pull
 request that changes Meta's crates, and on the push to main (or a release
@@ -87,13 +96,16 @@ branch) the lib, bin and integration tests and the `openai-live` and
 `extension-state` feature suites; a pull request leaves those tests to the
 push because `meerkat-meta` compiles the `meerkat-mob` chain. Meta CI
 (`.github/workflows/meta-ci.yml`, aggregate check `Meta gate`) runs the rest
-on every pull request, push and dispatch that reaches Meta's paths
+on every pull request and push of a release candidate, and on every
+dispatch, that reaches Meta's paths
 (`scripts/ci-changes.py --monorepo`): `meta-checks`, `test-typescript` and
 lanes, of which a pull request runs only those its changed files reach:
 
-- A Rust change runs `rust-unit-build` (the lib test harness, compiled once
-  into a nextest archive) and the `rust-unit` legs (the lib tests, one
-  nextest partition each, run from that archive without compiling),
+- A Rust change runs `rust-unit-build` (the lib test harness, a part of the
+  unit-test build per leg, each compiled once into a nextest archive; see
+  "Unit-test modules and parts") and the `rust-unit` legs (the lib tests,
+  two nextest partitions of each part, run from its archive without
+  compiling),
   `rust-examples` (every example; on a pull request also
   the bin tests and the `meta-extension-state` suite), `rust-conformance`
   (the `meta-store-conformance` suite), the `rust-integration` shards (the
@@ -133,11 +145,96 @@ dispatch the workflow on a branch for a full run without one.
 Meta CI has the root CI's time limit: on a pull request the lanes' execution
 path (each job's run time plus the jobs it waits for, the classification
 included; runner queue excluded) may take 1080 seconds and the
-push-to-terminal time without runner queue 1200; a push or a dispatch only
+push-to-terminal time without runner queue, and without the wait before the
+attempt's first job was created, 1200; a push or a dispatch only
 reports them. The `Meta gate` runs the root CI's own budget step. Every job
 compiles Meta's crates only: Core's come from the root CI's sccache objects,
 which its main push rows and Meta CI's `warm-cache` job (on a push that
 reaches no Meta lane) keep current for Meta's configurations.
+
+### Unit-test modules and parts
+
+`meerkat-meta`'s library test binary is one compile of the whole crate with
+every unit test, and its memory grows with the crate. CI therefore builds
+the unit tests in parts. A test module is a `mod` whose `cfg` attribute
+holds only in a test build (`#[cfg(test)]`, `#[cfg(all(test, unix))]`), and
+the outermost one is the unit: what it declares belongs to it. A test
+module that belongs to part N carries a part attribute under its test
+attribute
+
+```rust
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-N"))]
+mod my_tests;
+```
+
+and a CI unit row builds with `--features unit-split,unit-part-N`: it
+compiles part N's modules and every module that carries no part attribute,
+and leaves the other parts' modules out. Plain `cargo test` and a build with
+every feature compile every test, so nothing changes for a local run or for
+Clippy. The test attribute stays as it is: the source checks that know
+a test module by it still do.
+
+- A new test module can start with its test attribute alone: it compiles in
+  every part, and its tests run in the first part's row. The ungated modules
+  have a line budget (`ungated_lines_budget` in
+  `ci/meerkat-meta-unit-parts.json`). A test module that holds no test of
+  its own (test support) is never assigned to a part and counts toward that
+  budget.
+- `python3 scripts/unit-test-parts.py apply` (from the repository root)
+  writes the gates and the list together: a module that must share a part
+  moves to it, and past the budget (or with `--rebalance`) it assigns the
+  unassigned modules to the lightest part. `check` (run by
+  `make ci-lanes-selftest`) fails when a module names a module of another
+  part, when an ungated module names a gated one, when the budget is
+  exceeded, when the list and the gates differ, when a line names a part
+  feature where the tool reads no part attribute, or when the crate holds a
+  module the tool cannot read, and says which.
+- Write a part attribute only in the form above, or let `apply` write it:
+  a line of its own among the attributes of an outermost test module of the
+  library. In any other place the module would compile in one part and run
+  in no later part's row, so `check` refuses it.
+- The tool reads every `mod` of the crate, whatever attributes, comments
+  and blank lines stand above it. It stops on a module it cannot read: one
+  declared inside a macro or a function body, a `mod NAME;` whose file it
+  does not find or that a second `mod` loads, a source file no `mod`
+  reaches, a module that an inner attribute or a `cfg_attr` makes
+  test-only, an inline module with `#[path]`, and a test attribute that
+  shares its line with other code. Such a module would compile in every
+  part and be counted nowhere. Declare a test module with a plain `mod`
+  under a test attribute on a line of its own.
+- The package leaves every test module file out: only a test build reads
+  one, and the registry limits the size of a crate file. `[package] exclude`
+  in the crate's `Cargo.toml` names them by pattern: a file called
+  `tests.rs`, `*_tests.rs` or `test_*.rs`, and everything in a directory
+  called `tests` or `*_tests`, at any depth under `src/`. Name a new test
+  module file that way and the manifest stays as it is. `check` fails on a
+  test module file that nothing in the list covers (its own file or one
+  declared inside it, whatever its test attribute says beside `test`).
+  `apply` then writes a line for it, and because that rewrites the
+  manifest, run `make buildbuddy-lock-update` and commit `MODULE.bazel.lock`
+  with it: the Bazel module lock records every manifest by its digest, and
+  a push with the old lock is refused.
+- `check` also fails on a source that a build reads and that the list
+  leaves out, since a build of the package would not find it: a product
+  module called `something_tests.rs`, or one placed in a `tests` directory.
+  Rename or move it. Where the name must stay, list it in the manifest as
+  `!/src/its_path.rs` after the patterns. Code outside a test module must
+  not `include_str!` a file the list leaves out, and writes the path of an
+  include as one string: `check` stops there on a path built with `concat!`
+  or `env!`, since it cannot tell which file a build reads. The manifest
+  sets no `[package] include` (Cargo would then not read `exclude`), and an
+  entry of `exclude` begins and ends without white space. A test module file
+  the package must hold is stated, with its reason, in `packaged_test_files`
+  of `ci/meerkat-meta-unit-parts.json`.
+- A module that other test modules use for helpers either shares their part
+  or stays ungated. `apply` gates an ungated module to the part of the
+  modules that use it; one that modules of more than one part use stays
+  ungated, so that no module has to move. `apply` keeps a module in its part
+  while that is consistent, so adding one does not move the others.
+- The split features are for unit rows only. They are in no default set, the
+  planner refuses them behind another feature or in a dependency, and no
+  release workflow may name them.
 
 ### Dependency builds for a Meerkat Core bump
 
@@ -191,7 +288,10 @@ counts too when its attestation shows every failure in rows Meta does not
 depend on (Meta depends on Core's and Meta's rows; a Connect-only red row does
 not hold Meta back; the root's `scripts/ci-product-evidence.mjs`, as the
 release commit's first parent has it, judges it, and refuses a commit that
-changes what decides that evidence). Collection, promotion, recovery and the
+changes what decides that evidence). So does a run that concluded cancelled,
+when it has that attestation (a row that reached its time cap leaves such a
+run); an attempt cancelled before its gate wrote none and never counts.
+Collection, promotion, recovery and the
 published-release check re-check the bound CI run the same way, on the attempt
 the candidate bound: re-running that run (as Connect's release needs a green
 run at the same commit) changes nothing they read. A candidate that should use
@@ -235,6 +335,20 @@ basename, and Windows ZIPs contain exactly
 profile meta-release.yml builds with). These paths are derived from
 the supported target/binary inventory, never chosen by the manifest. Other nested
 paths, links, duplicate members, and extra files are refused.
+
+Every archive is packed by `scripts/package-release-archive.py` and depends
+on the binary's bytes, not on the build that made them. Its one time is the
+release commit's committer time, which the resolver reads from the commit and
+hands to the legs as `SOURCE_DATE_EPOCH`; the member has mode 0755 and owner
+and group 0 with no names, and nothing of the build's clock, account or
+directory is in it. A rebuilt candidate whose binaries are the same bytes
+therefore has the same archives, as long as the same deflate library packs
+them: the compressed bytes are that library's, the interpreter's own, and
+another one (zlib-ng in place of zlib, say) can compress the same binary to
+other bytes around the same member. Two attempts of one candidate run on one
+runner image and share it. They still differ in each leg's
+`provenance.jsonl`, which names the attempt, and in the archive of any binary
+that is not itself the same bytes.
 
 The selection has this strict shape (use the actual values emitted by the run,
 not placeholders). IDs are integers; digests are 64 lowercase hex characters:

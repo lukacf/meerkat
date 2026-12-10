@@ -1121,7 +1121,8 @@ fn console_methods_of_the_host() -> Vec<&'static str> {
 /// the blob upload, the caller's own attention entries and their
 /// dismissal, the console audit read, who the caller is, the decision list
 /// and its rendering, and the host's one gating state (its pending
-/// entries, its audit and its decision). The console's own list
+/// entries, its audit, its decision, its open question sets and its open
+/// alerts). The console's own list
 /// (`CONSOLE_METHODS_OF_THE_HOST`) must name exactly these: a name joins
 /// both in one change, with what its row here asks of it. Sorted, one name
 /// per line.
@@ -1142,6 +1143,7 @@ const METHODS_OF_THE_HOST: &[&str] = &[
     "meta/console/whoami",
     "meta/decisions/list",
     "meta/decisions/rendering",
+    "meta/gating/alerts",
     "meta/gating/audit",
     "meta/gating/decide",
     "meta/gating/pending",
@@ -3153,6 +3155,7 @@ const TOLD_APART_HERE: &[(&str, &str)] = &[
     ("meta/list_members", "{}"),
     ("meta/mob_events/query", "{}"),
     ("meta/mob_events/subscribe", "{}"),
+    ("meta/mob_status", "{}"),
     ("meta/topology/query", "{}"),
     ("meta/workgraph/snapshot", "{}"),
 ];
@@ -3166,11 +3169,15 @@ const TOLD_APART_HERE: &[(&str, &str)] = &[
 /// registrations), the delivery history's own row, the row of the
 /// family of a mob's long-term
 /// agents (it needs a launch with an identity policy and a second mob the
-/// mob set created), the row of the schedule door (those rows need a frame
+/// mob set created), the read of a member's inbox (its row gives each of
+/// the two mobs a member of its own and asks for each in both), the row of
+/// the schedule door (those rows need a frame
 /// log, the host's module runtime and a schedule service), the status (its
 /// row needs a second mob that does not run), the stop of a member's run
-/// (its row asks for a member only one of the two mobs has), and the row
-/// of the topology methods.
+/// (its row asks for a member only one of the two mobs has), the row of
+/// the topology methods, and the row of the work order doors (it needs a
+/// console of people under access rules over a launch that binds the
+/// host's part of work orders).
 const TOLD_APART_BY_ANOTHER_ROW: &[(&str, &str)] = &[
     (
         "meta/console/inspect_identity",
@@ -3234,6 +3241,10 @@ const TOLD_APART_BY_ANOTHER_ROW: &[(&str, &str)] = &[
         "the_consoles_methods_of_the_family_tell_two_mobs_apart",
     ),
     (
+        "meta/identity/tools",
+        "the_consoles_methods_of_the_family_tell_two_mobs_apart",
+    ),
+    (
         "meta/identity/unarchive",
         "the_consoles_methods_of_the_family_tell_two_mobs_apart",
     ),
@@ -3244,6 +3255,10 @@ const TOLD_APART_BY_ANOTHER_ROW: &[(&str, &str)] = &[
     (
         "meta/identity/withdraw",
         "the_consoles_withdraw_of_a_held_change_tells_two_mobs_apart",
+    ),
+    (
+        "meta/member_inbox",
+        "a_hosted_mobs_member_is_answered_from_its_own_mob",
     ),
     (
         "meta/schedule/create",
@@ -3290,6 +3305,46 @@ const TOLD_APART_BY_ANOTHER_ROW: &[(&str, &str)] = &[
         "meta/topology/plan",
         "the_console_topology_methods_tell_two_mobs_apart",
     ),
+    (
+        "meta/workgraph/orders/accept",
+        "unified_runtime::work_order_console_door_tests::the_order_doors_serve_the_mob_a_request_names",
+    ),
+    (
+        "meta/workgraph/orders/close",
+        "unified_runtime::work_order_console_door_tests::the_order_doors_serve_the_mob_a_request_names",
+    ),
+    (
+        "meta/workgraph/orders/decline",
+        "unified_runtime::work_order_console_door_tests::the_order_doors_serve_the_mob_a_request_names",
+    ),
+    (
+        "meta/workgraph/orders/get",
+        "unified_runtime::work_order_console_door_tests::the_order_doors_serve_the_mob_a_request_names",
+    ),
+    (
+        "meta/workgraph/orders/list",
+        "unified_runtime::work_order_console_door_tests::the_order_doors_serve_the_mob_a_request_names",
+    ),
+    (
+        "meta/workgraph/orders/offer",
+        "unified_runtime::work_order_console_door_tests::the_order_doors_serve_the_mob_a_request_names",
+    ),
+    (
+        "meta/workgraph/orders/pairs",
+        "unified_runtime::work_order_console_door_tests::the_pairs_read_lists_what_the_caller_follows_and_nothing_else",
+    ),
+    (
+        "meta/workgraph/orders/pending",
+        "unified_runtime::work_order_console_door_tests::the_order_doors_serve_the_mob_a_request_names",
+    ),
+    (
+        "meta/workgraph/orders/sever",
+        "unified_runtime::work_order_console_door_tests::the_order_doors_serve_the_mob_a_request_names",
+    ),
+    (
+        "meta/workgraph/orders/withdraw",
+        "unified_runtime::work_order_console_door_tests::the_order_doors_serve_the_mob_a_request_names",
+    ),
 ];
 
 /// Which of the two mobs the answer `answer` of `method` is for, read from
@@ -3316,12 +3371,14 @@ fn answered_for(
     if !body["error"].is_null() {
         return None;
     }
-    let (of_the_launch_mob, of_the_second_mob) =
-        if matches!(method, "meta/list_members" | "meta/find_members") {
-            (ONLY_IN_THE_LAUNCH_MOB, ONLY_IN_THE_SECOND_MOB)
-        } else {
-            (launch_mob, second_mob)
-        };
+    let (of_the_launch_mob, of_the_second_mob) = if matches!(
+        method,
+        "meta/list_members" | "meta/find_members" | "meta/mob_status"
+    ) {
+        (ONLY_IN_THE_LAUNCH_MOB, ONLY_IN_THE_SECOND_MOB)
+    } else {
+        (launch_mob, second_mob)
+    };
     match (
         answer.2.contains(of_the_launch_mob),
         answer.2.contains(of_the_second_mob),
@@ -3797,7 +3854,7 @@ async fn every_method_served_per_mob_tells_two_mobs_apart() {
     }
     // A caller who is no administrator and may address the second mob is
     // served that mob's member too, through its view of that mob.
-    for method in ["meta/list_members", "meta/find_members"] {
+    for method in ["meta/list_members", "meta/find_members", "meta/mob_status"] {
         let mut params: Value = TOLD_APART_HERE
             .iter()
             .find(|(told, _)| *told == method)
@@ -4390,7 +4447,7 @@ async fn a_method_of_the_host_that_names_no_mob_or_the_launch_mob_is_served() {
         HOST_SCOPED_CONSOLE_METHODS.len() - 2,
         "every method of the host but the two that end a sign-in is asked"
     );
-    assert_eq!(asked, 48, "the host's methods");
+    assert_eq!(asked, 49, "the host's methods");
 
     drop(app);
     launch.shutdown().await;
@@ -7907,6 +7964,14 @@ const WORKGRAPH_REQUESTS: &[(&str, &str)] = &[
         r#"{"binding_id":"BINDING","expected_revision":987654,
             "target":{"kind":"owner","owner_key":{"kind":"principal","id":"door-rows-other"}}}"#,
     ),
+    // An access admin's, as this row's caller is. The graph that holds the
+    // binding answers from its ledger; a graph without it answers as it
+    // answers every read of that binding.
+    (
+        "meta/workgraph/attention/reconcile",
+        r#"{"binding_id":"BINDING","expected_revision":987654,"item_revision":987654,
+            "starts":0,"reason":"door rows"}"#,
+    ),
     (
         "meta/workgraph/attention/resume",
         r#"{"binding_id":"BINDING","expected_revision":987654}"#,
@@ -8227,6 +8292,19 @@ fn definition_of_a_hosts_mob(tag: &str) -> meerkat_mob::MobDefinition {
 /// WorkGraph service of its own, and whose requests may resolve the mobs
 /// that set builds for the host.
 async fn launch_with_a_graph(temp: &tempfile::TempDir) -> crate::UnifiedRuntime {
+    let graph = meerkat::WorkGraphService::with_scope(
+        Arc::new(meerkat::MemoryWorkGraphStore::new()),
+        "console-door-host-realm".to_string(),
+        meerkat::WorkNamespace::default(),
+    );
+    Box::pin(launch_with_the_graph(temp, graph)).await
+}
+
+/// [`launch_with_a_graph`], with `graph` as the launch's WorkGraph service.
+async fn launch_with_the_graph(
+    temp: &tempfile::TempDir,
+    graph: meerkat::WorkGraphService,
+) -> crate::UnifiedRuntime {
     let store: Arc<dyn meerkat_runtime::RuntimeStore> =
         Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
     let blobs: Arc<dyn meerkat_core::BlobStore> =
@@ -8254,11 +8332,6 @@ async fn launch_with_a_graph(temp: &tempfile::TempDir) -> crate::UnifiedRuntime 
     ));
     let launch_definition = definition_of_a_hosts_mob("host");
     let namespace = launch_definition.id.to_string();
-    let graph = meerkat::WorkGraphService::with_scope(
-        Arc::new(meerkat::MemoryWorkGraphStore::new()),
-        "console-door-host-realm".to_string(),
-        meerkat::WorkNamespace::default(),
-    );
     let spec = crate::MobBootstrapSpec::declared(
         launch_definition,
         crate::mob_composition_manifest::DeclaredMobStore::in_memory(),
@@ -9306,6 +9379,9 @@ async fn a_workgraph_change_lands_in_the_graph_of_the_mob_its_request_names_and_
             "meta/workgraph/goal/create",
             // A signed-in person's, asked in the confirmation rows.
             "meta/workgraph/goal/confirm",
+            // An access admin's on a host that opted in to the attention
+            // ledger, asked in the reconciliation row.
+            "meta/workgraph/attention/reconcile",
         ])
         .collect();
     asked.sort_unstable();
@@ -10253,12 +10329,19 @@ async fn an_identity_request_of_a_caller_who_is_no_verified_person_states_nothin
 
 /// The methods over the mobs of the host (`meta/mobs/*`) need the runtime
 /// admin grant on a console that requires a sign-in and enforces access
-/// rules. A signed-in person no rule names is refused on each of the six
-/// with the door's access refusal, the reads too, and nothing is read or
-/// changed. A person a rule gives the grant, and an administrator, are
-/// answered by the family.
+/// rules, all but the standing. A signed-in person no rule names is refused
+/// on each of the other six with the door's access refusal, the reads too,
+/// and nothing is read or changed. The standing of the launch mob, which
+/// every caller addresses, is answered to that person with no grant: the
+/// person is no administrator and reads the withheld answer, not the idle
+/// the host reads. A person a rule gives the grant reads the list.
+/// An administrator is answered by the family on each of the seven; for
+/// the standing the row asks only that an answer comes, and which answer
+/// each caller reads is rowed with the hosting family
+/// (`rpc::mob_hosting_tests`).
 #[tokio::test]
-async fn the_methods_over_the_mobs_of_the_host_are_refused_without_the_admin_grant() {
+async fn the_methods_over_the_mobs_of_the_host_but_the_standing_are_refused_without_the_admin_grant()
+ {
     let temp = tempfile::tempdir().expect("tempdir");
     let launch_mob = format!("door-rows-hosting-{}", uuid::Uuid::new_v4().simple());
     let second = format!("{launch_mob}-second");
@@ -10297,6 +10380,30 @@ async fn the_methods_over_the_mobs_of_the_host_are_refused_without_the_admin_gra
             ));
         }
     }
+    // The standing needs no grant at the entry: the same person is answered
+    // it for the launch mob. The person is no administrator, so the answer
+    // is the withheld one, though the mob has no member and stands idle
+    // for the host.
+    let of_the_host = crate::rpc::mob_hosting_tests::stood(&launch, &launch_mob, "idle").await;
+    let withheld = json!({
+        "mob_id": launch_mob,
+        "standing": "unknown",
+        "causes": ["members_not_visible"],
+    });
+    let answer = ask_as(
+        &app,
+        rpc_request("meta/mobs/standing", &json!({"mob_id": launch_mob})),
+        DOOR_ROWS_WITHOUT_RULES,
+    )
+    .await;
+    let body = body_of(&answer);
+    if body.get("error").is_some() || body["result"] != withheld || of_the_host == withheld {
+        wrong.push(format!(
+            "meta/mobs/standing: a person without the admin grant does not read the withheld \
+             answer for the launch mob (the host reads {of_the_host}): {} {:.200}",
+            answer.0, answer.2
+        ));
+    }
     let set = launch
         .mob_runtime()
         .agent_mob_mcp_state()
@@ -10331,7 +10438,7 @@ async fn the_methods_over_the_mobs_of_the_host_are_refused_without_the_admin_gra
             "meta/mobs/list: a person with the grant is not served: {listed}"
         ));
     }
-    // An administrator is answered by the family on each of the six. The
+    // An administrator is answered by the family on each of the seven. The
     // redefinition of a mob that lives in memory is the family's own
     // refusal, not the door's.
     for (method, params, served) in [
@@ -10342,6 +10449,7 @@ async fn the_methods_over_the_mobs_of_the_host_are_refused_without_the_admin_gra
             "result",
         ),
         ("meta/mobs/get", json!({"mob_id": second}), "result"),
+        ("meta/mobs/standing", json!({"mob_id": second}), "result"),
         (
             "meta/mobs/lifecycle",
             json!({"mob_id": second, "action": "stop"}),
@@ -10653,12 +10761,13 @@ async fn kept_of_the_hosts_mobs(
 }
 
 /// The requests of the methods over the mobs of the host that name the mob
-/// `mob_id`, each with a word for it: the read, the stop, the resume, the
-/// redefinition, a create under the id, and the destroy last.
+/// `mob_id`, each with a word for it: the read, the standing, the stop, the
+/// resume, the redefinition, a create under the id, and the destroy last.
 fn requests_over_the_mob(mob_id: &str) -> Vec<(&'static str, &'static str, Value)> {
     let config = crate::rpc::mob_hosting_tests::config;
     vec![
         ("get", "meta/mobs/get", json!({"mob_id": mob_id})),
+        ("standing", "meta/mobs/standing", json!({"mob_id": mob_id})),
         (
             "stop",
             "meta/mobs/lifecycle",
@@ -11234,7 +11343,7 @@ async fn a_change_over_a_mob_of_the_host_judges_the_mob_with_its_callers_rules_r
     }
     let before = kept_of_the_hosts_mobs(&set, &second_id).await;
     for (what, method, params) in requests_over_the_mob(&second) {
-        if matches!(what, "get" | "resume") {
+        if matches!(what, "get" | "standing" | "resume") {
             continue;
         }
         let answer = asks(method, params).await;
@@ -13587,3 +13696,305 @@ async fn a_door_that_was_not_told_the_mobs_of_the_hosts_records_answers_the_laun
 /// its launch mob: the rows share this file's fixtures.
 #[path = "console_door_send_tests.rs"]
 mod console_door_send_tests;
+
+/// The realm of the graph the reconciliation row's launch serves.
+const RECONCILE_ROW_REALM: &str = "console-door-reconcile-realm";
+/// A person the reconciliation row's access rule gives the WorkGraph's view
+/// and every change of it, and who is no access admin.
+const RECONCILE_ROW_MANAGER: &str = "manager@example.test";
+
+/// AN ATTENTION RECORD IS RECONCILED THROUGH THE DOOR BY AN ACCESS ADMIN,
+/// AND BY NOBODY ELSE. A store holds a goal made by a host that had not
+/// opted in to the attention ledger. A host that opted in, with a
+/// continuity witness directory, launches over it: its start records the
+/// older binding "unresolved", which only an operator's reconciliation
+/// resolves, and the launch keeps the store open and holds the witness.
+/// `meta/workgraph/attention/reconcile` is then asked through the console's
+/// door, by each caller, with the values the goal status read shows:
+///
+/// - a signed-in person who holds `workgraph.manage` and is no access admin
+///   is refused (`access_denied`);
+/// - the admin's own sign-in on a console with no access configuration is
+///   refused (`access_denied`): nobody is an access admin there;
+/// - a caller without a token on an open console is refused
+///   (`access_denied`): the receipt would name nobody;
+/// - the access admin with a start count the record does not have is
+///   refused by the ledger's machine (`attention_reconciliation_refused`,
+///   refusal `machine_refused`), and with a `principal` param by the door.
+///
+/// None of them writes anything: the record still reads "unresolved" with
+/// no receipt. The access admin with the values as read is answered the
+/// reconciled record, the status read shows it baselined at the item's
+/// revision with its count kept and one receipt naming the admin and the
+/// reason, and the same request again is the machine's refusal. The
+/// capabilities list offers the method to the access admin alone.
+#[tokio::test]
+async fn an_attention_record_is_reconciled_through_the_door_by_an_access_admin_alone() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let state_dir = tempfile::tempdir().expect("state directory");
+    let witness_dir = tempfile::tempdir().expect("witness directory");
+    // A goal older than the ledger: a host that had not opted in made it.
+    let binding_id = {
+        let host = crate::workgraph_wiring::open_workgraph_service_for_host(
+            state_dir.path(),
+            RECONCILE_ROW_REALM,
+            &meerkat::WorkGraphAttentionHostKeys::default(),
+        )
+        .expect("the store of a host that did not opt in");
+        let goal = host
+            .create_goal(meerkat::GoalCreateRequest {
+                failed_child_join_policy: Default::default(),
+                cancelled_child_join_policy: Default::default(),
+                priority: Default::default(),
+                labels: Default::default(),
+                due_at: None,
+                not_before: None,
+                snoozed_until: None,
+                external_refs: Vec::new(),
+                evidence_refs: Vec::new(),
+                status: None,
+                realm_id: None,
+                namespace: None,
+                title: "a goal older than the ledger".to_string(),
+                description: None,
+                target: meerkat::GoalAttentionTarget::Owner {
+                    owner_key: meerkat::WorkOwnerKey::principal("reconcile-row-owner")
+                        .expect("owner key"),
+                },
+                mode: meerkat::WorkAttentionMode::Pursue,
+                completion_policy: meerkat::WorkCompletionPolicy::SelfAttest,
+                delegated_authority: meerkat::AttentionDelegatedAuthority::CloseIfPolicyAllows,
+                projection_policy: meerkat::AttentionProjectionPolicy::default(),
+            })
+            .await
+            .expect("a goal older than the ledger");
+        goal.attention.binding_id.as_str().to_string()
+    };
+    let opted_in = meerkat::WorkGraphAttentionHostKeys::from_toml_str(&format!(
+        "[tools]\nworkgraph_attention_ledger_enabled = true\n\
+         workgraph_attention_continuity_witness_dir = \"{}\"\n",
+        witness_dir.path().display()
+    ))
+    .expect("host configuration");
+    let graph = crate::workgraph_wiring::open_workgraph_service_for_host(
+        state_dir.path(),
+        RECONCILE_ROW_REALM,
+        &opted_in,
+    )
+    .expect("the store of the host that opted in");
+    let launch = Box::pin(launch_with_the_graph(&temp, graph)).await;
+
+    let sign_in = || {
+        crate::console_auth_config::parse_console_auth_config(&json!({
+            "shared_secret": DOOR_ROWS_SIGNING_SECRET,
+            "email_allowlist": [DOOR_ROWS_ADMIN, RECONCILE_ROW_MANAGER],
+        }))
+        .expect("console sign-in configuration")
+    };
+    let controller = AccessController::new(crate::access::AccessControlConfig {
+        enabled: true,
+        admins: vec![DOOR_ROWS_ADMIN.to_string()],
+        rules: vec![crate::access::AccessRule {
+            id: "manages-the-work-graph".to_string(),
+            subjects: vec![RECONCILE_ROW_MANAGER.to_string()],
+            actions: vec![
+                crate::access::ACTION_WORKGRAPH_VIEW.to_string(),
+                crate::access::ACTION_WORKGRAPH_MANAGE.to_string(),
+            ],
+            ..crate::access::AccessRule::default()
+        }],
+        ..crate::access::AccessControlConfig::default()
+    })
+    .expect("access configuration");
+    let door = |state: ConsoleJsonState| {
+        console_json_router_with_state(state).layer(axum::Extension(launch.mob_resolver()))
+    };
+    let with_access = door(ConsoleJsonState {
+        decisions: sign_in(),
+        access: Some(controller),
+        ..state_over(&launch)
+    });
+    let without_access = door(ConsoleJsonState {
+        decisions: sign_in(),
+        ..state_over(&launch)
+    });
+    let open = door(state_over(&launch));
+    let asked = |app: &Router, email: Option<&'static str>, method: &'static str, params: Value| {
+        let app = app.clone();
+        async move {
+            let request = rpc_request(method, &params);
+            let answer = match email {
+                Some(email) => ask_as(&app, request, email).await,
+                None => ask(&app, request).await,
+            };
+            serde_json::from_str::<Value>(&answer.2).unwrap_or(Value::Null)
+        }
+    };
+    let status = || {
+        asked(
+            &with_access,
+            Some(DOOR_ROWS_ADMIN),
+            "meta/workgraph/goal/status",
+            json!({"binding_id": binding_id}),
+        )
+    };
+    let offered = |app: &Router, email: &'static str| {
+        let capabilities = asked(app, Some(email), "meta/capabilities", json!({}));
+        async move {
+            capabilities.await["result"]["methods"]
+                .as_array()
+                .is_some_and(|methods| {
+                    methods
+                        .iter()
+                        .any(|method| method == "meta/workgraph/attention/reconcile")
+                })
+        }
+    };
+    let method = "meta/workgraph/attention/reconcile";
+
+    let mut wrong = Vec::new();
+    let before = status().await;
+    let ledger = &before["result"]["attention_weighing"];
+    if ledger["record"] != json!("unresolved") || ledger["starts"] != json!(0) {
+        wrong.push(format!(
+            "the older binding is not recorded unresolved by the host's start: {before}"
+        ));
+    }
+    let statement = json!({
+        "binding_id": binding_id,
+        "expected_revision": before["result"]["attention"]["machine_state"]["revision"],
+        "item_revision": before["result"]["item"]["revision"],
+        "starts": 0,
+        "reason": "adopted after the host opted in",
+    });
+    let denied = |answer: &Value| {
+        answer["error"]["code"] == json!(ACCESS_DENIED_RPC_CODE)
+            && answer["error"]["data"]["kind"] == json!("access_denied")
+    };
+
+    let by_a_manager = asked(
+        &with_access,
+        Some(RECONCILE_ROW_MANAGER),
+        method,
+        statement.clone(),
+    )
+    .await;
+    if !denied(&by_a_manager) {
+        wrong.push(format!(
+            "a person who holds workgraph.manage and is no access admin is not refused: \
+             {by_a_manager}"
+        ));
+    }
+    let with_no_access_configuration = asked(
+        &without_access,
+        Some(DOOR_ROWS_ADMIN),
+        method,
+        statement.clone(),
+    )
+    .await;
+    if !denied(&with_no_access_configuration) {
+        wrong.push(format!(
+            "a caller of a console with no access configuration is not refused: \
+             {with_no_access_configuration}"
+        ));
+    }
+    let without_a_token = asked(&open, None, method, statement.clone()).await;
+    if !denied(&without_a_token) {
+        wrong.push(format!(
+            "a caller without a token is not refused: {without_a_token}"
+        ));
+    }
+    let mut another_count = statement.clone();
+    another_count["starts"] = json!(1);
+    let another_count = asked(&with_access, Some(DOOR_ROWS_ADMIN), method, another_count).await;
+    if another_count["error"]["code"] != json!(crate::rpc::WORKGRAPH_CONFLICT_CODE)
+        || another_count["error"]["data"]["kind"] != json!("attention_reconciliation_refused")
+        || another_count["error"]["data"]["refusal"]["kind"] != json!("machine_refused")
+    {
+        wrong.push(format!(
+            "a statement with a start count the record does not have is not the machine's \
+             refusal: {another_count}"
+        ));
+    }
+    let mut naming_a_principal = statement.clone();
+    naming_a_principal["principal"] = json!("somebody-else@example.test");
+    let naming_a_principal = asked(
+        &with_access,
+        Some(DOOR_ROWS_ADMIN),
+        method,
+        naming_a_principal,
+    )
+    .await;
+    if naming_a_principal["error"]["code"] != json!(-32602) {
+        wrong.push(format!(
+            "a request that names a principal is not refused: {naming_a_principal}"
+        ));
+    }
+    let after_the_refusals = status().await;
+    if after_the_refusals["result"]["attention_weighing"] != before["result"]["attention_weighing"]
+    {
+        wrong.push(format!(
+            "a refused reconciliation changed the record: {after_the_refusals}"
+        ));
+    }
+
+    let reconciled = asked(
+        &with_access,
+        Some(DOOR_ROWS_ADMIN),
+        method,
+        statement.clone(),
+    )
+    .await;
+    if !reconciled["error"].is_null()
+        || reconciled["result"]["reconciled"]["record"] != json!("baselined")
+        || reconciled["result"]["reconciled"]["starts"] != json!(0)
+        || reconciled["result"]["reconciled"]["item_revision"]
+            != before["result"]["item"]["revision"]
+    {
+        wrong.push(format!(
+            "the access admin's reconciliation is not answered the reconciled record: \
+             {reconciled}"
+        ));
+    }
+    let after = status().await;
+    let ledger = &after["result"]["attention_weighing"];
+    if ledger["record"] != json!("baselined")
+        || ledger["starts"] != json!(0)
+        || ledger["item_revision"] != before["result"]["item"]["revision"]
+        || ledger["reconciliations"][0]["principal"] != json!(DOOR_ROWS_ADMIN)
+        || ledger["reconciliations"][0]["reason"] != json!("adopted after the host opted in")
+        || ledger["reconciliations"].as_array().map(Vec::len) != Some(1)
+    {
+        wrong.push(format!(
+            "the status read does not show the record baselined with the admin's receipt: \
+             {after}"
+        ));
+    }
+    let again = asked(&with_access, Some(DOOR_ROWS_ADMIN), method, statement).await;
+    if again["error"]["data"]["refusal"]["kind"] != json!("machine_refused") {
+        wrong.push(format!(
+            "the same reconciliation again is not the machine's refusal: {again}"
+        ));
+    }
+
+    if !offered(&with_access, DOOR_ROWS_ADMIN).await {
+        wrong.push("the capabilities list does not offer the method to the access admin".into());
+    }
+    if offered(&with_access, RECONCILE_ROW_MANAGER).await {
+        wrong.push("the capabilities list offers the method to a person who is no admin".into());
+    }
+    if offered(&without_access, DOOR_ROWS_ADMIN).await {
+        wrong.push(
+            "the capabilities list offers the method on a console with no access configuration"
+                .into(),
+        );
+    }
+
+    drop((with_access, without_access, open));
+    launch.shutdown().await;
+    assert!(
+        wrong.is_empty(),
+        "an attention record is not reconciled through the door by an access admin alone:\n{}",
+        wrong.join("\n")
+    );
+}

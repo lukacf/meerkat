@@ -46,6 +46,26 @@ const CHILD_REPLY: &str = "FORKED-RESULT-7Q";
 const FOLLOW_UP_REPLY: &str = "FOLLOW-UP-ACK";
 const COUNCIL_SUMMARY: &str = "COUNCIL-SUMMARY-9Z the council agreed";
 
+/// The agent mob tools that take one member of a mob and answer for it.
+const MEMBER_ADDRESSED_TOOLS: [&str; 5] = [
+    "mob_check_member",
+    "mob_member_inbox",
+    "mob_member_input_cause",
+    "mob_member_load",
+    "mob_retire_member",
+];
+
+/// The arguments of the member-addressed tool `tool` for member `member_id`
+/// of `mob_id`. `mob_member_input_cause` also names an input: an id no
+/// member's session holds.
+fn member_tool_args(tool: &str, mob_id: &str, member_id: &str) -> Value {
+    let mut args = json!({"mob_id": mob_id, "member_id": member_id});
+    if tool == "mob_member_input_cause" {
+        args["input_id"] = json!("7b1f3c52-6f0e-4c3e-9d2a-0c9f6a1d4e55");
+    }
+    args
+}
+
 // ===========================================================================
 // Request log + script
 // ===========================================================================
@@ -247,6 +267,51 @@ fn bind_surface(
         .expect("bind ops lifecycle")
         .into_dispatcher();
     BoundSurface { surface, session }
+}
+
+/// A real top-level session, admitted by the same service that serves the council.
+/// No member build, provider turn, or fabricated session id is involved.
+async fn standalone_convener(fixture: &CouncilFixture, mob_id: &str) -> BoundSurface {
+    convener_with_build(fixture, mob_id, None).await
+}
+
+async fn convener_with_build(
+    fixture: &CouncilFixture,
+    mob_id: &str,
+    build: Option<meerkat_core::service::SessionBuildOptions>,
+) -> BoundSurface {
+    use meerkat_core::service::SessionService;
+
+    let session = fixture
+        .service
+        .create_session(convener_request(build))
+        .await
+        .expect("create the convener session")
+        .session_id;
+    bind_surface(
+        &fixture.state,
+        session,
+        convener_authority(mob_id, live_incarnation(&fixture.state, mob_id).await),
+    )
+}
+
+fn convener_request(
+    build: Option<meerkat_core::service::SessionBuildOptions>,
+) -> meerkat_core::service::CreateSessionRequest {
+    use meerkat_core::service::{CreateSessionRequest, DeferredPromptPolicy, InitialTurnPolicy};
+
+    CreateSessionRequest {
+        injected_context: Vec::new(),
+        model: "claude-haiku-5-5".to_owned(),
+        prompt: ContentInput::Text(String::new()),
+        system_prompt: meerkat_core::SystemPromptOverride::Inherit,
+        max_tokens: None,
+        event_tx: None,
+        initial_turn: InitialTurnPolicy::Defer,
+        deferred_prompt_policy: DeferredPromptPolicy::Discard,
+        build,
+        labels: None,
+    }
 }
 
 async fn source_handle(fixture: &CouncilFixture) -> MobHandle {
@@ -990,14 +1055,7 @@ async fn a_council_never_seats_a_member_of_a_mob_recreated_under_its_source_id()
         .state
         .set_detached_completion_delivery(DetachedCompletionDelivery::Unavailable);
     let mob_id = fixture.source_mob_id();
-    let convener = bind_surface(
-        &fixture.state,
-        SessionId::new(),
-        convener_authority(
-            mob_id.as_str(),
-            live_incarnation(&fixture.state, mob_id.as_str()).await,
-        ),
-    );
+    let convener = standalone_convener(&fixture, mob_id.as_str()).await;
 
     let council = dispatch(
         &convener.surface,
@@ -2041,15 +2099,10 @@ async fn forker_checks_lists_and_retires_only_its_own_children() {
         (&forker.surface, "bystander"),
         (&bystander.surface, "owned-child"),
     ] {
-        for tool in ["mob_check_member", "mob_retire_member"] {
+        for tool in MEMBER_ADDRESSED_TOOLS {
             assert!(
                 matches!(
-                    call(
-                        surface,
-                        tool,
-                        json!({"mob_id": mob_id, "member_id": target})
-                    )
-                    .await,
+                    call(surface, tool, member_tool_args(tool, &mob_id, target)).await,
                     Err(ToolError::AccessDenied { .. })
                 ),
                 "{tool} on {target} must be denied to a non-owner without manage scope"
@@ -2181,15 +2234,10 @@ async fn a_member_whose_authority_names_no_mob_keeps_its_owner_view_and_its_chil
         (&forker.surface, "bystander"),
         (&bystander.surface, "kept-child"),
     ] {
-        for tool in ["mob_check_member", "mob_retire_member"] {
+        for tool in MEMBER_ADDRESSED_TOOLS {
             assert!(
                 matches!(
-                    call(
-                        surface,
-                        tool,
-                        json!({"mob_id": mob_id, "member_id": target})
-                    )
-                    .await,
+                    call(surface, tool, member_tool_args(tool, &mob_id, target)).await,
                     Err(ToolError::AccessDenied { .. })
                 ),
                 "{tool} on {target} is denied to a member that does not own it"
@@ -2264,19 +2312,14 @@ async fn owned_member_tools_type_a_retired_or_missing_target_as_not_found() {
         .expect("retire the child");
     assert_not_seated(&handle, "gone-child").await;
 
-    for tool in ["mob_check_member", "mob_retire_member"] {
+    for tool in MEMBER_ADDRESSED_TOOLS {
         for (surface, who) in [
             (&forker.surface, "its spawner"),
             (&bystander.surface, "a non-owner"),
             (&manager.surface, "a manage-scope caller"),
         ] {
             assert_member_absence(
-                call(
-                    surface,
-                    tool,
-                    json!({"mob_id": mob_id, "member_id": "gone-child"}),
-                )
-                .await,
+                call(surface, tool, member_tool_args(tool, &mob_id, "gone-child")).await,
                 "member_retired",
                 "gone-child",
                 &format!("{tool} on a retired child by {who}"),
@@ -2290,7 +2333,7 @@ async fn owned_member_tools_type_a_retired_or_missing_target_as_not_found() {
                 call(
                     surface,
                     tool,
-                    json!({"mob_id": mob_id, "member_id": "never-seated"}),
+                    member_tool_args(tool, &mob_id, "never-seated"),
                 )
                 .await,
                 "member_not_found",
@@ -2303,7 +2346,7 @@ async fn owned_member_tools_type_a_retired_or_missing_target_as_not_found() {
                 call(
                     &forker.surface,
                     tool,
-                    json!({"mob_id": mob_id, "member_id": "bystander"}),
+                    member_tool_args(tool, &mob_id, "bystander"),
                 )
                 .await,
                 Err(ToolError::AccessDenied { .. })
@@ -2829,11 +2872,7 @@ async fn a_plain_session_convener_on_a_hookless_host_gets_the_council_in_turn() 
         CouncilFixture::new_runtime_backed(routed_script(RequestLog::default(), Vec::new()));
     fixture.seed_source_mob(&["alice", "bob"]).await;
     let mob_id = fixture.source_mob_id().to_string();
-    let convener = bind_surface(
-        &fixture.state,
-        SessionId::new(),
-        convener_authority(&mob_id, live_incarnation(&fixture.state, &mob_id).await),
-    );
+    let convener = standalone_convener(&fixture, &mob_id).await;
 
     let outcome = dispatch(
         &convener.surface,
@@ -2856,6 +2895,494 @@ async fn a_plain_session_convener_on_a_hookless_host_gets_the_council_in_turn() 
         "the result says, typed, why the call ran in the turn: {result}"
     );
     assert_eq!(owed_council_jobs(&fixture).await, 0, "no job is owed");
+    fixture.teardown().await;
+}
+
+const WRITER_PARENT: &str = "MEERKAT_TEST_COUNCIL_WRITER_PARENT";
+const WRITER_MEMBER_SCOPE: &str = "MEERKAT_TEST_COUNCIL_MEMBER_SCOPE";
+const ADOPTED_CONVENER: &str = "adopted-convener";
+const WRITER_MARKER: &str = "Fixture: this session was created in the writer process.";
+const WRITER_RECEIPT: &str = "writer-session.json";
+
+fn assert_writer_marker(session: &meerkat_core::Session) {
+    assert!(
+        session.messages().iter().any(|message| {
+            matches!(message, Message::System(row) if row.content.contains(WRITER_MARKER))
+        }),
+        "the committed session must contain the writer's System row"
+    );
+}
+
+/// The writer opens only a directory it creates. An unfiltered run of ignored
+/// tests without a parent leaves no state. The parent requires the receipt,
+/// not just a successful libtest exit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "writer subprocess of the prior-process council caller test"]
+async fn prior_process_council_writer() {
+    use meerkat_core::service::SessionService;
+
+    let Some(parent) = std::env::var_os(WRITER_PARENT) else {
+        return;
+    };
+    let parent = std::path::PathBuf::from(parent);
+    let root = parent.join("realm");
+    std::fs::create_dir(&root).expect("writer requires a fresh fixture realm");
+    let mut fixture =
+        CouncilFixture::open_on_disk(&root, |_| panic!("a deferred create has no turn"));
+    let service = fixture.state.session_service();
+    let id = if let Ok(scope) = std::env::var(WRITER_MEMBER_SCOPE) {
+        // The writer's mob journal is process-local, but its session is not.
+        // A real member birth writes the member binding. The reader must
+        // explicitly seat and wake that session on its own mob journal.
+        fixture.scope = scope;
+        let definition = council_definition(fixture.source_mob_id().as_str());
+        let mob = meerkat_mob::MobBuilder::new(definition, meerkat_mob::MobStorage::in_memory())
+            .with_session_service(service.clone())
+            .with_runtime_adapter(fixture.runtime_adapter.clone().expect("writer runtime"))
+            .create()
+            .await
+            .expect("create writer mob");
+        let member = AgentIdentity::from(ADOPTED_CONVENER);
+        mob.spawn_spec(
+            SpawnMemberSpec::new("participant", member.clone())
+                .with_additional_instructions(vec![WRITER_MARKER.to_owned()])
+                .with_runtime_mode(meerkat_mob::MobRuntimeMode::TurnDriven),
+        )
+        .await
+        .expect("provision writer member");
+        let id = mob
+            .resolve_bridge_session_id(&member)
+            .await
+            .expect("writer member session");
+        assert!(service.standalone_tool_caller_actor(&id).await.is_none());
+        mob.shutdown().await.expect("stop writer mob");
+        id
+    } else {
+        let mut request = convener_request(None);
+        request.system_prompt = meerkat_core::SystemPromptOverride::Set(WRITER_MARKER.into());
+        let id = fixture
+            .service
+            .create_session(request)
+            .await
+            .expect("mint session")
+            .session_id;
+        let actor = service
+            .standalone_tool_caller_actor(&id)
+            .await
+            .expect("writer's fresh mint");
+        assert_eq!(actor.session_id(), &id);
+        assert!(actor.is_current_standalone_mint());
+        id
+    };
+    let saved = service
+        .load_persisted_session(&id)
+        .await
+        .expect("read committed session")
+        .expect("writer committed its session");
+    assert_eq!(saved.id(), &id);
+    assert_writer_marker(&saved);
+    fixture
+        .service
+        .try_shutdown()
+        .await
+        .expect("close the writer service");
+    std::fs::write(root.join(WRITER_RECEIPT), serde_json::to_vec(&id).unwrap())
+        .expect("record the session ID, not its contents or actor witness");
+}
+
+async fn session_from_exited_writer(
+    parent: &std::path::Path,
+    member_scope: Option<&str>,
+) -> SessionId {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the cold-restart fixture must run this test executable in a separate process"
+    )]
+    let mut command = tokio::process::Command::new(std::env::current_exe().expect("test binary"));
+    command.env_clear();
+    if let Some(scope) = member_scope {
+        command.env(WRITER_MEMBER_SCOPE, scope);
+    }
+    // Keep the native test binary's loader configuration and test stack, not
+    // provider keys or host configuration. All fixture data is disposable.
+    for key in [
+        "PATH",
+        "SystemRoot",
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "RUST_MIN_STACK",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    let mut child = command
+        .args([
+            "--exact",
+            "prior_process_council_writer",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env(WRITER_PARENT, parent)
+        .env("HOME", parent)
+        .env("USERPROFILE", parent)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start the writer process");
+    let status = match tokio::time::timeout(Duration::from_mins(2), child.wait()).await {
+        Ok(result) => result.expect("wait for writer exit"),
+        Err(_) => {
+            child
+                .kill()
+                .await
+                .expect("kill and reap the timed-out writer");
+            panic!("the writer did not exit within its deadline");
+        }
+    };
+    assert!(status.success(), "writer failed: {status}");
+    let receipt =
+        std::fs::read(parent.join("realm").join(WRITER_RECEIPT)).expect("writer ran to completion");
+    serde_json::from_slice(&receipt).expect("writer's session ID")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resumed_prior_process_session_is_not_a_standalone_council_mint() {
+    let temp = tempfile::tempdir().expect("parent-owned temporary directory");
+    let id = session_from_exited_writer(temp.path(), None).await;
+    let fixture = CouncilFixture::open_on_disk(
+        &temp.path().join("realm"),
+        routed_script(RequestLog::default(), Vec::new()),
+    );
+    let service = fixture.state.session_service();
+    assert!(
+        !service
+            .live_session_actor_registered(&id)
+            .await
+            .expect("cold actor table")
+    );
+    let saved = service
+        .load_persisted_session(&id)
+        .await
+        .expect("read the writer's session")
+        .expect("the committed session survived writer exit");
+    assert_eq!(saved.id(), &id);
+    assert_writer_marker(&saved);
+
+    fixture.seed_source_mob(&["alice", "bob"]).await;
+    let mob_id = fixture.source_mob_id().to_string();
+    let mut build = meerkat_core::service::SessionBuildOptions::default();
+    build.resume_existing_session(saved);
+    let resumed = convener_with_build(&fixture, &mob_id, Some(build)).await;
+    assert_eq!(resumed.session, id);
+    assert!(
+        service
+            .live_session_actor_registered(&id)
+            .await
+            .expect("resumed actor is registered")
+    );
+    let live = fixture
+        .service
+        .export_live_session(&id)
+        .await
+        .expect("read the resumed actor");
+    assert_eq!(live.id(), &id);
+    assert_writer_marker(&live);
+    assert!(service.standalone_tool_caller_actor(&id).await.is_none());
+    let label = "after-writer-exit";
+    let args = council_args(&fixture, Some(label));
+    assert!(
+        matches!(dispatch(&resumed.surface, "council", args.clone()).await,
+        Err(ToolError::AccessDenied { name }) if name == "council")
+    );
+    let store = fixture.state.temporary_council_store_for_tests();
+    assert!(
+        store
+            .load(&fixture.council_id(label))
+            .await
+            .expect("read council after refusal")
+            .is_none()
+    );
+    assert_eq!(owed_council_jobs(&fixture).await, 0);
+
+    // Hold the source, grants, tool arguments and even the council ID fixed.
+    // On the same reader host an actual new allocation can complete this call.
+    let fresh = standalone_convener(&fixture, &mob_id).await;
+    assert_ne!(fresh.session, id);
+    assert!(
+        service
+            .standalone_tool_caller_actor(&fresh.session)
+            .await
+            .is_some()
+    );
+    let outcome = dispatch(&fresh.surface, "council", args)
+        .await
+        .expect("fresh convener's council");
+    let result = result_json(&outcome);
+    assert_eq!(
+        result["blocked_because"], "no_owner_revival_host",
+        "{result}"
+    );
+    assert!(
+        result["result"].to_string().contains(COUNCIL_SUMMARY),
+        "{result}"
+    );
+    assert!(
+        store
+            .load(&fixture.council_id(label))
+            .await
+            .expect("read completed council")
+            .is_some()
+    );
+    fixture.teardown().await;
+}
+
+/// The reader can seat a cold session that a previous host built for this
+/// same member. No standalone mint, live actor or prior mob journal is carried.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_adopted_prior_process_session_receives_its_own_completed_council() {
+    let temp = tempfile::tempdir().expect("reader owns the fixture realm");
+    let scope = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
+    let id = session_from_exited_writer(temp.path(), Some(&scope)).await;
+    let mut fixture = CouncilFixture::open_on_disk(
+        &temp.path().join("realm"),
+        routed_script(RequestLog::default(), Vec::new()),
+    );
+    fixture.scope = scope;
+    let service = fixture.state.session_service();
+    let saved = service
+        .load_persisted_session(&id)
+        .await
+        .expect("read the writer's session")
+        .expect("committed session");
+    assert_eq!(saved.id(), &id);
+    assert_writer_marker(&saved);
+    assert!(
+        !service
+            .live_session_actor_registered(&id)
+            .await
+            .expect("cold actor table")
+    );
+
+    let metadata = saved.session_metadata().expect("writer's durable metadata");
+    let binding = metadata
+        .mob_member_binding
+        .as_ref()
+        .expect("writer's member binding");
+    assert_eq!(binding.mob_id, fixture.source_mob_id().as_str());
+    assert_eq!(binding.member, ADOPTED_CONVENER);
+    assert_eq!(binding.role, "participant");
+    fixture.seed_source_mob(&["alice", "bob"]).await;
+    let handle = source_handle(&fixture).await;
+    let member = AgentIdentity::from(ADOPTED_CONVENER);
+    let outcomes = handle
+        .seat_dormant_members(vec![
+            SpawnMemberSpec::new(
+                meerkat_mob::ProfileName::from("participant"),
+                member.clone(),
+            )
+            .with_runtime_mode(meerkat_mob::MobRuntimeMode::TurnDriven)
+            .with_launch_mode(meerkat_mob::MemberLaunchMode::Resume {
+                bridge_session_id: id.clone(),
+                resume_from_role: None,
+            }),
+        ])
+        .await
+        .expect("host seats the cold member");
+    assert!(
+        matches!(outcomes.as_slice(), [meerkat_mob::DormantSeatOutcome::Seated {
+        agent_identity, session_id,
+    }] if agent_identity == &member && session_id == &id),
+        "{outcomes:?}"
+    );
+    assert!(
+        !service
+            .live_session_actor_registered(&id)
+            .await
+            .expect("seating runs no actor")
+    );
+    handle
+        .ensure_member_live(&member)
+        .await
+        .expect("wake the seated member");
+    let session = handle
+        .resolve_bridge_session_id(&member)
+        .await
+        .expect("member session");
+    assert_eq!(session, id);
+    assert!(
+        service
+            .live_session_actor_registered(&id)
+            .await
+            .expect("member actor")
+    );
+    assert!(service.standalone_tool_caller_actor(&id).await.is_none());
+
+    let source = fixture.source_mob_id();
+    let convener = bind_surface(
+        &fixture.state,
+        session,
+        convener_authority(source.as_str(), handle.live_incarnation()),
+    );
+    let label = "adopted-after-writer-exit";
+    let started = call(
+        &convener.surface,
+        "council",
+        council_args(&fixture, Some(label)),
+    )
+    .await
+    .expect("the live member starts its council");
+    assert_eq!(started["council_id"], fixture.council_id(label).as_str());
+    assert_eq!(started["status"], "running");
+    let job = started["job_id"]
+        .as_str()
+        .expect("the member owns a detached job");
+    let completion = wait_for_completion(&fixture, &id, job).await;
+    assert_eq!(completion.status, BackgroundJobTerminalStatus::Completed);
+    let outcome: Value = serde_json::from_str(&completion.detail).expect("sealed council");
+    assert_eq!(outcome["result"]["exit_reason"]["reason"], "completed");
+    let saved = service
+        .load_persisted_session(&id)
+        .await
+        .expect("read owner")
+        .expect("owner still exists");
+    assert_writer_marker(&saved);
+    assert_one_completion_record(saved.messages(), "council", job, COUNCIL_SUMMARY);
+    fixture.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_dormant_adoption_leaves_the_live_standalone_actor_unchanged() {
+    let fixture =
+        CouncilFixture::new_runtime_backed(routed_script(RequestLog::default(), Vec::new()));
+    fixture.seed_source_mob(&["alice", "bob"]).await;
+    let mob_id = fixture.source_mob_id().to_string();
+    let root = standalone_convener(&fixture, &mob_id).await;
+    let service = fixture.state.session_service();
+    let actor = service
+        .standalone_tool_caller_actor(&root.session)
+        .await
+        .expect("fresh actor");
+    let handle = source_handle(&fixture).await;
+    let member = AgentIdentity::from("proposed-member");
+    let outcomes = handle
+        .seat_dormant_members(vec![
+            SpawnMemberSpec::new(
+                meerkat_mob::ProfileName::from("participant"),
+                member.clone(),
+            )
+            .with_launch_mode(meerkat_mob::MemberLaunchMode::Resume {
+                bridge_session_id: root.session.clone(),
+                resume_from_role: None,
+            }),
+        ])
+        .await
+        .expect("per-member seat result");
+    assert!(
+        matches!(outcomes.as_slice(), [meerkat_mob::DormantSeatOutcome::Refused {
+        agent_identity, error: meerkat_mob::MobError::SessionError(meerkat_core::SessionError::Busy { id }),
+    }] if agent_identity == &member && id == &root.session),
+        "{outcomes:?}"
+    );
+    assert!(handle.resolve_bridge_session_id(&member).await.is_none());
+    assert_eq!(
+        service.standalone_tool_caller_actor(&root.session).await,
+        Some(actor)
+    );
+    fixture.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_id_supplied_without_its_allocation_does_not_attest_a_standalone_convener() {
+    let fixture =
+        CouncilFixture::new_runtime_backed(routed_script(RequestLog::default(), Vec::new()));
+    fixture.seed_source_mob(&["alice", "bob"]).await;
+    let mob_id = fixture.source_mob_id().to_string();
+    let id = SessionId::new();
+    let bindings = fixture
+        .runtime_adapter
+        .as_ref()
+        .expect("runtime-backed fixture")
+        .prepare_bindings(id.clone())
+        .await
+        .expect("prepare the host's session bindings");
+    let mut build = meerkat_core::service::SessionBuildOptions {
+        runtime_build_mode: meerkat_core::RuntimeBuildMode::SessionOwned(bindings),
+        ..Default::default()
+    };
+    build.mint_session_with_id(id.clone());
+    let convener = convener_with_build(&fixture, &mob_id, Some(build)).await;
+    assert_eq!(convener.session, id);
+    let service = fixture.state.session_service();
+    assert!(
+        service
+            .live_session_actor_registered(&id)
+            .await
+            .expect("actor registration")
+    );
+    assert!(service.standalone_tool_caller_actor(&id).await.is_none());
+    assert!(matches!(
+        dispatch(
+            &convener.surface,
+            "council",
+            council_args(&fixture, Some("supplied-id"))
+        )
+        .await,
+        Err(ToolError::AccessDenied { .. })
+    ));
+    assert!(
+        fixture
+            .state
+            .temporary_council_store_for_tests()
+            .load(&fixture.council_id("supplied-id"))
+            .await
+            .expect("read council")
+            .is_none()
+    );
+    assert_eq!(owed_council_jobs(&fixture).await, 0);
+    fixture.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_convener_that_relinquished_its_standalone_mint_creates_no_council() {
+    let fixture =
+        CouncilFixture::new_runtime_backed(routed_script(RequestLog::default(), Vec::new()));
+    fixture.seed_source_mob(&["alice", "bob"]).await;
+    let mob_id = fixture.source_mob_id().to_string();
+    let convener = standalone_convener(&fixture, &mob_id).await;
+    let service = fixture.state.session_service();
+    let root = service
+        .standalone_tool_caller_actor(&convener.session)
+        .await
+        .expect("the service attests its fresh standalone actor");
+    root.relinquish_standalone_mint();
+    assert!(root.is_live());
+    assert!(
+        service
+            .standalone_tool_caller_actor(&convener.session)
+            .await
+            .is_none()
+    );
+    assert!(matches!(
+        dispatch(
+            &convener.surface,
+            "council",
+            council_args(&fixture, Some("relinquished"))
+        )
+        .await,
+        Err(ToolError::AccessDenied { .. })
+    ));
+    assert!(
+        fixture
+            .state
+            .temporary_council_store_for_tests()
+            .load(&fixture.council_id("relinquished"))
+            .await
+            .expect("read council")
+            .is_none()
+    );
+    assert_eq!(owed_council_jobs(&fixture).await, 0);
     fixture.teardown().await;
 }
 
@@ -2900,11 +3427,23 @@ async fn an_owner_hook_lets_a_plain_session_convener_run_the_council_detached() 
         .state
         .set_detached_owner_host(Some(Arc::new(AbsentOwnerHost)));
     let mob_id = fixture.source_mob_id().to_string();
-    let convener = bind_surface(
-        &fixture.state,
-        SessionId::new(),
-        convener_authority(&mob_id, live_incarnation(&fixture.state, &mob_id).await),
+    // The build allocates its own id, as a host does before it creates a
+    // fresh session, and the host's machine creates that session's runtime
+    // before the build: a carrier with no durable metadata is admitted
+    // only so.
+    let mut build = meerkat_core::service::SessionBuildOptions::default();
+    let id = build.mint_fresh_session();
+    build.runtime_build_mode = meerkat_core::RuntimeBuildMode::SessionOwned(
+        fixture
+            .runtime_adapter
+            .as_ref()
+            .expect("runtime-backed fixture")
+            .prepare_bindings(id.clone())
+            .await
+            .expect("prepare the host's session bindings"),
     );
+    let convener = convener_with_build(&fixture, &mob_id, Some(build)).await;
+    assert_eq!(convener.session, id);
 
     let started = result_json(
         &dispatch(
@@ -4710,4 +5249,1373 @@ async fn the_council_tool_takes_no_convener_argument() {
         "the record names the session the tool's surface is bound to"
     );
     fixture.teardown().await;
+}
+
+// ===========================================================================
+// A member's turn that declares no action
+// ===========================================================================
+
+/// The step or turn prompt the scripted member answers by declaring.
+const DECLARE_PROMPT: &str = "DECLARE-NA-3K look at this and decide";
+/// The turn prompt it answers in prose.
+const ANSWER_PROMPT: &str = "ANSWER-5T report what you did";
+const EARLIER_ANSWER: &str = "EARLIER-ANSWER-2M the report is filed";
+/// What it answers when it is asked again after a declaring call's result.
+const ANSWER_IN_FORM: &str = r#"{"decision":"none"}"#;
+
+/// A member that answers [`ANSWER_PROMPT`] in prose and [`DECLARE_PROMPT`]
+/// with one call of the builtin `no_action` tool and no text. Asked again
+/// after that call's result in the same turn (the declaration was refused),
+/// it answers [`ANSWER_IN_FORM`]; `asked_again` counts those requests. A
+/// declared turn ends without one.
+fn declaring_script(
+    log: RequestLog,
+    asked_again: Arc<std::sync::atomic::AtomicUsize>,
+) -> impl Fn(&LlmRequest) -> ScriptedTurn + Send + Sync + 'static {
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    move |request| {
+        log.record(request);
+        let last = last_user_text(request);
+        if last.contains(DECLARE_PROMPT) {
+            if matches!(request.messages.last(), Some(Message::ToolResults { .. })) {
+                asked_again.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return ScriptedTurn::Text(ANSWER_IN_FORM.to_string());
+            }
+            let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return ScriptedTurn::ToolCall {
+                id: format!("declare-{call}"),
+                name: "no_action".to_string(),
+                args: json!({ "reason": "nothing_to_do" }),
+            };
+        }
+        if last.contains(ANSWER_PROMPT) {
+            return ScriptedTurn::Text(EARLIER_ANSWER.to_string());
+        }
+        ScriptedTurn::Text(FOLLOW_UP_REPLY.to_string())
+    }
+}
+
+/// A flow of one step that sends [`DECLARE_PROMPT`] to the `participant`
+/// role and keeps the step's output in `format`.
+fn declaring_flow(
+    format: meerkat_mob::definition::StepOutputFormat,
+) -> meerkat_mob::definition::FlowSpec {
+    let mut steps = meerkat_mob::definition::FlowSpec::default().steps;
+    steps.insert(
+        meerkat_mob::StepId::from("decide"),
+        meerkat_mob::definition::FlowStepSpec {
+            role: meerkat_mob::ProfileName::from("participant"),
+            message: DECLARE_PROMPT.into(),
+            depends_on: Vec::new(),
+            dispatch_mode: Default::default(),
+            collection_policy: Default::default(),
+            condition: None,
+            timeout_ms: None,
+            expected_schema_ref: None,
+            branch: None,
+            depends_on_mode: Default::default(),
+            allowed_tools: None,
+            blocked_tools: None,
+            output_format: Some(format),
+            failure_policy: Default::default(),
+        },
+    );
+    meerkat_mob::definition::FlowSpec::new(None, steps, None)
+}
+
+/// Seat `worker`, a real member whose profile has the builtin tools on, in
+/// a source mob that carries `flows`.
+async fn seed_declaring_member(
+    fixture: &CouncilFixture,
+    flows: Vec<(&'static str, meerkat_mob::definition::StepOutputFormat)>,
+) {
+    seed_declaring_member_as(fixture, flows, false).await;
+}
+
+/// [`seed_declaring_member`] without flows, with `worker` externally
+/// addressable: a mob admits host human input only for such a member.
+async fn seed_addressable_declaring_member(fixture: &CouncilFixture) {
+    seed_declaring_member_as(fixture, Vec::new(), true).await;
+}
+
+async fn seed_declaring_member_as(
+    fixture: &CouncilFixture,
+    flows: Vec<(&'static str, meerkat_mob::definition::StepOutputFormat)>,
+    external_addressable: bool,
+) {
+    let mob_id = fixture.source_mob_id();
+    let mut definition = council_definition(mob_id.as_str());
+    for binding in definition.profiles.values_mut() {
+        if let meerkat_mob::ProfileBinding::Inline(profile) = binding {
+            profile.tools.builtins = true;
+            if external_addressable {
+                profile.external_addressable = true;
+            }
+        }
+    }
+    for (flow, format) in flows {
+        definition
+            .flows
+            .insert(meerkat_mob::FlowId::from(flow), declaring_flow(format));
+    }
+    fixture.seed_source_mob_from(definition, &["worker"]).await;
+}
+
+/// Run flow `flow` of the source mob to its terminal status.
+async fn run_flow_to_terminal(fixture: &CouncilFixture, flow: &str) -> meerkat_mob::MobRun {
+    let handle = source_handle(fixture).await;
+    let run_id = handle
+        .run_flow(meerkat_mob::FlowId::from(flow), json!({}))
+        .await
+        .expect("the flow starts");
+    let deadline = std::time::Instant::now() + Duration::from_mins(2);
+    loop {
+        let run = handle
+            .flow_status(run_id.clone())
+            .await
+            .expect("flow status reads")
+            .expect("the run exists");
+        if matches!(
+            run.status,
+            meerkat_mob::MobRunStatus::Completed
+                | meerkat_mob::MobRunStatus::Failed
+                | meerkat_mob::MobRunStatus::Canceled
+        ) {
+            return run;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the flow run never ended; last status {:?}, steps {:?}",
+            run.status,
+            run.step_ledger
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// The record the persistent session service answers for `member`'s session:
+/// the reason word of the run on record, if a run ended by declaring.
+async fn recorded_reason(fixture: &CouncilFixture, member: &str) -> Option<String> {
+    let session = member_session(fixture, member).await;
+    meerkat_core::service::SessionService::read_no_action_record(fixture.service.as_ref(), &session)
+        .await
+        .expect("the persistent service reads the session's record")
+        .map(|record| record.declaration.reason.as_str().to_string())
+}
+
+/// A flow step that keeps its output as text, run by a real member on the
+/// persistent session service: the member's turn declares no action, the
+/// tracked step's one completion is published and read, and the step
+/// completes with the declaring reply's text, which is empty. The model is
+/// asked once, and the session's record, read through the service, names
+/// the reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_flow_step_whose_member_declares_no_action_completes() {
+    let log = RequestLog::default();
+    let asked_again = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fixture =
+        CouncilFixture::new_runtime_backed(declaring_script(log.clone(), Arc::clone(&asked_again)));
+    seed_declaring_member(
+        &fixture,
+        vec![(
+            "decide-text",
+            meerkat_mob::definition::StepOutputFormat::Text,
+        )],
+    )
+    .await;
+
+    let run = run_flow_to_terminal(&fixture, "decide-text").await;
+    assert_eq!(
+        run.status,
+        meerkat_mob::MobRunStatus::Completed,
+        "failures: {:?}",
+        run.failure_ledger
+    );
+    assert!(
+        run.step_ledger.iter().any(|entry| {
+            entry.step_id.as_str() == "decide"
+                && entry.status == meerkat_mob::StepRunStatus::Completed
+                && entry.output == Some(json!({ "worker": "" }))
+        }),
+        "the step completes with the declaring reply's empty text: {:?}",
+        run.step_ledger
+    );
+    assert_eq!(
+        log.matching(|request| request.last_user.contains(DECLARE_PROMPT))
+            .len(),
+        1,
+        "the model is asked once"
+    );
+    assert_eq!(
+        asked_again.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a declared turn does not ask the model again"
+    );
+    assert_eq!(
+        recorded_reason(&fixture, "worker").await.as_deref(),
+        Some("nothing_to_do"),
+        "the member's session records the declared end of its last run"
+    );
+    fixture.teardown().await;
+}
+
+/// A flow step whose output is JSON owes the flow an answer in that form,
+/// so its turn cannot end by declaring no action: the engine says so to the
+/// turn, the declaring call is answered with the typed refusal a run with
+/// an output schema gets, the turn goes on, and the step completes with the
+/// answer the member then gives in the form. Nothing is on record as a
+/// declared end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_json_flow_step_refuses_a_declaration_and_gets_its_answer() {
+    let log = RequestLog::default();
+    let asked_again = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fixture =
+        CouncilFixture::new_runtime_backed(declaring_script(log.clone(), Arc::clone(&asked_again)));
+    seed_declaring_member(
+        &fixture,
+        vec![(
+            "decide-json",
+            meerkat_mob::definition::StepOutputFormat::Json,
+        )],
+    )
+    .await;
+
+    let run = run_flow_to_terminal(&fixture, "decide-json").await;
+    assert_eq!(
+        run.status,
+        meerkat_mob::MobRunStatus::Completed,
+        "failures: {:?}",
+        run.failure_ledger
+    );
+    assert!(
+        run.step_ledger.iter().any(|entry| {
+            entry.step_id.as_str() == "decide"
+                && entry.status == meerkat_mob::StepRunStatus::Completed
+                && entry.output == Some(json!({ "worker": { "decision": "none" } }))
+        }),
+        "the step completes with the answer in its form: {:?}",
+        run.step_ledger
+    );
+    assert_eq!(
+        asked_again.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the refused declaration is answered and the model is asked again, once"
+    );
+
+    // The declaring call's own answer in the member's transcript is the
+    // typed refusal, not "the turn ends".
+    let session = member_session(&fixture, "worker").await;
+    let refusals: Vec<Value> = persisted_messages(fixture.service.as_ref(), &session)
+        .await
+        .iter()
+        .filter_map(|message| match message {
+            Message::ToolResults { results, .. } => Some(results),
+            _ => None,
+        })
+        .flatten()
+        .filter(|result| result.is_error)
+        .filter_map(|result| serde_json::from_str::<Value>(&result.text_content()).ok())
+        .filter(|body| body["declared"] == "no_action")
+        .collect();
+    assert_eq!(refusals.len(), 1, "one refused declaration: {refusals:?}");
+    assert_eq!(refusals[0]["recorded"], false);
+    assert_eq!(refusals[0]["refusal"], "output_form_required");
+    assert_eq!(
+        recorded_reason(&fixture, "worker").await,
+        None,
+        "the run did not end as declared"
+    );
+    fixture.teardown().await;
+}
+
+/// `mob_check_member` beside a turn that declared no action without text:
+/// its `output_preview` is the most recent assistant text in the member's
+/// session, so the earlier turn's answer is still there, and the tool's own
+/// description says so and names the read that tells how the last run
+/// ended, instead of calling the preview the member's latest output.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_status_tool_says_what_its_preview_is_beside_a_turn_that_declared_no_action() {
+    let log = RequestLog::default();
+    let asked_again = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fixture =
+        CouncilFixture::new_runtime_backed(declaring_script(log.clone(), Arc::clone(&asked_again)));
+    seed_declaring_member(&fixture, Vec::new()).await;
+    let mob_id = fixture.source_mob_id().to_string();
+
+    assert_eq!(
+        drive_turn(&fixture, "worker", ANSWER_PROMPT).await,
+        EARLIER_ANSWER
+    );
+    assert_eq!(
+        drive_turn(&fixture, "worker", DECLARE_PROMPT).await,
+        "",
+        "the declared turn said nothing"
+    );
+    assert_eq!(asked_again.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(
+        recorded_reason(&fixture, "worker").await.as_deref(),
+        Some("nothing_to_do")
+    );
+
+    let operator = bind_surface(
+        &fixture.state,
+        member_session(&fixture, "worker").await,
+        convener_authority(&mob_id, live_incarnation(&fixture.state, &mob_id).await),
+    );
+    let checked = call(
+        &operator.surface,
+        "mob_check_member",
+        json!({ "mob_id": mob_id, "member_id": "worker" }),
+    )
+    .await
+    .expect("the operator checks the member");
+    assert_eq!(
+        checked["output_preview"], EARLIER_ANSWER,
+        "the preview is the earlier turn's answer, not the declared turn's: {checked}"
+    );
+
+    let tools = operator.surface.tools();
+    let description = tools
+        .iter()
+        .find(|tool| tool.name.as_str() == "mob_check_member")
+        .map(|tool| tool.description.clone())
+        .expect("the surface lists mob_check_member");
+    for said in [
+        "most recent assistant text",
+        "declared no action without text",
+        "session/no_action_record",
+    ] {
+        assert!(description.contains(said), "{said}: {description}");
+    }
+    assert!(
+        !description.contains("latest output"),
+        "the description does not call the preview the member's latest output: {description}"
+    );
+    fixture.teardown().await;
+}
+
+/// Send `spec` to `member` as host human input, through the mob's host-human
+/// submit, and wait for its exact turn to end.
+async fn drive_host_human_turn(fixture: &CouncilFixture, member: &str, spec: WorkSpec) {
+    let handle = source_handle(fixture).await;
+    let entry = handle
+        .get_member(&AgentIdentity::from(member))
+        .await
+        .expect("roster read")
+        .unwrap_or_else(|| panic!("{member} is a member"));
+    let delivery = meerkat_mob::MobDeliveryIdentity::new(
+        format!("host-human-{member}"),
+        uuid::Uuid::new_v4().to_string(),
+    )
+    .expect("stable delivery identity");
+    let turn = handle
+        .start_host_human_input_bounded(
+            entry.agent_runtime_id.clone(),
+            entry.fence_token,
+            spec,
+            HandlingMode::Queue,
+            delivery,
+            std::time::Instant::now() + Duration::from_mins(1),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("host human input for {member} is admitted: {error}"));
+    match tokio::time::timeout(Duration::from_mins(1), turn.wait()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => panic!("the host human turn of {member} failed: {error:?}"),
+        Err(elapsed) => panic!("the host human turn of {member} timed out: {elapsed}"),
+    }
+}
+
+/// The typed refusals of a declaration of no action in `member`'s
+/// transcript: the answers of its `no_action` calls that recorded nothing.
+async fn refused_declarations(fixture: &CouncilFixture, member: &str) -> Vec<Value> {
+    let session = member_session(fixture, member).await;
+    persisted_messages(fixture.service.as_ref(), &session)
+        .await
+        .iter()
+        .filter_map(|message| match message {
+            Message::ToolResults { results, .. } => Some(results),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|result| serde_json::from_str::<Value>(&result.text_content()).ok())
+        .filter(|body| body["declared"] == "no_action" && body["recorded"] == false)
+        .collect()
+}
+
+/// Host human input answers a person. The member's turn starts with a
+/// caller's prompt, so a declaration of no action in it is refused with the
+/// typed word, the member is asked again and answers, and nothing is on
+/// record as a declared end. Work the mob gives the same member in any other
+/// way keeps the declaration: the rows above and below declare on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn host_human_input_to_a_member_does_not_end_by_a_declaration_of_no_action() {
+    let log = RequestLog::default();
+    let asked_again = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fixture =
+        CouncilFixture::new_runtime_backed(declaring_script(log.clone(), Arc::clone(&asked_again)));
+    seed_addressable_declaring_member(&fixture).await;
+
+    drive_host_human_turn(
+        &fixture,
+        "worker",
+        WorkSpec::new(
+            ContentInput::Text(DECLARE_PROMPT.to_string()),
+            WorkOrigin::External,
+        ),
+    )
+    .await;
+
+    assert_eq!(
+        asked_again.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the refused declaration is answered and the model is asked again, once"
+    );
+    let refusals = refused_declarations(&fixture, "worker").await;
+    assert_eq!(refusals.len(), 1, "one refused declaration: {refusals:?}");
+    assert_eq!(refusals[0]["refusal"], "answers_operator_prompt");
+    assert_eq!(
+        recorded_reason(&fixture, "worker").await,
+        None,
+        "the run did not end as declared"
+    );
+    fixture.teardown().await;
+}
+
+/// A scheduled send is host human input no person waits on: the host says
+/// so, typed, on the work it submits, and the member's turn may then end by
+/// declaring no action, as a turn a schedule wakes may. The model is asked
+/// once and the session's record names the reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scheduled_host_human_send_to_a_member_may_end_by_a_declaration_of_no_action() {
+    let log = RequestLog::default();
+    let asked_again = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fixture =
+        CouncilFixture::new_runtime_backed(declaring_script(log.clone(), Arc::clone(&asked_again)));
+    seed_addressable_declaring_member(&fixture).await;
+
+    drive_host_human_turn(
+        &fixture,
+        "worker",
+        WorkSpec::new(
+            ContentInput::Text(DECLARE_PROMPT.to_string()),
+            WorkOrigin::External,
+        )
+        .as_scheduled_send(),
+    )
+    .await;
+
+    assert_eq!(
+        asked_again.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a declared turn does not ask the model again"
+    );
+    assert_eq!(
+        refused_declarations(&fixture, "worker").await,
+        Vec::<Value>::new(),
+        "the declaration is not refused"
+    );
+    assert_eq!(
+        recorded_reason(&fixture, "worker").await.as_deref(),
+        Some("nothing_to_do"),
+        "the member's session records the declared end of its run"
+    );
+    fixture.teardown().await;
+}
+
+/// A scheduled send says something about host human input only. Work that
+/// is not host human input never answers a person: with the statement it is
+/// admitted and ends by a declaration exactly as without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scheduled_send_changes_nothing_on_work_that_is_not_host_human_input() {
+    let log = RequestLog::default();
+    let asked_again = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fixture =
+        CouncilFixture::new_runtime_backed(declaring_script(log.clone(), Arc::clone(&asked_again)));
+    seed_declaring_member(&fixture, Vec::new()).await;
+
+    let handle = source_handle(&fixture).await;
+    let spec = BoundedResultSpec::new("not-host-human", 4096).expect("bounded result spec");
+    let work = handle
+        .start_work_for_identity_bounded(
+            AgentIdentity::from("worker"),
+            WorkSpec::new(
+                ContentInput::Text(DECLARE_PROMPT.to_string()),
+                WorkOrigin::Internal,
+            )
+            .as_scheduled_send(),
+            HandlingMode::Queue,
+            spec.clone(),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("the work is admitted as any other: {error}"));
+    match tokio::time::timeout(Duration::from_mins(1), work.wait_bounded(spec)).await {
+        Ok(Ok(result)) => assert_eq!(
+            result.result().result().text(),
+            "",
+            "the declared turn said nothing"
+        ),
+        Ok(Err(error)) => panic!("the turn failed: {error:?}"),
+        Err(elapsed) => panic!("the turn timed out: {elapsed}"),
+    }
+    assert_eq!(
+        asked_again.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a declared turn does not ask the model again"
+    );
+    assert_eq!(
+        recorded_reason(&fixture, "worker").await.as_deref(),
+        Some("nothing_to_do"),
+        "the member's session records the declared end of its run"
+    );
+    fixture.teardown().await;
+}
+
+/// The run id of `member`'s next run, read from its event stream.
+async fn next_run_started(
+    events: &mut (
+             impl futures::Stream<Item = meerkat_core::EventEnvelope<meerkat_core::AgentEvent>> + Unpin
+         ),
+) -> meerkat_core::lifecycle::RunId {
+    tokio::time::timeout(Duration::from_mins(1), async {
+        while let Some(envelope) = futures::StreamExt::next(events).await {
+            if let meerkat_core::AgentEvent::RunStarted { identity, .. } = envelope.payload
+                && let Some(run_id) = identity.run_id
+            {
+                return run_id;
+            }
+        }
+        panic!("the member's event stream ended before a run started");
+    })
+    .await
+    .expect("a run starts")
+}
+
+/// The record a session service answers for `member`'s session.
+async fn stored_record(
+    service: &PersistentService,
+    session: &SessionId,
+) -> Option<meerkat_core::NoActionRecord> {
+    meerkat_core::service::SessionService::read_no_action_record(service, session)
+        .await
+        .expect("the service reads the session's record")
+}
+
+/// The stated limit, on the hosted path, and where it ends. A later run
+/// that stored nothing is not in the stored document. With the later run
+/// stopped at its first model call, before any commit:
+/// - the service that HOSTS the later run knows it runs and answers no
+///   record;
+/// - a second service over the same stores (a restarted process reads no
+///   more than this, and so does another process) still answers the
+///   declared run's record, under THAT run's id. A reader that holds the
+///   later run's id is answered nothing for it, never the earlier run's
+///   reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_run_that_stored_nothing_is_answered_under_the_earlier_runs_id_only() {
+    const STALL_PROMPT: &str = "STALL-6R think for a long time";
+    let log = RequestLog::default();
+    let asked_again = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let gate = TurnGate::new();
+    let _open_on_drop = OpenOnDrop(Arc::clone(&gate));
+    let declaring = declaring_script(log.clone(), Arc::clone(&asked_again));
+    let stalled = Arc::clone(&gate);
+    let fixture = CouncilFixture::new_runtime_backed(move |request| {
+        if last_user_text(request).contains(STALL_PROMPT) {
+            return ScriptedTurn::Gated(Arc::clone(&stalled), "late answer".to_string());
+        }
+        declaring(request)
+    });
+    seed_declaring_member(&fixture, Vec::new()).await;
+    let session = member_session(&fixture, "worker").await;
+    let mut events = source_handle(&fixture)
+        .await
+        .subscribe_agent_events(&AgentIdentity::from("worker"))
+        .await
+        .expect("the member's event stream");
+
+    // The declared run, and its stored record.
+    assert_eq!(drive_turn(&fixture, "worker", DECLARE_PROMPT).await, "");
+    let declared_run = next_run_started(&mut events).await;
+    let earlier = stored_record(fixture.reopen_session_service().as_ref(), &session)
+        .await
+        .expect("the declared run's record is stored");
+    assert_eq!(earlier.run_id, declared_run);
+    assert_eq!(earlier.declaration.reason.as_str(), "nothing_to_do");
+
+    // A later run starts and stops at its first model call: nothing of it
+    // is committed. Whoever started it does not wait for it.
+    let in_flight = source_handle(&fixture)
+        .await
+        .start_work_for_identity_bounded(
+            AgentIdentity::from("worker"),
+            WorkSpec::new(
+                ContentInput::Text(STALL_PROMPT.to_string()),
+                WorkOrigin::Internal,
+            ),
+            HandlingMode::Queue,
+            BoundedResultSpec::new("stalled", 4096).expect("bounded result spec"),
+        )
+        .await
+        .expect("the later turn is admitted");
+    let later_run = next_run_started(&mut events).await;
+    gate.wait_entered(1).await;
+    assert_ne!(later_run, declared_run);
+    assert!(
+        !fixture
+            .service
+            .provisional_tail_stands(&session)
+            .await
+            .expect("the store's tail record reads"),
+        "nothing of the later run is stored"
+    );
+
+    // The service that hosts the later run knows that it runs.
+    assert_eq!(
+        stored_record(fixture.service.as_ref(), &session).await,
+        None,
+        "the hosting service answers no record while the later run runs"
+    );
+
+    // What the stores hold now is what a process cut here would leave.
+    let after = stored_record(fixture.reopen_session_service().as_ref(), &session).await;
+    assert_eq!(
+        after.as_ref().map(|record| &record.run_id),
+        Some(&declared_run),
+        "the stored read answers the earlier run, by its own run id"
+    );
+    assert_eq!(
+        after.clone().and_then(|record| record.for_run(&later_run)),
+        None,
+        "a reader that holds the later run's id is answered nothing for it"
+    );
+    assert_eq!(
+        after.and_then(|record| record.for_run(&declared_run)),
+        Some(earlier),
+        "a reader that holds the declared run's id is answered its record"
+    );
+
+    gate.open();
+    drop(in_flight);
+    fixture.teardown().await;
+}
+
+/// The limit is no wider than "stored nothing". A later run that fails
+/// terminally at its first model call, before any round commit, commits the
+/// session with its failure: the stored document then holds the later
+/// run's prompt and no record, so the stored read answers nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_run_that_fails_terminally_before_any_commit_stores_the_removal() {
+    const FAIL_PROMPT: &str = "FAIL-9D the provider refuses this";
+    let log = RequestLog::default();
+    let asked_again = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let declaring = declaring_script(log.clone(), Arc::clone(&asked_again));
+    let fixture = CouncilFixture::new_runtime_backed(move |request| {
+        if last_user_text(request).contains(FAIL_PROMPT) {
+            return ScriptedTurn::Fail("the provider refuses the request".to_string());
+        }
+        declaring(request)
+    });
+    seed_declaring_member(&fixture, Vec::new()).await;
+    let session = member_session(&fixture, "worker").await;
+
+    assert_eq!(drive_turn(&fixture, "worker", DECLARE_PROMPT).await, "");
+    assert!(
+        stored_record(fixture.reopen_session_service().as_ref(), &session)
+            .await
+            .is_some(),
+        "the declared run's record is stored"
+    );
+
+    // The later run fails at its first model call.
+    let handle = source_handle(&fixture).await;
+    let spec = BoundedResultSpec::new("failing", 4096).expect("bounded result spec");
+    let work = handle
+        .start_work_for_identity_bounded(
+            AgentIdentity::from("worker"),
+            WorkSpec::new(
+                ContentInput::Text(FAIL_PROMPT.to_string()),
+                WorkOrigin::Internal,
+            ),
+            HandlingMode::Queue,
+            spec.clone(),
+        )
+        .await
+        .expect("the failing turn is admitted");
+    let ended = tokio::time::timeout(Duration::from_mins(1), work.wait_bounded(spec))
+        .await
+        .expect("the failing turn ends");
+    assert!(ended.is_err(), "the later run failed");
+
+    let reopened = fixture.reopen_session_service();
+    assert_eq!(
+        stored_record(reopened.as_ref(), &session).await,
+        None,
+        "the stored read answers nothing after the failed run"
+    );
+    let persisted = <PersistentService as meerkat_mob::MobSessionService>::load_persisted_session(
+        reopened.as_ref(),
+        &session,
+    )
+    .await
+    .expect("load persisted session")
+    .expect("session exists");
+    assert!(
+        !persisted
+            .metadata()
+            .contains_key("session_no_action_record_v1"),
+        "the failed run's commit stored the removal"
+    );
+    assert!(
+        persisted.messages().iter().any(|message| matches!(
+            message,
+            Message::User(user) if user.text_content().contains(FAIL_PROMPT)
+        )),
+        "and the failed run's prompt"
+    );
+    fixture.teardown().await;
+}
+
+/// A later run that has committed a round ends the answer before its own
+/// end, for every service. The read is of the committed snapshot, which a
+/// later run does not change until its boundary commit; what says that
+/// something came after the record is the store's own tail record: the
+/// run's round commits standing ahead of that snapshot. With the later run
+/// held at its SECOND model call, after one tool round, the hosting service
+/// and a second service over the same stores (a restarted process reads no
+/// more than this) both answer no record.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_run_that_committed_a_round_ends_the_answer_for_every_service() {
+    const WORK_PROMPT: &str = "WORK-8V look at the clock, then think";
+    let log = RequestLog::default();
+    let asked_again = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let gate = TurnGate::new();
+    let _open_on_drop = OpenOnDrop(Arc::clone(&gate));
+    let declaring = declaring_script(log.clone(), Arc::clone(&asked_again));
+    let stalled = Arc::clone(&gate);
+    let fixture = CouncilFixture::new_runtime_backed(move |request| {
+        if last_user_text(request).contains(WORK_PROMPT) {
+            if matches!(request.messages.last(), Some(Message::ToolResults { .. })) {
+                return ScriptedTurn::Gated(Arc::clone(&stalled), "late answer".to_string());
+            }
+            return ScriptedTurn::ToolCall {
+                id: "clock-1".to_string(),
+                name: "datetime".to_string(),
+                args: json!({}),
+            };
+        }
+        declaring(request)
+    });
+    seed_declaring_member(&fixture, Vec::new()).await;
+    let session = member_session(&fixture, "worker").await;
+    let mut events = source_handle(&fixture)
+        .await
+        .subscribe_agent_events(&AgentIdentity::from("worker"))
+        .await
+        .expect("the member's event stream");
+
+    // The declared run, and its record as the hosting service answers it.
+    assert_eq!(drive_turn(&fixture, "worker", DECLARE_PROMPT).await, "");
+    let declared_run = next_run_started(&mut events).await;
+    let earlier = stored_record(fixture.service.as_ref(), &session)
+        .await
+        .expect("the hosting service answers the declared run's record");
+    assert_eq!(earlier.run_id, declared_run);
+
+    // A later run runs one tool round and stops at its second model call:
+    // the round is committed, the run's boundary is not.
+    let in_flight = source_handle(&fixture)
+        .await
+        .start_work_for_identity_bounded(
+            AgentIdentity::from("worker"),
+            WorkSpec::new(
+                ContentInput::Text(WORK_PROMPT.to_string()),
+                WorkOrigin::Internal,
+            ),
+            HandlingMode::Queue,
+            BoundedResultSpec::new("working", 4096).expect("bounded result spec"),
+        )
+        .await
+        .expect("the later turn is admitted");
+    let later_run = next_run_started(&mut events).await;
+    gate.wait_entered(1).await;
+    assert_ne!(later_run, declared_run);
+    assert!(
+        fixture
+            .service
+            .provisional_tail_stands(&session)
+            .await
+            .expect("the store's tail record reads"),
+        "the later run's round commit stands ahead of the committed snapshot"
+    );
+
+    // A second service hosts nothing: what it knows is what the stores hold.
+    assert_eq!(
+        stored_record(fixture.reopen_session_service().as_ref(), &session).await,
+        None,
+        "a second service over the same stores answers no record: the round's commit is stored"
+    );
+    assert_eq!(
+        stored_record(fixture.service.as_ref(), &session).await,
+        None,
+        "the hosting service answers no record once the later run committed a round"
+    );
+
+    gate.open();
+    drop(in_flight);
+    fixture.teardown().await;
+}
+
+/// The answer of `mob/standing` for the fixture's source mob, as the wire
+/// carries it: the surface's bounded ask of the mob's actor.
+async fn wire_standing(fixture: &CouncilFixture) -> Value {
+    wire_standing_of(&fixture.state, &fixture.source_mob_id()).await
+}
+
+/// The answer of `mob/standing` for the mob `mob_id` of `state`, as the wire
+/// carries it.
+async fn wire_standing_of(state: &MobMcpState, mob_id: &meerkat_mob::MobId) -> Value {
+    let answered = state
+        .mob_standing(mob_id)
+        .await
+        .expect("the surface answers the mob's standing");
+    serde_json::to_value(&answered).expect("the standing as the wire carries it")
+}
+
+/// [`wire_standing`], asked until it says `idle`: what a create, a spawn or
+/// an ended turn left behind drains on the actor's own loop, and reads
+/// `busy` until then. An `unknown` on the way is a correct answer only with
+/// its cause: one without a cause fails the row.
+async fn idle_wire_standing(fixture: &CouncilFixture, when: &str) -> Value {
+    idle_wire_standing_of(&fixture.state, &fixture.source_mob_id(), when).await
+}
+
+/// [`wire_standing_of`], asked until it says `idle`, by the rule of
+/// [`idle_wire_standing`].
+async fn idle_wire_standing_of(
+    state: &MobMcpState,
+    mob_id: &meerkat_mob::MobId,
+    when: &str,
+) -> Value {
+    let mut last = Value::Null;
+    let waited = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let answered = wire_standing_of(state, mob_id).await;
+            if answered["standing"] == json!("idle") {
+                break answered;
+            }
+            if answered["standing"] == json!("unknown") {
+                assert!(
+                    answered["causes"]
+                        .as_array()
+                        .is_some_and(|causes| !causes.is_empty()),
+                    "{when}: an unknown standing names its cause: {answered}"
+                );
+                eprintln!("ROW {when}: unknown on the way to idle: {answered}");
+            }
+            last = answered;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let Ok(idle) = waited else {
+        panic!("{when}: the mob never stood idle on the wire; last answer: {last}");
+    };
+    idle
+}
+
+/// A POPULATED MOB STANDS IDLE THROUGH THE SURFACE, AND BUSY WHILE A MEMBER
+/// WORKS. Two members are seated through the surface on the production
+/// persistent session service with a runtime adapter. Asked through the
+/// surface's bounded ask (`MobMcpState::mob_standing`, the answer of
+/// `mob/standing`):
+///
+/// - at rest, before any turn and after a turn has ended, the mob stands
+///   `idle`: nothing in flight, every member read, no cause, and the idle
+///   close's four counts at zero;
+/// - while one member runs a turn the script holds open, the mob stands
+///   `busy`, and its count of runs is not zero.
+///
+/// The row prints each answer as the wire carries it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_populated_mob_stands_idle_through_the_surface_and_busy_while_a_member_works() {
+    const HELD_TASK: &str = "hold this turn for the standing row";
+    const HELD_REPLY: &str = "STANDING-ROW-REPLY";
+    let zero_counts = json!({
+        "roster_transitions": 0,
+        "runs": 0,
+        "parked_admission": 0,
+        "foreground_owners": 0,
+    });
+    let log = RequestLog::default();
+    let gate = TurnGate::new();
+    let _open_on_unwind = OpenOnDrop(gate.clone());
+    let fixture = CouncilFixture::new_runtime_backed(routed_script(
+        log.clone(),
+        vec![(HELD_TASK, ChildReply::Gated(gate.clone(), HELD_REPLY))],
+    ));
+    fixture.seed_source_mob(&["first", "second"]).await;
+
+    let at_rest = idle_wire_standing(&fixture, "at rest before any turn").await;
+    eprintln!("ROW a populated mob through the surface, at rest before any turn: {at_rest}");
+    assert!(at_rest.get("causes").is_none(), "{at_rest}");
+    assert!(at_rest.get("reason").is_none(), "{at_rest}");
+    assert_eq!(at_rest["counts"], zero_counts, "{at_rest}");
+
+    // One member's turn, held open by the script.
+    let handle = source_handle(&fixture).await;
+    let spec = BoundedResultSpec::new("standing-row", 4096).expect("bounded result spec");
+    let work = handle
+        .start_work_for_identity_bounded(
+            AgentIdentity::from("first"),
+            WorkSpec::new(
+                ContentInput::Text(HELD_TASK.to_string()),
+                WorkOrigin::Internal,
+            ),
+            HandlingMode::Queue,
+            spec.clone(),
+        )
+        .await
+        .expect("start the held turn");
+    gate.wait_entered(1).await;
+    let held = wire_standing(&fixture).await;
+    eprintln!("ROW a populated mob through the surface, a member's turn held: {held}");
+    assert_eq!(
+        held["standing"],
+        json!("busy"),
+        "a mob whose member runs a turn stands busy on the wire: {held}"
+    );
+    assert!(held.get("causes").is_none(), "{held}");
+    assert_ne!(
+        held["counts"]["runs"],
+        json!(0),
+        "the idle close's count of runs reads the member's accepted input: {held}"
+    );
+
+    gate.open();
+    tokio::time::timeout(Duration::from_mins(1), work.wait_bounded(spec))
+        .await
+        .expect("the held turn ends in time")
+        .expect("the held turn ends with its reply");
+    let after = idle_wire_standing(&fixture, "after the turn ended").await;
+    eprintln!("ROW a populated mob through the surface, after the turn ended: {after}");
+    assert!(after.get("causes").is_none(), "{after}");
+    assert_eq!(after["counts"], zero_counts, "{after}");
+    fixture.teardown().await;
+}
+
+/// A POPULATED MOB OVER THE EPHEMERAL SESSION SERVICE STANDS IDLE, AND BUSY
+/// WHILE A MEMBER WORKS. The scene of
+/// `a_populated_mob_stands_idle_through_the_surface_and_busy_while_a_member_works`
+/// over the ephemeral session service instead of the persistent one: two
+/// members seated through the surface, the standing asked through the
+/// surface's bounded ask. A mob is observed idle only if its session service
+/// answers which removed session actors are still exiting
+/// (`MobSessionService::removed_actor_exits_read`; "cannot say" reads
+/// `unknown` with `session_exit_unread`), so this row holds the ephemeral
+/// service's answer to that read: idle at rest and after a turn, busy while
+/// a member's turn is held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_populated_mob_over_the_ephemeral_service_stands_idle_and_busy_while_a_member_works() {
+    const HELD_TASK: &str = "hold this turn for the ephemeral standing row";
+    const HELD_REPLY: &str = "EPHEMERAL-STANDING-ROW-REPLY";
+    let zero_counts = json!({
+        "roster_transitions": 0,
+        "runs": 0,
+        "parked_admission": 0,
+        "foreground_owners": 0,
+    });
+    let log = RequestLog::default();
+    let gate = TurnGate::new();
+    let _open_on_unwind = OpenOnDrop(gate.clone());
+    let temp = tempfile::tempdir().expect("temp dir");
+    let mut builder = meerkat::FactoryAgentBuilder::new(
+        meerkat::AgentFactory::new(temp.path().join("sessions")).builtins(false),
+        meerkat::Config::default(),
+    );
+    builder.default_llm_client = Some(Arc::new(support::ScriptedCouncilClient::new(
+        routed_script(
+            log.clone(),
+            vec![(HELD_TASK, ChildReply::Gated(gate.clone(), HELD_REPLY))],
+        ),
+    )));
+    let service = Arc::new(meerkat_session::EphemeralSessionService::new(builder, 8));
+    let state = MobMcpState::new_with_runtime_adapter(
+        service,
+        None,
+        meerkat_mob::MobControlPrincipal::Owner,
+    )
+    .expect("the ephemeral service supplies its runtime")
+    .into_shared();
+    let mob_id = meerkat_mob::MobId::from(format!(
+        "ephemeral-standing-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    ));
+    state
+        .mob_create_definition(council_definition(mob_id.as_str()))
+        .await
+        .expect("create the mob over the ephemeral service");
+    for member in ["first", "second"] {
+        state
+            .mob_spawn(
+                &mob_id,
+                meerkat_mob::ProfileName::from("participant"),
+                AgentIdentity::from(member),
+                // Turn-driven: no kickoff turn of its own.
+                Some(meerkat_mob::MobRuntimeMode::TurnDriven),
+                Some(meerkat_mob::MobBackendKind::Session),
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("spawn member {member}: {error}"));
+    }
+
+    let at_rest = idle_wire_standing_of(&state, &mob_id, "at rest before any turn").await;
+    eprintln!("ROW a populated mob over the ephemeral service, at rest before any turn: {at_rest}");
+    assert!(at_rest.get("causes").is_none(), "{at_rest}");
+    assert!(at_rest.get("reason").is_none(), "{at_rest}");
+    assert_eq!(at_rest["counts"], zero_counts, "{at_rest}");
+
+    // One member's turn, held open by the script.
+    let handle = state.handle_for(&mob_id).await.expect("the mob's handle");
+    let spec = BoundedResultSpec::new("ephemeral-standing-row", 4096).expect("bounded result spec");
+    let work = handle
+        .start_work_for_identity_bounded(
+            AgentIdentity::from("first"),
+            WorkSpec::new(
+                ContentInput::Text(HELD_TASK.to_string()),
+                WorkOrigin::Internal,
+            ),
+            HandlingMode::Queue,
+            spec.clone(),
+        )
+        .await
+        .expect("start the held turn");
+    gate.wait_entered(1).await;
+    let held = wire_standing_of(&state, &mob_id).await;
+    eprintln!("ROW a populated mob over the ephemeral service, a member's turn held: {held}");
+    assert_eq!(
+        held["standing"],
+        json!("busy"),
+        "a mob whose member runs a turn stands busy on the wire: {held}"
+    );
+    assert!(held.get("causes").is_none(), "{held}");
+    assert_ne!(
+        held["counts"]["runs"],
+        json!(0),
+        "the idle close's count of runs reads the member's accepted input: {held}"
+    );
+
+    gate.open();
+    tokio::time::timeout(Duration::from_mins(1), work.wait_bounded(spec))
+        .await
+        .expect("the held turn ends in time")
+        .expect("the held turn ends with its reply");
+    let after = idle_wire_standing_of(&state, &mob_id, "after the turn ended").await;
+    eprintln!("ROW a populated mob over the ephemeral service, after the turn ended: {after}");
+    assert!(after.get("causes").is_none(), "{after}");
+    assert_eq!(after["counts"], zero_counts, "{after}");
+    if state.mob_destroy(&mob_id).await.is_err() {
+        let _ = handle.shutdown().await;
+    }
+}
+
+// ===========================================================================
+// Source scope as the stock build gives it: a paired admit and refusal
+// ===========================================================================
+
+/// Marker of the convener's own probe turn.
+const SCOPE_PAIR_PROBE: &str = "SCOPE-PAIR-PROBE convene";
+
+/// A host-created mob whose `convener` profile mounts the agent mob tools
+/// (`tools.mob`), beside a `witness` profile that does not.
+fn scope_pair_host_definition(mob_id: &meerkat_mob::MobId) -> meerkat_mob::MobDefinition {
+    let mut convener = support::participant_profile("synthetic convener");
+    convener.tools.mob = true;
+    let witness = support::participant_profile("synthetic witness");
+    let mut definition = meerkat_mob::MobDefinition::explicit(mob_id.clone());
+    definition.profiles.insert(
+        meerkat_mob::ProfileName::from("convener"),
+        meerkat_mob::ProfileBinding::Inline(Box::new(convener)),
+    );
+    definition.profiles.insert(
+        meerkat_mob::ProfileName::from("witness"),
+        meerkat_mob::ProfileBinding::Inline(Box::new(witness)),
+    );
+    definition
+}
+
+/// One `council` call over one participant of `mob_id`.
+fn scope_pair_council(council_id: &str, mob_id: &str, member_id: &str) -> Value {
+    json!({
+        "council_id": council_id,
+        "topic": "Should we ship the migration this week?",
+        "participants": [{ "mob_id": mob_id, "member_id": member_id, "role": "witness" }],
+        "max_rounds": 1,
+        "timeout_seconds": 120,
+    })
+}
+
+/// The same `council` call from the same member session, with nothing but
+/// the rights the stock build gives it, is admitted where the session holds
+/// manage scope over the participant's mob and refused where it does not.
+///
+/// The convener is a member of a mob the HOST created, of a profile with
+/// `tools.mob`. Its build gives it the create capability and spawn scope
+/// over the profiles of its own mob, and no manage scope. No test code
+/// grants it anything: its calls are made by its own model turn, through the
+/// agent mob tools the production composition mounts for it.
+///
+/// - Refusal: a council over a visible member of its own, host-created mob
+///   is answered `access_denied`, and nothing is seated: no council record,
+///   no temporary mob, no new member.
+/// - Admit: the convener creates a mob with its own `mob_create` (which
+///   gives it manage scope over that mob), spawns a member into it, and its
+///   council over that member is admitted, seats the participant and
+///   completes.
+/// - The refused call, repeated after the admit, is refused again: the scope
+///   over the created mob says nothing about the host's mob.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_council_is_admitted_over_a_mob_its_convener_created_and_refused_over_its_hosts_mob() {
+    let scope = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+    let host_mob = format!("scope-pair-host-{scope}");
+    let created_mob = format!("scope-pair-created-{scope}");
+    let refused_id = format!("scope-pair-refused-{scope}");
+    let admitted_id = format!("scope-pair-admitted-{scope}");
+    let repeated_id = format!("scope-pair-repeated-{scope}");
+
+    // The convener's probe turn makes these calls in order, each after the
+    // result of the one before.
+    let calls: Vec<(&'static str, &'static str, Value)> = vec![
+        (
+            "refused",
+            "council",
+            scope_pair_council(&refused_id, &host_mob, "host-witness"),
+        ),
+        (
+            "create",
+            "mob_create",
+            json!({ "definition": {
+                "id": created_mob,
+                "profiles": { "witness": {
+                    "model": "claude-haiku-4-5-20251001",
+                    "tools": { "comms": true },
+                    "peer_description": "synthetic witness",
+                    "runtime_mode": "turn_driven"
+                } }
+            } }),
+        ),
+        (
+            "spawn",
+            "mob_spawn_member",
+            json!({
+                "mob_id": created_mob,
+                "profile": "witness",
+                "member_id": "created-witness",
+            }),
+        ),
+        (
+            "admitted",
+            "council",
+            scope_pair_council(&admitted_id, &created_mob, "created-witness"),
+        ),
+        (
+            "repeated",
+            "council",
+            scope_pair_council(&repeated_id, &host_mob, "host-witness"),
+        ),
+    ];
+    let seen: Arc<Mutex<Option<Vec<(bool, String)>>>> = Arc::default();
+    let sink = Arc::clone(&seen);
+    let script = move |request: &LlmRequest| {
+        if !last_user_text(request).contains(SCOPE_PAIR_PROBE) {
+            // A council participant's turns: the summary, then its position.
+            if user_text(request).contains("bounded plain-text summary") {
+                return ScriptedTurn::Text(COUNCIL_SUMMARY.to_string());
+            }
+            if let Some(role) = role_in_request(request) {
+                return ScriptedTurn::Text(format!("position from {role}"));
+            }
+            return ScriptedTurn::Text(FOLLOW_UP_REPLY.to_string());
+        }
+        let results: Vec<(bool, String)> = request
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::ToolResults { results, .. } => Some(results),
+                _ => None,
+            })
+            .flatten()
+            .map(|result| (result.is_error, result.text_content()))
+            .collect();
+        match calls.get(results.len()) {
+            Some((label, tool, args)) => ScriptedTurn::ToolCall {
+                id: format!("call-{label}"),
+                name: (*tool).to_string(),
+                args: args.clone(),
+            },
+            None => {
+                *sink.lock().unwrap() = Some(results);
+                ScriptedTurn::Text("probed".to_string())
+            }
+        }
+    };
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let state = support::agent_mob_tools_state(
+        temp.path(),
+        Arc::new(support::ScriptedCouncilClient::new(script)),
+        |state| state,
+    );
+    // The council's sealed result is the answer of the call itself.
+    state.set_detached_completion_delivery(DetachedCompletionDelivery::Unavailable);
+
+    let host_mob_id = meerkat_mob::MobId::from(host_mob.as_str());
+    state
+        .mob_create_definition(scope_pair_host_definition(&host_mob_id))
+        .await
+        .expect("the host creates its mob");
+    for (profile, member) in [("convener", "host-convener"), ("witness", "host-witness")] {
+        state
+            .mob_spawn(
+                &host_mob_id,
+                meerkat_mob::ProfileName::from(profile),
+                AgentIdentity::from(member),
+                Some(meerkat_mob::MobRuntimeMode::TurnDriven),
+                Some(meerkat_mob::MobBackendKind::Session),
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("the host seats {member}: {error}"));
+    }
+    let host = state.handle_for(&host_mob_id).await.expect("host mob");
+    let convener_session = host
+        .resolve_bridge_session_id(&AgentIdentity::from("host-convener"))
+        .await
+        .expect("the convener's session");
+
+    // What the stock build gave the convener, read before any call: spawn
+    // scope over its mob's profiles, and no manage scope over its mob.
+    assert!(
+        host.member_spawn_profile_scope_contains(&convener_session, "witness"),
+        "a `tools.mob` member holds spawn scope over its own mob's profiles"
+    );
+    assert!(
+        !host.member_manage_scope_contains(&convener_session),
+        "a `tools.mob` member holds no manage scope over the mob its host created"
+    );
+
+    let spec = BoundedResultSpec::new("scope-pair", 4096).expect("bounded result spec");
+    let work = host
+        .start_work_for_identity_bounded(
+            AgentIdentity::from("host-convener"),
+            WorkSpec::new(
+                ContentInput::Text(SCOPE_PAIR_PROBE.to_string()),
+                WorkOrigin::Internal,
+            ),
+            HandlingMode::Queue,
+            spec.clone(),
+        )
+        .await
+        .expect("the convener's turn starts");
+    tokio::time::timeout(Duration::from_mins(3), work.wait_bounded(spec))
+        .await
+        .expect("the convener's turn ends within the hang guard")
+        .expect("a refused call does not fail the turn");
+
+    let results = seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the convener's turn reached its last request");
+    assert_eq!(results.len(), 5, "one result per call: {results:#?}");
+    for (label, (is_error, text)) in ["refused", "create", "spawn", "admitted", "repeated"]
+        .iter()
+        .zip(&results)
+    {
+        eprintln!("SCOPE-PAIR ACTUAL {label}: is_error={is_error} {text}");
+    }
+    let council = state.temporary_council();
+    let council_id = |raw: &str| {
+        meerkat_mob::temporary_council::TemporaryCouncilId::new(raw).expect("council id")
+    };
+
+    // The refusal, before and after the admit, and what it left behind.
+    for (index, raw_id) in [(0, &refused_id), (4, &repeated_id)] {
+        let (is_error, text) = &results[index];
+        assert!(
+            *is_error && text.contains("access_denied"),
+            "a council over the host's mob is refused access_denied: {text}"
+        );
+        let id = council_id(raw_id);
+        assert!(
+            council
+                .load(&id)
+                .await
+                .expect("read the council store")
+                .is_none(),
+            "a refused council leaves no council record"
+        );
+        assert!(
+            state.handle_for(&id.temporary_mob_id()).await.is_err(),
+            "a refused council creates no temporary mob"
+        );
+    }
+    let mut host_members: Vec<String> = host
+        .list_members()
+        .await
+        .into_iter()
+        .map(|member| member.agent_identity.to_string())
+        .collect();
+    host_members.sort();
+    assert_eq!(
+        host_members,
+        ["host-convener", "host-witness"],
+        "a refused council forks no member of the host's mob"
+    );
+
+    // The convener's own create and spawn.
+    for (index, what) in [(1, "mob_create"), (2, "mob_spawn_member")] {
+        let (is_error, text) = &results[index];
+        assert!(!*is_error, "the convener's own {what} is admitted: {text}");
+    }
+
+    // The admit: seated and completed.
+    let (is_error, text) = &results[3];
+    assert!(
+        !*is_error,
+        "a council over the mob the convener created is admitted: {text}"
+    );
+    let admitted: Value = serde_json::from_str(text).expect("json council result");
+    assert_eq!(
+        admitted["result"]["exit_reason"]["reason"], "completed",
+        "{admitted}"
+    );
+    let participants = admitted["result"]["participants"]
+        .as_array()
+        .expect("participants");
+    assert_eq!(participants.len(), 1, "{admitted}");
+    assert_eq!(participants[0]["seated"], true, "{admitted}");
+    assert!(
+        admitted["result"].to_string().contains(COUNCIL_SUMMARY),
+        "{admitted}"
+    );
+    let record = council
+        .load(&council_id(&admitted_id))
+        .await
+        .expect("read the council store")
+        .expect("the admitted council has its record");
+    assert_eq!(
+        record
+            .convener
+            .as_ref()
+            .map(|convener| &convener.session_id),
+        Some(&convener_session),
+        "the record names the convener's own session"
+    );
+
+    let _ = state
+        .mob_destroy(&meerkat_mob::MobId::from(created_mob.as_str()))
+        .await;
+    let _ = state.mob_destroy(&host_mob_id).await;
 }

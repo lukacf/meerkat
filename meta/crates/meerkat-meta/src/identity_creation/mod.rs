@@ -51,9 +51,18 @@
 /// It gives the type `ALL_TOKENS`, every token in declaration order, and
 /// `listed_token`, whose match is exhaustive: a variant that is not listed
 /// here with its token fails to compile, so the list cannot fall behind the
-/// type.
+/// type. A second list, `also`, holds the variants that write a token the
+/// first list holds already (a value new to the type that the wire says
+/// with a token the vocabulary has): they are matched, and add nothing to
+/// `ALL_TOKENS`.
 macro_rules! closed_tokens {
     ($type:ty { $($variant:ident => $token:literal),+ $(,)? }) => {
+        closed_tokens!($type { $($variant => $token),+ } also {});
+    };
+    (
+        $type:ty { $($variant:ident => $token:literal),+ $(,)? }
+        also { $($also:ident => $also_token:literal),* $(,)? }
+    ) => {
         impl $type {
             /// Every wire token of the vocabulary, in declaration order.
             #[allow(
@@ -65,7 +74,8 @@ macro_rules! closed_tokens {
             /// The value's wire token.
             const fn listed_token(&self) -> &'static str {
                 match self {
-                    $(Self::$variant { .. } => $token),+
+                    $(Self::$variant { .. } => $token,)+
+                    $(Self::$also { .. } => $also_token,)*
                 }
             }
         }
@@ -91,10 +101,14 @@ mod refusal;
 mod render;
 mod request;
 mod schedules;
+pub(crate) mod tool_overrides;
+mod tools_read;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod interface_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod tests;
 
 pub use agent_tools::{
@@ -103,12 +117,15 @@ pub use agent_tools::{
     IdentityToolAnswer, IdentityToolCallSite, IdentityToolCaller, IdentityToolFault,
     identity_tool_catalog, identity_tool_defs, identity_tool_provenance, is_identity_tool,
 };
-pub use approval::{ApprovalPlan, PlanRequest, PlanTarget, PlannedOutcome, plan_approval};
+pub use approval::{
+    ApprovalPlan, PlanRequest, PlanTarget, PlannedOutcome, ToolsApprovalPlan, plan_approval,
+};
 pub use config::{
     ApprovalConfig, ApprovalKind, ApprovalOutcomeConfig, ApprovalRuleConfig, ApproverConfig,
     AuthorityFieldConfig, ChangeClass, IdentityCreationConfig, MAX_DECISION_TIMEOUT_MS,
     PeerOutcome, PeerRuleConfig, PeersConfig, PreparationConfig, PreparationMode, RequesterKind,
     RequesterSelectorConfig, ReservedKeysConfig, SelectorConfig, TimeoutsConfig,
+    ToolsApprovalConfig, ToolsRuleConfig,
 };
 pub use consequences::{
     CONSEQUENCES_CALLBACK, ConsequenceHook, ConsequenceLine, HookRefusal, HostConsequences,
@@ -124,8 +141,8 @@ pub use digest::Sha256Digest;
 pub use executor::{
     AGENT_SPECS_NOT_GIVEN, AgentAdmission, AgentSpecs, ChangeCommit, ChangeCommitted,
     ChangeConsent, ChangeRequester, CoreChangeExecutor, ExecutorError, IdentityChangeExecutor,
-    InstructionStep, OwnedMobs, committed_outcome, consent_of_plan, refusal_of_core,
-    refusal_of_error,
+    InstructionStep, OwnedMobNotKnown, OwnedMobNotKnownCause, OwnedMobQuarantined, OwnedMobs,
+    OwnedMobsRead, committed_outcome, consent_of_plan, refusal_of_core, refusal_of_error,
 };
 // The settle of an agent's preparation, as the seam and the family take it.
 pub use executor::{MOVE_INTO_PREPARED_PROFILE, PreparationSettle};
@@ -134,11 +151,17 @@ pub use family::{
     AgentSpec, AgentSummary, ChangePlan, ChangesHold, ChangesHoldRequest, ConsentSummary,
     CreateAgents, DirectoryPage, DirectoryPeer, DirectoryProfile, DirectoryVerdict, GetAgent,
     IdentityChangeCall, IdentityChangeSpec, IdentityFamily, IdentityRead, IdentityReadAnswer,
-    ListAgents, OperationRef, OperationState, ReadDirectory, UpdateAgent, WithdrawRequest,
-    Withdrawn,
+    ListAgents, OperationRef, OperationState, ReadDirectory, ToolsChangePlan, UpdateAgent,
+    WithdrawRequest, Withdrawn,
 };
 pub use family::{SettlePreparation, SettlePreparationCall};
 pub(crate) use gate::IdentityGate;
+// For a surface whose mob is served by a family that is not the launch's
+// own: whether an agent's record holds tool overrides.
+pub(crate) use gate::agent_holds_tool_overrides;
+// For a surface: the attached family as its caller calls it, with whether
+// it is the launch's own, from one read of what is attached.
+pub(crate) use gate::ServedFamily;
 // For the composition of a mob a host serves beside its launch mob.
 pub(crate) use gate::{LaunchIdentityPolicy, attach_host_mob_family};
 // For the rows that ask the gate's own reader about a mob of a mob set.
@@ -163,7 +186,7 @@ pub use policy::{
 pub use presentation::{CardBlock, CardEntry, CardError, CardValue, StructuredCard, ValueSegment};
 pub use refusal::{
     IdentityRefusal, IdentityRefusalKind, NameTakenBy, NotAdoptableReason, PolicyRefusal,
-    PolicyRefusalKind, RequestProblem, ValidationRefusal,
+    PolicyRefusalKind, RequestProblem, TOOLS_CHANGE_WORD, ValidationRefusal,
 };
 pub use render::{
     AgentTools, HOST_CONSEQUENCE_MAX_BYTES, HOST_CONSEQUENCES_MAX_BYTES, ProfileTools,
@@ -173,10 +196,53 @@ pub use render::{
 pub use request::{
     AdoptIdentitySpec, ArchiveIdentitySpec, CONSOLE_SURFACE, Consequence, ConsequenceEffect,
     CreateIdentitySpec, CreatedSpec, EdgeBasis, IdentityEntryFacts, IdentityRequest,
-    NormalizedRequest, PeerFacts, PeerVerdict, ProfileChange, REQUEST_BODY_MAX_BYTES,
-    RemoveIdentitySpec, RequestAction, RequestContext, RequestEnvelope, Requester, RequesterFacts,
-    SourceEvidence, UnarchiveIdentitySpec, UpdateIdentitySpec, UpdateSetSpec, UpdatedSpec,
-    core_member_name, evaluate_peer, identity_name_of_member, normalize_adopt, normalize_archive,
-    normalize_create, normalize_remove, normalize_unarchive, normalize_update,
+    NormalizedRequest, NormalizedToolsUpdate, NormalizedUpdate, PeerFacts, PeerVerdict,
+    ProfileChange, REQUEST_BODY_MAX_BYTES, RemoveIdentitySpec, RequestAction, RequestContext,
+    RequestEnvelope, Requester, RequesterFacts, SourceEvidence,
+    TOOLS_ALONE_HAS_ITS_OWN_NORMAL_FORM, UnarchiveIdentitySpec, UpdateIdentitySpec, UpdateSetSpec,
+    UpdatedSpec, core_member_name, evaluate_peer, identity_name_of_member, normalize_adopt,
+    normalize_any_update, normalize_archive, normalize_create, normalize_remove,
+    normalize_unarchive, normalize_update,
 };
 pub use schedules::{AgentSchedules, ScheduleEffect, ScheduleRef, SchedulesFollowed};
+pub(crate) use tool_overrides::ToolsBySurface;
+pub use tool_overrides::{
+    AgentToolOverrides, NO_ACCESS_CONFIGURATION, TOOL_CHOICES_NOT_TAKEN, TOOL_FAMILY_ALWAYS_ON,
+    TOOL_FAMILY_GRANT_REQUIRED, TOOL_FAMILY_GRANTS_AUTHORITY, TOOL_FAMILY_HAS_NO_TABLE,
+    TOOL_FAMILY_NOT_OFFERED_BY_HOST, TOOL_FAMILY_NOT_REMOVED_PER_AGENT, TOOL_GIVEN_BY_PROFILE,
+    TOOL_GRANT_REQUIRED, TOOL_HELD_BY_A_MEMBER, TOOL_NOT_OFFERED_BY_HOST,
+    TOOL_OVERRIDES_BY_AN_AGENT, TOOL_OVERRIDES_NOT_STORED, TOOL_OVERRIDES_OF_A_PLACED_AGENT,
+    TOOL_REASON_TOKENS, ToolFamily, ToolOverridesRequest, ToolSwitch,
+};
+pub use tools_read::{
+    ActiveSource, ENTRY_ACCESS_DENIED, EntryAnswer, GRANT_SPAWN_PROFILES,
+    GRANT_WORKGRAPH_NAMESPACE, LOCK_PROFILE_DENIES, LOCK_PROFILE_READ_ONLY, LiveCallable, LiveTool,
+    Mounted, REMOVAL_NOT_SUPPORTED, ReadTools, StoredEntry, StoredSwitch, ToolEntry, ToolUnit,
+    ToolsChange, ToolsChangeRefusal, ToolsPage, UnitActive, UnitResolved, UnitState,
+    UnitSwitchable, UnitUsable, UsableState,
+};
+
+// The released request and answer types keep the auto traits they were
+// published with. A host's own code passes each between threads and across
+// `catch_unwind`, and a private member added to one (a shared trait object,
+// say) takes an auto trait away without a word from any other check: this
+// stops the build instead.
+const _: () = {
+    const fn keeps_its_auto_traits<T>()
+    where
+        T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe,
+    {
+    }
+    keeps_its_auto_traits::<RequesterFacts>();
+    keeps_its_auto_traits::<RequestContext<'static>>();
+    keeps_its_auto_traits::<IdentityRequest>();
+    keeps_its_auto_traits::<NormalizedRequest>();
+    keeps_its_auto_traits::<NormalizedToolsUpdate>();
+    keeps_its_auto_traits::<NormalizedUpdate>();
+    keeps_its_auto_traits::<IdentityChangeCall>();
+    keeps_its_auto_traits::<IdentityRead>();
+    keeps_its_auto_traits::<IdentityReadAnswer>();
+    keeps_its_auto_traits::<ChangePlan>();
+    keeps_its_auto_traits::<ApprovalConfig>();
+    keeps_its_auto_traits::<IdentityRefusalKind>();
+};

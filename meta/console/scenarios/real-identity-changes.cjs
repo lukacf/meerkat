@@ -153,6 +153,81 @@ async function readsAndRefusals() {
   }
 }
 
+/** New adds exactly one tool and Edit hands it back at the revision it read. */
+async function individualToolStory({ page, fixture, agent, openAgent, outcome, call }) {
+  const name = "tool-review";
+  const tool = "datetime";
+  const read = async (method, params) => {
+    const reply = await call(method, params);
+    assert(!reply.error && reply.result, `${method} must return a result`);
+    return reply.result;
+  };
+  const get = identity => read("meta/identity/get", { name: identity });
+  const family = async params => {
+    const answer = await read("meta/identity/tools", params);
+    const builtins = answer.units.find(unit => unit.id === "builtins");
+    assert(builtins && builtins.entries.length > 1, "need a family with a sibling tool");
+    return builtins;
+  };
+  const sibling = await get(router);
+  const profile = await family({ profile: "lead" });
+  const permitted = profile.entries.filter(entry => entry.add.allowed);
+  assert.deepEqual(permitted.map(entry => entry.name), [tool]);
+  assert.equal(permitted[0].profile, "off");
+
+  const choose = async (form, selector, action) => {
+    const method = "meta/identity/tools";
+    const before = sent(fixture, method).length;
+    await form.getByTestId("identity-tools-open").click();
+    const entries = form.getByTestId("identity-tool-entries:builtins");
+    const control = entries.getByTestId(`identity-tool-entry-control:${tool}`);
+    await control.waitFor();
+    const issued = sent(fixture, method).slice(before);
+    assert.equal(issued.length, 1);
+    // Mob routing and caller-scope fields belong to the transport, not the selector.
+    assert.equal(issued[0].name, selector.name);
+    assert.equal(issued[0].profile, selector.profile);
+    assert.equal(await entries.locator('[data-testid^="identity-tool-entry-control:"]').count(), 1);
+    assert.equal(await control.getAttribute("data-action"), action);
+    await control.click();
+    await entries.getByTestId(`identity-tool-entry-unsaved:${tool}`).waitFor();
+  };
+  const creates = () => sent(fixture, "meta/identity/create");
+  const updates = () => sent(fixture, "meta/identity/update");
+  await page.getByTestId("roster-new-agent").click();
+  const form = page.getByTestId("identity-new-agent");
+  await form.getByTestId("identity-profile:lead").check();
+  await form.getByTestId("identity-field:name").fill(name);
+  await choose(form, { profile: "lead" }, "add");
+  assert.equal(creates().length, 0);
+  await form.getByTestId("identity-submit").click();
+  await outcome(`${name} is created`);
+  await agent(name).waitFor();
+  assert.equal(creates().length, 1);
+  const created = await get(name);
+  assert.deepEqual(created.tool_overrides, { tools: [tool] });
+  assert.deepEqual((await family({ name })).entries.filter(e => e.stored === "add").map(e => e.name), [tool]);
+
+  await page.getByTestId("identity-cancel").click();
+  await openAgent(name);
+  await page.getByTestId(`roster-action:${name}:edit`).click();
+  const edit = page.getByTestId(`identity-edit:${name}`);
+  await edit.getByTestId("identity-field:display_name").waitFor();
+  await choose(edit, { name }, "hand_back");
+  assert.equal(updates().length, 0);
+  await edit.getByTestId("identity-submit").click();
+  await outcome(/is updated$/);
+  assert.equal(updates().length, 1);
+  assert.equal(updates()[0].expected_spec_digest, created.spec_digest);
+  const changed = await get(name);
+  assert.notEqual(changed.spec_digest, created.spec_digest);
+  assert.deepEqual(changed.tool_overrides ?? {}, {});
+  const other = await get(router);
+  assert.equal(other.spec_digest, sibling.spec_digest);
+  assert.deepEqual(other.tool_overrides, sibling.tool_overrides);
+  assert.deepEqual(await family({ profile: "lead" }), profile);
+}
+
 /**
  * The whole story against the real gateway: a person creates an agent,
  * edits it, sets who reaches another and how it runs, archives the first,
@@ -160,10 +235,10 @@ async function readsAndRefusals() {
  * a person must decide waits and is withdrawn. The fixture keeps its
  * decisions in a state directory, as a host that can hold a change does.
  */
-async function fullStory() {
+async function statefulStory({ individualTools = false } = {}) {
   requirePrebuilt();
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "meta-identity-story-"));
-  const fixture = await startFixture({ mode: "identity", identityPolicy: true, person: true, stateDir, allowExtraMembers: true });
+  const fixture = await startFixture({ mode: "identity", identityPolicy: true, identityToolChoices: individualTools, person: true, stateDir, allowExtraMembers: true });
   const browser = await chromium.launch({ headless: true });
   const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
   page.setDefaultTimeout(20_000);
@@ -171,6 +246,17 @@ async function fullStory() {
   page.on("pageerror", error => errors.push(error.message));
   const call = async (method, params = {}) => (await rpc(fixture.baseUrl, method, params)).body;
   try {
+    let outside = 0;
+    if (individualTools) {
+      const origin = new URL(fixture.baseUrl).origin;
+      assert.equal(new URL(origin).hostname, "127.0.0.1");
+      await page.route("**/*", route => {
+        const uri = new URL(route.request().url());
+        if (uri.origin === origin || ["data:", "blob:"].includes(uri.protocol)) return route.continue();
+        outside++;
+        return route.abort();
+      });
+    }
     await page.goto(`${fixture.baseUrl}/console`);
     await page.locator('[data-testid="console-transport-status"][data-phase="live"]').waitFor();
     await page.getByTestId("nav:roster").click();
@@ -215,6 +301,12 @@ async function fullStory() {
       throw new Error(`not among the archived agents: ${name}`);
     };
     await agent(router).waitFor();
+    if (individualTools) {
+      await individualToolStory({ page, fixture, agent, openAgent, outcome, call });
+      assert.equal(outside, 0);
+      assert.deepEqual(errors, []);
+      return;
+    }
     await fs.mkdir(evidence, { recursive: true });
 
     // Create: a profile and a peer of the gateway's directory.
@@ -466,7 +558,7 @@ async function fullStory() {
     await form.getByTestId("identity-profile:lead").check();
     await form.getByTestId("identity-field:name").fill("held-one");
     await form.getByTestId("identity-submit").click();
-    await outcome("A person must decide this change");
+    await outcome("This change is waiting for approval");
     await notice.getByTestId("identity-deadline").waitFor();
     const held = creates().at(-1);
     const openDecisions = async () => (await call("meta/decisions/list", { phase: "open", limit: 20 })).result.decisions;
@@ -559,7 +651,7 @@ async function fullStory() {
     await form.getByTestId("identity-profile:lead").check();
     await form.getByTestId("identity-field:name").fill("held-two");
     await form.getByTestId("identity-submit").click();
-    await outcome("A person must decide this change");
+    await outcome("This change is waiting for approval");
     const second = creates().at(-1);
     const [decision] = await openDecisions();
     assert.equal(decision.kind, "identity.create");
@@ -583,6 +675,7 @@ async function fullStory() {
     assert.equal(new Set(ids).size, ids.length);
     assert.deepEqual(errors, []);
   } catch (error) {
+    if (individualTools) throw error;
     await fs.mkdir(evidence, { recursive: true });
     await page.screenshot({ path: path.join(evidence, "real-identity-full-story-failure.png"), fullPage: true }).catch(() => {});
     await fs.writeFile(path.join(evidence, "real-identity-full-story-failure.json"), JSON.stringify({
@@ -779,7 +872,8 @@ async function waitingAgent() {
 
 const scenarios = [
   { id: "real-identity-reads-and-refusals", family: "real-console", backend: "real", run: readsAndRefusals },
-  { id: "real-identity-full-story", family: "real-console", backend: "real", run: fullStory },
+  { id: "real-identity-full-story", family: "real-console", backend: "real", run: statefulStory },
+  { id: "real-identity-individual-tools", family: "real-console", backend: "real", run: () => statefulStory({ individualTools: true }) },
   { id: "real-identity-waiting-agent", family: "real-console", backend: "real", run: waitingAgent },
 ];
 

@@ -725,6 +725,23 @@ pub enum CredentialUseDisposition {
     AlreadyRefreshing,
 }
 
+/// Machine-owned verdict on a stored publication of a lease's credential
+/// that the lease did not publish itself (a sign-in another process stored).
+///
+/// Decided by the per-credential AuthMachine's stored-publication adoption
+/// classifier from its own phase, whether it holds a credential and its own
+/// publication time, plus the stored record's publication time. The shell
+/// that read the record restores the lease from it on [`Self::Take`] and
+/// never decides the verdict itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredPublicationAdoption {
+    /// The lease requires a new sign-in for the credential it holds, and the
+    /// record was published strictly after that credential: take the record.
+    Take,
+    /// Every other case: keep the lease as it is.
+    Keep,
+}
+
 /// Pure provider-runtime observations fed to the AuthMachine's OAuth-login
 /// cached-vs-refresh disposition classifier.
 ///
@@ -1421,6 +1438,60 @@ pub trait TurnStateHandle: Send + Sync {
             "TurnStateHandle::isolated_live_bridge_child",
             "this turn-state authority cannot mint an isolated live bridge child",
         ))
+    }
+
+    /// Whether this authority records an agent's declaration that it takes
+    /// no action ([`Self::declare_no_action`]). `false`, the default, for an
+    /// authority with no machine field for it: the loop then answers a
+    /// declaring call with the typed refusal
+    /// [`crate::no_action::NoActionRefusal::NotSupported`] and the turn goes
+    /// on.
+    fn records_no_action(&self) -> bool {
+        false
+    }
+
+    /// The agent declared that it takes no action. The machine records the
+    /// reason on the open turn while the declaring tool batch is in flight,
+    /// refuses to continue the turn past its next boundary, and keeps the
+    /// reason beside the completed terminal. The default rejects: an
+    /// authority that records nothing ([`Self::records_no_action`]) is never
+    /// asked.
+    fn declare_no_action(
+        &self,
+        run_id: RunId,
+        reason: crate::no_action::KnownNoActionReason,
+    ) -> Result<(), DslTransitionError> {
+        let _ = (run_id, reason);
+        Err(DslTransitionError::guard_rejected(
+            "TurnStateHandle::declare_no_action",
+            "this turn-state authority does not record a declaration of no action",
+        ))
+    }
+
+    /// The run is resumed after a restart, and the round it committed last
+    /// carried the agent's declaration of no action. The machine records the
+    /// reason again and takes the turn from its model boundary to its turn
+    /// boundary, without a model request; only the completed boundary leads
+    /// on from there. The default rejects.
+    fn resume_declared_no_action(
+        &self,
+        run_id: RunId,
+        reason: crate::no_action::KnownNoActionReason,
+    ) -> Result<(), DslTransitionError> {
+        let _ = (run_id, reason);
+        Err(DslTransitionError::guard_rejected(
+            "TurnStateHandle::resume_declared_no_action",
+            "this turn-state authority does not record a declaration of no action",
+        ))
+    }
+
+    /// The reason the agent declared for taking no action in this turn, as
+    /// the machine holds it: set by [`Self::declare_no_action`] and
+    /// [`Self::resume_declared_no_action`], cleared on run start and by
+    /// every terminal other than a completed one. `None` when nothing is
+    /// recorded, which is also the default.
+    fn no_action_reason(&self) -> Option<crate::no_action::KnownNoActionReason> {
+        None
     }
 
     /// Apply one typed turn-execution input and return the generated
@@ -2785,6 +2856,62 @@ pub trait AuthLeaseHandle: Send + Sync + std::any::Any {
         ))
     }
 
+    /// Classify whether the lease takes a stored publication of its
+    /// credential that it did not publish itself, by the record's
+    /// publication time `stored_published_at_millis` (from the record's
+    /// durable marker).
+    ///
+    /// Drives the per-credential AuthMachine's
+    /// `ResolveStoredPublicationAdoption` read-only classifier over the live
+    /// machine and mirrors the emitted `StoredPublicationAdoptionResolved`
+    /// verdict. The AuthMachine owns the complete policy: take only for a
+    /// lease that requires a new sign-in for a credential it holds, whose
+    /// own publication is strictly earlier. A caller restores the lease from
+    /// the record on [`StoredPublicationAdoption::Take`]; that restore makes
+    /// the record's time the lease's own, so a record is taken at most once.
+    ///
+    /// Production handles must implement this through generated AuthMachine
+    /// authority. The default fails closed so a handwritten handle cannot
+    /// decide which stored sign-in a lease takes.
+    fn resolve_stored_publication_adoption(
+        &self,
+        lease_key: &LeaseKey,
+        stored_published_at_millis: u64,
+    ) -> Result<StoredPublicationAdoption, DslTransitionError> {
+        let _ = (lease_key, stored_published_at_millis);
+        Err(DslTransitionError::no_matching(
+            "AuthLeaseHandle::resolve_stored_publication_adoption",
+            "classifying a stored publication requires generated AuthMachine authority",
+        ))
+    }
+
+    /// Take a stored publication of the lease's credential that the lease
+    /// did not publish itself, when the AuthMachine says so: classify the
+    /// record by its publication time
+    /// ([`Self::resolve_stored_publication_adoption`]) and, on
+    /// [`StoredPublicationAdoption::Take`], restore the lease from that same
+    /// `publication` through the generated `RestoreAuthoritySnapshot` input.
+    ///
+    /// The verdict and the restore it asks for run as one step over the
+    /// lease: nothing changes the lease between them, and the record
+    /// restored is the record that was classified, never one read later.
+    /// On [`StoredPublicationAdoption::Keep`] nothing changes.
+    ///
+    /// Production handles must implement this through generated AuthMachine
+    /// authority. The default fails closed so a handwritten handle cannot
+    /// decide which stored sign-in a lease takes.
+    fn take_stored_publication(
+        &self,
+        lease_key: &LeaseKey,
+        publication: &crate::generated::auth_lease_durable_lifecycle_marker::AuthLeaseDurableRestorePublication,
+    ) -> Result<StoredPublicationAdoption, DslTransitionError> {
+        let _ = (lease_key, publication);
+        Err(DslTransitionError::no_matching(
+            "AuthLeaseHandle::take_stored_publication",
+            "taking a stored publication requires generated AuthMachine authority",
+        ))
+    }
+
     /// Classify the OAuth-login cached-vs-refresh disposition for a binding.
     ///
     /// Drives the per-credential AuthMachine's
@@ -3087,29 +3214,63 @@ pub trait PeerInteractionHandle: Send + Sync {
         )
     }
 
-    /// Who holds `candidate`'s interaction id among the inbound requests this
-    /// handle records, judged for the candidate's admitted sender
-    /// ([`crate::interaction::PeerInputCandidate::from_peer_id`]) by
-    /// [`Self::resolve_response_addressee`]. Ingress admits any candidate,
-    /// request or not, only while the id is [`InboundIdClaim::Unclaimed`] or
-    /// [`InboundIdClaim::ClaimedBySender`]. A request answered between the
-    /// two reads leaves the id unclaimed.
+    /// Who holds `candidate`'s interaction id on this side, judged for the
+    /// candidate's admitted sender
+    /// ([`crate::interaction::PeerInputCandidate::from_peer_id`]) and its
+    /// kind: an outstanding inbound request, a queued plain message's sender
+    /// record ([`Self::inbound_message_sender`]) or an answer owed for an
+    /// input that ended ([`Self::end_answer_owed`]). See [`InboundIdClaim`]
+    /// for the rule. Read-only. Ingress asks once before admission and
+    /// obeys the answer: a candidate, request or not, is admitted only
+    /// while the id is [`InboundIdClaim::Unclaimed`] or
+    /// [`InboundIdClaim::ClaimedBySender`].
+    ///
+    /// Production handles override this with one classification by the
+    /// generated MeerkatMachine authority, which holds all three records,
+    /// and return its error when it cannot judge. The default serves
+    /// handles without a machine: it composes the same rule from this
+    /// handle's own reads and never fails.
+    fn resolve_inbound_id_claim(
+        &self,
+        candidate: &crate::interaction::PeerInputCandidate,
+    ) -> Result<InboundIdClaim, DslTransitionError> {
+        let corr_id = PeerCorrelationId::from_uuid(candidate.interaction.id.0);
+        let sender = candidate.from_peer_id();
+        if self.inbound_state(corr_id).is_some() {
+            let Some(sender) = sender else {
+                return Ok(InboundIdClaim::ClaimedByAnother);
+            };
+            return Ok(match self.resolve_response_addressee(corr_id, sender) {
+                Ok(PeerResponseAddresseeVerdict::Requester) => InboundIdClaim::ClaimedBySender,
+                Ok(PeerResponseAddresseeVerdict::UnknownRequest) => InboundIdClaim::Unclaimed,
+                _ => InboundIdClaim::ClaimedByAnother,
+            });
+        }
+        let holder = self
+            .inbound_message_sender(corr_id)
+            .or_else(|| self.end_answer_owed(corr_id).map(|owed| owed.addressee));
+        Ok(match holder {
+            None => InboundIdClaim::Unclaimed,
+            Some(holder)
+                if sender == Some(holder)
+                    && candidate.class()
+                        == crate::interaction::PeerInputClass::ActionableMessage =>
+            {
+                InboundIdClaim::ClaimedBySender
+            }
+            Some(_) => InboundIdClaim::ClaimedByAnother,
+        })
+    }
+
+    /// [`Self::resolve_inbound_id_claim`] for a caller that only refuses:
+    /// a classification the machine could not make is
+    /// [`InboundIdClaim::ClaimedByAnother`].
     fn inbound_id_claim(
         &self,
         candidate: &crate::interaction::PeerInputCandidate,
     ) -> InboundIdClaim {
-        let corr_id = PeerCorrelationId::from_uuid(candidate.interaction.id.0);
-        if self.inbound_state(corr_id).is_none() {
-            return InboundIdClaim::Unclaimed;
-        }
-        let Some(sender) = candidate.from_peer_id() else {
-            return InboundIdClaim::ClaimedByAnother;
-        };
-        match self.resolve_response_addressee(corr_id, sender) {
-            Ok(PeerResponseAddresseeVerdict::Requester) => InboundIdClaim::ClaimedBySender,
-            Ok(PeerResponseAddresseeVerdict::UnknownRequest) => InboundIdClaim::Unclaimed,
-            _ => InboundIdClaim::ClaimedByAnother,
-        }
+        self.resolve_inbound_id_claim(candidate)
+            .unwrap_or(InboundIdClaim::ClaimedByAnother)
     }
 
     /// Ask the generated machine authority whether a response to the inbound
@@ -3156,6 +3317,131 @@ pub trait PeerInteractionHandle: Send + Sync {
     /// Observe the DSL-owned handling-mode default for an inbound peer request.
     fn inbound_handling_mode(&self, corr_id: PeerCorrelationId) -> Option<HandlingMode>;
 
+    /// Fire `PeerMessageSent { corr_id, addressee }`: record the peer a
+    /// plain peer message is sent to, before its frame can leave. The record
+    /// is what admits that peer's answer for a message that ended there
+    /// ([`Self::message_end_answer_arrived`]), and nothing else rests on it:
+    /// a send is never refused or delayed because it could not be recorded.
+    /// The machine keeps the last sends only; an answer for a send no longer
+    /// on record is refused.
+    ///
+    /// The default records nothing and says so.
+    fn message_sent(
+        &self,
+        corr_id: PeerCorrelationId,
+        addressee: crate::comms::PeerId,
+    ) -> Result<(), DslTransitionError> {
+        let _ = (corr_id, addressee);
+        Err(DslTransitionError::no_matching(
+            "PeerInteractionHandle::message_sent",
+            "this handle keeps no record of sent peer messages",
+        ))
+    }
+
+    /// Fire `PeerMessageEndAnswerArrived { corr_id, responder }`: the answer
+    /// of a receiver at which the plain message `corr_id` ended before a run
+    /// finished with it. `responder` is the answer frame's verified signer as
+    /// ingress admitted it
+    /// ([`crate::interaction::PeerInputCandidate::from_peer_id`]).
+    ///
+    /// Guard: the message is on record and `responder` is the addressee
+    /// [`Self::message_sent`] recorded for it. The record is removed, so a
+    /// second answer for the same send is refused. Rejects an unknown id and
+    /// any other responder; the default rejects everything.
+    fn message_end_answer_arrived(
+        &self,
+        corr_id: PeerCorrelationId,
+        responder: crate::comms::PeerId,
+    ) -> Result<(), DslTransitionError> {
+        let _ = (corr_id, responder);
+        Err(DslTransitionError::no_matching(
+            "PeerInteractionHandle::message_end_answer_arrived",
+            "this handle keeps no record of sent peer messages",
+        ))
+    }
+
+    /// Fire `PeerMessageReceived { corr_id, sender }`: record the verified
+    /// sender of an admitted inbound plain peer message
+    /// ([`crate::interaction::PeerInputCandidate::from_peer_id`]) when the
+    /// message is handed to the runtime. If the message's input then ends
+    /// before a run finished with it, that peer is owed one answer
+    /// ([`Self::end_answer_owed`]).
+    ///
+    /// Guard: the id holds no message, request or owed answer yet. The
+    /// default records nothing and says so.
+    fn message_received(
+        &self,
+        corr_id: PeerCorrelationId,
+        sender: crate::comms::PeerId,
+    ) -> Result<(), DslTransitionError> {
+        let _ = (corr_id, sender);
+        Err(DslTransitionError::no_matching(
+            "PeerInteractionHandle::message_received",
+            "this handle keeps no record of received peer messages",
+        ))
+    }
+
+    /// The verified sender the machine holds on record for the inbound
+    /// plain message `corr_id` whose input has not ended
+    /// ([`Self::message_received`]). `None` when no message is on record
+    /// under the id, which is also the default.
+    fn inbound_message_sender(&self, corr_id: PeerCorrelationId) -> Option<crate::comms::PeerId> {
+        let _ = corr_id;
+        None
+    }
+
+    /// The answer the machine owes for the accepted peer input `corr_id` (a
+    /// request or a plain message) that ended here before a run finished
+    /// with it: the peer it is owed to and which end it was
+    /// ([`crate::PeerInputEndOutcome`]). `None` when nothing is owed for the
+    /// id. The runtime's driver reports the end where it abandons the input
+    /// and the machine decides from what the driver observed; no caller of
+    /// this handle can make an answer owed.
+    fn end_answer_owed(&self, corr_id: PeerCorrelationId) -> Option<crate::OwedPeerEndAnswer> {
+        let _ = corr_id;
+        None
+    }
+
+    /// Fire `PeerEndAnswerClaimed { corr_id, addressee }` before the one
+    /// answer is sent.
+    ///
+    /// Guard: an answer is owed for `corr_id` to `addressee`. The entry is
+    /// removed, so the answer is sent at most once and a send the wire
+    /// refuses is not repeated. The default rejects.
+    fn end_answer_claimed(
+        &self,
+        corr_id: PeerCorrelationId,
+        addressee: crate::comms::PeerId,
+    ) -> Result<(), DslTransitionError> {
+        let _ = (corr_id, addressee);
+        Err(DslTransitionError::no_matching(
+            "PeerInteractionHandle::end_answer_claimed",
+            "this handle holds no owed answers",
+        ))
+    }
+
+    /// Fire `PeerMessageInputSettled { corr_id, sender }` for the inbound
+    /// plain message `corr_id` from `sender` when its delivery recorded the
+    /// sender and nothing was admitted with an input to end: its sender
+    /// record ends. The record of an admitted input is not ended this way:
+    /// the machine ends it when the runtime reports that input's end, and
+    /// a completion waiter that resolved is no proof of an end (it also
+    /// resolves when a run failed and the input was queued again).
+    /// Returns whether a record was
+    /// removed; an id with no record of that sender is `Ok(false)`, which is
+    /// also the default. So is a record the machine keeps because the
+    /// message's input was abandoned with its effect already in the
+    /// session's history: it stands until the session is retired, destroyed
+    /// or stopped, and then becomes an owed answer.
+    fn message_input_settled(
+        &self,
+        corr_id: PeerCorrelationId,
+        sender: crate::comms::PeerId,
+    ) -> Result<bool, DslTransitionError> {
+        let _ = (corr_id, sender);
+        Ok(false)
+    }
+
     /// Install a projection-cleanup observer for the peer-interaction
     /// lifecycle. The runtime handle invokes the observer whenever a DSL
     /// transition emits `PeerInteractionCleanup`, closing the loop
@@ -3165,6 +3451,54 @@ pub trait PeerInteractionHandle: Send + Sync {
     /// unset. Runtime-backed comms, including browser comms, install it to
     /// release subscriber and stream projections after terminal transitions.
     fn install_cleanup_observer(&self, observer: Arc<dyn PeerInteractionCleanupObserver>);
+
+    /// Fire `PeerSendRecorded { corr_id, addressee, sent_at_ms }`: this
+    /// session sent the peer message or request `corr_id` (the id its send
+    /// returned) to `addressee` at `sent_at_ms`, the sending host's clock in
+    /// milliseconds since the Unix epoch.
+    ///
+    /// The machine keeps the record for the session's last sends (at least
+    /// 256, at most 512) so a later read finds whom to ask and when the send
+    /// happened ([`Self::peer_send_record`]). Fire it once the send returned
+    /// its receipt or an ambiguous delivery. A second record under an id on
+    /// record is refused.
+    ///
+    /// The default keeps no record.
+    fn record_peer_send(
+        &self,
+        _corr_id: PeerCorrelationId,
+        _addressee: crate::comms::PeerId,
+        _sent_at_ms: u64,
+    ) -> Result<(), DslTransitionError> {
+        Ok(())
+    }
+
+    /// What the machine keeps for the send `corr_id` of this session, if it
+    /// is on record. Read-only.
+    ///
+    /// The default has no record.
+    fn peer_send_record(&self, _corr_id: PeerCorrelationId) -> Option<crate::PeerSendRecord> {
+        None
+    }
+
+    /// Fire `PeerSendStateObserved { corr_id, responder, state }`: the peer
+    /// `responder` reported `state` for the input this session sent it as
+    /// `corr_id`. `responder` is the verified signer of the report, never a
+    /// field of it.
+    ///
+    /// Guard: `corr_id` is on record and `responder` is its recorded
+    /// addressee, so a report from any other peer changes nothing. The
+    /// state is kept as the send's last known state.
+    ///
+    /// The default keeps nothing.
+    fn observe_peer_send_state(
+        &self,
+        _corr_id: PeerCorrelationId,
+        _responder: crate::comms::PeerId,
+        _state: crate::PeerSendState,
+    ) -> Result<(), DslTransitionError> {
+        Ok(())
+    }
 }
 
 /// Observer invoked by [`PeerInteractionHandle`] when a DSL

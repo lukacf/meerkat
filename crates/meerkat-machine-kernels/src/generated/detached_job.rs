@@ -27,6 +27,164 @@ pub fn schema() -> meerkat_machine_schema::MachineSchema {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum DetachedJobCancelCause {
+    #[default]
+    #[serde(rename = "OriginSessionArchived")]
+    OriginSessionArchived,
+}
+impl DetachedJobCancelCause {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OriginSessionArchived => "OriginSessionArchived",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for DetachedJobCancelCause {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "OriginSessionArchived" => Ok(Self::OriginSessionArchived),
+            other => Err(format!("invalid DetachedJobCancelCause value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for DetachedJobCancelCause {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for DetachedJobCancelCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum DetachedJobCapacityWait {
+    #[default]
+    #[serde(rename = "NotWaiting")]
+    NotWaiting,
+    #[serde(rename = "Session")]
+    Session,
+    #[serde(rename = "Mob")]
+    Mob,
+    #[serde(rename = "Realm")]
+    Realm,
+}
+impl DetachedJobCapacityWait {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotWaiting => "NotWaiting",
+            Self::Session => "Session",
+            Self::Mob => "Mob",
+            Self::Realm => "Realm",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for DetachedJobCapacityWait {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "NotWaiting" => Ok(Self::NotWaiting),
+            "Session" => Ok(Self::Session),
+            "Mob" => Ok(Self::Mob),
+            "Realm" => Ok(Self::Realm),
+            other => Err(format!("invalid DetachedJobCapacityWait value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for DetachedJobCapacityWait {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for DetachedJobCapacityWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum DetachedJobEndHostEvent {
+    #[default]
+    #[serde(rename = "Untracked")]
+    Untracked,
+    #[serde(rename = "NotEmitted")]
+    NotEmitted,
+    #[serde(rename = "Emitted")]
+    Emitted,
+}
+impl DetachedJobEndHostEvent {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Untracked => "Untracked",
+            Self::NotEmitted => "NotEmitted",
+            Self::Emitted => "Emitted",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for DetachedJobEndHostEvent {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Untracked" => Ok(Self::Untracked),
+            "NotEmitted" => Ok(Self::NotEmitted),
+            "Emitted" => Ok(Self::Emitted),
+            other => Err(format!("invalid DetachedJobEndHostEvent value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for DetachedJobEndHostEvent {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for DetachedJobEndHostEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum DetachedJobRestartClass {
     #[default]
     #[serde(rename = "Adoptable")]
@@ -182,6 +340,10 @@ pub struct State {
     pub terminal_kind: Option<DetachedJobTerminalKind>,
     pub terminal_delivery_sequence: u64,
     pub terminal_delivery_applied: bool,
+    pub capacity_wait: DetachedJobCapacityWait,
+    pub cancel_cause: Option<DetachedJobCancelCause>,
+    pub end_host_event: DetachedJobEndHostEvent,
+    pub end_taken_by_completed_run: bool,
 }
 impl Default for State {
     fn default() -> Self {
@@ -290,6 +452,16 @@ pub mod inputs {
         pub delivery_id: String,
         pub delivery_sequence: u64,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct HoldForCapacity {
+        pub scope: DetachedJobCapacityWait,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RequestCancelForArchivedOrigin {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RecordEndHostEventEmitted {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RecordEndTakenByCompletedRun {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -311,6 +483,10 @@ pub enum Input {
     ClassifyWorkerLoss(inputs::ClassifyWorkerLoss),
     MarkNeedsAttention(inputs::MarkNeedsAttention),
     MarkDeliveryApplied(inputs::MarkDeliveryApplied),
+    HoldForCapacity(inputs::HoldForCapacity),
+    RequestCancelForArchivedOrigin(inputs::RequestCancelForArchivedOrigin),
+    RecordEndHostEventEmitted(inputs::RecordEndHostEventEmitted),
+    RecordEndTakenByCompletedRun(inputs::RecordEndTakenByCompletedRun),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -332,6 +508,10 @@ impl Input {
             Self::ClassifyWorkerLoss(_) => InputKind::ClassifyWorkerLoss,
             Self::MarkNeedsAttention(_) => InputKind::MarkNeedsAttention,
             Self::MarkDeliveryApplied(_) => InputKind::MarkDeliveryApplied,
+            Self::HoldForCapacity(_) => InputKind::HoldForCapacity,
+            Self::RequestCancelForArchivedOrigin(_) => InputKind::RequestCancelForArchivedOrigin,
+            Self::RecordEndHostEventEmitted(_) => InputKind::RecordEndHostEventEmitted,
+            Self::RecordEndTakenByCompletedRun(_) => InputKind::RecordEndTakenByCompletedRun,
         }
     }
 }
@@ -354,6 +534,10 @@ pub enum InputKind {
     ClassifyWorkerLoss,
     MarkNeedsAttention,
     MarkDeliveryApplied,
+    HoldForCapacity,
+    RequestCancelForArchivedOrigin,
+    RecordEndHostEventEmitted,
+    RecordEndTakenByCompletedRun,
 }
 
 pub mod effects {
@@ -420,6 +604,18 @@ pub mod effects {
         pub delivery_id: String,
         pub delivery_sequence: u64,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct CapacityHoldRecorded {
+        pub scope: DetachedJobCapacityWait,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct EndHostEventRecorded {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct EndHostEventRecordedBefore {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct EndHostEventUntracked {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct EndTakenByCompletedRunRecorded {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -438,6 +634,11 @@ pub enum Effect {
     RetryScheduled(effects::RetryScheduled),
     TerminalCommitted(effects::TerminalCommitted),
     DeliveryApplied(effects::DeliveryApplied),
+    CapacityHoldRecorded(effects::CapacityHoldRecorded),
+    EndHostEventRecorded(effects::EndHostEventRecorded),
+    EndHostEventRecordedBefore(effects::EndHostEventRecordedBefore),
+    EndHostEventUntracked(effects::EndHostEventUntracked),
+    EndTakenByCompletedRunRecorded(effects::EndTakenByCompletedRunRecorded),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -455,6 +656,11 @@ pub enum EffectKind {
     RetryScheduled,
     TerminalCommitted,
     DeliveryApplied,
+    CapacityHoldRecorded,
+    EndHostEventRecorded,
+    EndHostEventRecordedBefore,
+    EndHostEventUntracked,
+    EndTakenByCompletedRunRecorded,
 }
 
 #[allow(non_camel_case_types)]
@@ -526,6 +732,42 @@ pub enum TransitionId {
     ObserveCancelledNotificationDeliveryAlreadyApplied,
     ObserveWorkerLostNotificationDeliveryAlreadyApplied,
     ObserveNeedsAttentionNotificationDeliveryAlreadyApplied,
+    HoldQueuedForCapacity,
+    RequestCancelForArchivedOriginRunning,
+    RequestCancelForArchivedOriginWaitingExternal,
+    RequestCancelForArchivedOriginAlreadyRequestedRunning,
+    RequestCancelForArchivedOriginAlreadyRequestedWaitingExternal,
+    RequestCancelForArchivedOriginAlreadyCancelled,
+    RequestCancelForArchivedOriginQueued,
+    RequestCancelForArchivedOriginRetryScheduled,
+    RequestCancelForArchivedOriginLossObserved,
+    RequestCancelForArchivedOriginAlreadyRequestedRetryScheduled,
+    RequestCancelForArchivedOriginAlreadyRequestedLossObserved,
+    RecordSucceededEndHostEventEmitted,
+    ObserveSucceededEndHostEventRecordedBefore,
+    ObserveSucceededEndHostEventUntracked,
+    RecordFailedEndHostEventEmitted,
+    ObserveFailedEndHostEventRecordedBefore,
+    ObserveFailedEndHostEventUntracked,
+    RecordCancelledEndHostEventEmitted,
+    ObserveCancelledEndHostEventRecordedBefore,
+    ObserveCancelledEndHostEventUntracked,
+    RecordWorkerLostEndHostEventEmitted,
+    ObserveWorkerLostEndHostEventRecordedBefore,
+    ObserveWorkerLostEndHostEventUntracked,
+    RecordNeedsAttentionEndHostEventEmitted,
+    ObserveNeedsAttentionEndHostEventRecordedBefore,
+    ObserveNeedsAttentionEndHostEventUntracked,
+    RecordSucceededEndTakenByCompletedRun,
+    ObserveSucceededEndTakenByCompletedRunBefore,
+    RecordFailedEndTakenByCompletedRun,
+    ObserveFailedEndTakenByCompletedRunBefore,
+    RecordCancelledEndTakenByCompletedRun,
+    ObserveCancelledEndTakenByCompletedRunBefore,
+    RecordWorkerLostEndTakenByCompletedRun,
+    ObserveWorkerLostEndTakenByCompletedRunBefore,
+    RecordNeedsAttentionEndTakenByCompletedRun,
+    ObserveNeedsAttentionEndTakenByCompletedRunBefore,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -622,5 +864,9 @@ pub fn initial_state() -> State {
         terminal_kind: None,
         terminal_delivery_sequence: 0,
         terminal_delivery_applied: false,
+        capacity_wait: DetachedJobCapacityWait::NotWaiting,
+        cancel_cause: None,
+        end_host_event: DetachedJobEndHostEvent::NotEmitted,
+        end_taken_by_completed_run: false,
     }
 }

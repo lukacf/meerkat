@@ -68,6 +68,9 @@ ignored = ["dirs", "meerkat-client", "meerkat-comms", "meerkat-mcp", "meerkat-mo
 [dev-dependencies]
 # The hook run-override fixture (meerkat_core::config::HOOK_RUN_OVERRIDES_FIXTURE_JSON).
 meerkat-core = { workspace = true, features = ["test-support"] }
+# The scripted Copilot transport for the door rows over the built-in Copilot
+# client (test-only; an internal feature of the facade).
+meerkat = { workspace = true, features = ["__meerkat-test-scripted-copilot"] }
 tempfile = { workspace = true }
 meerkat-mob = { workspace = true, features = ["test-support"] }
 meerkat-runtime = { workspace = true, features = ["test-support"] }

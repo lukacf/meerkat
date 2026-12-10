@@ -55,6 +55,554 @@ Meerkat is pre-1.0, and patch releases can carry declared breaking changes.
 - `rkat storage doctor` reports no new problems.
 - An SDK `connect()` succeeds.
 
+## Upgrading to 0.9.22
+
+Before changing a deployment, back up the state root with its writers stopped.
+Do not assume 0.9.21 can read every store written by 0.9.22. Check which of
+these conditions applies before returning to the older version.
+
+### Host stores with segmented sessions
+
+If your host opted into segmented session documents, 0.9.21 cannot read
+those documents. Recovery can prevent the realm from opening; even when it
+opens, the first such read can make realm-wide listings fail until restart.
+Before downgrading, switch the store declaration to `Whole`, restart on
+0.9.22, and call `save_session_documents_whole()` for **each affected realm**.
+Proceed only when `is_clear()` is true for every realm. Restarting or running
+one more turn does not convert archived sessions. See the
+[conversion procedure](/reference/host-store-spi#going-back-to-a-release-without-segments).
+
+### Meta gateway options and retained data
+
+Remove the entire `runtime_options.console_log` option (not just its
+`retention_ms` field) before starting the older `rpc_gateway`: it rejects the unknown
+option. The older `meta_gateway` ignores the retention setting and keeps new
+frames. Downgrading does not bring removed frames back. Memory review-by
+times are not shown by 0.9.21; that is not evidence that they were deleted.
+
+### Deployments with remote member hosts
+
+Downgrade the member hosts first and keep the controller on 0.9.22 while
+it records their changed capabilities. The release version is part of each
+host capability record. A mob that ran with 0.9.22 hosts can still hold their
+0.9.22 records after the hosts return to 0.9.21. A running mob updates the
+record at its next status poll; a stopped or completed mob does not.
+
+- **Stopped mob:** While the controller still runs 0.9.22, resume each stopped
+  mob with remote hosts. Let it run through a successful status poll and check
+  that `rkat mob hosts <mob-id> --json` shows the updated host records before downgrading the
+  controller. Changing both sides together skips this step.
+- **Completed mob:** It cannot be resumed. If it last ran with 0.9.22 hosts
+  and still holds their old records, expect its status on 0.9.21 to report
+  `DurabilityFailStop`. When a bound host declares a different record than a
+  stopped or completed mob holds, the 0.9.21 controller ends the actor of
+  that mob at its five-second poll after each start. Restarting does not fix
+  the mismatch.
+
+Let an
+unfinished host revocation complete on 0.9.22 first. If a host was already
+revoked and rebound, do not assume the older controller can resume that mob.
+
+### Shared plugin Markdown on Unix
+
+Two authorized skills can read the same declared plugin Markdown document
+on Unix. Declare the plugin root, the document and the permitted skill keys;
+this does not grant access to other files. See [Filesystem skill resources](/guides/skills#filesystem-skill-resources).
+
+### Realtime stores with a recorded duplicate
+
+In 0.9.22, a replayed assistant transcript delta for a discarded
+realtime response is accepted as a duplicate. It does not add the text to
+the transcript a second time, but the realtime sidecar **records the event**.
+Once such an event is written, 0.9.21 and earlier cannot replay that store.
+Do not roll it back to a pre-fix reader or share it with a mix of old and
+fixed readers. For a rollback, use a backup from before the event was written.
+Merely opening a store with the new build does not trigger this incompatibility.
+
+For the full list of behavior changes and limits, read the tagged
+[Core changelog](https://github.com/lukacf/meerkat/blob/v0.9.22/CHANGELOG.md)
+and [Meta changelog](https://github.com/lukacf/meerkat/blob/meta-v0.9.22/meta/CHANGELOG.md).
+
+## Upgrading to 0.9.21
+
+### A changed operator instruction and a rollback
+
+A changed operator instruction takes effect at the session's next fresh
+run if its model binding can carry an additional System row. A binding
+that accepts such rows only before the conversation now gets the change
+there, in the model request. The stored entries keep their order and
+format. A change that was waiting for compaction on such a binding applies
+at the first fresh run after upgrade, not when an interrupted run resumes.
+Meta reports `applies_at_next_run` for either supported placement. If the
+wire carries no additional System row, or Meta cannot determine the
+placement, it reports `applies_at_next_session` with `lowering_unavailable`.
+
+**Rolling back with the same state.** What follows holds for a step back
+to 0.9.20 and to 0.9.19 alike: the two treat a stored instruction entry
+the same way. The stored entry uses a format both understand. That does
+not mean either can open every realm written by 0.9.21. If the older
+binary refuses the store before it reads the session, keep the newer state
+intact. To roll back, restore a backup taken with the writers stopped that
+the target version can open; it will not contain later work. Do not lower
+a schema version.
+
+If the earlier release opens the store and a resume reaches the model
+binding, it refuses to build a request when two things hold together:
+
+- an operator-instruction entry that the session wrote itself stands after
+  a conversation row, and
+- the binding the resume builds for carries additional System rows only
+  before the conversation (or carries none).
+
+Neither earlier release writes that combination itself: on such a binding
+both keep a change waiting while the session holds conversation. 0.9.21
+writes it on a binding that carries additional System rows only before the
+conversation: there it applies the change at the next fresh run and moves
+the entry ahead of the conversation only in the model request. On a binding
+that carries none it keeps the change waiting, as the earlier releases do.
+A session that applied a change on a binding that takes a System row
+anywhere, and is then moved to one that does not, has it too: a switch to
+such a binding can matter even if nobody edited the instructions under
+0.9.21. The
+[System-message projection](/reference/capability-matrix#system-message-projection)
+table says which provider wires take a System row anywhere; a model's
+`supports_mid_conversation_system_messages` capability, as its binding
+serves it, decides for one session.
+
+An operator-instruction entry is the row a session writes when it applies
+an operator instruction (`session/set_instruction`, `mob/set_instruction`,
+and in Meerkat Meta `meta/set_instruction` or a changed instructions text
+of an agent). A row written by an instruction activation
+(`session/activate_instruction`, in Meta `meta/member_activate_instruction`)
+is not an entry and is not judged here. On a binding that takes a System
+row anywhere this refusal does not apply, whatever entries the session
+holds, and an activation is admitted only on a session whose model takes
+one there.
+
+Look for the following diagnostic from agent construction. A surface can
+wrap it in a turn failure; it is not an error from the model provider:
+
+```text
+model '<model>' cannot represent the operator-instruction entries already applied in session <id>: an entry row stands after a conversation row, and the target carries System rows only before the first one
+```
+
+On Core 0.9.20 and 0.9.19, if JSON-RPC `turn/start` admits a cold turn and
+agent construction then refuses this placement, the reply is `-32603` with
+a `turn abandoned:` message. Look for the full diagnostic above in
+`error.data.error.detail`; `-32603` by itself does not identify this case.
+(For 0.9.20 this is by reading its source, where the refusal and the answer
+of an abandoned turn are the code 0.9.19 has; it was not run against a
+released 0.9.20 binary.)
+
+**Before going back, count candidates.** For each on-disk database,
+`rkat storage doctor` reports `operator-instruction-entry-after-conversation`
+when it finds a session's own instruction entry after a conversation row.
+The current count uses the committed boundary where one exists, not a
+later physical write. A separate count covers provisional WholeBlob bodies
+and installed HeadCanonical checkpoints: these matter only if recovery
+adopts them. A session can appear in both groups under different models.
+An unapplied intent has no new transcript to count. For each group the
+doctor counts every match by recorded model, but lists only the first 50
+session IDs in order. Missing or unreadable model metadata is labeled, not
+guessed. Unverifiable transcript data is reported as unmeasured, not zero.
+The disk census does not cover host stores. Check what the target model
+binding supports, not just the model name. If no binding is named, the
+resume check uses the weakest placement supported by its candidate bindings.
+
+This after-conversation refusal does not apply when the binding accepts
+System rows anywhere, or when no entry belonging to the session remains
+after a conversation row. Other binding limits still apply. If the rollback
+hits this refusal, upgrade again to keep the session's history. Alternatively,
+start a new session with the current instructions (for a Meerkat Meta
+agent, `meta/reset`).
+
+**Mixed versions.** Upgrade a gateway and its member hosts together, as
+"How to upgrade" says. A mob member whose host still runs an earlier
+release applies a change as that release does: on such a model the change
+waits for a compaction, also when a gateway of this release answered the
+update `applies_at_next_run`.
+
+### Work orders: members with the WorkGraph tools are offered nine more tools
+
+On a Meerkat Meta gateway, every mob member that has the WorkGraph tools
+(`workgraph = true` under its profile's `tools`) is offered nine more tools
+from this release: `workgraph_order_offer`, `workgraph_order_accept`,
+`workgraph_order_decline`, `workgraph_order_withdraw`,
+`workgraph_order_close`, `workgraph_order_sever`, `workgraph_order_get`,
+`workgraph_order_list` and `workgraph_order_pending`. A member offers,
+decides and closes its own work orders with them (see
+[What a member does](/meta/guides/work-orders#what-a-member-does)). They
+come with the WorkGraph tools: nothing in a mob definition or in the
+gateway's options switches them on, so the upgrade adds them to every such
+member although its definition did not change. A member that is private to
+a person has no WorkGraph tools and is offered none.
+
+Nothing else gains them. `rkat`, `rkat-rpc`, `rkat-rest` and `rkat-mcp`
+offer none of the nine, and a Rust host offers them only where it asks:
+`MobBuilder::with_member_work_order_tools` for the members of a mob, or
+`WorkGraphToolSurface::with_order_tools` for a tool surface it builds.
+
+**What they add to a model request.** The nine are ordinary tools, not
+entries of the deferred tool catalog: their definitions are part of every
+model request of a member that has them. As compact JSON (name, description
+and input schema) the nine definitions are 19,321 bytes in 0.9.21. The
+product also tells such a member how to use them, with the text of the
+built-in `work-orders` skill, about 2.4 KB. A new session receives the text in its first prompt or
+at its first fresh run if the host can resolve the skill. On an ordinary
+runtime, an existing session receives it at its next fresh run; if compaction
+later removes that block, a subsequent fresh run can supply it again.
+A governed runtime does not add the block to an existing session, including
+after compaction. If the skill cannot be resolved, the run proceeds without
+it. In 0.9.22, a session that is shown none of the nine receives
+no text on any runtime: its build's own tool policy leaves it none (a
+profile that denies them all, for one), or the tool filter it inherited
+from the agent that spawned it does. Mounting the tools and receiving their
+guidance are separate. See
+[What an agent is told about work orders](/reference/workgraph-reference#what-an-agent-is-told-about-work-orders).
+
+**Keeping them from a profile's members.** To keep the other WorkGraph tools
+and leave the nine out, name them in the profile's `tools.deny`:
+
+```toml
+[profiles.worker.tools]
+comms = true
+workgraph = true
+deny = [
+  "workgraph_order_offer",
+  "workgraph_order_accept",
+  "workgraph_order_decline",
+  "workgraph_order_withdraw",
+  "workgraph_order_close",
+  "workgraph_order_sever",
+  "workgraph_order_get",
+  "workgraph_order_list",
+  "workgraph_order_pending",
+]
+```
+
+A denied tool is not sent to the model, and a call of it is refused with an
+`access_denied` tool error. Both hold from the member's next build on, a
+resume included (see
+[Denying individual tools](/guides/mobs#denying-individual-tools)). On a
+persistent Meta state directory the changed profile is a change of the mob
+definition and is declared as one (see
+[One-shot mob definition update](/meta/reference/configuration#one-shot-mob-definition-update)).
+
+- The list is the profile's: every member built from the profile loses the
+  nine. An agent's own tool choice on Meta (`tool_overrides`) adds tools and
+  removes none, so an agent that should differ from the others of its
+  profile needs a profile of its own.
+- A profile without the WorkGraph tools (`workgraph = false`, the default)
+  has none of the nine and none of the item tools, and its members are not
+  given the text.
+- In 0.9.21 the deny list hides the tools, not the `work-orders` text: that
+  text follows the tools a build mounts, so a member whose profile denies
+  the nine can still receive it, as described above. In 0.9.22,
+  a member that is shown none of the nine receives no text. Two things are
+  read for that: the build's own tool policy (this deny list, a launch's
+  deny list, an allow list that names none of the nine), and the tool
+  filter a spawned member inherits (a helper an agent creates with
+  `delegate`, and a member it creates with `mob_spawn_member` and a
+  `tooling`, is shown at most the tools its spawner was shown, so the
+  helpers of a member that is denied the nine are shown none of them
+  either). A member whose profile denies only some of the nine still
+  receives the text: the deny list hides tools and unmounts none, and the
+  text is for a build that mounts the eight tools it names (seven of the
+  nine and `workgraph_add_evidence`) and shows the model at least one of
+  the nine.
+- In 0.9.22, taking the names out of the deny list later shows
+  the member the tools from its next build on, and a session that was told
+  nothing while the deny was in force is then owed the text. On an ordinary
+  runtime it receives the text at its next fresh run. On a governed runtime
+  it does not: a session that was created while the deny was in force
+  existed before the text was due, so it is shown the tools and reads
+  `unavailable` with `governed_host` until the session is created anew or
+  the host gives it the text itself.
+- A member without the tools cannot read, accept, decline or close an order.
+  Keep them for every member that is offered work.
+- An earlier release does not know the nine names. It refuses to build a
+  member whose deny list names one, as it refuses any tool name it does not
+  know, unless the member's build leaves unknown names to call time (the
+  three cases are in
+  [Denying individual tools](/guides/mobs#denying-individual-tools)).
+  Add the names once every host that builds the profile's members runs this
+  release, and take them out again before you step back.
+
+**Review the deny lists you already have.** A restriction works by name (a
+profile's `tools.deny`, for one), and a list written before this release
+names none of the nine. A profile that denies the WorkGraph write tools to
+keep its members to reading therefore still lets them offer work, accept or
+decline an offer, take one back, and close or end an order:
+`workgraph_order_get`, `workgraph_order_list` and `workgraph_order_pending`
+read, and the other six write. When you upgrade, go through every profile
+that carries a deny list and add the names its members should not have. A
+member is offered the nine from its first build on this release.
+
+The other WorkGraph tools, their arguments and their answers are unchanged.
+Reading orders writes nothing; the next section says what the first order
+input adds to the store.
+
+### Work orders: a work graph's SQLite file gains order tables with its first order input
+
+Work orders do not advance the `workgraph` schema version in
+`workgraph.sqlite3`. The base version is 4. If a host opts into named
+audiences, the `workgraph` version becomes 5 independently of orders or
+registers. Core 0.9.20 knows that step; Core 0.9.19 refuses version 5
+even when the file has no orders. Before upgrading, stop all writers and
+back up the complete realm. Never lower a ledger version to make it open.
+
+The first work order input that reaches the store creates the order storage
+in that file: three tables (`workgraph_orders`, `workgraph_order_keys`,
+`workgraph_order_events`) under a schema domain of their own,
+`workgraph-orders`, at version 1. Reading orders never creates it. The
+storage is created when the input reaches the store, also when the store
+then refuses that input, so a realm can hold the three tables, empty, with
+no order committed. Empty tables contain no order history, but an earlier
+release's `rkat storage doctor` can still report the domain.
+
+If the earlier release can open the realm and its `workgraph` version but
+does not implement work orders:
+
+- It reads and writes ordinary work items and leaves the order tables alone.
+- It sees the items and their claims as the orders' commits left them: an
+  item an accepted transfer moved is claimed by its acceptor, an item an
+  accepted assignment created exists and is claimed by its acceptor, and an
+  item a closed order completed is completed.
+- It sees no orders at all. Offers, acceptances, receipts and the order
+  ledger are not readable there, and nothing it does to an item is recorded
+  on an order.
+- Its `rkat storage doctor` reports the `workgraph-orders` domain under
+  `unknown-ledger-domain`, a warning: it cannot certify a domain it does not
+  know. This release knows the name.
+
+To return to the state before those orders, restore a backup of the whole
+realm taken with writers stopped before the first order was committed.
+Restoring it also discards later work unrelated to orders.
+
+### Responsibility register: a work graph's SQLite file gains register tables with its first register step
+
+The responsibility register is kept in `workgraph.sqlite3` too, under a
+schema domain of its own, `workgraph-register`, at version 1: five tables
+(`workgraph_register_responsibilities`, `workgraph_register_proposals`,
+`workgraph_register_rulings`, `workgraph_register_keys`,
+`workgraph_register_events`). The first register input that reaches the
+store creates it, also where that input then writes nothing (the work it
+stands on is no longer held at the commit, for one); an input the register
+refuses before that reaches no store. Opening the store, reading the
+register or writing an ordinary work item does not create register tables.
+The register does not advance the `workgraph` version. The named-audience
+downgrade limit above applies even if the register was never used.
+
+If the earlier release can open the realm and its `workgraph` version but
+does not implement the register:
+
+- It reads and writes ordinary work items and leaves the register tables alone.
+- A register step writes no work item, so the items and their claims are
+  the same with and without the register.
+- It sees no responsibilities, proposals or rulings. What was recorded stays
+  in the file and is read again by a release that knows the register.
+  Nothing the earlier release does to an item is recorded there: a
+  responsibility recorded for a piece of work stands as it was, also when
+  the earlier release released that item or gave it to another owner.
+- Its `rkat storage doctor` reports the `workgraph-register` domain under
+  `unknown-ledger-domain`, a warning: it cannot certify a domain it does not
+  know. This release knows the name.
+
+To return to the state before the register was used, restore a backup of
+the whole realm taken with writers stopped before that first use. Later
+changes to the realm are not in that backup.
+
+The ten register tools (`workgraph_register_open`, `_delegate`, `_name`,
+`_bind_decider`, `_propose`, `_answer`, `_rule`, `_take_over`,
+`_succession`, `_read`) are new names of the WorkGraph tool family. No stock
+binary offers them, and nothing writes one of these names unless you do: in
+a profile's or a member's tool restriction (a `tools.deny` list, for one).
+An earlier release does not know them: it refuses to build an agent whose
+deny list names one, as it refuses any tool name it does not know, unless
+the agent's build leaves unknown names to call time (the three cases are in
+[Denying individual tools](/guides/mobs#denying-individual-tools)). Before
+you step back, take these names out of the restrictions you added them to;
+the refusal goes away with them.
+
+## Upgrading to 0.9.20
+
+This section is for systems running 0.9.19. The full list of changes is in
+the CHANGELOG under `## [0.9.20]`.
+
+### WorkGraph waits: what to know before you roll back
+
+0.9.20 adds the `workgraph_wait` tool
+([WorkGraph guide](/guides/workgraph#wait-with-a-deadline)).
+
+- Opening the store does not create a wait table. Recording a wait provisions
+  `workgraph-waits`, a separate schema domain with one table. It does not
+  change the `workgraph` domain or its tables.
+- Each wait arms one schedule, named `workgraph wait <wait id>`, on the host
+  runnable `meerkat.workgraph.wait.v1`. It is a row of the schedule store
+  and the host's own schedule: the schedule tools of a 0.9.20 host
+  do not list it.
+
+Before rolling back, check whether 0.9.19 can open the realm. Independently
+of waits, opting into named audiences advances `workgraph` to version 5,
+which 0.9.19 refuses. If the realm and its base schema are compatible,
+rolling back to 0.9.19 while waits are open has these effects:
+
+- **0.9.19 does not serve waits.** It offers no `workgraph_wait`, fires no
+  wait deadline and delivers no wake. A wait's timer is, to 0.9.19, a
+  schedule on a host runnable nobody registered: a missing target, which the
+  timer's own `missing_target_policy` (`mark_misfired`) records as misfired
+  when it comes due.
+- **0.9.19 ends no wait.** It closes an item without looking at the waits on
+  it, so a wait on an item closed under 0.9.19 stays `waiting` in the file.
+- **`rkat storage doctor` of 0.9.19 warns about the store.** It reports the
+  finding `unknown-ledger-domain` for `workgraph-waits`, as a warning: the
+  domain was stamped by a newer binary and 0.9.19 cannot certify its
+  version. 0.9.19 neither reads nor writes that domain's rows; the warning
+  is expected and nothing needs repair.
+- **The wait records remain.** When a 0.9.20 host serves the store again,
+  it observes every wait whose deadline has passed once at start: a wait on
+  an item that closed meanwhile ends as satisfied and wakes its waiter, and
+  a wait whose deadline passed with the item open times out and wakes its
+  waiter and the item's owner. Each wake is delivered once, late. A wait
+  whose deadline has not passed yet is judged when its timer fires: one on
+  an item that closed under 0.9.19 ends as satisfied then, at its deadline
+  and not at the close. A wait for evidence, and a wait on a checklist, are
+  judged at the same observation by what 0.9.19 wrote: by their condition
+  when it is met (evidence 0.9.19 added, entries it completed), and
+  otherwise as ended by the close of the item, `item_closed` for a wait for
+  evidence.
+
+A 0.9.20 host does not list the timer schedules, one per open
+wait; a host of 0.9.19 over the same store lists them as ordinary schedules
+(read from its source, not from a run of a released binary). Do not delete
+them as unknown; deleting one does not cancel its wait, and the host then
+times the wait out only when it next starts or another wait schedule runs.
+
+### Scheduled turns carry a wake line
+
+A turn that a schedule starts in a session now reads one more line of
+request-only context, `Scheduled wake: ` followed by a JSON object that
+names the schedule, its revision, the occurrence, its ordinal and its due
+time ([Scheduling guide](/guides/scheduling#what-a-scheduled-turn-is-told)).
+The authored prompt and the event are unchanged, and the line is not written
+into the session's history. Nothing needs changing unless a test or a prompt
+template of yours compares a scheduled turn's whole request context byte for
+byte.
+
+### A deferred scheduled delivery is asked again by its claim
+
+When a target defers a scheduled delivery (it cannot take it now, or cannot
+say whether it admitted it), the schedule driver now asks it again under the
+same claim while the occurrence's misfire window is open: after half a
+second, then after twice the previous wait, never after longer than the
+claim lease ([Scheduling guide](/guides/scheduling#executor-lease-and-crash-recovery)).
+Through 0.9.19 the target was not asked again before the claim lease had
+lapsed, and under the default 60 second lease and 30 second `skip` grace such
+an occurrence ended `misfired`; it is now delivered when the target takes it
+inside the window. Nothing needs changing for this. What to know:
+
+- **A target sees the repeat sooner, and under the same attempt.** A
+  delivery target of your own (`ScheduleTargetDelivery`) that answers
+  `DeliveryRepairDeferred` is asked again with the same delivery identity
+  within half a second, and the occurrence it is handed has the same
+  `attempt_count`. Through 0.9.19 the repeat came with the next claim, after
+  the claim lease. Its deduplication of that identity is what makes the
+  repeats one delivery, as before.
+- **Receipts and attempts.** A repeat takes no claim: `attempt_count` does
+  not grow, and no receipt is written for a deferral.
+- **Under a pause.** A delivery its target deferred before the schedule was
+  paused is still asked again inside its window, and is delivered if the
+  target takes it. Through 0.9.19 it was not delivered.
+- **A window of deferrals ends a little later.** Each repeat renews the
+  claim's lease. When the target defers until the window has closed, the
+  claim lapses, and the target is asked whether it admitted the delivery, up
+  to one lease after the last repeat: under the defaults up to 75.5 seconds
+  after the claim, where it was 60 seconds.
+- **No API, wire or stored-form change.** No public Rust type, wire type or
+  schema changes. An occurrence that is being asked again is stored as any
+  dispatching occurrence with a live lease: 0.9.19 reads it and reclaims it
+  when its lease lapses.
+
+### Members recorded before the upgrade have no `send_status`
+
+On an installed Connect host. This is by reading Connect's rule for the
+tools a member was recorded with and the rows of that rule; no installed
+host was upgraded for it.
+
+A member recorded before the upgrade is built without `send_status`, while
+its system prompt still describes the tool: an installed member until its
+application is completed again; a member the host admitted dynamically
+before the upgrade keeps the comms tools it recorded at its first build, and
+no step that records them again was found by reading, so for that member the
+completion of the application is not shown to bring the tool. Such a member
+can still answer a status question: its runtime answers that read from its
+own input row, whatever tools the member has. It cannot ask one.
+
+The record is the tool surface the host recorded for the member: when its
+application was completed for an installed member, at its first build for a
+member the host admitted dynamically. One warning is logged per build of the
+member (target `meerkat::tools::left_out`) with the member's session and the
+names left out. This is Connect's rule for every native tool a later runtime
+adds. One row shows the dynamically admitted case with a stand-in for the
+earlier host: a member recorded with the five comms tools of 0.9.19 wakes on
+this runtime with those five, without `send_status`, and its admission is
+unchanged.
+
+### Rolling back to 0.9.19: members admitted after the upgrade
+
+From 0.9.20, on an installed Connect host. This is by reading the released
+source of 0.9.19 and the tool list on main before 0.9.20 was released. No
+step back and forward was run, and it is not a qualification of the two side
+by side. It covers the step back, and only members admitted after the
+upgrade; it says nothing about what a step back does to members admitted
+before it.
+
+A member the host admitted dynamically after the upgrade records
+`send_status` among its native tools. A 0.9.19 host builds no such tool and
+refuses that member's registration at its wake
+(`MobError::MemberRegistrationRefused` at `prepare_member_surface`). The
+member reads Broken there, with `registration_refusal` in its status. By
+this read the Broken mark was found only in the running host's state, and
+no store file was found to hold it; a 0.9.19 host that is started again
+refuses the member again. That a 0.9.20 host then takes the member
+at its next wake was not run.
+
+By this read a refusal that completes leaves the member in its mob, with
+its session and its conversation, and ends none of the inputs its session
+had already stored, except in the stop case and the unverified case below.
+That does not say those inputs are still there after a step forward: an
+input that a graceful stop kept with a max age (15 minutes unless the host
+named another) is ended as expired by an attachment after that age. Whether
+the stop of an installed host keeps inputs that way was not traced. A
+refusal whose own cleanup fails is reported as uncertain, not as a refusal;
+what it leaves was not read.
+
+**On the 0.9.19 host, leave the member as it is.** A retire or a destroy
+there is a loss a step forward does not undo. What a respawn there does to
+the member's session was not read.
+
+- **A message sent to that member meanwhile is refused to its sender.** It
+  is not queued, and nothing sends it later: it has to be sent again once a
+  host takes the member. This is not the inputs the member's session had
+  already stored.
+- **A stop asked before the wake is kept.** Inputs bound to a resumable run
+  whose stop had been asked end as stopped when the refused registration is
+  removed. That is the released rule for such a run.
+- **Not verified: a registration that took live work first.** The released
+  rule stops the inputs of a registration that took work (an admission, a
+  resubmission or a recycle) before its host refused it. No path that takes
+  work before the wake asks the host was found by reading; that there is
+  none is not proven.
+
+Not read: how Meta and the consoles show such a member; the eager-restore
+start beyond the settle it shares with a wake; what a 0.9.19 host does to
+the Broken member's wiring; whether machine state is stored whole anywhere a
+later start reads; delivery paths other than a host delivery and a peer send
+through the wake; what the stop of the newer host does to queued inputs
+before the step back; the host's steps on a registration before
+`prepare_member_surface`; what the release of the session's binding at the
+refusal leaves for the next start.
+
 ## Upgrading to 0.9.19
 
 If you are upgrading from 0.9.18, check callers that stage model switches or
@@ -1655,7 +2203,8 @@ file or `MobStorage::identity_record_rows` for a storage). While
   (`MobHandle::rotate_member`), or archive or remove its agent. A rotation
   does not keep the mobs the agent created with its own tools: it takes a
   fresh session, so the agent no longer manages them, and the mobs of a
-  session its mob archived are removed at the host's next start. An archive
+  session its mob archived are removed each at its next load, at the latest
+  the host's next start. An archive
   or a removal through Meta is refused `owns_mobs` while the agent still
   owns mobs it created. Either way, have the agent destroy them first.
 

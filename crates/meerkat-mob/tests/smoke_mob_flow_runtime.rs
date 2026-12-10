@@ -3560,13 +3560,26 @@ async fn e2e_smoke_s93_remote_mob_two_host_constellation_join() {
     host_b.shutdown().await;
 }
 
+fn assert_flow_may_skip(test_name: &str, reason: &str) {
+    // Missing prerequisites cannot pass the named shard. Other local tests may skip.
+    assert!(
+        std::env::var("FLOW_RUNTIME_TEST_NAME").as_deref() != Ok(test_name),
+        "{test_name}: {reason}"
+    );
+}
+
+fn flow_models_for_test(test_name: &str) -> Option<FlowSmokeModels> {
+    let models = flow_smoke_models();
+    if models.is_none() {
+        let reason = "no matching API key for FLOW_SMOKE_MODEL/SMOKE_MODEL or fast default models";
+        assert_flow_may_skip(test_name, reason);
+        eprintln!("Skipping {test_name}: {reason}");
+    }
+    models
+}
+
 async fn run_smoke_flow_or_skip(test_name: &str, flow_id: &str, params: Value) -> Option<MobRun> {
-    let Some(models) = flow_smoke_models() else {
-        eprintln!(
-            "Skipping {test_name}: no matching API key for FLOW_SMOKE_MODEL/SMOKE_MODEL or fast default models"
-        );
-        return None;
-    };
+    let models = flow_models_for_test(test_name)?;
 
     let _permit = acquire_flow_runtime_smoke_permit(test_name).await;
     eprintln!(
@@ -3589,10 +3602,7 @@ async fn e2e_flow_runtime_adaptive_layer_marquee_smoke() {
         .with_env_filter("meerkat_mob::runtime::mobpack_execution=debug")
         .with_test_writer()
         .try_init();
-    let Some(models) = flow_smoke_models() else {
-        eprintln!(
-            "Skipping {test_name}: no matching API key for FLOW_SMOKE_MODEL/SMOKE_MODEL or fast default models"
-        );
+    let Some(models) = flow_models_for_test(test_name) else {
         return;
     };
 
@@ -4166,7 +4176,12 @@ async fn e2e_flow_runtime_maximal_matrix_smoke() {
 #[tokio::test]
 #[ignore = "lane:e2e-smoke"]
 async fn e2e_flow_runtime_persisted_branch_parallel_review_loop_smoke() {
+    let test_name = "e2e_flow_runtime_persisted_branch_parallel_review_loop_smoke";
     if std::env::var_os("MEERKAT_ENABLE_PERSISTED_BRANCH_PARALLEL_REVIEW_LOOP_SMOKE").is_none() {
+        assert_flow_may_skip(
+            test_name,
+            "MEERKAT_ENABLE_PERSISTED_BRANCH_PARALLEL_REVIEW_LOOP_SMOKE is not set",
+        );
         eprintln!(
             "Skipping persisted branch parallel review loop smoke for 0.6: \
              the broader flow runtime smoke suite covers persisted loops and \
@@ -4177,7 +4192,7 @@ async fn e2e_flow_runtime_persisted_branch_parallel_review_loop_smoke() {
     }
 
     let Some(run) = run_smoke_flow_or_skip(
-        "e2e_flow_runtime_persisted_branch_parallel_review_loop_smoke",
+        test_name,
         "persisted_branch_parallel_review_loop",
         serde_json::json!({ "route": "low" }),
     )

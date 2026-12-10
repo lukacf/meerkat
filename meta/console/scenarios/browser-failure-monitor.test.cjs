@@ -2,7 +2,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { EventEmitter } = require("node:events");
-const { browserFailureMonitor } = require("./browser-failure-monitor.cjs");
+const { browserFailureMonitor, navigation, replacedDocumentRequests, untilLastInitializingStart } = require("./browser-failure-monitor.cjs");
 
 const origin = "http://fixture.test:8080";
 function setup(options = {}) {
@@ -11,6 +11,7 @@ function setup(options = {}) {
   page.mainFrame = () => frame;
   const context = new EventEmitter();
   context.pages = () => [page];
+  page.context = () => context;
   const monitor = browserFailureMonitor(context, { origin, ...options });
   const request = (options = {}) => ({
     method: () => options.method || "GET",
@@ -929,4 +930,101 @@ test("unconfigured initialization authority cannot open an allowance", async () 
   const item = s.start(s.request());
   await s.monitor.navigation(s.page, "later valid action", async () => s.fail(item));
   s.monitor.assertClean();
+});
+
+// A scenario that judges its failed requests with a monitor of its own
+// borrows only the wait (`untilLastInitializingStart`): its initializing
+// action ends on the console's last initializing start, and the page's own
+// long-lived monitor, where it has one, is left as it was.
+test("a borrowed wait ends the action on the console's last initializing start, not on what the action awaited", async () => {
+  const s = setup();
+  const capabilities = capabilitiesOf(s, listsMobAddressing);
+  const experience = everyMobExperienceOf(s);
+  let replaced; let ended = false;
+  const action = untilLastInitializingStart(s.page, { origin, reason: "explicit reload" }, async () => {
+    s.start(capabilities); finish(s, capabilities);
+    s.start(experience);
+    finish(s, s.start(seedOf(s, { body: everyMobSeed })));
+    // The page reads "live" here, on the capability's start.
+    replaced = s.start(streamOf(s, { query: "?mobs=*" })); answered(s, replaced);
+    return "what the action returned";
+  }).then(value => { ended = true; return value; });
+  await turns();
+  assert.equal(ended, false, "the experience read for every mob is still out");
+  finish(s, experience);
+  const last = s.start(seedOf(s, { body: everyMobSeed }));
+  s.fail(replaced); finish(s, last); await turns();
+  assert.equal(ended, false, "the last start's stream has not answered");
+  answered(s, s.start(streamOf(s, { query: "?mobs=*" })));
+  assert.equal(await action, "what the action returned");
+  assert.equal(s.context.listenerCount("requestfailed"), 1, "only the page's own monitor still listens");
+});
+
+test("a borrowed wait leaves the page's own monitor registered for its navigations", async () => {
+  const s = setup();
+  await untilLastInitializingStart(s.page, { origin, reason: "initial host" }, async () => {});
+  const original = s.start(s.request());
+  await navigation(s.page, "explicit reload", async () => { s.fail(original); });
+  assert.equal(s.monitor.expected.length, 1);
+  assert.equal(s.monitor.expected[0].reason, "explicit reload: prior document request");
+  s.monitor.assertClean();
+});
+
+test("a borrowed wait whose last start never comes fails by name, and stops listening", async () => {
+  const s = setup();
+  const capabilities = capabilitiesOf(s, listsMobAddressing);
+  await assert.rejects(untilLastInitializingStart(s.page, { origin, reason: "initial host", initializationTimeoutMs: 40 }, async () => {
+    s.start(capabilities); finish(s, capabilities);
+  }), /initial host: the console's last initializing start was not seen: missing the answer to its experience read for every mob/);
+  assert.equal(s.context.listenerCount("requestfailed"), 1, "only the page's own monitor still listens");
+});
+
+// A scenario that judges its failed requests itself and reloads its page:
+// the reload cancels the requests of the document it replaces, and only
+// those are the reload's own (`replacedDocumentRequests`), by request, not
+// by URL.
+function reloadedPage() {
+  const page = new EventEmitter();
+  const frame = {};
+  page.mainFrame = () => frame;
+  const request = (options = {}) => ({
+    url: () => `${origin}/console/experience?mobs=*`,
+    isNavigationRequest: () => Boolean(options.navigation),
+    frame: () => options.frame || frame,
+  });
+  const start = item => { page.emit("request", item); return item; };
+  return { page, frame, request, start, documents: replacedDocumentRequests(page) };
+}
+
+test("a reload's own cancellations are the requests in flight when it begins and those begun before the frame navigates", () => {
+  const s = reloadedPage();
+  const finished = s.start(s.request()), failed = s.start(s.request()), inFlight = s.start(s.request());
+  s.page.emit("requestfinished", finished);
+  s.page.emit("requestfailed", failed);
+  assert.equal(s.documents.ofReplacedDocument(inFlight), false, "no reload has begun");
+  s.documents.reloading();
+  // The old document is still running until the frame navigates.
+  const late = s.start(s.request());
+  // The reload's own navigation request is of neither document; a child
+  // frame's navigation request is the old document's.
+  const reload = s.start(s.request({ navigation: true }));
+  const childNavigation = s.start(s.request({ navigation: true, frame: {} }));
+  s.page.emit("framenavigated", {});
+  const last = s.start(s.request());
+  assert.equal(s.documents.ofReplacedDocument(last), true, "another frame's navigation is not this document's end");
+  s.page.emit("framenavigated", s.frame);
+  const fresh = s.start(s.request());
+  assert.deepEqual([finished, failed, inFlight, late, reload, childNavigation, last, fresh].map(item => s.documents.ofReplacedDocument(item)),
+    [false, false, true, true, false, true, true, false]);
+});
+
+test("each reload replaces one document: a request of the document before it is no longer its own", () => {
+  const s = reloadedPage();
+  const first = s.start(s.request());
+  s.documents.reloading(); s.page.emit("framenavigated", s.frame);
+  const second = s.start(s.request());
+  assert.deepEqual([first, second].map(item => s.documents.ofReplacedDocument(item)), [true, false]);
+  s.page.emit("requestfailed", first);
+  s.documents.reloading(); s.page.emit("framenavigated", s.frame);
+  assert.deepEqual([first, second].map(item => s.documents.ofReplacedDocument(item)), [false, true]);
 });

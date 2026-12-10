@@ -1,0 +1,407 @@
+# WorkWaitLifecycleMachine Mapping Note
+
+<!-- GENERATED_COVERAGE_START -->
+## Generated Coverage
+This section is generated from the Rust machine catalog. Do not edit it by hand.
+
+### Machine
+- `WorkWaitLifecycleMachine`
+
+### Code Anchors
+- `work_wait_lifecycle` (machine `WorkWaitLifecycleMachine`): `crates/meerkat-workgraph/src/wait_machine.rs` — WorkWaitMachine domain-facing lifecycle transition seam over Open, ObserveDeadline, ObserveConditionMet, RecordWakeDelivered, RecordWakeUndeliverable, RecordWakeOwnerNotFound, RecordWakeNeverDeliveredHere, ObserveEvidenceCount, and ObserveItemClosed; effects WaitOpened, WaitDeadlineObserved, WaitConditionObserved, WaiterWakeOwed, OwnerWakeOwed, WakeDeliveryObserved, WaitEvidenceObserved; invariants waiting_has_no_end, ended_wait_records_its_end, timeout_never_precedes_its_deadline, owner_wake_only_at_timeout, delivered_wake_was_owed, undeliverable_wake_was_owed, no_wake_is_both_delivered_and_undeliverable, owner_not_found_wake_was_owed, owner_not_found_wake_has_no_other_end, evidence_baseline_only_on_an_opened_wait, judged_over_entries_only_on_an_opened_wait, close_first_wake_only_ends_a_wait_for_evidence_or_over_entries, item_closed_is_a_wait_for_evidence_its_items_close_ended; the fixed deadline, the evidence baseline of a wait for evidence, whether a wait is judged over its item's entries, the one ending of a wait, the wakes that ending owes, and how each of them ends: delivered, undeliverable, or because its owner was not found until the deadline plus a fixed age had passed
+
+### Scenarios
+- `work_wait_deadline_or_condition` — A wait opened with a fixed deadline ends exactly once, by its condition being met or by a deadline observation at or after the deadline; a wait opened with an evidence baseline is satisfied by the first observed evidence count above that baseline and is ended by the close of its item with a wake cause that says the close came first, a count at or below the baseline changes nothing, and each kind of wait refuses the inputs of the other kind; a wait for evidence that the close of its item ends before its condition is met ends in a phase of its own, ItemClosed, in which every report about its waiter's wake has the arm phase Satisfied has; a wait for a close judged over its item's entries is ended by the close of the item itself as Satisfied with the same close-first cause, and a wait for the close of the item itself refuses that input; the ending owes the waiter one wake and, at a timeout while an owner holds the item, that owner one wake; an early deadline observation and every later observation of either kind change nothing and owe no wake; each owed wake is recorded as delivered once, and a report for a wake that is not owed or already delivered changes nothing; an owed wake whose recipient can never be woken ends as undeliverable once, is never delivered afterwards, and a delivered wake is never labelled undeliverable; an owed wake whose owner no host finds stays owed until an observation at or after the deadline plus seven days, then ends once as owner not found; an owed wake that a host which holds its recipient states it will never deliver stays owed until an observation at or after the deadline plus seven days, then ends once as undeliverable; and a wake that ended one way is never relabelled
+
+### Transitions
+- `Open`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `ObserveDeadlineNotDue`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `ObserveDeadlineTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `ObserveDeadlineTimedOutNoOwner`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `ObserveDeadlineSatisfied`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `ObserveDeadlineAlreadyTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `ObserveConditionMetWaiting`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `ObserveConditionMetSatisfied`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `ObserveConditionMetTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `RecordWakeDeliveredWaiting`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `RecordWaiterWakeDeliveredSatisfied`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `RecordWaiterWakeAlreadyDeliveredSatisfied`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `RecordOwnerWakeNotOwedSatisfied`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `RecordWaiterWakeDeliveredTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `RecordWaiterWakeAlreadyDeliveredTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `RecordOwnerWakeDeliveredTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `RecordOwnerWakeAlreadyDeliveredTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `RecordOwnerWakeNotOwedTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `RecordWaiterWakeDeliveredAlreadyUndeliverableSatisfied`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `RecordWaiterWakeDeliveredAlreadyUndeliverableTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `RecordOwnerWakeDeliveredAlreadyUndeliverableTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `RecordWakeUndeliverableWaiting`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `EndWaiterWakeUndeliverableSatisfied`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `EndWaiterWakeAlreadyUndeliverableSatisfied`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `EndWaiterWakeAlreadyDeliveredSatisfied`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `EndOwnerWakeNotOwedSatisfied`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `EndWaiterWakeUndeliverableTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `EndWaiterWakeAlreadyUndeliverableTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `EndWaiterWakeAlreadyDeliveredTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `EndOwnerWakeUndeliverableTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `EndOwnerWakeAlreadyUndeliverableTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `EndOwnerWakeAlreadyDeliveredTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `EndOwnerWakeNotOwedTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `OwnerNotFoundWakeNotOwedWaiting`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `OwnerNotFoundOwnerWakeNotOwedSatisfied`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `OwnerNotFoundOwnerWakeNotOwedTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `OwnerNotFoundWaiterWakeEndedSatisfied`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `OwnerNotFoundWaiterWakeTooEarlySatisfied`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `OwnerNotFoundWaiterWakeAlreadyOwnerNotFoundSatisfied`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `OwnerNotFoundWaiterWakeAlreadyUndeliverableSatisfied`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `OwnerNotFoundWaiterWakeAlreadyDeliveredSatisfied`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `OwnerNotFoundWaiterWakeEndedTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `OwnerNotFoundWaiterWakeTooEarlyTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `OwnerNotFoundWaiterWakeAlreadyOwnerNotFoundTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `OwnerNotFoundWaiterWakeAlreadyUndeliverableTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `OwnerNotFoundWaiterWakeAlreadyDeliveredTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `OwnerNotFoundOwnerWakeEndedTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `OwnerNotFoundOwnerWakeTooEarlyTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `OwnerNotFoundOwnerWakeAlreadyOwnerNotFoundTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `OwnerNotFoundOwnerWakeAlreadyUndeliverableTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `OwnerNotFoundOwnerWakeAlreadyDeliveredTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `NeverDeliveredHereWakeNotOwedWaiting`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `NeverDeliveredHereOwnerWakeNotOwedSatisfied`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `NeverDeliveredHereOwnerWakeNotOwedTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `NeverDeliveredHereWaiterWakeEndedSatisfied`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `NeverDeliveredHereWaiterWakeTooEarlySatisfied`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `NeverDeliveredHereWaiterWakeAlreadyOwnerNotFoundSatisfied`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `NeverDeliveredHereWaiterWakeAlreadyUndeliverableSatisfied`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `NeverDeliveredHereWaiterWakeAlreadyDeliveredSatisfied`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `NeverDeliveredHereWaiterWakeEndedTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `NeverDeliveredHereWaiterWakeTooEarlyTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `NeverDeliveredHereWaiterWakeAlreadyOwnerNotFoundTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `NeverDeliveredHereWaiterWakeAlreadyUndeliverableTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `NeverDeliveredHereWaiterWakeAlreadyDeliveredTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `NeverDeliveredHereOwnerWakeEndedTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `NeverDeliveredHereOwnerWakeTooEarlyTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `NeverDeliveredHereOwnerWakeAlreadyOwnerNotFoundTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `NeverDeliveredHereOwnerWakeAlreadyUndeliverableTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `NeverDeliveredHereOwnerWakeAlreadyDeliveredTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `RecordWaiterWakeDeliveredAlreadyOwnerNotFoundSatisfied`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `EndWaiterWakeAlreadyOwnerNotFoundSatisfied`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `RecordWaiterWakeDeliveredAlreadyOwnerNotFoundTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `EndWaiterWakeAlreadyOwnerNotFoundTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `RecordOwnerWakeDeliveredAlreadyOwnerNotFoundTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `EndOwnerWakeAlreadyOwnerNotFoundTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `ObserveEvidenceCountAboveBaseline`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `ObserveEvidenceCountNotAboveBaseline`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `ObserveEvidenceCountSatisfied`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `ObserveEvidenceCountTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `ObserveItemClosedWaiting`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `ObserveItemClosedSatisfied`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `ObserveItemClosedTimedOut`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `ObserveItemClosedWaitingForACloseOverEntries`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `ObserveDeadlineItemClosed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `ObserveEvidenceCountItemClosed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `ObserveItemClosedItemClosed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `RecordWaiterWakeDeliveredItemClosed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `RecordWaiterWakeAlreadyDeliveredItemClosed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `RecordOwnerWakeNotOwedItemClosed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `RecordWaiterWakeDeliveredAlreadyUndeliverableItemClosed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `EndWaiterWakeUndeliverableItemClosed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `EndWaiterWakeAlreadyUndeliverableItemClosed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `EndWaiterWakeAlreadyDeliveredItemClosed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `EndOwnerWakeNotOwedItemClosed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `OwnerNotFoundOwnerWakeNotOwedItemClosed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `OwnerNotFoundWaiterWakeEndedItemClosed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `OwnerNotFoundWaiterWakeTooEarlyItemClosed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `OwnerNotFoundWaiterWakeAlreadyOwnerNotFoundItemClosed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `OwnerNotFoundWaiterWakeAlreadyUndeliverableItemClosed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `OwnerNotFoundWaiterWakeAlreadyDeliveredItemClosed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `NeverDeliveredHereOwnerWakeNotOwedItemClosed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `NeverDeliveredHereWaiterWakeEndedItemClosed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `NeverDeliveredHereWaiterWakeTooEarlyItemClosed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `NeverDeliveredHereWaiterWakeAlreadyOwnerNotFoundItemClosed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `NeverDeliveredHereWaiterWakeAlreadyUndeliverableItemClosed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `NeverDeliveredHereWaiterWakeAlreadyDeliveredItemClosed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `RecordWaiterWakeDeliveredAlreadyOwnerNotFoundItemClosed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `EndWaiterWakeAlreadyOwnerNotFoundItemClosed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+
+### Effects
+- `WaitOpened`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `WaitDeadlineObserved`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `WaitConditionObserved`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `WaiterWakeOwed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `OwnerWakeOwed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `WakeDeliveryObserved`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `WaitEvidenceObserved`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+
+### Invariants
+- `waiting_has_no_end`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `ended_wait_records_its_end`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `timeout_never_precedes_its_deadline`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `owner_wake_only_at_timeout`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `delivered_wake_was_owed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `undeliverable_wake_was_owed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `no_wake_is_both_delivered_and_undeliverable`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `owner_not_found_wake_was_owed`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `owner_not_found_wake_has_no_other_end`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `evidence_baseline_only_on_an_opened_wait`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `judged_over_entries_only_on_an_opened_wait`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `close_first_wake_only_ends_a_wait_for_evidence_or_over_entries`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+- `item_closed_is_a_wait_for_evidence_its_items_close_ended`
+  - anchors: `work_wait_lifecycle`
+  - scenarios: `work_wait_deadline_or_condition`
+
+
+<!-- GENERATED_COVERAGE_END -->

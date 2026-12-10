@@ -10,22 +10,71 @@ import {
   sendConsole,
   sendConsoleMultipart,
   subscribeTimelineEvents,
+  TOOL_REASON_TOKENS,
+  toolReasonSentence,
+  toolReasonTokenOf,
   uploadConsoleBlobMultipart,
 } from "./network";
 import { mapFramesToTimelineEntries } from "./adapters";
 import type { ConsoleFrame } from "../types";
+import type { ConsoleTransportState } from "../../../packages/console-core/src/timeline-subscription";
 import { accessSaveFailure, accessSaveNotice, type AccessSaveEdit } from "./errors";
 
-// Wait until `condition` holds or fail after `timeoutMs`. The timeline
-// subscription reconnects after a jittered 200-300 ms backoff, and parallel
-// test files can hold a timer past any fixed margin, so the tests wait for
-// what they observe rather than for a fixed time.
-async function until(condition: () => boolean, label: string, timeoutMs = 5_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
+// The bound of a wait in this file. Nothing here needs more than one jittered
+// 200-300 ms reconnect backoff, so the bound judges nothing about speed: it
+// only ends a wait whose fact never comes. It is far above the one standstill
+// seen so far: in a hosted run the process of this file made no turn of its
+// event loop for about 4.9 s at the start of a reconnect test (the cause is
+// not known), and a 5 s bound counted that against a reconnect that was
+// 200 ms away.
+const HANG_BOUND_MS = 30_000;
+
+// Wait until `condition` holds: the fact a test waits for, read from what the
+// test observed. A wait that reaches the bound fails with what had been seen
+// by then (`lastSeen`), how long it waited and the longest time between two
+// looks, which tells a process that stood still from a fact that never came.
+// The clock is the monotonic one: tests in this file replace Date.now.
+async function until(
+  condition: () => boolean,
+  label: string,
+  lastSeen: () => string,
+  boundMs = HANG_BOUND_MS,
+): Promise<void> {
+  const started = performance.now();
+  let previous = started;
+  let longestGapMs = 0;
   while (!condition()) {
-    if (Date.now() > deadline) assert.fail(`timed out after ${timeoutMs} ms waiting for ${label}`);
+    const now = performance.now();
+    longestGapMs = Math.max(longestGapMs, now - previous);
+    previous = now;
+    if (now - started > boundMs) {
+      assert.fail(
+        `${label} had not come after ${Math.round(now - started)} ms (the bound of this wait is ${boundMs} ms; `
+        + `the longest time between two looks was ${Math.round(longestGapMs)} ms). Last seen: ${lastSeen()}`,
+      );
+    }
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
+}
+
+// What a subscription test had observed when it is asked: the frames
+// delivered, the stream requests with their Last-Event-ID, and the transport
+// states the subscription reported, each with its time since the witness was
+// made (just before the test subscribes).
+function subscriptionWitness(seen: readonly string[], lastEventIds: ReadonlyArray<string | undefined>) {
+  const started = performance.now();
+  const states: string[] = [];
+  return {
+    onTransportState(state: ConsoleTransportState): void {
+      const retry = state.retryInMs === undefined ? "" : ` (retry in ${state.retryInMs} ms)`;
+      states.push(`${state.phase}${retry} at ${Math.round(performance.now() - started)} ms`);
+    },
+    lastSeen(): string {
+      const requests = lastEventIds.map((id) => id ?? "none");
+      return `frames ${JSON.stringify(seen)}; stream requests: ${requests.length}, their Last-Event-ID ${JSON.stringify(requests)}; `
+        + `transport states: ${states.join(", ") || "none reported"}`;
+    },
+  };
 }
 
 // How long a test watches for a reconnect the subscription must not make:
@@ -176,11 +225,19 @@ test("timeline stream HTTP errors expose bounded previews as transport state, wi
   globalThis.fetch = (async () => new Response(body, { status: 502 })) as typeof fetch;
   const frames: ConsoleFrame[] = [];
   const errors: unknown[] = [];
+  const phases: string[] = [];
   const unsubscribe = subscribeTimelineEvents("http://127.0.0.1:7000", {}, (frame) => frames.push(frame), {
-    onTransportState: (state) => { if (state.error) errors.push(state.error); },
+    onTransportState: (state) => {
+      phases.push(state.phase);
+      if (state.error) errors.push(state.error);
+    },
   });
   try {
-    await until(() => errors.length > 0, "the stream's transport error");
+    await until(
+      () => errors.length > 0,
+      "the stream's transport error",
+      () => `${frames.length} frames; transport states ${JSON.stringify(phases)}, none of them with an error`,
+    );
     assert.equal(frames.length, 0);
     const message = String((errors[0] as Error)?.message || "");
     assert.match(message, /interaction stream request failed 502/);
@@ -680,13 +737,16 @@ test("subscribeTimelineEvents reconnects with the latest aggregate cursor", asyn
   }) as typeof fetch;
 
   try {
+    const witness = subscriptionWitness(seen, lastEventIds);
     unsubscribe = subscribeTimelineEvents("http://127.0.0.1:7000", {}, (frame) => {
       seen.push(frame.event);
       if (frame.cursor === "console:11") {
         unsubscribe();
       }
-    });
-    await until(() => seen.length === 2, "the frame after the reconnect");
+    }, { onTransportState: witness.onTransportState });
+    // The fact: the frame the reconnect's stream carries was delivered. The
+    // exact frames and requests are judged below.
+    await until(() => seen.includes("text_complete"), "the frame after the reconnect", witness.lastSeen);
     assert.equal(calls[0], "http://127.0.0.1:7000/console/timeline/stream");
     assert.equal(calls[1], "http://127.0.0.1:7000/console/timeline/stream");
     assert.deepEqual(lastEventIds, [undefined, "console:10"]);
@@ -730,6 +790,7 @@ test("subscribeTimelineEvents reports stale cursor without adopting an unaccepte
   }) as typeof fetch;
 
   try {
+    const witness = subscriptionWitness(seen, lastEventIds);
     unsubscribe = subscribeTimelineEvents(
       "http://127.0.0.1:7000",
       { after: "bad" },
@@ -739,8 +800,9 @@ test("subscribeTimelineEvents reports stale cursor without adopting an unaccepte
           unsubscribe();
         }
       },
+      { onTransportState: witness.onTransportState },
     );
-    await until(() => seen.length === 1, "the replay_unavailable report");
+    await until(() => seen.includes("replay_unavailable"), "the replay_unavailable report", witness.lastSeen);
     await new Promise((resolve) => setTimeout(resolve, NO_RECONNECT_WINDOW_MS));
     assert.equal(calls[0], "http://127.0.0.1:7000/console/timeline/stream");
     assert.equal(calls.length, 1);
@@ -785,6 +847,7 @@ test("subscribeTimelineEvents delegates in-stream gap recovery without skipping 
   }) as typeof fetch;
 
   try {
+    const witness = subscriptionWitness(seen, lastEventIds);
     unsubscribe = subscribeTimelineEvents(
       "http://127.0.0.1:7000",
       {},
@@ -794,8 +857,9 @@ test("subscribeTimelineEvents delegates in-stream gap recovery without skipping 
           unsubscribe();
         }
       },
+      { onTransportState: witness.onTransportState },
     );
-    await until(() => seen.length === 1, "the replay_unavailable report");
+    await until(() => seen.includes("replay_unavailable"), "the replay_unavailable report", witness.lastSeen);
     await new Promise((resolve) => setTimeout(resolve, NO_RECONNECT_WINDOW_MS));
     assert.equal(calls[0], "http://127.0.0.1:7000/console/timeline/stream");
     assert.equal(calls.length, 1);
@@ -841,6 +905,7 @@ test("subscribeTimelineEvents reconnects from the last delivered cursor after st
   }) as typeof fetch;
 
   try {
+    const witness = subscriptionWitness(seen, lastEventIds);
     unsubscribe = subscribeTimelineEvents(
       "http://127.0.0.1:7000",
       {},
@@ -850,8 +915,13 @@ test("subscribeTimelineEvents reconnects from the last delivered cursor after st
           unsubscribe();
         }
       },
+      { onTransportState: witness.onTransportState },
     );
-    await until(() => seen.length === 2, "the frame replayed after the reconnect");
+    await until(
+      () => seen.includes("text_complete:console:42"),
+      "the frame replayed after the reconnect",
+      witness.lastSeen,
+    );
     assert.equal(calls[0], "http://127.0.0.1:7000/console/timeline/stream");
     assert.equal(calls[1], "http://127.0.0.1:7000/console/timeline/stream");
     assert.deepEqual(lastEventIds, [undefined, "console:41"]);
@@ -1138,4 +1208,36 @@ test("ordinary console interaction code -32004 retains its existing send disposi
       return true;
     });
   } finally { globalThis.fetch = originalFetch; }
+});
+
+// The reasons of an agent's tools: the gateway's closed set, each with its
+// one sentence. A token a row names is the gateway's; the sentence is what
+// a person reads, and the token never is.
+const TOOL_REASON_SENTENCES: Record<string, string> = {
+  tool_choices_not_taken_by_this_build: "This host takes no tool choices for an agent in this build.",
+  access_denied: "The host's access settings do not allow you to do this.",
+  no_access_configuration: "No administrator is listed in this host's access settings, so tools cannot be added or handed back here.",
+  tool_grant_required: "The host's access settings give you no grant for this tool.",
+  tool_family_has_no_table: "The tools of this family cannot be added one by one in this version.",
+  tool_given_by_profile: "The agent's profile already gives this tool.",
+  tool_not_offered_by_host: "This host does not offer this tool.",
+  tool_held_by_a_member: "This tool cannot be handed back while a running helper of this agent still holds it. Try again when it has finished.",
+  tool_overrides_of_a_placed_agent: "This agent is placed by its host's configuration (on another host or an outside runtime). Tool choices are not kept for such an agent.",
+  tool_overrides_by_an_agent: "An agent's tool choices are made by people and by the host's operator, not by an agent.",
+};
+
+for (const [token, sentence] of Object.entries(TOOL_REASON_SENTENCES)) {
+  test(`the tool reason ${token} is of the closed set and has its one sentence`, () => {
+    assert.equal(toolReasonTokenOf(token), token);
+    assert.equal(toolReasonSentence(toolReasonTokenOf(token)!), sentence);
+  });
+}
+
+test("the tool reasons are exactly the closed set, and nothing else is read as one", () => {
+  assert.deepEqual([...TOOL_REASON_TOKENS], Object.keys(TOOL_REASON_SENTENCES));
+  for (const other of ["", "tool_family_always_on", "not_offered_by_host", "constructor", 7, null, undefined]) {
+    assert.equal(toolReasonTokenOf(other), null);
+  }
+  // The sentence of a caller who is refused promises nothing of anyone else.
+  assert.doesNotMatch(toolReasonSentence("access_denied"), /someone|admin/i);
 });

@@ -157,6 +157,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `input_aggregate_id`: `Map<String, String>`
 - `input_abandon_reason`: `Map<String, InputAbandonReason>`
 - `input_abandon_attempt_count`: `Map<String, u64>`
+- `input_abandoned_from_phase`: `Map<String, InputPhase>`
 - `input_attempt_counts`: `Map<String, u64>`
 - `max_stage_attempts`: `u64`
 - `input_run_associations`: `Map<String, RunId>`
@@ -434,6 +435,13 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `inbound_peer_requests`: `Map<PeerCorrelationId, InboundPeerRequestState>`
 - `inbound_peer_request_lanes`: `Map<PeerCorrelationId, InputLane>`
 - `inbound_peer_request_requesters`: `Map<PeerCorrelationId, PeerId>`
+- `inbound_peer_message_senders`: `Map<PeerCorrelationId, PeerId>`
+- `peer_end_answers_owed`: `Map<PeerCorrelationId, PeerId>`
+- `peer_end_answer_outcomes`: `Map<PeerCorrelationId, PeerInputEndOutcome>`
+- `peer_inputs_ended_in_history`: `Set<PeerCorrelationId>`
+- `sent_peer_message_addressees_a`: `Map<PeerCorrelationId, PeerId>`
+- `sent_peer_message_addressees_b`: `Map<PeerCorrelationId, PeerId>`
+- `sent_peer_messages_recording_b`: `Bool`
 - `last_session_context_updated_at_ms`: `u64`
 - `reserved_interaction_streams`: `Set<PeerCorrelationId>`
 - `attached_interaction_streams`: `Set<PeerCorrelationId>`
@@ -491,6 +499,33 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `peer_projection_epoch`: `u64`
 - `mob_overlay_epoch`: `u64`
 - `compaction_requested`: `Bool`
+- `staged_rollback_ended_run`: `Option<RunId>`
+- `staged_rollback_ended_inputs`: `Set<String>`
+- `turn_no_action_reason`: `Option<NoActionReason>`
+- `live_close_replay_running_channels`: `Set<String>`
+- `live_close_replay_outcome_by_channel`: `Map<String, LiveCloseReplayOutcome>`
+- `live_close_replay_subject_channel`: `Option<String>`
+- `starter_continuation_chain`: `u64`
+- `starter_turn_reservation_open`: `Bool`
+- `starter_turn_reservation_serial`: `u64`
+- `op_starter_jobs`: `Map<String, String>`
+- `op_starter_work`: `Map<String, StarterWorkKind>`
+- `op_starter_delivery_refused`: `Set<String>`
+- `completion_agent_carried_cursor`: `u64`
+- `completion_agent_carried_run`: `Option<RunId>`
+- `input_operator_notice`: `Map<String, OperatorNoticePhase>`
+- `next_operator_notice_seq`: `u64`
+- `input_acknowledged`: `Set<String>`
+- `completion_notice_owed_through`: `u64`
+- `op_end_told_from_record`: `Set<String>`
+- `peer_send_addressees_a`: `Map<PeerCorrelationId, PeerId>`
+- `peer_send_addressees_b`: `Map<PeerCorrelationId, PeerId>`
+- `peer_send_sent_at_ms_a`: `Map<PeerCorrelationId, u64>`
+- `peer_send_sent_at_ms_b`: `Map<PeerCorrelationId, u64>`
+- `peer_send_last_states_a`: `Map<PeerCorrelationId, PeerSendState>`
+- `peer_send_last_states_b`: `Map<PeerCorrelationId, PeerSendState>`
+- `peer_sends_recording_b`: `Bool`
+- `recovery_discarded_cursor_inputs`: `Set<String>`
 
 ## Inputs
 - `RegisterSession`(session_id: SessionId, runtime_epoch_id: Option<RuntimeEpochId>, initial_run_start_holds: Set<RunStartHoldReason>)
@@ -714,7 +749,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ClassifyOperationCompletionFeed`(operation_id: String, kind: OperationKind)
 - `ClassifyOperationCompletionWake`(operation_id: String, kind: OperationKind)
 - `ClassifyOperationDurability`(operation_id: String, kind: OperationKind)
-- `ClassifyRecoveredOperationRecord`(operation_id: String, status: OperationStatus, kind: OperationKind, terminal_outcome_present: Bool, terminal_payload_present: Bool, completion_sequence_present: Bool)
+- `ClassifyRecoveredOperationRecord`(operation_id: String, status: OperationStatus, kind: OperationKind, terminal_outcome_present: Bool, terminal_payload_present: Bool, completion_sequence_present: Bool, source: Option<OperationSource>)
 - `RecoverCompletionFeedEntry`(operation_id: String, kind: OperationKind, terminal_outcome: OperationTerminalOutcomeKind, terminal_payload: OpTerminalPayload, completion_sequence: u64)
 - `RecoverOpsCompletionCursor`(next_completion_seq: u64)
 - `RecoverCompletionConsumerCursors`(agent_applied_cursor: u64, runtime_observed_cursor: u64, runtime_injected_cursor: u64)
@@ -934,6 +969,43 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `RequestCompaction`
 - `ConsumeCompactionRequest`(run_id: RunId)
 - `AbandonQueuedInput`(input_id: String, reason: InputAbandonReason)
+- `PeerMessageSent`(corr_id: PeerCorrelationId, addressee: PeerId)
+- `PeerMessageEndAnswerArrived`(corr_id: PeerCorrelationId, responder: PeerId)
+- `PeerMessageReceived`(corr_id: PeerCorrelationId, sender: PeerId)
+- `PeerInputEnded`(corr_id: PeerCorrelationId, sender: PeerId, is_request: Bool, input_id: String)
+- `PeerEndAnswerClaimed`(corr_id: PeerCorrelationId, addressee: PeerId)
+- `PeerMessageInputSettled`(corr_id: PeerCorrelationId, sender: PeerId)
+- `PeerMarkedInputSessionEnded`(corr_id: PeerCorrelationId, reason: InputAbandonReason)
+- `ForgoLiveContextBootstrap`(session_id: String, channel_id: String, lease_id: String, reserved_cursor: u64, retained_sessions: Map<String, String>, retained_cursors: Map<String, u64>, retained_digests: Map<String, String>, retained_commits: Map<String, String>, retained_dispositions: Map<String, LiveContextRowDisposition>, retained_append_by_cursor: Map<u64, String>)
+- `DeclareNoAction`(run_id: RunId, reason: NoActionReason)
+- `ResumeDeclaredNoAction`(run_id: RunId, reason: NoActionReason)
+- `BeginLiveCloseReplay`(session_id: String, channel_id: String)
+- `EndLiveCloseReplay`(session_id: String, channel_id: String, outcome: LiveCloseReplayOutcome)
+- `ClassifyOperationStarterContinuation`(operation_id: String)
+- `DeclareOperationStarterJob`(operation_id: String, job_id: String, work: StarterWorkKind)
+- `SettleOperationStarterJob`(operation_id: String, end_kind: StarterJobEndKind, applied_by: StarterJobEndApplier)
+- `ResetStarterContinuationChain`(input_id: String, input_kind: AdmissionInputKind, input_origin: AdmissionInputOriginKind)
+- `ClassifyOperationStarterOutstanding`(operation_id: String)
+- `ClassifyOperationStarterResume`(operation_id: String)
+- `ReserveStarterJobEndedTurn`(runtime_running: Bool)
+- `SettleStarterJobEndedTurnReservation`(reservation: u64, committed: Bool)
+- `ReleaseOperationStarterDelivery`(operation_id: String)
+- `ResolveStarterJobEndAdmissionPlan`(input_id: String, authority_binding: Option<String>, authority_batch_key: Option<String>, existing_superseded_input_id: Option<String>, runtime_running: Bool, active_turn_boundary_available: Bool, without_wake: Bool)
+- `KeepEmptyResumeForStarterJob`
+- `ClassifyAgentCompletionToldThrough`(run_id: RunId)
+- `CarryAgentCompletionCursor`(run_id: RunId, cursor: u64)
+- `CommitAgentCarriedCompletions`(run_id: RunId)
+- `ClassifyAgentCompletionCarryOutstanding`
+- `KeepEmptyResumeForCarriedJobEnd`
+- `AdmitUrgentOperatorNotice`(input_id: String, input_origin: AdmissionInputOriginKind)
+- `AcknowledgeInput`(input_id: String)
+- `RecoverOperatorNotice`(input_id: String, phase: OperatorNoticePhase, admission_sequence: Option<u64>)
+- `RecoverInputAcknowledgement`(input_id: String)
+- `ClassifyCompletionNoticeOwed`
+- `ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd`(session_id: SessionId, agent_runtime_id: Option<AgentRuntimeId>, fence_token: Option<FenceToken>, generation: Option<Generation>, runtime_epoch_id: Option<RuntimeEpochId>)
+- `PeerSendRecorded`(corr_id: PeerCorrelationId, addressee: PeerId, sent_at_ms: u64)
+- `PeerSendStateObserved`(corr_id: PeerCorrelationId, responder: PeerId, state: PeerSendState)
+- `RecordRecoveryDiscardedCursorInput`(run_id: RunId, input_id: String)
 
 ## Signals
 - `Initialize`
@@ -945,6 +1017,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ResolvePeerResponseSender`(corr_id: PeerCorrelationId, responder: PeerId)
 - `ClassifyPlainEvent`(source_name: String)
 - `EnsureDrainRunning`
+- `ResolveInboundPeerIdClaim`(corr_id: PeerCorrelationId, sender: Option<PeerId>, is_message: Bool)
 
 ## Effects
 - `RuntimeBound`(agent_runtime_id: AgentRuntimeId, fence_token: FenceToken, runtime_epoch_id: Option<RuntimeEpochId>)
@@ -1214,8 +1287,22 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `CompactionRequestResolved`(verdict: CompactionRequestVerdict)
 - `CompactionRequestConsumed`(run_id: RunId)
 - `QueuedInputAbandonResolved`(input_id: String, disposition: QueuedInputAbandonDisposition, phase: Option<InputPhase>)
+- `InboundPeerIdClaimResolved`(verdict: InboundPeerIdClaimVerdict)
+- `LiveCloseReplayBegun`(session_id: String, channel_id: String)
+- `LiveCloseReplayEnded`(session_id: String, channel_id: String, outcome: LiveCloseReplayOutcome)
+- `OperationStarterContinuationClassified`(operation_id: String, continues: Bool)
+- `OperationStarterOutstandingClassified`(operation_id: String, outstanding: Bool)
+- `OperationStarterResumeClassified`(operation_id: String, admissible: Bool)
+- `StarterJobEndedTurnReservation`(reserved: Bool, reservation: u64)
+- `CompletedOpEvictionHeld`(operation_id: String)
+- `AgentCompletionToldThrough`(cursor: u64, first_told_after: u64)
+- `AgentCompletionCursorCarried`(cursor: u64)
+- `AgentCompletionCarryOutstandingClassified`(outstanding: Bool)
+- `InputAcknowledgeResolved`(input_id: String, disposition: InputAcknowledgeDisposition)
+- `CompletionNoticeOwedClassified`(owed: Bool)
 
 ## Helpers
+- `agent_completion_told_reach`(applied: u64, carried: u64) -> `u64`
 - `runtime_authority_reconcile_decision`(observation_kind: RuntimeAuthorityObservationKind, state: Option<RuntimeLifecycleObservedState>, agent_runtime_id: Option<AgentRuntimeId>, fence_token: Option<FenceToken>, runtime_generation: Option<Generation>, runtime_epoch_id: Option<RuntimeEpochId>, current_run_id: Option<RunId>, pre_run_phase: Option<PreRunPhase>, malformed_reclaim_safe: Bool) -> `RuntimeAuthorityReconcileDecision`
 - `deferred_authority_has_identity`(witness: ToolVisibilityWitness) -> `Bool`
 - `op_lifecycle_action_status_valid`(action: OpLifecycleActionKind, status: OperationStatus) -> `Bool`
@@ -1253,8 +1340,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 ## Command Plans
 ### `AuthorizedAcceptedInputMaterialization`
 - Authority: `AuthorizedAcceptedInputMaterialization`
-- Source Inputs: `ResolveAdmissionPlan`, `QueueAccepted`, `SteerAccepted`
-- Transitions: `ResolveAdmissionPlanRequestedTerminalQueueIdle`, `ResolveAdmissionPlanRequestedTerminalQueueAttached`, `ResolveAdmissionPlanRequestedTerminalQueueRunning`, `ResolveAdmissionPlanRequestedTerminalSteerIdle`, `ResolveAdmissionPlanRequestedTerminalSteerAttached`, `ResolveAdmissionPlanRequestedTerminalSteerRunning`, `ResolveAdmissionPlanRequestedQueueIdle`, `ResolveAdmissionPlanRequestedQueueAttached`, `ResolveAdmissionPlanRequestedQueueRunning`, `ResolveAdmissionPlanRequestedSteerIdle`, `ResolveAdmissionPlanRequestedSteerAttached`, `ResolveAdmissionPlanRequestedSteerRunning`, `ResolveAdmissionPlanDefaultQueueKindIdle`, `ResolveAdmissionPlanDefaultQueueKindAttached`, `ResolveAdmissionPlanDefaultQueueKindRunning`, `ResolveAdmissionPlanDefaultPeerMessageOrRequestIdle`, `ResolveAdmissionPlanDefaultPeerMessageOrRequestAttached`, `ResolveAdmissionPlanDefaultPeerMessageOrRequestRunning`, `ResolveAdmissionPlanPeerResponseProgressIdle`, `ResolveAdmissionPlanPeerResponseProgressAttached`, `ResolveAdmissionPlanPeerResponseProgressRunning`, `ResolveAdmissionPlanDefaultPeerResponseTerminalIdle`, `ResolveAdmissionPlanDefaultPeerResponseTerminalAttached`, `ResolveAdmissionPlanDefaultPeerResponseTerminalRunning`, `ResolveAdmissionPlanDefaultContinuationIdle`, `ResolveAdmissionPlanDefaultContinuationAttached`, `ResolveAdmissionPlanDefaultContinuationRunning`, `ResolveAdmissionPlanWorkgraphAttentionContinuationIdle`, `ResolveAdmissionPlanWorkgraphAttentionContinuationAttached`, `ResolveAdmissionPlanWorkgraphAttentionContinuationRunning`, `ResolveAdmissionPlanOperationIdle`, `ResolveAdmissionPlanOperationAttached`, `ResolveAdmissionPlanOperationRunning`, `QueueAcceptedIdle`, `QueueAcceptedAttached`, `QueueAcceptedRunning`, `QueueAcceptedRetired`, `QueueAcceptedStopped`, `SteerAcceptedIdle`, `SteerAcceptedAttached`, `SteerAcceptedRunning`, `SteerAcceptedRetired`, `SteerAcceptedStopped`
+- Source Inputs: `ResolveAdmissionPlan`, `ResolveStarterJobEndAdmissionPlan`, `QueueAccepted`, `SteerAccepted`
+- Transitions: `ResolveAdmissionPlanRequestedTerminalQueueIdle`, `ResolveAdmissionPlanRequestedTerminalQueueAttached`, `ResolveAdmissionPlanRequestedTerminalQueueRunning`, `ResolveAdmissionPlanRequestedTerminalSteerIdle`, `ResolveAdmissionPlanRequestedTerminalSteerAttached`, `ResolveAdmissionPlanRequestedTerminalSteerRunning`, `ResolveAdmissionPlanRequestedQueueIdle`, `ResolveAdmissionPlanRequestedQueueAttached`, `ResolveAdmissionPlanRequestedQueueRunning`, `ResolveAdmissionPlanRequestedSteerIdle`, `ResolveAdmissionPlanRequestedSteerAttached`, `ResolveAdmissionPlanRequestedSteerRunning`, `ResolveAdmissionPlanDefaultQueueKindIdle`, `ResolveAdmissionPlanDefaultQueueKindAttached`, `ResolveAdmissionPlanDefaultQueueKindRunning`, `ResolveAdmissionPlanDefaultPeerMessageOrRequestIdle`, `ResolveAdmissionPlanDefaultPeerMessageOrRequestAttached`, `ResolveAdmissionPlanDefaultPeerMessageOrRequestRunning`, `ResolveAdmissionPlanPeerResponseProgressIdle`, `ResolveAdmissionPlanPeerResponseProgressAttached`, `ResolveAdmissionPlanPeerResponseProgressRunning`, `ResolveAdmissionPlanDefaultPeerResponseTerminalIdle`, `ResolveAdmissionPlanDefaultPeerResponseTerminalAttached`, `ResolveAdmissionPlanDefaultPeerResponseTerminalRunning`, `ResolveAdmissionPlanDefaultContinuationIdle`, `ResolveAdmissionPlanDefaultContinuationAttached`, `ResolveAdmissionPlanDefaultContinuationRunning`, `ResolveAdmissionPlanWorkgraphAttentionContinuationIdle`, `ResolveAdmissionPlanWorkgraphAttentionContinuationAttached`, `ResolveAdmissionPlanWorkgraphAttentionContinuationRunning`, `ResolveAdmissionPlanStarterJobEndedContinuationIdle`, `ResolveAdmissionPlanStarterJobEndedContinuationAttached`, `ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle`, `ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached`, `ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning`, `ResolveAdmissionPlanOperationIdle`, `ResolveAdmissionPlanOperationAttached`, `ResolveAdmissionPlanOperationRunning`, `QueueAcceptedIdle`, `QueueAcceptedAttached`, `QueueAcceptedRunning`, `QueueAcceptedRetired`, `QueueAcceptedStopped`, `SteerAcceptedIdle`, `SteerAcceptedAttached`, `SteerAcceptedRunning`, `SteerAcceptedRetired`, `SteerAcceptedStopped`
 - Guard Expansion:
   - `ResolveAdmissionPlanRequestedTerminalQueueIdle`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `terminal_queue_override`
   - `ResolveAdmissionPlanRequestedTerminalQueueAttached`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `terminal_queue_override`
@@ -1286,6 +1373,11 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `ResolveAdmissionPlanWorkgraphAttentionContinuationIdle`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `workgraph_attention_continuation`
   - `ResolveAdmissionPlanWorkgraphAttentionContinuationAttached`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `workgraph_attention_continuation`
   - `ResolveAdmissionPlanWorkgraphAttentionContinuationRunning`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `workgraph_attention_continuation`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationIdle`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `chain_below_bound`, `no_active_turn`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationAttached`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `chain_below_bound`, `no_active_turn`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle`: `exact_input_authority_binding`, `same_authority_supersession`, `governed_live_steer_unavailable`, `runtime_running_matches_phase`, `chain_at_bound`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached`: `exact_input_authority_binding`, `same_authority_supersession`, `governed_live_steer_unavailable`, `runtime_running_matches_phase`, `chain_at_bound`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning`: `exact_input_authority_binding`, `same_authority_supersession`, `governed_live_steer_unavailable`, `runtime_running_matches_phase`, `chain_at_bound`
   - `ResolveAdmissionPlanOperationIdle`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `operation`
   - `ResolveAdmissionPlanOperationAttached`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `operation`
   - `ResolveAdmissionPlanOperationRunning`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `operation`
@@ -1516,10 +1608,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `live_experimental_execution_custody_is_exact`
 - `live_active_interaction_is_exactly_channel_bound`
 - `live_provider_turn_occupancy_has_exact_interaction`
+- `live_provider_turn_requires_started_conversation`
 - `live_assistant_turn_has_frozen_typed_attribution`
 - `live_delegation_items_are_channel_bound_and_capped`
 - `live_channel_state_requires_registered_session`
+- `live_closed_channels_are_revoked_and_unbound`
 - `live_close_settlement_deferral_is_for_closed_channels`
+- `live_close_replay_running_channel_is_bound_or_revoked`
+- `live_close_replay_outcome_is_of_a_gone_channel_whose_replay_ended`
 - `live_delegation_operation_has_exact_join_identity`
 - `live_delegation_worker_binding_is_exact`
 - `live_delegation_existing_member_has_worker_binding`
@@ -1540,6 +1636,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `live_context_recovery_is_exact_and_channel_scoped`
 - `runtime_epoch_requires_registered_session`
 - `runtime_binding_identity_is_typed`
+- `finite_pending_switch_excludes_active_turn`
 - `running_has_current_run`
 - `deferred_stop_requires_active_runtime_phase`
 - `unregister_drain_obligations_require_draining`
@@ -1572,10 +1669,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `supervisor_publish_pending_consistency`
 - `supervisor_rotation_receipt_consistency`
 - `supervisor_rotation_terminal_receipts_closed_shape`
+- `supervisor_rotation_pending_excludes_terminal_receipt`
 - `supervisor_rotation_phase_shape`
 - `tool_grant_open_names_are_gated`
 - `tool_grant_not_mounted_are_not_gated`
 - `tool_grant_ungated_servers_are_not_gated`
+- `no_action_reason_stands_only_at_a_round_end`
+- `starter_continuation_chain_is_within_its_bound`
+- `open_starter_turn_reservation_holds_a_place`
 
 ## Transitions
 ### `Initialize`
@@ -2811,6 +2912,66 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `RuntimeOpsLifecycleDurabilityResolved`
 - To: `Stopped`
 
+### `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndIdle`
+- From: `Idle`
+- On: `ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd`(session_id, agent_runtime_id, fence_token, generation, runtime_epoch_id)
+- Guards:
+  - `session_matches_current`
+  - `runtime_binding_matches_observation`
+  - `fence_binding_matches_observation`
+  - `generation_binding_matches_observation`
+  - `epoch_binding_matches_observation`
+- Emits: `RuntimeOpsLifecycleDurabilityResolved`
+- To: `Idle`
+
+### `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndAttached`
+- From: `Attached`
+- On: `ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd`(session_id, agent_runtime_id, fence_token, generation, runtime_epoch_id)
+- Guards:
+  - `session_matches_current`
+  - `runtime_binding_matches_observation`
+  - `fence_binding_matches_observation`
+  - `generation_binding_matches_observation`
+  - `epoch_binding_matches_observation`
+- Emits: `RuntimeOpsLifecycleDurabilityResolved`
+- To: `Attached`
+
+### `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRunning`
+- From: `Running`
+- On: `ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd`(session_id, agent_runtime_id, fence_token, generation, runtime_epoch_id)
+- Guards:
+  - `session_matches_current`
+  - `runtime_binding_matches_observation`
+  - `fence_binding_matches_observation`
+  - `generation_binding_matches_observation`
+  - `epoch_binding_matches_observation`
+- Emits: `RuntimeOpsLifecycleDurabilityResolved`
+- To: `Running`
+
+### `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRetired`
+- From: `Retired`
+- On: `ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd`(session_id, agent_runtime_id, fence_token, generation, runtime_epoch_id)
+- Guards:
+  - `session_matches_current`
+  - `runtime_binding_matches_observation`
+  - `fence_binding_matches_observation`
+  - `generation_binding_matches_observation`
+  - `epoch_binding_matches_observation`
+- Emits: `RuntimeOpsLifecycleDurabilityResolved`
+- To: `Retired`
+
+### `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndStopped`
+- From: `Stopped`
+- On: `ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd`(session_id, agent_runtime_id, fence_token, generation, runtime_epoch_id)
+- Guards:
+  - `session_matches_current`
+  - `runtime_binding_matches_observation`
+  - `fence_binding_matches_observation`
+  - `generation_binding_matches_observation`
+  - `epoch_binding_matches_observation`
+- Emits: `RuntimeOpsLifecycleDurabilityResolved`
+- To: `Stopped`
+
 ### `HydrateSessionLlmStateIdle`
 - From: `Idle`
 - On: `HydrateSessionLlmState`(current_identity, current_capability_surface, current_capability_surface_status, current_capability_base_filter)
@@ -3175,6 +3336,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `transcript_carried`
   - `held_effort_inspected`
   - `held_effort_not_refused`
+  - `approval_unavailable_not_selected`
+  - `approval_denial_not_selected`
   - `scoped_conflict`
   - `request_not_pending`
 - Emits: `SwitchTurnDenied`
@@ -3188,6 +3351,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `transcript_carried`
   - `held_effort_inspected`
   - `held_effort_not_refused`
+  - `approval_unavailable_not_selected`
+  - `approval_denial_not_selected`
   - `scoped_conflict`
   - `request_not_pending`
 - Emits: `SwitchTurnDenied`
@@ -3201,6 +3366,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `transcript_carried`
   - `held_effort_inspected`
   - `held_effort_not_refused`
+  - `approval_unavailable_not_selected`
+  - `approval_denial_not_selected`
   - `scoped_conflict`
   - `request_not_pending`
 - Emits: `SwitchTurnDenied`
@@ -3629,6 +3796,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `already_realized_exactly`
+  - `observed_is_not_the_proposed_claim`
   - `proposed_is_claim_shaped`
 - To: `Idle`
 
@@ -3638,6 +3806,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `already_realized_exactly`
+  - `observed_is_not_the_proposed_claim`
   - `proposed_is_claim_shaped`
 - To: `Attached`
 
@@ -3647,6 +3816,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `already_realized_exactly`
+  - `observed_is_not_the_proposed_claim`
   - `proposed_is_claim_shaped`
 - To: `Running`
 
@@ -3879,6 +4049,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Idle`
 - On: `BeginImageOperation`(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override)
 - Guards:
+  - `no_operation_in_operation`
   - `approval_unavailable`
 - Emits: `ImageOperationDenied`
 - To: `Idle`
@@ -3887,6 +4058,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Attached`
 - On: `BeginImageOperation`(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override)
 - Guards:
+  - `no_operation_in_operation`
   - `approval_unavailable`
 - Emits: `ImageOperationDenied`
 - To: `Attached`
@@ -3895,6 +4067,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Running`
 - On: `BeginImageOperation`(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override)
 - Guards:
+  - `no_operation_in_operation`
   - `approval_unavailable`
 - Emits: `ImageOperationDenied`
 - To: `Running`
@@ -3903,6 +4076,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Idle`
 - On: `BeginImageOperation`(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override)
 - Guards:
+  - `no_operation_in_operation`
   - `approval_denied`
   - `approval_reason_present`
 - Emits: `ImageOperationDenied`, `ModelRoutingApprovalTerminalized`
@@ -3912,6 +4086,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Attached`
 - On: `BeginImageOperation`(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override)
 - Guards:
+  - `no_operation_in_operation`
   - `approval_denied`
   - `approval_reason_present`
 - Emits: `ImageOperationDenied`, `ModelRoutingApprovalTerminalized`
@@ -3921,6 +4096,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Running`
 - On: `BeginImageOperation`(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override)
 - Guards:
+  - `no_operation_in_operation`
   - `approval_denied`
   - `approval_reason_present`
 - Emits: `ImageOperationDenied`, `ModelRoutingApprovalTerminalized`
@@ -4128,6 +4304,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `operation_recorded`
   - `provider_http_error`
   - `cancelled_status`
+  - `not_timeout`
 - Emits: `ImageOperationTerminalClassified`
 - To: `Idle`
 
@@ -4138,6 +4315,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `operation_recorded`
   - `provider_http_error`
   - `cancelled_status`
+  - `not_timeout`
 - Emits: `ImageOperationTerminalClassified`
 - To: `Attached`
 
@@ -4148,6 +4326,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `operation_recorded`
   - `provider_http_error`
   - `cancelled_status`
+  - `not_timeout`
 - Emits: `ImageOperationTerminalClassified`
 - To: `Running`
 
@@ -4158,6 +4337,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `operation_recorded`
   - `provider_error_observation`
   - `safety_code`
+  - `not_timeout`
+  - `not_cancelled`
 - Emits: `ImageOperationTerminalClassified`
 - To: `Idle`
 
@@ -4168,6 +4349,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `operation_recorded`
   - `provider_error_observation`
   - `safety_code`
+  - `not_timeout`
+  - `not_cancelled`
 - Emits: `ImageOperationTerminalClassified`
 - To: `Attached`
 
@@ -4178,6 +4361,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `operation_recorded`
   - `provider_error_observation`
   - `safety_code`
+  - `not_timeout`
+  - `not_cancelled`
 - Emits: `ImageOperationTerminalClassified`
 - To: `Running`
 
@@ -4188,6 +4373,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `operation_recorded`
   - `provider_error_observation`
   - `refusal_code`
+  - `not_timeout`
+  - `not_cancelled`
 - Emits: `ImageOperationTerminalClassified`
 - To: `Idle`
 
@@ -4198,6 +4385,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `operation_recorded`
   - `provider_error_observation`
   - `refusal_code`
+  - `not_timeout`
+  - `not_cancelled`
 - Emits: `ImageOperationTerminalClassified`
 - To: `Attached`
 
@@ -4208,6 +4397,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `operation_recorded`
   - `provider_error_observation`
   - `refusal_code`
+  - `not_timeout`
+  - `not_cancelled`
 - Emits: `ImageOperationTerminalClassified`
 - To: `Running`
 
@@ -4635,6 +4826,66 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `ResolveEmptyResumeRetirement`(queued_input_present)
 - Guards:
   - `queued_or_composition_owned`
+- Emits: `EmptyResumeRetirementResolved`
+- To: `Stopped`
+
+### `KeepEmptyResumeForStarterJobIdle`
+- From: `Idle`
+- On: `KeepEmptyResumeForStarterJob`()
+- Emits: `EmptyResumeRetirementResolved`
+- To: `Idle`
+
+### `KeepEmptyResumeForStarterJobAttached`
+- From: `Attached`
+- On: `KeepEmptyResumeForStarterJob`()
+- Emits: `EmptyResumeRetirementResolved`
+- To: `Attached`
+
+### `KeepEmptyResumeForStarterJobRunning`
+- From: `Running`
+- On: `KeepEmptyResumeForStarterJob`()
+- Emits: `EmptyResumeRetirementResolved`
+- To: `Running`
+
+### `KeepEmptyResumeForStarterJobRetired`
+- From: `Retired`
+- On: `KeepEmptyResumeForStarterJob`()
+- Emits: `EmptyResumeRetirementResolved`
+- To: `Retired`
+
+### `KeepEmptyResumeForStarterJobStopped`
+- From: `Stopped`
+- On: `KeepEmptyResumeForStarterJob`()
+- Emits: `EmptyResumeRetirementResolved`
+- To: `Stopped`
+
+### `KeepEmptyResumeForCarriedJobEndIdle`
+- From: `Idle`
+- On: `KeepEmptyResumeForCarriedJobEnd`()
+- Emits: `EmptyResumeRetirementResolved`
+- To: `Idle`
+
+### `KeepEmptyResumeForCarriedJobEndAttached`
+- From: `Attached`
+- On: `KeepEmptyResumeForCarriedJobEnd`()
+- Emits: `EmptyResumeRetirementResolved`
+- To: `Attached`
+
+### `KeepEmptyResumeForCarriedJobEndRunning`
+- From: `Running`
+- On: `KeepEmptyResumeForCarriedJobEnd`()
+- Emits: `EmptyResumeRetirementResolved`
+- To: `Running`
+
+### `KeepEmptyResumeForCarriedJobEndRetired`
+- From: `Retired`
+- On: `KeepEmptyResumeForCarriedJobEnd`()
+- Emits: `EmptyResumeRetirementResolved`
+- To: `Retired`
+
+### `KeepEmptyResumeForCarriedJobEndStopped`
+- From: `Stopped`
+- On: `KeepEmptyResumeForCarriedJobEnd`()
 - Emits: `EmptyResumeRetirementResolved`
 - To: `Stopped`
 
@@ -8051,14 +8302,23 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Initializing`
 - On: `Destroy`(session_id)
 - Guards:
-  - `runtime_is_bound`
+  - `runtime_binding_present`
 - Emits: `RuntimeDestroyed`
 - To: `Destroyed`
 
 ### `Destroy`
 - From: `Idle`, `Attached`, `Running`, `Retired`, `Stopped`
 - On: `Destroy`(session_id)
+- Guards:
+  - `runtime_binding_present`
 - Emits: `RuntimeDestroyed`
+- To: `Destroyed`
+
+### `DestroyUnbound`
+- From: `Idle`, `Attached`, `Running`, `Retired`, `Stopped`
+- On: `Destroy`(session_id)
+- Guards:
+  - `runtime_binding_absent`
 - To: `Destroyed`
 
 ### `RecoverInitializing`
@@ -8301,6 +8561,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `no_incomplete_rotation`
   - `supervisor_unbound`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
 - To: `Initializing`
 
 ### `RecoverSupervisorRotationOperationIdle`
@@ -8311,6 +8572,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `no_incomplete_rotation`
   - `supervisor_unbound`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
 - To: `Idle`
 
 ### `RecoverSupervisorRotationOperationAttached`
@@ -8321,6 +8583,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `no_incomplete_rotation`
   - `supervisor_unbound`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
 - To: `Attached`
 
 ### `RecoverSupervisorRotationOperationRunning`
@@ -8331,6 +8594,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `no_incomplete_rotation`
   - `supervisor_unbound`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
 - To: `Running`
 
 ### `RecoverSupervisorRotationOperationRetired`
@@ -8341,6 +8605,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `no_incomplete_rotation`
   - `supervisor_unbound`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
 - To: `Retired`
 
 ### `RecoverSupervisorRotationOperationStopped`
@@ -8351,6 +8616,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `no_incomplete_rotation`
   - `supervisor_unbound`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
 - To: `Stopped`
 
 ### `RecoverSupervisorRotationOperationDestroyed`
@@ -8361,6 +8627,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `no_incomplete_rotation`
   - `supervisor_unbound`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
 - To: `Destroyed`
 
 ### `RecoverSupervisorRotationTerminalReceiptInitializing`
@@ -8370,6 +8637,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Initializing`
 
 ### `RecoverSupervisorRotationTerminalReceiptIdle`
@@ -8379,6 +8647,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Idle`
 
 ### `RecoverSupervisorRotationTerminalReceiptAttached`
@@ -8388,6 +8657,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Attached`
 
 ### `RecoverSupervisorRotationTerminalReceiptRunning`
@@ -8397,6 +8667,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Running`
 
 ### `RecoverSupervisorRotationTerminalReceiptRetired`
@@ -8406,6 +8677,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Retired`
 
 ### `RecoverSupervisorRotationTerminalReceiptStopped`
@@ -8415,6 +8687,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Stopped`
 
 ### `RecoverSupervisorRotationTerminalReceiptDestroyed`
@@ -8424,6 +8697,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Destroyed`
 
 ### `EnsureSessionWithExecutorIdle`
@@ -10918,6 +11192,66 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `AdmissionResolved`
 - To: `Running`
 
+### `ResolveAdmissionPlanStarterJobEndedContinuationIdle`
+- From: `Idle`
+- On: `ResolveStarterJobEndAdmissionPlan`(input_id, authority_binding, authority_batch_key, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
+- Guards:
+  - `exact_input_authority_binding`
+  - `same_authority_supersession`
+  - `runtime_running_matches_phase`
+  - `chain_below_bound`
+  - `no_active_turn`
+- Emits: `AdmissionResolved`
+- To: `Idle`
+
+### `ResolveAdmissionPlanStarterJobEndedContinuationAttached`
+- From: `Attached`
+- On: `ResolveStarterJobEndAdmissionPlan`(input_id, authority_binding, authority_batch_key, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
+- Guards:
+  - `exact_input_authority_binding`
+  - `same_authority_supersession`
+  - `runtime_running_matches_phase`
+  - `chain_below_bound`
+  - `no_active_turn`
+- Emits: `AdmissionResolved`
+- To: `Attached`
+
+### `ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle`
+- From: `Idle`
+- On: `ResolveStarterJobEndAdmissionPlan`(input_id, authority_binding, authority_batch_key, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
+- Guards:
+  - `exact_input_authority_binding`
+  - `same_authority_supersession`
+  - `governed_live_steer_unavailable`
+  - `runtime_running_matches_phase`
+  - `chain_at_bound`
+- Emits: `AdmissionResolved`
+- To: `Idle`
+
+### `ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached`
+- From: `Attached`
+- On: `ResolveStarterJobEndAdmissionPlan`(input_id, authority_binding, authority_batch_key, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
+- Guards:
+  - `exact_input_authority_binding`
+  - `same_authority_supersession`
+  - `governed_live_steer_unavailable`
+  - `runtime_running_matches_phase`
+  - `chain_at_bound`
+- Emits: `AdmissionResolved`
+- To: `Attached`
+
+### `ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning`
+- From: `Running`
+- On: `ResolveStarterJobEndAdmissionPlan`(input_id, authority_binding, authority_batch_key, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
+- Guards:
+  - `exact_input_authority_binding`
+  - `same_authority_supersession`
+  - `governed_live_steer_unavailable`
+  - `runtime_running_matches_phase`
+  - `chain_at_bound`
+- Emits: `AdmissionResolved`
+- To: `Running`
+
 ### `ResolveAdmissionPlanOperationIdle`
 - From: `Idle`
 - On: `ResolveAdmissionPlan`(input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
@@ -11694,6 +12028,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `completion_correlation_settled`
   - `run_starts_not_held`
+  - `no_other_resumable_run`
 - Emits: `SubmitRunPrimitive`
 - To: `Running`
 
@@ -11703,6 +12038,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `completion_correlation_unsettled`
   - `run_starts_not_held`
+  - `no_other_resumable_run`
 - Emits: `SubmitRunPrimitive`
 - To: `Running`
 
@@ -11906,6 +12242,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `run_matches_current`
   - `turn_waiting_for_ops`
   - `barrier_not_satisfied`
+  - `no_action_not_declared`
 - Emits: `TurnCheckCompaction`
 - To: `Running`
 
@@ -11934,6 +12271,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `run_matches_current`
   - `turn_draining_boundary`
   - `cancel_after_boundary_not_requested`
+  - `no_action_not_declared`
 - Emits: `TurnBoundaryApplied`, `TurnCheckCompaction`
 - To: `Running`
 
@@ -11973,6 +12311,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `run_matches_current`
   - `turn_draining_boundary`
+  - `no_action_not_declared`
 - To: `Running`
 
 ### `ExtractionStart`
@@ -12142,6 +12481,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `standalone_terminal_effect_matches`
   - `standalone_turn_terminal`
   - `standalone_completed_coherent`
+  - `standalone_no_action_only_beside_completed`
   - `standalone_cancelled_coherent`
   - `standalone_failed_specific`
   - `standalone_failed_coherent`
@@ -12156,6 +12496,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `run_matches_binding`
   - `turn_completed_or_failed`
   - `completed_terminal_is_coherent`
+  - `no_action_only_beside_completed`
   - `failed_terminal_has_specific_cause`
   - `failed_terminal_outcome_matches_cause`
 - To: `Idle`
@@ -12168,6 +12509,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `run_matches_binding`
   - `turn_completed_or_failed`
   - `completed_terminal_is_coherent`
+  - `no_action_only_beside_completed`
   - `failed_terminal_has_specific_cause`
   - `failed_terminal_outcome_matches_cause`
 - To: `Attached`
@@ -12180,6 +12522,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `run_matches_binding`
   - `turn_completed_or_failed`
   - `completed_terminal_is_coherent`
+  - `no_action_only_beside_completed`
   - `failed_terminal_has_specific_cause`
   - `failed_terminal_outcome_matches_cause`
 - To: `Retired`
@@ -12934,6 +13277,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `recycle_requires_registered_epoch`
+  - `no_run_marked_resumable`
 - Emits: `InitiateRecycle`
 - To: `Idle`
 
@@ -12943,6 +13287,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `recycle_requires_registered_epoch`
+  - `no_run_marked_resumable`
 - Emits: `InitiateRecycle`
 - To: `Attached`
 
@@ -13167,6 +13512,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_queued`
+  - `not_an_operator_notice`
 - To: `Idle`
 
 ### `ChangeLaneAttached`
@@ -13175,6 +13521,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_queued`
+  - `not_an_operator_notice`
 - To: `Attached`
 
 ### `ChangeLaneRunning`
@@ -13183,6 +13530,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_queued`
+  - `not_an_operator_notice`
 - To: `Running`
 
 ### `ChangeLaneRetired`
@@ -13191,6 +13539,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_queued`
+  - `not_an_operator_notice`
 - To: `Retired`
 
 ### `ChangeLaneStopped`
@@ -13199,6 +13548,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_queued`
+  - `not_an_operator_notice`
 - To: `Stopped`
 
 ### `PrioritizeInputIdle`
@@ -13206,6 +13556,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `PrioritizeInput`(input_id)
 - Guards:
   - `input_queued`
+  - `not_an_operator_notice`
   - `priority_sequence_available`
 - To: `Idle`
 
@@ -13214,6 +13565,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `PrioritizeInput`(input_id)
 - Guards:
   - `input_queued`
+  - `not_an_operator_notice`
   - `priority_sequence_available`
 - To: `Attached`
 
@@ -13222,6 +13574,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `PrioritizeInput`(input_id)
 - Guards:
   - `input_queued`
+  - `not_an_operator_notice`
   - `priority_sequence_available`
 - To: `Running`
 
@@ -13230,6 +13583,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `PrioritizeInput`(input_id)
 - Guards:
   - `input_queued`
+  - `not_an_operator_notice`
   - `priority_sequence_available`
 - To: `Retired`
 
@@ -13238,6 +13592,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `PrioritizeInput`(input_id)
 - Guards:
   - `input_queued`
+  - `not_an_operator_notice`
   - `priority_sequence_available`
 - To: `Stopped`
 
@@ -13399,6 +13754,61 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `refused_run_sweep`
   - `input_not_live`
+- To: `Stopped`
+
+### `DeferInputBehindBacklogEndedByStagedRollbackIdle`
+- From: `Idle`
+- On: `DeferInputBehindBacklog`(input_id, cancelled_run_id)
+- Guards:
+  - `sweep_is_not_a_cancellations`
+  - `input_ended_by_staged_rollback`
+  - `ended_in_the_run_whose_terminal_is_held`
+  - `input_not_live`
+  - `not_the_refused_run_sweep`
+- To: `Idle`
+
+### `DeferInputBehindBacklogEndedByStagedRollbackAttached`
+- From: `Attached`
+- On: `DeferInputBehindBacklog`(input_id, cancelled_run_id)
+- Guards:
+  - `sweep_is_not_a_cancellations`
+  - `input_ended_by_staged_rollback`
+  - `ended_in_the_run_whose_terminal_is_held`
+  - `input_not_live`
+  - `not_the_refused_run_sweep`
+- To: `Attached`
+
+### `DeferInputBehindBacklogEndedByStagedRollbackRunning`
+- From: `Running`
+- On: `DeferInputBehindBacklog`(input_id, cancelled_run_id)
+- Guards:
+  - `sweep_is_not_a_cancellations`
+  - `input_ended_by_staged_rollback`
+  - `ended_in_the_run_whose_terminal_is_held`
+  - `input_not_live`
+  - `not_the_refused_run_sweep`
+- To: `Running`
+
+### `DeferInputBehindBacklogEndedByStagedRollbackRetired`
+- From: `Retired`
+- On: `DeferInputBehindBacklog`(input_id, cancelled_run_id)
+- Guards:
+  - `sweep_is_not_a_cancellations`
+  - `input_ended_by_staged_rollback`
+  - `ended_in_the_run_whose_terminal_is_held`
+  - `input_not_live`
+  - `not_the_refused_run_sweep`
+- To: `Retired`
+
+### `DeferInputBehindBacklogEndedByStagedRollbackStopped`
+- From: `Stopped`
+- On: `DeferInputBehindBacklog`(input_id, cancelled_run_id)
+- Guards:
+  - `sweep_is_not_a_cancellations`
+  - `input_ended_by_staged_rollback`
+  - `ended_in_the_run_whose_terminal_is_held`
+  - `input_not_live`
+  - `not_the_refused_run_sweep`
 - To: `Stopped`
 
 ### `StageForRunIdle`
@@ -14317,6 +14727,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_not_live_boundary_joined`
+  - `input_waits_in_a_lane`
+  - `superseder_tracked_and_waiting`
   - `live_admission_authorized_supersede_target`
   - `same_input_authority`
 - Emits: `RecordTerminalOutcome`
@@ -14328,6 +14740,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_not_live_boundary_joined`
+  - `input_waits_in_a_lane`
+  - `superseder_tracked_and_waiting`
   - `live_admission_authorized_supersede_target`
   - `same_input_authority`
 - Emits: `RecordTerminalOutcome`
@@ -14339,6 +14753,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_not_live_boundary_joined`
+  - `input_waits_in_a_lane`
+  - `superseder_tracked_and_waiting`
   - `live_admission_authorized_supersede_target`
   - `same_input_authority`
 - Emits: `RecordTerminalOutcome`
@@ -14350,6 +14766,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_not_live_boundary_joined`
+  - `input_waits_in_a_lane`
+  - `superseder_tracked_and_waiting`
   - `live_admission_authorized_supersede_target`
   - `same_input_authority`
 - Emits: `RecordTerminalOutcome`
@@ -14361,6 +14779,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_not_live_boundary_joined`
+  - `input_waits_in_a_lane`
+  - `superseder_tracked_and_waiting`
   - `live_admission_authorized_supersede_target`
   - `same_input_authority`
 - Emits: `RecordTerminalOutcome`
@@ -15671,6 +16091,719 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `OperationCompletionWakeClassified`
 - To: `Idle`
 
+### `ClassifyOperationStarterContinuationContinuesIdle`
+- From: `Idle`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `end_its_attempt_observed`
+- Emits: `OperationStarterContinuationClassified`
+- To: `Idle`
+
+### `ClassifyOperationStarterContinuationContinuesAttached`
+- From: `Attached`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `end_its_attempt_observed`
+- Emits: `OperationStarterContinuationClassified`
+- To: `Attached`
+
+### `ClassifyOperationStarterContinuationContinuesRunning`
+- From: `Running`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `end_its_attempt_observed`
+- Emits: `OperationStarterContinuationClassified`
+- To: `Running`
+
+### `ClassifyOperationStarterContinuationContinuesRetired`
+- From: `Retired`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `end_its_attempt_observed`
+- Emits: `OperationStarterContinuationClassified`
+- To: `Retired`
+
+### `ClassifyOperationStarterContinuationContinuesStopped`
+- From: `Stopped`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `end_its_attempt_observed`
+- Emits: `OperationStarterContinuationClassified`
+- To: `Stopped`
+
+### `ClassifyOperationStarterContinuationDeclinesIdle`
+- From: `Idle`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `no_starter_fact_or_no_such_end`
+- Emits: `OperationStarterContinuationClassified`
+- To: `Idle`
+
+### `ClassifyOperationStarterContinuationDeclinesAttached`
+- From: `Attached`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `no_starter_fact_or_no_such_end`
+- Emits: `OperationStarterContinuationClassified`
+- To: `Attached`
+
+### `ClassifyOperationStarterContinuationDeclinesRunning`
+- From: `Running`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `no_starter_fact_or_no_such_end`
+- Emits: `OperationStarterContinuationClassified`
+- To: `Running`
+
+### `ClassifyOperationStarterContinuationDeclinesRetired`
+- From: `Retired`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `no_starter_fact_or_no_such_end`
+- Emits: `OperationStarterContinuationClassified`
+- To: `Retired`
+
+### `ClassifyOperationStarterContinuationDeclinesStopped`
+- From: `Stopped`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `no_starter_fact_or_no_such_end`
+- Emits: `OperationStarterContinuationClassified`
+- To: `Stopped`
+
+### `ClassifyOperationStarterOutstandingOwedIdle`
+- From: `Idle`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `not_ended_or_end_not_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Idle`
+
+### `ClassifyOperationStarterOutstandingOwedAttached`
+- From: `Attached`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `not_ended_or_end_not_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Attached`
+
+### `ClassifyOperationStarterOutstandingOwedRunning`
+- From: `Running`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `not_ended_or_end_not_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Running`
+
+### `ClassifyOperationStarterOutstandingOwedRetired`
+- From: `Retired`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `not_ended_or_end_not_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Retired`
+
+### `ClassifyOperationStarterOutstandingOwedStopped`
+- From: `Stopped`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `not_ended_or_end_not_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Stopped`
+
+### `ClassifyOperationStarterOutstandingSettledIdle`
+- From: `Idle`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `no_starter_fact_or_end_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Idle`
+
+### `ClassifyOperationStarterOutstandingSettledAttached`
+- From: `Attached`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `no_starter_fact_or_end_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Attached`
+
+### `ClassifyOperationStarterOutstandingSettledRunning`
+- From: `Running`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `no_starter_fact_or_end_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Running`
+
+### `ClassifyOperationStarterOutstandingSettledRetired`
+- From: `Retired`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `no_starter_fact_or_end_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Retired`
+
+### `ClassifyOperationStarterOutstandingSettledStopped`
+- From: `Stopped`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `no_starter_fact_or_end_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Stopped`
+
+### `ClassifyCompletionNoticeOwedOwedIdle`
+- From: `Idle`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `an_end_is_untold`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Idle`
+
+### `ClassifyCompletionNoticeOwedOwedAttached`
+- From: `Attached`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `an_end_is_untold`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Attached`
+
+### `ClassifyCompletionNoticeOwedOwedRunning`
+- From: `Running`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `an_end_is_untold`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Running`
+
+### `ClassifyCompletionNoticeOwedOwedRetired`
+- From: `Retired`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `an_end_is_untold`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Retired`
+
+### `ClassifyCompletionNoticeOwedOwedStopped`
+- From: `Stopped`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `an_end_is_untold`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Stopped`
+
+### `ClassifyCompletionNoticeOwedToldIdle`
+- From: `Idle`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `every_end_is_told`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Idle`
+
+### `ClassifyCompletionNoticeOwedToldAttached`
+- From: `Attached`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `every_end_is_told`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Attached`
+
+### `ClassifyCompletionNoticeOwedToldRunning`
+- From: `Running`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `every_end_is_told`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Running`
+
+### `ClassifyCompletionNoticeOwedToldRetired`
+- From: `Retired`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `every_end_is_told`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Retired`
+
+### `ClassifyCompletionNoticeOwedToldStopped`
+- From: `Stopped`
+- On: `ClassifyCompletionNoticeOwed`()
+- Guards:
+  - `every_end_is_told`
+- Emits: `CompletionNoticeOwedClassified`
+- To: `Stopped`
+
+### `DeclareOperationStarterJobIdle`
+- From: `Idle`
+- On: `DeclareOperationStarterJob`(operation_id, job_id, work)
+- Guards:
+  - `background_tool_operation`
+  - `operation_not_ended`
+  - `job_named`
+  - `no_feed_entry_yet`
+- To: `Idle`
+
+### `DeclareOperationStarterJobAttached`
+- From: `Attached`
+- On: `DeclareOperationStarterJob`(operation_id, job_id, work)
+- Guards:
+  - `background_tool_operation`
+  - `operation_not_ended`
+  - `job_named`
+  - `no_feed_entry_yet`
+- To: `Attached`
+
+### `DeclareOperationStarterJobRunning`
+- From: `Running`
+- On: `DeclareOperationStarterJob`(operation_id, job_id, work)
+- Guards:
+  - `background_tool_operation`
+  - `operation_not_ended`
+  - `job_named`
+  - `no_feed_entry_yet`
+- To: `Running`
+
+### `DeclareOperationStarterJobRetired`
+- From: `Retired`
+- On: `DeclareOperationStarterJob`(operation_id, job_id, work)
+- Guards:
+  - `background_tool_operation`
+  - `operation_not_ended`
+  - `job_named`
+  - `no_feed_entry_yet`
+- To: `Retired`
+
+### `DeclareOperationStarterJobStopped`
+- From: `Stopped`
+- On: `DeclareOperationStarterJob`(operation_id, job_id, work)
+- Guards:
+  - `background_tool_operation`
+  - `operation_not_ended`
+  - `job_named`
+  - `no_feed_entry_yet`
+- To: `Stopped`
+
+### `ClassifyOperationStarterResumeAdmissibleIdle`
+- From: `Idle`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Idle`
+
+### `ClassifyOperationStarterResumeAdmissibleAttached`
+- From: `Attached`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Attached`
+
+### `ClassifyOperationStarterResumeAdmissibleRunning`
+- From: `Running`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Running`
+
+### `ClassifyOperationStarterResumeAdmissibleRetired`
+- From: `Retired`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Retired`
+
+### `ClassifyOperationStarterResumeAdmissibleStopped`
+- From: `Stopped`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Stopped`
+
+### `ClassifyOperationStarterResumeRefusedIdle`
+- From: `Idle`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `no_retained_starter_or_end_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Idle`
+
+### `ClassifyOperationStarterResumeRefusedAttached`
+- From: `Attached`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `no_retained_starter_or_end_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Attached`
+
+### `ClassifyOperationStarterResumeRefusedRunning`
+- From: `Running`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `no_retained_starter_or_end_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Running`
+
+### `ClassifyOperationStarterResumeRefusedRetired`
+- From: `Retired`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `no_retained_starter_or_end_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Retired`
+
+### `ClassifyOperationStarterResumeRefusedStopped`
+- From: `Stopped`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `no_retained_starter_or_end_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Stopped`
+
+### `SettleOperationStarterJobKeepsIdle`
+- From: `Idle`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_its_attempt_observed`
+- To: `Idle`
+
+### `SettleOperationStarterJobKeepsAttached`
+- From: `Attached`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_its_attempt_observed`
+- To: `Attached`
+
+### `SettleOperationStarterJobKeepsRunning`
+- From: `Running`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_its_attempt_observed`
+- To: `Running`
+
+### `SettleOperationStarterJobKeepsRetired`
+- From: `Retired`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_its_attempt_observed`
+- To: `Retired`
+
+### `SettleOperationStarterJobKeepsStopped`
+- From: `Stopped`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_its_attempt_observed`
+- To: `Stopped`
+
+### `SettleOperationStarterJobWithdrawsIdle`
+- From: `Idle`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_not_ended`
+- To: `Idle`
+
+### `SettleOperationStarterJobWithdrawsAttached`
+- From: `Attached`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_not_ended`
+- To: `Attached`
+
+### `SettleOperationStarterJobWithdrawsRunning`
+- From: `Running`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_not_ended`
+- To: `Running`
+
+### `SettleOperationStarterJobWithdrawsRetired`
+- From: `Retired`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_not_ended`
+- To: `Retired`
+
+### `SettleOperationStarterJobWithdrawsStopped`
+- From: `Stopped`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_not_ended`
+- To: `Stopped`
+
+### `SettleOperationStarterJobAfterEndIdle`
+- From: `Idle`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_ended_or_not_held`
+- To: `Idle`
+
+### `SettleOperationStarterJobAfterEndAttached`
+- From: `Attached`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_ended_or_not_held`
+- To: `Attached`
+
+### `SettleOperationStarterJobAfterEndRunning`
+- From: `Running`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_ended_or_not_held`
+- To: `Running`
+
+### `SettleOperationStarterJobAfterEndRetired`
+- From: `Retired`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_ended_or_not_held`
+- To: `Retired`
+
+### `SettleOperationStarterJobAfterEndStopped`
+- From: `Stopped`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_ended_or_not_held`
+- To: `Stopped`
+
+### `ResetStarterContinuationChainIdle`
+- From: `Idle`
+- On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
+- Guards:
+  - `input_admitted`
+  - `content_kind`
+  - `not_the_systems_own`
+  - `no_reservation_open`
+- To: `Idle`
+
+### `ResetStarterContinuationChainAttached`
+- From: `Attached`
+- On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
+- Guards:
+  - `input_admitted`
+  - `content_kind`
+  - `not_the_systems_own`
+  - `no_reservation_open`
+- To: `Attached`
+
+### `ResetStarterContinuationChainRunning`
+- From: `Running`
+- On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
+- Guards:
+  - `input_admitted`
+  - `content_kind`
+  - `not_the_systems_own`
+  - `no_reservation_open`
+- To: `Running`
+
+### `ResetStarterContinuationChainHoldingReservationIdle`
+- From: `Idle`
+- On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
+- Guards:
+  - `input_admitted`
+  - `content_kind`
+  - `not_the_systems_own`
+  - `one_reservation_open`
+- To: `Idle`
+
+### `ResetStarterContinuationChainHoldingReservationAttached`
+- From: `Attached`
+- On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
+- Guards:
+  - `input_admitted`
+  - `content_kind`
+  - `not_the_systems_own`
+  - `one_reservation_open`
+- To: `Attached`
+
+### `ResetStarterContinuationChainHoldingReservationRunning`
+- From: `Running`
+- On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
+- Guards:
+  - `input_admitted`
+  - `content_kind`
+  - `not_the_systems_own`
+  - `one_reservation_open`
+- To: `Running`
+
+### `ResetStarterContinuationChainKeptIdle`
+- From: `Idle`
+- On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
+- Guards:
+  - `input_admitted`
+  - `other_kind_or_the_systems_own`
+- To: `Idle`
+
+### `ResetStarterContinuationChainKeptAttached`
+- From: `Attached`
+- On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
+- Guards:
+  - `input_admitted`
+  - `other_kind_or_the_systems_own`
+- To: `Attached`
+
+### `ResetStarterContinuationChainKeptRunning`
+- From: `Running`
+- On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
+- Guards:
+  - `input_admitted`
+  - `other_kind_or_the_systems_own`
+- To: `Running`
+
+### `ReserveStarterJobEndedTurnReservedIdle`
+- From: `Idle`
+- On: `ReserveStarterJobEndedTurn`(runtime_running)
+- Guards:
+  - `chain_below_bound`
+  - `no_active_turn`
+- Emits: `StarterJobEndedTurnReservation`
+- To: `Idle`
+
+### `ReserveStarterJobEndedTurnReservedAttached`
+- From: `Attached`
+- On: `ReserveStarterJobEndedTurn`(runtime_running)
+- Guards:
+  - `chain_below_bound`
+  - `no_active_turn`
+- Emits: `StarterJobEndedTurnReservation`
+- To: `Attached`
+
+### `ReserveStarterJobEndedTurnWithheldIdle`
+- From: `Idle`
+- On: `ReserveStarterJobEndedTurn`(runtime_running)
+- Guards:
+  - `chain_at_bound`
+- Emits: `StarterJobEndedTurnReservation`
+- To: `Idle`
+
+### `ReserveStarterJobEndedTurnWithheldAttached`
+- From: `Attached`
+- On: `ReserveStarterJobEndedTurn`(runtime_running)
+- Guards:
+  - `chain_at_bound`
+- Emits: `StarterJobEndedTurnReservation`
+- To: `Attached`
+
+### `ReserveStarterJobEndedTurnWithheldRunning`
+- From: `Running`
+- On: `ReserveStarterJobEndedTurn`(runtime_running)
+- Guards:
+  - `chain_at_bound`
+- Emits: `StarterJobEndedTurnReservation`
+- To: `Running`
+
+### `SettleStarterJobEndedTurnReservationKeptIdle`
+- From: `Idle`
+- On: `SettleStarterJobEndedTurnReservation`(reservation, committed)
+- Guards:
+  - `one_open`
+  - `its_own`
+  - `committed`
+- To: `Idle`
+
+### `SettleStarterJobEndedTurnReservationKeptAttached`
+- From: `Attached`
+- On: `SettleStarterJobEndedTurnReservation`(reservation, committed)
+- Guards:
+  - `one_open`
+  - `its_own`
+  - `committed`
+- To: `Attached`
+
+### `SettleStarterJobEndedTurnReservationKeptRunning`
+- From: `Running`
+- On: `SettleStarterJobEndedTurnReservation`(reservation, committed)
+- Guards:
+  - `one_open`
+  - `its_own`
+  - `committed`
+- To: `Running`
+
+### `SettleStarterJobEndedTurnReservationReleasedIdle`
+- From: `Idle`
+- On: `SettleStarterJobEndedTurnReservation`(reservation, committed)
+- Guards:
+  - `one_open`
+  - `its_own`
+  - `not_committed`
+  - `holds_a_place`
+- To: `Idle`
+
+### `SettleStarterJobEndedTurnReservationReleasedAttached`
+- From: `Attached`
+- On: `SettleStarterJobEndedTurnReservation`(reservation, committed)
+- Guards:
+  - `one_open`
+  - `its_own`
+  - `not_committed`
+  - `holds_a_place`
+- To: `Attached`
+
+### `SettleStarterJobEndedTurnReservationReleasedRunning`
+- From: `Running`
+- On: `SettleStarterJobEndedTurnReservation`(reservation, committed)
+- Guards:
+  - `one_open`
+  - `its_own`
+  - `not_committed`
+  - `holds_a_place`
+- To: `Running`
+
+### `ReleaseOperationStarterDeliveryIdle`
+- From: `Idle`
+- On: `ReleaseOperationStarterDelivery`(operation_id)
+- To: `Idle`
+
+### `ReleaseOperationStarterDeliveryAttached`
+- From: `Attached`
+- On: `ReleaseOperationStarterDelivery`(operation_id)
+- To: `Attached`
+
+### `ReleaseOperationStarterDeliveryRunning`
+- From: `Running`
+- On: `ReleaseOperationStarterDelivery`(operation_id)
+- To: `Running`
+
+### `ReleaseOperationStarterDeliveryRetired`
+- From: `Retired`
+- On: `ReleaseOperationStarterDelivery`(operation_id)
+- To: `Retired`
+
+### `ReleaseOperationStarterDeliveryStopped`
+- From: `Stopped`
+- On: `ReleaseOperationStarterDelivery`(operation_id)
+- To: `Stopped`
+
 ### `ClassifyOperationDurabilityDiscardIdle`
 - From: `Idle`
 - On: `ClassifyOperationDurability`(operation_id, kind)
@@ -15689,7 +16822,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyRecoveredOperationRecordCapacitySlotDiscardIdle`
 - From: `Idle`
-- On: `ClassifyRecoveredOperationRecord`(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present)
+- On: `ClassifyRecoveredOperationRecord`(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present, source)
 - Guards:
   - `capacity_slot`
 - Emits: `DiscardRecoveredOperationRecord`
@@ -15697,19 +16830,30 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyRecoveredOperationRecordRetainIdle`
 - From: `Idle`
-- On: `ClassifyRecoveredOperationRecord`(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present)
+- On: `ClassifyRecoveredOperationRecord`(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present, source)
 - Guards:
   - `recoverable_record`
+  - `end_not_told_from_a_job_record`
 - Emits: `RetainTerminalRecord`
 - To: `Idle`
 
 ### `ClassifyRecoveredOperationRecordDiscardIdle`
 - From: `Idle`
-- On: `ClassifyRecoveredOperationRecord`(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present)
+- On: `ClassifyRecoveredOperationRecord`(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present, source)
 - Guards:
+  - `not_capacity_slot`
   - `status_non_terminal`
   - `not_running_detached_job_wait`
   - `no_terminal_witnesses`
+- Emits: `DiscardRecoveredOperationRecord`
+- To: `Idle`
+
+### `ClassifyRecoveredOperationRecordToldFromRecordDiscardIdle`
+- From: `Idle`
+- On: `ClassifyRecoveredOperationRecord`(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present, source)
+- Guards:
+  - `ended_record_with_its_witnesses`
+  - `end_told_from_a_job_record`
 - Emits: `DiscardRecoveredOperationRecord`
 - To: `Idle`
 
@@ -15863,6 +17007,321 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `AgentCompletionCursorAdvanced`
 - To: `Stopped`
 
+### `ClassifyAgentCompletionToldThroughCarriedByThisRunIdle`
+- From: `Idle`
+- On: `ClassifyAgentCompletionToldThrough`(run_id)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionToldThrough`
+- To: `Idle`
+
+### `ClassifyAgentCompletionToldThroughCarriedByThisRunAttached`
+- From: `Attached`
+- On: `ClassifyAgentCompletionToldThrough`(run_id)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionToldThrough`
+- To: `Attached`
+
+### `ClassifyAgentCompletionToldThroughCarriedByThisRunRunning`
+- From: `Running`
+- On: `ClassifyAgentCompletionToldThrough`(run_id)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionToldThrough`
+- To: `Running`
+
+### `ClassifyAgentCompletionToldThroughCarriedByThisRunRetired`
+- From: `Retired`
+- On: `ClassifyAgentCompletionToldThrough`(run_id)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionToldThrough`
+- To: `Retired`
+
+### `ClassifyAgentCompletionToldThroughCarriedByThisRunStopped`
+- From: `Stopped`
+- On: `ClassifyAgentCompletionToldThrough`(run_id)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionToldThrough`
+- To: `Stopped`
+
+### `ClassifyAgentCompletionToldThroughNotCarriedByThisRunIdle`
+- From: `Idle`
+- On: `ClassifyAgentCompletionToldThrough`(run_id)
+- Guards:
+  - `not_carried_by_this_run`
+- Emits: `AgentCompletionToldThrough`
+- To: `Idle`
+
+### `ClassifyAgentCompletionToldThroughNotCarriedByThisRunAttached`
+- From: `Attached`
+- On: `ClassifyAgentCompletionToldThrough`(run_id)
+- Guards:
+  - `not_carried_by_this_run`
+- Emits: `AgentCompletionToldThrough`
+- To: `Attached`
+
+### `ClassifyAgentCompletionToldThroughNotCarriedByThisRunRunning`
+- From: `Running`
+- On: `ClassifyAgentCompletionToldThrough`(run_id)
+- Guards:
+  - `not_carried_by_this_run`
+- Emits: `AgentCompletionToldThrough`
+- To: `Running`
+
+### `ClassifyAgentCompletionToldThroughNotCarriedByThisRunRetired`
+- From: `Retired`
+- On: `ClassifyAgentCompletionToldThrough`(run_id)
+- Guards:
+  - `not_carried_by_this_run`
+- Emits: `AgentCompletionToldThrough`
+- To: `Retired`
+
+### `ClassifyAgentCompletionToldThroughNotCarriedByThisRunStopped`
+- From: `Stopped`
+- On: `ClassifyAgentCompletionToldThrough`(run_id)
+- Guards:
+  - `not_carried_by_this_run`
+- Emits: `AgentCompletionToldThrough`
+- To: `Stopped`
+
+### `CarryAgentCompletionCursorSameRunIdle`
+- From: `Idle`
+- On: `CarryAgentCompletionCursor`(run_id, cursor)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionCursorCarried`
+- To: `Idle`
+
+### `CarryAgentCompletionCursorSameRunAttached`
+- From: `Attached`
+- On: `CarryAgentCompletionCursor`(run_id, cursor)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionCursorCarried`
+- To: `Attached`
+
+### `CarryAgentCompletionCursorSameRunRunning`
+- From: `Running`
+- On: `CarryAgentCompletionCursor`(run_id, cursor)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionCursorCarried`
+- To: `Running`
+
+### `CarryAgentCompletionCursorSameRunRetired`
+- From: `Retired`
+- On: `CarryAgentCompletionCursor`(run_id, cursor)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionCursorCarried`
+- To: `Retired`
+
+### `CarryAgentCompletionCursorSameRunStopped`
+- From: `Stopped`
+- On: `CarryAgentCompletionCursor`(run_id, cursor)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionCursorCarried`
+- To: `Stopped`
+
+### `CarryAgentCompletionCursorNewRunIdle`
+- From: `Idle`
+- On: `CarryAgentCompletionCursor`(run_id, cursor)
+- Guards:
+  - `not_carried_by_this_run`
+- Emits: `AgentCompletionCursorCarried`
+- To: `Idle`
+
+### `CarryAgentCompletionCursorNewRunAttached`
+- From: `Attached`
+- On: `CarryAgentCompletionCursor`(run_id, cursor)
+- Guards:
+  - `not_carried_by_this_run`
+- Emits: `AgentCompletionCursorCarried`
+- To: `Attached`
+
+### `CarryAgentCompletionCursorNewRunRunning`
+- From: `Running`
+- On: `CarryAgentCompletionCursor`(run_id, cursor)
+- Guards:
+  - `not_carried_by_this_run`
+- Emits: `AgentCompletionCursorCarried`
+- To: `Running`
+
+### `CarryAgentCompletionCursorNewRunRetired`
+- From: `Retired`
+- On: `CarryAgentCompletionCursor`(run_id, cursor)
+- Guards:
+  - `not_carried_by_this_run`
+- Emits: `AgentCompletionCursorCarried`
+- To: `Retired`
+
+### `CarryAgentCompletionCursorNewRunStopped`
+- From: `Stopped`
+- On: `CarryAgentCompletionCursor`(run_id, cursor)
+- Guards:
+  - `not_carried_by_this_run`
+- Emits: `AgentCompletionCursorCarried`
+- To: `Stopped`
+
+### `CommitAgentCarriedCompletionsCarriedIdle`
+- From: `Idle`
+- On: `CommitAgentCarriedCompletions`(run_id)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionCursorAdvanced`
+- To: `Idle`
+
+### `CommitAgentCarriedCompletionsCarriedAttached`
+- From: `Attached`
+- On: `CommitAgentCarriedCompletions`(run_id)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionCursorAdvanced`
+- To: `Attached`
+
+### `CommitAgentCarriedCompletionsCarriedRunning`
+- From: `Running`
+- On: `CommitAgentCarriedCompletions`(run_id)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionCursorAdvanced`
+- To: `Running`
+
+### `CommitAgentCarriedCompletionsCarriedRetired`
+- From: `Retired`
+- On: `CommitAgentCarriedCompletions`(run_id)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionCursorAdvanced`
+- To: `Retired`
+
+### `CommitAgentCarriedCompletionsCarriedStopped`
+- From: `Stopped`
+- On: `CommitAgentCarriedCompletions`(run_id)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionCursorAdvanced`
+- To: `Stopped`
+
+### `CommitAgentCarriedCompletionsNothingCarriedIdle`
+- From: `Idle`
+- On: `CommitAgentCarriedCompletions`(run_id)
+- Guards:
+  - `not_carried_by_this_run`
+- To: `Idle`
+
+### `CommitAgentCarriedCompletionsNothingCarriedAttached`
+- From: `Attached`
+- On: `CommitAgentCarriedCompletions`(run_id)
+- Guards:
+  - `not_carried_by_this_run`
+- To: `Attached`
+
+### `CommitAgentCarriedCompletionsNothingCarriedRunning`
+- From: `Running`
+- On: `CommitAgentCarriedCompletions`(run_id)
+- Guards:
+  - `not_carried_by_this_run`
+- To: `Running`
+
+### `CommitAgentCarriedCompletionsNothingCarriedRetired`
+- From: `Retired`
+- On: `CommitAgentCarriedCompletions`(run_id)
+- Guards:
+  - `not_carried_by_this_run`
+- To: `Retired`
+
+### `CommitAgentCarriedCompletionsNothingCarriedStopped`
+- From: `Stopped`
+- On: `CommitAgentCarriedCompletions`(run_id)
+- Guards:
+  - `not_carried_by_this_run`
+- To: `Stopped`
+
+### `ClassifyAgentCompletionCarryOutstandingOwedIdle`
+- From: `Idle`
+- On: `ClassifyAgentCompletionCarryOutstanding`()
+- Guards:
+  - `carried_above_applied`
+- Emits: `AgentCompletionCarryOutstandingClassified`
+- To: `Idle`
+
+### `ClassifyAgentCompletionCarryOutstandingOwedAttached`
+- From: `Attached`
+- On: `ClassifyAgentCompletionCarryOutstanding`()
+- Guards:
+  - `carried_above_applied`
+- Emits: `AgentCompletionCarryOutstandingClassified`
+- To: `Attached`
+
+### `ClassifyAgentCompletionCarryOutstandingOwedRunning`
+- From: `Running`
+- On: `ClassifyAgentCompletionCarryOutstanding`()
+- Guards:
+  - `carried_above_applied`
+- Emits: `AgentCompletionCarryOutstandingClassified`
+- To: `Running`
+
+### `ClassifyAgentCompletionCarryOutstandingOwedRetired`
+- From: `Retired`
+- On: `ClassifyAgentCompletionCarryOutstanding`()
+- Guards:
+  - `carried_above_applied`
+- Emits: `AgentCompletionCarryOutstandingClassified`
+- To: `Retired`
+
+### `ClassifyAgentCompletionCarryOutstandingOwedStopped`
+- From: `Stopped`
+- On: `ClassifyAgentCompletionCarryOutstanding`()
+- Guards:
+  - `carried_above_applied`
+- Emits: `AgentCompletionCarryOutstandingClassified`
+- To: `Stopped`
+
+### `ClassifyAgentCompletionCarryOutstandingSettledIdle`
+- From: `Idle`
+- On: `ClassifyAgentCompletionCarryOutstanding`()
+- Guards:
+  - `carried_not_above_applied`
+- Emits: `AgentCompletionCarryOutstandingClassified`
+- To: `Idle`
+
+### `ClassifyAgentCompletionCarryOutstandingSettledAttached`
+- From: `Attached`
+- On: `ClassifyAgentCompletionCarryOutstanding`()
+- Guards:
+  - `carried_not_above_applied`
+- Emits: `AgentCompletionCarryOutstandingClassified`
+- To: `Attached`
+
+### `ClassifyAgentCompletionCarryOutstandingSettledRunning`
+- From: `Running`
+- On: `ClassifyAgentCompletionCarryOutstanding`()
+- Guards:
+  - `carried_not_above_applied`
+- Emits: `AgentCompletionCarryOutstandingClassified`
+- To: `Running`
+
+### `ClassifyAgentCompletionCarryOutstandingSettledRetired`
+- From: `Retired`
+- On: `ClassifyAgentCompletionCarryOutstanding`()
+- Guards:
+  - `carried_not_above_applied`
+- Emits: `AgentCompletionCarryOutstandingClassified`
+- To: `Retired`
+
+### `ClassifyAgentCompletionCarryOutstandingSettledStopped`
+- From: `Stopped`
+- On: `ClassifyAgentCompletionCarryOutstanding`()
+- Guards:
+  - `carried_not_above_applied`
+- Emits: `AgentCompletionCarryOutstandingClassified`
+- To: `Stopped`
+
 ### `AdvanceRuntimeObservedCompletionCursorIdle`
 - From: `Idle`
 - On: `AdvanceRuntimeObservedCompletionCursor`(cursor)
@@ -15929,6 +17388,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `EvictCompletedRecord`
 - To: `Idle`
 
@@ -15938,6 +17398,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `EvictCompletedRecord`
 - To: `Attached`
 
@@ -15947,6 +17408,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `EvictCompletedRecord`
 - To: `Running`
 
@@ -15956,6 +17418,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `EvictCompletedRecord`
 - To: `Retired`
 
@@ -15965,7 +17428,73 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `EvictCompletedRecord`
+- To: `Stopped`
+
+### `EvictCompletedOpHeldIdle`
+- From: `Idle`
+- On: `EvictCompletedOp`(operation_id)
+- Guards:
+  - `op_registered`
+  - `op_terminal`
+  - `delivery_not_refused`
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `CompletedOpEvictionHeld`
+- To: `Idle`
+
+### `EvictCompletedOpHeldAttached`
+- From: `Attached`
+- On: `EvictCompletedOp`(operation_id)
+- Guards:
+  - `op_registered`
+  - `op_terminal`
+  - `delivery_not_refused`
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `CompletedOpEvictionHeld`
+- To: `Attached`
+
+### `EvictCompletedOpHeldRunning`
+- From: `Running`
+- On: `EvictCompletedOp`(operation_id)
+- Guards:
+  - `op_registered`
+  - `op_terminal`
+  - `delivery_not_refused`
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `CompletedOpEvictionHeld`
+- To: `Running`
+
+### `EvictCompletedOpHeldRetired`
+- From: `Retired`
+- On: `EvictCompletedOp`(operation_id)
+- Guards:
+  - `op_registered`
+  - `op_terminal`
+  - `delivery_not_refused`
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `CompletedOpEvictionHeld`
+- To: `Retired`
+
+### `EvictCompletedOpHeldStopped`
+- From: `Stopped`
+- On: `EvictCompletedOp`(operation_id)
+- Guards:
+  - `op_registered`
+  - `op_terminal`
+  - `delivery_not_refused`
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `CompletedOpEvictionHeld`
 - To: `Stopped`
 
 ### `CollectCompletedOpIdle`
@@ -15974,6 +17503,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `CollectCompletedResult`
 - To: `Idle`
 
@@ -15983,6 +17513,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `CollectCompletedResult`
 - To: `Attached`
 
@@ -15992,6 +17523,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `CollectCompletedResult`
 - To: `Running`
 
@@ -16001,6 +17533,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `CollectCompletedResult`
 - To: `Retired`
 
@@ -16010,7 +17543,73 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `CollectCompletedResult`
+- To: `Stopped`
+
+### `CollectCompletedOpHeldIdle`
+- From: `Idle`
+- On: `CollectCompletedOp`(operation_id)
+- Guards:
+  - `op_registered`
+  - `op_terminal`
+  - `delivery_not_refused`
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `CompletedOpEvictionHeld`
+- To: `Idle`
+
+### `CollectCompletedOpHeldAttached`
+- From: `Attached`
+- On: `CollectCompletedOp`(operation_id)
+- Guards:
+  - `op_registered`
+  - `op_terminal`
+  - `delivery_not_refused`
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `CompletedOpEvictionHeld`
+- To: `Attached`
+
+### `CollectCompletedOpHeldRunning`
+- From: `Running`
+- On: `CollectCompletedOp`(operation_id)
+- Guards:
+  - `op_registered`
+  - `op_terminal`
+  - `delivery_not_refused`
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `CompletedOpEvictionHeld`
+- To: `Running`
+
+### `CollectCompletedOpHeldRetired`
+- From: `Retired`
+- On: `CollectCompletedOp`(operation_id)
+- Guards:
+  - `op_registered`
+  - `op_terminal`
+  - `delivery_not_refused`
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `CompletedOpEvictionHeld`
+- To: `Retired`
+
+### `CollectCompletedOpHeldStopped`
+- From: `Stopped`
+- On: `CollectCompletedOp`(operation_id)
+- Guards:
+  - `op_registered`
+  - `op_terminal`
+  - `delivery_not_refused`
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `CompletedOpEvictionHeld`
 - To: `Stopped`
 
 ### `AdmitSurfaceRequestAcceptedInitializing`
@@ -18612,7 +20211,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveDelegationResultDelivery`(channel_id, runtime_id, fence_token, generation, interaction_id, operation_id, provider_turn_correlation, result_digest, disposition)
 - Guards:
   - `result_digest_present`
-  - `bootstrap_summary_is_acknowledged`
+  - `bootstrap_summary_is_settled`
   - `runtime_binding_matches`
   - `fence_binding_matches`
   - `generation_binding_matches`
@@ -18628,7 +20227,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveDelegationResultDelivery`(channel_id, runtime_id, fence_token, generation, interaction_id, operation_id, provider_turn_correlation, result_digest, disposition)
 - Guards:
   - `result_digest_present`
-  - `bootstrap_summary_is_acknowledged`
+  - `bootstrap_summary_is_settled`
   - `runtime_binding_matches`
   - `fence_binding_matches`
   - `generation_binding_matches`
@@ -18644,7 +20243,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveDelegationResultDelivery`(channel_id, runtime_id, fence_token, generation, interaction_id, operation_id, provider_turn_correlation, result_digest, disposition)
 - Guards:
   - `result_digest_present`
-  - `bootstrap_summary_is_acknowledged`
+  - `bootstrap_summary_is_settled`
   - `runtime_binding_matches`
   - `fence_binding_matches`
   - `generation_binding_matches`
@@ -19519,7 +21118,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveBridgeSubmission`(channel_id, runtime_id, fence_token, generation, interaction_id, operation_id, provider_call_ref, output_kind, output_digest)
 - Guards:
   - `output_digest_present`
-  - `bootstrap_summary_is_acknowledged`
+  - `bootstrap_summary_is_settled`
   - `active_binding_matches`
   - `exact_terminal_call_matches`
   - `terminal_authorizes_projection`
@@ -19532,7 +21131,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveBridgeSubmission`(channel_id, runtime_id, fence_token, generation, interaction_id, operation_id, provider_call_ref, output_kind, output_digest)
 - Guards:
   - `output_digest_present`
-  - `bootstrap_summary_is_acknowledged`
+  - `bootstrap_summary_is_settled`
   - `active_binding_matches`
   - `exact_terminal_call_matches`
   - `terminal_authorizes_projection`
@@ -19545,7 +21144,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveBridgeSubmission`(channel_id, runtime_id, fence_token, generation, interaction_id, operation_id, provider_call_ref, output_kind, output_digest)
 - Guards:
   - `output_digest_present`
-  - `bootstrap_summary_is_acknowledged`
+  - `bootstrap_summary_is_settled`
   - `active_binding_matches`
   - `exact_terminal_call_matches`
   - `terminal_authorizes_projection`
@@ -20027,7 +21626,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AdvanceLiveContextCanonicalCoverage`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor, disposition)
 - Guards:
   - `runtime_binding_matches`
-  - `bootstrap_is_acknowledged`
+  - `bootstrap_is_settled`
   - `fence_binding_matches`
   - `generation_binding_matches`
   - `exact_canonical_outbox_head`
@@ -20040,7 +21639,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AdvanceLiveContextCanonicalCoverage`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor, disposition)
 - Guards:
   - `runtime_binding_matches`
-  - `bootstrap_is_acknowledged`
+  - `bootstrap_is_settled`
   - `fence_binding_matches`
   - `generation_binding_matches`
   - `exact_canonical_outbox_head`
@@ -20053,7 +21652,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AdvanceLiveContextCanonicalCoverage`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor, disposition)
 - Guards:
   - `runtime_binding_matches`
-  - `bootstrap_is_acknowledged`
+  - `bootstrap_is_settled`
   - `fence_binding_matches`
   - `generation_binding_matches`
   - `exact_canonical_outbox_head`
@@ -20066,7 +21665,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveContextAppend`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor)
 - Guards:
   - `append_present`
-  - `bootstrap_is_acknowledged`
+  - `bootstrap_is_settled`
   - `runtime_binding_matches`
   - `fence_binding_matches`
   - `generation_binding_matches`
@@ -20087,7 +21686,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveContextAppend`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor)
 - Guards:
   - `append_present`
-  - `bootstrap_is_acknowledged`
+  - `bootstrap_is_settled`
   - `runtime_binding_matches`
   - `fence_binding_matches`
   - `generation_binding_matches`
@@ -20108,7 +21707,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveContextAppend`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor)
 - Guards:
   - `append_present`
-  - `bootstrap_is_acknowledged`
+  - `bootstrap_is_settled`
   - `runtime_binding_matches`
   - `fence_binding_matches`
   - `generation_binding_matches`
@@ -20129,7 +21728,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveContextCausalTailBatch`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor, tail_cursors)
 - Guards:
   - `append_present`
-  - `bootstrap_is_acknowledged`
+  - `bootstrap_is_settled`
   - `runtime_binding_matches`
   - `fence_binding_matches`
   - `generation_binding_matches`
@@ -20149,7 +21748,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveContextCausalTailBatch`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor, tail_cursors)
 - Guards:
   - `append_present`
-  - `bootstrap_is_acknowledged`
+  - `bootstrap_is_settled`
   - `runtime_binding_matches`
   - `fence_binding_matches`
   - `generation_binding_matches`
@@ -20169,7 +21768,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveContextCausalTailBatch`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor, tail_cursors)
 - Guards:
   - `append_present`
-  - `bootstrap_is_acknowledged`
+  - `bootstrap_is_settled`
   - `runtime_binding_matches`
   - `fence_binding_matches`
   - `generation_binding_matches`
@@ -20189,7 +21788,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveContextAppend`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor)
 - Guards:
   - `append_present`
-  - `bootstrap_is_acknowledged`
+  - `bootstrap_is_settled`
   - `runtime_binding_matches`
   - `fence_binding_matches`
   - `generation_binding_matches`
@@ -20210,7 +21809,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveContextAppend`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor)
 - Guards:
   - `append_present`
-  - `bootstrap_is_acknowledged`
+  - `bootstrap_is_settled`
   - `runtime_binding_matches`
   - `fence_binding_matches`
   - `generation_binding_matches`
@@ -20231,7 +21830,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveContextAppend`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor)
 - Guards:
   - `append_present`
-  - `bootstrap_is_acknowledged`
+  - `bootstrap_is_settled`
   - `runtime_binding_matches`
   - `fence_binding_matches`
   - `generation_binding_matches`
@@ -20481,6 +22080,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `append_present`
   - `ambiguity_observed`
+  - `channel_close_custody_is_not_revoked`
   - `replacement_channel_present`
   - `replacement_channel_is_fresh`
   - `runtime_binding_matches`
@@ -20501,6 +22101,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `append_present`
   - `ambiguity_observed`
+  - `channel_close_custody_is_not_revoked`
   - `replacement_channel_present`
   - `replacement_channel_is_fresh`
   - `runtime_binding_matches`
@@ -20521,6 +22122,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `append_present`
   - `ambiguity_observed`
+  - `channel_close_custody_is_not_revoked`
   - `replacement_channel_present`
   - `replacement_channel_is_fresh`
   - `runtime_binding_matches`
@@ -20533,6 +22135,51 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `append_not_already_delivered`
   - `seed_is_exact_known_canonical_high_watermark`
 - Emits: `LiveContextAmbiguityRecoveryAuthorized`
+- To: `Running`
+
+### `ResolveLiveContextAppendAmbiguousRevokedIdle`
+- From: `Idle`
+- On: `ResolveLiveContextAppend`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor, replacement_channel_id, canonical_seed_cursor, observation)
+- Guards:
+  - `append_present`
+  - `ambiguity_observed`
+  - `channel_close_custody_is_revoked`
+  - `exact_binding`
+  - `pending_append_matches`
+  - `cursor_matches_without_advance`
+  - `ambiguity_not_recorded`
+  - `append_not_already_delivered`
+- Emits: `LiveContextAppendResolved`
+- To: `Idle`
+
+### `ResolveLiveContextAppendAmbiguousRevokedAttached`
+- From: `Attached`
+- On: `ResolveLiveContextAppend`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor, replacement_channel_id, canonical_seed_cursor, observation)
+- Guards:
+  - `append_present`
+  - `ambiguity_observed`
+  - `channel_close_custody_is_revoked`
+  - `exact_binding`
+  - `pending_append_matches`
+  - `cursor_matches_without_advance`
+  - `ambiguity_not_recorded`
+  - `append_not_already_delivered`
+- Emits: `LiveContextAppendResolved`
+- To: `Attached`
+
+### `ResolveLiveContextAppendAmbiguousRevokedRunning`
+- From: `Running`
+- On: `ResolveLiveContextAppend`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor, replacement_channel_id, canonical_seed_cursor, observation)
+- Guards:
+  - `append_present`
+  - `ambiguity_observed`
+  - `channel_close_custody_is_revoked`
+  - `exact_binding`
+  - `pending_append_matches`
+  - `cursor_matches_without_advance`
+  - `ambiguity_not_recorded`
+  - `append_not_already_delivered`
+- Emits: `LiveContextAppendResolved`
 - To: `Running`
 
 ### `CancelLiveContextRecoveryObligationIdle`
@@ -20585,6 +22232,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `CancelLiveRecoveryObligation`(session_id, closing_channel_id, replacement_channel_id, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)
 - Guards:
   - `unrealized_live_obligation`
+  - `not_the_context_obligation`
   - `retained_outbox_is_exact_complement`
 - Emits: `LiveRecoveryObligationCancelled`
 - To: `Idle`
@@ -20594,6 +22242,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `CancelLiveRecoveryObligation`(session_id, closing_channel_id, replacement_channel_id, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)
 - Guards:
   - `unrealized_live_obligation`
+  - `not_the_context_obligation`
   - `retained_outbox_is_exact_complement`
 - Emits: `LiveRecoveryObligationCancelled`
 - To: `Attached`
@@ -20603,6 +22252,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `CancelLiveRecoveryObligation`(session_id, closing_channel_id, replacement_channel_id, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)
 - Guards:
   - `unrealized_live_obligation`
+  - `not_the_context_obligation`
   - `retained_outbox_is_exact_complement`
 - Emits: `LiveRecoveryObligationCancelled`
 - To: `Running`
@@ -20612,6 +22262,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `CancelLiveRecoveryObligation`(session_id, closing_channel_id, replacement_channel_id, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)
 - Guards:
   - `unrealized_live_obligation`
+  - `not_the_context_obligation`
   - `retained_outbox_is_exact_complement`
 - Emits: `LiveRecoveryObligationCancelled`
 - To: `Retired`
@@ -20621,6 +22272,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `CancelLiveRecoveryObligation`(session_id, closing_channel_id, replacement_channel_id, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)
 - Guards:
   - `unrealized_live_obligation`
+  - `not_the_context_obligation`
   - `retained_outbox_is_exact_complement`
 - Emits: `LiveRecoveryObligationCancelled`
 - To: `Stopped`
@@ -20961,6 +22613,161 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `session_id_present`
   - `settlement_is_deferred`
 - Emits: `LiveCloseSettlementResolved`
+- To: `Stopped`
+
+### `BeginLiveCloseReplayIdle`
+- From: `Idle`
+- On: `BeginLiveCloseReplay`(session_id, channel_id)
+- Guards:
+  - `session_id_present`
+  - `channel_id_present`
+  - `channel_is_bound_to_session`
+  - `replay_not_running`
+- Emits: `LiveCloseReplayBegun`
+- To: `Idle`
+
+### `BeginLiveCloseReplayAttached`
+- From: `Attached`
+- On: `BeginLiveCloseReplay`(session_id, channel_id)
+- Guards:
+  - `session_id_present`
+  - `channel_id_present`
+  - `channel_is_bound_to_session`
+  - `replay_not_running`
+- Emits: `LiveCloseReplayBegun`
+- To: `Attached`
+
+### `BeginLiveCloseReplayRunning`
+- From: `Running`
+- On: `BeginLiveCloseReplay`(session_id, channel_id)
+- Guards:
+  - `session_id_present`
+  - `channel_id_present`
+  - `channel_is_bound_to_session`
+  - `replay_not_running`
+- Emits: `LiveCloseReplayBegun`
+- To: `Running`
+
+### `BeginLiveCloseReplayRetired`
+- From: `Retired`
+- On: `BeginLiveCloseReplay`(session_id, channel_id)
+- Guards:
+  - `session_id_present`
+  - `channel_id_present`
+  - `channel_is_bound_to_session`
+  - `replay_not_running`
+- Emits: `LiveCloseReplayBegun`
+- To: `Retired`
+
+### `BeginLiveCloseReplayStopped`
+- From: `Stopped`
+- On: `BeginLiveCloseReplay`(session_id, channel_id)
+- Guards:
+  - `session_id_present`
+  - `channel_id_present`
+  - `channel_is_bound_to_session`
+  - `replay_not_running`
+- Emits: `LiveCloseReplayBegun`
+- To: `Stopped`
+
+### `EndLiveCloseReplayChannelGoneIdle`
+- From: `Idle`
+- On: `EndLiveCloseReplay`(session_id, channel_id, outcome)
+- Guards:
+  - `session_id_present`
+  - `replay_is_running`
+  - `channel_is_gone`
+- Emits: `LiveCloseReplayEnded`
+- To: `Idle`
+
+### `EndLiveCloseReplayChannelGoneAttached`
+- From: `Attached`
+- On: `EndLiveCloseReplay`(session_id, channel_id, outcome)
+- Guards:
+  - `session_id_present`
+  - `replay_is_running`
+  - `channel_is_gone`
+- Emits: `LiveCloseReplayEnded`
+- To: `Attached`
+
+### `EndLiveCloseReplayChannelGoneRunning`
+- From: `Running`
+- On: `EndLiveCloseReplay`(session_id, channel_id, outcome)
+- Guards:
+  - `session_id_present`
+  - `replay_is_running`
+  - `channel_is_gone`
+- Emits: `LiveCloseReplayEnded`
+- To: `Running`
+
+### `EndLiveCloseReplayChannelGoneRetired`
+- From: `Retired`
+- On: `EndLiveCloseReplay`(session_id, channel_id, outcome)
+- Guards:
+  - `session_id_present`
+  - `replay_is_running`
+  - `channel_is_gone`
+- Emits: `LiveCloseReplayEnded`
+- To: `Retired`
+
+### `EndLiveCloseReplayChannelGoneStopped`
+- From: `Stopped`
+- On: `EndLiveCloseReplay`(session_id, channel_id, outcome)
+- Guards:
+  - `session_id_present`
+  - `replay_is_running`
+  - `channel_is_gone`
+- Emits: `LiveCloseReplayEnded`
+- To: `Stopped`
+
+### `EndLiveCloseReplayChannelStillBoundIdle`
+- From: `Idle`
+- On: `EndLiveCloseReplay`(session_id, channel_id, outcome)
+- Guards:
+  - `session_id_present`
+  - `replay_is_running`
+  - `channel_is_still_bound`
+- Emits: `LiveCloseReplayEnded`
+- To: `Idle`
+
+### `EndLiveCloseReplayChannelStillBoundAttached`
+- From: `Attached`
+- On: `EndLiveCloseReplay`(session_id, channel_id, outcome)
+- Guards:
+  - `session_id_present`
+  - `replay_is_running`
+  - `channel_is_still_bound`
+- Emits: `LiveCloseReplayEnded`
+- To: `Attached`
+
+### `EndLiveCloseReplayChannelStillBoundRunning`
+- From: `Running`
+- On: `EndLiveCloseReplay`(session_id, channel_id, outcome)
+- Guards:
+  - `session_id_present`
+  - `replay_is_running`
+  - `channel_is_still_bound`
+- Emits: `LiveCloseReplayEnded`
+- To: `Running`
+
+### `EndLiveCloseReplayChannelStillBoundRetired`
+- From: `Retired`
+- On: `EndLiveCloseReplay`(session_id, channel_id, outcome)
+- Guards:
+  - `session_id_present`
+  - `replay_is_running`
+  - `channel_is_still_bound`
+- Emits: `LiveCloseReplayEnded`
+- To: `Retired`
+
+### `EndLiveCloseReplayChannelStillBoundStopped`
+- From: `Stopped`
+- On: `EndLiveCloseReplay`(session_id, channel_id, outcome)
+- Guards:
+  - `session_id_present`
+  - `replay_is_running`
+  - `channel_is_still_bound`
+- Emits: `LiveCloseReplayEnded`
 - To: `Stopped`
 
 ### `RecordLiveCommandAcceptedIdle`
@@ -21386,6 +23193,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebrtcAnswerAdmissionResolved`
 - To: `Idle`
@@ -21398,6 +23206,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebrtcAnswerAdmissionResolved`
 - To: `Attached`
@@ -21410,6 +23219,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebrtcAnswerAdmissionResolved`
 - To: `Running`
@@ -21422,6 +23232,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebrtcAnswerAdmissionResolved`
 - To: `Retired`
@@ -21434,6 +23245,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebrtcAnswerAdmissionResolved`
 - To: `Stopped`
@@ -21990,6 +23802,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebsocketTokenAdmissionResolved`
 - To: `Idle`
@@ -22002,6 +23815,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebsocketTokenAdmissionResolved`
 - To: `Attached`
@@ -22014,6 +23828,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebsocketTokenAdmissionResolved`
 - To: `Running`
@@ -22026,6 +23841,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebsocketTokenAdmissionResolved`
 - To: `Retired`
@@ -22038,6 +23854,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebsocketTokenAdmissionResolved`
 - To: `Stopped`
@@ -24639,6 +26456,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `not_already_inbound`
+  - `id_holds_no_message_or_owed_answer`
 - Emits: `InboundPeerInteractionStateChanged`
 - To: `Idle`
 
@@ -24648,6 +26466,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `not_already_inbound`
+  - `id_holds_no_message_or_owed_answer`
 - Emits: `InboundPeerInteractionStateChanged`
 - To: `Attached`
 
@@ -24657,6 +26476,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `not_already_inbound`
+  - `id_holds_no_message_or_owed_answer`
 - Emits: `InboundPeerInteractionStateChanged`
 - To: `Running`
 
@@ -24666,6 +26486,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `not_already_inbound`
+  - `id_holds_no_message_or_owed_answer`
 - Emits: `InboundPeerInteractionStateChanged`
 - To: `Retired`
 
@@ -24675,6 +26496,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `not_already_inbound`
+  - `id_holds_no_message_or_owed_answer`
 - Emits: `InboundPeerInteractionStateChanged`
 - To: `Stopped`
 
@@ -24684,6 +26506,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `not_already_inbound`
+  - `id_holds_no_message_or_owed_answer`
 - Emits: `InboundPeerInteractionStateChanged`
 - To: `Destroyed`
 
@@ -26748,6 +28571,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `no_receipt`
   - `not_authorized_current`
+  - `not_exact_authorized_terminal`
 - Emits: `SupervisorRotationSubmissionResolved`
 - To: `Idle`
 
@@ -26757,6 +28581,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `no_receipt`
   - `not_authorized_current`
+  - `not_exact_authorized_terminal`
 - Emits: `SupervisorRotationSubmissionResolved`
 - To: `Attached`
 
@@ -26766,6 +28591,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `no_receipt`
   - `not_authorized_current`
+  - `not_exact_authorized_terminal`
 - Emits: `SupervisorRotationSubmissionResolved`
 - To: `Running`
 
@@ -26775,6 +28601,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `no_receipt`
   - `not_authorized_current`
+  - `not_exact_authorized_terminal`
 - Emits: `SupervisorRotationSubmissionResolved`
 - To: `Retired`
 
@@ -26784,6 +28611,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `no_receipt`
   - `not_authorized_current`
+  - `not_exact_authorized_terminal`
 - Emits: `SupervisorRotationSubmissionResolved`
 - To: `Stopped`
 
@@ -26793,6 +28621,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `no_receipt`
   - `not_authorized_current`
+  - `not_exact_authorized_terminal`
 - Emits: `SupervisorRotationSubmissionResolved`
 - To: `Destroyed`
 
@@ -30629,10 +32458,1836 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `QueuedInputAbandonResolved`
 - To: `Destroyed`
 
+### `PeerMessageSentRecordingAIdle`
+- From: `Idle`
+- On: `PeerMessageSent`(corr_id, addressee)
+- Guards:
+  - `session_registered`
+  - `recording_a`
+  - `not_recorded`
+- To: `Idle`
+
+### `PeerMessageSentRecordingAAttached`
+- From: `Attached`
+- On: `PeerMessageSent`(corr_id, addressee)
+- Guards:
+  - `session_registered`
+  - `recording_a`
+  - `not_recorded`
+- To: `Attached`
+
+### `PeerMessageSentRecordingARunning`
+- From: `Running`
+- On: `PeerMessageSent`(corr_id, addressee)
+- Guards:
+  - `session_registered`
+  - `recording_a`
+  - `not_recorded`
+- To: `Running`
+
+### `PeerMessageSentRecordingARetired`
+- From: `Retired`
+- On: `PeerMessageSent`(corr_id, addressee)
+- Guards:
+  - `session_registered`
+  - `recording_a`
+  - `not_recorded`
+- To: `Retired`
+
+### `PeerMessageSentRecordingAStopped`
+- From: `Stopped`
+- On: `PeerMessageSent`(corr_id, addressee)
+- Guards:
+  - `session_registered`
+  - `recording_a`
+  - `not_recorded`
+- To: `Stopped`
+
+### `PeerMessageSentRecordingBIdle`
+- From: `Idle`
+- On: `PeerMessageSent`(corr_id, addressee)
+- Guards:
+  - `session_registered`
+  - `recording_b`
+  - `not_recorded`
+- To: `Idle`
+
+### `PeerMessageSentRecordingBAttached`
+- From: `Attached`
+- On: `PeerMessageSent`(corr_id, addressee)
+- Guards:
+  - `session_registered`
+  - `recording_b`
+  - `not_recorded`
+- To: `Attached`
+
+### `PeerMessageSentRecordingBRunning`
+- From: `Running`
+- On: `PeerMessageSent`(corr_id, addressee)
+- Guards:
+  - `session_registered`
+  - `recording_b`
+  - `not_recorded`
+- To: `Running`
+
+### `PeerMessageSentRecordingBRetired`
+- From: `Retired`
+- On: `PeerMessageSent`(corr_id, addressee)
+- Guards:
+  - `session_registered`
+  - `recording_b`
+  - `not_recorded`
+- To: `Retired`
+
+### `PeerMessageSentRecordingBStopped`
+- From: `Stopped`
+- On: `PeerMessageSent`(corr_id, addressee)
+- Guards:
+  - `session_registered`
+  - `recording_b`
+  - `not_recorded`
+- To: `Stopped`
+
+### `PeerMessageEndAnswerArrivedRecordedAIdle`
+- From: `Idle`
+- On: `PeerMessageEndAnswerArrived`(corr_id, responder)
+- Guards:
+  - `session_registered`
+  - `responder_is_addressee`
+- To: `Idle`
+
+### `PeerMessageEndAnswerArrivedRecordedAAttached`
+- From: `Attached`
+- On: `PeerMessageEndAnswerArrived`(corr_id, responder)
+- Guards:
+  - `session_registered`
+  - `responder_is_addressee`
+- To: `Attached`
+
+### `PeerMessageEndAnswerArrivedRecordedARunning`
+- From: `Running`
+- On: `PeerMessageEndAnswerArrived`(corr_id, responder)
+- Guards:
+  - `session_registered`
+  - `responder_is_addressee`
+- To: `Running`
+
+### `PeerMessageEndAnswerArrivedRecordedARetired`
+- From: `Retired`
+- On: `PeerMessageEndAnswerArrived`(corr_id, responder)
+- Guards:
+  - `session_registered`
+  - `responder_is_addressee`
+- To: `Retired`
+
+### `PeerMessageEndAnswerArrivedRecordedAStopped`
+- From: `Stopped`
+- On: `PeerMessageEndAnswerArrived`(corr_id, responder)
+- Guards:
+  - `session_registered`
+  - `responder_is_addressee`
+- To: `Stopped`
+
+### `PeerMessageEndAnswerArrivedRecordedBIdle`
+- From: `Idle`
+- On: `PeerMessageEndAnswerArrived`(corr_id, responder)
+- Guards:
+  - `session_registered`
+  - `not_recorded_in_a`
+  - `responder_is_addressee`
+- To: `Idle`
+
+### `PeerMessageEndAnswerArrivedRecordedBAttached`
+- From: `Attached`
+- On: `PeerMessageEndAnswerArrived`(corr_id, responder)
+- Guards:
+  - `session_registered`
+  - `not_recorded_in_a`
+  - `responder_is_addressee`
+- To: `Attached`
+
+### `PeerMessageEndAnswerArrivedRecordedBRunning`
+- From: `Running`
+- On: `PeerMessageEndAnswerArrived`(corr_id, responder)
+- Guards:
+  - `session_registered`
+  - `not_recorded_in_a`
+  - `responder_is_addressee`
+- To: `Running`
+
+### `PeerMessageEndAnswerArrivedRecordedBRetired`
+- From: `Retired`
+- On: `PeerMessageEndAnswerArrived`(corr_id, responder)
+- Guards:
+  - `session_registered`
+  - `not_recorded_in_a`
+  - `responder_is_addressee`
+- To: `Retired`
+
+### `PeerMessageEndAnswerArrivedRecordedBStopped`
+- From: `Stopped`
+- On: `PeerMessageEndAnswerArrived`(corr_id, responder)
+- Guards:
+  - `session_registered`
+  - `not_recorded_in_a`
+  - `responder_is_addressee`
+- To: `Stopped`
+
+### `PeerMessageReceivedIdle`
+- From: `Idle`
+- On: `PeerMessageReceived`(corr_id, sender)
+- Guards:
+  - `session_registered`
+  - `not_already_recorded`
+- To: `Idle`
+
+### `PeerMessageReceivedAttached`
+- From: `Attached`
+- On: `PeerMessageReceived`(corr_id, sender)
+- Guards:
+  - `session_registered`
+  - `not_already_recorded`
+- To: `Attached`
+
+### `PeerMessageReceivedRunning`
+- From: `Running`
+- On: `PeerMessageReceived`(corr_id, sender)
+- Guards:
+  - `session_registered`
+  - `not_already_recorded`
+- To: `Running`
+
+### `PeerMessageReceivedRetired`
+- From: `Retired`
+- On: `PeerMessageReceived`(corr_id, sender)
+- Guards:
+  - `session_registered`
+  - `not_already_recorded`
+- To: `Retired`
+
+### `PeerMessageReceivedStopped`
+- From: `Stopped`
+- On: `PeerMessageReceived`(corr_id, sender)
+- Guards:
+  - `session_registered`
+  - `not_already_recorded`
+- To: `Stopped`
+
+### `PeerInputEndedUnrunRequestIdle`
+- From: `Idle`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `request_input`
+  - `abandoned_never_taken_up`
+  - `request_on_record_for_sender`
+  - `answer_not_owed_yet`
+- To: `Idle`
+
+### `PeerInputEndedUnrunRequestAttached`
+- From: `Attached`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `request_input`
+  - `abandoned_never_taken_up`
+  - `request_on_record_for_sender`
+  - `answer_not_owed_yet`
+- To: `Attached`
+
+### `PeerInputEndedUnrunRequestRunning`
+- From: `Running`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `request_input`
+  - `abandoned_never_taken_up`
+  - `request_on_record_for_sender`
+  - `answer_not_owed_yet`
+- To: `Running`
+
+### `PeerInputEndedUnrunRequestRetired`
+- From: `Retired`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `request_input`
+  - `abandoned_never_taken_up`
+  - `request_on_record_for_sender`
+  - `answer_not_owed_yet`
+- To: `Retired`
+
+### `PeerInputEndedUnrunRequestStopped`
+- From: `Stopped`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `request_input`
+  - `abandoned_never_taken_up`
+  - `request_on_record_for_sender`
+  - `answer_not_owed_yet`
+- To: `Stopped`
+
+### `PeerInputEndedUnfinishedRequestIdle`
+- From: `Idle`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `request_input`
+  - `abandoned_taken_up_and_out_of_reach`
+  - `request_on_record_for_sender`
+  - `answer_not_owed_yet`
+- To: `Idle`
+
+### `PeerInputEndedUnfinishedRequestAttached`
+- From: `Attached`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `request_input`
+  - `abandoned_taken_up_and_out_of_reach`
+  - `request_on_record_for_sender`
+  - `answer_not_owed_yet`
+- To: `Attached`
+
+### `PeerInputEndedUnfinishedRequestRunning`
+- From: `Running`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `request_input`
+  - `abandoned_taken_up_and_out_of_reach`
+  - `request_on_record_for_sender`
+  - `answer_not_owed_yet`
+- To: `Running`
+
+### `PeerInputEndedUnfinishedRequestRetired`
+- From: `Retired`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `request_input`
+  - `abandoned_taken_up_and_out_of_reach`
+  - `request_on_record_for_sender`
+  - `answer_not_owed_yet`
+- To: `Retired`
+
+### `PeerInputEndedUnfinishedRequestStopped`
+- From: `Stopped`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `request_input`
+  - `abandoned_taken_up_and_out_of_reach`
+  - `request_on_record_for_sender`
+  - `answer_not_owed_yet`
+- To: `Stopped`
+
+### `PeerInputEndedUnrunMessageIdle`
+- From: `Idle`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `abandoned_never_taken_up`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `answer_not_owed_yet`
+- To: `Idle`
+
+### `PeerInputEndedUnrunMessageAttached`
+- From: `Attached`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `abandoned_never_taken_up`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `answer_not_owed_yet`
+- To: `Attached`
+
+### `PeerInputEndedUnrunMessageRunning`
+- From: `Running`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `abandoned_never_taken_up`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `answer_not_owed_yet`
+- To: `Running`
+
+### `PeerInputEndedUnrunMessageRetired`
+- From: `Retired`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `abandoned_never_taken_up`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `answer_not_owed_yet`
+- To: `Retired`
+
+### `PeerInputEndedUnrunMessageStopped`
+- From: `Stopped`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `abandoned_never_taken_up`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `answer_not_owed_yet`
+- To: `Stopped`
+
+### `PeerInputEndedUnfinishedMessageIdle`
+- From: `Idle`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `abandoned_taken_up_and_out_of_reach`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `answer_not_owed_yet`
+- To: `Idle`
+
+### `PeerInputEndedUnfinishedMessageAttached`
+- From: `Attached`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `abandoned_taken_up_and_out_of_reach`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `answer_not_owed_yet`
+- To: `Attached`
+
+### `PeerInputEndedUnfinishedMessageRunning`
+- From: `Running`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `abandoned_taken_up_and_out_of_reach`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `answer_not_owed_yet`
+- To: `Running`
+
+### `PeerInputEndedUnfinishedMessageRetired`
+- From: `Retired`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `abandoned_taken_up_and_out_of_reach`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `answer_not_owed_yet`
+- To: `Retired`
+
+### `PeerInputEndedUnfinishedMessageStopped`
+- From: `Stopped`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `abandoned_taken_up_and_out_of_reach`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `answer_not_owed_yet`
+- To: `Stopped`
+
+### `PeerEndAnswerClaimedIdle`
+- From: `Idle`
+- On: `PeerEndAnswerClaimed`(corr_id, addressee)
+- Guards:
+  - `answer_owed_to_addressee`
+- To: `Idle`
+
+### `PeerEndAnswerClaimedAttached`
+- From: `Attached`
+- On: `PeerEndAnswerClaimed`(corr_id, addressee)
+- Guards:
+  - `answer_owed_to_addressee`
+- To: `Attached`
+
+### `PeerEndAnswerClaimedRunning`
+- From: `Running`
+- On: `PeerEndAnswerClaimed`(corr_id, addressee)
+- Guards:
+  - `answer_owed_to_addressee`
+- To: `Running`
+
+### `PeerEndAnswerClaimedRetired`
+- From: `Retired`
+- On: `PeerEndAnswerClaimed`(corr_id, addressee)
+- Guards:
+  - `answer_owed_to_addressee`
+- To: `Retired`
+
+### `PeerEndAnswerClaimedStopped`
+- From: `Stopped`
+- On: `PeerEndAnswerClaimed`(corr_id, addressee)
+- Guards:
+  - `answer_owed_to_addressee`
+- To: `Stopped`
+
+### `PeerEndAnswerClaimedDestroyed`
+- From: `Destroyed`
+- On: `PeerEndAnswerClaimed`(corr_id, addressee)
+- Guards:
+  - `answer_owed_to_addressee`
+- To: `Destroyed`
+
+### `PeerMessageInputSettledIdle`
+- From: `Idle`
+- On: `PeerMessageInputSettled`(corr_id, sender)
+- Guards:
+  - `message_on_record_for_sender`
+  - `not_marked`
+- To: `Idle`
+
+### `PeerMessageInputSettledAttached`
+- From: `Attached`
+- On: `PeerMessageInputSettled`(corr_id, sender)
+- Guards:
+  - `message_on_record_for_sender`
+  - `not_marked`
+- To: `Attached`
+
+### `PeerMessageInputSettledRunning`
+- From: `Running`
+- On: `PeerMessageInputSettled`(corr_id, sender)
+- Guards:
+  - `message_on_record_for_sender`
+  - `not_marked`
+- To: `Running`
+
+### `PeerMessageInputSettledRetired`
+- From: `Retired`
+- On: `PeerMessageInputSettled`(corr_id, sender)
+- Guards:
+  - `message_on_record_for_sender`
+  - `not_marked`
+- To: `Retired`
+
+### `PeerMessageInputSettledStopped`
+- From: `Stopped`
+- On: `PeerMessageInputSettled`(corr_id, sender)
+- Guards:
+  - `message_on_record_for_sender`
+  - `not_marked`
+- To: `Stopped`
+
+### `PeerMessageInputSettledDestroyed`
+- From: `Destroyed`
+- On: `PeerMessageInputSettled`(corr_id, sender)
+- Guards:
+  - `message_on_record_for_sender`
+  - `not_marked`
+- To: `Destroyed`
+
+### `PeerInputEndedInHistoryRequestIdle`
+- From: `Idle`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `request_input`
+  - `abandoned_in_history_and_session_lives_on`
+  - `request_on_record_for_sender`
+  - `not_marked_yet`
+- To: `Idle`
+
+### `PeerInputEndedInHistoryRequestAttached`
+- From: `Attached`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `request_input`
+  - `abandoned_in_history_and_session_lives_on`
+  - `request_on_record_for_sender`
+  - `not_marked_yet`
+- To: `Attached`
+
+### `PeerInputEndedInHistoryRequestRunning`
+- From: `Running`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `request_input`
+  - `abandoned_in_history_and_session_lives_on`
+  - `request_on_record_for_sender`
+  - `not_marked_yet`
+- To: `Running`
+
+### `PeerInputEndedInHistoryRequestRetired`
+- From: `Retired`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `request_input`
+  - `abandoned_in_history_and_session_lives_on`
+  - `request_on_record_for_sender`
+  - `not_marked_yet`
+- To: `Retired`
+
+### `PeerInputEndedInHistoryRequestStopped`
+- From: `Stopped`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `request_input`
+  - `abandoned_in_history_and_session_lives_on`
+  - `request_on_record_for_sender`
+  - `not_marked_yet`
+- To: `Stopped`
+
+### `PeerInputEndedInHistoryMessageIdle`
+- From: `Idle`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `abandoned_in_history_and_session_lives_on`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `not_marked_yet`
+- To: `Idle`
+
+### `PeerInputEndedInHistoryMessageAttached`
+- From: `Attached`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `abandoned_in_history_and_session_lives_on`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `not_marked_yet`
+- To: `Attached`
+
+### `PeerInputEndedInHistoryMessageRunning`
+- From: `Running`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `abandoned_in_history_and_session_lives_on`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `not_marked_yet`
+- To: `Running`
+
+### `PeerInputEndedInHistoryMessageRetired`
+- From: `Retired`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `abandoned_in_history_and_session_lives_on`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `not_marked_yet`
+- To: `Retired`
+
+### `PeerInputEndedInHistoryMessageStopped`
+- From: `Stopped`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `abandoned_in_history_and_session_lives_on`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `not_marked_yet`
+- To: `Stopped`
+
+### `PeerMarkedInputSessionEndedRequestIdle`
+- From: `Idle`
+- On: `PeerMarkedInputSessionEnded`(corr_id, reason)
+- Guards:
+  - `session_cannot_act_any_more`
+  - `marked_request_on_record`
+  - `answer_not_owed_yet`
+- To: `Idle`
+
+### `PeerMarkedInputSessionEndedRequestAttached`
+- From: `Attached`
+- On: `PeerMarkedInputSessionEnded`(corr_id, reason)
+- Guards:
+  - `session_cannot_act_any_more`
+  - `marked_request_on_record`
+  - `answer_not_owed_yet`
+- To: `Attached`
+
+### `PeerMarkedInputSessionEndedRequestRunning`
+- From: `Running`
+- On: `PeerMarkedInputSessionEnded`(corr_id, reason)
+- Guards:
+  - `session_cannot_act_any_more`
+  - `marked_request_on_record`
+  - `answer_not_owed_yet`
+- To: `Running`
+
+### `PeerMarkedInputSessionEndedRequestRetired`
+- From: `Retired`
+- On: `PeerMarkedInputSessionEnded`(corr_id, reason)
+- Guards:
+  - `session_cannot_act_any_more`
+  - `marked_request_on_record`
+  - `answer_not_owed_yet`
+- To: `Retired`
+
+### `PeerMarkedInputSessionEndedRequestStopped`
+- From: `Stopped`
+- On: `PeerMarkedInputSessionEnded`(corr_id, reason)
+- Guards:
+  - `session_cannot_act_any_more`
+  - `marked_request_on_record`
+  - `answer_not_owed_yet`
+- To: `Stopped`
+
+### `PeerMarkedInputSessionEndedMessageIdle`
+- From: `Idle`
+- On: `PeerMarkedInputSessionEnded`(corr_id, reason)
+- Guards:
+  - `session_cannot_act_any_more`
+  - `marked_message_on_record`
+  - `answer_not_owed_yet`
+- To: `Idle`
+
+### `PeerMarkedInputSessionEndedMessageAttached`
+- From: `Attached`
+- On: `PeerMarkedInputSessionEnded`(corr_id, reason)
+- Guards:
+  - `session_cannot_act_any_more`
+  - `marked_message_on_record`
+  - `answer_not_owed_yet`
+- To: `Attached`
+
+### `PeerMarkedInputSessionEndedMessageRunning`
+- From: `Running`
+- On: `PeerMarkedInputSessionEnded`(corr_id, reason)
+- Guards:
+  - `session_cannot_act_any_more`
+  - `marked_message_on_record`
+  - `answer_not_owed_yet`
+- To: `Running`
+
+### `PeerMarkedInputSessionEndedMessageRetired`
+- From: `Retired`
+- On: `PeerMarkedInputSessionEnded`(corr_id, reason)
+- Guards:
+  - `session_cannot_act_any_more`
+  - `marked_message_on_record`
+  - `answer_not_owed_yet`
+- To: `Retired`
+
+### `PeerMarkedInputSessionEndedMessageStopped`
+- From: `Stopped`
+- On: `PeerMarkedInputSessionEnded`(corr_id, reason)
+- Guards:
+  - `session_cannot_act_any_more`
+  - `marked_message_on_record`
+  - `answer_not_owed_yet`
+- To: `Stopped`
+
+### `ResolveInboundPeerIdClaimRequestBySenderInitializing`
+- From: `Initializing`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `request_holds_id_for_sender`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Initializing`
+
+### `ResolveInboundPeerIdClaimRequestBySenderIdle`
+- From: `Idle`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `request_holds_id_for_sender`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Idle`
+
+### `ResolveInboundPeerIdClaimRequestBySenderAttached`
+- From: `Attached`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `request_holds_id_for_sender`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Attached`
+
+### `ResolveInboundPeerIdClaimRequestBySenderRunning`
+- From: `Running`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `request_holds_id_for_sender`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Running`
+
+### `ResolveInboundPeerIdClaimRequestBySenderRetired`
+- From: `Retired`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `request_holds_id_for_sender`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Retired`
+
+### `ResolveInboundPeerIdClaimRequestBySenderStopped`
+- From: `Stopped`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `request_holds_id_for_sender`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Stopped`
+
+### `ResolveInboundPeerIdClaimRequestBySenderDestroyed`
+- From: `Destroyed`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `request_holds_id_for_sender`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Destroyed`
+
+### `ResolveInboundPeerIdClaimRequestByAnotherInitializing`
+- From: `Initializing`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `request_holds_id_for_another`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Initializing`
+
+### `ResolveInboundPeerIdClaimRequestByAnotherIdle`
+- From: `Idle`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `request_holds_id_for_another`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Idle`
+
+### `ResolveInboundPeerIdClaimRequestByAnotherAttached`
+- From: `Attached`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `request_holds_id_for_another`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Attached`
+
+### `ResolveInboundPeerIdClaimRequestByAnotherRunning`
+- From: `Running`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `request_holds_id_for_another`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Running`
+
+### `ResolveInboundPeerIdClaimRequestByAnotherRetired`
+- From: `Retired`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `request_holds_id_for_another`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Retired`
+
+### `ResolveInboundPeerIdClaimRequestByAnotherStopped`
+- From: `Stopped`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `request_holds_id_for_another`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Stopped`
+
+### `ResolveInboundPeerIdClaimRequestByAnotherDestroyed`
+- From: `Destroyed`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `request_holds_id_for_another`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Destroyed`
+
+### `ResolveInboundPeerIdClaimMessageBySenderInitializing`
+- From: `Initializing`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_holds_id`
+  - `message_holds_id_for_senders_message`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Initializing`
+
+### `ResolveInboundPeerIdClaimMessageBySenderIdle`
+- From: `Idle`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_holds_id`
+  - `message_holds_id_for_senders_message`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Idle`
+
+### `ResolveInboundPeerIdClaimMessageBySenderAttached`
+- From: `Attached`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_holds_id`
+  - `message_holds_id_for_senders_message`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Attached`
+
+### `ResolveInboundPeerIdClaimMessageBySenderRunning`
+- From: `Running`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_holds_id`
+  - `message_holds_id_for_senders_message`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Running`
+
+### `ResolveInboundPeerIdClaimMessageBySenderRetired`
+- From: `Retired`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_holds_id`
+  - `message_holds_id_for_senders_message`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Retired`
+
+### `ResolveInboundPeerIdClaimMessageBySenderStopped`
+- From: `Stopped`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_holds_id`
+  - `message_holds_id_for_senders_message`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Stopped`
+
+### `ResolveInboundPeerIdClaimMessageBySenderDestroyed`
+- From: `Destroyed`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_holds_id`
+  - `message_holds_id_for_senders_message`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Destroyed`
+
+### `ResolveInboundPeerIdClaimMessageByAnotherInitializing`
+- From: `Initializing`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_holds_id`
+  - `message_holds_id_for_another`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Initializing`
+
+### `ResolveInboundPeerIdClaimMessageByAnotherIdle`
+- From: `Idle`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_holds_id`
+  - `message_holds_id_for_another`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Idle`
+
+### `ResolveInboundPeerIdClaimMessageByAnotherAttached`
+- From: `Attached`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_holds_id`
+  - `message_holds_id_for_another`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Attached`
+
+### `ResolveInboundPeerIdClaimMessageByAnotherRunning`
+- From: `Running`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_holds_id`
+  - `message_holds_id_for_another`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Running`
+
+### `ResolveInboundPeerIdClaimMessageByAnotherRetired`
+- From: `Retired`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_holds_id`
+  - `message_holds_id_for_another`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Retired`
+
+### `ResolveInboundPeerIdClaimMessageByAnotherStopped`
+- From: `Stopped`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_holds_id`
+  - `message_holds_id_for_another`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Stopped`
+
+### `ResolveInboundPeerIdClaimMessageByAnotherDestroyed`
+- From: `Destroyed`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_holds_id`
+  - `message_holds_id_for_another`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Destroyed`
+
+### `ResolveInboundPeerIdClaimOwedBySenderInitializing`
+- From: `Initializing`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_or_message_holds_id`
+  - `owed_answer_holds_id_for_senders_message`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Initializing`
+
+### `ResolveInboundPeerIdClaimOwedBySenderIdle`
+- From: `Idle`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_or_message_holds_id`
+  - `owed_answer_holds_id_for_senders_message`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Idle`
+
+### `ResolveInboundPeerIdClaimOwedBySenderAttached`
+- From: `Attached`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_or_message_holds_id`
+  - `owed_answer_holds_id_for_senders_message`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Attached`
+
+### `ResolveInboundPeerIdClaimOwedBySenderRunning`
+- From: `Running`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_or_message_holds_id`
+  - `owed_answer_holds_id_for_senders_message`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Running`
+
+### `ResolveInboundPeerIdClaimOwedBySenderRetired`
+- From: `Retired`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_or_message_holds_id`
+  - `owed_answer_holds_id_for_senders_message`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Retired`
+
+### `ResolveInboundPeerIdClaimOwedBySenderStopped`
+- From: `Stopped`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_or_message_holds_id`
+  - `owed_answer_holds_id_for_senders_message`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Stopped`
+
+### `ResolveInboundPeerIdClaimOwedBySenderDestroyed`
+- From: `Destroyed`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_or_message_holds_id`
+  - `owed_answer_holds_id_for_senders_message`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Destroyed`
+
+### `ResolveInboundPeerIdClaimOwedByAnotherInitializing`
+- From: `Initializing`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_or_message_holds_id`
+  - `owed_answer_holds_id_for_another`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Initializing`
+
+### `ResolveInboundPeerIdClaimOwedByAnotherIdle`
+- From: `Idle`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_or_message_holds_id`
+  - `owed_answer_holds_id_for_another`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Idle`
+
+### `ResolveInboundPeerIdClaimOwedByAnotherAttached`
+- From: `Attached`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_or_message_holds_id`
+  - `owed_answer_holds_id_for_another`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Attached`
+
+### `ResolveInboundPeerIdClaimOwedByAnotherRunning`
+- From: `Running`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_or_message_holds_id`
+  - `owed_answer_holds_id_for_another`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Running`
+
+### `ResolveInboundPeerIdClaimOwedByAnotherRetired`
+- From: `Retired`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_or_message_holds_id`
+  - `owed_answer_holds_id_for_another`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Retired`
+
+### `ResolveInboundPeerIdClaimOwedByAnotherStopped`
+- From: `Stopped`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_or_message_holds_id`
+  - `owed_answer_holds_id_for_another`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Stopped`
+
+### `ResolveInboundPeerIdClaimOwedByAnotherDestroyed`
+- From: `Destroyed`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `no_request_or_message_holds_id`
+  - `owed_answer_holds_id_for_another`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Destroyed`
+
+### `ResolveInboundPeerIdClaimUnclaimedInitializing`
+- From: `Initializing`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `nothing_holds_id`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Initializing`
+
+### `ResolveInboundPeerIdClaimUnclaimedIdle`
+- From: `Idle`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `nothing_holds_id`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Idle`
+
+### `ResolveInboundPeerIdClaimUnclaimedAttached`
+- From: `Attached`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `nothing_holds_id`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Attached`
+
+### `ResolveInboundPeerIdClaimUnclaimedRunning`
+- From: `Running`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `nothing_holds_id`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Running`
+
+### `ResolveInboundPeerIdClaimUnclaimedRetired`
+- From: `Retired`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `nothing_holds_id`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Retired`
+
+### `ResolveInboundPeerIdClaimUnclaimedStopped`
+- From: `Stopped`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `nothing_holds_id`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Stopped`
+
+### `ResolveInboundPeerIdClaimUnclaimedDestroyed`
+- From: `Destroyed`
+- On: `ResolveInboundPeerIdClaim`(corr_id, sender, is_message)
+- Guards:
+  - `nothing_holds_id`
+- Emits: `InboundPeerIdClaimResolved`
+- To: `Destroyed`
+
+### `PeerInputEndedSettledMessageIdle`
+- From: `Idle`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `ended_with_no_abandon`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `not_marked`
+- To: `Idle`
+
+### `PeerInputEndedSettledMessageAttached`
+- From: `Attached`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `ended_with_no_abandon`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `not_marked`
+- To: `Attached`
+
+### `PeerInputEndedSettledMessageRunning`
+- From: `Running`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `ended_with_no_abandon`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `not_marked`
+- To: `Running`
+
+### `PeerInputEndedSettledMessageRetired`
+- From: `Retired`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `ended_with_no_abandon`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `not_marked`
+- To: `Retired`
+
+### `PeerInputEndedSettledMessageStopped`
+- From: `Stopped`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `ended_with_no_abandon`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `not_marked`
+- To: `Stopped`
+
+### `ForgoLiveContextBootstrapIdle`
+- From: `Idle`
+- On: `ForgoLiveContextBootstrap`(session_id, channel_id, lease_id, reserved_cursor, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)
+- Guards:
+  - `exact_failed_preparation`
+  - `reserved_prefix_is_not_yet_crossed`
+  - `retained_outbox_is_exact_forgone_complement`
+- To: `Idle`
+
+### `ForgoLiveContextBootstrapAttached`
+- From: `Attached`
+- On: `ForgoLiveContextBootstrap`(session_id, channel_id, lease_id, reserved_cursor, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)
+- Guards:
+  - `exact_failed_preparation`
+  - `reserved_prefix_is_not_yet_crossed`
+  - `retained_outbox_is_exact_forgone_complement`
+- To: `Attached`
+
+### `ForgoLiveContextBootstrapRunning`
+- From: `Running`
+- On: `ForgoLiveContextBootstrap`(session_id, channel_id, lease_id, reserved_cursor, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)
+- Guards:
+  - `exact_failed_preparation`
+  - `reserved_prefix_is_not_yet_crossed`
+  - `retained_outbox_is_exact_forgone_complement`
+- To: `Running`
+
+### `DeclareNoActionRecorded`
+- From: `Running`
+- On: `DeclareNoAction`(run_id, reason)
+- Guards:
+  - `run_matches_current`
+  - `turn_waiting_for_ops`
+- To: `Running`
+
+### `ResumeDeclaredNoActionToBoundary`
+- From: `Running`
+- On: `ResumeDeclaredNoAction`(run_id, reason)
+- Guards:
+  - `run_matches_current`
+  - `turn_calling_llm`
+- To: `Running`
+
+### `AdmitUrgentOperatorNoticeIdle`
+- From: `Idle`
+- On: `AdmitUrgentOperatorNotice`(input_id, input_origin)
+- Guards:
+  - `host_origin`
+  - `input_queued_in_the_queue_lane`
+  - `input_is_a_prompt`
+  - `not_yet_a_notice`
+  - `notice_sequence_available`
+- To: `Idle`
+
+### `AdmitUrgentOperatorNoticeAttached`
+- From: `Attached`
+- On: `AdmitUrgentOperatorNotice`(input_id, input_origin)
+- Guards:
+  - `host_origin`
+  - `input_queued_in_the_queue_lane`
+  - `input_is_a_prompt`
+  - `not_yet_a_notice`
+  - `notice_sequence_available`
+- To: `Attached`
+
+### `AdmitUrgentOperatorNoticeRunning`
+- From: `Running`
+- On: `AdmitUrgentOperatorNotice`(input_id, input_origin)
+- Guards:
+  - `host_origin`
+  - `input_queued_in_the_queue_lane`
+  - `input_is_a_prompt`
+  - `not_yet_a_notice`
+  - `notice_sequence_available`
+- To: `Running`
+
+### `AdmitUrgentOperatorNoticeRetired`
+- From: `Retired`
+- On: `AdmitUrgentOperatorNotice`(input_id, input_origin)
+- Guards:
+  - `host_origin`
+  - `input_queued_in_the_queue_lane`
+  - `input_is_a_prompt`
+  - `not_yet_a_notice`
+  - `notice_sequence_available`
+- To: `Retired`
+
+### `AdmitUrgentOperatorNoticeStopped`
+- From: `Stopped`
+- On: `AdmitUrgentOperatorNotice`(input_id, input_origin)
+- Guards:
+  - `host_origin`
+  - `input_queued_in_the_queue_lane`
+  - `input_is_a_prompt`
+  - `not_yet_a_notice`
+  - `notice_sequence_available`
+- To: `Stopped`
+
+### `RecoverOperatorNoticeIdle`
+- From: `Idle`
+- On: `RecoverOperatorNotice`(input_id, phase, admission_sequence)
+- Guards:
+  - `input_tracked`
+- To: `Idle`
+
+### `RecoverOperatorNoticeAttached`
+- From: `Attached`
+- On: `RecoverOperatorNotice`(input_id, phase, admission_sequence)
+- Guards:
+  - `input_tracked`
+- To: `Attached`
+
+### `RecoverOperatorNoticeRunning`
+- From: `Running`
+- On: `RecoverOperatorNotice`(input_id, phase, admission_sequence)
+- Guards:
+  - `input_tracked`
+- To: `Running`
+
+### `RecoverOperatorNoticeRetired`
+- From: `Retired`
+- On: `RecoverOperatorNotice`(input_id, phase, admission_sequence)
+- Guards:
+  - `input_tracked`
+- To: `Retired`
+
+### `RecoverOperatorNoticeStopped`
+- From: `Stopped`
+- On: `RecoverOperatorNotice`(input_id, phase, admission_sequence)
+- Guards:
+  - `input_tracked`
+- To: `Stopped`
+
+### `RecoverInputAcknowledgementIdle`
+- From: `Idle`
+- On: `RecoverInputAcknowledgement`(input_id)
+- Guards:
+  - `input_tracked`
+- To: `Idle`
+
+### `RecoverInputAcknowledgementAttached`
+- From: `Attached`
+- On: `RecoverInputAcknowledgement`(input_id)
+- Guards:
+  - `input_tracked`
+- To: `Attached`
+
+### `RecoverInputAcknowledgementRunning`
+- From: `Running`
+- On: `RecoverInputAcknowledgement`(input_id)
+- Guards:
+  - `input_tracked`
+- To: `Running`
+
+### `RecoverInputAcknowledgementRetired`
+- From: `Retired`
+- On: `RecoverInputAcknowledgement`(input_id)
+- Guards:
+  - `input_tracked`
+- To: `Retired`
+
+### `RecoverInputAcknowledgementStopped`
+- From: `Stopped`
+- On: `RecoverInputAcknowledgement`(input_id)
+- Guards:
+  - `input_tracked`
+- To: `Stopped`
+
+### `AcknowledgeInputIdle`
+- From: `Idle`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_tracked`
+  - `a_run_took_the_input`
+- Emits: `InputAcknowledgeResolved`
+- To: `Idle`
+
+### `AcknowledgeInputAttached`
+- From: `Attached`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_tracked`
+  - `a_run_took_the_input`
+- Emits: `InputAcknowledgeResolved`
+- To: `Attached`
+
+### `AcknowledgeInputRunning`
+- From: `Running`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_tracked`
+  - `a_run_took_the_input`
+- Emits: `InputAcknowledgeResolved`
+- To: `Running`
+
+### `AcknowledgeInputRetired`
+- From: `Retired`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_tracked`
+  - `a_run_took_the_input`
+- Emits: `InputAcknowledgeResolved`
+- To: `Retired`
+
+### `AcknowledgeInputStopped`
+- From: `Stopped`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_tracked`
+  - `a_run_took_the_input`
+- Emits: `InputAcknowledgeResolved`
+- To: `Stopped`
+
+### `AcknowledgeInputAlreadyAcknowledgedInitializing`
+- From: `Initializing`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `already_acknowledged`
+- Emits: `InputAcknowledgeResolved`
+- To: `Initializing`
+
+### `AcknowledgeInputAlreadyAcknowledgedIdle`
+- From: `Idle`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `already_acknowledged`
+- Emits: `InputAcknowledgeResolved`
+- To: `Idle`
+
+### `AcknowledgeInputAlreadyAcknowledgedAttached`
+- From: `Attached`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `already_acknowledged`
+- Emits: `InputAcknowledgeResolved`
+- To: `Attached`
+
+### `AcknowledgeInputAlreadyAcknowledgedRunning`
+- From: `Running`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `already_acknowledged`
+- Emits: `InputAcknowledgeResolved`
+- To: `Running`
+
+### `AcknowledgeInputAlreadyAcknowledgedRetired`
+- From: `Retired`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `already_acknowledged`
+- Emits: `InputAcknowledgeResolved`
+- To: `Retired`
+
+### `AcknowledgeInputAlreadyAcknowledgedStopped`
+- From: `Stopped`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `already_acknowledged`
+- Emits: `InputAcknowledgeResolved`
+- To: `Stopped`
+
+### `AcknowledgeInputAlreadyAcknowledgedDestroyed`
+- From: `Destroyed`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `already_acknowledged`
+- Emits: `InputAcknowledgeResolved`
+- To: `Destroyed`
+
+### `AcknowledgeInputNotToldInitializing`
+- From: `Initializing`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `no_run_took_the_input`
+  - `not_a_told_notice`
+- Emits: `InputAcknowledgeResolved`
+- To: `Initializing`
+
+### `AcknowledgeInputNotToldIdle`
+- From: `Idle`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `no_run_took_the_input`
+  - `not_a_told_notice`
+- Emits: `InputAcknowledgeResolved`
+- To: `Idle`
+
+### `AcknowledgeInputNotToldAttached`
+- From: `Attached`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `no_run_took_the_input`
+  - `not_a_told_notice`
+- Emits: `InputAcknowledgeResolved`
+- To: `Attached`
+
+### `AcknowledgeInputNotToldRunning`
+- From: `Running`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `no_run_took_the_input`
+  - `not_a_told_notice`
+- Emits: `InputAcknowledgeResolved`
+- To: `Running`
+
+### `AcknowledgeInputNotToldRetired`
+- From: `Retired`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `no_run_took_the_input`
+  - `not_a_told_notice`
+- Emits: `InputAcknowledgeResolved`
+- To: `Retired`
+
+### `AcknowledgeInputNotToldStopped`
+- From: `Stopped`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `no_run_took_the_input`
+  - `not_a_told_notice`
+- Emits: `InputAcknowledgeResolved`
+- To: `Stopped`
+
+### `AcknowledgeInputNotToldDestroyed`
+- From: `Destroyed`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `no_run_took_the_input`
+  - `not_a_told_notice`
+- Emits: `InputAcknowledgeResolved`
+- To: `Destroyed`
+
+### `AcknowledgeInputUntrackedInitializing`
+- From: `Initializing`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_untracked`
+- Emits: `InputAcknowledgeResolved`
+- To: `Initializing`
+
+### `AcknowledgeInputUntrackedIdle`
+- From: `Idle`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_untracked`
+- Emits: `InputAcknowledgeResolved`
+- To: `Idle`
+
+### `AcknowledgeInputUntrackedAttached`
+- From: `Attached`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_untracked`
+- Emits: `InputAcknowledgeResolved`
+- To: `Attached`
+
+### `AcknowledgeInputUntrackedRunning`
+- From: `Running`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_untracked`
+- Emits: `InputAcknowledgeResolved`
+- To: `Running`
+
+### `AcknowledgeInputUntrackedRetired`
+- From: `Retired`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_untracked`
+- Emits: `InputAcknowledgeResolved`
+- To: `Retired`
+
+### `AcknowledgeInputUntrackedStopped`
+- From: `Stopped`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_untracked`
+- Emits: `InputAcknowledgeResolved`
+- To: `Stopped`
+
+### `AcknowledgeInputUntrackedDestroyed`
+- From: `Destroyed`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_untracked`
+- Emits: `InputAcknowledgeResolved`
+- To: `Destroyed`
+
+### `AcknowledgeInputClosedInitializing`
+- From: `Initializing`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_tracked`
+  - `a_run_took_the_input`
+- Emits: `InputAcknowledgeResolved`
+- To: `Initializing`
+
+### `AcknowledgeInputClosedDestroyed`
+- From: `Destroyed`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_tracked`
+  - `a_run_took_the_input`
+- Emits: `InputAcknowledgeResolved`
+- To: `Destroyed`
+
+### `PeerSendRecordedRecordingAIdle`
+- From: `Idle`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_a`
+  - `not_recorded`
+- To: `Idle`
+
+### `PeerSendRecordedRecordingAAttached`
+- From: `Attached`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_a`
+  - `not_recorded`
+- To: `Attached`
+
+### `PeerSendRecordedRecordingARunning`
+- From: `Running`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_a`
+  - `not_recorded`
+- To: `Running`
+
+### `PeerSendRecordedRecordingARetired`
+- From: `Retired`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_a`
+  - `not_recorded`
+- To: `Retired`
+
+### `PeerSendRecordedRecordingAStopped`
+- From: `Stopped`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_a`
+  - `not_recorded`
+- To: `Stopped`
+
+### `PeerSendRecordedRecordingBIdle`
+- From: `Idle`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_b`
+  - `not_recorded`
+- To: `Idle`
+
+### `PeerSendRecordedRecordingBAttached`
+- From: `Attached`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_b`
+  - `not_recorded`
+- To: `Attached`
+
+### `PeerSendRecordedRecordingBRunning`
+- From: `Running`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_b`
+  - `not_recorded`
+- To: `Running`
+
+### `PeerSendRecordedRecordingBRetired`
+- From: `Retired`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_b`
+  - `not_recorded`
+- To: `Retired`
+
+### `PeerSendRecordedRecordingBStopped`
+- From: `Stopped`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_b`
+  - `not_recorded`
+- To: `Stopped`
+
+### `PeerSendStateObservedInAIdle`
+- From: `Idle`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Idle`
+
+### `PeerSendStateObservedInAAttached`
+- From: `Attached`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Attached`
+
+### `PeerSendStateObservedInARunning`
+- From: `Running`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Running`
+
+### `PeerSendStateObservedInARetired`
+- From: `Retired`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Retired`
+
+### `PeerSendStateObservedInAStopped`
+- From: `Stopped`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Stopped`
+
+### `PeerSendStateObservedInBIdle`
+- From: `Idle`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `not_recorded_in_a`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Idle`
+
+### `PeerSendStateObservedInBAttached`
+- From: `Attached`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `not_recorded_in_a`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Attached`
+
+### `PeerSendStateObservedInBRunning`
+- From: `Running`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `not_recorded_in_a`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Running`
+
+### `PeerSendStateObservedInBRetired`
+- From: `Retired`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `not_recorded_in_a`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Retired`
+
+### `PeerSendStateObservedInBStopped`
+- From: `Stopped`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `not_recorded_in_a`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Stopped`
+
+### `RecordRecoveryDiscardedCursorInputInitializing`
+- From: `Initializing`
+- On: `RecordRecoveryDiscardedCursorInput`(run_id, input_id)
+- Guards:
+  - `run_is_resumable`
+  - `input_not_tracked`
+- To: `Initializing`
+
+### `RecordRecoveryDiscardedCursorInputIdle`
+- From: `Idle`
+- On: `RecordRecoveryDiscardedCursorInput`(run_id, input_id)
+- Guards:
+  - `run_is_resumable`
+  - `input_not_tracked`
+- To: `Idle`
+
+### `RecordRecoveryDiscardedCursorInputAttached`
+- From: `Attached`
+- On: `RecordRecoveryDiscardedCursorInput`(run_id, input_id)
+- Guards:
+  - `run_is_resumable`
+  - `input_not_tracked`
+- To: `Attached`
+
 ## Coverage
 ### Code Anchors
+- `meerkat_machine_peer_send_record` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/handles/peer_interaction.rs` — the session's record of its own peer sends: record_peer_send fires PeerSendRecorded when a send returns and observe_peer_send_state fires PeerSendStateObserved for a state its addressee reported, through the generated authority, in every phase and in both generations of the record
 - `meerkat_machine` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/mod.rs` — authoritative MeerkatMachine command dispatch and state ownership for initialize, recover initializing, register, unregister, deferred session stage, deferred session keep-alive update, deferred session promotion, deferred session archive, deferred session drop, mob operator access resolution/restoration/profile mutation/create scope/manage scope/spawn-profile scope, reconfigure, stage filters and tools, prepare bindings, drain, interrupt, cancel boundary, cancellation, abort, wait, ingest, publish event, accept input, recover input lifecycle, classify input terminality, classify envelope, append/context starts, run preparation, primitive applied conversation/immediate, enter extraction, extraction validation passed/failed retry/exhausted, recoverable/fatal failure, retry requested, budget exhausted, steer accepted, increment attempt count, rollback staged, consume on accept, commit, fail, pending/call/finalize tool surface, retire/retired, runtime Reset, stop/stopped executor, destroy/destroyed, ensure executor, runtime notice, silent intents, recycle, MCP server lifecycle, peer ready operation, peer request, peer response, peer ingress, peer endpoint projection, session context advancement, interaction stream, product turn, ingress, supervisor trust-edge publication/revocation, trust reconcile, ops barrier, local endpoint, admission, completion, completion consumer cursors, compaction, submit op event, progress reported op, terminate op, resolve op lifecycle transition rejected feedback, notify op watcher, recover op record, classify operation terminality, classify recovered operation record, recover ops completion cursor, recover/advance completion consumer cursors, evict completed op, collect completed op, collect/enqueue, terminal records, model routing status, set model routing baseline, finite switch turn, until changed switch turn, assistant turn admission, image operation begin activate complete restore, routing approval, routing denial, scoped override, sync visibility revisions, and persistent reconfigure
 - `meerkat_public_surface` (machine `MeerkatMachine`): `crates/meerkat/src/meerkat_machine.rs` — MeerkatMachine snapshot/diagnostic facade
+- `meerkat_untold_end_snapshot_retention` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/session_management.rs` — the unregister's durability verdict asks the session's operations registry whether an end is untold (RuntimeOpsLifecycleRegistry::completion_notice_owed applies ClassifyCompletionNoticeOwed to the registry's own instance) and stages ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd in place of ResolveRuntimeOpsLifecycleDurability when one is, so the operations snapshot is kept for the next registration
+- `recovery_discarded_cursor_record` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/driver/ephemeral.rs` — the registration's record of the stored run cursor's inputs that its input recovery discarded, taken only for the run the machine has marked resumable and never for an input it tracks (record_recovery_discarded_cursor_input)
+- `meerkat_recovered_operation_a_job_record_tells` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/ops_lifecycle.rs` — the recovery of a stored operations snapshot asks ClassifyRecoveredOperationRecord with each record's typed source (RuntimeOpsLifecycleRegistry::from_recovered) and restores neither the record nor the feed row of an ended background tool operation whose source is a detached job: that job's own record tells its end to the session built again
+- `meerkat_live_context_append_ambiguous_after_close` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/runtime_control.rs` — the resolution of a context append whose delivery was ambiguous on a Live channel whose close custody is already revoked: resolve_live_context_append fires ResolveLiveContextAppend with the Ambiguous observation through the generated authority, and the machine spends the append without advancing the cursor, retrying it or authorizing a replacement channel
 
 ### Scenarios
 - `bind-run-boundary-terminal` — runtime binds, runs work, applies a boundary, and reports a terminal outcome

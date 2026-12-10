@@ -36,6 +36,22 @@ use support::{ScriptedCouncilClient, ScriptedTurn, TurnGate, last_user_text, par
 /// to be cut).
 const ROW_BOUND: Duration = Duration::from_mins(2);
 
+/// The wait of a call whose run a row holds at its limit with the helper's
+/// turn in flight and the call still waiting. The wait counts from the
+/// call's entry into the tool, so the implicit mob's creation, the helper's
+/// seat and its turn's admission all have to fit in it: a limit that
+/// elapses before the turn is admitted answers the call at once
+/// (`end_pending`), and the run reaches the row's hold only afterwards. On
+/// an idle host that start takes about a tenth of a second; on a loaded
+/// runner it outlasted a wait of 5 s (CI job 146980086332). The rows use
+/// the least wait the tool itself gives a nested call to seat a helper in,
+/// and wait it out.
+const HELD_RUN_WAIT_SECS: u64 = 30;
+
+/// The work guard a mob holds for the tail of a member turn it admitted:
+/// the task that hands the turn's terminal to whoever waits for the turn.
+const MEMBER_TURN_TAIL: &str = "member_turn_tail";
+
 /// A host tool that never answers: a helper's slow tool.
 const HOST_WAIT: &str = "host_wait";
 
@@ -491,6 +507,54 @@ async fn wait_no_foreground_owner(mob: &MobHandle, why: &str) {
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+}
+
+/// Whether `mob` still owes the waiter of a member turn that turn's
+/// terminal.
+fn owes_a_turn_its_terminal(mob: &MobHandle) -> bool {
+    mob.open_work_guard_labels_for_test()
+        .contains(&MEMBER_TURN_TAIL)
+}
+
+/// Wait until the turn of the one helper `mob` runs is over for the run that
+/// waits for it: the run has the turn's terminal.
+///
+/// The helper's reply in its status (`output_preview`) does not say that. A
+/// session publishes its last reply as soon as its agent's run has returned;
+/// the runtime commits the turn after that, and the mob hands the committed
+/// terminal to the turn's waiter after that again. A run that is let go on
+/// the reply alone issues its cancel, may not find the terminal in the
+/// quarter of a second it rereads it for, and then answers its limit
+/// (`cancelled_and_retired`). The mob hands the terminal over in the tail of
+/// the turn's admission, under a work guard it takes when it admits the turn
+/// and settles once the waiter has the terminal: no such guard is open once
+/// the turn is over for the run.
+async fn wait_helpers_turn_over_for_its_run(mob: &MobHandle, why: &str) {
+    let started = Instant::now();
+    while owes_a_turn_its_terminal(mob) {
+        assert!(
+            started.elapsed() < ROW_BOUND,
+            "the helper's turn is not over for its run after {:?} ({why}): the mob's open work \
+             guards are {:?}",
+            started.elapsed(),
+            mob.open_work_guard_labels_for_test()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// The call `id` still waits for its run: no model was given its result.
+/// Checked just before a row lets its held run go. A call that has its
+/// answer by then was answered without the run: its wait ran out before its
+/// helper's turn was admitted, or the row held the run longer than the call
+/// waits for its helper's end. Either way the row's case did not come about,
+/// and the answer the row would go on to read is the limit's.
+fn assert_call_still_waits(rig: &Rig, id: &str) {
+    let answered = rig.script.results.lock().unwrap().get(id).cloned();
+    assert!(
+        answered.is_none(),
+        "call `{id}` was answered before its held run was let go: {answered:?}"
+    );
 }
 
 /// The typed data of a `delegate` error, from the result the model saw.
@@ -1032,6 +1096,10 @@ async fn a_caller_interrupted_at_any_point_leaves_no_helper_seated() {
 /// but the helper's turn completed before the cancel landed: the call is
 /// answered the completed result, and the helper is retired as after any
 /// completed call.
+///
+/// The turn has completed for the run when the run has its terminal, not
+/// when the helper's reply shows in its status: see
+/// [`wait_helpers_turn_over_for_its_run`].
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_helper_that_finishes_as_the_limit_fires_is_answered_its_result() {
     let rig = Rig::new().await;
@@ -1042,35 +1110,23 @@ async fn a_helper_that_finishes_as_the_limit_fires_is_answered_its_result() {
             "call",
             &hang("photo-finish"),
             "photo-finish",
-            Some(5),
+            Some(HELD_RUN_WAIT_SECS),
         )])
         .await;
     tokio::time::timeout(ROW_BOUND, reached)
         .await
         .expect("the run reaches its limit")
         .expect("the run is held at its limit");
+    let implicit = rig.implicit().await;
+    assert!(
+        owes_a_turn_its_terminal(&implicit),
+        "the run is held with its helper's turn in flight: the mob's open work guards are {:?}",
+        implicit.open_work_guard_labels_for_test()
+    );
     // The helper's turn completes while the run is held before its cancel.
     rig.script.gate("photo-finish").open();
-    let implicit = rig.implicit().await;
-    let finished = Instant::now();
-    loop {
-        let status = implicit
-            .member_status(&AgentIdentity::from("photo-finish"))
-            .await
-            .expect("helper status");
-        if status
-            .output_preview
-            .as_deref()
-            .is_some_and(|text| text.contains("late answer"))
-        {
-            break;
-        }
-        assert!(
-            finished.elapsed() < ROW_BOUND,
-            "the helper's turn did not complete: {status:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    wait_helpers_turn_over_for_its_run(&implicit, "its model answered").await;
+    assert_call_still_waits(&rig, "call");
     let _ = release.send(());
 
     let result = rig.result_of("call").await;
@@ -1099,52 +1155,50 @@ async fn a_helper_that_finishes_as_the_limit_fires_is_answered_its_result() {
 /// host's idle unload asks; the run still owes the helper's retirement. The
 /// unload does not close the mob under the run: the call is answered the
 /// completed result with no retirement owed, and the helper is retired.
+///
+/// The turn has completed for the run when the run has its terminal, not
+/// when the helper's reply shows in its status: see
+/// [`wait_helpers_turn_over_for_its_run`].
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_idle_unload_before_a_helpers_retirement_leaves_no_helper_seated() {
     let rig = Rig::unloading_idle_mobs().await;
-    let helper = AgentIdentity::from("held-through-unload");
-    let (reached, release) = meerkat_mob::hold_delegation_limit_for_test(helper.clone());
+    let (reached, release) =
+        meerkat_mob::hold_delegation_limit_for_test(AgentIdentity::from("held-through-unload"));
     let turn = rig
         .parent_calls(&[delegate_call(
             "call",
             &hang("held-through-unload"),
             "held-through-unload",
-            Some(5),
+            Some(HELD_RUN_WAIT_SECS),
         )])
         .await;
     tokio::time::timeout(ROW_BOUND, reached)
         .await
         .expect("the run reaches its limit")
         .expect("the run is held at its limit");
-    // The helper's turn completes while the run is held before its cancel.
-    rig.script.gate("held-through-unload").open();
     let implicit_id = rig.implicit_mob_id().await;
-    let finished = Instant::now();
-    loop {
-        let status = rig
+    {
+        // No handle of the mob is kept over the unload pass below.
+        let implicit = rig
             .state
             .handle_for(&implicit_id)
             .await
-            .expect("implicit mob")
-            .member_status(&helper)
-            .await
-            .expect("helper status");
-        if status
-            .output_preview
-            .as_deref()
-            .is_some_and(|text| text.contains("late answer"))
-        {
-            break;
-        }
+            .expect("implicit mob");
         assert!(
-            finished.elapsed() < ROW_BOUND,
-            "the helper's turn did not complete: {status:?}"
+            owes_a_turn_its_terminal(&implicit),
+            "the run is held with its helper's turn in flight: the mob's open work guards are \
+             {:?}",
+            implicit.open_work_guard_labels_for_test()
         );
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        // The helper's turn completes while the run is held before its
+        // cancel.
+        rig.script.gate("held-through-unload").open();
+        wait_helpers_turn_over_for_its_run(&implicit, "its model answered").await;
     }
     // One pass of the host's idle unload while the run is held: the helper
     // is seated, its turn is over, and its retirement is still owed.
     let unloaded = rig.state.unload_idle_mobs_for_tests().await;
+    assert_call_still_waits(&rig, "call");
     let _ = release.send(());
 
     let result = rig.result_of("call").await;
@@ -1195,6 +1249,385 @@ async fn an_idle_unload_before_a_helpers_retirement_leaves_no_helper_seated() {
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    rig.teardown().await;
+}
+
+/// The members of a `delegate` result whose helper was retired before the
+/// call answered, in order: what the tool returned before a result could
+/// come with a retirement that is still under way.
+const PLAIN_RESULT_KEYS: [&str; 13] = [
+    "agent_identity",
+    "bounded_result",
+    "max_run_secs",
+    "member_ref",
+    "mob_id",
+    "output",
+    "retirement_error",
+    "session_id",
+    "tokens_used",
+    "tool_calls",
+    "turns",
+    "usage",
+    "wired",
+];
+
+/// The members a `delegate` answer names, sorted.
+fn answer_keys(payload: &Value) -> Vec<String> {
+    let mut keys: Vec<String> = payload
+        .as_object()
+        .unwrap_or_else(|| panic!("a delegate answer is an object: {payload}"))
+        .keys()
+        .cloned()
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// [`PLAIN_RESULT_KEYS`] and `more`, sorted.
+fn plain_result_keys_and(more: &[&str]) -> Vec<String> {
+    let mut keys: Vec<String> = PLAIN_RESULT_KEYS
+        .iter()
+        .chain(more)
+        .map(|key| (*key).to_string())
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// A helper whose turn completed, and a retirement that does not end while
+/// the call waits. The run has the turn's terminal and is held before it
+/// retires the helper, as a retirement that waits on a slow store holds it;
+/// the call's wait ends. The call is answered the helper's result, and the
+/// result says that the helper's end was still under way and how to look at
+/// it. It used to be answered `end_pending` with no result, and the
+/// completed turn was only logged.
+///
+/// The result brings the session the manage scope over its implicit mob, as
+/// any result does, so the caller can read the helper that is still seated;
+/// the retirement goes on without the call, and the helper is gone once it
+/// is let go.
+///
+/// The wait is 30 s, the least wait the tool gives a nested call to seat a
+/// helper in (see [`HELD_RUN_WAIT_SECS`]): the helper's start and its whole
+/// turn have to fit in it. The row waits it out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_completed_helper_whose_retirement_outlasts_the_wait_is_answered_its_result() {
+    let mut config = meerkat::Config::default();
+    // Wait 30 s, then 7.5 s for the helper's end, under a bound of 40 s.
+    config
+        .tools
+        .tool_timeouts
+        .insert("delegate".to_string(), Duration::from_secs(40));
+    let rig = Rig::with_config(config).await;
+    let (reached, release) =
+        meerkat_mob::hold_delegation_retirement_for_test(AgentIdentity::from("finished"));
+    let turn = rig
+        .parent_calls(&[delegate_call("call", "say hello", "finished", None)])
+        .await;
+    tokio::time::timeout(ROW_BOUND, reached)
+        .await
+        .expect("the helper's turn completes")
+        .expect("the run is held before its helper's retirement");
+    let implicit_id = rig.implicit_mob_id().await;
+    let implicit = rig.implicit().await;
+    assert!(
+        is_member(&implicit, "finished").await,
+        "the helper is seated while its retirement is held"
+    );
+    assert_call_still_waits(&rig, "call");
+
+    // The call's wait ends with the helper's retirement still held.
+    let result = rig.result_of("call").await;
+    let payload: Value = serde_json::from_str(&result).expect("delegate answer JSON");
+    assert!(
+        payload.get("error").is_none(),
+        "a helper whose turn completed is answered its result, whatever its retirement does: \
+         {result}"
+    );
+    assert_eq!(payload["output"], "quick answer", "{result}");
+    assert_eq!(payload["mob_id"], implicit_id.as_str(), "{result}");
+    assert_eq!(
+        payload["helper"], "end_pending",
+        "the result says that the helper's end was still under way: {result}"
+    );
+    assert!(
+        payload["retirement_error"].is_null(),
+        "a retirement that has not ended has not failed: {result}"
+    );
+    assert_eq!(
+        answer_keys(&payload),
+        plain_result_keys_and(&["helper", "system_notice"]),
+        "{result}"
+    );
+    let notice = payload["system_notice"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the result says what to do about the helper: {result}"));
+    for needle in [
+        "mob_check_member",
+        "mob_retire_member",
+        implicit_id.as_str(),
+        "finished",
+    ] {
+        assert!(notice.contains(needle), "{needle} missing from: {notice}");
+    }
+    assert!(
+        is_member(&implicit, "finished").await,
+        "the helper is still seated when the call answers"
+    );
+    finish(turn, "the calling turn").await;
+
+    // The result brought the manage scope: the caller reads the helper that
+    // is still seated.
+    let turn = rig
+        .parent_calls(&[member_tool_call(
+            "check-seated",
+            "mob_check_member",
+            &implicit_id,
+            "finished",
+        )])
+        .await;
+    let checked: Value =
+        serde_json::from_str(&rig.result_of("check-seated").await).expect("status JSON");
+    assert!(
+        checked.get("error").is_none(),
+        "the caller reads the seated helper: {checked}"
+    );
+    finish(turn, "the checking turn").await;
+
+    // The retirement goes on without the call.
+    let _ = release.send(());
+    wait_gone(&implicit, "finished", "its retirement was let go").await;
+    let turn = rig
+        .parent_calls(&[member_tool_call(
+            "check-gone",
+            "mob_check_member",
+            &implicit_id,
+            "finished",
+        )])
+        .await;
+    let gone: Value = serde_json::from_str(&rig.result_of("check-gone").await).expect("error JSON");
+    assert_eq!(gone["data"]["kind"], "member_retired", "{gone}");
+    finish(turn, "the second checking turn").await;
+    wait_no_foreground_owner(&implicit, "the run retired its helper").await;
+    rig.teardown().await;
+}
+
+/// How many `delegate` calls the mob's log records as operator actions.
+async fn delegate_records(mob: &MobHandle) -> usize {
+    mob.events()
+        .replay_all()
+        .await
+        .expect("replay the mob's events")
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                &event.kind,
+                meerkat_mob::MobEventKind::OperatorActionRecorded { tool_name, .. }
+                    if tool_name == "delegate"
+            )
+        })
+        .count()
+}
+
+/// A pending result does not wait for the record of the call. The helper's
+/// turn completed and its retirement is held, as in the row above, and the
+/// record the tool appends to the mob's log for a call that succeeded is
+/// held too, as a mob whose actor is busy holds it. The call's wait ends:
+/// the call is answered the helper's result when its wait for the helper's
+/// end is over, inside its own bound. It used to wait for the record first,
+/// so a record held past the bound turned the result into the loop's
+/// timeout of the call. The record is still made, on a task of its own: it
+/// is written once it is let go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pending_result_does_not_wait_for_the_record_of_the_call() {
+    let mut config = meerkat::Config::default();
+    // Wait 30 s, then 7.5 s for the helper's end, under a bound of 40 s.
+    config
+        .tools
+        .tool_timeouts
+        .insert("delegate".to_string(), Duration::from_secs(40));
+    let rig = Rig::with_config(config).await;
+    let (reached, release) =
+        meerkat_mob::hold_delegation_retirement_for_test(AgentIdentity::from("finished"));
+    let turn = rig
+        .parent_calls(&[delegate_call("call", "say hello", "finished", None)])
+        .await;
+    tokio::time::timeout(ROW_BOUND, reached)
+        .await
+        .expect("the helper's turn completes")
+        .expect("the run is held before its helper's retirement");
+    let implicit_id = rig.implicit_mob_id().await;
+    let implicit = rig.implicit().await;
+    let (record_reached, record_release) =
+        MobHandle::arm_operator_action_provenance_test_gate(implicit_id.clone());
+    assert_call_still_waits(&rig, "call");
+
+    // The call's wait ends with the helper's retirement and the record of
+    // the call both held.
+    let result = rig.result_of("call").await;
+    let payload: Value = serde_json::from_str(&result).expect("delegate answer JSON");
+    assert!(
+        payload.get("error").is_none(),
+        "a pending result is returned inside the call's own bound, whatever holds the record \
+         of the call: {result}"
+    );
+    assert_eq!(payload["output"], "quick answer", "{result}");
+    assert_eq!(payload["helper"], "end_pending", "{result}");
+    finish(turn, "the calling turn").await;
+
+    // The record is made on a task of its own: it has reached the mob, and
+    // nothing is written while it is held.
+    tokio::time::timeout(ROW_BOUND, record_reached)
+        .await
+        .expect("the record of the call is on its way after the answer")
+        .expect("the record reaches the mob");
+    assert_eq!(
+        delegate_records(&implicit).await,
+        0,
+        "the record of the call is held"
+    );
+    let _ = record_release.send(());
+    tokio::time::timeout(ROW_BOUND, async {
+        while delegate_records(&implicit).await == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the record of the call is written once it is let go");
+    assert_eq!(
+        delegate_records(&implicit).await,
+        1,
+        "the call is recorded once"
+    );
+
+    let _ = release.send(());
+    wait_gone(&implicit, "finished", "its retirement was let go").await;
+    wait_no_foreground_owner(&implicit, "the run retired its helper").await;
+    rig.teardown().await;
+}
+
+/// CONTROL: what the last release answers. A helper whose retirement ends
+/// while the call waits is retired when the call answers, and the result
+/// names the members it always named: no `helper`, and a notice only on the
+/// session's first delegate, with the text it always had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delegate_whose_helper_is_retired_in_time_answers_what_it_always_answered() {
+    let rig = Rig::new().await;
+
+    // The session's first delegate: the result also says that its implicit
+    // mob was created.
+    let turn = rig
+        .parent_calls(&[delegate_call("first", "say hello", "first", None)])
+        .await;
+    let result = rig.result_of("first").await;
+    let payload: Value = serde_json::from_str(&result).expect("delegate result JSON");
+    assert_eq!(
+        answer_keys(&payload),
+        plain_result_keys_and(&["system_notice"]),
+        "{result}"
+    );
+    assert_eq!(
+        payload["system_notice"],
+        "Implicit delegation mob created. The exact helper result was captured before \
+         retirement; the implicit mob persists across turns.",
+        "{result}"
+    );
+    assert_eq!(payload["output"], "quick answer", "{result}");
+    assert!(payload["retirement_error"].is_null(), "{result}");
+    let implicit = rig.implicit().await;
+    assert!(
+        !is_member(&implicit, "first").await,
+        "the helper is retired when the call answers"
+    );
+    finish(turn, "the first calling turn").await;
+
+    // A later delegate of the session.
+    let turn = rig
+        .parent_calls(&[delegate_call("second", "say hello", "second", None)])
+        .await;
+    let result = rig.result_of("second").await;
+    let payload: Value = serde_json::from_str(&result).expect("delegate result JSON");
+    assert_eq!(
+        answer_keys(&payload),
+        plain_result_keys_and(&[]),
+        "{result}"
+    );
+    assert_eq!(payload["output"], "quick answer", "{result}");
+    assert!(payload["retirement_error"].is_null(), "{result}");
+    assert!(
+        !is_member(&implicit, "second").await,
+        "the helper is retired when the call answers"
+    );
+    finish(turn, "the second calling turn").await;
+    rig.teardown().await;
+}
+
+/// A helper whose turn completed before the call's wait ended, and a
+/// terminal that reaches the run only after it. The terminal is held on its
+/// way to the run; the wait ends, and the run cancels and retires the
+/// helper. The terminal reaches the run afterwards, and the call is answered
+/// the helper's result, as any completed call is: no `helper` field, no
+/// retirement owed, the helper gone. It used to be answered
+/// `max_run_elapsed` with `cancelled_and_retired` and no result, because the
+/// run read the terminal for a quarter of a second after its cancel and
+/// never again.
+///
+/// The wait is 30 s (see [`HELD_RUN_WAIT_SECS`]): the helper's start and its
+/// whole turn have to fit in it. The row waits it out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_completed_helper_whose_terminal_reaches_the_run_after_the_wait_is_answered_its_result() {
+    let rig = Rig::new().await;
+    let (reached, release) =
+        meerkat_mob::hold_delegation_terminal_for_test(AgentIdentity::from("late-terminal"));
+    let turn = rig
+        .parent_calls(&[delegate_call(
+            "call",
+            "say hello",
+            "late-terminal",
+            Some(HELD_RUN_WAIT_SECS),
+        )])
+        .await;
+    tokio::time::timeout(ROW_BOUND, reached)
+        .await
+        .expect("the helper's turn completes")
+        .expect("the turn's terminal is held on its way to the run");
+    let implicit = rig.implicit().await;
+    assert!(
+        is_member(&implicit, "late-terminal").await,
+        "the helper is seated while its terminal is held"
+    );
+    assert_call_still_waits(&rig, "call");
+
+    // The call's wait ends with the terminal still on its way: the run
+    // cancels and retires the helper.
+    wait_gone(&implicit, "late-terminal", "the call's wait ended").await;
+
+    // The terminal reaches the run only now.
+    let _ = release.send(());
+    let result = rig.result_of("call").await;
+    let payload: Value = serde_json::from_str(&result).expect("delegate answer JSON");
+    assert!(
+        payload.get("error").is_none(),
+        "a helper whose turn completed before the wait ended is answered its result once its \
+         terminal reaches the run: {result}"
+    );
+    assert_eq!(payload["output"], "quick answer", "{result}");
+    assert_eq!(payload["max_run_secs"], HELD_RUN_WAIT_SECS, "{result}");
+    assert_eq!(
+        answer_keys(&payload),
+        plain_result_keys_and(&["system_notice"]),
+        "a result of the session's first delegate, and nothing about the helper's end: {result}"
+    );
+    assert!(
+        payload["retirement_error"].is_null(),
+        "the helper was retired: {result}"
+    );
+    assert!(
+        !is_member(&implicit, "late-terminal").await,
+        "the helper is retired when the call answers"
+    );
+    finish(turn, "the calling turn").await;
+    wait_no_foreground_owner(&implicit, "the run ended its helper").await;
     rig.teardown().await;
 }
 
@@ -1870,9 +2303,9 @@ async fn a_delegate_whose_helper_is_gone_says_that_nothing_is_left_to_do() {
 async fn a_caller_without_manage_scope_is_told_that_the_member_tools_are_refused_for_it() {
     let rig = short_wait_rig().await;
     let (reached, release) =
-        meerkat_mob::hold_delegation_limit_for_test(AgentIdentity::from("kept"));
+        meerkat_mob::hold_delegation_limit_for_test(AgentIdentity::from("denied"));
     let turn = rig
-        .parent_calls(&[delegate_call("call", &hang("kept"), "kept", None)])
+        .parent_calls(&[delegate_call("call", &hang("denied"), "denied", None)])
         .await;
     tokio::time::timeout(ROW_BOUND, reached)
         .await
@@ -1898,13 +2331,13 @@ async fn a_caller_without_manage_scope_is_told_that_the_member_tools_are_refused
     // The helper is still seated, and the ids of the error give no right.
     let implicit_id = rig.implicit_mob_id().await;
     let implicit = rig.implicit().await;
-    assert!(is_member(&implicit, "kept").await, "the helper is seated");
+    assert!(is_member(&implicit, "denied").await, "the helper is seated");
     let turn = rig
         .parent_calls(&[member_tool_call(
             "check-seated",
             "mob_check_member",
             &implicit_id,
-            "kept",
+            "denied",
         )])
         .await;
     let refused: Value =
@@ -1916,19 +2349,19 @@ async fn a_caller_without_manage_scope_is_told_that_the_member_tools_are_refused
     );
     finish(turn, "the checking turn").await;
     assert!(
-        is_member(&implicit, "kept").await,
+        is_member(&implicit, "denied").await,
         "a refused check did nothing to the helper"
     );
 
     // Once the helper is gone, the check is answered without any scope.
     let _ = release.send(());
-    wait_gone(&implicit, "kept", "its end was let go").await;
+    wait_gone(&implicit, "denied", "its end was let go").await;
     let turn = rig
         .parent_calls(&[member_tool_call(
             "check-gone",
             "mob_check_member",
             &implicit_id,
-            "kept",
+            "denied",
         )])
         .await;
     let gone: Value = serde_json::from_str(&rig.result_of("check-gone").await).expect("error JSON");

@@ -2,8 +2,9 @@
 //!
 //! `AgentMobToolSurface` provides the agent-internal mob tools (delegate,
 //! mob_create, mob_destroy, mob_spawn_member, mob_retire_member,
-//! mob_check_member, mob_list_members, mob_list) composed into the tool
-//! gateway by `build_agent()`.
+//! mob_check_member, mob_member_inbox, mob_member_input_cause,
+//! mob_list_members, mob_list) composed
+//! into the tool gateway by `build_agent()`.
 //!
 //! `archive_session_with_mob_cleanup()` is a helper that archives a session
 //! and destroys its owned mobs in a single call.
@@ -61,6 +62,9 @@ pub(crate) const TOOL_FORK_OFF: &str = "fork_off";
 pub(crate) const TOOL_COUNCIL: &str = "council";
 const TOOL_MOB_RETIRE_MEMBER: &str = "mob_retire_member";
 const TOOL_MOB_CHECK_MEMBER: &str = "mob_check_member";
+const TOOL_MOB_MEMBER_INBOX: &str = "mob_member_inbox";
+const TOOL_MOB_MEMBER_INPUT_CAUSE: &str = "mob_member_input_cause";
+const TOOL_MOB_MEMBER_LOAD: &str = "mob_member_load";
 const TOOL_MOB_LIST_MEMBERS: &str = "mob_list_members";
 const TOOL_MOB_LIST: &str = "mob_list";
 const TOOL_MOB_WIRE: &str = "mob_wire";
@@ -412,6 +416,68 @@ struct DelegateRoute {
     auth_binding: Option<meerkat_core::AuthBindingRef>,
 }
 
+/// A member whose seat was read again on the handle for the same incarnation.
+struct ToolCallerMember {
+    handle: MobHandle,
+    seat: crate::SessionMemberMatch,
+    role: ProfileName,
+}
+
+/// A standalone answer requires both a complete hosted lookup and the mint
+/// the session's current actor still holds. Unknown has no permissive arm.
+enum ToolCaller {
+    Member(ToolCallerMember),
+    Standalone,
+}
+
+/// The hosted set can prove a member, not the ownership of a session outside it.
+#[derive(Debug, thiserror::Error)]
+enum ToolCallerLookupError {
+    #[error("the session owner or current member seat could not be verified")]
+    Unverified,
+    /// The session's build names no member, or its stored metadata names
+    /// none, and a complete read of the hosted rosters seats it nowhere. Its
+    /// service attests no standalone actor of it (a session a host resumed,
+    /// or one minted under a supplied id), so no council is convened from
+    /// it. No identity row is its own, so a child it spawns is capped by
+    /// what it sees.
+    #[error("the session names no member and no hosted mob seats it")]
+    NoMember,
+    #[error("the retained session metadata could not be read: {0}")]
+    Metadata(SessionError),
+    #[error("the hosted member lookup failed: {0}")]
+    Lookup(MobError),
+    #[error("the member's mob could not be bound: {0:?}")]
+    Bind(crate::AgentMobLookupRefusal),
+}
+
+/// A binding identifies a member, not the current role. Even a factory
+/// binding cannot make a retained archive, another session or another
+/// owner current. A service without a retained reader supplies no veto.
+fn retained_tool_member_hint<'a>(
+    session: &SessionId,
+    built: Option<&'a meerkat_core::MobMemberBinding>,
+    retained: Option<&'a meerkat_core::PersistedSessionMetadataView>,
+) -> Result<Option<&'a meerkat_core::MobMemberBinding>, ToolCallerLookupError> {
+    let Some(view) = retained else {
+        return Ok(built);
+    };
+    if &view.session_id != session
+        || view
+            .lifecycle_terminal
+            .is_some_and(|fact| fact.is_archived())
+    {
+        return Err(ToolCallerLookupError::Unverified);
+    }
+    let stored = view.mob_member_binding();
+    if let (Some(built), Some(stored)) = (built, stored)
+        && (built.mob_id != stored.mob_id || built.member != stored.member)
+    {
+        return Err(ToolCallerLookupError::Unverified);
+    }
+    Ok(built.or(stored))
+}
+
 /// Agent-internal tool surface for mob delegation and orchestration.
 ///
 /// Composed by `build_agent()` into the tool gateway. Provides 8 tools
@@ -428,6 +494,7 @@ pub struct AgentMobToolSurface {
     effective_authority: Arc<std::sync::RwLock<MobToolAuthorityContext>>,
     parent_tool_access_policy_source: ParentToolAccessPolicySource,
     tools: Arc<[Arc<ToolDef>]>,
+    tool_discovery: meerkat_core::ToolDiscovery,
     owner_bridge_session_id: SessionId,
     /// The model the owning agent was built on. A `delegate` runs its helper
     /// on the session's current route ([`Self::current_route`]); this one
@@ -713,6 +780,7 @@ impl AgentMobToolSurface {
             effective_authority,
             parent_tool_access_policy_source,
             tools,
+            tool_discovery: Default::default(),
             owner_bridge_session_id,
             model,
             provider,
@@ -726,6 +794,12 @@ impl AgentMobToolSurface {
             // v2 injection seam, not an ambient default at call sites.
             control_principal: meerkat_mob::MobControlPrincipal::Owner,
         }
+    }
+
+    /// Configure this source before the factory composes it for the member.
+    fn with_tool_discovery(mut self, discovery: meerkat_core::ToolDiscovery) -> Self {
+        self.tool_discovery = discovery;
+        self
     }
 
     /// Usage instructions for agent mob tools to be added to the system prompt.
@@ -742,6 +816,9 @@ impl AgentMobToolSurface {
          - fork_off: Fork yourself into a durable child that runs one task in the background; you own it\n\
          - mob_retire_member: Archive a member and its session\n\
          - mob_check_member: Check a member's execution status and output\n\
+         - mob_member_inbox: See what a member was sent that is queued, waiting or running, and from whom\n\
+         - mob_member_input_cause: See what one of those inputs answers and what it replaced\n\
+         - mob_member_load: See how loaded a member is: work in flight, deliveries parked, health, and the limit\n\
          - mob_list_members: List all members of a mob\n\
          - mob_list: List all mobs you manage\n\n\
          Use `delegate` for simple one-off helpers. Use explicit mob tools for complex multi-agent workflows."
@@ -1152,6 +1229,188 @@ impl AgentMobToolSurface {
             .await
     }
 
+    /// The restriction a council source restriction puts on a council over
+    /// `sources`, every one of which the existing admission has let through
+    /// before this is asked.
+    ///
+    /// The restriction is an entry of the deny list (`council outside <mob>
+    /// ...`) of an inline profile in the effective definition of the mob
+    /// this surface's session is a member of, read under the profile its
+    /// roster entry holds. A council with a source that entry does not name
+    /// is refused with the answer the admission itself gives
+    /// (`access_denied`), so a caller cannot tell the two apart; the host's
+    /// log names the mob, the profile and the sources. A profile with no
+    /// such entry is admitted as before. A lookup that fails refuses: the
+    /// restriction is never skipped because it could not be read.
+    ///
+    /// A hosted roster speaks only for its own mob. An empty lookup leaves
+    /// admission unchanged only if the session service also attests the exact
+    /// live standalone actor. An absent member binding is not that evidence.
+    /// A member must resolve to one current seat, even if its tools are served
+    /// by another host. The binding identifies the owner, not the current role;
+    /// the role is always read from that seat.
+    ///
+    /// The restriction is read when a council is convened. A council
+    /// admitted before the mob's definition changed keeps running, and its
+    /// recovery does not read the restriction again.
+    ///
+    /// It can only refuse. It reads the convener's own mob and the ids of
+    /// the source mobs; no member, role or roster fact of a source mob.
+    ///
+    /// The refusal is composed here, after MobMachine's own verdict for
+    /// every source, and is not a machine verdict: the machine has no
+    /// input for a profile's deny list.
+    async fn ensure_council_source_restriction_admits(
+        &self,
+        call: ToolCallView<'_>,
+        sources: &[MobId],
+    ) -> Result<(), ToolError> {
+        let caller = self.tool_caller().await.map_err(|error| match error {
+            ToolCallerLookupError::Lookup(error) => Self::map_seat_lookup_error(call, error),
+            _ => ToolError::access_denied(call.name),
+        })?;
+        let ToolCaller::Member(ToolCallerMember { handle, seat, role }) = caller else {
+            return Ok(()); // A verified standalone actor has no member profile.
+        };
+        let outside = handle
+            .definition()
+            .council_sources_outside_restriction(&role, sources);
+        if outside.is_empty() {
+            return Ok(());
+        }
+        tracing::warn!(
+            tool = call.name,
+            mob_id = seat.mob_id.as_str(),
+            profile = role.as_str(),
+            sources = ?outside,
+            "a council is refused: the council source restriction of the convener's profile \
+             does not name these source mobs"
+        );
+        Err(ToolError::access_denied(call.name))
+    }
+
+    /// Never queue a metadata export on the caller: it can be waiting for this
+    /// tool. A factory binding identifies the mob to look for. Without one,
+    /// the retained reader may still name it, for instance after seating.
+    async fn tool_caller(&self) -> Result<ToolCaller, ToolCallerLookupError> {
+        use crate::MemberLookupBinding;
+        use meerkat_core::service::{MobToolSnapshotContext, SessionBuildIntent};
+
+        let session = &self.owner_bridge_session_id;
+        let (built_member, may_read_mint, built_under_this_id) = match &self.snapshot_context {
+            MobToolSnapshotContext::ParentOwned(authority) => {
+                let (built_session, intent, binding) = authority.session_member_binding();
+                if built_session != session {
+                    return Err(ToolCallerLookupError::Unverified);
+                }
+                (binding, matches!(intent, SessionBuildIntent::Mint), true)
+            }
+            _ => (None, true, false),
+        };
+        let service = self.state.session_service();
+        let retained = match service.load_retained_session_metadata(session).await {
+            Ok(view) => view,
+            Err(SessionError::Unsupported(_)) => None,
+            Err(error) => return Err(ToolCallerLookupError::Metadata(error)),
+        };
+        let owner = retained_tool_member_hint(session, built_member, retained.as_ref())?.map_or(
+            MemberLookupBinding::Unavailable,
+            MemberLookupBinding::Member,
+        );
+        // What says the session is no member's: the factory built it under
+        // this id and named no member (a build that resumes a session takes
+        // the member its stored metadata names), or its stored metadata is
+        // read here and names none. An id on a surface that nothing built,
+        // with nothing stored under it, is neither.
+        let known_as_no_member = matches!(owner, MemberLookupBinding::Unavailable)
+            && (built_under_this_id
+                || retained
+                    .as_ref()
+                    .is_some_and(|view| view.session_metadata.is_some()));
+        let mint = if matches!(owner, MemberLookupBinding::Unavailable) && may_read_mint {
+            service.standalone_tool_caller_actor(session).await
+        } else {
+            None
+        };
+        let owner = match mint.as_ref() {
+            Some(actor) => MemberLookupBinding::Standalone(actor),
+            None if known_as_no_member => MemberLookupBinding::NoMemberNamed,
+            None => owner,
+        };
+        // Where a complete read of the hosted rosters seats the session
+        // nowhere and nothing names a member, that fact decides: the session
+        // is no member's, or nothing is known of it.
+        match self.seated_tool_caller(owner).await? {
+            Some(caller) => Ok(caller),
+            None if known_as_no_member => Err(ToolCallerLookupError::NoMember),
+            None => Err(ToolCallerLookupError::Unverified),
+        }
+    }
+
+    /// The member seat or the attested standalone actor `owner` names, read
+    /// again on the hosted rosters. `None` only where that read is complete,
+    /// seats the session nowhere, and `owner` names no member: nothing hosted
+    /// here holds the session, which alone says nothing of whose it is. A
+    /// member `owner` names whose seat is not found is unverified, never
+    /// `None`.
+    async fn seated_tool_caller(
+        &self,
+        owner: crate::MemberLookupBinding<'_>,
+    ) -> Result<Option<ToolCaller>, ToolCallerLookupError> {
+        let session = &self.owner_bridge_session_id;
+        let matches = self
+            .state
+            .session_member_matches_with_binding(session, owner)
+            .await
+            .map_err(ToolCallerLookupError::Lookup)?;
+        if matches.is_empty()
+            && let crate::MemberLookupBinding::Standalone(actor) = owner
+            && actor.session_id() == session
+            && self
+                .state
+                .session_service()
+                .standalone_tool_caller_actor(session)
+                .await
+                .as_ref()
+                == Some(actor)
+            && actor.is_current_standalone_mint()
+        {
+            return Ok(Some(ToolCaller::Standalone));
+        }
+        if matches.is_empty() && !matches!(owner, crate::MemberLookupBinding::Member(_)) {
+            return Ok(None);
+        }
+        let [seat] = <[_; 1]>::try_from(matches).map_err(|_| ToolCallerLookupError::Unverified)?;
+        if let crate::MemberLookupBinding::Member(binding) = owner
+            && (binding.mob_id != seat.mob_id.as_str() || binding.member != seat.identity.as_str())
+        {
+            return Err(ToolCallerLookupError::Unverified);
+        }
+        #[cfg(test)]
+        self.state.park_at("spawn ceiling: the seat is read").await;
+        let handle = self
+            .bound_own_handle(&seat.mob_id)
+            .await
+            .map_err(ToolCallerLookupError::Bind)?;
+        if handle.incarnation() != seat.incarnation {
+            return Err(ToolCallerLookupError::Unverified);
+        }
+        let role = handle
+            .roster()
+            .await
+            .find_by_bridge_session_id(session)
+            .filter(|entry| {
+                entry.agent_identity == seat.identity && entry.generation == seat.generation
+            })
+            .map(|entry| entry.role.clone())
+            .ok_or(ToolCallerLookupError::Unverified)?;
+        Ok(Some(ToolCaller::Member(ToolCallerMember {
+            handle,
+            seat,
+            role,
+        })))
+    }
+
     /// The member this surface's session is bound to in the mob `handle`
     /// serves, if any. Resolved from that mob's roster and the session
     /// binding, never from arguments or from the mob id again.
@@ -1269,6 +1528,57 @@ impl AgentMobToolSurface {
         ))
     }
 
+    /// Whether this surface's caller may view the mob `handle` serves, for
+    /// a standing it asked for: the question a composed standing asks of
+    /// every mob it would read (the mob that was asked about and the mobs
+    /// below it), before the mob is observed.
+    ///
+    /// The caller may view a mob it could read with its own tools: it
+    /// manages the mob as it runs now (the admission `mob_list` and
+    /// `mob_list_members` apply: [`Self::authority_over`] and MobMachine's
+    /// verdict), and the mob's host hides none of the mob's members from
+    /// the caller's member tools. Nothing is granted here and nothing is
+    /// kept; a refusal of either read answers `false`.
+    ///
+    /// The mob's actor is asked nothing for it. MobMachine's verdict is
+    /// taken from its stateless classification
+    /// ([`meerkat_mob::mob_machine_current_mob_admission`]), which is the
+    /// verdict the mob's own machine gives in every phase, and the rest is
+    /// read from the caller's authority, the mob's creation record and its
+    /// roster. So a mob the caller may not view is never waited on: how
+    /// long its actor takes to answer, or whether it answers at all,
+    /// cannot show in the caller's answer.
+    pub(crate) async fn may_view_for_standing(&self, mob_id: &MobId, handle: &MobHandle) -> bool {
+        let handle = handle.clone().with_command_authority(
+            meerkat_mob::CommandAuthority::principal_for_agent(self.control_principal.clone()),
+        );
+        let can_manage_mob = self
+            .authority_over(mob_id, &handle)
+            .await
+            .can_manage_mob(mob_id.as_str(), handle.incarnation());
+        if !matches!(
+            meerkat_mob::mob_machine_current_mob_admission(can_manage_mob),
+            Ok(meerkat_mob::CurrentMobAdmission::Allowed)
+        ) {
+            return false;
+        }
+        if !handle.has_member_tool_audience() {
+            return true;
+        }
+        let roster = handle.roster().await;
+        let caller = roster
+            .find_by_bridge_session_id(&self.owner_bridge_session_id)
+            .map(|entry| entry.agent_identity.clone());
+        let members: Vec<AgentIdentity> = roster
+            .list()
+            .map(|entry| entry.agent_identity.clone())
+            .collect();
+        handle
+            .members_hidden_from(caller.as_ref(), &members)
+            .await
+            .is_empty()
+    }
+
     /// Answers the handle the spawn was admitted against: the spawn acts
     /// through it and never resolves the mob id again.
     async fn ensure_spawn_member_scope(
@@ -1316,15 +1626,102 @@ impl AgentMobToolSurface {
         }
     }
 
+    /// The names kept from a child this session spawns under a ceiling of
+    /// its own visible tools: every tool a row of the identity store could
+    /// give the session's member beyond its profile, whatever the row
+    /// names at the spawn ([`MobHandle::tool_names_kept_from_a_child_of`]).
+    /// A tool choice is the one identity's: the ceiling of a child it
+    /// spawns is what its profile gives, also where the row handed a tool
+    /// back and the member still runs on its earlier build. None for a
+    /// session that is no mob member's (a standalone actor its service
+    /// attests, or a session whose build or stored metadata names no member
+    /// and that no hosted mob seats, such as a standalone session a host
+    /// resumed), and for a member whose identity has no row in the identity
+    /// store.
+    ///
+    /// Refused, typed (`spawn_tool_ceiling_not_known`), when the session's
+    /// seat, its mob, its row or its profile cannot be read, and when
+    /// nothing says whose a session is that no roster seats (an id on a
+    /// surface no factory build made, with nothing stored under it): what a
+    /// row could give beyond the profile is then not known, and a child is
+    /// not given the session's whole visible set in its place. The cause is
+    /// logged whole and the caller is answered a fixed text.
+    async fn tool_names_beyond_own_profile(
+        &self,
+    ) -> Result<std::collections::HashSet<String>, ToolError> {
+        let not_known = |cause: &dyn std::fmt::Display| {
+            tracing::warn!(
+                session = %self.owner_bridge_session_id,
+                cause = %cause,
+                "a spawn's tool ceiling could not be read: the tools the spawning member has \
+                 beyond its profile are not known; the spawn is refused"
+            );
+            ToolError::execution_failed_with_data(
+                "the spawn was refused: the tools this member has beyond its profile could not \
+                 be read, so the child's tool ceiling is not known. The call can be retried; \
+                 the host's log has the cause.",
+                serde_json::json!({ "kind": "spawn_tool_ceiling_not_known" }),
+            )
+        };
+        let caller = match self.tool_caller().await {
+            Ok(caller) => caller,
+            // The session is no member's: no identity row is its own, as
+            // for the standalone actor below. This read asks only what a
+            // row could add; who may convene a council is asked elsewhere,
+            // and is not answered by this.
+            Err(ToolCallerLookupError::NoMember) => {
+                return Ok(std::collections::HashSet::new());
+            }
+            Err(error) => return Err(not_known(&error)),
+        };
+        let ToolCaller::Member(ToolCallerMember { handle, seat, .. }) = caller else {
+            // No identity row belongs to a verified standalone actor. The
+            // parent's actual tool scope and the requested overlays still cap the child.
+            return Ok(std::collections::HashSet::new());
+        };
+        let names = handle
+            .tool_names_kept_from_a_child_of(&seat.identity)
+            .await
+            .map_err(|error| not_known(&error))?;
+        // The row and profile reads can yield. Do not hand on a ceiling read
+        // from the next member that took this identity in the meantime.
+        if handle
+            .member_of_session(&self.owner_bridge_session_id)
+            .await
+            != Some((seat.identity, seat.generation))
+        {
+            return Err(not_known(&ToolCallerLookupError::Unverified));
+        }
+        Ok(names.into_iter().map(String::from).collect())
+    }
+
+    /// The deny set of a child's inherited ceiling: the call's own
+    /// `deny_overlay` and `beyond_profile`, the names a row of the identity
+    /// store could give the spawning member beyond its profile.
+    fn ceiling_deny_set(
+        deny_overlay: Option<&Vec<String>>,
+        beyond_profile: std::collections::HashSet<String>,
+    ) -> Option<std::collections::HashSet<String>> {
+        let mut deny = beyond_profile;
+        deny.extend(deny_overlay.into_iter().flatten().cloned());
+        (deny_overlay.is_some() || !deny.is_empty()).then_some(deny)
+    }
+
     /// Resolve spawn tooling into inherited tool filter and optional override profile.
     ///
     /// - `InheritParent`: snapshot parent's visible tools, apply overlays
     /// - `Minimal`: only comms tools (send, send_message, reply_to_peer,
-    ///   send_request, send_response, peers)
+    ///   send_request, send_response, peers, acknowledge_arrival)
     /// - `Profile`: resolve the profile from inline/realm source; the
     ///   profile decides what the child mounts, and the parent's visible
     ///   tools (with any overlays) cap what it may dispatch, so a
     ///   profile-sourced child never gains a tool its parent cannot see
+    ///
+    /// The parent's visible tools are a ceiling of what its profile gives:
+    /// a tool only a row of the identity store could give the parent is
+    /// kept out of the snapshot, whatever the row names at the spawn, for
+    /// `InheritParent` and for `Profile`
+    /// alike ([`Self::tool_names_beyond_own_profile`]).
     async fn resolve_spawn_tooling(
         &self,
         tooling: &meerkat_mob::SpawnTooling,
@@ -1348,11 +1745,10 @@ impl AgentMobToolSurface {
                         .cloned()
                         .collect::<std::collections::HashSet<String>>()
                 });
-                let deny_set = deny_overlay.as_ref().map(|v| {
-                    v.iter()
-                        .cloned()
-                        .collect::<std::collections::HashSet<String>>()
-                });
+                let deny_set = Self::ceiling_deny_set(
+                    deny_overlay.as_ref(),
+                    self.tool_names_beyond_own_profile().await?,
+                );
                 let filter = provider
                     .authorize_inherited_tool_visibility_with_overlays(
                         allow_set.as_ref(),
@@ -1385,6 +1781,8 @@ impl AgentMobToolSurface {
                     "send_request",
                     "send_response",
                     "peers",
+                    "acknowledge_arrival",
+                    "send_status",
                 ]
                 .into_iter()
                 .map(String::from)
@@ -1458,11 +1856,10 @@ impl AgentMobToolSurface {
                         .cloned()
                         .collect::<std::collections::HashSet<String>>()
                 });
-                let deny_set = deny_overlay.as_ref().map(|v| {
-                    v.iter()
-                        .cloned()
-                        .collect::<std::collections::HashSet<String>>()
-                });
+                let deny_set = Self::ceiling_deny_set(
+                    deny_overlay.as_ref(),
+                    self.tool_names_beyond_own_profile().await?,
+                );
                 let inherited_tool_filter = provider
                     .authorize_inherited_tool_visibility_with_overlays(
                         allow_set.as_ref(),
@@ -1982,16 +2379,125 @@ impl AgentMobToolSurface {
         result["retirement_error"] = json!(execution.retirement_error());
         wait.describe(&mut result);
 
+        let mut notices = Vec::new();
         if first_delegate {
-            let notice = "Implicit delegation mob created. The exact helper result was captured \
-                          before retirement; the implicit mob persists across turns.";
-            result["system_notice"] = json!(notice);
+            notices.push(
+                "Implicit delegation mob created. The exact helper result was captured before \
+                 retirement; the implicit mob persists across turns."
+                    .to_string(),
+            );
+        }
+        // The helper's turn completed, and its retirement had not ended when
+        // the call had to answer. The result is the helper's all the same;
+        // it says that the helper's end is still under way, and what the
+        // caller can do about the helper. No other result says anything of
+        // the helper's end.
+        let pending =
+            execution.helper_retirement() == meerkat_mob::DelegationHelperRetirement::Pending;
+        if pending {
+            result["helper"] = json!(meerkat_mob::DelegationHelperEnd::EndPending.as_str());
+            // What the mob's member tool audience said of the helper when
+            // it was seated, with the labels of its roster row. The helper
+            // may have left the roster by now, and the call's wait is over:
+            // nothing is asked again.
+            let shown = execution.helper_hidden_from_caller() != Some(true);
+            notices.push(Self::delegate_result_end_pending_notice(
+                mob_id, identity, shown,
+            ));
+        }
+        if !notices.is_empty() {
+            result["system_notice"] = json!(notices.join(" "));
         }
 
-        self.record_successful_operator_action(&handle, call.name)
-            .await;
+        if pending {
+            // The call's wait is over, and the record of the call goes
+            // through the mob's actor, which a mob that is slow to retire a
+            // helper may be slow to answer: the call does not wait for it.
+            self.record_successful_operator_action_after_the_answer(&handle, call.name, identity);
+        } else {
+            self.record_successful_operator_action(&handle, call.name)
+                .await;
+        }
 
         Self::encode_result_with_effects(call, result, session_effects)
+    }
+
+    /// [`Self::record_successful_operator_action`] for a call that answers
+    /// without waiting for its record: the append runs to its end on a task
+    /// the state owns (a stand-down joins it), and one that fails is one
+    /// warning that names the member the call was about and the operation.
+    fn record_successful_operator_action_after_the_answer(
+        &self,
+        handle: &meerkat_mob::MobHandle,
+        tool_name: &str,
+        member: &AgentIdentity,
+    ) {
+        let authority_context = self.authority_context_snapshot();
+        let handle = handle.clone();
+        let mob_id = handle.definition().id.clone();
+        let operation = tool_name.to_string();
+        let member = member.clone();
+        let record = {
+            let (mob_id, operation, member) = (mob_id.clone(), operation.clone(), member.clone());
+            async move {
+                if let Err(error) = handle
+                    .record_operator_action_provenance(&operation, &authority_context)
+                    .await
+                {
+                    tracing::warn!(
+                        tool_name = %operation,
+                        mob_id = %mob_id,
+                        member = %member,
+                        error = %error,
+                        "agent mob operator provenance projection append failed after its \
+                         call was answered"
+                    );
+                }
+            }
+        };
+        let admitted = self.state.state_tasks.spawn(
+            crate::state_tasks::StateTaskKind::Owned,
+            "delegate operator provenance",
+            record,
+        );
+        if admitted.is_none() {
+            tracing::warn!(
+                tool_name = %operation,
+                mob_id = %mob_id,
+                member = %member,
+                "agent mob operator provenance projection was not appended: the state admits \
+                 no more work"
+            );
+        }
+    }
+
+    /// What a `delegate` result says about a helper whose retirement had not
+    /// ended when the call had to answer (`helper` is `end_pending`): the
+    /// retirement goes on without the call, and how the caller looks at the
+    /// helper. A result brings the calling session the manage scope over its
+    /// implicit mob, so the member tools reach the helper unless the host's
+    /// member tool audience hides it from the caller (`shown` is false).
+    fn delegate_result_end_pending_notice(
+        mob_id: &MobId,
+        identity: &AgentIdentity,
+        shown: bool,
+    ) -> String {
+        if shown {
+            format!(
+                "The helper's retirement had not finished when this result was returned and goes \
+                 on without this call: mob_check_member with mob_id `{mob_id}` and member_id \
+                 `{identity}` answers member_retired once the helper is gone, and \
+                 mob_retire_member with the same ids retires it if it stays."
+            )
+        } else {
+            format!(
+                "The helper's retirement had not finished when this result was returned and goes \
+                 on without this call: mob_check_member and mob_retire_member do not reach the \
+                 helper for this session (the host's member tool audience does not show it the \
+                 helper), and mob_id `{mob_id}` and member_id `{identity}` are for the host, \
+                 which can retire the helper if it stays."
+            )
+        }
     }
 
     /// The answer of a `delegate` whose run in the mob `handle` serves has
@@ -3089,6 +3595,9 @@ impl AgentMobToolSurface {
         // Whether a source mob of a participant has a member tool audience:
         // the council's own failure is then answered as a fixed text.
         let mut guarded = false;
+        // The source mob of every participant, for the convener's council
+        // source restriction.
+        let mut council_sources = Vec::with_capacity(args.participants.len());
         for (index, participant) in args.participants.into_iter().enumerate() {
             let source_mob_id = MobId::from(participant.mob_id);
             let source = self
@@ -3123,6 +3632,7 @@ impl AgentMobToolSurface {
                 ToolError::invalid_arguments(call.name, "too many council participants")
             })?;
             admitted_sources.admit(order, source.incarnation());
+            council_sources.push(source_mob_id.clone());
             let target_profile = ProfileName::from(format!("council_p{order}"));
             definition.profiles.insert(
                 target_profile.clone(),
@@ -3143,6 +3653,15 @@ impl AgentMobToolSurface {
             target_identities.push(target_identity);
             participants.push(spec);
         }
+
+        // Every participant is admitted by the checks above, which alone
+        // say what this caller may use: a participant they refuse has left
+        // this function already, with their answer. A council source
+        // restriction of the convener's own profile can only take away
+        // from that. It is read here, after them and before anything is
+        // created.
+        self.ensure_council_source_restriction_admits(call, &council_sources)
+            .await?;
 
         let merge_back =
             lower_agent_council_merge(call, args.merge, &target_identities, args.max_result_bytes)?;
@@ -3488,8 +4007,137 @@ impl AgentMobToolSurface {
                 format!("failed to project mob member status: {e}"),
             )
         })?;
-        let note = check_member_note(&status);
-        let result = CheckMemberResult { status, note };
+        let standing = MemberStanding::of(&status);
+        let note = check_member_note(&status, standing);
+        let result = CheckMemberResult {
+            status,
+            standing,
+            note,
+        };
+        Self::encode_result(call, json!(result))
+    }
+
+    async fn dispatch_mob_member_inbox(
+        &self,
+        call: ToolCallView<'_>,
+    ) -> Result<meerkat_core::ToolDispatchOutcome, ToolError> {
+        let args: MemberArgs = call
+            .parse_args()
+            .map_err(|e| ToolError::invalid_arguments(call.name, e.to_string()))?;
+
+        let mob_id = MobId::from(args.mob_id);
+        let identity = AgentIdentity::from(args.member_id);
+        // The same admission as a status check: a member the caller owns, or
+        // manage scope over the mob; a member the host hides from the caller
+        // answers as a name the mob does not hold before anything is read.
+        let handle = self
+            .ensure_owned_member_authority(call.name, &mob_id, &identity)
+            .await?;
+        self.state.pause_agent_call().await;
+
+        // The read is made for the member the host bound to this session,
+        // never for a name the call carries: that member's sight decides
+        // which senders' rows the answer shows.
+        let caller = self.caller_identity_in(&handle).await;
+        let read = handle
+            .member_inbox(caller.as_ref(), &identity, MEMBER_INBOX_ENDED_TAIL)
+            .await
+            .map_err(|e| Self::map_mob_refusal(call, &handle, &[&identity], e))?;
+        // A read with a part in a state this build does not name is refused
+        // whole: nothing of it is written in another state's place.
+        let result = MemberInboxResult::of(&read)
+            .map_err(|text| ToolError::execution_failed(format!("{}: {text}", call.name)))?;
+        Self::encode_result(call, json!(result))
+    }
+
+    async fn dispatch_mob_member_input_cause(
+        &self,
+        call: ToolCallView<'_>,
+    ) -> Result<meerkat_core::ToolDispatchOutcome, ToolError> {
+        // `input_id` is taken as it was sent and judged below, once the
+        // member is settled: this parse judges the two member arguments only.
+        let args: MemberInputArgs = call
+            .parse_args()
+            .map_err(|e| ToolError::invalid_arguments(call.name, e.to_string()))?;
+
+        let mob_id = MobId::from(args.mob_id);
+        let identity = AgentIdentity::from(args.member_id);
+        // The same admission as the inbox read: a member the caller owns, or
+        // manage scope over the mob; a member the host hides from the caller
+        // answers as a name the mob does not hold before anything is read,
+        // whatever stands in the place of `input_id`.
+        let handle = self
+            .ensure_owned_member_authority(call.name, &mob_id, &identity)
+            .await?;
+
+        // The id as a row of `mob_member_inbox` prints it. An argument that
+        // is missing or is no id is refused before anything is read.
+        let input_id = match &args.input_id {
+            None => Err("input_id is missing"),
+            Some(sent) => sent
+                .as_str()
+                .and_then(|text| text.parse::<uuid::Uuid>().ok())
+                .map(meerkat_core::lifecycle::InputId)
+                .ok_or("input_id is not an input id"),
+        }
+        .map_err(|what| {
+            ToolError::invalid_arguments(
+                call.name,
+                format!("{what}: pass the `input_id` of a row that mob_member_inbox returned"),
+            )
+        })?;
+        self.state.pause_agent_call().await;
+
+        // The read is made for the member the host bound to this session,
+        // never for a name the call carries: that member's sight decides
+        // whether the input is one it is shown and what it is told of it.
+        let caller = self.caller_identity_in(&handle).await;
+        let read = handle
+            .member_input_cause(caller.as_ref(), &identity, &input_id)
+            .await
+            .map_err(|e| Self::map_mob_refusal(call, &handle, &[&identity], e))?;
+        // A read in a state this build does not name is refused whole:
+        // nothing of it is written in another state's place.
+        let result = MemberInputCauseResult::of(&read)
+            .map_err(|text| ToolError::execution_failed(format!("{}: {text}", call.name)))?;
+        Self::encode_result(call, json!(result))
+    }
+
+    async fn dispatch_mob_member_load(
+        &self,
+        call: ToolCallView<'_>,
+    ) -> Result<meerkat_core::ToolDispatchOutcome, ToolError> {
+        let args: MemberArgs = call
+            .parse_args()
+            .map_err(|e| ToolError::invalid_arguments(call.name, e.to_string()))?;
+
+        let mob_id = MobId::from(args.mob_id);
+        let identity = AgentIdentity::from(args.member_id);
+        // The admission of `mob_member_inbox`: a member the caller owns, or
+        // manage scope over the mob; a member the host hides from the caller
+        // answers as a name the mob does not hold before anything is read.
+        let handle = self
+            .ensure_owned_member_authority(call.name, &mob_id, &identity)
+            .await?;
+        self.state.pause_agent_call().await;
+
+        // Three reads of what the mob already holds: none enters the actor's
+        // queue, reads a session or wakes the member.
+        let progress = handle.member_recorded_progress(&identity).await;
+        // A member with no parked delivery has no entry in the reading,
+        // which is an observed zero.
+        let parked = handle
+            .member_admission_backlog()
+            .parked
+            .get(&identity)
+            .copied()
+            .unwrap_or(0);
+        let result = MemberLoadResult::of(
+            &identity,
+            progress.as_ref(),
+            parked,
+            handle.member_admission_limits(),
+        );
         Self::encode_result(call, json!(result))
     }
 
@@ -3497,9 +4145,10 @@ impl AgentMobToolSurface {
         &self,
         call: ToolCallView<'_>,
     ) -> Result<meerkat_core::ToolDispatchOutcome, ToolError> {
-        let args: MobIdArgs = call
+        let args: ListMembersArgs = call
             .parse_args()
             .map_err(|e| ToolError::invalid_arguments(call.name, e.to_string()))?;
+        let include_standing = args.include_standing;
 
         let mob_id = MobId::from(args.mob_id);
         // One resolution: the admission, the owner view and the list all
@@ -3548,6 +4197,32 @@ impl AgentMobToolSurface {
         // member's wiring names it.
         let members = handle.member_rows_shown_to(caller.as_ref(), members).await;
 
+        // The list does not observe the mob: it reads the roster. Only a
+        // caller with manage scope that ASKS for it (`include_standing`)
+        // also gets the mob's standing: the typed observation of the mob
+        // the list was read from, in the words every surface renders, and
+        // the answer `mob/standing` gives, composed over the mobs the
+        // mob's members own by the same rule through the same path, over
+        // the mobs below that the caller may view itself; a mob below it
+        // may not view is left out as if it were absent. That costs one
+        // command
+        // on the mob's actor loop (and, for a composed answer, on the loop
+        // of each mob below), so it is not done on every list. A caller
+        // without manage scope sees its own members only and is not told
+        // the standing of the whole mob, asked or not. An actor that
+        // refuses the read or does not answer within the bound reads
+        // `unknown` with that cause; nothing of an error's text is given.
+        if manage && include_standing {
+            let standing = self
+                .state
+                .mob_standing_for_agent(&mob_id, &handle, self)
+                .await;
+            let standing = ListedMobStanding {
+                standing,
+                covers: MOB_STANDING_COVERS,
+            };
+            return Self::encode_result(call, json!({"members": members, "standing": standing}));
+        }
         Self::encode_result(call, json!({"members": members}))
     }
 
@@ -3932,6 +4607,12 @@ impl AgentMobToolSurface {
     );
     boxed_agent_dispatch!(dispatch_mob_retire_member_boxed, dispatch_mob_retire_member);
     boxed_agent_dispatch!(dispatch_mob_check_member_boxed, dispatch_mob_check_member);
+    boxed_agent_dispatch!(dispatch_mob_member_inbox_boxed, dispatch_mob_member_inbox);
+    boxed_agent_dispatch!(
+        dispatch_mob_member_input_cause_boxed,
+        dispatch_mob_member_input_cause
+    );
+    boxed_agent_dispatch!(dispatch_mob_member_load_boxed, dispatch_mob_member_load);
     boxed_agent_dispatch!(dispatch_mob_list_members_boxed, dispatch_mob_list_members);
     boxed_agent_dispatch!(dispatch_mob_list_boxed, dispatch_mob_list);
     boxed_agent_dispatch!(dispatch_mob_wire_boxed, dispatch_mob_wire);
@@ -3998,6 +4679,9 @@ impl AgentMobToolSurface {
             }
             TOOL_MOB_RETIRE_MEMBER => self.dispatch_mob_retire_member_boxed(call).await,
             TOOL_MOB_CHECK_MEMBER => self.dispatch_mob_check_member_boxed(call).await,
+            TOOL_MOB_MEMBER_INBOX => self.dispatch_mob_member_inbox_boxed(call).await,
+            TOOL_MOB_MEMBER_INPUT_CAUSE => self.dispatch_mob_member_input_cause_boxed(call).await,
+            TOOL_MOB_MEMBER_LOAD => self.dispatch_mob_member_load_boxed(call).await,
             TOOL_MOB_LIST_MEMBERS => self.dispatch_mob_list_members_boxed(call).await,
             TOOL_MOB_LIST => self.dispatch_mob_list_boxed(call).await,
             TOOL_MOB_WIRE => self.dispatch_mob_wire_boxed(call).await,
@@ -4096,7 +4780,8 @@ impl meerkat_core::service::MobToolsFactory for AgentMobToolSurfaceFactory {
             comms_peer_id,
             args.comms_runtime,
             args.snapshot_context,
-        );
+        )
+        .with_tool_discovery(args.tool_discovery);
         Ok(Arc::new(surface))
     }
 }
@@ -4121,6 +4806,13 @@ impl AgentToolDispatcher for EmptyAgentToolSurface {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl AgentToolDispatcher for AgentMobToolSurface {
+    fn tool_catalog_capabilities(&self) -> meerkat_core::ToolCatalogCapabilities {
+        meerkat_core::ToolCatalogCapabilities {
+            exact_catalog: self.tool_discovery.asks_for_deferral(),
+            may_require_catalog_control_plane: false,
+        }
+    }
+
     fn tools(&self) -> Arc<[Arc<ToolDef>]> {
         Arc::clone(&self.tools)
     }
@@ -4220,6 +4912,7 @@ impl AgentToolDispatcher for AgentMobToolSurface {
             parent_tool_access_policy_source: this.parent_tool_access_policy_source,
             control_principal: this.control_principal,
             tools: this.tools,
+            tool_discovery: this.tool_discovery,
             owner_bridge_session_id,
             model: this.model,
             provider: this.provider,
@@ -4304,7 +4997,8 @@ fn build_tool_defs_with_profile_support(
              - {\"mode\":\"inherit_parent\"} -- default. Helper gets your tools. Add \
                allow_overlay/deny_overlay arrays to narrow the set.\n\
              - {\"mode\":\"minimal\"} -- comms tools only (send, send_message, \
-               reply_to_peer, send_request, send_response, peers). Lightweight helper.\n\
+               reply_to_peer, send_request, send_response, peers, acknowledge_arrival). \
+               Lightweight helper.\n\
              - {\"mode\":\"profile\",\"source\":{\"type\":\"realm_profile\",\"name\":\"my-profile\"}} \
                -- use a saved realm profile for model + tool config.\n\
              - {\"mode\":\"profile\",\"source\":{\"type\":\"inline\",\"model\":\"claude-sonnet-4-6\",\
@@ -4313,7 +5007,14 @@ fn build_tool_defs_with_profile_support(
              The call returns once the exact admitted helper turn reaches its committed \
              terminal boundary. result_label names the returned bounded result and \
              max_text_bytes sets its UTF-8 byte ceiling. The response includes explicit \
-             truncation state, exact session attribution, usage, and any retirement cleanup debt.\n\n\
+             truncation state, exact session attribution, usage, and any retirement cleanup debt. \
+             A helper whose turn completed is answered as a result whatever its retirement \
+             then does. When that retirement had not finished by the time the call had to \
+             answer, the result also carries helper end_pending and a system_notice (no \
+             other result has a helper field): the retirement goes on without the call, \
+             mob_check_member with the result's mob_id and the helper's member_id answers \
+             member_retired once the helper is gone, mob_retire_member with the same ids \
+             retires it if it stays, and you get no later notice of its end.\n\n\
              HOW LONG IT WAITS, AND WHAT HAPPENS THEN:\n\
              The call waits as long as the call itself may run (its tool deadline, less a \
              short margin). max_run_secs sets a shorter wait; a longer one is clamped to what \
@@ -4485,8 +5186,8 @@ fn build_tool_defs_with_profile_support(
              and it is removed from the mob roster. The member can no longer receive messages \
              or run turns after retirement. Retiring a member also retires every member it \
              forked (its fork_off children and their descendants), deepest first. The mobs the \
-             retired member created itself and its delegates end with its session, at the \
-             next start of the host. Use \
+             retired member created itself and its delegates end with its session: each at \
+             its next load, at the latest the next start of the host. Use \
              mob_check_member first if you need the member's final output before retiring it.\n\n\
              Retired members cannot be re-spawned. To replace a retired member, spawn a new \
              one with a different member_id using the same profile.",
@@ -4495,8 +5196,16 @@ fn build_tool_defs_with_profile_support(
         tool_def(
             TOOL_MOB_CHECK_MEMBER,
             "Check a member's execution status, output preview, and token usage.\n\n\
-             Returns the member's current state: running, completed, or failed, along with \
-             a preview of its latest output and cumulative token usage.\n\n\
+             Returns the member's status (active, retiring, broken, completed or unknown), \
+             `output_preview`, the most recent assistant text in its session, and cumulative \
+             token usage, and `standing`: one \
+             word that says where the member stands (finished, running, retiring, broken, \
+             no_run_open, run_state_unread or unknown). `note` opens with that word's \
+             sentence. finished means its retirement is recorded and it takes no more work; \
+             unknown means the mob has no record of it; no_run_open means it is seated with \
+             no turn open (its queued inputs and pending operations are not read, so this is \
+             not a promise that it is idle); run_state_unread means the run state could not \
+             be read.\n\n\
              POLLING GUIDANCE:\n\
              Members in autonomous_host mode run asynchronously. Rather than polling in a \
              tight loop, check at reasonable intervals (e.g., after completing your own work \
@@ -4511,19 +5220,134 @@ fn build_tool_defs_with_profile_support(
              This call is lightweight (reads from local state, no LLM calls). Safe to call \
              frequently, but unnecessary polling wastes your own turns. It never waits for \
              the member's running turn: while the member is mid-turn, progress.run_state is \
-             \"run_open\" and output_preview and tokens_used are from its last completed turn.",
+             \"run_open\" and output_preview and tokens_used are as of its last completed turn.\n\n\
+             WHAT THE PREVIEW IS:\n\
+             output_preview is the most recent assistant text in the member's session, not a \
+             report of how its last turn ended. A turn that declared no action without text \
+             writes none, so an earlier answer stays there. How a run ended is not part of \
+             this status: the session's read (session/no_action_record) answers the record \
+             of a run that ended by declaring no action, with that run's id and its reason.",
+            typed_schema::<MemberArgs>(),
+        ),
+        tool_def(
+            TOOL_MOB_MEMBER_INBOX,
+            "See what a member was sent that has not been dealt with yet, and from whom.\n\n\
+             Returns, for one member you own or manage: `queued` (items its comms queue holds \
+             that its runtime has not taken yet), `waiting` (admitted inputs that wait for a \
+             run) and `running` (inputs a run has taken), each row with who sent it (`from`) \
+             and its clocks, and `senders`, the counts of those per sender. No row holds the \
+             content of a message.\n\n\
+             WHAT YOU ARE SHOWN:\n\
+             Only the rows of senders you are shown. `completeness` says whether the answer \
+             may leave something out because of who asked: `may_be_incomplete` never says \
+             what or how much. `delivered` (the hand-offs the queue still keeps a row of) and \
+             `ended` (the most recently ended inputs) are read only for a caller entitled to \
+             see every member; otherwise each reads {\"state\": \"hidden\"}. A part that could \
+             not be read says {\"state\": \"not_observed\", \"cause\": ...}; that is not an \
+             empty list.\n\n\
+             WHEN TO USE:\n\
+             To see whether a member has work queued or running before you send it more, or \
+             why it has not answered yet. It reads local state, sends nothing to the member \
+             and does not wake it.",
+            typed_schema::<MemberArgs>(),
+        ),
+        tool_def(
+            TOOL_MOB_MEMBER_INPUT_CAUSE,
+            "See what one input of a member answers and what it replaced.\n\n\
+             Takes the `input_id` of a row that mob_member_inbox returned for a member you \
+             own or manage. Returns `cause`:\n\
+             - {\"state\": \"observed\", \"value\": {...}} with `answers` (the id of the \
+             delivery the input's message says it answers; left out when it names none), \
+             `replaced_by` (the input that took this one's place, when this one ended \
+             superseded; left out otherwise) and `replaces`.\n\
+             - {\"state\": \"not_shown\"} when no input you are shown has that id. An input \
+             of a sender you are not shown, an input your inbox answer would leave out and \
+             an id the member does not hold all read so; nothing tells them apart.\n\
+             - {\"state\": \"not_observed\", \"cause\": ...} when the member's inputs could \
+             not be read.\n\n\
+             WHAT IT REPLACED:\n\
+             A sender can mark a message as its latest word on a topic (`brief` of \
+             send_message). While the member has not read that sender's earlier message on \
+             the topic, the later one takes its place and the earlier one ends superseded. \
+             `replaces` is {\"state\": \"observed\", \"value\": {\"inputs\": [...], \
+             \"complete\": true|false}}: the inputs that ended superseded by this one, oldest \
+             end first. `complete` false means older ended inputs lie beyond what was read, \
+             so an empty list then means not known, not none. For a caller who is not \
+             entitled to see every member `replaces` reads {\"state\": \"hidden\"} on every \
+             answer, and an input that has ended reads `not_shown`.\n\n\
+             No content of a message is read or returned: ids only. The call reads local \
+             state, sends nothing to the member and does not wake it.",
+            typed_schema::<MemberInputArgs>(),
+        ),
+        tool_def(
+            TOOL_MOB_MEMBER_LOAD,
+            "See how loaded a member is: its work in flight, the deliveries parked behind \
+             its admission, its health, and the limit that bounds the parked deliveries.\n\n\
+             Returns, for one member you own or manage: `queue` (`in_flight`: the member's \
+             open run, pending tool calls and pending operations; `parked`: deliveries \
+             waiting behind its admission), `health` (healthy, degraded, wedged or unknown) \
+             and `limits.admission_lane_capacity`, the most deliveries one member's lane \
+             parks; one more is refused. The limit is the same for every mob.\n\n\
+             HOW TO READ A FACT:\n\
+             Each fact is {\"state\": \"observed\", \"value\": ...} or {\"state\": \
+             \"not_observed\", \"cause\": \"never_observed\"}. An observed 0 is a zero; a \
+             fact that was not read is never a zero. `in_flight` and `health` are as of the \
+             last status read that observed the member; mob_check_member is a status read: \
+             call it on the member to read them again. A status read that meets the member \
+             in a turn may answer without observing it. These two facts then stay as they \
+             were, or never_observed if no status read has observed the member, and a \
+             mob_check_member call's own `progress.run_state` says whether a run is open. \
+             `parked` is read as this call is answered.\n\n\
+             WHEN TO USE:\n\
+             Before you send a member more work, or to see whether a member is backed up or \
+             wedged. It reads local state, sends nothing to the member and does not wake it.",
             typed_schema::<MemberArgs>(),
         ),
         tool_def(
             TOOL_MOB_LIST_MEMBERS,
-            "List all members of a mob with their status and session info.\n\n\
-             Returns each member's id, profile, status (running/completed/failed), runtime_mode, \
+            &format!(
+                "List all members of a mob with their status and session info.\n\n\
+             Returns each member's id, profile, status (active, retiring, broken, completed \
+             or unknown), runtime_mode, \
              and session metadata. More efficient than calling mob_check_member on each member \
              individually when you need a status overview of the whole mob.\n\n\
+             The list reads the roster only. To learn where the mob as a whole stands, pass \
+             include_standing: true (it needs manage scope over the mob): the result then also \
+             carries `standing`, one word with a sentence: busy, idle, finished (completed or \
+             destroyed), closed (with the reason), stopped, or unknown with `causes`, each \
+             piece of evidence the read could not read or validate (observation_timed_out \
+             when the mob did not answer in time). It says idle only when nothing is in \
+             flight and every piece of evidence was read and held still; a quiet mob it \
+             could not read completely reads unknown, which is not idle. Idle is the mob's \
+             own work only, at that moment: it may be busy again when you next act. While a \
+             member of the mob owns a mob of its own with members, the mob by itself reads \
+             unknown with the cause owned_mob_members_unread. The host reads the mob \
+             together with the mobs below it that you manage too, and answers for all of \
+             those: idle when they are all quiet and nothing moved while they were read, \
+             busy when one of them is working. Such an answer \
+             carries `composed`, with what the mob said by itself (own_standing, \
+             own_causes), and its counts are still the mob's own. A mob below that you do \
+             not manage, that keeps a member from your member tools, or that is not loaded, \
+             is left out as if it were not there: the \
+             answer says nothing of it, not that it exists and not what it is doing. If a \
+             mob below that was read can be called neither idle nor busy, the answer is \
+             unknown with that cause. Every `standing` carries `covers`, always in the same \
+             words, whatever was read: \"{MOB_STANDING_COVERS}\". You may view a mob that \
+             you manage and whose host keeps none of its members from your member tools. \
+             So idle here is never a statement about a mob below that you may not view or \
+             that is not loaded. If a member of this mob itself is kept from your member \
+             tools, or this host cannot look below the mob for you, nothing below is read \
+             and the answer is never idle: where the mob itself is quiet it is unknown \
+             with that cause. \
+             Asking costs the mob one step of its own work loop, in which it reads its \
+             members, so ask when you need the answer, not on every list. Without manage \
+             scope the result has no `standing`, asked or not: you are told about your own \
+             members, not about the mob as a whole.\n\n\
              Without manage scope over the mob, you see only the members you own: the members \
              you forked and, transitively, the members they forked. A member the mob's host \
-             keeps from your member tools is not listed, with manage scope too.",
-            typed_schema::<MobIdArgs>(),
+             keeps from your member tools is not listed, with manage scope too."
+            ),
+            typed_schema::<ListMembersArgs>(),
         ),
         tool_def(
             TOOL_MOB_LIST,
@@ -4577,7 +5401,7 @@ fn build_tool_defs_with_profile_support(
                all using the same model + tools), or when you want to version and update the \
                config independently of spawn calls.\n\n\
              PROFILE FIELDS:\n\
-             - model (required): LLM model name, e.g. \"claude-sonnet-4-5\".\n\
+             - model (required): LLM model name, e.g. \"claude-sonnet-5-5\".\n\
              - tools: {builtins: bool, shell: bool, comms: bool, memory: bool, mob: bool, \
                schedule: bool, image_generation: bool, read_only: bool}. Each defaults to false. \
                tools.web_search is an optional bool: omit it to leave web search to the \
@@ -4590,7 +5414,7 @@ fn build_tool_defs_with_profile_support(
              - backend: \"session\" (default) or \"external\".\n\
              - external_addressable: Whether the member can receive turns from external callers.\n\n\
              EXAMPLE PROFILE:\n\
-             {\"model\": \"claude-sonnet-4-5\", \"tools\": {\"builtins\": true, \"shell\": true, \
+             {\"model\": \"claude-sonnet-5-5\", \"tools\": {\"builtins\": true, \"shell\": true, \
              \"comms\": true}, \"skills\": [\"code-review\"], \"peer_description\": \"Code reviewer \
              that analyzes PRs\", \"runtime_mode\": \"autonomous_host\"}\n\n\
              LIFECYCLE:\n\
@@ -5082,15 +5906,553 @@ struct ForkOffResult {
     blocked_because: Option<crate::detached_delivery::DetachedDeliveryUnavailable>,
 }
 
+/// `mob_member_load` result: how loaded one member is. It holds this
+/// member's facts and the build's limit, and nothing of any other member.
+#[derive(Serialize)]
+struct MemberLoadResult {
+    member_id: String,
+    queue: MemberLoadQueue,
+    health: meerkat_core::Observed<meerkat_mob::MemberHealthClass, &'static str>,
+    limits: MemberLoadLimits,
+}
+
+#[derive(Serialize)]
+struct MemberLoadQueue {
+    /// The member's open run, its pending tool calls and its pending
+    /// operations, as the mob last recorded them.
+    in_flight: meerkat_core::Observed<u64, &'static str>,
+    /// Deliveries waiting behind the member's admission, read as the call
+    /// is answered.
+    parked: meerkat_core::Observed<usize, &'static str>,
+}
+
+/// The limits in force on the mob's member lanes. The capacity is a
+/// constant of the build (`meerkat_mob::MEMBER_ADMISSION_LANE_CAPACITY`),
+/// the same for every mob and every caller, so it tells a caller nothing
+/// of the mob it asked about.
+#[derive(Serialize)]
+struct MemberLoadLimits {
+    /// The most deliveries one member's lane parks; a delivery past it is
+    /// refused.
+    admission_lane_capacity: usize,
+}
+
+/// Why a fact of a `mob_member_load` answer was not read: the mob holds no
+/// observation of the member's run yet (its status was never read).
+const MEMBER_LOAD_NEVER_OBSERVED: &str = "never_observed";
+
+impl MemberLoadResult {
+    /// The answer for `member`. `progress` is the mob's last record of the
+    /// member's run; without one, the two facts it holds read
+    /// `not_observed` and never a zero or a health class. `parked` is the
+    /// lane's depth as it was read.
+    fn of(
+        member: &AgentIdentity,
+        progress: Option<&meerkat_mob::MemberProgressSnapshot>,
+        parked: usize,
+        limits: meerkat_mob::MemberAdmissionLimits,
+    ) -> Self {
+        use meerkat_core::Observed;
+        let (in_flight, health) = match progress {
+            Some(progress) => (
+                Observed::Observed {
+                    value: progress.in_flight_work,
+                },
+                Observed::Observed {
+                    value: progress.health,
+                },
+            ),
+            None => (
+                Observed::NotObserved {
+                    cause: MEMBER_LOAD_NEVER_OBSERVED,
+                },
+                Observed::NotObserved {
+                    cause: MEMBER_LOAD_NEVER_OBSERVED,
+                },
+            ),
+        };
+        Self {
+            member_id: member.to_string(),
+            queue: MemberLoadQueue {
+                in_flight,
+                parked: Observed::Observed { value: parked },
+            },
+            health,
+            limits: MemberLoadLimits {
+                admission_lane_capacity: limits.lane_capacity,
+            },
+        }
+    }
+}
+
+/// How many of the most recently ended inputs `mob_member_inbox` reads for a
+/// caller entitled to see every member.
+const MEMBER_INBOX_ENDED_TAIL: usize = 16;
+
+/// `mob_member_input_cause` result: what one input of a member answers and
+/// what it replaced, as the calling member is shown it. Ids only.
+#[derive(Serialize)]
+struct MemberInputCauseResult {
+    member_id: String,
+    input_id: String,
+    /// `complete`, or `may_be_incomplete`: said from who asked alone.
+    completeness: &'static str,
+    cause: InputCauseAnswer,
+    note: &'static str,
+}
+
+/// The cause of the asked input, or why there is none to say.
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum InputCauseAnswer {
+    /// The caller is shown the input.
+    Observed { value: InputCauseValue },
+    /// No input the caller is shown has that id: one of a sender it is not
+    /// shown, one its inbox answer leaves out, or an id the member does not
+    /// hold. Nothing tells them apart.
+    NotShown,
+    /// The member's inputs could not be read.
+    NotObserved { cause: &'static str },
+}
+
+#[derive(Serialize)]
+struct InputCauseValue {
+    /// The delivery the input's message says it answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    answers: Option<String>,
+    /// The input that took this one's place, when this one ended superseded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replaced_by: Option<String>,
+    /// The inputs that ended superseded by this one. Hidden from a caller
+    /// who is not entitled to see every member, on every answer.
+    replaces: meerkat_core::Observed<InputReplacedValue, &'static str>,
+}
+
+#[derive(Serialize)]
+struct InputReplacedValue {
+    /// Oldest end first.
+    inputs: Vec<String>,
+    /// `false`: older ended inputs lie beyond what was read, so an empty
+    /// list means "not known", not "none".
+    complete: bool,
+}
+
+impl MemberInputCauseResult {
+    /// The written form of a read, or the refusal text when a part of it is
+    /// in a state this build does not name.
+    fn of(read: &meerkat_mob::MemberInputCause) -> Result<Self, &'static str> {
+        use meerkat_core::Observed;
+        let complete = matches!(
+            read.completeness,
+            meerkat_mob::MemberInboxCompleteness::Complete
+        );
+        let cause = match &read.cause {
+            Observed::Observed { value: None } => InputCauseAnswer::NotShown,
+            Observed::Observed { value: Some(shown) } => InputCauseAnswer::Observed {
+                value: InputCauseValue {
+                    answers: shown.answers.map(|id| id.0.to_string()),
+                    replaced_by: shown.replaced_by.as_ref().map(ToString::to_string),
+                    replaces: match &shown.replaces {
+                        Observed::Observed { value } => Observed::Observed {
+                            value: InputReplacedValue {
+                                inputs: value.inputs.iter().map(ToString::to_string).collect(),
+                                complete: value.complete,
+                            },
+                        },
+                        Observed::NotObserved { cause } => Observed::NotObserved {
+                            cause: inbox_unread_word(*cause),
+                        },
+                        Observed::Hidden => Observed::Hidden,
+                        // A state this build does not name: the read is
+                        // refused whole.
+                        _ => return Err(crate::member_inbox_wire::UNNAMED_PART_STATE),
+                    },
+                },
+            },
+            Observed::NotObserved { cause } => InputCauseAnswer::NotObserved {
+                cause: inbox_unread_word(*cause),
+            },
+            // The cause itself is never hidden from a caller, and a state
+            // this build does not name is refused whole: neither is written
+            // as another state.
+            _ => return Err(crate::member_inbox_wire::UNNAMED_PART_STATE),
+        };
+        Ok(Self {
+            member_id: read.member.as_str().to_string(),
+            input_id: read.input_id.to_string(),
+            completeness: if complete {
+                "complete"
+            } else {
+                "may_be_incomplete"
+            },
+            cause,
+            note: if complete {
+                "Nothing is left out of this answer because of who asked."
+            } else {
+                "This answer may be incomplete: it is given for an input that waits or runs \
+                 of a sender you are shown, and what that input replaced is not said to you."
+            },
+        })
+    }
+}
+
+/// `mob_member_inbox` result: one member's inbox as the calling member is
+/// shown it. Every part says whether it was read (`observed`), could not be
+/// read (`not_observed` with its cause) or is not said to this caller
+/// (`hidden`); no row holds the content of a message.
+#[derive(Serialize)]
+struct MemberInboxResult {
+    member_id: String,
+    /// `complete`, or `may_be_incomplete`: said from who asked alone.
+    completeness: &'static str,
+    queued: meerkat_core::Observed<Vec<InboxQueuedRow>, &'static str>,
+    waiting: meerkat_core::Observed<Vec<InboxInputRow>, &'static str>,
+    running: meerkat_core::Observed<Vec<InboxInputRow>, &'static str>,
+    delivered: meerkat_core::Observed<Vec<InboxDeliveredRow>, &'static str>,
+    ended: meerkat_core::Observed<Vec<InboxInputRow>, &'static str>,
+    /// Left out when none of `queued`, `waiting` and `running` was read: no
+    /// list could be made, which is not an empty list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    senders: Option<Vec<InboxSenderRow>>,
+    note: &'static str,
+}
+
+/// Who sent a row.
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum InboxSender {
+    /// A member of the same mob.
+    Member { member_id: String },
+    /// A comms peer that is no member of the mob.
+    Peer {
+        peer_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        display_name: Option<String>,
+    },
+    /// No peer sent it: an operator's input, a flow step, an external event
+    /// or the system's own.
+    NoPeer,
+    /// The record no longer says who sent it.
+    NotKnown,
+}
+
+#[derive(Serialize)]
+struct InboxQueuedRow {
+    from: InboxSender,
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interaction_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    queued_at: Option<String>,
+}
+
+#[derive(Serialize)]
+struct InboxInputRow {
+    input_id: String,
+    from: InboxSender,
+    phase: meerkat_runtime::InputLifecycleState,
+    admitted_at: String,
+    updated_at: String,
+    /// The session's number of this input among all it admitted. Said only
+    /// to a caller entitled to see every member.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    admission_sequence: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outcome: Option<meerkat_runtime::InputTerminalOutcome>,
+}
+
+#[derive(Serialize)]
+struct InboxDeliveredRow {
+    from: InboxSender,
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interaction_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    queued_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivered_at: Option<String>,
+    outcome: InboxDeliveredOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_id: Option<String>,
+}
+
+/// How an item left the comms queue.
+#[derive(Serialize)]
+#[serde(tag = "by", rename_all = "snake_case")]
+enum InboxDeliveredOutcome {
+    /// The runtime's admission answered it.
+    Runtime {
+        answer: meerkat_core::interaction::PeerIngressTerminalOutcomeKind,
+    },
+    /// It was handed to the control consumer; no runtime admission stands
+    /// behind it.
+    Control,
+    /// An outcome this build does not name.
+    NotKnown,
+}
+
+/// One sender's counts. Each says how it was read: the number when its
+/// part was read, the cause when it was not; a count of a part that was not
+/// read is never a number.
+#[derive(Serialize)]
+struct InboxSenderRow {
+    from: InboxSender,
+    queued: meerkat_core::Observed<usize, &'static str>,
+    waiting: meerkat_core::Observed<usize, &'static str>,
+    running: meerkat_core::Observed<usize, &'static str>,
+    /// How many of this sender's hand-offs the queue keeps a row of now. No
+    /// count of what the sender ever sent.
+    delivered_kept: meerkat_core::Observed<usize, &'static str>,
+}
+
+fn inbox_count(
+    count: &meerkat_core::Observed<usize, meerkat_mob::MemberInboxUnread>,
+) -> Result<meerkat_core::Observed<usize, &'static str>, &'static str> {
+    use meerkat_core::Observed;
+    Ok(match count {
+        Observed::Observed { value } => Observed::Observed { value: *value },
+        Observed::NotObserved { cause } => Observed::NotObserved {
+            cause: inbox_unread_word(*cause),
+        },
+        Observed::Hidden => Observed::Hidden,
+        // A state this build does not name: the read is refused whole,
+        // never written as hidden or as not read in its place.
+        _ => return Err(crate::member_inbox_wire::UNNAMED_PART_STATE),
+    })
+}
+
+fn inbox_unread_word(cause: meerkat_mob::MemberInboxUnread) -> &'static str {
+    use meerkat_mob::MemberInboxUnread as Unread;
+    match cause {
+        Unread::MemberNotBuilt => "member_not_built",
+        Unread::NoCommsRuntime => "no_comms_runtime",
+        Unread::CommsReadFailed => "comms_read_failed",
+        Unread::NoRuntimeAdapter => "no_runtime_adapter",
+        Unread::RuntimeReadFailed => "runtime_read_failed",
+        // A cause this build does not name: still not read, never empty.
+        _ => "not_read",
+    }
+}
+
+fn inbox_rows<T, R>(
+    part: &meerkat_core::Observed<Vec<T>, meerkat_mob::MemberInboxUnread>,
+    row: impl Fn(&T) -> R,
+) -> Result<meerkat_core::Observed<Vec<R>, &'static str>, &'static str> {
+    use meerkat_core::Observed;
+    Ok(match part {
+        Observed::Observed { value } => Observed::Observed {
+            value: value.iter().map(row).collect(),
+        },
+        Observed::NotObserved { cause } => Observed::NotObserved {
+            cause: inbox_unread_word(*cause),
+        },
+        Observed::Hidden => Observed::Hidden,
+        // A state this build does not name: the read is refused whole.
+        _ => return Err(crate::member_inbox_wire::UNNAMED_PART_STATE),
+    })
+}
+
+/// A wall clock as text. `None` for a clock that cannot be written as a
+/// date (before the epoch, or beyond the calendar): it is left out, never
+/// replaced by another instant.
+fn inbox_clock(at: meerkat_core::time_compat::SystemTime) -> Option<String> {
+    let since_epoch = at
+        .duration_since(meerkat_core::time_compat::SystemTime::UNIX_EPOCH)
+        .ok()?;
+    let millis = i64::try_from(since_epoch.as_millis()).ok()?;
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(millis)
+        .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+
+fn inbox_kind_word(kind: meerkat_core::PeerIngressKind) -> &'static str {
+    use meerkat_core::PeerIngressKind as Kind;
+    match kind {
+        Kind::Message => "message",
+        Kind::Request => "request",
+        Kind::Response => "response",
+        Kind::Ack => "ack",
+        Kind::PlainEvent => "plain_event",
+    }
+}
+
+impl InboxSender {
+    fn of(sender: Option<&meerkat_mob::MemberInboxSender>) -> Self {
+        use meerkat_mob::MemberInboxSender as Sender;
+        match sender {
+            Some(Sender::Member(member)) => Self::Member {
+                member_id: member.as_str().to_string(),
+            },
+            Some(Sender::Peer {
+                peer_id,
+                display_name,
+            }) => Self::Peer {
+                peer_id: peer_id.0.to_string(),
+                display_name: display_name.clone(),
+            },
+            Some(Sender::NoPeer) => Self::NoPeer,
+            // No sender on the record, or a kind this build does not name.
+            _ => Self::NotKnown,
+        }
+    }
+}
+
+impl MemberInboxResult {
+    /// The written form of a read, or the refusal text when a part of it is
+    /// in a state this build does not name.
+    fn of(read: &meerkat_mob::MemberInboxRead) -> Result<Self, &'static str> {
+        use meerkat_core::PeerIngressDeliveredOutcome as Outcome;
+        let complete = matches!(
+            read.completeness,
+            meerkat_mob::MemberInboxCompleteness::Complete
+        );
+        let input_row = |row: &meerkat_mob::MemberInboxInput| InboxInputRow {
+            input_id: row.input_id.to_string(),
+            from: InboxSender::of(row.sender.as_ref()),
+            phase: row.phase,
+            admitted_at: row
+                .created_at
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            updated_at: row
+                .updated_at
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            admission_sequence: row.admission_sequence,
+            outcome: row.terminal_outcome.clone(),
+        };
+        Ok(Self {
+            member_id: read.member.as_str().to_string(),
+            completeness: if complete {
+                "complete"
+            } else {
+                "may_be_incomplete"
+            },
+            queued: inbox_rows(&read.arriving, |row| InboxQueuedRow {
+                from: InboxSender::of(Some(&row.sender)),
+                kind: inbox_kind_word(row.kind),
+                interaction_id: row.interaction_id.map(|id| id.0.to_string()),
+                queued_at: row.enqueued_at.and_then(inbox_clock),
+            })?,
+            waiting: inbox_rows(&read.waiting, input_row)?,
+            running: inbox_rows(&read.running, input_row)?,
+            delivered: inbox_rows(&read.delivered, |row| InboxDeliveredRow {
+                from: InboxSender::of(Some(&row.sender)),
+                kind: inbox_kind_word(row.kind),
+                interaction_id: row.interaction_id.map(|id| id.0.to_string()),
+                queued_at: inbox_clock(row.enqueued_at),
+                delivered_at: inbox_clock(row.delivered_at),
+                outcome: match row.outcome {
+                    Outcome::Runtime(answer) => InboxDeliveredOutcome::Runtime { answer },
+                    Outcome::VolatileHandedOff => InboxDeliveredOutcome::Control,
+                    _ => InboxDeliveredOutcome::NotKnown,
+                },
+                input_id: row.runtime_input_id.as_ref().map(ToString::to_string),
+            })?,
+            ended: inbox_rows(&read.ended_tail, input_row)?,
+            // A list of senders is made from the parts that were read. With
+            // none of them read there is no list, which is not an empty one.
+            senders: (read.arriving.value().is_some()
+                || read.waiting.value().is_some()
+                || read.running.value().is_some())
+            .then(|| {
+                read.senders
+                    .iter()
+                    .map(|counts| {
+                        Ok(InboxSenderRow {
+                            from: InboxSender::of(Some(&counts.sender)),
+                            queued: inbox_count(&counts.arriving)?,
+                            waiting: inbox_count(&counts.waiting)?,
+                            running: inbox_count(&counts.running)?,
+                            delivered_kept: inbox_count(&counts.delivered_kept)?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, &'static str>>()
+            })
+            .transpose()?,
+            note: if complete {
+                "Nothing is left out of this answer because of who asked."
+            } else {
+                "This answer may be incomplete: it shows what is queued, waiting and running \
+                 of the senders you are shown. It does not say whether anything was left out, \
+                 and the hand-off history and the ended inputs are not shown to you."
+            },
+        })
+    }
+}
+
 /// `mob_check_member` result. The status read never waits for the member's
 /// running turn, so while that turn is open, or when the read could not
 /// observe the member's session, the note says which fields are current.
+/// `standing` is the member's standing as one closed word, chosen from the
+/// typed status fields; the note opens with the sentence for that word.
 #[derive(Serialize)]
 struct CheckMemberResult {
     #[serde(flatten)]
     status: meerkat_contracts::MobMemberStatusResult,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    note: Option<String>,
+    standing: MemberStanding,
+    note: String,
+}
+
+/// A member's standing as one closed word, chosen from the typed fields of
+/// its status result and from nothing else. No word says "idle": the status
+/// reads whether a turn is open, not the member's queued inputs or pending
+/// operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum MemberStanding {
+    /// This incarnation's retirement is recorded.
+    Finished,
+    /// A turn of the member is open.
+    Running,
+    /// The member is retiring.
+    Retiring,
+    /// The member failed to restore and needs repair.
+    Broken,
+    /// The member is seated and no turn of it is open.
+    NoRunOpen,
+    /// The member is seated and its run state could not be read.
+    RunStateUnread,
+    /// The mob has no record of the member.
+    Unknown,
+}
+
+impl MemberStanding {
+    fn of(status: &meerkat_contracts::MobMemberStatusResult) -> Self {
+        use meerkat_contracts::{WireMemberRunState, WireMobMemberStatus};
+        match status.status {
+            WireMobMemberStatus::Completed => Self::Finished,
+            WireMobMemberStatus::Unknown => Self::Unknown,
+            WireMobMemberStatus::Broken => Self::Broken,
+            WireMobMemberStatus::Retiring => Self::Retiring,
+            WireMobMemberStatus::Active => {
+                match status.progress.as_ref().map(|progress| progress.run_state) {
+                    Some(WireMemberRunState::RunOpen) => Self::Running,
+                    Some(WireMemberRunState::Idle) => Self::NoRunOpen,
+                    Some(WireMemberRunState::Unknown) | None => Self::RunStateUnread,
+                }
+            }
+        }
+    }
+
+    /// The sentence the note opens with. A running member's is the running
+    /// note itself.
+    const fn sentence(self) -> &'static str {
+        match self {
+            Self::Finished => {
+                "The member has finished: its retirement is recorded and it takes no more work."
+            }
+            Self::Running => MEMBER_TURN_RUNNING_SENTENCE,
+            Self::Retiring => "The member is retiring.",
+            Self::Broken => "The member failed to restore and needs repair.",
+            Self::NoRunOpen => {
+                "The member is seated and no turn is open. Queued inputs and pending operations \
+                 are not read by this status."
+            }
+            Self::RunStateUnread => {
+                "The member is seated, but its run state could not be read: do not take it for \
+                 idle."
+            }
+            Self::Unknown => "The mob has no record of this member.",
+        }
+    }
 }
 
 /// What `auto_wire_parent` did for one `mob_spawn_member` call, reported as
@@ -5136,7 +6498,7 @@ impl SpawnParentWiring {
 }
 
 const MEMBER_TURN_RUNNING_NOTE: &str = "The member's turn is still running. output_preview \
-     and tokens_used are from its last completed turn.";
+     and tokens_used are as of its last completed turn.";
 
 /// Leads the preview note while the member's turn is open: the running note's
 /// second sentence would contradict a preview that was not observed.
@@ -5166,16 +6528,15 @@ const PREVIEW_STORE_REFUSED_NOTE: &str = "The store refuses to read the member's
      are current; the other progress fields may be from an earlier read.";
 
 /// The plain-language note a `mob_check_member` result carries, chosen from
-/// the typed status fields: the preview marker's variant says why the
-/// preview is missing and whether it can come back, and an open turn keeps
-/// its running note.
-fn check_member_note(status: &meerkat_contracts::MobMemberStatusResult) -> Option<String> {
-    let running = status.progress.as_ref().is_some_and(|progress| {
-        matches!(
-            progress.run_state,
-            meerkat_contracts::WireMemberRunState::RunOpen
-        )
-    });
+/// the typed status fields: it opens with the sentence of the member's
+/// standing, the preview marker's variant then says why the preview is
+/// missing and whether it can come back, and an open turn keeps its running
+/// note.
+fn check_member_note(
+    status: &meerkat_contracts::MobMemberStatusResult,
+    standing: MemberStanding,
+) -> String {
+    let running = standing == MemberStanding::Running;
     let preview_note = status.preview_unavailable.map(|marker| match marker {
         meerkat_contracts::WireMemberPreviewUnavailable::ObservationDeadline => {
             PREVIEW_OBSERVATION_DEADLINE_NOTE
@@ -5189,13 +6550,15 @@ fn check_member_note(status: &meerkat_contracts::MobMemberStatusResult) -> Optio
         }
         meerkat_contracts::WireMemberPreviewUnavailable::StoreRefused => PREVIEW_STORE_REFUSED_NOTE,
     });
+    // The retiring marker's own note opens with the standing's sentence.
+    let retiring_unread = standing == MemberStanding::Retiring
+        && status.preview_unavailable
+            == Some(meerkat_contracts::WireMemberPreviewUnavailable::NotObservedWhileRetiring);
     match (running, preview_note) {
-        (true, Some(preview_note)) => {
-            Some(format!("{MEMBER_TURN_RUNNING_SENTENCE} {preview_note}"))
-        }
-        (true, None) => Some(MEMBER_TURN_RUNNING_NOTE.to_string()),
-        (false, Some(preview_note)) => Some(preview_note.to_string()),
-        (false, None) => None,
+        (true, None) => MEMBER_TURN_RUNNING_NOTE.to_string(),
+        (_, Some(preview_note)) if retiring_unread => preview_note.to_string(),
+        (_, Some(preview_note)) => format!("{} {preview_note}", standing.sentence()),
+        (false, None) => standing.sentence().to_string(),
     }
 }
 
@@ -5599,6 +6962,35 @@ struct MobIdArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct ListMembersArgs {
+    /// Mob identifier.
+    mob_id: String,
+    /// Also say where the mob as a whole stands (busy, finished, closed,
+    /// stopped or unknown). Needs manage scope over the mob. Off by
+    /// default: it costs the mob one step of its own work loop.
+    #[serde(default)]
+    include_standing: bool,
+}
+
+/// What the standing an agent's mob tool carries covers, in the words
+/// every such standing carries as its member `covers`. They are the same
+/// in every answer, whatever the standing and whether or not a mob below
+/// was left out of the read: the statement is the tool's contract, never a
+/// sign of what one read met. The tool's description holds the same words.
+pub(crate) const MOB_STANDING_COVERS: &str = "this mob and the mobs below it that you may view \
+     and that are loaded; it says nothing of any other mob below, not even whether one exists";
+
+/// The standing `mob_list_members` carries when it is asked for: the mob's
+/// standing as the surface composed it under the caller's view, and what
+/// that standing covers ([`MOB_STANDING_COVERS`]).
+#[derive(serde::Serialize)]
+struct ListedMobStanding {
+    #[serde(flatten)]
+    standing: crate::MobStandingView,
+    covers: &'static str,
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct SpawnMemberArgs {
     /// Mob identifier (from mob_create response).
     mob_id: String,
@@ -5646,6 +7038,21 @@ struct MemberArgs {
     mob_id: String,
     /// Member identifier within the mob.
     member_id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct MemberInputArgs {
+    /// Mob identifier.
+    mob_id: String,
+    /// Member identifier within the mob.
+    member_id: String,
+    /// The input to ask about: the `input_id` of a row that mob_member_inbox
+    /// returned for this member.
+    // Held as it was sent: the tool settles the member before it judges
+    // this argument, so a value that is no id does not fail the parse. The
+    // schema stays a required string.
+    #[schemars(with = "String")]
+    input_id: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -5891,6 +7298,219 @@ mod tests {
 
     const ED25519_PUBLIC_KEY_7: &str = "ed25519:BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
 
+    fn assert_agent_mob_catalog_and_deadlines(dispatcher: &dyn AgentToolDispatcher) {
+        use meerkat_core::{
+            ToolDeadlineChain, ToolDeadlineContributor, ToolDeadlineOwner,
+            ToolExecutionResolutionContext,
+        };
+        use std::time::Duration;
+        let tools = dispatcher.tools();
+        let catalog = dispatcher.tool_catalog();
+        assert_eq!(catalog.len(), tools.len());
+        assert!(!catalog.is_empty());
+        let names = catalog
+            .iter()
+            .map(|entry| entry.tool.name.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(names.len(), tools.len());
+        let args = serde_json::value::RawValue::from_string("{}".to_string()).unwrap();
+        let resolution = ToolExecutionResolutionContext::new(
+            ToolDeadlineChain::new(vec![
+                ToolDeadlineContributor::finite(
+                    ToolDeadlineOwner::CoreToolDispatch,
+                    Duration::from_secs(10),
+                ),
+                ToolDeadlineContributor::finite(
+                    ToolDeadlineOwner::GatewayWire,
+                    Duration::from_secs(15),
+                ),
+            ])
+            .unwrap(),
+        );
+        for (entry, tool) in catalog.iter().zip(tools.iter()) {
+            assert_eq!(
+                serde_json::to_value(entry.tool.as_ref()).unwrap(),
+                serde_json::to_value(tool.as_ref()).unwrap()
+            );
+            assert_eq!(entry.plane, meerkat_core::ToolPlaneClass::Session);
+            assert_eq!(entry.callability, meerkat_core::ToolCallability::Callable);
+            assert_eq!(
+                entry.deferred_eligibility,
+                meerkat_core::ToolCatalogDeferredEligibility::InlineOnly
+            );
+            let owns_deadline = matches!(
+                tool.name.as_str(),
+                TOOL_DELEGATE | TOOL_FORK_OFF | TOOL_COUNCIL
+            );
+            let expected = if owns_deadline {
+                meerkat_core::ToolExecutionContract::default().with_tool_owned_deadline()
+            } else {
+                meerkat_core::ToolExecutionContract::default()
+            };
+            assert_eq!(entry.execution, expected, "{}", tool.name);
+            let plan = dispatcher
+                .resolve_execution_plan(
+                    ToolCallView {
+                        id: "catalog-deadline",
+                        name: tool.name.as_str(),
+                        args: &args,
+                    },
+                    &meerkat_core::ToolDispatchContext::default(),
+                    &resolution,
+                )
+                .expect("resolve the owner's contract");
+            assert_eq!(
+                plan.effective_timeout(),
+                Some(Duration::from_secs(if owns_deadline { 15 } else { 10 })),
+                "{}",
+                tool.name
+            );
+        }
+        for owner in [TOOL_DELEGATE, TOOL_FORK_OFF, TOOL_COUNCIL] {
+            assert!(
+                names.contains(owner),
+                "the fixture contains each lifetime owner"
+            );
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct AgentMobCatalogSnapshot {
+        definition: String,
+        plane: meerkat_core::ToolPlaneClass,
+        callability: meerkat_core::ToolCallability,
+        eligibility: meerkat_core::ToolCatalogDeferredEligibility,
+        execution: meerkat_core::ToolExecutionContract,
+        binding: meerkat_core::EphemeralToolBindingFingerprint,
+    }
+
+    fn agent_mob_catalog_snapshot(
+        dispatcher: &dyn AgentToolDispatcher,
+    ) -> Vec<AgentMobCatalogSnapshot> {
+        let tools = dispatcher.tools();
+        let catalog = dispatcher.tool_catalog();
+        assert_eq!(tools.len(), catalog.len());
+        tools
+            .iter()
+            .zip(catalog.iter())
+            .map(|(tool, entry)| {
+                let definition = serde_json::to_string(entry.tool.as_ref()).unwrap();
+                assert_eq!(
+                    definition,
+                    serde_json::to_string(tool.as_ref()).unwrap(),
+                    "tools and catalog retain the same ordered definitions"
+                );
+                AgentMobCatalogSnapshot {
+                    definition,
+                    plane: entry.plane,
+                    callability: entry.callability,
+                    eligibility: entry.deferred_eligibility.clone(),
+                    execution: entry.execution.clone(),
+                    binding: dispatcher
+                        .execution_binding_fingerprint(tool.name.as_str())
+                        .unwrap(),
+                }
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn agent_mob_catalog_is_exact_only_for_explicit_deferred_discovery() {
+        use meerkat_core::{ToolDiscovery, ToolDiscoveryMode};
+        let state = MobMcpState::new_in_memory();
+        let legacy = AgentMobToolSurface::new(
+            Arc::clone(&state),
+            None,
+            create_only_authority(),
+            "gpt-5.5".to_string(),
+            SessionId::new(),
+            None,
+            None,
+            None,
+        );
+        let original = agent_mob_catalog_snapshot(&legacy);
+        assert!(!original.is_empty());
+        assert_eq!(legacy.tool_catalog_capabilities(), Default::default());
+        assert_agent_mob_catalog_and_deadlines(&legacy);
+        let factory = AgentMobToolSurfaceFactory::new(state);
+        let mut pins_only = ToolDiscovery::default();
+        pins_only.inline.insert(TOOL_DELEGATE);
+        let mut exactness = Vec::new();
+        for (label, discovery, expected_exact) in [
+            ("unset", ToolDiscovery::default(), false),
+            (
+                "inline",
+                ToolDiscovery::with_mode(Some(ToolDiscoveryMode::Inline)),
+                false,
+            ),
+            (
+                "deferred",
+                ToolDiscovery::with_mode(Some(ToolDiscoveryMode::Deferred)),
+                true,
+            ),
+            ("pin without mode", pins_only, false),
+        ] {
+            let owner = SessionId::new();
+            let surface = factory
+                .build_mob_tools(meerkat_core::service::MobToolsBuildArgs {
+                    session_id: owner.clone(),
+                    model: "gpt-5.5".to_string(),
+                    provider: meerkat_core::Provider::OpenAI,
+                    self_hosted_server_id: None,
+                    authority_context: Some(create_only_authority()),
+                    effective_authority: None,
+                    comms_name: None,
+                    comms_runtime: None,
+                    snapshot_context: meerkat_core::service::MobToolSnapshotContext::Standalone,
+                    tool_discovery: discovery,
+                })
+                .await
+                .expect("construct the actual source through its factory");
+            assert_eq!(
+                agent_mob_catalog_snapshot(surface.as_ref()),
+                original,
+                "{label}"
+            );
+            assert_agent_mob_catalog_and_deadlines(surface.as_ref());
+            let before_binding = surface.tool_catalog_capabilities();
+            assert!(!before_binding.may_require_catalog_control_plane);
+            let surface = surface
+                .bind_ops_lifecycle(
+                    Arc::new(meerkat_runtime::ops_lifecycle::RuntimeOpsLifecycleRegistry::new()),
+                    owner,
+                )
+                .expect("bind a uniquely held source")
+                .into_dispatcher();
+            assert_eq!(
+                agent_mob_catalog_snapshot(surface.as_ref()),
+                original,
+                "{label} after binding"
+            );
+            assert_agent_mob_catalog_and_deadlines(surface.as_ref());
+            assert_eq!(
+                surface.tool_catalog_capabilities(),
+                before_binding,
+                "ops binding retains the host's discovery choice for {label}"
+            );
+            let gateway = meerkat_core::ToolGatewayBuilder::new()
+                .add_dispatcher(surface)
+                .build()
+                .expect("compose the bound source");
+            assert_agent_mob_catalog_and_deadlines(&gateway);
+            exactness.push((
+                label,
+                before_binding.exact_catalog,
+                gateway.tool_catalog_capabilities().exact_catalog,
+                expected_exact,
+            ));
+        }
+        // Every mode has already passed the same catalogue and deadline
+        // controls before this assertion distinguishes the explicit opt-in.
+        for (label, leaf, gateway, expected) in exactness {
+            assert_eq!((leaf, gateway), (expected, expected), "{label}");
+        }
+    }
+
     /// The worker tools make workers. No worker tool's text sends a model to
     /// them for an agent that should stay: `delegate` and `mob_create` name
     /// `identity_create` for a long-term agent, as a tool a host may offer.
@@ -5925,7 +7545,325 @@ mod tests {
         }
     }
 
-    /// The `mob_check_member` note is chosen from typed fields. Each preview
+    /// A mob that is not served has a word of its own for each reason, and
+    /// none of them reads idle, busy or finished.
+    #[test]
+    fn a_mob_that_is_not_served_stands_by_its_own_word() {
+        use crate::{HostedMobIdle, MobStandingView};
+        for (observed, word) in [
+            (HostedMobIdle::Unloading, "unloading"),
+            (HostedMobIdle::Held, "held"),
+            (HostedMobIdle::Quarantined, "quarantined"),
+            (HostedMobIdle::Dormant, "dormant"),
+            (HostedMobIdle::Loading, "loading"),
+            (HostedMobIdle::Changed, "changed"),
+            (HostedMobIdle::SetIncomplete, "set_incomplete"),
+            (HostedMobIdle::Absent, "absent"),
+        ] {
+            let view = MobStandingView::of(&observed);
+            assert_eq!(view.standing.as_str(), word);
+            assert!(view.counts.is_none() && view.causes.is_empty() && view.reason.is_none());
+            assert!(!view.sentence.is_empty());
+            let rendered = json!(view);
+            assert_eq!(rendered["standing"], json!(word));
+            assert!(rendered.get("counts").is_none(), "{rendered}");
+            // The wire answer is the same word and nothing else.
+            let mob_id = MobId::from("asked");
+            assert_eq!(
+                json!(crate::wire_mob_standing(&mob_id, &observed)),
+                json!({ "mob_id": "asked", "standing": word })
+            );
+        }
+    }
+
+    /// What the set's own record answers for a mob with no actor to ask
+    /// reads in a served mob's words, with no counts: a mob that is not
+    /// loaded and stopped reads `stopped`, and a mob this process destroyed
+    /// reads `finished` with `destroyed`.
+    #[test]
+    fn a_mob_the_sets_record_answers_for_stands_in_a_served_mobs_words_without_counts() {
+        use crate::{HostedMobIdle, MobStandingView};
+        let mob_id = MobId::from("asked");
+
+        let stopped = MobStandingView::of(&HostedMobIdle::DormantStopped);
+        assert_eq!(stopped.standing.as_str(), "stopped");
+        assert!(stopped.reason.is_none() && stopped.counts.is_none() && stopped.causes.is_empty());
+        assert_eq!(
+            json!(crate::wire_mob_standing(
+                &mob_id,
+                &HostedMobIdle::DormantStopped
+            )),
+            json!({ "mob_id": "asked", "standing": "stopped" })
+        );
+
+        let destroyed = MobStandingView::of(&HostedMobIdle::Destroyed);
+        assert_eq!(destroyed.standing.as_str(), "finished");
+        assert_eq!(
+            destroyed
+                .reason
+                .as_ref()
+                .map(meerkat_contracts::WireMobStandingReason::as_str),
+            Some("destroyed")
+        );
+        assert!(destroyed.counts.is_none() && destroyed.causes.is_empty());
+        assert!(
+            destroyed.sentence.contains("finished (destroyed)"),
+            "{}",
+            destroyed.sentence
+        );
+        assert_eq!(
+            json!(crate::wire_mob_standing(&mob_id, &HostedMobIdle::Destroyed)),
+            json!({ "mob_id": "asked", "standing": "finished", "reason": "destroyed" })
+        );
+    }
+
+    /// The served words through this crate's one projection, on real mobs:
+    /// a mob closed idle reads `closed` with the reason's wire word, in the
+    /// view and on the wire; a completed mob reads `finished` with
+    /// `completed` and no causes; the counts are the wire's four; and a mob
+    /// whose actor can no longer be asked reads `unknown` with the cause
+    /// `observation_failed`, no counts and nothing of an error's text.
+    #[tokio::test]
+    async fn a_served_mob_stands_in_the_wires_words_in_the_view_and_on_the_wire() {
+        use crate::{HostedMobIdle, MobStandingView};
+        let zero_counts = json!({
+            "roster_transitions": 0,
+            "runs": 0,
+            "parked_admission": 0,
+            "foreground_owners": 0,
+        });
+        let state = MobMcpState::new_in_memory();
+
+        let closed_id = state
+            .mob_create_definition(sample_definition("standing-closed"))
+            .await
+            .expect("create the mob to close");
+        let handle = state.handle_for(&closed_id).await.expect("its handle");
+        assert!(
+            matches!(
+                handle.close_if_idle().await,
+                Ok(meerkat_mob::CloseIfIdleOutcome::Closed)
+            ),
+            "a quiet mob closes idle"
+        );
+        let observation = handle
+            .observe_idle()
+            .await
+            .expect("a closed actor still answers the read");
+        let view = MobStandingView::of_observation(&observation);
+        assert_eq!(view.standing.as_str(), "closed");
+        assert_eq!(
+            view.reason
+                .as_ref()
+                .map(meerkat_contracts::WireMobStandingReason::as_str),
+            Some("idle_close")
+        );
+        assert!(view.causes.is_empty());
+        assert!(
+            view.sentence.contains("closed (idle_close)") && view.sentence.contains("not finished"),
+            "{}",
+            view.sentence
+        );
+        let rendered = json!(view);
+        assert_eq!(rendered["reason"], json!("idle_close"), "{rendered}");
+        assert_eq!(rendered["counts"], zero_counts, "{rendered}");
+        assert_eq!(
+            json!(crate::wire_mob_standing(
+                &closed_id,
+                &HostedMobIdle::Observed(observation)
+            )),
+            json!({
+                "mob_id": "standing-closed",
+                "standing": "closed",
+                "reason": "idle_close",
+                "counts": zero_counts,
+            })
+        );
+
+        let finished_id = state
+            .mob_create_definition(sample_definition("standing-finished"))
+            .await
+            .expect("create the mob to complete");
+        state
+            .mob_complete(&finished_id)
+            .await
+            .expect("complete the mob");
+        let finished = state
+            .mob_standing(&finished_id)
+            .await
+            .expect("the standing of a completed mob");
+        assert_eq!(
+            json!(finished),
+            json!({
+                "mob_id": "standing-finished",
+                "standing": "finished",
+                "reason": "completed",
+                "counts": zero_counts,
+            })
+        );
+
+        let gone_id = state
+            .mob_create_definition(sample_definition("standing-gone"))
+            .await
+            .expect("create the mob to destroy");
+        let gone = state.handle_for(&gone_id).await.expect("its handle");
+        state.mob_destroy(&gone_id).await.expect("destroy the mob");
+        let unanswered = json!(MobStandingView::ask(&gone).await);
+        assert_eq!(unanswered["standing"], json!("unknown"), "{unanswered}");
+        assert_eq!(
+            unanswered["causes"],
+            json!(["observation_failed"]),
+            "{unanswered}"
+        );
+        assert!(unanswered.get("counts").is_none(), "{unanswered}");
+        assert!(unanswered.get("reason").is_none(), "{unanswered}");
+        assert_eq!(
+            unanswered["sentence"],
+            json!(
+                "The mob's actor refused this read or could not be asked: where the mob stands \
+                 is unknown, not idle."
+            ),
+            "the sentence is the cause's own, never an error's text"
+        );
+    }
+
+    /// Every cause an observation can give for an unknown standing goes out
+    /// under its own word: the wire's word is the word the observation's
+    /// own type gives the cause, and none is dropped or sent as a word this
+    /// version does not name.
+    #[test]
+    fn every_cause_of_an_unknown_standing_has_its_wire_word() {
+        let mut unread = meerkat_mob::MobUnread::default();
+        unread.no_runtime_adapter = true;
+        unread.members_placed = 1;
+        unread.sessions_not_readable = 1;
+        unread.member_inbox_unread = 1;
+        unread.peer_delivery_unconfirmed = 1;
+        unread.unstable = true;
+        unread.member_work_unvalidated = 1;
+        unread.detached_work_lost = true;
+        unread.aborted_task_left_work = 1;
+        unread.session_exit_unread = true;
+        unread.live_channel_unread = 1;
+        unread.remote_turn_intents_unread = true;
+        unread.previous_attachment_cleanup = 1;
+        unread.inputs_owed_to_no_registration = 1;
+        unread.owned_mob_members_unread = 1;
+        unread.member_operation_missing = 1;
+        unread.scan_not_run = true;
+        let causes: Vec<meerkat_mob::MobUnknownCause> = unread.causes().collect();
+        assert_eq!(causes.len(), 17, "{causes:?}");
+        for cause in causes {
+            let wire = crate::wire_mob_unknown_cause(cause);
+            assert!(
+                !matches!(
+                    wire,
+                    meerkat_contracts::WireMobUnknownCause::Unrecognized(_)
+                ),
+                "{cause:?} has no wire word of its own"
+            );
+            assert_eq!(wire.as_str(), cause.as_str(), "{cause:?}");
+        }
+    }
+
+    /// The standing read of a hosted mob is bounded. An observation that
+    /// does not come back within the bound reads `unknown` with the cause
+    /// `observation_timed_out` and no counts, as a typed answer and not an
+    /// error; the read after it answers what the actor observed.
+    #[tokio::test(start_paused = true)]
+    async fn a_standing_read_not_answered_in_time_reads_unknown_with_its_cause() {
+        let state = MobMcpState::new_in_memory();
+        let mob_id = state
+            .mob_create_definition(sample_definition("standing-slow"))
+            .await
+            .expect("create the mob");
+        // Park the observation right after the actor answered it, so that
+        // it does not come back to the caller.
+        let hold = Arc::new(crate::InsertHold::default());
+        *state
+            .idle_observation_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&hold));
+
+        let late = state
+            .mob_standing(&mob_id)
+            .await
+            .expect("a late observation is a typed answer, not an error");
+        assert!(
+            hold.reached.load(std::sync::atomic::Ordering::SeqCst),
+            "the observation was parked, so the bound is what answered"
+        );
+        assert_eq!(
+            json!(late),
+            json!({
+                "mob_id": "standing-slow",
+                "standing": "unknown",
+                "causes": ["observation_timed_out"],
+            })
+        );
+        hold.release.notify_waiters();
+
+        let answered = json!(
+            state
+                .mob_standing(&mob_id)
+                .await
+                .expect("the next read is answered")
+        );
+        // What the actor observed, whichever word it is: its counts are
+        // there, and the bound's cause is not.
+        assert!(answered["counts"].is_object(), "{answered}");
+        assert!(
+            !answered["causes"]
+                .as_array()
+                .is_some_and(|causes| causes.contains(&json!("observation_timed_out"))),
+            "{answered}"
+        );
+    }
+
+    /// One answer on both paths for an actor that cannot be asked: a mob
+    /// whose actor is gone while the set's record still serves it reads
+    /// `unknown` with `observation_failed` and no counts on the wire answer,
+    /// as the handle's view reads it, and the released observation still
+    /// answers the actor's error.
+    #[tokio::test]
+    async fn the_wire_answer_reads_unknown_when_the_serving_actor_cannot_be_asked() {
+        use crate::MobStandingView;
+        let state = MobMcpState::new_in_memory();
+        let mob_id = state
+            .mob_create_definition(sample_definition("standing-unasked"))
+            .await
+            .expect("create the mob");
+        // Ended through its own handle, behind the set's back: the record
+        // still serves this actor.
+        let handle = state.handle_for(&mob_id).await.expect("its handle");
+        handle.destroy().await.expect("destroy through the handle");
+
+        let on_the_wire = json!(
+            state
+                .mob_standing(&mob_id)
+                .await
+                .expect("an actor's refusal is a typed answer on the wire")
+        );
+        println!("the serving actor cannot be asked: {on_the_wire}");
+        assert_eq!(
+            on_the_wire,
+            json!({
+                "mob_id": "standing-unasked",
+                "standing": "unknown",
+                "causes": ["observation_failed"],
+            })
+        );
+        let in_the_view = json!(MobStandingView::ask(&handle).await);
+        assert_eq!(in_the_view["standing"], on_the_wire["standing"]);
+        assert_eq!(in_the_view["causes"], on_the_wire["causes"]);
+        assert!(
+            state.mob_idle_observation(&mob_id).await.is_err(),
+            "the released observation still answers the actor's error"
+        );
+    }
+
+    /// The `mob_check_member` note is chosen from typed fields. It opens
+    /// with the sentence of the member's standing. Each preview
     /// marker says why the preview is missing and whether checking again
     /// helps, and claims only `status` and `progress.run_state` as current
     /// where a degraded read still observed them; an open turn keeps its
@@ -5972,16 +7910,29 @@ mod tests {
             }
         };
         let note = |marker: Option<Marker>, run_state: Option<WireMemberRunState>| {
-            check_member_note(&status(marker, run_state))
+            let status = status(marker, run_state);
+            Some(check_member_note(&status, MemberStanding::of(&status)))
         };
+        let seated = MemberStanding::NoRunOpen.sentence();
+        let unread = MemberStanding::RunStateUnread.sentence();
+        assert!(seated.contains("no turn is open") && !seated.contains("idle"));
+        assert!(unread.contains("do not take it for idle"));
 
-        // No marker: the running note while a turn is open, nothing when idle.
+        // No marker: the running note while a turn is open; otherwise the
+        // standing's own sentence, which never says idle.
         assert_eq!(
             note(None, Some(WireMemberRunState::RunOpen)).as_deref(),
             Some(MEMBER_TURN_RUNNING_NOTE)
         );
-        assert_eq!(note(None, Some(WireMemberRunState::Idle)), None);
-        assert_eq!(note(None, None), None);
+        assert_eq!(
+            note(None, Some(WireMemberRunState::Idle)).as_deref(),
+            Some(seated)
+        );
+        assert_eq!(
+            note(None, Some(WireMemberRunState::Unknown)).as_deref(),
+            Some(unread)
+        );
+        assert_eq!(note(None, None).as_deref(), Some(unread));
 
         // A transient miss: retry later; only status and run_state are claimed
         // current.
@@ -5993,8 +7944,8 @@ mod tests {
             (Marker::ReadFailed, PREVIEW_READ_FAILED_NOTE),
         ] {
             assert_eq!(
-                note(Some(marker), Some(WireMemberRunState::Idle)).as_deref(),
-                Some(expected)
+                note(Some(marker), Some(WireMemberRunState::Idle)),
+                Some(format!("{seated} {expected}"))
             );
             assert!(expected.contains("Check again later"));
             assert!(expected.contains("status and progress.run_state are current"));
@@ -6009,14 +7960,21 @@ mod tests {
         // No readable session: the preview will not come back by retrying.
         let absent = note(Some(Marker::SessionAbsent), Some(WireMemberRunState::Idle))
             .expect("an absent session is called out");
-        assert_eq!(absent, PREVIEW_SESSION_ABSENT_NOTE);
+        assert_eq!(absent, format!("{seated} {PREVIEW_SESSION_ABSENT_NOTE}"));
         assert!(absent.contains("no readable session"));
         assert!(absent.contains("checking again will not bring them back"));
         assert!(!absent.contains("Check again later"));
 
         // Retiring: the fast path reads no session and carries no progress.
-        let retiring = note(Some(Marker::NotObservedWhileRetiring), None)
-            .expect("a retiring member's unread session is called out");
+        // The marker's note opens with the standing itself, so it stands
+        // alone.
+        let mut retiring_status = status(Some(Marker::NotObservedWhileRetiring), None);
+        retiring_status.status = meerkat_contracts::WireMobMemberStatus::Retiring;
+        assert_eq!(
+            MemberStanding::of(&retiring_status),
+            MemberStanding::Retiring
+        );
+        let retiring = check_member_note(&retiring_status, MemberStanding::Retiring);
         assert_eq!(retiring, PREVIEW_NOT_OBSERVED_WHILE_RETIRING_NOTE);
         assert!(retiring.contains("retiring"));
         assert!(!retiring.contains("progress"));
@@ -6026,7 +7984,7 @@ mod tests {
         // state was still observed.
         let refused = note(Some(Marker::StoreRefused), Some(WireMemberRunState::Idle))
             .expect("a refused session read is called out");
-        assert_eq!(refused, PREVIEW_STORE_REFUSED_NOTE);
+        assert_eq!(refused, format!("{seated} {PREVIEW_STORE_REFUSED_NOTE}"));
         assert!(refused.contains("until its realm is reopened"));
         assert!(refused.contains("checking again will not bring them back"));
         assert!(!refused.contains("Check again later"));
@@ -6041,6 +7999,72 @@ mod tests {
             )),
             "an open turn keeps its running note alongside the marker's"
         );
+
+        // The standing is chosen from the typed status alone, one word for
+        // each: finished and unknown never read as seated, and a seated
+        // member whose run state was not read has a word of its own.
+        for (wire, run_state, expected, word) in [
+            (
+                meerkat_contracts::WireMobMemberStatus::Completed,
+                Some(WireMemberRunState::Idle),
+                MemberStanding::Finished,
+                "finished",
+            ),
+            (
+                meerkat_contracts::WireMobMemberStatus::Unknown,
+                None,
+                MemberStanding::Unknown,
+                "unknown",
+            ),
+            (
+                meerkat_contracts::WireMobMemberStatus::Broken,
+                None,
+                MemberStanding::Broken,
+                "broken",
+            ),
+            (
+                meerkat_contracts::WireMobMemberStatus::Active,
+                Some(WireMemberRunState::RunOpen),
+                MemberStanding::Running,
+                "running",
+            ),
+            (
+                meerkat_contracts::WireMobMemberStatus::Active,
+                Some(WireMemberRunState::Idle),
+                MemberStanding::NoRunOpen,
+                "no_run_open",
+            ),
+            (
+                meerkat_contracts::WireMobMemberStatus::Active,
+                Some(WireMemberRunState::Unknown),
+                MemberStanding::RunStateUnread,
+                "run_state_unread",
+            ),
+            (
+                meerkat_contracts::WireMobMemberStatus::Active,
+                None,
+                MemberStanding::RunStateUnread,
+                "run_state_unread",
+            ),
+        ] {
+            let mut member = status(None, run_state);
+            member.status = wire;
+            let standing = MemberStanding::of(&member);
+            assert_eq!(standing, expected, "{wire:?} {run_state:?}");
+            assert_eq!(json!(standing), json!(word));
+            let rendered = json!(CheckMemberResult {
+                note: check_member_note(&member, standing),
+                status: member,
+                standing,
+            });
+            assert_eq!(rendered["standing"], json!(word));
+            assert!(
+                rendered["note"]
+                    .as_str()
+                    .is_some_and(|note| !note.is_empty()),
+                "{rendered}"
+            );
+        }
 
         // Every note is distinct: the variant decides it.
         let notes = [
@@ -6077,6 +8101,9 @@ mod tests {
                 "council",
                 "mob_retire_member",
                 "mob_check_member",
+                "mob_member_inbox",
+                "mob_member_input_cause",
+                "mob_member_load",
                 "mob_list_members",
                 "mob_list",
                 "mob_wire",
@@ -6104,6 +8131,9 @@ mod tests {
                 "council",
                 "mob_retire_member",
                 "mob_check_member",
+                "mob_member_inbox",
+                "mob_member_input_cause",
+                "mob_member_load",
                 "mob_list_members",
                 "mob_list",
                 "mob_wire",
@@ -6702,6 +8732,27 @@ mod tests {
             ("dispatch_mob_check_member", "Self::map_mob_refusal(", 1),
             ("dispatch_mob_check_member", "Self::map_mob_error(", 0),
             ("dispatch_mob_check_member", ".map_err(", 3),
+            ("dispatch_mob_member_inbox", "Self::map_mob_refusal(", 1),
+            ("dispatch_mob_member_inbox", "Self::map_mob_error(", 0),
+            // The third is the tool's own refusal to write a read with a
+            // part in a state this build does not name: its own fixed text,
+            // no refusal of a mob, so it asks no mapper.
+            ("dispatch_mob_member_inbox", ".map_err(", 3),
+            (
+                "dispatch_mob_member_input_cause",
+                "Self::map_mob_refusal(",
+                1,
+            ),
+            ("dispatch_mob_member_input_cause", "Self::map_mob_error(", 0),
+            // Beside the mob's refusal: the arguments, the `input_id` that
+            // is missing or is no input id, and the tool's own refusal to
+            // write a read in a state this build does not name. None is a
+            // refusal of a mob.
+            ("dispatch_mob_member_input_cause", ".map_err(", 4),
+            // Its admission answers every refusal; the three reads after it
+            // cannot be refused.
+            ("dispatch_mob_member_load", "Self::map_mob_error(", 0),
+            ("dispatch_mob_member_load", ".map_err(", 1),
             ("dispatch_mob_list_members", "Self::map_mob_refusal(", 2),
             ("dispatch_mob_list_members", "Self::map_mob_error(", 0),
             ("dispatch_mob_list_members", ".map_err(", 4),
@@ -7551,6 +9602,14 @@ mod tests {
         runtime_adapter: Option<Arc<meerkat_runtime::MeerkatMachine>>,
         registry: Arc<TestCommsRegistry>,
         injector: Arc<TestInjector>,
+        /// A real session service, with the directory its factory stores
+        /// under, whose attestation of a standalone session this double
+        /// forwards as a decorator of a session service does
+        /// ([`Self::attested_standalone_session`]).
+        standalone_host: std::sync::OnceLock<(
+            tempfile::TempDir,
+            meerkat_session::EphemeralSessionService<meerkat::FactoryAgentBuilder>,
+        )>,
     }
 
     impl RealCommsSessionSvc {
@@ -7573,7 +9632,55 @@ mod tests {
                 runtime_adapter,
                 registry: Arc::new(TestCommsRegistry::default()),
                 injector: Arc::new(TestInjector),
+                standalone_host: std::sync::OnceLock::new(),
             }
+        }
+
+        /// A plain top-level session no hosted roster names, which this
+        /// service attests: a real session service creates it fresh, so its
+        /// live actor holds that service's standalone mint, and this double
+        /// answers `standalone_tool_caller_actor` from that service. An id
+        /// alone is no such evidence: a child spawned under its caller's
+        /// own tools (a delegate's default) is refused when the caller is
+        /// neither a member's session nor attested, since its tool ceiling
+        /// is then not known.
+        async fn attested_standalone_session(&self) -> SessionId {
+            use meerkat_core::service::SessionService as _;
+            let (_, host) = self.standalone_host.get_or_init(|| {
+                let root = tempfile::tempdir().expect("standalone host dir");
+                let factory =
+                    meerkat::AgentFactory::new(root.path().join("sessions")).builtins(false);
+                let mut builder =
+                    meerkat::FactoryAgentBuilder::new(factory, meerkat_core::Config::default());
+                builder.default_llm_client = Some(Arc::new(
+                    meerkat_client::TestClient::for_provider(meerkat_core::Provider::Anthropic),
+                ));
+                (
+                    root,
+                    meerkat_session::EphemeralSessionService::new(builder, 4),
+                )
+            });
+            let session = host
+                .create_session(meerkat_core::service::CreateSessionRequest {
+                    injected_context: Vec::new(),
+                    model: "claude-sonnet-4-5".to_string(),
+                    prompt: ContentInput::Text(String::new()),
+                    system_prompt: meerkat_core::SystemPromptOverride::Inherit,
+                    max_tokens: None,
+                    event_tx: None,
+                    initial_turn: meerkat_core::service::InitialTurnPolicy::Defer,
+                    deferred_prompt_policy: meerkat_core::service::DeferredPromptPolicy::Discard,
+                    build: None,
+                    labels: None,
+                })
+                .await
+                .expect("the standalone host creates a fresh session")
+                .session_id;
+            assert!(
+                host.standalone_mint_actor_witness(&session).await.is_some(),
+                "the standalone host attests the session it created fresh"
+            );
+            session
         }
 
         async fn real_comms(&self, session_id: &SessionId) -> Option<Arc<TestCommsRuntime>> {
@@ -8071,6 +10178,16 @@ mod tests {
                 .cloned())
         }
 
+        /// Forwarded to the real session service this double keeps for its
+        /// standalone sessions, when a row made one; no witness otherwise.
+        async fn standalone_tool_caller_actor(
+            &self,
+            session_id: &SessionId,
+        ) -> Option<meerkat_session::LiveSessionActorWitness> {
+            let (_, host) = self.standalone_host.get()?;
+            host.standalone_mint_actor_witness(session_id).await
+        }
+
         fn supports_persistent_sessions(&self) -> bool {
             self.reports_persistent_sessions.load(Ordering::Relaxed)
         }
@@ -8235,8 +10352,39 @@ mod tests {
     }
 
     async fn parent_snapshot_context_for_tools_with_filter(
+        session: &SessionId,
         tools: Vec<Arc<ToolDef>>,
         initial_filter: Option<meerkat_core::ToolFilter>,
+    ) -> MobToolSnapshotContext {
+        parent_snapshot_context_for_build(
+            session,
+            tools,
+            initial_filter,
+            meerkat_core::SessionBuildIntent::Mint,
+        )
+        .await
+    }
+
+    /// The snapshot context of a factory build of `session` that names no
+    /// member: one that mints under the id it was handed, or one that
+    /// resumes it (`intent`).
+    async fn parent_snapshot_context_for_build(
+        session: &SessionId,
+        tools: Vec<Arc<ToolDef>>,
+        initial_filter: Option<meerkat_core::ToolFilter>,
+        intent: meerkat_core::SessionBuildIntent,
+    ) -> MobToolSnapshotContext {
+        parent_snapshot_context_for_member_build(session, tools, initial_filter, intent, None).await
+    }
+
+    /// The snapshot context of a factory build of `session`, which names
+    /// the member `member` where one is given.
+    async fn parent_snapshot_context_for_member_build(
+        session: &SessionId,
+        tools: Vec<Arc<ToolDef>>,
+        initial_filter: Option<meerkat_core::ToolFilter>,
+        intent: meerkat_core::SessionBuildIntent,
+        member: Option<meerkat_core::MobMemberBinding>,
     ) -> MobToolSnapshotContext {
         let captured = Arc::new(std::sync::Mutex::new(None));
         let mob_factory = Arc::new(CaptureSnapshotMobFactory {
@@ -8253,6 +10401,18 @@ mod tests {
         build.override_mob = meerkat_core::ToolCategoryOverride::Enable;
         build.mob_tool_authority_context = Some(create_only_authority());
         build.mob_tools = Some(mob_factory);
+        build.mob_member_binding = member;
+        build.resume_session = Some(meerkat_core::Session::with_id(session.clone()));
+        build.resume_session_intent = intent;
+        // A carrier of an id alone holds no durable metadata, and the
+        // factory admits such a carrier only where a machine created the
+        // session's runtime first.
+        let machine = meerkat_runtime::MeerkatMachine::ephemeral();
+        let bindings = machine
+            .prepare_bindings(session.clone())
+            .await
+            .expect("runtime bindings for the parent session");
+        build.runtime_build_mode = meerkat_core::RuntimeBuildMode::SessionOwned(bindings);
         build.tool_dispatcher_override = Some(Arc::new(TestVisibilityToolDispatcher {
             tools: Arc::from(tools),
         }));
@@ -8269,12 +10429,17 @@ mod tests {
             .expect("snapshot capture lock")
             .take()
             .expect("mob factory should capture snapshot context");
-        let _agent = Box::leak(Box::new(agent));
+        // The context's authority belongs to this agent, and the agent's
+        // runtime to this machine: both outlive the row.
+        let _kept = Box::leak(Box::new((agent, machine)));
         context
     }
 
-    async fn parent_snapshot_context_for_tools(tools: Vec<Arc<ToolDef>>) -> MobToolSnapshotContext {
-        parent_snapshot_context_for_tools_with_filter(tools, None).await
+    async fn parent_snapshot_context_for_tools(
+        session: &SessionId,
+        tools: Vec<Arc<ToolDef>>,
+    ) -> MobToolSnapshotContext {
+        parent_snapshot_context_for_tools_with_filter(session, tools, None).await
     }
 
     fn sample_definition(mob_id: &str) -> MobDefinition {
@@ -8340,8 +10505,11 @@ mod tests {
     #[test]
     fn test_all_tool_definitions_present() {
         let defs = build_tool_defs();
-        assert_eq!(defs.len(), 13);
+        assert_eq!(defs.len(), 16);
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+        assert!(names.contains(&"mob_member_inbox"));
+        assert!(names.contains(&"mob_member_input_cause"));
+        assert!(names.contains(&"mob_member_load"));
         assert!(names.contains(&"delegate"));
         assert!(names.contains(&"fork_off"));
         assert!(names.contains(&"council"));
@@ -9064,6 +11232,66 @@ mod tests {
         }
     }
 
+    /// A completed turn is the call's answer whatever the helper's
+    /// retirement does. The description says so, says what a result carries
+    /// when that retirement was still under way, and that no other result
+    /// has a `helper` field.
+    #[test]
+    fn the_delegate_description_says_that_a_completed_turn_is_always_answered_as_a_result() {
+        let defs = build_tool_defs();
+        let delegate = defs.iter().find(|d| d.name == "delegate").unwrap();
+        let text = delegate.description.as_str();
+        for needle in [
+            "A helper whose turn completed is answered as a result whatever its retirement then \
+             does",
+            "the result also carries helper end_pending and a system_notice",
+            "no other result has a helper field",
+            "answers member_retired once the helper is gone",
+            "you get no later notice of its end",
+        ] {
+            assert!(
+                text.contains(needle),
+                "the delegate tool's description does not say `{needle}`"
+            );
+        }
+    }
+
+    /// The notice of a result whose helper's retirement was still under way
+    /// says that the retirement goes on without the call, and what the
+    /// caller can do about the helper: the member tools with the ids when
+    /// they reach the helper, and that they do not when the host's member
+    /// tool audience hides the helper from the caller.
+    #[test]
+    fn a_result_whose_helpers_end_is_pending_says_what_the_caller_can_do() {
+        let mob_id = MobId::from("implicit-example");
+        let identity = AgentIdentity::from("helper-example");
+
+        let shown =
+            AgentMobToolSurface::delegate_result_end_pending_notice(&mob_id, &identity, true);
+        for needle in [
+            "goes on without this call",
+            "mob_check_member with mob_id `implicit-example` and member_id `helper-example`",
+            "answers member_retired once the helper is gone",
+            "mob_retire_member with the same ids retires it if it stays",
+        ] {
+            assert!(shown.contains(needle), "{needle} missing from: {shown}");
+        }
+
+        let hidden =
+            AgentMobToolSurface::delegate_result_end_pending_notice(&mob_id, &identity, false);
+        for needle in [
+            "goes on without this call",
+            "mob_check_member and mob_retire_member do not reach the helper for this session",
+            "mob_id `implicit-example` and member_id `helper-example` are for the host",
+        ] {
+            assert!(hidden.contains(needle), "{needle} missing from: {hidden}");
+        }
+        assert!(
+            !hidden.contains("answers member_retired"),
+            "a caller the helper is hidden from is not sent to the member tools: {hidden}"
+        );
+    }
+
     /// The usage text keeps its released line for `delegate` and says the
     /// same of an ended wait as the description: the cleanup is started,
     /// not promised.
@@ -9215,6 +11443,164 @@ mod tests {
         );
     }
 
+    #[test]
+    fn retained_archive_and_wrong_session_veto_a_factory_member_hint() {
+        use meerkat_core::{PersistedSessionMetadataView, SessionLifecycleTerminal};
+
+        let id = SessionId::new();
+        let built = meerkat_core::MobMemberBinding {
+            mob_id: "team".into(),
+            role: "reviewer".into(),
+            member: "one".into(),
+        };
+        let mut view = PersistedSessionMetadataView {
+            session_id: id.clone(),
+            session_metadata: None,
+            lifecycle_terminal: None,
+        };
+        for fact in [None, Some(SessionLifecycleTerminal::Active)] {
+            view.lifecycle_terminal = fact;
+            assert_eq!(
+                retained_tool_member_hint(&id, Some(&built), Some(&view)).unwrap(),
+                Some(&built)
+            );
+        }
+        view.lifecycle_terminal = Some(SessionLifecycleTerminal::Archived);
+        for hint in [None, Some(&built)] {
+            assert!(matches!(
+                retained_tool_member_hint(&id, hint, Some(&view)),
+                Err(ToolCallerLookupError::Unverified)
+            ));
+        }
+        view.lifecycle_terminal = None;
+        assert!(matches!(
+            retained_tool_member_hint(&SessionId::new(), Some(&built), Some(&view)),
+            Err(ToolCallerLookupError::Unverified)
+        ));
+    }
+
+    #[test]
+    fn retained_member_identity_must_agree_but_a_recorded_role_is_only_a_hint() {
+        use meerkat_core::{MobMemberBinding, PersistedSessionMetadataView, SessionMetadata};
+
+        let id = SessionId::new();
+        let built = MobMemberBinding {
+            mob_id: "team".into(),
+            role: "reviewer".into(),
+            member: "one".into(),
+        };
+        let stored = MobMemberBinding {
+            role: "previous-role".into(),
+            ..built.clone()
+        };
+        let view = PersistedSessionMetadataView {
+            session_id: id.clone(),
+            lifecycle_terminal: None,
+            session_metadata: Some(SessionMetadata {
+                model_fallback: None,
+                schema_version: meerkat_core::SESSION_METADATA_SCHEMA_VERSION,
+                model: "claude-haiku-5-5".into(),
+                max_tokens: 4096,
+                structured_output_retries: meerkat_core::config::default_structured_output_retries(
+                ),
+                provider: Provider::Anthropic,
+                self_hosted_server_id: None,
+                provider_params: None,
+                tooling: meerkat_core::SessionTooling::default(),
+                keep_alive: false,
+                comms_name: None,
+                peer_meta: None,
+                realm_id: None,
+                instance_id: None,
+                backend: None,
+                config_generation: None,
+                auth_binding: None,
+                mob_member_binding: Some(stored.clone()),
+            }),
+        };
+        assert_eq!(
+            retained_tool_member_hint(&id, None, Some(&view)).unwrap(),
+            Some(&stored)
+        );
+        assert_eq!(
+            retained_tool_member_hint(&id, Some(&built), Some(&view)).unwrap(),
+            Some(&built)
+        );
+        for different in [
+            MobMemberBinding {
+                mob_id: "another-team".into(),
+                ..built.clone()
+            },
+            MobMemberBinding {
+                member: "two".into(),
+                ..built
+            },
+        ] {
+            assert!(matches!(
+                retained_tool_member_hint(&id, Some(&different), Some(&view)),
+                Err(ToolCallerLookupError::Unverified)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_hosted_roster_does_not_establish_the_tool_callers_owner() {
+        use crate::MemberLookupBinding;
+
+        let surface = AgentMobToolSurface::new(
+            MobMcpState::new_in_memory(),
+            None,
+            create_only_authority(),
+            "claude-haiku-5-5".into(),
+            SessionId::new(),
+            None,
+            None,
+            None,
+        );
+        let raw = serde_json::value::RawValue::from_string("{}".into()).unwrap();
+        let call = ToolCallView {
+            id: "c",
+            name: "council",
+            args: &raw,
+        };
+        let member = meerkat_core::MobMemberBinding {
+            mob_id: "elsewhere".into(),
+            role: "reviewer".into(),
+            member: "one".into(),
+        };
+        // An empty read of the rosters is no caller: for a session nothing
+        // names a member of it is no answer, and for a member it is a seat
+        // that was not found.
+        assert!(matches!(
+            surface
+                .seated_tool_caller(MemberLookupBinding::Unavailable)
+                .await,
+            Ok(None)
+        ));
+        assert!(matches!(
+            surface
+                .seated_tool_caller(MemberLookupBinding::Member(&member))
+                .await,
+            Err(ToolCallerLookupError::Unverified)
+        ));
+        assert!(matches!(
+            surface.tool_caller().await,
+            Err(ToolCallerLookupError::Unverified)
+        ));
+        let error = surface.tool_names_beyond_own_profile().await.unwrap_err();
+        assert!(ceiling_not_known(&error), "{error:?}");
+        // A missing session on a public constructor supplied no fact about
+        // membership. In particular its Standalone snapshot context is not one.
+        assert_eq!(
+            surface
+                .ensure_council_source_restriction_admits(call, &[])
+                .await
+                .unwrap_err()
+                .to_error_payload(),
+            ToolError::access_denied("council").to_error_payload()
+        );
+    }
+
     #[tokio::test]
     async fn test_dispatch_unknown_tool_returns_not_found() {
         let state = MobMcpState::new_in_memory();
@@ -9266,6 +11652,7 @@ mod tests {
                 comms_name: None,
                 comms_runtime: None,
                 snapshot_context: meerkat_core::service::MobToolSnapshotContext::Standalone,
+                tool_discovery: meerkat_core::ToolDiscovery::default(),
             })
             .await
             .expect("build_mob_tools");
@@ -9295,6 +11682,7 @@ mod tests {
                 comms_name: None,
                 comms_runtime: None,
                 snapshot_context: meerkat_core::service::MobToolSnapshotContext::Standalone,
+                tool_discovery: meerkat_core::ToolDiscovery::default(),
             })
             .await
             .expect("build_mob_tools");
@@ -9332,6 +11720,7 @@ mod tests {
                 comms_name: None,
                 comms_runtime: None,
                 snapshot_context: meerkat_core::service::MobToolSnapshotContext::Standalone,
+                tool_discovery: meerkat_core::ToolDiscovery::default(),
             })
             .await
             .expect("build_mob_tools");
@@ -9389,6 +11778,7 @@ mod tests {
                 comms_name: None,
                 comms_runtime: None,
                 snapshot_context: meerkat_core::service::MobToolSnapshotContext::Standalone,
+                tool_discovery: meerkat_core::ToolDiscovery::default(),
             })
             .await
             .expect("build_mob_tools");
@@ -9865,6 +12255,7 @@ mod tests {
                 comms_name: None,
                 comms_runtime: None,
                 snapshot_context: meerkat_core::service::MobToolSnapshotContext::Standalone,
+                tool_discovery: meerkat_core::ToolDiscovery::default(),
             })
             .await
             .expect("build_mob_tools");
@@ -10407,19 +12798,22 @@ mod tests {
         let parent_name = "parent/lead/l-grant".to_string();
         let parent_comms = service.register_external_comms(&parent_name).await;
         let parent_peer_id = parent_comms.peer_id().expect("parent peer id");
-        let snapshot_context = parent_snapshot_context_for_tools(vec![Arc::new(ToolDef {
-            audience: Default::default(),
-            name: "read_file".into(),
-            description: "read_file tool".to_string(),
-            input_schema: json!({"type": "object"}),
-            provenance: Some(ToolProvenance {
-                kind: ToolSourceKind::Builtin,
-                source_id: "test-read-file".into(),
-                artifact: None,
-            }),
-        })])
+        let session_id = service.attested_standalone_session().await;
+        let snapshot_context = parent_snapshot_context_for_tools(
+            &session_id,
+            vec![Arc::new(ToolDef {
+                audience: Default::default(),
+                name: "read_file".into(),
+                description: "read_file tool".to_string(),
+                input_schema: json!({"type": "object"}),
+                provenance: Some(ToolProvenance {
+                    kind: ToolSourceKind::Builtin,
+                    source_id: "test-read-file".into(),
+                    artifact: None,
+                }),
+            })],
+        )
         .await;
-        let session_id = SessionId::new();
         let surface = || {
             AgentMobToolSurface::new_with_effective_authority(
                 Arc::clone(&state),
@@ -11344,6 +13738,85 @@ mod tests {
         let listed: serde_json::Value =
             serde_json::from_str(&list_members_result.result.text_content()).unwrap();
         assert_eq!(listed["members"], json!([]));
+        // The list reads the roster and does not observe the mob: with
+        // manage scope too it carries no standing unless it is asked for.
+        assert!(listed.get("standing").is_none(), "{listed}");
+
+        let asked_args = serde_json::value::RawValue::from_string(
+            json!({ "mob_id": mob_id, "include_standing": true }).to_string(),
+        )
+        .unwrap();
+        // Asked with manage scope, the list carries the mob's own standing.
+        // What the create left behind drains on the actor's own loop, so the
+        // word is asked for until it settles, within a bound. A mob with no
+        // member whose evidence is all read stands idle; an unknown on the
+        // way names its cause.
+        let handle = state.handle_for(&mob_id).await.expect("the mob's handle");
+        let guards_before = handle.open_work_guard_labels_for_test();
+        let first = state.mob_idle_observation(&mob_id).await;
+        let guards_after = handle.open_work_guard_labels_for_test();
+        eprintln!("ROW the quiet mob's first observation after its create: {first:?}");
+        eprintln!(
+            "ROW the quiet mob's open work guards around that observation: before \
+             {guards_before:?}, after {guards_after:?}"
+        );
+        let listed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let asked_result = surface
+                    .dispatch(ToolCallView {
+                        id: "members-2",
+                        name: "mob_list_members",
+                        args: &asked_args,
+                    })
+                    .await
+                    .expect("in-scope operator read should succeed");
+                let listed: serde_json::Value =
+                    serde_json::from_str(&asked_result.result.text_content()).unwrap();
+                assert_eq!(listed["members"], json!([]));
+                if listed["standing"]["standing"] == json!("unknown") {
+                    assert!(
+                        listed["standing"]["causes"]
+                            .as_array()
+                            .is_some_and(|causes| !causes.is_empty()),
+                        "an unknown standing names its cause: {listed}"
+                    );
+                }
+                if listed["standing"]["standing"] == json!("idle") {
+                    break listed;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the quiet mob's standing settles within the bound");
+        eprintln!("ROW the quiet mob's standing as the list carries it: {listed}");
+        // The quiet mob stands idle on the wire: no cause, its counts, and
+        // a sentence that says so and says it is a reading of this moment.
+        assert!(listed["standing"].get("causes").is_none(), "{listed}");
+        assert!(
+            listed["standing"]["sentence"]
+                .as_str()
+                .is_some_and(|sentence| sentence.contains("the mob is idle now")),
+            "{listed}"
+        );
+        assert!(listed["standing"]["counts"].is_object(), "{listed}");
+        // The standing says what it covers, in the words the tool's
+        // description holds: the same constant in every answer.
+        assert_eq!(
+            listed["standing"]["covers"],
+            json!(MOB_STANDING_COVERS),
+            "{listed}"
+        );
+        let described = build_tool_defs()
+            .iter()
+            .find(|tool| tool.name == TOOL_MOB_LIST_MEMBERS)
+            .map(|tool| tool.description.clone())
+            .expect("the list tool is defined");
+        assert!(
+            described.contains(MOB_STANDING_COVERS),
+            "the description of mob_list_members does not hold what a standing covers: \
+             {described}"
+        );
     }
 
     #[tokio::test]
@@ -12125,6 +14598,10 @@ mod tests {
         }
         .replace(name, "<member>")
     }
+
+    /// Rows for `mob_member_load`: who is answered a member's load, and how
+    /// a fact that was not read is written.
+    mod member_load_rows;
 
     /// `council` asks the host's member tool audience about each participant
     /// it names: a member the audience hides from the convener answers
@@ -13097,6 +15574,598 @@ mod tests {
         );
     }
 
+    /// `mob_member_inbox` reads what one member was sent, for the member the
+    /// host bound to the call. A member the host's member tool audience
+    /// hides from the caller answers exactly as a name the mob does not
+    /// hold, with manage scope and without it, and nothing of it is read. A
+    /// caller the member is not hidden from reads its inbox: the answer
+    /// says that it may be incomplete, and the hand-off history and the
+    /// ended inputs read hidden, because this audience entitles nobody to
+    /// every member.
+    #[tokio::test]
+    async fn mob_member_inbox_answers_a_hidden_member_as_absent_and_a_shown_one_restricted() {
+        let state = MobMcpState::new_in_memory();
+        let handle = host_mob_with_kept_members(
+            &state,
+            "inbox-audience",
+            &[
+                ("inbox-kept", Some("ann")),
+                ("inbox-sibling", Some("ann")),
+                ("inbox-caller", None),
+            ],
+        )
+        .await;
+        let scope = || scope_only_authority("inbox-audience", handle.live_incarnation());
+        let caller = member_mob_tools(&state, &handle, "inbox-caller", scope()).await;
+        let sibling = member_mob_tools(&state, &handle, "inbox-sibling", scope()).await;
+        let unscoped = member_mob_tools(
+            &state,
+            &handle,
+            "inbox-caller",
+            spawn_profile_authority("inbox-audience", handle.live_incarnation(), "worker"),
+        )
+        .await;
+        let member = |member: &str| json!({ "mob_id": "inbox-audience", "member_id": member });
+
+        for (tools, scope) in [(&caller, "with manage scope"), (&unscoped, "without it")] {
+            let absent = masked_mob_tool_answer(
+                tools,
+                "mob_member_inbox",
+                member("inbox-gone"),
+                "inbox-gone",
+            )
+            .await;
+            assert!(
+                absent.contains("member_not_found"),
+                "{scope}: a name the mob does not hold is typed not found: {absent}"
+            );
+            let hidden = masked_mob_tool_answer(
+                tools,
+                "mob_member_inbox",
+                member("inbox-kept"),
+                "inbox-kept",
+            )
+            .await;
+            assert_eq!(
+                hidden, absent,
+                "{scope}: a member hidden from the caller answers as a name the mob does not hold"
+            );
+        }
+
+        let own = masked_mob_tool_answer(
+            &sibling,
+            "mob_member_inbox",
+            member("inbox-kept"),
+            "inbox-kept",
+        )
+        .await;
+        let Some(body) = own.strip_prefix("ok: ") else {
+            panic!("a caller the member is not hidden from reads its inbox: {own}");
+        };
+        let answer: serde_json::Value = serde_json::from_str(body).expect("the answer is JSON");
+        assert_eq!(answer["member_id"], "<member>");
+        assert_eq!(answer["completeness"], "may_be_incomplete");
+        assert_eq!(answer["delivered"]["state"], "hidden");
+        assert_eq!(answer["ended"]["state"], "hidden");
+        for part in ["queued", "waiting", "running"] {
+            assert_ne!(
+                answer[part]["state"], "hidden",
+                "what is {part} now is not hidden from a caller: {answer}"
+            );
+        }
+        assert!(
+            answer["note"]
+                .as_str()
+                .is_some_and(|note| note.contains("may be incomplete")),
+            "the note says so in words: {answer}"
+        );
+    }
+
+    /// What `mob_member_inbox` writes out of a read, part by part. Each of
+    /// the three parts is written in the state the read gives it, a part
+    /// that was not read with its cause. A sender's count of a part that
+    /// was not read is that cause and never 0, and the list of senders is
+    /// written when one of the three parts was read and left out when none
+    /// was: no list is not an empty list.
+    #[tokio::test]
+    async fn mob_member_inbox_writes_an_unread_part_as_unread_and_never_as_zero() {
+        use meerkat_core::Observed;
+        use meerkat_mob::{MemberInboxSender, MemberInboxSenderCounts, MemberInboxUnread};
+
+        fn written_state<T>(
+            part: &Observed<T, MemberInboxUnread>,
+        ) -> (&'static str, Option<&'static str>) {
+            match part {
+                Observed::Observed { .. } => ("observed", None),
+                Observed::Hidden => ("hidden", None),
+                Observed::NotObserved { cause } => (
+                    "not_observed",
+                    Some(match cause {
+                        MemberInboxUnread::MemberNotBuilt => "member_not_built",
+                        MemberInboxUnread::NoCommsRuntime => "no_comms_runtime",
+                        MemberInboxUnread::CommsReadFailed => "comms_read_failed",
+                        MemberInboxUnread::NoRuntimeAdapter => "no_runtime_adapter",
+                        MemberInboxUnread::RuntimeReadFailed => "runtime_read_failed",
+                        _ => "not_read",
+                    }),
+                ),
+                // A state this build does not name: the tool refuses such a
+                // read, so nothing it writes equals this.
+                _ => ("not_named", None),
+            }
+        }
+
+        let state = MobMcpState::new_in_memory();
+        let handle = host_mob_with_kept_members(
+            &state,
+            "inbox-parts",
+            &[("inbox-shown", None), ("inbox-reader", None)],
+        )
+        .await;
+        let shown = AgentIdentity::from("inbox-shown");
+        let reader = AgentIdentity::from("inbox-reader");
+        let tools = member_mob_tools(
+            &state,
+            &handle,
+            "inbox-reader",
+            scope_only_authority("inbox-parts", handle.live_incarnation()),
+        )
+        .await;
+
+        // Through the tool: what this fixture's read holds.
+        let read = handle
+            .member_inbox(Some(&reader), &shown, MEMBER_INBOX_ENDED_TAIL)
+            .await
+            .expect("the reader reads the shown member's inbox");
+        let said = masked_mob_tool_answer(
+            &tools,
+            "mob_member_inbox",
+            json!({ "mob_id": "inbox-parts", "member_id": "inbox-shown" }),
+            "inbox-shown",
+        )
+        .await;
+        let Some(body) = said.strip_prefix("ok: ") else {
+            panic!("the reader's tool reads the shown member's inbox: {said}");
+        };
+        let answer: serde_json::Value = serde_json::from_str(body).expect("the answer is JSON");
+        for (name, (state_word, cause)) in [
+            ("queued", written_state(&read.arriving)),
+            ("waiting", written_state(&read.waiting)),
+            ("running", written_state(&read.running)),
+        ] {
+            assert_eq!(
+                answer[name]["state"], state_word,
+                "{name} is written in the state the read gives it: {answer}"
+            );
+            assert_eq!(
+                answer[name]
+                    .get("cause")
+                    .and_then(serde_json::Value::as_str),
+                cause,
+                "{name} is written with the read's cause and no other: {answer}"
+            );
+        }
+        let any_part_read = read.arriving.value().is_some()
+            || read.waiting.value().is_some()
+            || read.running.value().is_some();
+        assert_eq!(
+            answer.get("senders").is_some(),
+            any_part_read,
+            "the list of senders is written exactly when a part was read: {answer}"
+        );
+
+        // The queue was not read, the ledger was: the sender's queued count
+        // is the queue's cause, its other counts are numbers.
+        let mut partly = read.clone();
+        partly.arriving = Observed::NotObserved {
+            cause: MemberInboxUnread::CommsReadFailed,
+        };
+        partly.waiting = Observed::Observed { value: Vec::new() };
+        partly.running = Observed::Observed { value: Vec::new() };
+        partly.senders = vec![MemberInboxSenderCounts::for_test(
+            MemberInboxSender::Member(AgentIdentity::from("inbox-sender")),
+            Observed::NotObserved {
+                cause: MemberInboxUnread::CommsReadFailed,
+            },
+            Observed::Observed { value: 2 },
+            Observed::Observed { value: 1 },
+            Observed::Hidden,
+        )];
+        let written = json!(
+            MemberInboxResult::of(&partly).expect("every part is in a state this build names")
+        );
+        let unread_queue = json!({ "state": "not_observed", "cause": "comms_read_failed" });
+        assert_eq!(written["queued"], unread_queue, "{written}");
+        assert_eq!(
+            written["waiting"],
+            json!({ "state": "observed", "value": [] }),
+            "{written}"
+        );
+        assert_eq!(
+            written["senders"],
+            json!([{
+                "from": { "kind": "member", "member_id": "inbox-sender" },
+                "queued": unread_queue,
+                "waiting": { "state": "observed", "value": 2 },
+                "running": { "state": "observed", "value": 1 },
+                "delivered_kept": { "state": "hidden" },
+            }]),
+            "a count of a part that was not read is its cause, never 0: {written}"
+        );
+
+        // Nothing was read: the three parts say so and no list is written.
+        let mut unread = read;
+        let not_built = || MemberInboxUnread::MemberNotBuilt;
+        unread.arriving = Observed::NotObserved { cause: not_built() };
+        unread.waiting = Observed::NotObserved { cause: not_built() };
+        unread.running = Observed::NotObserved { cause: not_built() };
+        unread.senders = Vec::new();
+        let written = json!(
+            MemberInboxResult::of(&unread).expect("every part is in a state this build names")
+        );
+        for name in ["queued", "waiting", "running"] {
+            assert_eq!(
+                written[name],
+                json!({ "state": "not_observed", "cause": "member_not_built" }),
+                "{name}: {written}"
+            );
+        }
+        assert!(
+            written.get("senders").is_none(),
+            "no list of senders is written when no part was read: {written}"
+        );
+    }
+
+    /// `mob_member_input_cause` reads what one input of a member answers and
+    /// what it replaced, for the member the host bound to the call. A member
+    /// the host's member tool audience hides from the caller answers exactly
+    /// as a name the mob does not hold, with manage scope and without it,
+    /// and nothing of it is read. A caller the member is not hidden from is
+    /// answered in the state the mob's read gives it: for an id the member
+    /// holds no input of that is never `observed` and holds no value, the
+    /// answer names the id asked, and it says that it may be incomplete,
+    /// because this audience entitles nobody to every member.
+    #[tokio::test]
+    async fn mob_member_input_cause_answers_a_hidden_member_as_absent_and_an_unheld_input_unobserved()
+     {
+        use meerkat_core::Observed;
+
+        let state = MobMcpState::new_in_memory();
+        let handle = host_mob_with_kept_members(
+            &state,
+            "cause-audience",
+            &[
+                ("cause-kept", Some("ann")),
+                ("cause-sibling", Some("ann")),
+                ("cause-caller", None),
+            ],
+        )
+        .await;
+        let scope = || scope_only_authority("cause-audience", handle.live_incarnation());
+        let caller = member_mob_tools(&state, &handle, "cause-caller", scope()).await;
+        let sibling = member_mob_tools(&state, &handle, "cause-sibling", scope()).await;
+        let unscoped = member_mob_tools(
+            &state,
+            &handle,
+            "cause-caller",
+            spawn_profile_authority("cause-audience", handle.live_incarnation(), "worker"),
+        )
+        .await;
+        let input_id = uuid::Uuid::new_v4();
+        let asked = |member: &str, input_id: &str| json!({ "mob_id": "cause-audience", "member_id": member, "input_id": input_id });
+
+        for (tools, scope) in [(&caller, "with manage scope"), (&unscoped, "without it")] {
+            let absent = masked_mob_tool_answer(
+                tools,
+                "mob_member_input_cause",
+                asked("cause-gone", &input_id.to_string()),
+                "cause-gone",
+            )
+            .await;
+            assert!(
+                absent.contains("member_not_found"),
+                "{scope}: a name the mob does not hold is typed not found: {absent}"
+            );
+            let hidden = masked_mob_tool_answer(
+                tools,
+                "mob_member_input_cause",
+                asked("cause-kept", &input_id.to_string()),
+                "cause-kept",
+            )
+            .await;
+            assert_eq!(
+                hidden, absent,
+                "{scope}: a member hidden from the caller answers as a name the mob does not hold"
+            );
+        }
+
+        let own = masked_mob_tool_answer(
+            &sibling,
+            "mob_member_input_cause",
+            asked("cause-kept", &input_id.to_string()),
+            "cause-kept",
+        )
+        .await;
+        let Some(body) = own.strip_prefix("ok: ") else {
+            panic!("a caller the member is not hidden from is answered: {own}");
+        };
+        let answer: serde_json::Value = serde_json::from_str(body).expect("the answer is JSON");
+        assert_eq!(answer["member_id"], "<member>");
+        assert_eq!(answer["input_id"], input_id.to_string());
+        assert_eq!(answer["completeness"], "may_be_incomplete");
+        let read = handle
+            .member_input_cause(
+                Some(&AgentIdentity::from("cause-sibling")),
+                &AgentIdentity::from("cause-kept"),
+                &meerkat_core::lifecycle::InputId(input_id),
+            )
+            .await
+            .expect("the sibling reads the kept member");
+        let state_of_the_read = match &read.cause {
+            Observed::Observed { value: None } => "not_shown",
+            Observed::NotObserved { .. } => "not_observed",
+            // The member holds no input of this id: no other state is one
+            // the read can be in, so nothing the tool writes equals this.
+            _ => "not_possible",
+        };
+        assert_eq!(
+            answer["cause"]["state"], state_of_the_read,
+            "the cause is written in the state the read gives it: {answer}"
+        );
+        assert!(
+            answer["cause"].get("value").is_none(),
+            "an input the member does not hold has no value: {answer}"
+        );
+        assert!(
+            answer["note"]
+                .as_str()
+                .is_some_and(|note| note.contains("may be incomplete")),
+            "the note says so in words: {answer}"
+        );
+    }
+
+    /// `mob_member_input_cause` settles the member before it judges
+    /// `input_id`. Whatever stands in that argument's place (an id, a text
+    /// that is no id, a value that is no text, nothing), a name the mob does
+    /// not hold is typed not found and a member hidden from the caller
+    /// answers exactly as that name, with manage scope and without it. Only
+    /// a caller the member is not hidden from is told that the argument is
+    /// missing or is no input id. The tool's definition still requires
+    /// `input_id` as a string.
+    #[tokio::test]
+    async fn mob_member_input_cause_settles_the_member_before_it_judges_the_input_id() {
+        let state = MobMcpState::new_in_memory();
+        let handle = host_mob_with_kept_members(
+            &state,
+            "cause-order",
+            &[
+                ("order-kept", Some("ann")),
+                ("order-sibling", Some("ann")),
+                ("order-caller", None),
+            ],
+        )
+        .await;
+        let scope = || scope_only_authority("cause-order", handle.live_incarnation());
+        let caller = member_mob_tools(&state, &handle, "order-caller", scope()).await;
+        let sibling = member_mob_tools(&state, &handle, "order-sibling", scope()).await;
+        let unscoped = member_mob_tools(
+            &state,
+            &handle,
+            "order-caller",
+            spawn_profile_authority("cause-order", handle.live_incarnation(), "worker"),
+        )
+        .await;
+        let asked = |member: &str, input_id: Option<serde_json::Value>| {
+            let mut args = json!({ "mob_id": "cause-order", "member_id": member });
+            if let Some(input_id) = input_id {
+                args["input_id"] = input_id;
+            }
+            args
+        };
+        let an_id = json!(uuid::Uuid::new_v4().to_string());
+        let in_its_place = [
+            ("a text that is no id", Some(json!("the one before"))),
+            ("a value that is no text", Some(json!(7))),
+            ("a null", Some(serde_json::Value::Null)),
+            ("nothing", None),
+        ];
+
+        for (tools, scope) in [(&caller, "with manage scope"), (&unscoped, "without it")] {
+            let absent = masked_mob_tool_answer(
+                tools,
+                "mob_member_input_cause",
+                asked("order-gone", Some(an_id.clone())),
+                "order-gone",
+            )
+            .await;
+            assert!(
+                absent.contains("member_not_found"),
+                "{scope}: a name the mob does not hold is typed not found: {absent}"
+            );
+            for (what, input_id) in &in_its_place {
+                let of_nobody = masked_mob_tool_answer(
+                    tools,
+                    "mob_member_input_cause",
+                    asked("order-gone", input_id.clone()),
+                    "order-gone",
+                )
+                .await;
+                assert_eq!(
+                    of_nobody, absent,
+                    "{scope}, {what} as input_id: a name the mob does not hold is not found"
+                );
+                let of_a_hidden_member = masked_mob_tool_answer(
+                    tools,
+                    "mob_member_input_cause",
+                    asked("order-kept", input_id.clone()),
+                    "order-kept",
+                )
+                .await;
+                assert_eq!(
+                    of_a_hidden_member, absent,
+                    "{scope}, {what} as input_id: a hidden member answers as a name the mob \
+                     does not hold"
+                );
+            }
+        }
+
+        // The member's own sibling is told what is wrong with the argument,
+        // and of a name the mob does not hold it is still told only that.
+        let absent = masked_mob_tool_answer(
+            &sibling,
+            "mob_member_input_cause",
+            asked("order-gone", Some(an_id.clone())),
+            "order-gone",
+        )
+        .await;
+        assert!(
+            absent.contains("member_not_found"),
+            "a name the mob does not hold is typed not found: {absent}"
+        );
+        for (what, input_id) in &in_its_place {
+            let of_a_member = masked_mob_tool_answer(
+                &sibling,
+                "mob_member_input_cause",
+                asked("order-kept", input_id.clone()),
+                "order-kept",
+            )
+            .await;
+            assert!(
+                of_a_member.starts_with("error:")
+                    && of_a_member.contains("input_id")
+                    && !of_a_member.contains("member_not_found"),
+                "{what} as input_id of a member the caller is shown is refused as an \
+                 argument: {of_a_member}"
+            );
+            let of_nobody = masked_mob_tool_answer(
+                &sibling,
+                "mob_member_input_cause",
+                asked("order-gone", input_id.clone()),
+                "order-gone",
+            )
+            .await;
+            assert_eq!(
+                of_nobody, absent,
+                "{what} as input_id: a name the mob does not hold is not found"
+            );
+        }
+
+        let defs = build_tool_defs();
+        let definition = defs
+            .iter()
+            .find(|def| def.name == "mob_member_input_cause")
+            .expect("the tool is defined");
+        assert!(
+            definition.input_schema["required"]
+                .as_array()
+                .is_some_and(|required| required.iter().any(|name| name == "input_id")),
+            "input_id is required: {}",
+            definition.input_schema
+        );
+        assert_eq!(
+            definition.input_schema["properties"]["input_id"]["type"], "string",
+            "input_id is a string: {}",
+            definition.input_schema
+        );
+    }
+
+    /// What `mob_member_input_cause` writes out of a read, state by state:
+    /// an input the caller is shown with what it answers, what it replaced
+    /// (and whether that is the whole answer) and what took its place; the
+    /// same with what it replaced hidden and the two ids left out; an input
+    /// the caller is not shown, with no value; and a read that was not
+    /// made, with its cause. A cause in a state the tool does not name is
+    /// refused whole and never written as another state.
+    #[tokio::test]
+    async fn mob_member_input_cause_writes_each_state_of_a_read_and_never_another() {
+        use meerkat_core::Observed;
+        use meerkat_core::interaction::InteractionId;
+        use meerkat_core::lifecycle::InputId;
+        use meerkat_mob::{MemberInboxUnread, MemberInputCauseShown};
+
+        let state = MobMcpState::new_in_memory();
+        let handle = host_mob_with_kept_members(
+            &state,
+            "cause-parts",
+            &[("cause-shown", None), ("cause-reader", None)],
+        )
+        .await;
+        let asked = InputId(uuid::Uuid::new_v4());
+        let read = handle
+            .member_input_cause(
+                Some(&AgentIdentity::from("cause-reader")),
+                &AgentIdentity::from("cause-shown"),
+                &asked,
+            )
+            .await
+            .expect("the reader asks about an input of the shown member");
+        let [answered, earlier, later] = [(); 3].map(|()| uuid::Uuid::new_v4());
+        let written_with = |cause| {
+            let mut read = read.clone();
+            read.cause = cause;
+            MemberInputCauseResult::of(&read).map(|result| json!(result))
+        };
+
+        let whole = written_with(Observed::Observed {
+            value: Some(MemberInputCauseShown::for_test(
+                Some(InteractionId(answered)),
+                Some((vec![InputId(earlier)], false)),
+                Some(InputId(later)),
+            )),
+        })
+        .expect("every part is in a state this build names");
+        assert_eq!(whole["member_id"], "cause-shown");
+        assert_eq!(whole["input_id"], asked.to_string());
+        assert_eq!(
+            whole["cause"],
+            json!({
+                "state": "observed",
+                "value": {
+                    "answers": answered.to_string(),
+                    "replaced_by": later.to_string(),
+                    "replaces": {
+                        "state": "observed",
+                        "value": { "inputs": [earlier.to_string()], "complete": false },
+                    },
+                },
+            }),
+            "{whole}"
+        );
+
+        let restricted = written_with(Observed::Observed {
+            value: Some(MemberInputCauseShown::for_test(None, None, None)),
+        })
+        .expect("every part is in a state this build names");
+        assert_eq!(
+            restricted["cause"],
+            json!({ "state": "observed", "value": { "replaces": { "state": "hidden" } } }),
+            "what was not said is left out, and what is hidden says so: {restricted}"
+        );
+
+        let not_shown = written_with(Observed::Observed { value: None })
+            .expect("every part is in a state this build names");
+        assert_eq!(
+            not_shown["cause"],
+            json!({ "state": "not_shown" }),
+            "{not_shown}"
+        );
+
+        let unread = written_with(Observed::NotObserved {
+            cause: MemberInboxUnread::RuntimeReadFailed,
+        })
+        .expect("every part is in a state this build names");
+        assert_eq!(
+            unread["cause"],
+            json!({ "state": "not_observed", "cause": "runtime_read_failed" }),
+            "{unread}"
+        );
+
+        assert!(
+            written_with(Observed::Hidden).is_err(),
+            "a cause that reads hidden is no state this tool names: it is refused whole"
+        );
+    }
+
     /// `mob_list_members` leaves out a member the host's member tool audience
     /// hides from the caller, with manage scope over the mob: the row is
     /// absent, and every other member is listed. A caller the member is not
@@ -13338,19 +16407,22 @@ mod tests {
         let parent_name = "parent/lead/l-1".to_string();
         let parent_comms = service.register_external_comms(&parent_name).await;
         let parent_peer_id = parent_comms.peer_id().expect("parent peer id");
-        let snapshot_context = parent_snapshot_context_for_tools(vec![Arc::new(ToolDef {
-            audience: Default::default(),
-            name: "read_file".into(),
-            description: "read_file tool".to_string(),
-            input_schema: json!({"type": "object"}),
-            provenance: Some(ToolProvenance {
-                kind: ToolSourceKind::Builtin,
-                source_id: "test-read-file".into(),
-                artifact: None,
-            }),
-        })])
+        let session_id = service.attested_standalone_session().await;
+        let snapshot_context = parent_snapshot_context_for_tools(
+            &session_id,
+            vec![Arc::new(ToolDef {
+                audience: Default::default(),
+                name: "read_file".into(),
+                description: "read_file tool".to_string(),
+                input_schema: json!({"type": "object"}),
+                provenance: Some(ToolProvenance {
+                    kind: ToolSourceKind::Builtin,
+                    source_id: "test-read-file".into(),
+                    artifact: None,
+                }),
+            })],
+        )
         .await;
-        let session_id = SessionId::new();
         let surface = AgentMobToolSurface::new_with_effective_authority(
             Arc::clone(&state),
             None,
@@ -14274,37 +17346,41 @@ mod tests {
     #[tokio::test]
     async fn test_list_sources_with_parent_provider() {
         let state = MobMcpState::new_in_memory();
-        let snapshot_context = parent_snapshot_context_for_tools(vec![
-            Arc::new(ToolDef {
-                audience: Default::default(),
-                name: "tool_a".into(),
-                description: "Tool A".to_string(),
-                input_schema: json!({"type": "object"}),
-                provenance: Some(ToolProvenance {
-                    kind: ToolSourceKind::Builtin,
-                    source_id: "core".into(),
-                    artifact: None,
+        let session = SessionId::new();
+        let snapshot_context = parent_snapshot_context_for_tools(
+            &session,
+            vec![
+                Arc::new(ToolDef {
+                    audience: Default::default(),
+                    name: "tool_a".into(),
+                    description: "Tool A".to_string(),
+                    input_schema: json!({"type": "object"}),
+                    provenance: Some(ToolProvenance {
+                        kind: ToolSourceKind::Builtin,
+                        source_id: "core".into(),
+                        artifact: None,
+                    }),
                 }),
-            }),
-            Arc::new(ToolDef {
-                audience: Default::default(),
-                name: "tool_b".into(),
-                description: "Tool B".to_string(),
-                input_schema: json!({"type": "object"}),
-                provenance: Some(ToolProvenance {
-                    kind: ToolSourceKind::Mob,
-                    source_id: "mob".into(),
-                    artifact: None,
+                Arc::new(ToolDef {
+                    audience: Default::default(),
+                    name: "tool_b".into(),
+                    description: "Tool B".to_string(),
+                    input_schema: json!({"type": "object"}),
+                    provenance: Some(ToolProvenance {
+                        kind: ToolSourceKind::Mob,
+                        source_id: "mob".into(),
+                        artifact: None,
+                    }),
                 }),
-            }),
-        ])
+            ],
+        )
         .await;
         let surface = AgentMobToolSurface::new_with_effective_authority(
             Arc::clone(&state),
             None,
             Arc::new(std::sync::RwLock::new(create_only_authority())),
             "claude-sonnet-4-5".to_string(),
-            SessionId::new(),
+            session,
             None,
             None,
             None,
@@ -14327,8 +17403,22 @@ mod tests {
             .expect("list_sources should succeed");
         let parsed: serde_json::Value =
             serde_json::from_str(&result.result.text_content()).unwrap();
-        let sources = parsed["sources"].as_array().unwrap();
-        assert_eq!(sources.len(), 2, "two provenance groups expected");
+        // The row's two provenance groups and, between them in the listing's
+        // order, the group of the handover tool the facade's factory mounts
+        // in the parent.
+        assert_eq!(
+            parsed["sources"],
+            json!([
+                {"kind": "builtin", "source_id": "core", "tool_names": ["tool_a"]},
+                {
+                    "kind": "memory",
+                    "source_id": "memory",
+                    "tool_names": [meerkat_core::COMPACTION_HANDOVER_TOOL_NAME],
+                },
+                {"kind": "mob", "source_id": "mob", "tool_names": ["tool_b"]},
+            ]),
+            "three provenance groups expected"
+        );
     }
 
     // ─── Tool access policy spawn resolution tests ──────────────────────
@@ -14545,6 +17635,8 @@ mod tests {
             "send_request",
             "send_response",
             "peers",
+            "acknowledge_arrival",
+            "send_status",
             "read_file",
             "write_file",
             "bash",
@@ -14566,58 +17658,75 @@ mod tests {
         .collect()
     }
 
-    async fn surface_with_parent_tools() -> AgentMobToolSurface {
-        let snapshot_context = parent_snapshot_context_for_tools(tooling_test_tools()).await;
+    // These are tool projection rows. Give their caller a real hosted seat;
+    // a separate session's factory snapshot proves nothing about its tools.
+    //
+    // Every call seats its caller in a mob with an id of its own. A seated
+    // mob's supervisor holds `<mob_id>/__mob_supervisor__` in the
+    // process-global in-process comms registry, so two rows that seat one
+    // id while both run collide with `ParticipantNameOccupied`.
+    async fn member_surface_with_tools(
+        tools: Vec<Arc<ToolDef>>,
+        filter: Option<meerkat_core::ToolFilter>,
+    ) -> AgentMobToolSurface {
+        static SEATS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seat = SEATS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let state = MobMcpState::new_in_memory();
+        let mob = state
+            .mob_create_definition(sample_definition(&format!("tool-projection-{seat}")))
+            .await
+            .expect("create the caller's mob");
+        let parent = AgentIdentity::from("parent");
+        state
+            .mob_spawn_spec(
+                &mob,
+                SpawnMemberSpec::new(ProfileName::from("worker"), parent.clone()),
+            )
+            .await
+            .expect("seat the caller");
+        let session = state
+            .handle_for(&mob)
+            .await
+            .expect("the caller's mob")
+            .resolve_bridge_session_id(&parent)
+            .await
+            .expect("the caller's session");
+        let snapshot_context =
+            parent_snapshot_context_for_tools_with_filter(&session, tools, filter).await;
         AgentMobToolSurface::new_with_effective_authority(
-            MobMcpState::new_in_memory(),
+            state,
             None,
             Arc::new(std::sync::RwLock::new(create_only_authority())),
             "claude-sonnet-4-5".to_string(),
-            SessionId::new(),
+            session,
             None,
             None,
             None,
             snapshot_context,
         )
+    }
+
+    async fn surface_with_parent_tools() -> AgentMobToolSurface {
+        member_surface_with_tools(tooling_test_tools(), None).await
     }
 
     async fn surface_with_filtered_parent_tools() -> AgentMobToolSurface {
         let filter = meerkat_core::ToolFilter::Deny(["bash".to_string()].into_iter().collect());
-        let snapshot_context =
-            parent_snapshot_context_for_tools_with_filter(tooling_test_tools(), Some(filter)).await;
-        AgentMobToolSurface::new_with_effective_authority(
-            MobMcpState::new_in_memory(),
-            None,
-            Arc::new(std::sync::RwLock::new(create_only_authority())),
-            "claude-sonnet-4-5".to_string(),
-            SessionId::new(),
-            None,
-            None,
-            None,
-            snapshot_context,
-        )
+        member_surface_with_tools(tooling_test_tools(), Some(filter)).await
     }
 
     async fn surface_with_unprovenanced_parent_tool() -> AgentMobToolSurface {
-        let snapshot_context = parent_snapshot_context_for_tools(vec![Arc::new(ToolDef {
-            audience: Default::default(),
-            name: "external_ops_tool".into(),
-            description: "external ops tool".to_string(),
-            input_schema: json!({"type": "object"}),
-            provenance: None,
-        })])
-        .await;
-        AgentMobToolSurface::new_with_effective_authority(
-            MobMcpState::new_in_memory(),
+        member_surface_with_tools(
+            vec![Arc::new(ToolDef {
+                audience: Default::default(),
+                name: "external_ops_tool".into(),
+                description: "external ops tool".to_string(),
+                input_schema: json!({"type": "object"}),
+                provenance: None,
+            })],
             None,
-            Arc::new(std::sync::RwLock::new(create_only_authority())),
-            "claude-sonnet-4-5".to_string(),
-            SessionId::new(),
-            None,
-            None,
-            None,
-            snapshot_context,
         )
+        .await
     }
 
     fn surface_standalone() -> AgentMobToolSurface {
@@ -14653,6 +17762,27 @@ mod tests {
         names
     }
 
+    /// The inherited names that no row gave its parent, in order: the tools
+    /// the facade's factory mounted in that parent by itself. A parent of
+    /// these rows is built by the factory, and a build that can be compacted
+    /// holds the agent's handover tool; a child inherits that name like any
+    /// other visible tool's, as a name that filters the child's own build.
+    /// The rows that count the inherited names compare this list too, so a
+    /// tool that a later change mounts in every build is named by the row
+    /// that fails.
+    fn inherited_names_the_factory_mounted(
+        names: &meerkat_core::types::ToolNameSet,
+    ) -> Vec<String> {
+        let given = tooling_test_tools();
+        let mut mounted = names
+            .iter()
+            .map(|name| name.as_str().to_string())
+            .filter(|name| !given.iter().any(|tool| tool.name.as_str() == name.as_str()))
+            .collect::<Vec<_>>();
+        mounted.sort_unstable();
+        mounted
+    }
+
     #[tokio::test]
     async fn test_resolve_spawn_tooling_inherit_parent_captures_all_visible() {
         let surface = surface_with_parent_tools().await;
@@ -14662,7 +17792,15 @@ mod tests {
         };
         let resolved = surface.resolve_spawn_tooling(&tooling).await.unwrap();
         let names = inherited_allow_names(resolved);
-        assert_eq!(names.len(), 9, "should inherit all 9 parent tools");
+        assert_eq!(
+            inherited_names_the_factory_mounted(&names),
+            [meerkat_core::COMPACTION_HANDOVER_TOOL_NAME]
+        );
+        assert_eq!(
+            names.len(),
+            12,
+            "should inherit all 11 parent tools and the handover tool"
+        );
         assert!(names.contains("send"));
         assert!(names.contains("read_file"));
         assert!(names.contains("bash"));
@@ -14677,7 +17815,11 @@ mod tests {
         };
         let resolved = surface.resolve_spawn_tooling(&tooling).await.unwrap();
         let names = inherited_allow_names(resolved);
-        assert_eq!(names.len(), 8, "hidden parent tools must not be inherited");
+        assert_eq!(
+            inherited_names_the_factory_mounted(&names),
+            [meerkat_core::COMPACTION_HANDOVER_TOOL_NAME]
+        );
+        assert_eq!(names.len(), 11, "hidden parent tools must not be inherited");
         assert!(names.contains("read_file"));
         assert!(!names.contains("bash"));
     }
@@ -14702,6 +17844,294 @@ mod tests {
         }
     }
 
+    /// Whether `refused` is the refusal of a spawn whose tool ceiling is
+    /// not known.
+    fn ceiling_not_known(refused: &ToolError) -> bool {
+        refused.structured_data() == Some(json!({"kind": "spawn_tool_ceiling_not_known"}))
+    }
+
+    /// The two toolings whose ceiling is the spawning session's own
+    /// visible tools: the inherited one, and a profile's.
+    fn toolings_under_the_parents_ceiling() -> [meerkat_mob::SpawnTooling; 2] {
+        let profile: meerkat_mob::Profile =
+            serde_json::from_value(json!({ "model": "claude-sonnet-4-6" }))
+                .expect("a profile with a model alone reads");
+        [
+            meerkat_mob::SpawnTooling::InheritParent {
+                allow_overlay: None,
+                deny_overlay: None,
+            },
+            meerkat_mob::SpawnTooling::Profile {
+                source: Box::new(meerkat_mob::ProfileSource::Inline(Box::new(profile))),
+                allow_overlay: None,
+                deny_overlay: None,
+            },
+        ]
+    }
+
+    /// Row: a session that is no member's spawns under its own visible
+    /// tools where its service attests no standalone actor of it: a session
+    /// a host resumed, and one minted under an id it was handed. The
+    /// factory built each under its id and named no member, and a complete
+    /// read of the hosted rosters seats it nowhere, so no identity row is
+    /// its own: the inherited tooling and a profile's are answered, and the
+    /// inherited one is the session's whole visible set. Such a session
+    /// still convenes no council: that admission asks for the standalone
+    /// actor itself.
+    #[tokio::test]
+    async fn a_resumed_or_handed_id_session_that_is_no_members_spawns_under_its_own_tools() {
+        for intent in [
+            meerkat_core::SessionBuildIntent::Resume,
+            meerkat_core::SessionBuildIntent::Mint,
+        ] {
+            let service: Arc<dyn meerkat_mob::MobSessionService> =
+                Arc::new(crate::LocalSessionService::new());
+            let state = Arc::new(
+                MobMcpState::new(service, meerkat_mob::MobControlPrincipal::Owner)
+                    .expect("construct runtime authority"),
+            );
+            let session = SessionId::new();
+            let context =
+                parent_snapshot_context_for_build(&session, tooling_test_tools(), None, intent)
+                    .await;
+            let surface = AgentMobToolSurface::new_with_effective_authority(
+                state,
+                None,
+                Arc::new(std::sync::RwLock::new(create_only_authority())),
+                "claude-sonnet-4-5".to_string(),
+                session,
+                None,
+                None,
+                None,
+                context,
+            );
+            assert!(
+                matches!(
+                    surface.tool_caller().await,
+                    Err(ToolCallerLookupError::NoMember)
+                ),
+                "{intent:?}"
+            );
+            assert!(
+                surface
+                    .tool_names_beyond_own_profile()
+                    .await
+                    .expect("no identity row is the session's own")
+                    .is_empty(),
+                "{intent:?}"
+            );
+            let [inherit, profile] = toolings_under_the_parents_ceiling();
+            let names = inherited_allow_names(
+                surface
+                    .resolve_spawn_tooling(&inherit)
+                    .await
+                    .expect("the inherited tooling is answered"),
+            );
+            assert_eq!(
+                inherited_names_the_factory_mounted(&names),
+                [meerkat_core::COMPACTION_HANDOVER_TOOL_NAME],
+                "{intent:?}"
+            );
+            assert_eq!(
+                names.len(),
+                12,
+                "{intent:?}: the session's whole visible set"
+            );
+            surface
+                .resolve_spawn_tooling(&profile)
+                .await
+                .expect("a profile's tooling is answered");
+
+            let raw = serde_json::value::RawValue::from_string("{}".into()).unwrap();
+            let call = ToolCallView {
+                id: "c",
+                name: "council",
+                args: &raw,
+            };
+            assert_eq!(
+                surface
+                    .ensure_council_source_restriction_admits(call, &[])
+                    .await
+                    .unwrap_err()
+                    .to_error_payload(),
+                ToolError::access_denied("council").to_error_payload(),
+                "{intent:?}"
+            );
+        }
+    }
+
+    /// Row: a build that names a member is never read as a session that is
+    /// no member's. Its build names a member of a mob this host does not
+    /// seat it in, so its seat is not verified: the ceiling is refused, for
+    /// a resumed build and a minted one alike.
+    #[tokio::test]
+    async fn a_build_that_names_a_member_with_no_seat_here_is_refused_its_ceiling() {
+        for intent in [
+            meerkat_core::SessionBuildIntent::Resume,
+            meerkat_core::SessionBuildIntent::Mint,
+        ] {
+            let service: Arc<dyn meerkat_mob::MobSessionService> =
+                Arc::new(crate::LocalSessionService::new());
+            let state = Arc::new(
+                MobMcpState::new(service, meerkat_mob::MobControlPrincipal::Owner)
+                    .expect("construct runtime authority"),
+            );
+            let session = SessionId::new();
+            let context = parent_snapshot_context_for_member_build(
+                &session,
+                tooling_test_tools(),
+                None,
+                intent,
+                Some(meerkat_core::MobMemberBinding {
+                    mob_id: "elsewhere".into(),
+                    role: "worker".into(),
+                    member: "one".into(),
+                }),
+            )
+            .await;
+            let surface = AgentMobToolSurface::new_with_effective_authority(
+                state,
+                None,
+                Arc::new(std::sync::RwLock::new(create_only_authority())),
+                "claude-sonnet-4-5".to_string(),
+                session,
+                None,
+                None,
+                None,
+                context,
+            );
+            assert!(
+                matches!(
+                    surface.tool_caller().await,
+                    Err(ToolCallerLookupError::Unverified)
+                ),
+                "{intent:?}"
+            );
+            for tooling in toolings_under_the_parents_ceiling() {
+                let refused = surface
+                    .resolve_spawn_tooling(&tooling)
+                    .await
+                    .expect_err("a member whose seat is not verified is refused");
+                assert!(ceiling_not_known(&refused), "{intent:?}: {refused:?}");
+            }
+        }
+    }
+
+    /// Row: a spawn's tool ceiling is refused, not guessed, when the
+    /// spawning session's seat cannot be read. The host's mob state cannot
+    /// be read at all (its store root could not be set up), so whether the
+    /// session is a member, and what its row gives it, is not known: the
+    /// inherited tooling and a profile's are both refused with the kind
+    /// that says so, where a session that is no member's is answered its
+    /// whole visible set.
+    #[tokio::test]
+    async fn a_spawn_ceiling_is_refused_when_the_sessions_seat_cannot_be_read() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let not_a_directory = root.path().join("not-a-directory");
+        std::fs::write(&not_a_directory, b"a file where the root should be")
+            .expect("write a file where the root should be");
+        let service: Arc<dyn meerkat_mob::MobSessionService> =
+            Arc::new(crate::LocalSessionService::new());
+        let state = Arc::new(
+            MobMcpState::new(service, meerkat_mob::MobControlPrincipal::Owner)
+                .expect("construct runtime authority")
+                .with_persistent_storage_root(Some(not_a_directory)),
+        );
+        let session = SessionId::new();
+        let context = parent_snapshot_context_for_tools(&session, tooling_test_tools()).await;
+        let surface = AgentMobToolSurface::new_with_effective_authority(
+            state,
+            None,
+            Arc::new(std::sync::RwLock::new(create_only_authority())),
+            "claude-sonnet-4-5".to_string(),
+            session,
+            None,
+            None,
+            None,
+            context,
+        );
+        assert!(matches!(
+            surface.tool_caller().await,
+            Err(ToolCallerLookupError::Lookup(_))
+        ));
+        for tooling in toolings_under_the_parents_ceiling() {
+            let refused = surface
+                .resolve_spawn_tooling(&tooling)
+                .await
+                .expect_err("a ceiling that cannot be read is refused");
+            assert!(ceiling_not_known(&refused), "{refused:?}");
+        }
+    }
+
+    /// Row: a spawn's tool ceiling is refused, not guessed, when the mob
+    /// of the spawning session's seat cannot be bound. The session is a
+    /// member's; between the read of its seat and the binding of its mob
+    /// the mob is destroyed. The inherited tooling and a profile's are
+    /// both refused with the kind that says the ceiling is not known.
+    #[tokio::test]
+    async fn a_spawn_ceiling_is_refused_when_the_sessions_mob_cannot_be_bound() {
+        const AFTER_THE_SEAT: &str = "spawn ceiling: the seat is read";
+        let state = MobMcpState::new_in_memory();
+        for (index, tooling) in toolings_under_the_parents_ceiling().into_iter().enumerate() {
+            let mob_id = state
+                .mob_create_definition(sample_definition(&format!("ceiling-mob-gone-{index}")))
+                .await
+                .expect("create mob");
+            let parent = AgentIdentity::from("parent");
+            state
+                .mob_spawn_spec(
+                    &mob_id,
+                    SpawnMemberSpec::new(ProfileName::from("worker"), parent.clone()),
+                )
+                .await
+                .expect("spawn parent");
+            let session = state
+                .handle_for(&mob_id)
+                .await
+                .expect("handle")
+                .resolve_bridge_session_id(&parent)
+                .await
+                .expect("parent bridge session");
+            let context = parent_snapshot_context_for_tools(&session, tooling_test_tools()).await;
+            let surface = Arc::new(AgentMobToolSurface::new_with_effective_authority(
+                Arc::clone(&state),
+                None,
+                Arc::new(std::sync::RwLock::new(create_only_authority())),
+                "claude-sonnet-4-5".to_string(),
+                session,
+                None,
+                None,
+                None,
+                context,
+            ));
+            let hold = Arc::new(crate::InsertHold::default());
+            state
+                .test_holds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(AFTER_THE_SEAT, Arc::clone(&hold));
+            let resolving = tokio::spawn({
+                let surface = Arc::clone(&surface);
+                async move { surface.resolve_spawn_tooling(&tooling).await }
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while !hold.reached.load(std::sync::atomic::Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the ceiling's read reaches the point after the seat");
+            state.mob_destroy(&mob_id).await.expect("destroy the mob");
+            hold.release.notify_one();
+            let refused = tokio::time::timeout(std::time::Duration::from_secs(30), resolving)
+                .await
+                .expect("the ceiling's read answers")
+                .expect("the ceiling's task")
+                .expect_err("a ceiling whose mob cannot be bound is refused");
+            assert!(ceiling_not_known(&refused), "{refused:?}");
+        }
+    }
+
     #[tokio::test]
     async fn test_resolve_spawn_tooling_inherit_parent_with_deny_overlay() {
         let surface = surface_with_parent_tools().await;
@@ -14711,7 +18141,11 @@ mod tests {
         };
         let resolved = surface.resolve_spawn_tooling(&tooling).await.unwrap();
         let names = inherited_allow_names(resolved);
-        assert_eq!(names.len(), 7);
+        assert_eq!(
+            inherited_names_the_factory_mounted(&names),
+            [meerkat_core::COMPACTION_HANDOVER_TOOL_NAME]
+        );
+        assert_eq!(names.len(), 10);
         assert!(!names.contains("bash"));
         assert!(!names.contains("write_file"));
         assert!(names.contains("read_file"));
@@ -14752,15 +18186,65 @@ mod tests {
         let tooling = meerkat_mob::SpawnTooling::Minimal;
         let resolved = surface.resolve_spawn_tooling(&tooling).await.unwrap();
         let names = inherited_allow_names(resolved);
-        assert_eq!(names.len(), 6);
+        assert_eq!(names.len(), 8, "{names:?}");
         assert!(names.contains("send"));
         assert!(names.contains("send_message"));
         assert!(names.contains("reply_to_peer"));
         assert!(names.contains("send_request"));
         assert!(names.contains("send_response"));
         assert!(names.contains("peers"));
+        // A minimal helper can acknowledge an arrival it was shown: the
+        // acknowledgement is a comms tool like the others.
+        assert!(names.contains("acknowledge_arrival"));
+        // A child that can send can read what became of its own sends.
+        assert!(names.contains("send_status"));
         assert!(!names.contains("bash"));
         assert!(!names.contains("read_file"));
+    }
+
+    /// What the Minimal list means for the handover tool: a Minimal child's
+    /// inherited names are the eight comms names and no other, so they do not
+    /// hold the handover tool's name, although its parent sees that tool and
+    /// a child that inherits everything takes its name. A list of names is a
+    /// choice of what the child is offered; this row holds that choice, so
+    /// that a change of the list is made here as well.
+    #[tokio::test]
+    async fn test_resolve_spawn_tooling_minimal_does_not_name_the_handover_tool() {
+        let handover = meerkat_core::COMPACTION_HANDOVER_TOOL_NAME;
+        let surface = surface_with_parent_tools().await;
+        let everything = meerkat_mob::SpawnTooling::InheritParent {
+            allow_overlay: None,
+            deny_overlay: None,
+        };
+        let inherited =
+            inherited_allow_names(surface.resolve_spawn_tooling(&everything).await.unwrap());
+        assert!(
+            inherited.contains(handover),
+            "the parent of this row sees the handover tool"
+        );
+
+        let minimal = meerkat_mob::SpawnTooling::Minimal;
+        let names = inherited_allow_names(surface.resolve_spawn_tooling(&minimal).await.unwrap());
+        let mut sorted = names
+            .iter()
+            .map(|name| name.as_str().to_string())
+            .collect::<Vec<_>>();
+        sorted.sort_unstable();
+        assert_eq!(
+            sorted,
+            [
+                "acknowledge_arrival",
+                "peers",
+                "reply_to_peer",
+                "send",
+                "send_message",
+                "send_request",
+                "send_response",
+                "send_status"
+            ],
+            "a Minimal child's inherited names are the eight comms names"
+        );
+        assert!(!names.contains(handover));
     }
 
     #[tokio::test]
@@ -14805,7 +18289,15 @@ mod tests {
         // The profile still decides what the child mounts; the parent's
         // visible tools cap what it may dispatch.
         let names = inherited_allow_names(resolved);
-        assert_eq!(names.len(), 9, "capped at all 9 parent tools");
+        assert_eq!(
+            inherited_names_the_factory_mounted(&names),
+            [meerkat_core::COMPACTION_HANDOVER_TOOL_NAME]
+        );
+        assert_eq!(
+            names.len(),
+            12,
+            "capped at all 11 parent tools and the handover tool"
+        );
         assert!(names.contains("send"));
         assert!(names.contains("bash"));
     }
@@ -15095,6 +18587,7 @@ mod tests {
         let parent_name = format!("parent/lead/{helper}");
         let parent_comms = service.register_external_comms(&parent_name).await;
         let parent_peer_id = parent_comms.peer_id().expect("parent peer id");
+        let context = parent_snapshot_context_for_tools(&session, Vec::new()).await;
         let surface = AgentMobToolSurface::new_with_effective_authority(
             Arc::clone(state),
             None,
@@ -15104,7 +18597,7 @@ mod tests {
             Some(parent_name),
             Some(parent_peer_id),
             Some(parent_comms as Arc<dyn CoreCommsRuntime>),
-            parent_snapshot_context_for_tools(Vec::new()).await,
+            context,
         );
         let args = serde_json::value::RawValue::from_string(
             json!({
@@ -15140,6 +18633,9 @@ mod tests {
 
     /// A helper `delegate` seats for a session no hosted roster names records
     /// that session's seat: a bare session, nothing of the call's arguments.
+    /// The session is one its service attests as a standalone caller: the
+    /// helper is built under its caller's own tools, and that ceiling is
+    /// known only for a member's session and for an attested one.
     #[tokio::test]
     async fn a_helper_delegate_seats_for_a_bare_session_records_the_session() {
         use meerkat_mob::{MemberSeatKind, SeatRecorder};
@@ -15148,8 +18644,8 @@ mod tests {
             MobMcpState::new(service.clone(), meerkat_mob::MobControlPrincipal::Owner)
                 .expect("construct runtime authority"),
         );
-        let seat =
-            delegated_helper_seat(&service, &state, SessionId::new(), "helper-of-session").await;
+        let session = service.attested_standalone_session().await;
+        let seat = delegated_helper_seat(&service, &state, session, "helper-of-session").await;
         assert_eq!(seat.kind(), MemberSeatKind::Session);
         assert_eq!(seat.recorded(), None);
         assert_eq!(seat.sealed_by(), None);
@@ -15195,5 +18691,510 @@ mod tests {
         assert_eq!(recorded.owner_session, lead_session);
         let handle = state.handle_for(&mob_id).await.expect("the caller's mob");
         assert_eq!(handle.seat_now(recorded).await, SeatNow::Current);
+    }
+
+    /// No tool an agent can call makes another member's prompt an urgent
+    /// operator notice. Only a host makes one, through its typed host entry
+    /// with the operator's mark, and no argument of a tool carries that mark.
+    /// Every tool that ends as a prompt for another member is called with its
+    /// normal arguments plus `notice` and `operator_notice` set to `urgent`.
+    /// A tool that does not define them either ignores them (`delegate`,
+    /// `mob_spawn_member`, `council`) or refuses the call (`fork_off`, the
+    /// public member send, keyed and unkeyed). An accepted call leaves no
+    /// input that reads as a notice in any member's session, and a refused
+    /// call adds no input and commits nothing under its key. A member the mob
+    /// does not hold is answered exactly the same with and without the two
+    /// arguments. No agent tool declares an argument named after a notice.
+    ///
+    /// Nothing delivers the host's keyed sends here, so the host's own notice
+    /// to the same member only commits. The test therefore rests on two facts
+    /// it can read: the receiving member's session holds a real admitted
+    /// input, and so does the session of the member the agent spawned with a
+    /// first message, and neither reads as a notice.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn no_agent_tool_makes_another_members_prompt_an_operator_notice() {
+        /// Every input `session` holds, as its runtime reads them.
+        async fn held_inputs(
+            runtime: &meerkat_runtime::MeerkatMachine,
+            session: &SessionId,
+        ) -> Vec<meerkat_runtime::input_state::StoredInputState> {
+            runtime
+                .session_input_states(session)
+                .await
+                .expect("the member's session reads its inputs")
+                .report
+        }
+
+        fn assert_no_notice(rows: &[meerkat_runtime::input_state::StoredInputState], whose: &str) {
+            for row in rows {
+                assert_eq!(
+                    row.state.operator_notice, None,
+                    "{whose}: input {} reads as an operator notice",
+                    row.state.input_id
+                );
+            }
+        }
+
+        /// How many inputs the members of every mob `state` hosts hold, in
+        /// the sessions its runtime reads, after checking that none of them
+        /// reads as an operator notice.
+        async fn inputs_checked_across_mobs(
+            state: &MobMcpState,
+            runtime: &meerkat_runtime::MeerkatMachine,
+            when: &str,
+        ) -> usize {
+            let mut checked = 0;
+            for (mob_id, _) in state.mob_list().await.expect("list the hosted mobs") {
+                let Ok(members) = state.mob_list_members(&mob_id).await else {
+                    continue;
+                };
+                for member in members {
+                    let Ok(Some(session)) = state
+                        .mob_resolve_bridge_session_id(&mob_id, &member.agent_identity)
+                        .await
+                    else {
+                        continue;
+                    };
+                    let Ok(read) = runtime.session_input_states(&session).await else {
+                        continue;
+                    };
+                    assert_no_notice(
+                        &read.report,
+                        &format!("{when}: {mob_id}/{}", member.agent_identity),
+                    );
+                    checked += read.report.len();
+                }
+            }
+            checked
+        }
+
+        /// Whether an agent tool answered that it does not define an argument
+        /// of the call.
+        fn refused_an_unknown_argument(
+            answer: &Result<
+                Result<meerkat_core::ToolDispatchOutcome, ToolError>,
+                tokio::time::error::Elapsed,
+            >,
+        ) -> bool {
+            matches!(
+                answer,
+                Ok(Err(ToolError::InvalidArguments { reason, .. }))
+                    if reason.contains("unknown field")
+            )
+        }
+
+        const MOB: &str = "notice-mark-mob";
+        const RECEIVER: &str = "notice-receiver";
+        const AGENT: &str = "notice-agent";
+        const ABSENT: &str = "notice-nobody";
+
+        // The two arguments an agent could try to mark a send with.
+        let marked = |mut args: serde_json::Value| {
+            args["notice"] = json!("urgent");
+            args["operator_notice"] = json!("urgent");
+            args
+        };
+
+        // The owner's state over an in-memory runtime, with its keyed sends
+        // bound and nothing delivering them.
+        let service = Arc::new(crate::LocalSessionService::new());
+        let runtime = Arc::clone(&service.runtime_adapter);
+        let state = MobMcpState::from_acquired_runtime_adapter(
+            service,
+            Some(Arc::clone(&runtime)),
+            meerkat_mob::MobControlPrincipal::Owner,
+        )
+        .into_shared();
+        state
+            .bind_continuations(
+                meerkat_runtime::RuntimeDeliveryInbox::new(Arc::new(
+                    meerkat_runtime::InMemoryRuntimeStore::new(),
+                )),
+                &meerkat::ContinuationHostBindings::default(),
+            )
+            .expect("bind the state's keyed sends");
+        crate::public_mcp::handle_public_tools_call(
+            &state,
+            "meerkat_mob_create",
+            &json!({
+                "definition": {
+                    "id": MOB,
+                    "profiles": {
+                        "worker": {
+                            "model": "gpt-5.4",
+                            "external_addressable": true,
+                            "runtime_mode": "turn_driven",
+                            "tools": { "comms": true }
+                        }
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("create the mob");
+        for member in [RECEIVER, AGENT] {
+            crate::public_mcp::handle_public_tools_call(
+                &state,
+                "meerkat_mob_spawn",
+                &json!({
+                    "mob_id": MOB,
+                    "profile": "worker",
+                    "agent_identity": member,
+                    "runtime_mode": "turn_driven"
+                }),
+            )
+            .await
+            .expect("the host spawns the member");
+        }
+        let mob_id = MobId::from(MOB);
+        let handle = state.handle_for(&mob_id).await.expect("the mob's handle");
+        let receiver = AgentIdentity::from(RECEIVER);
+        let receiver_session = handle
+            .resolve_bridge_session_id(&receiver)
+            .await
+            .expect("the receiving member's session");
+
+        // A plain send through the public tool is delivered: the receiving
+        // member's session holds a real input, and it is no notice.
+        let plain = crate::public_mcp::handle_public_tools_call(
+            &state,
+            "meerkat_mob_member_send",
+            &json!({ "mob_id": MOB, "agent_identity": RECEIVER, "content": "ordinary words" }),
+        )
+        .await
+        .expect("a plain send is delivered");
+        let admitted = plain["admission"]["input_id"]
+            .as_str()
+            .expect("the send answers the input the member's runtime admitted")
+            .to_string();
+        assert_eq!(
+            plain["admission"]["session_id"],
+            json!(receiver_session.to_string()),
+            "{plain}"
+        );
+        let before = held_inputs(&runtime, &receiver_session).await;
+        assert!(
+            before
+                .iter()
+                .any(|row| row.state.input_id.to_string() == admitted),
+            "the receiving member's session holds the admitted input {admitted}"
+        );
+        assert_no_notice(&before, "the receiving member after a plain send");
+
+        // The public member send refuses arguments it does not define,
+        // unkeyed and keyed: the receiving session gains no input and
+        // nothing is committed under the key. A member the mob does not hold
+        // is refused with exactly the same answer, so the two arguments say
+        // nothing about a member.
+        let send = |member: &str, key: Option<&str>| {
+            let mut args =
+                json!({ "mob_id": MOB, "agent_identity": member, "content": "marked words" });
+            if let Some(key) = key {
+                args["idempotency_key"] = json!(key);
+            }
+            args
+        };
+        let refused_unkeyed = crate::public_mcp::handle_public_tools_call(
+            &state,
+            "meerkat_mob_member_send",
+            &marked(send(RECEIVER, None)),
+        )
+        .await
+        .expect_err("the public send refuses arguments it does not define");
+        assert!(
+            format!("{refused_unkeyed:?}").contains("unknown field"),
+            "{refused_unkeyed:?}"
+        );
+        let refused_keyed = crate::public_mcp::handle_public_tools_call(
+            &state,
+            "meerkat_mob_member_send",
+            &marked(send(RECEIVER, Some("marked-key"))),
+        )
+        .await
+        .expect_err("the keyed public send refuses arguments it does not define");
+        assert!(
+            format!("{refused_keyed:?}").contains("unknown field"),
+            "{refused_keyed:?}"
+        );
+        let refused_absent = crate::public_mcp::handle_public_tools_call(
+            &state,
+            "meerkat_mob_member_send",
+            &marked(send(ABSENT, None)),
+        )
+        .await
+        .expect_err("the public send refuses the same arguments for any member");
+        assert_eq!(
+            (
+                refused_absent.code,
+                &refused_absent.message,
+                &refused_absent.data
+            ),
+            (
+                refused_unkeyed.code,
+                &refused_unkeyed.message,
+                &refused_unkeyed.data
+            ),
+            "the refusal is the same for a member the mob does not hold"
+        );
+        assert_eq!(
+            held_inputs(&runtime, &receiver_session).await.len(),
+            before.len(),
+            "a refused send adds no input to the receiving member's session"
+        );
+        assert_eq!(
+            state
+                .continuation_service()
+                .expect("bound")
+                .continuation_status(
+                    &meerkat::ContinuationOwner::Member {
+                        mob_id: mob_id.to_string(),
+                        identity: RECEIVER.to_string(),
+                    },
+                    &meerkat::ContinuationKey::new(format!(
+                        "{}marked-key",
+                        crate::MEMBER_SEND_CONTINUATION_KEY_PREFIX
+                    ))
+                    .expect("key"),
+                )
+                .await
+                .expect("status"),
+            meerkat::ContinuationStatus::NotCommitted,
+            "nothing is committed under the refused send's key"
+        );
+
+        // The agent: a member of the mob with its mob tools, able to create
+        // mobs and to manage this one.
+        let tools =
+            member_mob_tools(&state, &handle, AGENT, create_and_manage_authority(&handle)).await;
+        for tool in tools.tools().iter() {
+            let declared: Vec<String> = tool.input_schema["properties"]
+                .as_object()
+                .map(|properties| properties.keys().cloned().collect())
+                .unwrap_or_default();
+            assert!(
+                declared.iter().all(|name| !name.contains("notice")),
+                "{} declares an argument named after a notice: {declared:?}",
+                tool.name.as_str()
+            );
+        }
+        let call = |id: &'static str, tool: &'static str, args: serde_json::Value| {
+            let tools = Arc::clone(&tools);
+            async move {
+                let raw =
+                    serde_json::value::RawValue::from_string(args.to_string()).expect("raw args");
+                tokio::time::timeout(
+                    std::time::Duration::from_mins(1),
+                    tools.dispatch(ToolCallView {
+                        id,
+                        name: tool,
+                        args: &raw,
+                    }),
+                )
+                .await
+            }
+        };
+
+        // `council` ignores the two arguments: a participant the mob does
+        // not hold is answered exactly as without them.
+        let council = |council_id: &str, member: &str| {
+            json!({
+                "council_id": council_id,
+                "topic": "What were you asked so far?",
+                "participants": [{ "mob_id": MOB, "member_id": member, "role": "witness" }],
+                "max_rounds": 1,
+                "timeout_seconds": 20,
+            })
+        };
+        let absent_plain = call(
+            "council-absent",
+            "council",
+            council("notice-absent-council", ABSENT),
+        )
+        .await
+        .expect("answered within a minute")
+        .expect_err("a participant the mob does not hold is refused");
+        let absent_marked = call(
+            "council-absent",
+            "council",
+            marked(council("notice-absent-council", ABSENT)),
+        )
+        .await
+        .expect("answered within a minute")
+        .expect_err("a participant the mob does not hold is refused with the two arguments");
+        assert_eq!(
+            absent_marked, absent_plain,
+            "the two arguments open no other answer for a member the mob does not hold"
+        );
+
+        // `fork_off` refuses arguments it does not define, before anything
+        // is spawned; the same call without them is not refused for its
+        // arguments.
+        let fork = call(
+            "fork-marked",
+            "fork_off",
+            marked(json!({ "member_id": "marked-fork", "task": "anything" })),
+        )
+        .await;
+        assert!(
+            refused_an_unknown_argument(&fork),
+            "fork_off refuses the two arguments: {fork:?}"
+        );
+        assert!(
+            handle
+                .get_member(&AgentIdentity::from("marked-fork"))
+                .await
+                .expect("roster read")
+                .is_none(),
+            "the refused fork_off spawned no member"
+        );
+        let fork_plain = call(
+            "fork-plain",
+            "fork_off",
+            json!({ "member_id": "plain-fork", "task": "anything" }),
+        )
+        .await;
+        assert!(
+            !refused_an_unknown_argument(&fork_plain),
+            "fork_off without the two arguments is not refused for them: {fork_plain:?}"
+        );
+
+        // `mob_spawn_member` ignores the two arguments: the member is
+        // spawned, its session holds its first message as an input, and
+        // that input is no notice.
+        call(
+            "spawn-marked",
+            "mob_spawn_member",
+            marked(json!({
+                "mob_id": MOB,
+                "profile": "worker",
+                "member_id": "marked-spawn",
+                "initial_message": "an agent's first words"
+            })),
+        )
+        .await
+        .expect("answered within a minute")
+        .expect("mob_spawn_member ignores arguments it does not define and spawns the member");
+        let spawned_session = handle
+            .resolve_bridge_session_id(&AgentIdentity::from("marked-spawn"))
+            .await
+            .expect("the spawned member's session");
+        let spawned_rows = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let rows = held_inputs(&runtime, &spawned_session).await;
+                if !rows.is_empty() {
+                    break rows;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the spawned member's session holds its first message as an input");
+        assert_no_notice(&spawned_rows, "the member the agent spawned");
+
+        // `council` over the receiving member ignores the two arguments,
+        // whatever becomes of the council here.
+        let convened = call(
+            "council-marked",
+            "council",
+            marked(council("notice-marked-council", RECEIVER)),
+        )
+        .await;
+        assert!(
+            !refused_an_unknown_argument(&convened),
+            "council does not refuse the two arguments: {convened:?}"
+        );
+
+        // After every call of the agent: the receiving member still holds
+        // its admitted input, and no member of any mob this host serves
+        // holds an input that reads as a notice.
+        let after = held_inputs(&runtime, &receiver_session).await;
+        assert!(
+            after
+                .iter()
+                .any(|row| row.state.input_id.to_string() == admitted),
+            "the receiving member's session still holds the admitted input {admitted}"
+        );
+        assert_no_notice(&after, "the receiving member after the agent's calls");
+        assert!(
+            inputs_checked_across_mobs(&state, &runtime, "after the agent's calls").await > 0,
+            "the check across the hosted mobs read real inputs"
+        );
+
+        // `delegate` ignores the two arguments too. It runs to its answer on
+        // a session service that runs its helper's turn; whatever the helper
+        // and every other member there hold is no notice.
+        let delegate_service = Arc::new(RealCommsSessionSvc::new());
+        let delegating = Arc::new(
+            MobMcpState::new(
+                delegate_service.clone(),
+                meerkat_mob::MobControlPrincipal::Owner,
+            )
+            .expect("construct runtime authority"),
+        );
+        let delegating_runtime = delegating
+            .runtime_adapter
+            .clone()
+            .expect("the state serves its members over a runtime");
+        let parent_name = "parent/caller/marked-helper".to_string();
+        let parent_comms = delegate_service.register_external_comms(&parent_name).await;
+        let parent_peer_id = parent_comms.peer_id().expect("parent peer id");
+        let session = delegate_service.attested_standalone_session().await;
+        let context = parent_snapshot_context_for_tools(&session, Vec::new()).await;
+        let delegate_surface = AgentMobToolSurface::new_with_effective_authority(
+            Arc::clone(&delegating),
+            None,
+            Arc::new(std::sync::RwLock::new(create_only_authority())),
+            "claude-sonnet-4-5".to_string(),
+            session,
+            Some(parent_name),
+            Some(parent_peer_id),
+            Some(parent_comms as Arc<dyn CoreCommsRuntime>),
+            context,
+        );
+        let delegate_args = serde_json::value::RawValue::from_string(
+            marked(json!({
+                "member_id": "marked-helper",
+                "task": "report back",
+                "result_label": "delegate_result",
+                "max_text_bytes": 4096
+            }))
+            .to_string(),
+        )
+        .expect("raw args");
+        let delegated = tokio::time::timeout(
+            std::time::Duration::from_mins(2),
+            delegate_surface.dispatch(ToolCallView {
+                id: "delegate-marked",
+                name: "delegate",
+                args: &delegate_args,
+            }),
+        )
+        .await
+        .expect("the delegate answers")
+        .expect("delegate ignores arguments it does not define and runs its helper");
+        let delegated: serde_json::Value =
+            serde_json::from_str(&delegated.result.text_content()).expect("delegate JSON");
+        assert!(delegated["mob_id"].is_string(), "{delegated}");
+        inputs_checked_across_mobs(&delegating, &delegating_runtime, "after the delegate").await;
+
+        // The host's own notice to the same receiving member, through the
+        // typed host entry with the operator's mark, commits where the
+        // marked public send committed nothing. Nothing delivers it here.
+        let notice = state
+            .mob_member_send_keyed_notice_as_host(
+                &mob_id,
+                receiver.clone(),
+                ContentInput::from("stop the rollout"),
+                meerkat_runtime::OperatorNoticeMark::Urgent,
+                "host-notice-key",
+            )
+            .await
+            .expect("the host's notice to the receiving member commits");
+        assert_eq!(
+            notice.status,
+            meerkat_contracts::WireContinuationStatus::Pending,
+            "nothing delivers it here"
+        );
     }
 }

@@ -1582,7 +1582,9 @@ fn is_zero(count: &usize) -> bool {
 
 /// Why a candidate launch (`mob_composition.authority = "candidate"`) left
 /// an identity to the authoritative launch: waking it would change the
-/// stored roster, which a candidate does not do.
+/// stored roster, which a candidate does not do, or
+/// ([`Self::MobStopped`]) the stored mob reads stopped, which a candidate
+/// does not lift, so nothing of the roster was weighed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -1607,11 +1609,18 @@ pub enum DeferredIdentityReason {
     /// precedence: an identity another reason also covers reports that
     /// one.
     ResumeMember,
+    /// The stored mob reads stopped; a candidate lifts no stopped mob, so
+    /// the roster was not weighed against it; the authoritative launch
+    /// lifts it and applies the roster. It names no change a wake of the
+    /// identity would make, and it is the reason of every identity of
+    /// such a launch: none of the other reasons is reported beside it.
+    MobStopped,
 }
 
 impl DeferredIdentityReason {
     /// The reason's wire name: `create_member`, `move_role`,
-    /// `fresh_session`, `first_boot_fresh` or `resume_member`.
+    /// `fresh_session`, `first_boot_fresh`, `resume_member` or
+    /// `mob_stopped`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::CreateMember => "create_member",
@@ -1619,6 +1628,7 @@ impl DeferredIdentityReason {
             Self::FreshSession => "fresh_session",
             Self::FirstBootFresh => "first_boot_fresh",
             Self::ResumeMember => "resume_member",
+            Self::MobStopped => "mob_stopped",
         }
     }
 }
@@ -1629,6 +1639,91 @@ impl DeferredIdentityReason {
 pub struct DeferredIdentity {
     pub identity: AgentIdentity,
     pub reason: DeferredIdentityReason,
+}
+
+/// What `meta/input_facts` answers: the facts of one input in a session an
+/// identity has had, or none when that session holds no such input. It
+/// says nothing of any other input: no sequence, no position, no count.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct InputFactsResult {
+    /// The input's facts; `None` when the session holds no such input.
+    #[serde(default)]
+    pub facts: Option<InputFacts>,
+}
+
+/// The facts of one input that its sender may know: whether it is an
+/// urgent operator notice and whether the member was told of it, and
+/// whether the member acknowledged it. A fact reads not known on a copy
+/// whose facts the runtime withheld.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct InputFacts {
+    #[serde(default)]
+    pub notice: InputNoticeFact,
+    #[serde(default)]
+    pub acknowledged: InputAcknowledgedFact,
+}
+
+/// Whether an input is an urgent operator notice, and how far it has come.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum InputNoticeFact {
+    /// The input is not an urgent operator notice.
+    None,
+    /// A notice the member has not been told of: no turn that shows it has
+    /// completed and the member has not acknowledged it. A turn that is
+    /// showing the notice now reads waiting until one of the two happens.
+    Waiting,
+    /// A notice the member was told of, first at `at`: the turn that shows
+    /// it completed, or the member acknowledged it inside that turn. It
+    /// stays told when the turn it was acknowledged in fails and the
+    /// notice waits again.
+    Told { at: chrono::DateTime<chrono::Utc> },
+    /// The runtime withheld the fact from this read.
+    #[default]
+    NotKnown,
+}
+
+/// Whether the member of the session acknowledged an input.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum InputAcknowledgedFact {
+    /// The member has not acknowledged the input.
+    NotAcknowledged,
+    /// The member acknowledged the input at `at`.
+    Acknowledged { at: chrono::DateTime<chrono::Utc> },
+    /// The runtime withheld the fact from this read.
+    #[default]
+    NotKnown,
+}
+
+impl InputFacts {
+    /// The facts a stored input row holds. A copy the runtime released
+    /// without them reads not known on both, never as an input that is no
+    /// notice or that nobody acknowledged.
+    pub(crate) fn of_stored_row(row: &meerkat_runtime::input_state::InputState) -> Self {
+        if row.result_payload_withheld() {
+            return Self::default();
+        }
+        let notice = match row.operator_notice {
+            None => InputNoticeFact::None,
+            Some(notice) => match notice.told_at {
+                None => InputNoticeFact::Waiting,
+                Some(at) => InputNoticeFact::Told { at },
+            },
+        };
+        let acknowledged = match row.acknowledged_at {
+            None => InputAcknowledgedFact::NotAcknowledged,
+            Some(at) => InputAcknowledgedFact::Acknowledged { at },
+        };
+        Self {
+            notice,
+            acknowledged,
+        }
+    }
 }
 
 /// Typed snapshot for bootstrap observability and readiness barriers. It is
@@ -1661,7 +1756,9 @@ pub struct IdentityBootstrapStatus {
     /// authoritative launch, in identity order, each with its reason:
     /// waking one would create a member, move it to another role, start a
     /// fresh session or spawn a member onto its stored session, which only
-    /// the authoritative launch does. They are
+    /// the authoritative launch does; over a stored mob that reads stopped,
+    /// which a candidate does not lift, every identity is deferred
+    /// unweighed ([`DeferredIdentityReason::MobStopped`]). They are
     /// not tracked in `identities`, so they count neither as broken nor
     /// against `ready` or the bootstrap's completion; `counts.deferred`
     /// counts them. Absent when none is deferred, as on every launch that
@@ -2807,6 +2904,7 @@ impl fmt::Display for CustomizerError {
 impl std::error::Error for CustomizerError {}
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod completion_cursor_tests {
     use super::*;
 
@@ -2839,6 +2937,7 @@ mod completion_cursor_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used)]
 mod bootstrap_deferral_tests {
     use super::*;

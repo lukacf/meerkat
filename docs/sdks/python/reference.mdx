@@ -8,7 +8,7 @@ icon: "book"
 
 ```python
 from meerkat import CONTRACT_VERSION
-print(CONTRACT_VERSION)  # "0.9.19"
+print(CONTRACT_VERSION)  # "0.9.22"
 ```
 
 ## Primary handles
@@ -134,6 +134,95 @@ from meerkat import ConfigEnvelope
 
 `ConfigWriteResult` carries the same fields plus `live_propagation: WireLiveConfigPropagationReport | None`, the typed per-channel hot-swap / refresh / close outcome (`swapped`, `skipped`, `swap_failed`, `refreshed`, `closed`, `refresh_failed`, `close_failed`).
 
+### Skill resources
+
+`skills.resources` in a realm's configuration states which filesystem skills
+serve resources through `skill_list_resources` and `skill_read_resource`.
+The SDK has no method of its own for it: the declaration is a plain mapping
+written with `patch_config` or `set_config` and read with `get_config`.
+
+```python
+{
+    "skills": {
+        "resources": {
+            "skills": [key],
+            "shared_documents": [
+                {
+                    "plugin_root": "/opt/plugins/team",
+                    "document": "docs/conventions.md",
+                    "skills": [key, other_key],
+                }
+            ],
+        }
+    }
+}
+```
+
+- `skills`: the skills whose own `references/*.md` files are served, each
+  listed as `references/<name>.md`.
+- `shared_documents`: each entry approves one Markdown document of a plugin
+  for the skills it names. `plugin_root` is an absolute path; `document` is a
+  path of plain names inside it whose file name ends in `.md`; `skills` names
+  at least one skill. Each named skill lists the document under its own key
+  as `shared/<document>` and reads it by that path.
+- A key is `{"source_uuid": str, "skill_name": str}`: what the two tools take
+  as arguments and what `list_skills()` returns as `SkillEntry.key`.
+  `list_skills()` returns the key as a dataclass, so the mapping holds
+  `dataclasses.asdict(entry.key)` or a literal mapping. The config methods
+  write the mapping as JSON and convert nothing: a `SkillKey` object left in
+  it raises `TypeError` and no request is sent.
+- `patch_config` applies a merge patch, which replaces a list whole: send
+  every entry of `skills` and of `shared_documents` that is to hold
+  afterwards. `{"skills": {"resources": None}}` removes the declaration.
+
+A declaration is in force for the next session the server builds: nothing is
+restarted. A write reaches the sessions built after it, in both directions: a
+session built before the declaration is not offered the tools by it, and a
+session built with the declaration keeps them after it is taken back, until
+that session is built again. The two tools are builtin tools. `rkat-rpc`
+offers a session the builtin tools unless it is created with
+`enable_builtins=False`; such a session is offered neither tool.
+`list_skills()` answers from the skill sources the process started with: the
+keys of a repository added in this process are listed from the next process
+on. A declaration can be written without listing, since a key is the
+repository's source id and the skill's name.
+
+A declaration that cannot be served as written is refused when it is
+written. `patch_config` and `set_config` raise `MeerkatError` with code
+`"-32602"`, nothing is stored and the generation does not move. The error's
+`details` name the refused entry and the reason:
+
+```python
+from meerkat import MeerkatError
+
+try:
+    await client.patch_config({"skills": {"resources": declaration}})
+except MeerkatError as error:
+    refusal = error.details
+    if not (
+        isinstance(refusal, dict)
+        and refusal.get("type") == "skill_resource_declaration_refused"
+    ):
+        raise
+    # {"type": "skill_resource_declaration_refused",
+    #  "key": "skills.resources.shared_documents[0]",
+    #  "reason": "plugin_root_not_absolute"}
+    print(refusal["key"], refusal["reason"])
+```
+
+| `reason` | The refused entry |
+|----------|-------------------|
+| `no_skill` | names no skill |
+| `plugin_root_not_absolute` | has a `plugin_root` that is not an absolute path |
+| `document_path_refused` | has a `document` that is not a relative path of plain names ending in `.md` |
+| `listing_name_taken` | would give one skill one listing name for two files: the same `document` under another `plugin_root` |
+| `too_many_shared_documents` | would give one skill more than 64 shared documents |
+
+Branch on `reason`, never on the message; the list of reasons can grow. A
+write the server cannot read as a declaration (a member the section does not
+hold, a key that is no key) is refused with the same code and the server's
+sentence, and carries no `details`.
+
 ## Models and schedules
 
 ### Models catalog
@@ -177,8 +266,47 @@ entries missing required identity, policy, planning, or timestamp facts.
 WorkGraph is a host-observation surface in the SDK. Use
 `get_workgraph_item`, `list_workgraph_items`, `list_ready_workgraph_items`,
 `get_workgraph_snapshot`, `list_workgraph_events`,
+`list_workgraph_event_records`,
 `get_workgraph_goal_status`, and `list_workgraph_attention`. Agents own graph
-mutation through their WorkGraph tools.
+mutation through their WorkGraph tools. `list_workgraph_event_records` reads
+the method `list_workgraph_events` reads and answers a `WorkGraphFeedPage`:
+each event with the `actor` and the `previous_labels` the store recorded
+beside it (both `None` where nothing was recorded, and on a server that
+predates them).
+
+`get_workgraph_order(order_id)` and `list_workgraph_orders(filter=None)` read
+the work orders of the party the host bound on the server's WorkGraph
+service; no request names the party, and no order input (offer, accept,
+decline, withdraw, close) is an RPC method. They return orders where a host
+binds a party (a gateway's own authenticated door, a mob host); a plain
+`rkat-rpc` binds none and refuses both `actor_required`. They return the
+generated `WorkOrderRead` and `WorkOrdersResult`, checked on read: an order's
+`state` and `kind` and a party's `kind` are closed, and a decision carries
+the key and digest of its input only where the reader made it.
+`work_order_refusal(error)` reads the typed refusal of a refused call (its
+`code` is closed: a code the SDK does not know raises `INVALID_RESPONSE`),
+and `parse_work_order_event_kind` reads the kind of an order ledger entry,
+keeping one the SDK does not know as `{"unknown": <the kind>}`.
+
+`read_workgraph_register(responsibility_id=None, work_id=None)` reads one
+responsibility of the
+[responsibility register](/reference/workgraph-reference#responsibility-register)
+for the party the host bound on the server; no request names the party, and
+no register input (open, delegate, name a participant, propose, answer, rule,
+take over) is an RPC method. Name the responsibility by exactly one of its id
+and the work item it stands for (`ValueError` otherwise, and nothing is
+sent). A plain `rkat-rpc` binds no party and refuses `actor_required`; a
+responsibility the party takes no part in is refused
+`responsibility_not_found`, exactly as one that does not exist. It returns
+the generated `WorkRegisterReadback`, checked on read: the reader's role and
+every other role, the states of the responsibility, the proposals and the
+rulings, a ruling's `verdict` and a party's `kind` are closed, an entry of
+`operative` is an operative ruling and an entry of `superseded` a superseded
+one that names what replaced it; the source of a decision grant is kept as
+the server sent it. `work_register_refusal(error)` reads the typed refusal of
+a refused call (its `code` is closed: a code the SDK does not know raises
+`INVALID_RESPONSE`). The register is unstable: its names and shapes may
+change in any release.
 
 ## Session runtime input helpers
 
@@ -251,6 +379,50 @@ the call raises `MeerkatError` with the code `"-32601"`; the method does not
 read the server's contract version or capabilities first, and the refused
 call changes nothing.
 
+### `no_action_record`
+
+```python
+record = await session.no_action_record()
+record = await session.no_action_record(run_id=run_id)
+record = await client.no_action_record(session_id, run_id=run_id)
+```
+
+Reads the session's record of a run that ended by declaring no action
+(`session/no_action_record`; see the
+[`no_action` tool](/reference/builtin-tools)). Returns a
+`WireNoActionRecord`, with the id of its run (`run_id`) beside the declared
+`reason`, or `None`. `DeferredSession` has the same method; a session whose
+first turn has not run answers `None`.
+
+- With `run_id` given, the record is returned only if it is that run's.
+  Another run's record is never returned in its place.
+- Without `run_id`, the record is the one the session's stored document
+  holds, and its `run_id` says which run that is. Compare it with the run
+  you mean (a run's id is `identity.run_id` on its `run_started` event)
+  before you read the reason as that run's.
+- `None` means nothing is on record for the question asked: the run did not
+  declare, or the session holds no record for that run. The answer does not
+  tell the two apart.
+- `reason` is the word the server sent, unchanged. `NO_ACTION_REASONS` lists
+  the words this SDK knows (`nothing_to_do`, `already_done`,
+  `not_addressed_to_me`, `waiting_on_another`, `superseded`) and
+  `is_known_no_action_reason(reason)` tests for them. The list can grow: a
+  word outside it is returned as it is and raises nothing.
+
+The record is the record of one run and is answered while that run is the
+last thing the session holds: anything stored after it ends the answer, and
+so does a later run that the answering server itself hosts. Two limits: a
+later run that has stored nothing and that the answering server does not
+host (its process ended, or another process hosts it) is not known to the
+read, which then still answers the earlier run's record, under the earlier
+run's id (and `None` when asked with the later run's id); and
+the record shows the session's stored document, not who wrote it. A `record`
+the SDK cannot read (no `run_id`, or a `reason` that is not a string) raises
+`MeerkatError` with the code `INVALID_RESPONSE` and is never returned as
+`None`. An unknown session is refused as any other read of it, and a server
+that does not serve the method answers method not found (`MeerkatError` with
+the code `"-32601"`).
+
 ### `compact`
 
 ```python
@@ -268,6 +440,54 @@ compact (before the session's first model request, or with nothing to fold)
 publishes the `requested_compaction_skipped` event with its `reason` instead
 of `compaction_started`. The request is never persisted, and a session or
 member with no live runtime is refused, never woken.
+
+### `member_inbox`
+
+```python
+inbox = await mob.member_inbox(agent_identity)
+inbox = await mob.member_inbox(agent_identity, ended_tail=4)
+```
+
+Reads what a mob member was sent, without the content of any message
+([`mob/member_inbox`](/api/rpc)). Returns a `MobMemberInboxResult`:
+
+- `queued`: the items the member's comms queue holds and its runtime has not
+  taken yet; `waiting` and `running`: its admitted inputs that wait for a run
+  and the ones a run has taken; `delivered`: the hand-offs the queue keeps;
+  `ended`: the most recently ended inputs (at most `ended_tail`, 16 when left
+  out, never more than 512). `senders` counts per sender.
+- Each of those five parts, and each of a sender's four counts (`queued`,
+  `waiting`, `running`, `delivered_kept`), is a dict in one of three states:
+  `{"state": "observed", "value": ...}`,
+  `{"state": "not_observed", "cause": "..."}` (it could not be read; nothing
+  is said of its value) or `{"state": "hidden"}`. A part that is not observed
+  is never an empty list and never a zero: a sender's count for it is in the
+  part's state, not a number.
+  `meerkat.member_inbox_part_value(part)` returns the value of an observed
+  part and `None` for both other states.
+- `senders` is `None` when nothing a sender is counted in was read (a member
+  that is not built, for one). That is not the empty list, which says senders
+  were looked for and none was seen.
+- The answer holds no total and no count of what it leaves out.
+
+The read is made with no caller member: the mob's member tool audience is
+asked as for any call made by no member of the mob, and the read decides
+nothing about sight. A mob without an audience answers `completeness`
+`complete`. With one, the answer says `may_be_incomplete` unless the host's
+audience says such a call is shown every member; it then withholds
+`delivered`, `ended`, every `admission_sequence` and the inputs no peer sent.
+`may_be_incomplete` is said from who asked alone and does not say whether
+anything was left out; `meerkat.member_inbox_is_complete(inbox)` is true only
+for `complete`. A member the audience hides and a member the mob does not
+hold raise the same `MeerkatError`. This read follows the mob's member
+audience while `members()` and `member_status()` do not, so a member listed
+there can be refused here as not found.
+
+`completeness`, a cause, a row's `kind` and `phase`, an input's `outcome`
+(the runtime's own form, a dict with `outcome_type`) and a sender's or a
+hand-off's kind may gain words: a word the SDK does not know is returned as
+it was sent. An answer whose part names none of the three states raises
+`MeerkatError` with the code `INVALID_RESPONSE`.
 
 ### `send_external_event`
 
@@ -395,7 +615,7 @@ A level the model or its route does not accept fails the call with a
 `details` hold the refusal data. `meerkat.reasoning_effort_refusal(error)` returns the typed
 `ReasoningEffortRefusal` (`requested`, `provider`, `model`, `route`,
 `reason`, `supported`, `facts`, `conflicting_param`, `conflicting_level`,
-`retryable`, and the `transient` property), or
+`cause`, `not_before`, `retryable`, and the `transient` property), or
 `None` for any other error:
 
 ```python
@@ -408,16 +628,35 @@ except MeerkatError as error:
     if refusal is None:
         raise
     if refusal.transient:
-        ...  # the account's model list is not loaded yet: ask again later
+        ...  # this instance permits a later attempt; recovery is not promised
     else:
         print(refusal.reason, refusal.supported)
 ```
 
 `reason` is one of the eight closed reasons
-(`meerkat.REASONING_EFFORT_REFUSAL_REASONS`). `transient` is true only for
-`supported_levels_unavailable`; every other reason is permanent until the
-request or the configuration changes. A refusal with a reason this SDK does
-not know is not parsed (`None`), and `error.details` keeps the data as sent.
+(`meerkat.REASONING_EFFORT_REFUSAL_REASONS`). `transient` classifies the
+instance: it is true only for `supported_levels_unavailable` without the
+known `new_sign_in_required` cause. Other reasons remain false. An absent
+`cause` means **cause unknown**: it says nothing about sign-in and retains
+the released reason-based answer, as an unknown cause string does. The
+built-in Copilot backend reports `new_sign_in_required` for a device
+sign-in, and two causes that stay transient while the account's token
+exchange left it no token: `token_exchange_unavailable` (an outage) and
+`meerkat.REASONING_CAUSE_TOKEN_EXCHANGE_REFUSED` (`"token_exchange_refused"`:
+a refusal that names neither a rate limit nor an account action; try again,
+and if it is refused again have the person sign in again or check the
+account's access). `cause` is an open string;
+`not_before` is an optional absolute RFC3339 timestamp kept as sent, not a
+countdown or recovery promise. `None` means no time was reported, not that
+no deadline applies; a refusal whose `not_before` is not an RFC3339
+timestamp is not parsed (`None`).
+
+`retryable` preserves the server's outer value when present, independently
+of `transient`. Older SDKs ignore these new diagnostic fields and can report
+`transient=True` alongside `retryable=False` for a new-sign-in refusal. A
+refusal with a reason this SDK does not know is not parsed (`None`), and
+`error.details` keeps the data as sent. Malformed diagnostics do not erase
+that raw data.
 The route's names and `facts` are advisory: a value this SDK does not know is
 kept as a string. `route`, `supported` and `facts` are always present in the
 refusal data: `None` when they have no value, never left out.
@@ -425,6 +664,85 @@ One case is not recognisable by its data kind: a `meerkat_resume` of, or a
 `meerkat_comms_send` to, the session of a mob member that is not live, whose
 own build is refused for the level in its profile, is answered the generic
 agent error (`-32013`) with a message and no `reasoning_effort_refused` data.
+
+**A Copilot account that needs a new sign-in.** When a GitHub Copilot device
+sign-in has to be renewed, a call fails in one of two typed forms. Both mean
+that a person has to sign in again:
+
+- **The level refusal with its cause.** `reasoning_effort_refusal(error)`
+  returns a refusal whose `cause` is
+  `meerkat.REASONING_CAUSE_NEW_SIGN_IN_REQUIRED` (`"new_sign_in_required"`),
+  with `reason == "supported_levels_unavailable"`, `transient` false and
+  `retryable` false. You get this form from a turn of a live session at the
+  level the session already holds (`session.turn(...)` that names no level,
+  or repeats the held one), when that level is judged while the account
+  holds no model list and its device sign-in requires a new sign-in.
+- **The provider-auth failure.** Where Meerkat has to build a client first,
+  the build fails before a level is judged, so there is no refusal to parse:
+  `reasoning_effort_refusal(error)` returns `None`, `error.code` is
+  `"-32603"`, and `error.details` hold `"cause": "provider_auth"` and
+  `"kind": "user_reauth_required"`, with `provider`, and `realm_id` and
+  `binding_id` when the session names a binding. You get this form from
+  `create_session(...)`, from a turn that sets or changes the level (or
+  changes the model, the provider or the auth binding), and from any turn of
+  a stored session that is not live. A failure of `"kind":
+  "source_unavailable"` can also hold `"detail": "token_exchange_refused"`
+  (GitHub refused the Copilot token exchange without naming a reason): it
+  may pass by itself, and if it keeps coming back a person signs in again
+  or checks the account's access.
+
+```python
+from meerkat import (
+    REASONING_CAUSE_NEW_SIGN_IN_REQUIRED,
+    MeerkatError,
+    reasoning_effort_refusal,
+)
+
+try:
+    result = await session.turn("Continue")
+except MeerkatError as error:
+    refusal = reasoning_effort_refusal(error)
+    details = error.details if isinstance(error.details, dict) else {}
+    if refusal is not None and refusal.cause == REASONING_CAUSE_NEW_SIGN_IN_REQUIRED:
+        ...  # a live session's level was judged: ask the person to sign in again
+    elif (
+        details.get("cause") == "provider_auth"
+        and details.get("kind") == "user_reauth_required"
+    ):
+        ...  # no client could be built: ask the person to sign in again
+    else:
+        raise
+```
+
+Every other state of the account names no cause: a list that is only not
+loaded yet, a logged-out account and a route on an operator token give a
+refusal whose `cause` is `None`, and `transient` and `retryable` keep the
+reason's answer. A `cause` this SDK does not know (from a newer server) is
+kept in `cause` as sent and is never read as "sign in": compare with
+`REASONING_CAUSE_NEW_SIGN_IN_REQUIRED` and treat any other value as cause
+unknown.
+
+What to do: have the person sign in again (`rkat auth login copilot` for the
+device sign-in), then send the request again. Do not repeat it before the
+sign-in, and read the new answer: it is judged from the account's state at
+that moment. The session that was refused takes the same turn again after
+the sign-in: the start of its run reads the new sign-in and loads the
+account's model list before the level is judged. A running host takes the
+new sign-in whether it was made through the host or in another process
+(`rkat auth login copilot` in a terminal beside a long-lived `rkat-rpc`):
+the stored sign-in is read at the start of the run, and one published after
+the refused sign-in is taken, once. A request that builds a
+client (for example a new session) resolves the account's binding again; see
+[A Copilot account that needs a new sign-in](/concepts/providers#a-copilot-account-that-needs-a-new-sign-in).
+
+On the event stream, a run that failed for the refusal carries it in
+`RunFailed.error_report.reason`: `reason_type == "reasoning_effort_refused"`,
+with the typed refusal, its `cause` included, in `reasoning_effort_refusal`.
+The provider-auth failure is not a reason: no `reason_type` names it, and
+a failed turn's error holds the failure's sentence in `detail`, not typed
+data. The typed failure is the error of the request that waits on the turn
+(a `MeerkatError` whose `details` hold `cause: "provider_auth"`, `kind` and
+`provider`), as for a session build.
 
 A turn that would change the model identity of a session that has unfinished
 work is not queued behind that work (the rule of the JSON-RPC turn requests:
@@ -518,6 +836,25 @@ example `stale_revision`, `owned_by_mob` or
 `prepared_authorization_required`), `None` for any other error. See
 [RPC operator instructions](/api/rpc#operator-instructions).
 
+### Product guidance status
+
+A session whose tools include the work order tools is told how to use them
+by the product (the builtin skill `work-orders`). `guidance_status` reads
+where a session stands with it:
+
+```python
+status = await session.guidance_status()
+for record in status["guidance"]:
+    print(record["guidance"], record["version"], record["status"])
+```
+
+The client method is `session_guidance_status(session_id)`. The result is a
+dict in the wire shape: per guidance its `version`, `content_sha256` and
+`status` (`given` with a `road`, `deferred` or `unavailable` with a
+`reason`, or `not_applicable`). A status, road or reason this SDK does not
+know reads as `{"unknown": <the value>}` and never fails the read. See
+[session/guidance_status](/api/rpc#product-guidance-status).
+
 When projection is enabled, use cursor replay or a snapshot after reconnect or
 a typed live-stream lag marker. A live subscriber is an observation surface,
 not the persistence boundary. Explicitly ephemeral memory realms do not expose
@@ -544,6 +881,48 @@ summary whose `link` served the held rendering, to the party that decides
 now. No SDK method decides a durable decision: a host's trusted
 adapter decides one with the human's authenticated event. See
 [durable decisions](/api/rpc#durable-decisions).
+
+The presentation is a mapping in the request's shape, or the generated
+`DecisionPresentationRequest`:
+
+```python
+import time
+
+from meerkat.generated.types import DecisionPresentationRequest, WireCanonicalPart
+
+# ... show the person the whole text of rendering["rendering"] ...
+shown_at_ms = int(time.time() * 1000)  # once the post has succeeded
+
+await client.present_decision(
+    decision_id,
+    DecisionPresentationRequest(
+        audience={"kind": "approver", "approver_id": "team:owners"},
+        subject_digest=rendering["subject_digest"],
+        max_part_bytes=rendering.get("max_part_bytes"),
+        parts_shown=[
+            WireCanonicalPart(
+                index=part["index"],
+                count=part["count"],
+                part_digest=part["part_digest"],
+            )
+            for part in rendering["parts"]
+        ],
+        channel_ref="chat:owners",
+        message_ref="message-1",
+        at_ms=shown_at_ms,
+    ),
+)
+```
+
+The typed value's parts are `WireCanonicalPart` values and its `link` is a
+`WirePresentationLink`; its `audience` is a mapping in both forms. Name the
+members of a `WireCanonicalPart`: the generated type declares them in
+alphabetical order (`count`, `index`, `part_digest`), so values given by
+position would swap the count and the index. Give `parts_shown` as a list:
+the parts of a tuple are not converted, and the request then cannot be
+encoded. A mapping is sent as it is. The typed value is sent as the same
+request, with `link` and `max_part_bytes` left out when they are `None`. The
+client checks neither form: the server answers for both.
 
 ## Mob profile and events surfaces
 

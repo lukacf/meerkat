@@ -200,6 +200,21 @@
       ]
     },
     {
+      "id": "routes.unavailable_new_sign_in",
+      "leg": "routes",
+      "title": "A level on a Copilot account whose model list is not loaded, and whose device sign-in requires a new one, is refused as unavailable with that cause and as not retryable; nothing is sent.",
+      "test": {
+        "package": "meerkat",
+        "target": "reasoning_effort_routes",
+        "name": "a_live_session_on_an_account_without_a_list_is_told_to_sign_in_again",
+        "source": "crates/meerkat/tests/reasoning_effort_routes.rs"
+      },
+      "outcome": { "kind": "refused", "reason": "supported_levels_unavailable" },
+      "model": { "rule": "catalog_model" },
+      "requested_level": { "level": "high" },
+      "cells": [{ "cell": "copilot_responses" }]
+    },
+    {
       "id": "routes.refused_in_a_turn",
       "leg": "routes",
       "title": "A level sent on one turn is refused on the next once the account's list no longer states it; nothing is sent for the refused turn.",

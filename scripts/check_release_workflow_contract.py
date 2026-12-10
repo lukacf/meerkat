@@ -1268,6 +1268,9 @@ LOOKUP_MODES = {
     True: "the API applying its own filters",
     False: "the API ignoring every filter, so that only the script's own filter binds",
 }
+# The words of the line in which the lookup gives the reader's verdict on one
+# attempt ("CI attempt N on BRANCH (URL) is [not] enough for Core: REASONS").
+LOOKUP_VERDICT = "enough for Core: "
 
 # Runs a github-script body as actions/github-script v7 does: the body of an
 # AsyncFunction(require, github, context, core) whose `require` is v7's
@@ -1331,10 +1334,10 @@ async function judge(scenario) {
   clock.now = START;
   clock.sleeps = 0;
   let calls = 0;
-  const result = { outputs: {}, failed: null, warnings: [], error: null, hung: false };
+  const result = { outputs: {}, failed: null, warnings: [], infos: [], error: null, hung: false };
   const core = {
     debug: () => {},
-    info: () => {},
+    info: (message) => result.infos.push(String(message)),
     notice: () => {},
     error: () => {},
     warning: (message) => result.warnings.push(String(message)),
@@ -1417,18 +1420,36 @@ class _LookupScenario:
     # as `git diff --name-status --no-renames` lines (a bare path is a
     # modified one); None when the job could not list them.
     changed: tuple[str, ...] | None = ()
+    # What the warning of a selected run must say, each in one warning.
+    warning_says: tuple[str, ...] = ()
+    # The label of the scenario this one repeats with the run concluded
+    # cancelled instead of failed: the lookup must answer both alike and give
+    # the reader's verdict on each attempt in the same words.
+    same_as: str | None = None
 
 
 # A failed push run's attestation with product evidence: every job but those
-# named in `failed` succeeded; `failed` maps a job to its product.
-def _scoped_attestation(failed: dict[str, str], *, evidence: bool = True, mode: str = "workspace") -> dict:
+# named in `failed` succeeded; `failed` maps a job to its product, and
+# `conclusion` is what those jobs concluded ("cancelled" for a row that
+# reached its time cap). `extra` are further job records as the gate writes
+# them, and `lanes` the lanes its lane check flagged.
+def _scoped_attestation(
+    failed: dict[str, str],
+    *,
+    evidence: bool = True,
+    mode: str = "workspace",
+    conclusion: str = "failure",
+    extra: tuple[dict, ...] = (),
+    lanes: tuple[str, ...] = ("Main unit tests",),
+) -> dict:
     jobs = [
         {"name": "Change classification", "conclusion": "success", "product": "core", "downstream": False},
         {"name": "Main unit tests (core)", "conclusion": "success", "product": "core", "downstream": False},
         *(
-            {"name": name, "conclusion": "failure", "product": product, "downstream": False}
+            {"name": name, "conclusion": conclusion, "product": product, "downstream": False}
             for name, product in failed.items()
         ),
+        *extra,
     ]
     record = {
         "schema_version": 4,
@@ -1437,7 +1458,7 @@ def _scoped_attestation(failed: dict[str, str], *, evidence: bool = True, mode: 
         "plan": {"mode": mode},
     }
     if evidence:
-        record["product_evidence"] = {"version": 1, "plan_errors": 0, "failed_lanes": ["Main unit tests"], "jobs": jobs}
+        record["product_evidence"] = {"version": 1, "plan_errors": 0, "failed_lanes": list(lanes), "jobs": jobs}
     return record
 
 
@@ -1552,13 +1573,15 @@ def _lookup_scenarios() -> list[_LookupScenario]:
     # change nothing that decides the evidence.
     failed = {"conclusion": "failure"}
     connect_red = {"Main unit tests (connect[console])": "connect"}
-    scenarios += [
+    names_the_rows = ("only in rows Core does not depend on", "Main unit tests (connect[console])")
+    failed_runs = [
         _LookupScenario(
             "a failed push run on main whose only failure is a Connect row",
             ((_ci_run(30, "main", **failed),),),
             ("30", "1"),
             warns=True,
             attestations=((30, 1, _scoped_attestation(connect_red)),),
+            warning_says=names_the_rows,
         ),
         _LookupScenario(
             "a failed push run on main whose only failure is a Connect row, judged by the parent's reader, "
@@ -1642,12 +1665,58 @@ def _lookup_scenarios() -> list[_LookupScenario]:
                 (36, 1, _scoped_attestation({"Clippy (core)": "core"})),
                 (36, 2, _scoped_attestation(connect_red)),
             ),
+            warning_says=names_the_rows,
+        ),
+        # An attestation that does not account for the attempt as the reader
+        # needs it: a job Core depends on that had not concluded when the gate
+        # listed the jobs, a wave that never ran because the row it needs did
+        # not succeed (GitHub lists such a wave once, skipped, under its
+        # unexpanded matrix name, which names no row and no product, and the
+        # gate flags its lane), and an attestation that is another attempt's.
+        _LookupScenario(
+            "a failed push run on main whose attestation shows a Core row that had not concluded",
+            ((_ci_run(47, "main", **failed),),),
+            None,
+            attestations=(
+                (
+                    47,
+                    1,
+                    _scoped_attestation(
+                        connect_red,
+                        extra=(
+                            {"name": "Clippy (core)", "conclusion": "pending", "product": "core", "downstream": False},
+                        ),
+                    ),
+                ),
+            ),
         ),
         _LookupScenario(
-            "a cancelled push run on main whose attestation shows only a Connect row red",
-            ((_ci_run(37, "main", conclusion="cancelled"),),),
+            "a failed push run on main in which a wave was skipped behind the Connect row that failed",
+            ((_ci_run(48, "main", **failed),),),
             None,
-            attestations=((37, 1, _scoped_attestation(connect_red)),),
+            attestations=(
+                (
+                    48,
+                    1,
+                    _scoped_attestation(
+                        connect_red,
+                        extra=(
+                            {
+                                "name": "Main unit tests (${{ matrix.name }})",
+                                "conclusion": "skipped",
+                                "product": None,
+                                "downstream": False,
+                            },
+                        ),
+                    ),
+                ),
+            ),
+        ),
+        _LookupScenario(
+            "a failed push run on main whose only attestation is another attempt's",
+            ((_ci_run(49, "main", **failed),),),
+            None,
+            attestations=((49, 2, _scoped_attestation(connect_red)),),
         ),
         _LookupScenario(
             f"a failed push run on {release_branch} at another commit whose only failure is a Connect row",
@@ -1656,15 +1725,81 @@ def _lookup_scenarios() -> list[_LookupScenario]:
             attestations=((38, 1, _scoped_attestation(connect_red)),),
         ),
     ]
+    scenarios += failed_runs
+    # A run that concluded cancelled is judged by its attestation, as a
+    # failed one is, and by nothing else: every scenario of a failed run above
+    # is repeated with that run concluded cancelled, and the lookup must
+    # answer both alike and give the reader's verdict in the same words.
+    scenarios += [_concluded_cancelled(scenario) for scenario in failed_runs]
+    # A row that reaches its time cap is cancelled, and GitHub concludes the
+    # run cancelled although the run was not: its gate ran and attested every
+    # job, the capped row as cancelled. An attempt cancelled before its gate
+    # (superseded by a newer push, or cancelled by hand) left no attestation.
+    scenarios += [
+        _LookupScenario(
+            "a push run on main that concluded cancelled, whose attestation shows only a Connect row cancelled "
+            "at its time cap",
+            ((_ci_run(37, "main", conclusion="cancelled"),),),
+            ("37", "1"),
+            warns=True,
+            attestations=((37, 1, _scoped_attestation(connect_red, conclusion="cancelled")),),
+            warning_says=(
+                *names_the_rows,
+                "concluded cancelled",
+                "Its gate ran and attested it; cancelled in the attestation, as a row at its time limit is: "
+                "Main unit tests (connect[console])",
+            ),
+        ),
+        _LookupScenario(
+            "a push run on main that concluded cancelled, whose attestation shows a Core row cancelled at its "
+            "time cap",
+            ((_ci_run(45, "main", conclusion="cancelled"),),),
+            None,
+            attestations=(
+                (45, 1, _scoped_attestation({**connect_red, "Clippy (core)": "core"}, conclusion="cancelled")),
+            ),
+        ),
+        _LookupScenario(
+            "a push run on main whose attempt was cancelled before its gate and left no attestation",
+            ((_ci_run(46, "main", conclusion="cancelled"),),),
+            None,
+        ),
+    ]
     return scenarios
+
+
+def _concluded_cancelled(scenario: _LookupScenario) -> _LookupScenario:
+    """`scenario`, a failed run's, with each failed run concluded cancelled
+    instead and nothing else changed: the same attempts, attestations, reader
+    and changes. The warning of a selected run then also says how the run
+    concluded and that its gate attested it; no row of these attestations is
+    cancelled."""
+    return replace(
+        scenario,
+        label=f"{scenario.label}, when GitHub concluded that run cancelled",
+        timeline=tuple(
+            tuple({**run, "conclusion": "cancelled"} if run["conclusion"] == "failure" else run for run in runs)
+            for runs in scenario.timeline
+        ),
+        warning_says=(
+            (
+                *scenario.warning_says,
+                "concluded cancelled",
+                "Its gate ran and attested it; the attestation records no cancelled row",
+            )
+            if scenario.selects
+            else ()
+        ),
+        same_as=scenario.label,
+    )
 
 
 def _run_github_script(step: Step, scenarios: list[dict]) -> list[dict]:
     """Run an actions/github-script step's script once per scenario (its
     `cargo`, `timeline` and `filtered`) in one node process, each in a
     scratch checkout. One result per scenario: the outputs the script set,
-    its failure, its warnings, an error it threw, and whether it kept
-    polling."""
+    its failure, its warnings, its information lines, an error it threw, and
+    whether it kept polling."""
     node = shutil.which("node")
     if node is None:
         raise ContractError(f"step `{step.name}` is a github-script step, and node is not on PATH to run it")
@@ -1768,9 +1903,16 @@ def _check_ci_run_lookup(ci_block: list[str]) -> list[str]:
     its exact-tree attestation's product evidence shows every failure in rows
     Core does not depend on, judged by the release commit's first parent's
     copy of scripts/ci-product-evidence.mjs with the commit's changed paths
-    (never the checkout's own copy, a cancelled run, a release projection, a
-    run without that evidence, a parent without the reader, or a commit that
-    changes what decides the evidence or whose changes are unknown).
+    (never the checkout's own copy, a release projection, a run without that
+    evidence, a parent without the reader, or a commit that changes what
+    decides the evidence or whose changes are unknown). A run that concluded
+    cancelled is judged the same way: a row that reaches its time cap is
+    cancelled and GitHub then concludes the run cancelled, although its gate
+    ran and attested every job; an attempt cancelled before its gate left no
+    attestation and never counts. Every scenario of a failed run is repeated
+    with that run concluded cancelled: the lookup must answer both alike and
+    give the reader's verdict on each attempt in the same words, and the
+    warning of a selected run says which rows were cancelled.
     The step runs under node as actions/github-script v7 runs it, against a
     stub of the runs and artifacts APIs and a fake clock: once with the API
     applying its own filters, and once with an API that ignores them, where
@@ -1826,6 +1968,32 @@ def _check_ci_run_lookup(ci_block: list[str]) -> list[str]:
         if scenario.warns and not result["warnings"]:
             violations.append(
                 f"step `{step.name}` gives no warning on {where}, where re-running the cancelled run recovers"
+            )
+        for words in scenario.warning_says:
+            if not any(words in warning for warning in result["warnings"]):
+                violations.append(
+                    f"step `{step.name}` gives no warning that says `{words}` on {where}: {result['warnings']}"
+                )
+    # One path: a run that concluded cancelled gets the answer of the same
+    # run concluded failure, and the reader's verdict on each attempt in the
+    # same words.
+    judged = {
+        (scenario.label, filtered): (
+            result["hung"],
+            (result["failed"] if result["failed"] is not None else result["error"]) is None,
+            (result["outputs"].get("run_id"), result["outputs"].get("run_attempt")),
+            [line for line in result["infos"] if LOOKUP_VERDICT in line],
+        )
+        for (scenario, filtered), result in zip(cases, results)
+    }
+    for scenario, filtered in cases:
+        if scenario.same_as is None:
+            continue
+        cancelled, failed = judged[(scenario.label, filtered)], judged[(scenario.same_as, filtered)]
+        if cancelled != failed:
+            violations.append(
+                f"step `{step.name}` judges {scenario.label}, {LOOKUP_MODES[filtered]}, differently from the "
+                f"failed run: {cancelled[1:]} against {failed[1:]}"
             )
     return violations
 

@@ -18,6 +18,9 @@ use crate::runtime::{
     MemberBuildPreparer, MemberBuildReport,
 };
 
+mod operation_owner_resume_rows;
+mod socket_listener_rows;
+mod survivor_kept_without_restart;
 mod waking_endpoint_rows;
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -198,6 +201,11 @@ struct RecordingPreparer {
     gate: tokio::sync::watch::Sender<bool>,
     /// Preparations that reached the gate.
     entered: tokio::sync::watch::Sender<usize>,
+    /// While set, every preparation that passed the gate waits for one step
+    /// ([`Self::let_one_preparation_go`]).
+    stepping: std::sync::atomic::AtomicBool,
+    /// One permit lets one stepped preparation go on.
+    steps: tokio::sync::Semaphore,
 }
 
 impl RecordingPreparer {
@@ -211,6 +219,8 @@ impl RecordingPreparer {
             management_reads: Mutex::new(Vec::new()),
             gate,
             entered,
+            stepping: std::sync::atomic::AtomicBool::new(false),
+            steps: tokio::sync::Semaphore::new(0),
         }
     }
 
@@ -243,6 +253,27 @@ impl RecordingPreparer {
 
     fn open_gate(&self) {
         self.gate.send_replace(true);
+    }
+
+    /// Hold every build preparation, once it is asked, until the test lets
+    /// it go with [`Self::let_one_preparation_go`].
+    fn step_preparations(&self) {
+        self.stepping.store(true, Ordering::SeqCst);
+    }
+
+    /// Let one held preparation go on.
+    fn let_one_preparation_go(&self) {
+        self.steps.add_permits(1);
+    }
+
+    /// Stop holding preparations. None is held when a row calls this.
+    fn stop_stepping(&self) {
+        self.stepping.store(false, Ordering::SeqCst);
+    }
+
+    /// How many preparations were asked so far.
+    fn entered_count(&self) -> usize {
+        *self.entered.borrow()
     }
 
     async fn wait_entered(&self, count: usize) {
@@ -286,6 +317,11 @@ impl MemberBuildPreparer for RecordingPreparer {
             if gate.changed().await.is_err() {
                 break;
             }
+        }
+        if self.stepping.load(Ordering::SeqCst)
+            && let Ok(step) = self.steps.acquire().await
+        {
+            step.forget();
         }
         let answer = *self.answer.lock().expect("preparer answer");
         match answer {
@@ -492,6 +528,89 @@ impl WakeFixture {
         wake_retry_backoff: Option<(Duration, Duration)>,
         storage: MobStorage,
     ) -> Self {
+        Self::build_with_runtime_store(
+            label,
+            configure,
+            edit,
+            member_seats,
+            wake_retry_backoff,
+            storage,
+            |store| store,
+        )
+        .await
+    }
+
+    /// [`Self::new`], for a mob whose workers have the WorkGraph tools of
+    /// the mob's realm in `host_workgraph`'s store, with the mob's wake
+    /// retry backoff when one is given.
+    async fn with_workgraph(
+        label: &str,
+        host_workgraph: meerkat::WorkGraphService,
+        wake_retry_backoff: Option<(Duration, Duration)>,
+    ) -> Self {
+        Self::build_with_storage_and_workgraph(
+            label,
+            |_| {},
+            |definition| {
+                definition
+                    .profiles
+                    .get_mut(&ProfileName::from("worker"))
+                    .and_then(ProfileBinding::as_inline_mut)
+                    .expect("inline worker")
+                    .tools
+                    .workgraph = true;
+            },
+            false,
+            wake_retry_backoff,
+            MobStorage::in_memory(),
+            Some(host_workgraph),
+            |store| store,
+        )
+        .await
+    }
+
+    /// [`Self::build_with_storage`], with the realm's runtime store passed
+    /// through `wrap` (a row that injects a runtime store fault wraps it and
+    /// keeps the wrapper).
+    async fn build_with_runtime_store(
+        label: &str,
+        configure: impl FnOnce(&mut meerkat::Config),
+        edit: impl FnOnce(&mut MobDefinition),
+        member_seats: bool,
+        wake_retry_backoff: Option<(Duration, Duration)>,
+        storage: MobStorage,
+        wrap: impl FnOnce(
+            Arc<dyn meerkat_runtime::RuntimeStore>,
+        ) -> Arc<dyn meerkat_runtime::RuntimeStore>,
+    ) -> Self {
+        Self::build_with_storage_and_workgraph(
+            label,
+            configure,
+            edit,
+            member_seats,
+            wake_retry_backoff,
+            storage,
+            None,
+            wrap,
+        )
+        .await
+    }
+
+    /// [`Self::build_with_runtime_store`], with the host's WorkGraph service
+    /// the mob is given (none: the mob has no WorkGraph).
+    #[allow(clippy::too_many_arguments)]
+    async fn build_with_storage_and_workgraph(
+        label: &str,
+        configure: impl FnOnce(&mut meerkat::Config),
+        edit: impl FnOnce(&mut MobDefinition),
+        member_seats: bool,
+        wake_retry_backoff: Option<(Duration, Duration)>,
+        storage: MobStorage,
+        host_workgraph: Option<meerkat::WorkGraphService>,
+        wrap: impl FnOnce(
+            Arc<dyn meerkat_runtime::RuntimeStore>,
+        ) -> Arc<dyn meerkat_runtime::RuntimeStore>,
+    ) -> Self {
         let root = tempfile::Builder::new()
             .prefix("meerkat-member-wake-")
             .tempdir()
@@ -520,10 +639,10 @@ impl WakeFixture {
         builder.default_session_store = Some(Arc::new(meerkat_store::StoreAdapter::new(
             session_store.clone(),
         )));
-        let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> = Arc::new(
+        let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> = wrap(Arc::new(
             meerkat_runtime::SqliteRuntimeStore::new_head_canonical(&db)
                 .expect("head-canonical runtime store"),
-        );
+        ));
         let service = Arc::new(Service::new(
             builder,
             16,
@@ -539,7 +658,8 @@ impl WakeFixture {
             .with_session_service(service.clone())
             .with_default_llm_client(Arc::new(client.clone()))
             .with_member_build_preparer(preparer.clone())
-            .with_spawn_member_customizer(customizer.clone());
+            .with_spawn_member_customizer(customizer.clone())
+            .with_workgraph_service(host_workgraph);
         if let Some((initial, max)) = wake_retry_backoff {
             mob = mob.with_member_wake_retry_backoff(initial, max);
         }
@@ -730,6 +850,18 @@ impl WakeFixture {
             identity.as_str(),
         )
         .expect("member comms name")
+    }
+
+    /// Whether `from`'s own comms runtime lists `to` among its peers: the
+    /// wire from `from` to `to` is realized on `from`'s side.
+    async fn lists_peer(&self, from: &AgentIdentity, to: &AgentIdentity) -> bool {
+        let name = self.comms_name(to);
+        self.comms(from)
+            .await
+            .peers()
+            .await
+            .iter()
+            .any(|entry| entry.name.as_str() == name)
     }
 
     /// A raw peer message from `from`'s own comms runtime to `to`, outside
@@ -1642,6 +1774,308 @@ async fn release_keeps_the_seat_and_the_wake_restores_the_same_incarnation() {
         "the wake restores the same session"
     );
     fixture.finish().await;
+}
+
+/// Wake `member` with its routed binding request held, and read what stands
+/// while the request is with the runtime: whether the roster's and the
+/// retained overlays' locks were free (the facts that carry the claim), and
+/// whether a member list read through the handle answered and named the
+/// member. The read waits the fixture's long bound, so a loaded host does
+/// not fail it with no guard held. The request is released before this
+/// returns, and the wake's answer is returned with the readings.
+async fn readings_while_the_wakes_binding_request_is_held(
+    fixture: &WakeFixture,
+    member: &AgentIdentity,
+) -> (Option<bool>, bool, bool, Result<(), MobError>) {
+    let held = crate::runtime::composition::routed_binding_test_hold::hold(member.as_str());
+    let wake = {
+        let handle = fixture.handle.clone();
+        let member = member.clone();
+        tokio::spawn(async move { handle.ensure_member_live(&member).await })
+    };
+    let mut entered = held.entered.clone();
+    tokio::time::timeout(WAIT, entered.wait_for(|entered| *entered))
+        .await
+        .expect("the wake reaches its routed binding request in time")
+        .expect("the hold stays installed");
+    let residency = fixture.residency(member);
+
+    let roster_free = fixture.handle.roster.try_write().is_ok();
+    let overlays_free = fixture.handle.per_spawn_external_tools.try_write().is_ok();
+    let listed = tokio::time::timeout(WAIT, fixture.handle.list_members())
+        .await
+        .ok()
+        .map(|listed| listed.iter().any(|entry| &entry.agent_identity == member));
+    // Release before judging, so a reading that fails leaves no wake held
+    // behind it.
+    held.release
+        .send(true)
+        .expect("release the held binding request");
+    assert_eq!(
+        residency,
+        Some(mob_dsl::MemberMaterializationPhase::Waking),
+        "the member is Waking while its binding request is held"
+    );
+    let woken = tokio::time::timeout(WAIT, wake)
+        .await
+        .expect("the wake answers")
+        .expect("the wake task ends");
+    (listed, roster_free, overlays_free, woken)
+}
+
+/// A wake holds no guard of the mob's roster or of its retained overlays
+/// while its routed binding request is with the runtime: a member list read
+/// through the handle (the read a console polls) answers while the request
+/// is held and names the waking member, and both locks are free. The wake
+/// then ends Live on the same session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_list_read_answers_while_a_wakes_routed_binding_is_with_the_runtime() {
+    let fixture = WakeFixture::new("wake-roster-read").await;
+    let member = fixture.spawn("roster-read-member").await;
+    let session_before = fixture.session(&member).await;
+    fixture.release(&member).await;
+
+    let (listed, roster_free, overlays_free, woken) =
+        readings_while_the_wakes_binding_request_is_held(&fixture, &member).await;
+    assert_eq!(
+        listed,
+        Some(true),
+        "a member list read answers while a wake's routed binding request is with the runtime, \
+         and names the waking member (None: it did not answer)"
+    );
+    assert!(
+        roster_free,
+        "the wake holds no guard of the roster across its routed binding request"
+    );
+    assert!(
+        overlays_free,
+        "the wake holds no guard of the retained overlays across its routed binding request"
+    );
+    woken.expect("the released member wakes");
+    assert_eq!(
+        fixture.residency(&member),
+        Some(mob_dsl::MemberMaterializationPhase::Live)
+    );
+    assert_eq!(
+        fixture.session(&member).await,
+        session_before,
+        "the wake restores the same session"
+    );
+    fixture.finish().await;
+}
+
+/// The same for the first wake of a member the mob holds Dormant on a
+/// session no build has created (`seat_dormant_members`), whose binding
+/// request follows the creation of that session: the born row is written to
+/// the roster and its guard is gone before the request, so the read answers
+/// and both locks are free while the request is held. The wake then ends
+/// Live and the session is born.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_list_read_answers_while_an_unborn_members_routed_binding_is_with_the_runtime() {
+    let fixture = WakeFixture::with_member_seats("wake-unborn-roster-read").await;
+    let member = AgentIdentity::from(format!("unborn-roster-read-{}", Uuid::new_v4().simple()));
+    let outcomes = tokio::time::timeout(
+        WAIT,
+        fixture
+            .handle
+            .seat_dormant_members(vec![SpawnMemberSpec::new("worker", member.clone())]),
+    )
+    .await
+    .expect("the apply answers")
+    .expect("the apply commits");
+    assert!(
+        outcomes
+            .iter()
+            .all(|outcome| matches!(outcome, crate::runtime::DormantSeatOutcome::Seated { .. })),
+        "the spec is seated: {outcomes:?}"
+    );
+    assert!(
+        crate::runtime::boot_plan::domain_member_seat_session_unborn(
+            &fixture.handle.machine_state_watch_rx.borrow(),
+            &member,
+        ),
+        "{member} was never materialized: its session is unborn"
+    );
+
+    let (listed, roster_free, overlays_free, woken) =
+        readings_while_the_wakes_binding_request_is_held(&fixture, &member).await;
+    assert_eq!(
+        listed,
+        Some(true),
+        "a member list read answers while a never built member's routed binding request is with \
+         the runtime, and names the waking member (None: it did not answer)"
+    );
+    assert!(
+        roster_free,
+        "the wake holds no guard of the roster across its routed binding request"
+    );
+    assert!(
+        overlays_free,
+        "the wake holds no guard of the retained overlays across its routed binding request"
+    );
+    woken.expect("the never built member wakes");
+    assert_eq!(
+        fixture.residency(&member),
+        Some(mob_dsl::MemberMaterializationPhase::Live)
+    );
+    assert!(
+        !crate::runtime::boot_plan::domain_member_seat_session_unborn(
+            &fixture.handle.machine_state_watch_rx.borrow(),
+            &member,
+        ),
+        "the wake created the member's session"
+    );
+    fixture.finish().await;
+}
+
+/// What the shipped source says about guards of the roster and of the
+/// retained overlays in a member restore's turn, read with a lexer pass
+/// (comments and literals blanked, test-only items removed): the wake's
+/// plan application takes no lock itself and hands the turn the published
+/// forms; the commit holds its roster and overlays only in the two forms;
+/// every await of the forms' writes is the write's own lock acquisition,
+/// and its guard is a temporary of the expression that took it; and six
+/// functions of the turn take no lock but the restore diagnostics', for one
+/// statement: the three that dispatch a routed effect (the bound step of a
+/// restored runtime, the creation of a never built member's session, the
+/// recreated session of a service that keeps no durable sessions) and the
+/// three that call them (the bound step's choice between the first two,
+/// the successor search, the plan's application). A guard taken in a
+/// function this row does not name, or through an alias of a lock, is
+/// outside it; the two rows above read the locks themselves while a
+/// request is held.
+#[test]
+fn a_member_restores_turn_takes_no_roster_or_overlay_guard_around_a_routed_dispatch() {
+    use super::fail_stop_cause::{brace_group_end, function_body, shipped_code, whole_identifier};
+
+    let runtime = std::path::PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR is set for test processes"),
+    )
+    .join("src")
+    .join("runtime");
+    let read = |file: &str| {
+        let source = std::fs::read_to_string(runtime.join(file))
+            .unwrap_or_else(|error| panic!("read {file}: {error}"));
+        shipped_code(&source)
+    };
+    let dense = |code: &str| {
+        code.chars()
+            .filter(|character| !character.is_whitespace())
+            .collect::<String>()
+    };
+    let names = |code: &str, name: &str| {
+        code.match_indices(name)
+            .any(|(offset, found)| whole_identifier(code, offset, found))
+    };
+
+    let wake = read("actor/member_wake_turn.rs");
+    let apply = function_body(&wake, "async fn apply_member_wake_plan(")
+        .map(|body| &wake[body])
+        .expect("member_wake_turn.rs has a shipped `async fn apply_member_wake_plan(`");
+    for lock in ["write", "read", "try_write", "try_read"] {
+        assert!(
+            !names(apply, lock),
+            "the wake's plan application takes a lock itself (`{lock}`)"
+        );
+    }
+    let apply = dense(apply);
+    for form in [
+        "roster:RestoreRoster::Published(&self.roster)",
+        "per_spawn_external_tools_seed:RestoreOverlays::Published(&self.per_spawn_external_tools",
+    ] {
+        assert!(
+            apply.contains(form),
+            "the wake's plan application does not hand its turn `{form}`"
+        );
+    }
+
+    let builder = read("builder.rs");
+    let item = |opening: &str| {
+        let at = builder
+            .find(opening)
+            .unwrap_or_else(|| panic!("builder.rs has no shipped `{opening}`"));
+        let open = at
+            + builder[at..]
+                .find('{')
+                .unwrap_or_else(|| panic!("`{opening}` has no body"));
+        dense(&builder[open..brace_group_end(&builder, open)])
+    };
+    let commit = item("pub(super) struct MemberRestoreCommit<'a>");
+    for member in [
+        "roster:RestoreRoster<'a>,",
+        "per_spawn_external_tools_seed:RestoreOverlays<'a>,",
+    ] {
+        assert!(
+            commit.contains(member),
+            "the member restore commit does not hold `{member}`"
+        );
+    }
+    for (definition, published) in [
+        (
+            "pub(super) enum RestoreRoster<'a>",
+            "Published(&'aRwLock<RosterAuthority>)",
+        ),
+        (
+            "pub(super) enum RestoreOverlays<'a>",
+            "Published(&'aRwLock<super::fork_build::RetainedOverlays>)",
+        ),
+    ] {
+        assert!(
+            item(definition).contains(published),
+            "`{definition}` does not hold the published lock itself"
+        );
+    }
+    for forms in ["impl RestoreRoster<'_>", "impl RestoreOverlays<'_>"] {
+        let writes = item(forms);
+        assert_eq!(
+            writes.matches(".await").count(),
+            writes.matches(".write().await").count(),
+            "`{forms}` awaits something other than its own lock: a guard could stand across it"
+        );
+        assert_eq!(
+            writes.matches(".write().await").count(),
+            writes.matches(".write().await.").count() + writes.matches(".write().await)").count(),
+            "`{forms}` keeps a guard beyond the expression that took it"
+        );
+        assert!(
+            !names(&writes, "dispatch_routed_effect"),
+            "`{forms}` dispatches a routed effect"
+        );
+    }
+    // (the function, whether it dispatches a routed effect itself). A
+    // function whose body is built in a frame of its own is named by the
+    // function that holds the body.
+    for (signature, dispatches) in [
+        (
+            "async fn resolve_seeded_member_runtime_restoration_body(",
+            true,
+        ),
+        ("async fn resolve_member_seat_session_created_body(", true),
+        ("async fn apply_member_restore_provision(", true),
+        ("async fn resolve_restored_member_bound(", false),
+        ("async fn restore_member_on_successor(", false),
+        ("async fn apply_member_restore_plan_body(", false),
+    ] {
+        let body = function_body(&builder, signature)
+            .map(|body| &builder[body])
+            .unwrap_or_else(|| panic!("builder.rs has no shipped `{signature}`"));
+        assert!(
+            !dispatches || names(body, "dispatch_routed_effect"),
+            "`{signature}` no longer dispatches a routed effect: pin the function that does"
+        );
+        let body = dense(body);
+        let locks = body.matches(".write()").count()
+            + body.matches(".read()").count()
+            + body.matches(".try_write()").count()
+            + body.matches(".try_read()").count();
+        assert_eq!(
+            locks,
+            body.matches(".restore_diagnostics.write().await.remove(")
+                .count(),
+            "`{signature}` takes a lock other than the restore diagnostics' for one statement"
+        );
+    }
 }
 
 /// A release has nothing to release on a dormant member.
@@ -3400,11 +3834,18 @@ fn every_live_actor_reuse_path_calls_the_shared_binding_check() {
             "fn spawn_explicit_resume_member_observation(",
             true,
         ),
-        ("builder.rs", None, "async fn restore_resumed_member(", true),
+        // The two restore functions below are named by the functions that
+        // hold their bodies (each is built in a frame of its own).
         (
             "builder.rs",
             None,
-            "async fn provision_durable_member_restore(",
+            "async fn restore_resumed_member_body(",
+            true,
+        ),
+        (
+            "builder.rs",
+            None,
+            "async fn provision_durable_member_restore_body(",
             true,
         ),
         (
@@ -3506,6 +3947,171 @@ async fn a_transient_edge_failure_at_a_wake_is_repaired_and_the_member_keeps_ser
         .await
         .expect("the repaired edge carries the member's message");
     assert_eq!(fixture.delivered_count(&peer, &peer_body).await, 1);
+    fixture.finish().await;
+}
+
+/// Write one operator instruction for every member at `revision`, and wait
+/// until the mob has recorded it in `member`'s stored session: the member's
+/// session is written by it, whether the member is dormant or being woken.
+async fn record_operator_instruction_in(
+    fixture: &WakeFixture,
+    member: &AgentIdentity,
+    revision: u64,
+) {
+    use crate::operator_instruction::{
+        OperatorInstructionStatusQuery, OperatorInstructionTarget, OperatorInstructionWrite,
+    };
+
+    let receipt = tokio::time::timeout(
+        WAIT,
+        fixture
+            .handle
+            .set_operator_instruction(OperatorInstructionWrite {
+                slot: meerkat_core::InstructionSlot {
+                    namespace: meerkat_core::InstructionNamespace::new("app.example")
+                        .expect("namespace"),
+                    key: meerkat_core::InstructionKey::new("tone").expect("key"),
+                },
+                revision: meerkat_core::InstructionRevision::new(revision).expect("revision"),
+                body: format!("Answer formally (revision {revision})."),
+                content_sha256: None,
+                target: OperatorInstructionTarget::Mob,
+            }),
+    )
+    .await
+    .expect("the instruction write answers")
+    .expect("the instruction write commits");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let recorded = fixture
+                .handle
+                .operator_instruction_status(OperatorInstructionStatusQuery {
+                    agent_identity: Some(member.clone()),
+                    ..Default::default()
+                })
+                .await
+                .expect("the status read answers")
+                .members
+                .into_iter()
+                .find(|status| &status.agent_identity == member)
+                .and_then(|status| status.delivery.recorded_generation);
+            if recorded == Some(receipt.generation) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the mob records the instruction in the member's stored session");
+}
+
+/// A member whose stored session is written under every resume verdict of
+/// its wake is refused for a retry, not broken, and the mob's wiring toward
+/// it stands. Here the mob records an operator instruction in the member's
+/// session each time the host's build preparation is asked, which is after
+/// the wake's verdict and before its provision. The wake ends with the
+/// retryable refusal and the member is dormant. Its peer then wakes with no
+/// edge repair owed toward it, and the peer's own message over the wire they
+/// share wakes the member, now that its session rests, and reaches it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_refused_for_a_session_written_at_every_verdict_keeps_its_wiring() {
+    let fixture = WakeFixture::new("wake-written-session-wiring").await;
+    let member = fixture.spawn("written-session-member").await;
+    let peer = fixture.spawn("written-session-peer").await;
+    fixture.wire(&member, &peer).await;
+    fixture.release(&peer).await;
+    fixture.release(&member).await;
+    let edge = mob_dsl::WiringEdge::new(
+        mob_dsl::AgentIdentity::from_domain(&member),
+        mob_dsl::AgentIdentity::from_domain(&peer),
+    );
+
+    fixture.preparer.step_preparations();
+    let asked_before = fixture.preparer.entered_count();
+    let waking = {
+        let handle = fixture.handle.clone();
+        let member = member.clone();
+        tokio::spawn(async move { handle.ensure_member_live(&member).await })
+    };
+    let mut written = 0_usize;
+    let woken = loop {
+        let held = tokio::time::timeout(WAIT, async {
+            loop {
+                if waking.is_finished() {
+                    return false;
+                }
+                if fixture.preparer.entered_count() > asked_before + written {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the wake answers or asks for another build preparation");
+        if !held {
+            break waking.await.expect("the wake's task ends");
+        }
+        assert!(
+            written < 16,
+            "the wake takes a bounded number of verdicts: {written} so far"
+        );
+        written += 1;
+        // The session is written under the verdict this build stands on.
+        record_operator_instruction_in(&fixture, &member, written as u64).await;
+        fixture.preparer.let_one_preparation_go();
+    };
+    fixture.preparer.stop_stepping();
+    let residency_after_the_wake = fixture.residency(&member);
+
+    let peer_woken = fixture.ensure_live(&peer).await;
+    let edge_owed = fixture
+        .handle
+        .machine_state_watch_rx
+        .borrow()
+        .owed_edge_repairs
+        .contains(&edge);
+    let peer_lists_the_member = match &peer_woken {
+        Ok(()) => fixture.lists_peer(&peer, &member).await,
+        Err(_) => false,
+    };
+    let body = token("written-session-peer-message");
+    let sent = if peer_lists_the_member {
+        Some(fixture.raw_peer_send(&peer, &member, &body).await)
+    } else {
+        None
+    };
+    let delivered = match &sent {
+        Some(Ok(SendReceipt::PeerMessageSent { .. })) => {
+            Some(fixture.delivered_count(&member, &body).await)
+        }
+        _ => None,
+    };
+    let residency_after_the_message = fixture.residency(&member);
+
+    assert!(
+        matches!(
+            &woken,
+            Err(MobError::MemberWakeRefused {
+                refusal: crate::MemberWakeRefusal::ResumeGateUnavailable,
+                ..
+            })
+        ) && residency_after_the_wake == Some(mob_dsl::MemberMaterializationPhase::Dormant)
+            && (2..=8).contains(&written)
+            && peer_woken.is_ok()
+            && !edge_owed
+            && peer_lists_the_member
+            && delivered == Some(1)
+            && residency_after_the_message == Some(mob_dsl::MemberMaterializationPhase::Live),
+        "a member whose session was written under every verdict of its wake lost its wiring: \
+         the wake answered {woken:?} after {written} written verdict(s) (the retryable refusal \
+         after a bounded number, more than one, expected) and left the member \
+         {residency_after_the_wake:?} (Dormant expected); its peer's wake answered \
+         {peer_woken:?}; an edge repair toward the member is owed: {edge_owed} (false \
+         expected); the woken peer lists the member among its peers: {peer_lists_the_member} \
+         (true expected); the peer's message over the wire answered {sent:?} (none: not sent \
+         for want of a route) and reached the member {delivered:?} time(s) (once expected), \
+         which is then {residency_after_the_message:?} (Live expected)"
+    );
     fixture.finish().await;
 }
 
@@ -3936,14 +4542,32 @@ async fn kickoff_notices_to_a_dormant_peer_wake_it_once() {
     fixture.finish().await;
 }
 
-/// How long an actor command may wait while a kickoff notice is being
-/// delivered to a peer that is not live. The actor's own inline step budget
-/// is 2 s; a notice awaited on the actor held it for the sender's whole send
-/// budget (30 s).
-const ACTOR_ANSWER_BOUND: Duration = Duration::from_secs(5);
+/// How long an actor command may take to answer while a kickoff notice is
+/// being delivered to a peer that is not live; a stop and a destroy, which
+/// do more than one actor step, are held to it too. The bound has two things
+/// to tell apart. An actor that is free answers within its own inline step
+/// budget (2 s), and on a loaded host its answers have taken up to eight and
+/// a half seconds with nothing held (a stop; a destroy, which retires the
+/// active members and clears the mob's persisted storage before it answers).
+/// A notice awaited on the actor holds it for as long as the notice's send
+/// lasts: the sender's whole send budget (30 s) where the peer cannot be
+/// woken, and until the row lets the send go where the row holds it, which
+/// these rows do only after they have measured. The bound stands between
+/// the two, clear of both: no wait can be put in its place, because what
+/// these rows assert is the time itself.
+const ACTOR_ANSWER_BOUND: Duration = Duration::from_secs(20);
 /// The longest a row waits for one actor command before it reports the
 /// actor as held.
 const ACTOR_HELD_CAP: Duration = Duration::from_mins(2);
+/// How long a row waits for a kickoff notice it expects to arrive, or for a
+/// notice's send to start. The wait ends as soon as the fact is there. It is
+/// shorter than the sender's send budget (30 s), so that a notice which was
+/// sent only after an earlier notice of the same member and peer had run
+/// that budget out still fails its row. And it is longer than the five
+/// seconds these waits had, which a loaded host does not always meet with
+/// nothing wrong: a started notice that joined its peer's wake was still
+/// absent 5.3 s after the peer was live.
+const NOTICE_WAIT: Duration = Duration::from_secs(20);
 
 /// A mob whose workers are wired to each other by role at their spawn, so a
 /// new worker's kickoff notices go to every worker seated before it.
@@ -4070,12 +4694,13 @@ async fn kickoff_notices_received(
 }
 
 /// The notices every pair of `peers` and `members` holds, once each pair
-/// holds its started notice or `wait` ended.
+/// holds its started notice or [`NOTICE_WAIT`] ended. The wait ends as soon
+/// as they do. A notice that held the actor shows in the actor's answer
+/// time, which the rows measure for themselves.
 async fn kickoff_notices_settled(
     fixture: &WakeFixture,
     peers: &[AgentIdentity],
     members: &[AgentIdentity],
-    wait: Duration,
 ) -> Vec<Vec<String>> {
     let read = || async {
         let mut received = Vec::new();
@@ -4086,7 +4711,7 @@ async fn kickoff_notices_settled(
         }
         received
     };
-    let _ = tokio::time::timeout(wait, async {
+    let _ = tokio::time::timeout(NOTICE_WAIT, async {
         loop {
             let received = read().await;
             if received
@@ -4151,7 +4776,6 @@ async fn a_kickoff_notice_to_a_waking_peer_leaves_the_actor_free() {
         &fixture,
         std::slice::from_ref(&peer),
         std::slice::from_ref(&member),
-        STEP,
     )
     .await;
     assert!(
@@ -4231,7 +4855,7 @@ async fn kickoffs_resolving_together_notify_waking_peers_once_without_holding_th
             "a peer's own wake did not finish: {woken:?}"
         );
     }
-    let received = kickoff_notices_settled(&fixture, &peers, &members, STEP * 2).await;
+    let received = kickoff_notices_settled(&fixture, &peers, &members).await;
     let started_once = vec!["mob.kickoff_started".to_string()];
     assert!(
         slowest_answer < ACTOR_ANSWER_BOUND
@@ -4498,7 +5122,6 @@ async fn a_members_later_kickoff_notice_waits_for_its_earlier_one_to_the_same_pe
         &fixture,
         std::slice::from_ref(&peer),
         std::slice::from_ref(&member),
-        STEP,
     )
     .await;
     assert!(
@@ -4600,9 +5223,10 @@ fn kickoff_notice_records(
         .collect()
 }
 
-/// Wait (up to [`STEP`]) until `done` holds; whether it did.
+/// Wait (up to [`NOTICE_WAIT`]) until `done` holds; whether it did. The
+/// wait ends as soon as it does.
 async fn reached(done: impl Fn() -> bool) -> bool {
-    tokio::time::timeout(STEP, async {
+    tokio::time::timeout(NOTICE_WAIT, async {
         while !done() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -4612,15 +5236,16 @@ async fn reached(done: impl Fn() -> bool) -> bool {
 }
 
 /// The kickoff notices of `from` in `peer`'s transcript once it holds
-/// `count` of them or [`STEP`] ended, read again after a pause in which a
-/// further copy would land.
+/// `count` of them or [`NOTICE_WAIT`] ended, read again after a pause in
+/// which a further copy would land. The wait ends as soon as the count is
+/// there.
 async fn kickoff_notice_kinds_settled(
     fixture: &WakeFixture,
     peer: &AgentIdentity,
     from: &AgentIdentity,
     count: usize,
 ) -> Vec<String> {
-    let _ = tokio::time::timeout(STEP, async {
+    let _ = tokio::time::timeout(NOTICE_WAIT, async {
         while kickoff_notice_kinds(fixture, peer, from).await.len() < count {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -4661,7 +5286,6 @@ async fn a_kickoff_notice_to_a_live_peer_does_not_wait_for_the_members_notice_to
         &fixture,
         std::slice::from_ref(&live),
         std::slice::from_ref(&member),
-        STEP,
     )
     .await;
     let held_residency = fixture.residency(&held);
@@ -4675,7 +5299,6 @@ async fn a_kickoff_notice_to_a_live_peer_does_not_wait_for_the_members_notice_to
         &fixture,
         std::slice::from_ref(&held),
         std::slice::from_ref(&member),
-        STEP,
     )
     .await;
     assert!(
@@ -4929,8 +5552,7 @@ async fn a_kickoff_notice_whose_preparation_fails_for_one_peer_is_recorded_and_t
     let member = spawn_kickoff_member(&fixture, "notice-prep-member").await;
     wait_kickoff_started(&fixture, &member).await;
     let served = [first, last];
-    let received =
-        kickoff_notices_settled(&fixture, &served, std::slice::from_ref(&member), STEP).await;
+    let received = kickoff_notices_settled(&fixture, &served, std::slice::from_ref(&member)).await;
     let failing_received = kickoff_notices_received(&fixture, &failing, &member).await;
     let records: Vec<CapturedFields> = ["mob.kickoff_starting", "mob.kickoff_started"]
         .into_iter()
@@ -4982,8 +5604,7 @@ async fn a_kickoff_notice_whose_send_to_a_live_peer_fails_is_recorded_and_the_ot
     let member = spawn_kickoff_member(&fixture, "notice-send-member").await;
     wait_kickoff_started(&fixture, &member).await;
     let served = [first, last];
-    let received =
-        kickoff_notices_settled(&fixture, &served, std::slice::from_ref(&member), STEP).await;
+    let received = kickoff_notices_settled(&fixture, &served, std::slice::from_ref(&member)).await;
     let failing_received = kickoff_notices_received(&fixture, &failing, &member).await;
     let records: Vec<CapturedFields> = ["mob.kickoff_starting", "mob.kickoff_started"]
         .into_iter()
@@ -5339,8 +5960,8 @@ async fn a_stop_with_a_kickoff_in_flight_does_not_wait_for_the_notice_it_emits_a
          {stop_answered_after:?} after the member's run ended (bound {ACTOR_ANSWER_BOUND:?}) \
          with the notice (arrived, sent) {held_at_stop:?} ((1, 0) expected) and \
          {recorded_at_stop} record(s) of it (0 expected); the destroy answered {destroyed:?} \
-         after {destroy_answered_after:?}; {sent_after_destroy} send(s) of the notice went on \
-         after the destroy (0 expected)"
+         after {destroy_answered_after:?} (the same bound); {sent_after_destroy} send(s) of \
+         the notice went on after the destroy (0 expected)"
     );
     assert!(
         records.len() == 1
@@ -6096,6 +6717,1965 @@ async fn a_spawn_rollback_driven_by_a_retire_sends_no_kickoff_notice_for_the_mem
          notice reached its held send: {handed_off}; the retire answered {retired:?}; the member \
          stayed seated: {seated_after}; {sent_after} send(s) of the notice went on after the \
          rollback (0 expected); the peer holds {received:?}"
+    );
+    fixture.finish().await;
+}
+
+/// A retire admitted while a release's close is in flight retires the
+/// member. The member's release is admitted and its close waits in the
+/// runtime store (the finalization of the registration's unregister is
+/// parked); the member is retired meanwhile; the store is opened and the
+/// release answers. The retire, or the retirement the mob then owns, must
+/// end `Retired`; no member may stand under the name; a second retire
+/// answers `Ok`.
+///
+/// The row opens the store once the retire is with the actor: its
+/// retirement started, or the actor parked it.
+///
+/// RED: a retirement that starts while MobMachine holds the member Live
+/// over a registration that is closing. It routes a runtime retire to a
+/// registration that is closed and ends stuck at `retire-runtime-route`,
+/// and a second retire answers the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retire_admitted_while_a_releases_close_is_in_flight_retires_the_member() {
+    let mut faults = None;
+    let fixture = WakeFixture::build_with_runtime_store(
+        "retire-in-release-close",
+        |_| {},
+        |_| {},
+        false,
+        None,
+        MobStorage::in_memory(),
+        |store| {
+            let wrapper =
+                crate::runtime::tests::actor_isolation::FaultInjectingRuntimeStore::wrapping(store);
+            faults = Some(Arc::clone(&wrapper));
+            wrapper
+        },
+    )
+    .await;
+    let faults = faults.expect("the fixture wraps its runtime store");
+    let member = fixture.spawn("released-then-retired").await;
+    let session = fixture.session(&member).await;
+
+    // The release is admitted; its close parks in the store.
+    faults.park_unregister_finalizations(&session);
+    let release = {
+        let handle = fixture.handle.clone();
+        let released = member.clone();
+        tokio::spawn(async move { handle.release_member(&released).await })
+    };
+    tokio::time::timeout(WAIT, async {
+        while faults.parked_unregister_finalization_arrivals(&session) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the release's close reaches the store");
+
+    let parked_before = parked_member_controls(&fixture, &member);
+    let retire = {
+        let handle = fixture.handle.clone();
+        let retired = member.clone();
+        tokio::spawn(async move { handle.retire(retired).await })
+    };
+    tokio::time::timeout(WAIT, async {
+        while fixture.residency(&member).is_some()
+            && parked_member_controls(&fixture, &member) == parked_before
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the retire reaches the actor: its retirement starts or it is parked");
+    assert!(
+        !release.is_finished(),
+        "the release's close is still parked when the retire is with the actor"
+    );
+
+    faults.release_unregister_finalizations();
+    let released = tokio::time::timeout(WAIT, release)
+        .await
+        .expect("the release answers once the store is opened")
+        .expect("the release task joins");
+    let retired = tokio::time::timeout(WAIT, retire)
+        .await
+        .expect("the retire answers")
+        .expect("the retire task joins");
+    let ended_retired = retire_ended_retired(&fixture, &member, &retired).await;
+    let second = tokio::time::timeout(WAIT, fixture.handle.retire(member.clone())).await;
+    let seated = fixture.handle.get_member(&member).await;
+    assert!(
+        released.is_ok()
+            && ended_retired
+            && matches!(second, Ok(Ok(())))
+            && matches!(seated, Ok(None)),
+        "a retire admitted while a release's close was in flight did not retire the member: the \
+         release answered {released:?}; the retire answered {retired:?}; a second retire \
+         answered {second:?}; the member after it: {seated:?}"
+    );
+    fixture.finish().await;
+}
+
+/// The actor's own count of the Retire, Respawn, Reload and Release controls
+/// of `member` it has parked, read from its probe and not through the actor.
+fn parked_member_controls(fixture: &WakeFixture, member: &AgentIdentity) -> u64 {
+    fixture
+        .handle
+        .lifecycle_observations
+        .parked_member_controls
+        .borrow()
+        .get(member)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Whether a retire that answered `retired` ended with the member retired:
+/// `Ok`, or still running at its caller's budget and then settled `Retired`
+/// by the mob, which owns it from there.
+async fn retire_ended_retired(
+    fixture: &WakeFixture,
+    member: &AgentIdentity,
+    retired: &Result<(), MobError>,
+) -> bool {
+    match retired {
+        Ok(()) => true,
+        Err(
+            MobError::MemberRetirementInProgress { .. }
+            | MobError::MemberRetirementAdmissionPending { .. },
+        ) => {
+            let Some(mut settlement) = fixture.handle.retirement_settlement(member) else {
+                return false;
+            };
+            matches!(
+                tokio::time::timeout(WAIT, settlement.settled()).await,
+                Ok(Some(crate::runtime::RetirementSettlement::Retired))
+            )
+        }
+        Err(_) => false,
+    }
+}
+
+/// A member whose release answered and whose routed release never arrives.
+/// The runtime sends the release of a closed registration to the mob after
+/// the close's last step, as a command of its own, and that send can fail
+/// to come (the registration holds no route to the mob, the send fails, the
+/// registration is no longer the runtime's own when it would send). The
+/// rows below hold that command for good: the returned sender is never
+/// sent. The member's registration is closed; what MobMachine holds for the
+/// member is what the mob itself made of the release.
+async fn released_without_its_routed_release(
+    label: &str,
+    name: &str,
+) -> (
+    WakeFixture,
+    AgentIdentity,
+    crate::tokio::sync::watch::Sender<bool>,
+) {
+    let fixture = WakeFixture::new(label).await;
+    let member = fixture.spawn(name).await;
+    let routed_release =
+        crate::runtime::composition::release_signal_test_hold::hold(member.as_str());
+    tokio::time::timeout(WAIT, fixture.handle.release_member(&member))
+        .await
+        .expect("the release answers when its close ends")
+        .expect("release a quiescent member");
+    (fixture, member, routed_release)
+}
+
+/// A retire after a release whose routed release never arrives retires the
+/// member.
+///
+/// RED: leave the member Live in MobMachine until the routed release
+/// comes. The retirement routes a runtime retire to a registration that is
+/// closed and ends stuck at `retire-runtime-route`; or, where the member's
+/// controls wait for that release, the retire is never answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retire_after_a_release_whose_routed_release_never_arrives_retires_the_member() {
+    let (fixture, member, _routed_release) =
+        released_without_its_routed_release("release-unrouted-retire", "unrouted-retired").await;
+    let retired = tokio::time::timeout(WAIT, fixture.handle.retire(member.clone())).await;
+    let ended_retired = match &retired {
+        Ok(answer) => retire_ended_retired(&fixture, &member, answer).await,
+        Err(_) => false,
+    };
+    let seated = fixture.handle.get_member(&member).await;
+    assert!(
+        ended_retired && matches!(seated, Ok(None)),
+        "a retire after a release whose routed release never arrived did not retire the member: \
+         the retire answered {retired:?}; the member after it: {seated:?}"
+    );
+    fixture.finish().await;
+}
+
+/// A respawn after a release whose routed release never arrives seats the
+/// member's next incarnation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_respawn_after_a_release_whose_routed_release_never_arrives_seats_the_successor() {
+    let (fixture, member, _routed_release) =
+        released_without_its_routed_release("release-unrouted-respawn", "unrouted-respawned").await;
+    let generation = fixture.entry(&member).await.generation;
+    let respawned = tokio::time::timeout(
+        WAIT,
+        fixture
+            .handle
+            .respawn_member(member.clone(), crate::runtime::MemberRespawn::new()),
+    )
+    .await;
+    let seated = fixture.handle.get_member(&member).await;
+    assert!(
+        matches!(respawned, Ok(Ok(_)))
+            && matches!(&seated, Ok(Some(entry)) if entry.generation != generation),
+        "a respawn after a release whose routed release never arrived did not seat the \
+         successor: the respawn answered {respawned:?}; the member after it: {seated:?}"
+    );
+    fixture.finish().await;
+}
+
+/// A registration reload after a release whose routed release never arrives
+/// is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_after_a_release_whose_routed_release_never_arrives_is_answered() {
+    let (fixture, member, _routed_release) =
+        released_without_its_routed_release("release-unrouted-reload", "unrouted-reloaded").await;
+    let reloaded =
+        tokio::time::timeout(WAIT, fixture.handle.reload_member_registration(&member)).await;
+    assert!(
+        reloaded.is_ok(),
+        "a registration reload after a release whose routed release never arrived was not \
+         answered"
+    );
+    fixture.finish().await;
+}
+
+/// A second release after a release whose routed release never arrives is
+/// answered: nothing is left to release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_after_a_release_whose_routed_release_never_arrives_is_answered() {
+    let (fixture, member, _routed_release) =
+        released_without_its_routed_release("release-unrouted-release", "unrouted-released").await;
+    let released = tokio::time::timeout(WAIT, fixture.handle.release_member(&member)).await;
+    assert!(
+        matches!(released, Ok(Ok(()))),
+        "a second release after a release whose routed release never arrived answered \
+         {released:?}"
+    );
+    fixture.finish().await;
+}
+
+/// A Complete after a release whose routed release never arrives completes
+/// the mob.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_complete_after_a_release_whose_routed_release_never_arrives_completes_the_mob() {
+    let (fixture, _member, _routed_release) =
+        released_without_its_routed_release("release-unrouted-complete", "unrouted-completed")
+            .await;
+    let completed = tokio::time::timeout(WAIT, fixture.handle.complete()).await;
+    assert!(
+        matches!(completed, Ok(Ok(()))),
+        "a Complete after a release whose routed release never arrived answered {completed:?}"
+    );
+    fixture.finish().await;
+}
+
+/// A Reset after a release whose routed release never arrives resets the
+/// mob: no member stands under the name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reset_after_a_release_whose_routed_release_never_arrives_resets_the_mob() {
+    let (fixture, member, _routed_release) =
+        released_without_its_routed_release("release-unrouted-reset", "unrouted-reset").await;
+    let reset = tokio::time::timeout(WAIT, fixture.handle.reset()).await;
+    let seated = fixture.handle.get_member(&member).await;
+    assert!(
+        matches!(reset, Ok(Ok(()))) && matches!(seated, Ok(None)),
+        "a Reset after a release whose routed release never arrived answered {reset:?}; the \
+         member after it: {seated:?}"
+    );
+    fixture.finish().await;
+}
+
+/// A RetireAll after a release whose routed release never arrives retires
+/// the member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retire_all_after_a_release_whose_routed_release_never_arrives_retires_the_member() {
+    let (fixture, member, _routed_release) =
+        released_without_its_routed_release("release-unrouted-retire-all", "unrouted-all").await;
+    let retired = tokio::time::timeout(WAIT, fixture.handle.retire_all()).await;
+    let seated = fixture.handle.get_member(&member).await;
+    assert!(
+        matches!(retired, Ok(Ok(()))) && matches!(seated, Ok(None)),
+        "a RetireAll after a release whose routed release never arrived answered {retired:?}; \
+         the member after it: {seated:?}"
+    );
+    fixture.finish().await;
+}
+
+/// A Destroy after a release whose routed release never arrives destroys
+/// the mob.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_destroy_after_a_release_whose_routed_release_never_arrives_destroys_the_mob() {
+    let (fixture, _member, _routed_release) =
+        released_without_its_routed_release("release-unrouted-destroy", "unrouted-destroyed").await;
+    let destroyed = tokio::time::timeout(WAIT, fixture.handle.destroy()).await;
+    assert!(
+        matches!(destroyed, Ok(Ok(_))),
+        "a Destroy after a release whose routed release never arrived answered {destroyed:?}"
+    );
+    fixture.finish().await;
+}
+
+/// A release that closed nothing holds no later retire. The member has a
+/// run in flight, so its release is refused retryably and no registration is
+/// closed; the run ends; a retire then retires the member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_refused_for_work_in_flight_holds_no_later_retire() {
+    let fixture = WakeFixture::new("release-busy-then-retire").await;
+    let member = fixture.spawn("busy-released-then-retired").await;
+    fixture.client.block();
+    let started_before = fixture.client.started_count();
+    let entry = fixture.entry(&member).await;
+    let turn = fixture
+        .handle
+        .start_work_with_mode(
+            entry.agent_runtime_id,
+            entry.fence_token,
+            WorkRef::new(),
+            WorkSpec::new(token("busy-then-retire"), WorkOrigin::Internal),
+            HandlingMode::Queue,
+        )
+        .await
+        .expect("the turn is admitted");
+    fixture.client.wait_started(started_before + 1).await;
+
+    let refused = tokio::time::timeout(WAIT, fixture.handle.release_member(&member))
+        .await
+        .expect("the release answers");
+    assert!(
+        matches!(refused, Err(MobError::LifecycleOperationPending { .. })),
+        "a release with work in flight is refused retryably: {refused:?}"
+    );
+
+    fixture.client.release();
+    tokio::time::timeout(WAIT, turn.wait())
+        .await
+        .expect("the turn finishes")
+        .expect("the turn succeeds");
+
+    let retired = tokio::time::timeout(WAIT, fixture.handle.retire(member.clone())).await;
+    let ended_retired = match &retired {
+        Ok(answer) => retire_ended_retired(&fixture, &member, answer).await,
+        Err(_) => false,
+    };
+    let seated = fixture.handle.get_member(&member).await;
+    assert!(
+        ended_retired && matches!(seated, Ok(None)),
+        "a retire after a release that closed nothing did not retire the member: the retire \
+         answered {retired:?}; the member after it: {seated:?}"
+    );
+    fixture.finish().await;
+}
+
+/// A peer message sent to a member while its release closes its
+/// registration is refused, and the same message sent after the release
+/// wakes the member and is delivered once. The release is admitted and its
+/// close waits in the runtime store; a wired peer sends the member a
+/// message meanwhile: the member's comms runtime is already gone, the send
+/// is refused (a wiring error) and nothing is delivered. The store is
+/// opened, the release answers and the member is Dormant; the peer sends
+/// again, the member wakes and the message stands once in its transcript.
+///
+/// The row holds what a send meets in that window, before this change and
+/// with it: the end of the close changes nothing of the member but its
+/// residency.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_message_sent_while_its_recipients_release_is_closing_is_refused_and_wakes_it_later()
+{
+    let mut faults = None;
+    let fixture = WakeFixture::build_with_runtime_store(
+        "message-in-release-close",
+        |_| {},
+        |_| {},
+        false,
+        None,
+        MobStorage::in_memory(),
+        |store| {
+            let wrapper =
+                crate::runtime::tests::actor_isolation::FaultInjectingRuntimeStore::wrapping(store);
+            faults = Some(Arc::clone(&wrapper));
+            wrapper
+        },
+    )
+    .await;
+    let faults = faults.expect("the fixture wraps its runtime store");
+    let sender = fixture.spawn("close-sender").await;
+    let recipient = fixture.spawn("close-recipient").await;
+    fixture.wire(&sender, &recipient).await;
+    let session = fixture.session(&recipient).await;
+
+    faults.park_unregister_finalizations(&session);
+    let release = {
+        let handle = fixture.handle.clone();
+        let released = recipient.clone();
+        tokio::spawn(async move { handle.release_member(&released).await })
+    };
+    tokio::time::timeout(WAIT, async {
+        while faults.parked_unregister_finalization_arrivals(&session) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the release's close reaches the store");
+
+    let body = token("in-close");
+    let refused = tokio::time::timeout(
+        WAIT,
+        fixture.handle.send_peer_message(
+            sender.clone(),
+            recipient.clone(),
+            body.as_str(),
+            HandlingMode::Queue,
+        ),
+    )
+    .await;
+    let residency_in_close = fixture.residency(&recipient);
+    let delivered_in_close = fixture
+        .transcript(&session)
+        .await
+        .matches(body.as_str())
+        .count();
+    assert!(
+        matches!(refused, Ok(Err(MobError::WiringError(_))))
+            && residency_in_close == Some(mob_dsl::MemberMaterializationPhase::Live)
+            && delivered_in_close == 0
+            && !release.is_finished(),
+        "a peer message sent while its recipient's release was closing: the send answered \
+         {refused:?}; the recipient was {residency_in_close:?}; the message stands \
+         {delivered_in_close} time(s) in its transcript; the release had answered: {}",
+        release.is_finished()
+    );
+
+    faults.release_unregister_finalizations();
+    tokio::time::timeout(WAIT, release)
+        .await
+        .expect("the release answers once the store is opened")
+        .expect("the release task joins")
+        .expect("release a quiescent member");
+    fixture
+        .wait_residency(
+            &recipient,
+            Some(mob_dsl::MemberMaterializationPhase::Dormant),
+        )
+        .await;
+
+    let receipt = tokio::time::timeout(
+        WAIT,
+        fixture.handle.send_peer_message(
+            sender.clone(),
+            recipient.clone(),
+            body.as_str(),
+            HandlingMode::Queue,
+        ),
+    )
+    .await
+    .expect("the second send answers")
+    .expect("the released recipient is woken and the message handed off");
+    assert_eq!(receipt.to, recipient);
+    assert_eq!(fixture.delivered_count(&recipient, &body).await, 1);
+    fixture
+        .wait_residency(&recipient, Some(mob_dsl::MemberMaterializationPhase::Live))
+        .await;
+    fixture.finish().await;
+}
+
+/// A host delivery to a member while its release closes its registration
+/// runs once, and the member serves afterwards. As the peer message's row,
+/// with the host's own work in the peer's place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_delivery_while_its_members_release_is_closing_runs_once() {
+    let mut faults = None;
+    let fixture = WakeFixture::build_with_runtime_store(
+        "delivery-in-release-close",
+        |_| {},
+        |_| {},
+        false,
+        None,
+        MobStorage::in_memory(),
+        |store| {
+            let wrapper =
+                crate::runtime::tests::actor_isolation::FaultInjectingRuntimeStore::wrapping(store);
+            faults = Some(Arc::clone(&wrapper));
+            wrapper
+        },
+    )
+    .await;
+    let faults = faults.expect("the fixture wraps its runtime store");
+    let member = fixture.spawn("close-delivered").await;
+    let session = fixture.session(&member).await;
+    let entry = fixture.entry(&member).await;
+
+    faults.park_unregister_finalizations(&session);
+    let release = {
+        let handle = fixture.handle.clone();
+        let released = member.clone();
+        tokio::spawn(async move { handle.release_member(&released).await })
+    };
+    tokio::time::timeout(WAIT, async {
+        while faults.parked_unregister_finalization_arrivals(&session) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the release's close reaches the store");
+
+    let body = token("in-close-host");
+    let delivery = {
+        let handle = fixture.handle.clone();
+        let body = body.clone();
+        tokio::spawn(async move {
+            match handle
+                .start_work_with_mode(
+                    entry.agent_runtime_id,
+                    entry.fence_token,
+                    WorkRef::new(),
+                    WorkSpec::new(body, WorkOrigin::Internal),
+                    HandlingMode::Queue,
+                )
+                .await
+            {
+                Ok(turn) => Ok(turn.wait().await.map(|_| ())),
+                Err(error) => Err(error),
+            }
+        })
+    };
+    let _ = tokio::time::timeout(STEP, async {
+        while !delivery.is_finished()
+            && fixture.residency(&member) != Some(mob_dsl::MemberMaterializationPhase::Waking)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let residency_in_close = fixture.residency(&member);
+
+    faults.release_unregister_finalizations();
+    let released = tokio::time::timeout(WAIT, release)
+        .await
+        .expect("the release answers once the store is opened")
+        .expect("the release task joins");
+    let delivered = tokio::time::timeout(WAIT, delivery).await;
+    let _ = tokio::time::timeout(STEP, async {
+        while fixture
+            .transcript(&session)
+            .await
+            .matches(body.as_str())
+            .count()
+            == 0
+            || fixture.residency(&member) != Some(mob_dsl::MemberMaterializationPhase::Live)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let stands = fixture
+        .transcript(&session)
+        .await
+        .matches(body.as_str())
+        .count();
+    let residency = fixture.residency(&member);
+    assert!(
+        released.is_ok()
+            && matches!(delivered, Ok(Ok(Ok(Ok(())))))
+            && stands == 1
+            && residency == Some(mob_dsl::MemberMaterializationPhase::Live),
+        "a host delivery while its member's release was closing: the release answered \
+         {released:?}; the delivery answered {delivered:?}; its text stands {stands} time(s) \
+         in the member's transcript; the member was {residency_in_close:?} when the store was \
+         opened and is {residency:?} now"
+    );
+    fixture.finish().await;
+}
+
+/// The incarnation MobMachine holds marked as closing for `member`'s
+/// release, when it holds one.
+fn release_closing(
+    fixture: &WakeFixture,
+    member: &AgentIdentity,
+) -> Option<mob_dsl::AgentRuntimeId> {
+    fixture
+        .handle
+        .machine_state_watch_rx
+        .borrow()
+        .member_release_closing
+        .get(&mob_dsl::AgentIdentity::from_domain(member))
+        .cloned()
+}
+
+/// A marker behind the commands the row sent before it: when it answers,
+/// the actor has handled them.
+async fn actor_handled_what_was_sent(fixture: &WakeFixture) {
+    let marker = fixture
+        .handle
+        .enqueue_actor_command_for_test(|reply_tx| crate::runtime::state::MobCommand::ObserveIdle {
+            reply_tx,
+        })
+        .await
+        .expect("the marker reaches the actor");
+    let _ = tokio::time::timeout(WAIT, marker)
+        .await
+        .expect("the marker answers")
+        .expect("the actor replies");
+}
+
+/// A held member's releases close its registration once. An apply that
+/// holds a Live member for an undeclared role move releases it twice, by
+/// its own release and by the actor's release of the held member, in either
+/// order. The first close waits in the runtime store; MobMachine holds the
+/// member marked as closing. The row sends the held member's release once
+/// more: MobMachine refuses its begin, so it closes nothing and ends
+/// nothing, and the mark of the close that runs still stands. The store is
+/// opened: the apply answers the hold, the member is Dormant, the mark is
+/// gone, and one unregister reached the store.
+///
+/// RED: drop the begin's `member_release_not_closing` guard
+/// (`BeginMemberReleaseClose`). The repeated release's begin is admitted,
+/// its close closes nothing, and its end ends the mark of the close that
+/// still waits in the store: the row reads no mark there ("MobMachine holds
+/// the member marked while its close runs", left: None).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_members_releases_close_its_registration_once() {
+    use crate::runtime::{DeclaredEntry, DeclaredEntryOutcome, DeclaredRoster};
+
+    let mut faults = None;
+    let fixture = WakeFixture::build_with_runtime_store(
+        "role-hold-releases",
+        |_| {},
+        |definition| {
+            let lead = definition
+                .profiles
+                .get_mut(&ProfileName::from("lead"))
+                .and_then(ProfileBinding::as_inline_mut)
+                .expect("inline lead");
+            lead.model = "gpt-5.5".to_string();
+            lead.runtime_mode = crate::MobRuntimeMode::TurnDriven;
+            lead.tools = ToolConfig {
+                comms: true,
+                ..ToolConfig::default()
+            };
+        },
+        true,
+        None,
+        MobStorage::in_memory(),
+        |store| {
+            let wrapper =
+                crate::runtime::tests::actor_isolation::FaultInjectingRuntimeStore::wrapping(store);
+            faults = Some(Arc::clone(&wrapper));
+            wrapper
+        },
+    )
+    .await;
+    let faults = faults.expect("the fixture wraps its runtime store");
+    let identity = AgentIdentity::from(format!("held-released-{}", Uuid::new_v4().simple()));
+    let entry = |role: &str| DeclaredEntry::new(SpawnMemberSpec::new(role, identity.clone()));
+
+    let seated = tokio::time::timeout(
+        WAIT,
+        fixture
+            .handle
+            .apply_declared_roster(DeclaredRoster::partial([entry("worker")])),
+    )
+    .await
+    .expect("the apply answers")
+    .expect("the apply runs");
+    let session = match seated.entries.get(&identity) {
+        Some(DeclaredEntryOutcome::Seated { session_id, .. }) => session_id.clone(),
+        other => panic!("the identity is seated: {other:?}"),
+    };
+    fixture
+        .ensure_live(&identity)
+        .await
+        .expect("the first wake builds the member");
+    fixture.wait_binding_landed(&identity).await;
+    let runtime_id =
+        mob_dsl::AgentRuntimeId::from_domain(&fixture.entry(&identity).await.agent_runtime_id);
+
+    // The apply holds the member's undeclared role move and releases it;
+    // the first close parks in the store.
+    faults.park_unregister_finalizations(&session);
+    let held = {
+        let handle = fixture.handle.clone();
+        let roster = DeclaredRoster::partial([entry("lead")]);
+        tokio::spawn(async move { handle.apply_declared_roster(roster).await })
+    };
+    tokio::time::timeout(WAIT, async {
+        while faults.parked_unregister_finalization_arrivals(&session) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a release's close reaches the store");
+    actor_handled_what_was_sent(&fixture).await;
+    assert_eq!(
+        release_closing(&fixture, &identity),
+        Some(runtime_id.clone()),
+        "MobMachine holds the member marked while its close runs"
+    );
+
+    // The held member's release once more, while the close runs. The
+    // command carries no reply, so the receiver is dropped at once.
+    drop(
+        fixture
+            .handle
+            .enqueue_actor_command_for_test::<()>(|_| {
+                crate::runtime::state::MobCommand::ReleaseHeldMember {
+                    agent_identity: identity.clone(),
+                    session_id: session.clone(),
+                }
+            })
+            .await
+            .expect("the held member's release reaches the actor"),
+    );
+    actor_handled_what_was_sent(&fixture).await;
+    for _ in 0..30 {
+        assert_eq!(
+            release_closing(&fixture, &identity),
+            Some(runtime_id.clone()),
+            "a release refused at its begin ends no mark: the mark of the close that runs \
+             stands until that close ends"
+        );
+        assert_eq!(
+            fixture.residency(&identity),
+            Some(mob_dsl::MemberMaterializationPhase::Live)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        faults.parked_unregister_finalization_arrivals(&session),
+        1,
+        "one close of the member's registration runs"
+    );
+
+    faults.release_unregister_finalizations();
+    let held = tokio::time::timeout(WAIT, held)
+        .await
+        .expect("the apply answers once the store is opened")
+        .expect("the apply task joins")
+        .expect("the apply runs");
+    assert!(
+        matches!(
+            held.entries.get(&identity),
+            Some(DeclaredEntryOutcome::RoleMigrationHeld { from, to })
+                if from.as_str() == "worker" && to.as_str() == "lead"
+        ),
+        "the apply answers the hold; no release's caller is left unanswered: {held:?}"
+    );
+    fixture
+        .wait_residency(
+            &identity,
+            Some(mob_dsl::MemberMaterializationPhase::Dormant),
+        )
+        .await;
+    actor_handled_what_was_sent(&fixture).await;
+    assert_eq!(
+        release_closing(&fixture, &identity),
+        None,
+        "the close's end ends its mark"
+    );
+    assert_eq!(
+        faults.parked_unregister_finalization_arrivals(&session),
+        1,
+        "the member's registration was closed once"
+    );
+    fixture.finish().await;
+}
+
+/// A retirement that meets a release of the same member in progress is
+/// answered "pending" and has run none of its steps: MobMachine is
+/// unchanged, the member stays seated and Live, and neither the drain of
+/// member-live mutations nor the close of the member's live channel has run.
+/// The member effect lane queues an effect it may not start yet (the row
+/// holds its start by the lane's test seam, as the graph gate holds it):
+/// MobMachine holds no mark for a close that is queued, so a retire of the
+/// member is admitted, and its own first stage queues behind the close. Let
+/// go, the close starts first and MobMachine marks the member; the row keeps
+/// the close in the store, so the retirement's first stage starts while the
+/// mark stands. The step that starts it reads the mark, and the retire
+/// answers that a release of the member is pending (the code a busy release
+/// answers). With the store opened the release answers, the member is
+/// Dormant, and a second retire runs both steps and retires it.
+///
+/// RED: drop the mark's read from the begin of the retirement's first stage.
+/// The retire is still answered pending, at its start, after it took the
+/// member-live mutation tasks to drain and ran its live close stage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retire_that_meets_a_queued_releases_close_is_answered_pending() {
+    use crate::runtime::actor::member_effect_lane::member_effect_start_test_hold;
+    use crate::runtime::actor::retirement_stage_hold;
+    use crate::runtime::actor::retirement_stage_test_hooks as stages;
+
+    let mut faults = None;
+    let fixture = WakeFixture::build_with_runtime_store(
+        "retire-with-release-queued",
+        |_| {},
+        |_| {},
+        false,
+        None,
+        MobStorage::in_memory(),
+        |store| {
+            let wrapper =
+                crate::runtime::tests::actor_isolation::FaultInjectingRuntimeStore::wrapping(store);
+            faults = Some(Arc::clone(&wrapper));
+            wrapper
+        },
+    )
+    .await;
+    let faults = faults.expect("the fixture wraps its runtime store");
+    let member = fixture.spawn("queued-close-retired").await;
+    let session = fixture.session(&member).await;
+    let mob_id = fixture.handle.mob_id().to_string();
+    let queued = |count: usize| {
+        let mob_id = mob_id.clone();
+        async move {
+            tokio::time::timeout(WAIT, async {
+                while member_effect_start_test_hold::queued(&mob_id) < count {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the member effect is queued behind the hold");
+        }
+    };
+
+    faults.park_unregister_finalizations(&session);
+    member_effect_start_test_hold::hold(&mob_id);
+    let parked_before = parked_member_controls(&fixture, &member);
+    let release = {
+        let handle = fixture.handle.clone();
+        let released = member.clone();
+        tokio::spawn(async move { handle.release_member(&released).await })
+    };
+    queued(1).await;
+    let marked_while_queued = release_closing(&fixture, &member);
+    // A hold that never blocks: it only records whether the member's next
+    // live close stage ran.
+    let live_close = retirement_stage_hold::install(&member, "retire-live-close");
+    live_close.release();
+    let retire = {
+        let handle = fixture.handle.clone();
+        let retired = member.clone();
+        tokio::spawn(async move { handle.retire(retired).await })
+    };
+    queued(2).await;
+    let retire_parked_while_queued = parked_member_controls(&fixture, &member) != parked_before;
+    let answered_while_queued = release.is_finished() || retire.is_finished();
+
+    member_effect_start_test_hold::release(&mob_id);
+    tokio::time::timeout(WAIT, async {
+        while faults.parked_unregister_finalization_arrivals(&session) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the release's close reaches the store");
+    let retired = tokio::time::timeout(WAIT, retire)
+        .await
+        .expect("the retire answers while the close runs")
+        .expect("the retire task joins");
+    let pending = matches!(
+        &retired,
+        Err(MobError::SharedRetirementFailure(cause))
+            if matches!(cause.as_ref(), MobError::LifecycleOperationPending { .. })
+    );
+    let code = retired.as_ref().err().and_then(MobError::wire_error_code);
+    let residency_at_the_answer = fixture.residency(&member);
+    let marked_at_the_answer = release_closing(&fixture, &member);
+    let release_answered_in_the_close = release.is_finished();
+    let drains_at_the_answer = stages::live_mutation_drains(&member);
+    let live_close_ran_at_the_answer = live_close.was_entered();
+
+    faults.release_unregister_finalizations();
+    let released = tokio::time::timeout(WAIT, release)
+        .await
+        .expect("the release answers once the store is opened")
+        .expect("the release task joins");
+    fixture
+        .wait_residency(&member, Some(mob_dsl::MemberMaterializationPhase::Dormant))
+        .await;
+    let seated_after_release = fixture.handle.get_member(&member).await;
+    let second = tokio::time::timeout(WAIT, fixture.handle.retire(member.clone()))
+        .await
+        .expect("the second retire answers");
+    let ended_retired = retire_ended_retired(&fixture, &member, &second).await;
+    let drains_after_the_second = stages::live_mutation_drains(&member);
+    let live_close_ran_in_the_second = live_close.was_entered();
+    assert!(
+        marked_while_queued.is_none()
+            && !retire_parked_while_queued
+            && !answered_while_queued
+            && pending
+            && code == Some(meerkat_contracts::ErrorCode::SessionBusy)
+            && residency_at_the_answer == Some(mob_dsl::MemberMaterializationPhase::Live)
+            && marked_at_the_answer.is_some()
+            && !release_answered_in_the_close
+            && drains_at_the_answer == 0
+            && !live_close_ran_at_the_answer
+            && released.is_ok()
+            && matches!(seated_after_release, Ok(Some(_)))
+            && ended_retired
+            && drains_after_the_second == 1
+            && live_close_ran_in_the_second
+            && release_closing(&fixture, &member).is_none(),
+        "a retire that met a queued release's close: MobMachine held the member marked while \
+         the close was queued: {marked_while_queued:?}; the retire was parked while the close \
+         was queued: {retire_parked_while_queued}; either had answered then: \
+         {answered_while_queued}; the retire answered {retired:?} (wire code {code:?}) with \
+         the member {residency_at_the_answer:?}, marked {marked_at_the_answer:?}, the release \
+         answered by then: {release_answered_in_the_close}; by that answer the retirement had \
+         taken the member-live mutation tasks {drains_at_the_answer} time(s) and its live \
+         close stage had run: {live_close_ran_at_the_answer}; the release answered \
+         {released:?}; the member after it: {seated_after_release:?}; a second retire \
+         answered {second:?}, took the tasks {drains_after_the_second} time(s) in all and ran \
+         its live close stage: {live_close_ran_in_the_second}"
+    );
+    fixture.finish().await;
+}
+
+/// A member whose release's close failed after its registration's teardown
+/// began, with what a row needs to act on it.
+struct FailedClose {
+    fixture: WakeFixture,
+    faults: Arc<crate::runtime::tests::actor_isolation::FaultInjectingRuntimeStore>,
+    machine: Arc<meerkat_runtime::MeerkatMachine>,
+    member: AgentIdentity,
+    session: SessionId,
+    entry: crate::roster::RosterEntry,
+    /// The registration the release closed.
+    released: meerkat_runtime::RuntimeSessionRegistrationWitness,
+}
+
+impl FailedClose {
+    /// Whether the runtime still holds the registration the release closed
+    /// as its session's registration, with no runtime loop attached: what a
+    /// teardown that failed after it took hold leaves behind, the anchor a
+    /// later unregister retries from.
+    async fn leftover_registration_stands(&self) -> bool {
+        self.machine
+            .current_session_registration_witness(&self.session)
+            .await
+            .is_some_and(|current| current == self.released && !current.has_ended())
+            && !self
+                .machine
+                .session_has_live_executor_attachment(&self.session)
+                .await
+    }
+
+    /// Whether a retire of the member retired it, with no member under the
+    /// name and no registration of its session left behind.
+    async fn retire_ends_retired(&self) -> (Result<(), MobError>, bool) {
+        let retired = tokio::time::timeout(WAIT, self.fixture.handle.retire(self.member.clone()))
+            .await
+            .expect("the retire answers");
+        let ended = retire_ended_retired(&self.fixture, &self.member, &retired).await
+            && matches!(self.fixture.handle.get_member(&self.member).await, Ok(None))
+            && self
+                .machine
+                .current_session_registration_witness(&self.session)
+                .await
+                .is_none();
+        (retired, ended)
+    }
+}
+
+/// A release whose close fails after its registration's teardown began
+/// leaves the member Dormant. The store fails the write that ends the
+/// registration's unregister, a definite failure the runtime rolls back to
+/// an anchor: the same registration, with no runtime loop, that a later
+/// unregister retries from. The release answers the failure; that
+/// registration serves nothing any more, so MobMachine holds the member
+/// Dormant, and the mark ends with the close. The store keeps failing that
+/// write until the row turns the fault off.
+async fn released_with_a_failed_close(label: &str, name: &str) -> FailedClose {
+    let mut faults = None;
+    let fixture = WakeFixture::build_with_runtime_store(
+        label,
+        |_| {},
+        |_| {},
+        false,
+        None,
+        MobStorage::in_memory(),
+        |store| {
+            let wrapper =
+                crate::runtime::tests::actor_isolation::FaultInjectingRuntimeStore::wrapping(store);
+            faults = Some(Arc::clone(&wrapper));
+            wrapper
+        },
+    )
+    .await;
+    let faults = faults.expect("the fixture wraps its runtime store");
+    let member = fixture.spawn(name).await;
+    let session = fixture.session(&member).await;
+    let entry = fixture.entry(&member).await;
+    let machine = MobSessionService::acquire_runtime_adapter(&*fixture.service, None)
+        .expect("the service's runtime")
+        .expect("a runtime-backed service");
+    let released = machine
+        .current_session_registration_witness(&session)
+        .await
+        .expect("the live member is registered");
+
+    faults.fail_unregister_finalizations(
+        &session,
+        Some(crate::runtime::tests::actor_isolation::UnregisterFinalizationFault::WriteFailed),
+    );
+    let failed = tokio::time::timeout(WAIT, fixture.handle.release_member(&member)).await;
+    actor_handled_what_was_sent(&fixture).await;
+    let closed = FailedClose {
+        fixture,
+        faults,
+        machine,
+        member,
+        session,
+        entry,
+        released,
+    };
+    let residency = closed.fixture.residency(&closed.member);
+    let marked = release_closing(&closed.fixture, &closed.member);
+    let leftover = closed.leftover_registration_stands().await;
+    assert!(
+        matches!(failed, Ok(Err(MobError::Internal(_))))
+            && residency == Some(mob_dsl::MemberMaterializationPhase::Dormant)
+            && marked.is_none()
+            && leftover,
+        "a release whose close failed after its teardown began: it answered {failed:?}; the \
+         member was {residency:?} and MobMachine held it marked: {marked:?}; the released \
+         registration stood with no runtime loop: {leftover}"
+    );
+    closed
+}
+
+/// A host delivery to a member whose release's close failed after its
+/// teardown began wakes it and runs once: the wake replaces the leftover
+/// registration with one that serves. A retire then retires the member as
+/// a Live one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_delivery_after_a_release_whose_close_failed_wakes_the_member_once() {
+    let closed = released_with_a_failed_close("delivery-after-failed-close", "close-failed").await;
+    closed
+        .faults
+        .fail_unregister_finalizations(&closed.session, None);
+    let body = token("after-failed-close");
+    let delivered = tokio::time::timeout(WAIT, async {
+        match closed
+            .fixture
+            .handle
+            .start_work_with_mode(
+                closed.entry.agent_runtime_id.clone(),
+                closed.entry.fence_token,
+                WorkRef::new(),
+                WorkSpec::new(body.clone(), WorkOrigin::Internal),
+                HandlingMode::Queue,
+            )
+            .await
+        {
+            Ok(turn) => Ok(turn.wait().await.map(|_| ())),
+            Err(error) => Err(error),
+        }
+    })
+    .await;
+    let stands = closed
+        .fixture
+        .transcript(&closed.session)
+        .await
+        .matches(body.as_str())
+        .count();
+    let residency = closed.fixture.residency(&closed.member);
+    let serving = closed
+        .machine
+        .current_session_registration_witness(&closed.session)
+        .await
+        .is_some_and(|current| current != closed.released)
+        && closed
+            .machine
+            .session_has_live_executor_attachment(&closed.session)
+            .await;
+    let (retired, ended) = closed.retire_ends_retired().await;
+    assert!(
+        matches!(delivered, Ok(Ok(Ok(()))))
+            && stands == 1
+            && residency == Some(mob_dsl::MemberMaterializationPhase::Live)
+            && serving
+            && ended,
+        "a host delivery after a failed close answered {delivered:?}; its text stands {stands} \
+         time(s) in the member's transcript; the member was {residency:?} over a new \
+         registration that serves: {serving}; a retire answered {retired:?}"
+    );
+    closed.fixture.finish().await;
+}
+
+/// A retire of a member whose release's close failed after its teardown
+/// began ends the leftover registration first and retires the member. With
+/// the store writing again the retirement retries that registration's
+/// unregister before anything else of its own, and then runs as a Dormant
+/// member's does.
+///
+/// RED: drop the retirement's step that ends the leftover registration
+/// first. The retire ends stuck at `retire-ingress-detach`: the runtime
+/// refuses the detach of a session whose registration is "a teardown-only
+/// unregister retry anchor", and the member and the registration stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retire_after_a_release_whose_close_failed_ends_the_leftover_registration() {
+    let closed = released_with_a_failed_close("retire-after-failed-close", "close-failed").await;
+    closed
+        .faults
+        .fail_unregister_finalizations(&closed.session, None);
+    let (retired, ended) = closed.retire_ends_retired().await;
+    assert!(
+        ended,
+        "a retire of a member whose release's close failed answered {retired:?}; the member \
+         after it: {:?}; a registration of its session stood: {}",
+        closed.fixture.handle.get_member(&closed.member).await,
+        closed
+            .machine
+            .current_session_registration_witness(&closed.session)
+            .await
+            .is_some()
+    );
+    closed.fixture.finish().await;
+}
+
+/// A second release of such a member answers Ok and changes nothing (the
+/// member is Dormant: nothing is materialized to release), so the leftover
+/// registration still stands; a retire then ends it and retires the member.
+///
+/// RED: drop the retirement's step that ends the leftover registration
+/// first. The second release still answers Ok over a Dormant member, and
+/// the retire ends stuck at `retire-ingress-detach` over the anchor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retire_after_a_second_release_of_a_failed_close_ends_the_leftover_registration() {
+    let closed =
+        released_with_a_failed_close("release-twice-after-failed-close", "close-failed").await;
+    closed
+        .faults
+        .fail_unregister_finalizations(&closed.session, None);
+    let second = tokio::time::timeout(WAIT, closed.fixture.handle.release_member(&closed.member))
+        .await
+        .expect("the second release answers");
+    actor_handled_what_was_sent(&closed.fixture).await;
+    let residency = closed.fixture.residency(&closed.member);
+    let leftover = closed.leftover_registration_stands().await;
+    let (retired, ended) = closed.retire_ends_retired().await;
+    assert!(
+        second.is_ok()
+            && residency == Some(mob_dsl::MemberMaterializationPhase::Dormant)
+            && leftover
+            && ended,
+        "a second release after a failed close answered {second:?}; the member was \
+         {residency:?}; the leftover registration stood after it: {leftover}; a retire \
+         answered {retired:?}"
+    );
+    closed.fixture.finish().await;
+}
+
+/// While the store still fails the write that ends the leftover
+/// registration's unregister, a retire of such a member answers that
+/// failure and has started nothing: the member is seated and Dormant, and
+/// the leftover registration stands. With the store writing again the same
+/// retire retires the member.
+///
+/// RED: drop the retirement's step that ends the leftover registration
+/// first. The retire answers a retirement stuck at `retire-ingress-detach`
+/// that names the anchor, not the store's failure, and with the store
+/// writing again a retire answers the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retire_after_a_failed_close_answers_the_unregisters_failure_while_the_store_fails() {
+    let closed = released_with_a_failed_close("retire-while-the-store-fails", "close-failed").await;
+    let refused = tokio::time::timeout(WAIT, closed.fixture.handle.retire(closed.member.clone()))
+        .await
+        .expect("the retire answers while the store fails");
+    actor_handled_what_was_sent(&closed.fixture).await;
+    let text = format!("{refused:?}");
+    let not_started = matches!(&refused, Err(MobError::SharedRetirementFailure(_)));
+    let seated = closed.fixture.handle.get_member(&closed.member).await;
+    let residency = closed.fixture.residency(&closed.member);
+    let leftover = closed.leftover_registration_stands().await;
+
+    closed
+        .faults
+        .fail_unregister_finalizations(&closed.session, None);
+    let (retired, ended) = closed.retire_ends_retired().await;
+    assert!(
+        not_started
+            && text.contains("Store write failed")
+            && !text.contains("teardown-only")
+            && matches!(seated, Ok(Some(_)))
+            && residency == Some(mob_dsl::MemberMaterializationPhase::Dormant)
+            && leftover
+            && ended,
+        "a retire while the store failed the leftover registration's unregister answered \
+         {refused:?}; the member after it: {seated:?}, {residency:?}; the leftover \
+         registration stood: {leftover}; with the store writing a retire answered {retired:?}"
+    );
+    closed.fixture.finish().await;
+}
+
+/// How the notice of a turn under a WorkGraph attention projection begins.
+const ATTENTION_NOTICE: &str = "Continue from the WorkGraph attention projection";
+
+/// A host's WorkGraph service over a store of its own, for a row's mob.
+fn attention_rows_host_workgraph() -> meerkat::WorkGraphService {
+    meerkat::WorkGraphService::with_scope(
+        Arc::new(meerkat::MemoryWorkGraphStore::new()),
+        "wake-attention-realm",
+        meerkat::WorkNamespace::new("goals").expect("namespace"),
+    )
+}
+
+/// A pursuit of a host that opted in to the attention ledger, for the
+/// bindings `pursues` says yes to: the host's WorkGraph is a SQLite store
+/// with its continuity witness held and its ledger made. Answers the
+/// pursuit and the host's two directories, which the row keeps.
+async fn opted_in_pursuit(
+    pursues: crate::WorkGraphPursuitPredicate,
+) -> (
+    crate::WorkGraphPursuit,
+    (tempfile::TempDir, tempfile::TempDir),
+) {
+    let (service, directories) = super::workgraph_pursuit_rows::opted_in_host_service().await;
+    let pursuit = crate::WorkGraphPursuit::new(service, pursues);
+    assert!(
+        pursuit.weighs_writes(),
+        "the pursuit of a host that opted in is told of its writes"
+    );
+    (pursuit, directories)
+}
+
+/// A goal in the realm of the fixture's mob whose attention is bound to
+/// `member` in the pursue mode, and the projection of that binding as the
+/// store holds it. On a host that opted in to the attention ledger its
+/// creation owes the member the first turn.
+async fn bound_goal_projection(
+    fixture: &WakeFixture,
+    host_workgraph: &meerkat::WorkGraphService,
+    member: &AgentIdentity,
+) -> meerkat::AttentionContextProjection {
+    let mob_workgraph =
+        crate::mob_scoped_workgraph_service(host_workgraph, fixture.handle.mob_id())
+            .expect("mob realm")
+            .expect("the mob's WorkGraph service");
+    let goal = mob_workgraph
+        .create_goal(meerkat::GoalCreateRequest {
+            failed_child_join_policy: Default::default(),
+            cancelled_child_join_policy: Default::default(),
+            priority: Default::default(),
+            labels: Default::default(),
+            due_at: None,
+            not_before: None,
+            snoozed_until: None,
+            external_refs: Vec::new(),
+            evidence_refs: Vec::new(),
+            status: None,
+            realm_id: None,
+            namespace: None,
+            title: "A goal the member is bound to".to_string(),
+            description: None,
+            target: crate::lower_agent_identity_attention_target(fixture.handle.mob_id(), member)
+                .expect("the member's owner target"),
+            mode: meerkat::WorkAttentionMode::Pursue,
+            completion_policy: meerkat::WorkCompletionPolicy::SelfAttest,
+            delegated_authority: meerkat::AttentionDelegatedAuthority::AddEvidence,
+            projection_policy: meerkat::AttentionProjectionPolicy::default(),
+        })
+        .await
+        .expect("create the goal the member is bound to");
+    mob_workgraph
+        .attention_projection(meerkat::AttentionProjectionRequest {
+            binding_id: goal.attention.binding_id,
+            realm_id: None,
+            namespace: None,
+        })
+        .await
+        .expect("the binding's projection")
+        .projection
+}
+
+/// Hand the continuation of `projection` to `member` and answer what the
+/// one who hands it over is answered.
+async fn hand_over(
+    fixture: &WakeFixture,
+    member: &AgentIdentity,
+    projection: &meerkat::AttentionContextProjection,
+) -> Result<crate::MemberTurnHandle, MobError> {
+    // The mob's door takes an attention continuation only as the
+    // hand-over of a started turn. Each row hands over the same start, so
+    // a second hand-over of a row is the same input to the session.
+    let continuation = super::as_a_started_attention_turn(
+        meerkat::surface::workgraph_attention_continuation(projection)
+            .expect("the projection's continuation"),
+        projection,
+        1,
+    );
+    tokio::time::timeout(
+        WAIT,
+        fixture
+            .handle
+            .start_attention_continuation(member, continuation),
+    )
+    .await
+    .expect("the handover answers")
+}
+
+/// A WorkGraph attention continuation handed to a member that is seated and
+/// not materialized brings it up: the member is live afterwards, the host
+/// prepared its build exactly once, and the member takes one turn that
+/// starts from the continuation's notice, with WorkGraph tools.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attention_continuation_wakes_a_released_member_once_and_it_takes_one_turn() {
+    let host_workgraph = attention_rows_host_workgraph();
+    let fixture = WakeFixture::with_workgraph("wake-attention", host_workgraph.clone(), None).await;
+    let member = fixture.spawn("attention-member").await;
+    let projection = bound_goal_projection(&fixture, &host_workgraph, &member).await;
+    fixture.release(&member).await;
+    let started_before = fixture.client.started_count();
+
+    let turn = hand_over(&fixture, &member, &projection)
+        .await
+        .expect("the member's session admits the continuation");
+    let admission = turn
+        .admission()
+        .expect("the one who handed it over is answered with the admission");
+    assert!(
+        !admission.deduplicated,
+        "the first handover of a continuation matches no earlier one"
+    );
+    tokio::time::timeout(WAIT, turn.wait())
+        .await
+        .expect("the continuation's turn finishes")
+        .expect("the continuation's turn succeeds");
+
+    assert_eq!(
+        fixture.residency(&member),
+        Some(mob_dsl::MemberMaterializationPhase::Live),
+        "the continuation brought the member up"
+    );
+    assert_eq!(
+        fixture.preparer.prepared_count(),
+        1,
+        "the member's build was prepared exactly once"
+    );
+    assert_eq!(
+        fixture.client.started_count() - started_before,
+        1,
+        "the member's model is called once for the continuation"
+    );
+    assert_eq!(
+        fixture.client.requests_mentioning(ATTENTION_NOTICE),
+        1,
+        "that call starts from the continuation's notice"
+    );
+    let tools = fixture.client.tools_of_request_mentioning(ATTENTION_NOTICE);
+    assert!(
+        tools.iter().any(|tool| tool.starts_with("workgraph_")),
+        "the turn has WorkGraph tools: {tools:?}"
+    );
+    fixture.finish().await;
+}
+
+/// An opened pursuit that is not bound to its mob materializes nobody. A
+/// goal is bound to a member, the member is released (seated, not
+/// materialized) and the pursuit of the mob's realm is opened. The bound
+/// item is then written, which the opened pursuit is told: the member stays
+/// Dormant, the host prepares no build and no model is called. Bound to the
+/// mob, the pursuit makes its start-time pass, which starts the turn that
+/// write owes: the member is brought up and takes one turn from the notice.
+/// The notice that waited is weighed after it and finds that start
+/// outstanding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_opened_pursuit_that_is_not_bound_materializes_nobody() {
+    let (pursuit, _host_directories) =
+        opted_in_pursuit(Arc::new(|_: &meerkat::WorkAttentionBinding| true)).await;
+    let host_workgraph = pursuit.workgraph_service().clone();
+    let fixture =
+        WakeFixture::with_workgraph("wake-opened-pursuit", host_workgraph.clone(), None).await;
+    let member = fixture.spawn("opened-pursuit-member").await;
+    // Bound before the pursuit is opened: the goal's own creation is told
+    // to nobody.
+    let projection = bound_goal_projection(&fixture, &host_workgraph, &member).await;
+    fixture.release(&member).await;
+    let prepared_before = fixture.preparer.prepared_count();
+    let started_before = fixture.client.started_count();
+
+    let opened = pursuit
+        .open(fixture.handle.mob_id())
+        .expect("open the pursuit");
+    let mob_workgraph =
+        crate::mob_scoped_workgraph_service(&host_workgraph, fixture.handle.mob_id())
+            .expect("mob realm")
+            .expect("the mob's WorkGraph service");
+    let revision: meerkat::UpdateWorkItemRequest = serde_json::from_value(serde_json::json!({
+        "id": projection.work_ref.item_id,
+        "expected_revision": projection.item_revision,
+        "description": "revised while the pursuit is open and not bound",
+    }))
+    .expect("an item revision");
+    mob_workgraph
+        .update(revision)
+        .await
+        .expect("revise the bound item");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        fixture.residency(&member),
+        Some(mob_dsl::MemberMaterializationPhase::Dormant),
+        "an opened pursuit that is not bound leaves a member that is not materialized as it is"
+    );
+    assert_eq!(
+        fixture.preparer.prepared_count(),
+        prepared_before,
+        "an opened pursuit that is not bound has no build prepared"
+    );
+    assert_eq!(
+        fixture.client.started_count(),
+        started_before,
+        "an opened pursuit that is not bound calls no model"
+    );
+
+    opened
+        .bind(&fixture.handle)
+        .expect("bind the opened pursuit");
+    fixture
+        .wait_residency(&member, Some(mob_dsl::MemberMaterializationPhase::Live))
+        .await;
+    fixture.client.wait_started(started_before + 1).await;
+    assert_eq!(
+        fixture.client.requests_mentioning(ATTENTION_NOTICE),
+        1,
+        "bound, the pursuit starts the turn the write owes and the member takes it from \
+         the notice"
+    );
+    fixture.finish().await;
+}
+
+/// The same continuation handed over a second time while its turn runs is
+/// one input: the second handover is answered with the admission of the
+/// first, and the member takes one turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_same_attention_continuation_handed_over_twice_is_one_turn() {
+    let host_workgraph = attention_rows_host_workgraph();
+    let fixture =
+        WakeFixture::with_workgraph("wake-attention-twice", host_workgraph.clone(), None).await;
+    let member = fixture.spawn("attention-twice").await;
+    let projection = bound_goal_projection(&fixture, &host_workgraph, &member).await;
+    let started_before = fixture.client.started_count();
+
+    fixture.client.block();
+    let first = hand_over(&fixture, &member, &projection)
+        .await
+        .expect("the member's session admits the continuation");
+    fixture.client.wait_started(started_before + 1).await;
+    let second = hand_over(&fixture, &member, &projection)
+        .await
+        .expect("the second handover is answered");
+    let first_admission = first.admission().expect("the first handover's admission");
+    let second_admission = second.admission().expect("the second handover's admission");
+    assert!(
+        !first_admission.deduplicated,
+        "the first handover matches no earlier one"
+    );
+    assert!(
+        second_admission.deduplicated,
+        "the second handover is matched to the first"
+    );
+    assert_eq!(
+        second_admission.input_id, first_admission.input_id,
+        "both are answered with the one input the session admitted"
+    );
+
+    fixture.client.release();
+    tokio::time::timeout(WAIT, first.wait())
+        .await
+        .expect("the continuation's turn finishes")
+        .expect("the continuation's turn succeeds");
+    assert_eq!(
+        fixture.client.started_count() - started_before,
+        1,
+        "the member's model is called once for the two handovers"
+    );
+    assert_eq!(fixture.client.requests_mentioning(ATTENTION_NOTICE), 1);
+    fixture.finish().await;
+}
+
+/// A continuation for a released member whose wake is refused is answered
+/// with the wake's typed refusal, and nothing was handed over: the member
+/// stays dormant, its model is not called, and the same continuation handed
+/// over again once the host prepares the member's build is admitted as a
+/// first handover and runs once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attention_continuation_whose_wake_is_refused_is_answered_with_the_refusal() {
+    let host_workgraph = attention_rows_host_workgraph();
+    let fixture = WakeFixture::with_workgraph(
+        "wake-attention-refused",
+        host_workgraph.clone(),
+        Some((PREPARATION_RETRY, PREPARATION_RETRY)),
+    )
+    .await;
+    let member = fixture.spawn("attention-refused").await;
+    let projection = bound_goal_projection(&fixture, &host_workgraph, &member).await;
+    fixture.release(&member).await;
+    let started_before = fixture.client.started_count();
+
+    fixture.preparer.answer_with(PreparerAnswer::Retryable);
+    let refused = hand_over(&fixture, &member, &projection).await.map(|_| ());
+    assert!(
+        refused_for_build_preparation_retry(&refused),
+        "the one who handed the continuation over is answered with the wake's refusal: \
+         {refused:?}"
+    );
+    assert_eq!(
+        fixture.residency(&member),
+        Some(mob_dsl::MemberMaterializationPhase::Dormant),
+        "a refused wake leaves the member dormant"
+    );
+    assert_eq!(
+        fixture.client.started_count(),
+        started_before,
+        "the member's model is not called for a refused continuation"
+    );
+
+    // The host prepares the build now; the retry it asked for ends first.
+    fixture
+        .wait_host_preparation(
+            &member,
+            Some(mob_dsl::HostPreparationCause::BuildPreparationRetry),
+        )
+        .await;
+    fixture.preparer.answer_with(PreparerAnswer::Prepared);
+    fixture.wait_host_preparation(&member, None).await;
+    assert_eq!(
+        fixture.residency(&member),
+        Some(mob_dsl::MemberMaterializationPhase::Dormant),
+        "the refused continuation left nothing that wakes the member later"
+    );
+    let turn = hand_over(&fixture, &member, &projection)
+        .await
+        .expect("the member's session admits the continuation");
+    assert!(
+        !turn
+            .admission()
+            .expect("the handover's admission")
+            .deduplicated,
+        "the refused handover left no input: this one is a first handover"
+    );
+    tokio::time::timeout(WAIT, turn.wait())
+        .await
+        .expect("the continuation's turn finishes")
+        .expect("the continuation's turn succeeds");
+    assert_eq!(
+        fixture.client.started_count() - started_before,
+        1,
+        "the member's model is called once"
+    );
+    fixture.finish().await;
+}
+
+/// A continuation for a released member whose wake fails for good is
+/// answered with the wake's failure, and nothing was handed over: the
+/// member's model is not called.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attention_continuation_whose_wake_fails_is_answered_with_the_failure() {
+    let host_workgraph = attention_rows_host_workgraph();
+    let fixture =
+        WakeFixture::with_workgraph("wake-attention-failed", host_workgraph.clone(), None).await;
+    let member = fixture.spawn("attention-failed").await;
+    let projection = bound_goal_projection(&fixture, &host_workgraph, &member).await;
+    fixture.release(&member).await;
+    let started_before = fixture.client.started_count();
+
+    fixture.preparer.answer_with(PreparerAnswer::Final);
+    let failed = hand_over(&fixture, &member, &projection).await.map(|_| ());
+    assert!(
+        matches!(failed, Err(MobError::MemberRestoreFailed { ref member_id, .. }) if member_id == &member),
+        "the one who handed the continuation over is answered with the wake's failure: \
+         {failed:?}"
+    );
+    assert_eq!(
+        fixture.client.started_count(),
+        started_before,
+        "the member's model is not called for a continuation whose wake failed"
+    );
+    fixture.finish().await;
+}
+
+/// With pursuit attached, a write to the item of a released member's
+/// pursued binding wakes that member exactly once and it takes one turn
+/// that starts from the continuation's notice. A released member whose
+/// binding the host does not state is not woken by a write to its item.
+/// The write is the goal's own creation: a goal the host binds to a member
+/// owes that member its first turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_wakes_a_released_member_whose_binding_is_pursued_and_no_other() {
+    let not_pursued = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
+    let excluded = Arc::clone(&not_pursued);
+    let (pursuit, _host_directories) =
+        opted_in_pursuit(Arc::new(move |binding: &meerkat::WorkAttentionBinding| {
+            !excluded
+                .lock()
+                .expect("not pursued")
+                .contains(&binding.target.target_key())
+        }))
+        .await;
+    let fixture =
+        WakeFixture::with_workgraph("wake-pursuit", pursuit.workgraph_service().clone(), None)
+            .await;
+    pursuit.attach(&fixture.handle).expect("attach the pursuit");
+    let stated = fixture.spawn("pursuit-stated").await;
+    let unstated = fixture.spawn("pursuit-unstated").await;
+    not_pursued.lock().expect("not pursued").insert(
+        crate::lower_agent_identity_attention_target(fixture.handle.mob_id(), &unstated)
+            .expect("the member's owner target")
+            .to_attention_target()
+            .target_key(),
+    );
+    fixture.release(&stated).await;
+    fixture.release(&unstated).await;
+    let started_before = fixture.client.started_count();
+
+    // The host binds a goal to each: two writes each, told in this order.
+    bound_goal_projection(&fixture, pursuit.workgraph_service(), &unstated).await;
+    bound_goal_projection(&fixture, pursuit.workgraph_service(), &stated).await;
+
+    fixture
+        .wait_residency(&stated, Some(mob_dsl::MemberMaterializationPhase::Live))
+        .await;
+    fixture.client.wait_started(started_before + 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        fixture.residency(&unstated),
+        Some(mob_dsl::MemberMaterializationPhase::Dormant),
+        "a member whose binding is not stated is not woken"
+    );
+    assert_eq!(
+        fixture.preparer.prepared_count(),
+        1,
+        "exactly one member was woken, once"
+    );
+    assert_eq!(
+        fixture.client.started_count() - started_before,
+        1,
+        "the woken member's model is called once"
+    );
+    assert_eq!(
+        fixture.client.requests_mentioning(ATTENTION_NOTICE),
+        1,
+        "that call starts from the continuation's notice"
+    );
+    fixture.finish().await;
+}
+
+/// A start the pursuit could not hand over, because the member's wake was
+/// refused, is taken back: the wake's refusal is the mob's typed answer
+/// that nothing was delivered, the pursuit reports it to the start entry
+/// as a refusal, and the entry withdraws the start, so the turn is owed
+/// again and its count is spent. The same write told again, once the host
+/// prepares the member's build, starts the turn under the next count and
+/// wakes the member. Told once more after that, it starts no second turn.
+/// The write is the goal's own creation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_whose_wake_was_refused_starts_its_turn_when_it_is_told_again() {
+    let (pursuit, _host_directories) =
+        opted_in_pursuit(Arc::new(|_binding: &meerkat::WorkAttentionBinding| true)).await;
+    let fixture = WakeFixture::with_workgraph(
+        "wake-pursuit-refused",
+        pursuit.workgraph_service().clone(),
+        Some((PREPARATION_RETRY, PREPARATION_RETRY)),
+    )
+    .await;
+    pursuit.attach(&fixture.handle).expect("attach the pursuit");
+    let member = fixture.spawn("pursuit-refused").await;
+    fixture.release(&member).await;
+    let started_before = fixture.client.started_count();
+
+    fixture.preparer.answer_with(PreparerAnswer::Retryable);
+    // The goal is made through a copy of the pursuit's service that keeps
+    // the notice of its creation, so that the row can tell it again.
+    let (retelling, host_writes) =
+        super::workgraph_pursuit_rows::Retelling::before(pursuit.workgraph_service());
+    let retelling = retelling.expect("the pursuit's service has its observer");
+    let projection = bound_goal_projection(&fixture, &host_writes, &member).await;
+    fixture
+        .wait_host_preparation(
+            &member,
+            Some(mob_dsl::HostPreparationCause::BuildPreparationRetry),
+        )
+        .await;
+    // The refused start is taken back: the record is not "started", and
+    // its one start stays counted.
+    let record = || async {
+        let read = crate::mob_scoped_workgraph_service(
+            pursuit.workgraph_service(),
+            fixture.handle.mob_id(),
+        )
+        .expect("mob realm")
+        .expect("the mob's WorkGraph service")
+        .goal_attention_status(meerkat::GoalStatusRequest {
+            binding_id: projection.binding_id.clone(),
+            realm_id: None,
+            namespace: None,
+        })
+        .await
+        .expect("the goal status read")
+        .attention_weighing;
+        match read {
+            Some(meerkat::AttentionWeighingView::Row { record, starts, .. }) => (record, starts),
+            other => panic!("expected the binding's row, got {other:?}"),
+        }
+    };
+    tokio::time::timeout(WAIT, async {
+        while record().await.0 == meerkat::AttentionWeighingRecordValue::Started {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the refused start is taken back");
+    // Each notice of the goal's creation (told twice) is weighed while the
+    // wake is refused, and each one that finds the turn owed spends a
+    // start that is taken back: at least one.
+    let refused_starts = record().await.1;
+    assert!(
+        refused_starts >= 1,
+        "the start that was taken back stays counted: {refused_starts}"
+    );
+    fixture.preparer.answer_with(PreparerAnswer::Prepared);
+    fixture.wait_host_preparation(&member, None).await;
+    assert_eq!(
+        fixture.residency(&member),
+        Some(mob_dsl::MemberMaterializationPhase::Dormant),
+        "the refused continuation left nothing that wakes the member later"
+    );
+    assert_eq!(
+        fixture.client.started_count(),
+        started_before,
+        "the member's model is not called for a continuation whose wake was refused"
+    );
+
+    // Told again by a copy of the notice of the goal's own creation: a
+    // row cannot make a notice.
+    let told_again = || retelling.tell_again_of(&projection.work_ref.item_id);
+    told_again();
+    fixture
+        .wait_residency(&member, Some(mob_dsl::MemberMaterializationPhase::Live))
+        .await;
+    fixture.client.wait_started(started_before + 1).await;
+    told_again();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        fixture.client.started_count() - started_before,
+        1,
+        "the refused start was taken back, so the write told again starts the turn; told \
+         once more, it starts no second one"
+    );
+    assert_eq!(fixture.client.requests_mentioning(ATTENTION_NOTICE), 1);
+    let starts = record().await.1;
+    assert!(
+        starts > refused_starts,
+        "the turn that ran is a start of its own, after the ones that were taken back: \
+         {starts} after {refused_starts}"
+    );
+    fixture.finish().await;
+}
+
+/// The host revises the item of `projection`, in the realm of the fixture's
+/// mob.
+async fn revise_bound_item(
+    host_workgraph: &meerkat::WorkGraphService,
+    fixture: &WakeFixture,
+    projection: &meerkat::AttentionContextProjection,
+    text: &str,
+) {
+    let mob_workgraph =
+        crate::mob_scoped_workgraph_service(host_workgraph, fixture.handle.mob_id())
+            .expect("mob realm")
+            .expect("the mob's WorkGraph service");
+    let item = mob_workgraph
+        .get(None, None, projection.work_ref.item_id.clone())
+        .await
+        .expect("read the item");
+    let revision: meerkat::UpdateWorkItemRequest = serde_json::from_value(serde_json::json!({
+        "id": item.id,
+        "expected_revision": item.revision,
+        "description": text,
+    }))
+    .expect("an item revision");
+    mob_workgraph
+        .update(revision)
+        .await
+        .expect("the host revises the item");
+}
+
+/// What the member of a pursued binding does with a peer's message and a
+/// write that both arrive while its turn runs. The peer's message waits in
+/// the member's session. The write finds the running turn in its way: the
+/// ledger records no second start while one is outstanding, and the
+/// pursuit asks the start entry once more when that turn ends, which hands
+/// over one continuation for the item as revised.
+///
+/// Whether the session takes up the peer's message together with that
+/// continuation or before it is not fixed: the continuation is handed over
+/// once the held turn's end is told, which can come before or after the
+/// session starts its next run. The row asserts what holds either way: the
+/// peer's message reaches the member's transcript once, the revision
+/// reaches the model in a turn that starts from the notice, and the member
+/// takes one or two turns after the held one, never more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_message_and_a_write_that_arrive_during_a_turn_are_both_taken_up_once() {
+    let (pursuit, _host_directories) =
+        opted_in_pursuit(Arc::new(|_binding: &meerkat::WorkAttentionBinding| true)).await;
+    let fixture = WakeFixture::with_workgraph(
+        "wake-pursuit-beside-peer",
+        pursuit.workgraph_service().clone(),
+        None,
+    )
+    .await;
+    pursuit.attach(&fixture.handle).expect("attach the pursuit");
+    let sender = fixture.spawn("pursuit-peer-sender").await;
+    let recipient = fixture.spawn("pursuit-peer-recipient").await;
+    fixture.wire(&sender, &recipient).await;
+    let started_before = fixture.client.started_count();
+
+    // The recipient's first turn, for its goal's creation, is held open.
+    fixture.client.block();
+    let projection = bound_goal_projection(&fixture, pursuit.workgraph_service(), &recipient).await;
+    fixture.client.wait_started(started_before + 1).await;
+
+    // A peer's message and a revision arrive while it runs.
+    let body = token("pursuit-beside-peer");
+    let revision = token("pursuit-beside-peer-revision");
+    fixture
+        .raw_peer_send(&sender, &recipient, &body)
+        .await
+        .expect("the peer's message is accepted");
+    revise_bound_item(
+        pursuit.workgraph_service(),
+        &fixture,
+        &projection,
+        &revision,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        fixture.client.requests_mentioning(&revision),
+        0,
+        "no continuation is handed over for the revision while the held turn's start is \
+         outstanding"
+    );
+
+    fixture.client.release();
+    let delivered = fixture.delivered_count(&recipient, &body).await;
+    tokio::time::timeout(WAIT, async {
+        while fixture.client.requests_mentioning(&revision) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the revision reaches the model in a turn of its own start");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let calls_after_the_held_turn = fixture.client.started_count() - started_before - 1;
+    let calls_holding_the_revision_and_the_notice = fixture
+        .client
+        .requests_mentioning_all(&[&revision, ATTENTION_NOTICE]);
+    assert_eq!(
+        delivered, 1,
+        "the peer's message reaches the member's transcript once"
+    );
+    assert!(
+        calls_holding_the_revision_and_the_notice >= 1,
+        "the revision reaches the model in a turn that starts from the notice"
+    );
+    assert!(
+        (1..=2).contains(&calls_after_the_held_turn),
+        "after the held turn the member takes one turn for both or one for each, never \
+         more: {calls_after_the_held_turn}"
+    );
+    fixture.finish().await;
+}
+
+/// What the member of a pursued binding does with a peer's message that
+/// arrives beside TWO revisions of its item while its turn runs. Neither
+/// revision is handed over while the running turn's start is outstanding;
+/// when the turn ends the pursuit asks the start entry once, and the one
+/// continuation it hands over is for the item as last revised. The earlier
+/// revision's text never reaches the model by itself: every model call
+/// that holds it also holds the later one.
+///
+/// As in the row before, whether the session takes up the peer's message
+/// together with that continuation or before it is not fixed. The row
+/// asserts what holds either way: the peer's message reaches the member's
+/// transcript once, the later revision reaches the model in a turn that
+/// starts from the notice, no call holds the earlier revision without the
+/// later one, and the member takes one or two turns after the held one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_message_beside_two_writes_during_a_turn_meets_one_continuation_for_the_later() {
+    let (pursuit, _host_directories) =
+        opted_in_pursuit(Arc::new(|_binding: &meerkat::WorkAttentionBinding| true)).await;
+    let fixture = WakeFixture::with_workgraph(
+        "wake-pursuit-peer-two",
+        pursuit.workgraph_service().clone(),
+        None,
+    )
+    .await;
+    pursuit.attach(&fixture.handle).expect("attach the pursuit");
+    let sender = fixture.spawn("pursuit-two-sender").await;
+    let recipient = fixture.spawn("pursuit-two-recipient").await;
+    fixture.wire(&sender, &recipient).await;
+    let started_before = fixture.client.started_count();
+
+    // The recipient's first turn, for its goal's creation, is held open.
+    fixture.client.block();
+    let projection = bound_goal_projection(&fixture, pursuit.workgraph_service(), &recipient).await;
+    fixture.client.wait_started(started_before + 1).await;
+
+    let body = token("pursuit-peer-two");
+    let earlier = token("pursuit-peer-two-earlier-revision");
+    let later = token("pursuit-peer-two-later-revision");
+    fixture
+        .raw_peer_send(&sender, &recipient, &body)
+        .await
+        .expect("the peer's message is accepted");
+    revise_bound_item(pursuit.workgraph_service(), &fixture, &projection, &earlier).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    revise_bound_item(pursuit.workgraph_service(), &fixture, &projection, &later).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    fixture.client.release();
+    let delivered = fixture.delivered_count(&recipient, &body).await;
+    tokio::time::timeout(WAIT, async {
+        while fixture.client.requests_mentioning(&later) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the later revision reaches the model");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let calls_after_the_held_turn = fixture.client.started_count() - started_before - 1;
+    let calls_holding_the_later_revision_and_the_notice = fixture
+        .client
+        .requests_mentioning_all(&[&later, ATTENTION_NOTICE]);
+    let calls_holding_the_earlier_revision = fixture.client.requests_mentioning(&earlier);
+    let calls_holding_both_revisions = fixture.client.requests_mentioning_all(&[&earlier, &later]);
+    assert_eq!(
+        delivered, 1,
+        "the peer's message reaches the member's transcript once"
+    );
+    assert!(
+        calls_holding_the_later_revision_and_the_notice >= 1,
+        "the later revision reaches the model in a turn that starts from the notice"
+    );
+    assert_eq!(
+        calls_holding_the_earlier_revision, calls_holding_both_revisions,
+        "no continuation is made for the earlier revision: it reaches the model only beside \
+         the later one"
+    );
+    assert!(
+        (1..=2).contains(&calls_after_the_held_turn),
+        "after the held turn the member takes one turn for both or one for each, never \
+         more: {calls_after_the_held_turn}"
     );
     fixture.finish().await;
 }

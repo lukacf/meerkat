@@ -2167,9 +2167,11 @@ pub enum MobMemberStatus {
     Retiring,
     /// Member failed to restore durable session state and needs repair.
     Broken,
-    /// Member has completed (session archived or not found).
+    /// This incarnation's retirement is recorded: the member has ended and
+    /// takes no more work. The status does not say whether its session was
+    /// archived or was already absent when it retired.
     Completed,
-    /// Member is not in the roster.
+    /// The mob has no record of this identity.
     Unknown,
 }
 
@@ -2211,6 +2213,15 @@ pub struct MobMemberPeerEndpoint {
     pub descriptor: TrustedPeerDescriptor,
     /// Who owns the endpoint.
     pub owner: MobMemberEndpointOwner,
+    /// The mob's wake contact: the mob's own identity, which is served
+    /// whether or not the member is built. A peer in another process that
+    /// holds this member's endpoint records the contact beside it
+    /// (`meerkat_comms::Router::set_peer_wake_contact`); a send of that peer
+    /// which finds nothing listening at the member's address then asks the
+    /// contact to make the member ready. The mob wakes the member only for a
+    /// peer one of the member's external peer edges names. `None` when the
+    /// mob's identity has no address another process can dial.
+    pub wake_contact: Option<TrustedPeerDescriptor>,
 }
 
 /// Identity-native owner reference for external-member observation and hooks.
@@ -3024,6 +3035,9 @@ fn spawn_many_failure_observation(error: &MobError) -> mob_dsl::MobSpawnManyFail
         | MobError::MemberSessionNotLive { .. }
         | MobError::AgentEventCursorRejected { .. }
         | MobError::RuntimeOwnerConflict
+        // A dispatch's refusal: no member spawn meets it. It was an internal
+        // error before it was typed, and it keeps that cause.
+        | MobError::MemberOperationOwnerEnded
         | MobError::ToolBundleUnavailable { .. }
         | MobError::ToolBundleNotOffered { .. }
         | MobError::HeldProvisionUnsupported { .. }
@@ -3083,7 +3097,8 @@ fn spawn_many_failure_observation(error: &MobError) -> mob_dsl::MobSpawnManyFail
         }
         // Bridge reply deadline: transport-class (matches
         // `MobError::failure_class`), folded with the comms transport lane.
-        MobError::BridgeRequestTimedOut { .. } => {
+        // A host whose address took no connection is the same class.
+        MobError::BridgeRequestTimedOut { .. } | MobError::HostUnreachable { .. } => {
             mob_dsl::MobSpawnManyFailureObservationKind::CommsError
         }
         // Fork-source session history unavailable (typed W-G retype): the
@@ -3198,6 +3213,7 @@ fn spawn_many_failure_observation(error: &MobError) -> mob_dsl::MobSpawnManyFail
         | MobError::WorkInputIdempotencyConflict { .. }
         | MobError::MemberInputRefused { .. }
         | MobError::GovernedInputUnbound { .. }
+        | MobError::AttentionContinuationUnbound { .. }
         | MobError::WorkInputCompletionUnavailable { .. }
         | MobError::MemberInputRequeuedAcrossStop { .. }
         | MobError::MemberInputRequeueExpired { .. }
@@ -3348,6 +3364,11 @@ fn spawn_many_failure_observation(error: &MobError) -> mob_dsl::MobSpawnManyFail
         MobError::AdmissionClosed { .. } => mob_dsl::MobSpawnManyFailureObservationKind::Internal,
         // The close's answer, not the cause's.
         MobError::DurabilityFailStop { .. } => mob_dsl::MobSpawnManyFailureObservationKind::Internal,
+        // A host command whose outcome stayed uncertain: the internal class
+        // it carried as the text it was.
+        MobError::HostCommandOutcomeUncertain { .. } => {
+            mob_dsl::MobSpawnManyFailureObservationKind::Internal
+        }
         // So does a shutting-down one.
         MobError::ShutdownInProgress { .. } => {
             mob_dsl::MobSpawnManyFailureObservationKind::Internal
@@ -3588,6 +3609,87 @@ pub struct OwnerBridgeSessionLifecycleAuthority {
     pub implicit_delegation_mob: bool,
 }
 
+/// A mob's owner bridge-session binding together with whether the host
+/// cleared the owner-archive cleanup the binding owes, read in one snapshot
+/// ([`MobHandle::owner_bridge_session_lifecycle`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[doc(hidden)]
+#[non_exhaustive]
+pub struct OwnerBridgeSessionLifecycle {
+    /// The binding, as
+    /// [`MobHandle::owner_bridge_session_lifecycle_authority`] answers it.
+    pub authority: OwnerBridgeSessionLifecycleAuthority,
+    /// The host cleared the owner-archive cleanup
+    /// ([`MobHandle::clear_owner_archive_cleanup`]): the mob stands although
+    /// `destroy_on_owner_archive` is still as bound.
+    pub owner_archive_cleanup_cleared: bool,
+}
+
+impl OwnerBridgeSessionLifecycle {
+    /// The binding `authority` with whether the host cleared the
+    /// owner-archive cleanup it owes, for a read that holds the two facts
+    /// apart and answers [`Self::destroys_at_owner_archive`] through this
+    /// type.
+    pub fn new(
+        authority: OwnerBridgeSessionLifecycleAuthority,
+        owner_archive_cleanup_cleared: bool,
+    ) -> Self {
+        Self {
+            authority,
+            owner_archive_cleanup_cleared,
+        }
+    }
+
+    /// Whether the archive of the owner session still destroys the mob: the
+    /// binding owes the cleanup and the host has not cleared it.
+    pub fn destroys_at_owner_archive(&self) -> bool {
+        self.authority.destroy_on_owner_archive && !self.owner_archive_cleanup_cleared
+    }
+}
+
+/// What a release of a member did ([`MobHandle::release_member_detailed`],
+/// [`MobHandle::release_member_at_scope_detailed`]), as the mob's actor
+/// decided it in the step that handled the release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MemberReleaseDetail {
+    /// The member's live registration in this process was closed, or the
+    /// release set out to close it and found it already gone or being
+    /// closed by another call. From a release from the member's operation
+    /// owner ([`MobHandle::release_member_from_operation_owner`] and its
+    /// at-scope form): the call closed the member's live registration, or
+    /// recorded the member's release from that owner, or both.
+    Released,
+    /// This call released nothing: nothing of the member was materialized
+    /// here, or the session service keeps no durable sessions and the
+    /// member stays materialized. A release from the member's operation
+    /// owner that answers this recorded nothing either.
+    NothingToRelease,
+    /// The scope names an incarnation that is not current (another runtime
+    /// id, fence or session, another incarnation of the mob, or no member):
+    /// nothing is released and nothing is recorded. A release by name from
+    /// the member's operation owner answers this when the incarnation it
+    /// was admitted for is no longer the member's by the time its record
+    /// is made.
+    Stale,
+}
+
+/// What [`MobHandle::clear_owner_archive_cleanup`] answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OwnerArchiveCleanupClear {
+    /// This call cleared the owner-archive cleanup, and the mob's journal
+    /// holds the record of it.
+    Cleared,
+    /// There was nothing to clear: the mob owes no such cleanup, it is
+    /// cleared already, or the mob is an implicit delegation mob, which
+    /// ends with its delegation.
+    NothingToClear,
+    /// The mob owes the cleanup and this call did not record that it is
+    /// cleared: why.
+    NotRecorded(meerkat_contracts::MobKeepNotRecordedReason),
+}
+
 /// Structured error for direct-Rust respawn failures.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -3634,6 +3736,48 @@ pub enum MobRespawnError {
 // console wire projection — lives in `crate::error` beside the `MobError`
 // projection (that module owns the variant→code knowledge), not here.
 
+/// The start of the mob actor's refusal of turn metadata a member's delivery
+/// lane cannot carry. The names of the fields it refuses follow it,
+/// separated by ", ". The words are for a reader of the error; no code
+/// decides by them.
+pub(crate) const UNREPRESENTABLE_TURN_METADATA_REASON: &str =
+    "turn metadata fields are not representable on this member delivery path: ";
+
+/// The name of the request-only turn context among those fields.
+pub(crate) const TRANSIENT_TURN_CONTEXT_FIELD: &str = "transient_turn_context";
+
+/// The mob actor's typed fact that it refused a turn's request-only context
+/// on an autonomous member's delivery lane.
+///
+/// An autonomous member takes work through its inbox, which carries no turn
+/// context. The actor refuses a submit that holds one when it validates it,
+/// before anything is admitted, and tells this fact to the submitter that
+/// asked for it before it answers, so such a submitter may submit again
+/// without the context under the same delivery identity
+/// ([`MemberHandle::send_scheduled_wake`] and
+/// [`MobHandle::submit_scheduled_wake`] do). No other refusal tells it,
+/// another refusal of an autonomous member included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TurnContextRefusedOnAutonomousLane;
+
+/// The channel a submitter hands the actor to be told
+/// [`TurnContextRefusedOnAutonomousLane`].
+pub(crate) type TurnContextRefusalSender =
+    tokio::sync::oneshot::Sender<TurnContextRefusedOnAutonomousLane>;
+
+/// Whether a scheduled wake's request-only context rode the turn the wake
+/// started ([`MemberHandle::send_scheduled_wake`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ScheduledWakeContext {
+    /// The member's delivery lane carried the context to the turn.
+    Carried,
+    /// The member's delivery lane carries none (an autonomous member's
+    /// inbox delivery): the released delivery was made, with the authored
+    /// content alone.
+    NotCarried,
+}
+
 /// Receipt returned by member message delivery.
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
@@ -3661,6 +3805,14 @@ pub struct MemberDeliveryReceipt {
     /// Binding-era atom: bridge-internal, `pub(crate)` + `#[serde(skip)]`.
     #[serde(skip)]
     pub(crate) fence_token: FenceToken,
+}
+
+impl MemberDeliveryReceipt {
+    /// The native incarnation that accepted this delivery, independent of any
+    /// later binding of the same member name. Not part of the wire receipt.
+    pub fn runtime_id(&self) -> &AgentRuntimeId {
+        &self.agent_runtime_id
+    }
 }
 
 /// Sender for the live event stream of a single member turn.
@@ -3700,7 +3852,35 @@ pub(crate) enum ExactTurnTerminal {
     RequeueExpired {
         input_id: meerkat_core::lifecycle::InputId,
     },
+    /// A later input of the admitted input's supersession key replaced it
+    /// while it still waited: it ended superseded and does not run
+    /// ([`meerkat_runtime::completion::CompletionWaitError::Superseded`]).
+    /// Only a WorkGraph attention continuation ends this way, and the mob
+    /// admits one only through its crate-private hand-over. A governed-input
+    /// door admits through the exact-prompt replay contract, under which the
+    /// runtime refuses every input that is no prompt, so no turn a public
+    /// door hands out carries this terminal. The mob's idle pursuit waits
+    /// for it on the continuations it handed over, and reads which
+    /// terminal it is, not its members.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the pursuit that waits for this terminal reads no member of it"
+        )
+    )]
+    Superseded {
+        input_id: meerkat_core::lifecycle::InputId,
+        superseded_by: meerkat_core::lifecycle::InputId,
+    },
 }
+
+/// What the two public readers of an exact-turn completion answer for a
+/// superseded terminal: an internal error, because no typed public answer is
+/// defined for a superseded member turn. It is not a result of the turn and
+/// not a failure of its work. The text names no input.
+const SUPERSEDED_TURN_HAS_NO_PUBLIC_ANSWER: &str =
+    "the member turn's input was superseded by a later input while it waited; it does not run";
 
 pub(crate) type ExactTurnCompletionSender =
     tokio::sync::oneshot::Sender<Result<ExactTurnCompletion, MobError>>;
@@ -3716,6 +3896,9 @@ pub(super) struct MemberTurnObservers {
     pub(super) completion_tx: Option<ExactTurnCompletionSender>,
     pub(super) bounded_result_spec: Option<BoundedResultSpec>,
     pub(super) llm_identity_applied_tx: Option<MemberTurnLlmIdentityAppliedSender>,
+    /// Told when the actor refuses the turn because the member's autonomous
+    /// inbox lane carries no turn context.
+    pub(super) turn_context_refusal_tx: Option<TurnContextRefusalSender>,
 }
 
 /// Host-owned options for one member turn.
@@ -4006,6 +4189,21 @@ impl MemberTurnHandle {
         })?
     }
 
+    /// The exact terminal of this turn, as the runtime answered it. For
+    /// the mob's idle pursuit, which waits for the end of a WorkGraph
+    /// attention continuation it handed over and reads which typed
+    /// terminal ended it. Nothing public reads it.
+    #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+    pub(crate) async fn exact_terminal(self) -> Result<ExactTurnTerminal, MobError> {
+        match self.completion_rx.await {
+            Ok(Ok(completion)) => Ok(completion.terminal),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(MobError::Internal(
+                "member turn completion channel closed before terminal outcome".to_string(),
+            )),
+        }
+    }
+
     pub async fn wait(self) -> Result<MemberDeliveryReceipt, MobError> {
         match self.completion_rx.await {
             Ok(Ok(completion)) => legacy_exact_turn_result(completion).map(|_| self.receipt),
@@ -4126,6 +4324,19 @@ fn submit_work_payload(
             contexts.push(context);
         }
     }
+    // A scheduled send is the host's statement that no person waits for
+    // this host human input's answer (`WorkSpec::as_scheduled_send`). It
+    // rides the typed carrier as the host-work mark the member's prompt is
+    // built with. It is lowered for host human input only: every other
+    // work is marked where the mob builds the member's prompt, whatever its
+    // spec states, so the statement changes nothing there.
+    if spec.scheduled_send
+        && content_attribution == crate::mob_machine::WorkContentAttribution::HostHuman
+    {
+        super::provisioner::mark_turn_metadata_as_host_work(
+            turn_metadata.get_or_insert_with(Default::default),
+        );
+    }
     Ok(Box::new(super::state::SubmitWorkPayload {
         runtime_id,
         fence_token,
@@ -4146,11 +4357,15 @@ fn submit_work_payload(
         llm_identity_applied_tx,
         // Set by the submitter that reads it back (`submit_work_command`).
         admission_tx: None,
+        // Set by a scheduled wake's submitter, which reads it back.
+        turn_context_refusal_tx: None,
         ack_mode,
         content_attribution,
         requester: spec.requester,
         sender_label: spec.sender_label,
+        operator_notice: spec.operator_notice,
         governed_input: None,
+        attention_continuation: None,
     }))
 }
 
@@ -4223,6 +4438,18 @@ pub const MEMBER_ADMISSION_LANE_CAPACITY: usize = 256;
 /// Small in-crate test bound so the full-lane path is reachable cheaply.
 #[cfg(test)]
 pub const MEMBER_ADMISSION_LANE_CAPACITY: usize = 8;
+
+/// The limits in force on a mob's per-member admission lanes, for a reader
+/// that shows a lane's depth beside its bound
+/// ([`MobHandle::member_admission_limits`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct MemberAdmissionLimits {
+    /// The most deliveries one member's lane parks
+    /// ([`MEMBER_ADMISSION_LANE_CAPACITY`]); a delivery past it is refused
+    /// with [`MobError::MemberAdmissionBacklogFull`].
+    pub lane_capacity: usize,
+}
 
 /// Observation bound for [`MobHandle::reload_member_registration`], including
 /// lane queueing, durable authority probe, discard, revival and readiness.
@@ -5329,6 +5556,12 @@ fn bounded_exact_turn_result(
             session_id,
             input_id,
         }),
+        // A later input superseded this turn's input (see the terminal's
+        // doc). No typed public answer is defined for it.
+        ExactTurnTerminal::Superseded { .. } => Err(BoundedTurnFailure::CompletionPlumbing {
+            admitted_session_id: admitted_session_id.clone(),
+            error: MobError::Internal(SUPERSEDED_TURN_HAS_NO_PUBLIC_ANSWER.to_string()),
+        }),
         ExactTurnTerminal::PlacedBounded(result) => {
             let result_session_id = SessionId::parse(&result.session_id).map_err(|_| {
                 BoundedTurnFailure::ResultAttributionMismatch {
@@ -5559,6 +5792,13 @@ pub(crate) fn legacy_exact_turn_result(
                 session_id,
                 input_id,
             });
+        }
+        // A later input superseded this turn's input (see the terminal's
+        // doc). No typed public answer is defined for it.
+        ExactTurnTerminal::Superseded { .. } => {
+            return Err(MobError::Internal(
+                SUPERSEDED_TURN_HAS_NO_PUBLIC_ANSWER.to_string(),
+            ));
         }
     };
     match outcome {
@@ -6635,6 +6875,11 @@ pub struct MobHandle {
     pub(super) session_service: Arc<dyn MobSessionService>,
     #[cfg(feature = "runtime-adapter")]
     pub(super) runtime_adapter: Option<Arc<meerkat_runtime::MeerkatMachine>>,
+    /// The mob's session operation bindings, shared with its actor and its
+    /// provisioner. The handle only reads them
+    /// ([`Self::members_reporting_to_session`]).
+    #[cfg(feature = "runtime-adapter")]
+    pub(super) session_ops_adapter: Arc<super::ops_adapter::MobOpsAdapter>,
     pub(super) restore_diagnostics: Arc<RwLock<HashMap<AgentIdentity, RestoreFailureDiagnostic>>>,
     pub(super) supervisor_bridge: Arc<MobSupervisorBridge>,
     /// Read-only projection of the actor-owned MobMachine state. The actor is
@@ -6719,6 +6964,19 @@ pub struct MobHandle {
     /// actor asks: this handle asks it to compose the seat of a store-owned
     /// identity before it sends that identity's fresh spawn.
     pub(super) member_build_preparer: Option<Arc<dyn super::MemberBuildPreparer>>,
+    /// The mob actor's shared work guard (see `work_guard`), carried by
+    /// every handle of the mob: the handle's own tasks that carry an
+    /// obligation of the mob between two commands take a guard from it.
+    pub(super) work_guards: super::work_guard::WorkGuardCounter,
+    /// The mob actor's marks for the idle scan (see `idle_marks`), carried
+    /// by every handle of the mob: a handle's own tasks that hand an item
+    /// to a member's inbox, or start a flow run's turn, record it there.
+    pub(super) idle_marks: Arc<super::idle_marks::IdleScanMarks>,
+    /// The table of declared rows of the responsibility register this load
+    /// of the mob holds, shared by every handle of the load; see
+    /// [`MobHandle::work_register_host_facts`] and
+    /// [`MobHandle::work_declared_rows_writer`].
+    pub(super) work_register_records: Arc<crate::work_register_host::MobWorkRegisterRecords>,
 }
 
 /// Per-member retained per-spawn tool overlays (`SpawnMemberSpec::external_tools`)
@@ -6757,6 +7015,37 @@ impl MobHandle {
         Ok(std::sync::Arc::new(
             super::tools::MobOperatorToolDispatcher::new(self.clone(), true, authority),
         ))
+    }
+
+    /// The production member-session operator and the generated default member
+    /// authority it was composed with. Exposed only for cross-crate factory tests.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn session_bound_member_operator_tools_for_test(
+        &self,
+        tool_discovery: meerkat_core::ToolDiscovery,
+    ) -> Result<
+        (
+            std::sync::Arc<dyn meerkat_core::AgentToolDispatcher>,
+            meerkat_core::service::MobToolAuthorityContext,
+        ),
+        MobError,
+    > {
+        let authority = crate::build::default_member_mob_operator_authority(
+            &self.definition,
+            &self.definition.id,
+            self.live_incarnation(),
+        )?
+        .ok_or_else(|| {
+            MobError::Internal("a member with mob tools has an operator authority".to_string())
+        })?;
+        let dispatcher = super::tools::MobOperatorToolDispatcher::for_member_session(
+            self.clone(),
+            true,
+            authority.clone(),
+        )
+        .with_tool_discovery(tool_discovery);
+        Ok((std::sync::Arc::new(dispatcher), authority))
     }
 
     /// Rebind a clone of this handle onto `authority` (phase 5, ADJ-P5-10).
@@ -6853,10 +7142,14 @@ impl MobHandle {
     }
 
     /// Observe whether the mob is idle, and decide nothing. The actor reads,
-    /// on its serialized admission path, the facts an idle close
+    /// on its serialized admission path, the counts an idle close
     /// ([`Self::close_if_idle`]) is decided on: what is in flight, the
     /// foreground owner leases, and why admission is closed when it is.
-    /// Nothing is closed, no owner is taken and nothing is waited for: a
+    /// (The close also counts the mob's open work guards with its runs; an
+    /// observation carries those as accounted work.)
+    /// Nothing is closed and no owner is taken. One read may wait, under a
+    /// fixed bound: the scan asks a store about a member whose session the
+    /// runtime does not hold, for two seconds at most in one observation. A
     /// mob that reads idle may be busy, or closed, when the caller next
     /// acts, and a command the actor admits after the observation is
     /// admitted as before.
@@ -6872,12 +7165,29 @@ impl MobHandle {
     /// actor's delivery of a peer message and the member's accepted input
     /// is not traced for it.
     ///
+    /// The answer also carries the mob's lifecycle phase, the work the mob
+    /// machine records as held or owed, and what the observation did not
+    /// read, and [`MobIdleObservation::standing`](super::MobIdleObservation::standing)
+    /// puts them together as one typed answer: busy, finished, closed,
+    /// stopped, idle, or unknown with each piece of evidence it did not
+    /// read. It says idle only from an observation whose scan ran (a
+    /// running mob with admission open, no foreground lease, the counts
+    /// idle and the machine holding nothing) and found every member read,
+    /// nothing unfinished and nothing moved between its two passes; an
+    /// observation whose scan did not run says so. `is_idle()` keeps its
+    /// meaning (what an idle close would have closed, but for a work guard
+    /// open then), which is true of a
+    /// Stopped mob and of a Completed one, and does not know what was not
+    /// read.
+    ///
     /// It costs what an idle close costs: it runs on the actor's loop and,
     /// when the actor's own counts are idle, asks the runtime of each
     /// member's session. It is a read for an occasion, not for a poll.
     pub async fn observe_idle(
         &self,
     ) -> Result<super::admission_close::MobIdleObservation, MobError> {
+        #[cfg(any(test, feature = "test-support"))]
+        run_idle_observation_test_gate(&self.definition.id).await;
         self.send_actor_command(|reply_tx| MobCommand::ObserveIdle { reply_tx })
             .await?
     }
@@ -6885,7 +7195,10 @@ impl MobHandle {
     /// Close admission if the mob is idle (D67). The actor decides on its
     /// serialized admission path, in the same step that closes: a command it
     /// admitted earlier makes the mob busy, and a mutating command it
-    /// receives later is refused with [`MobError::AdmissionClosed`]. A busy
+    /// receives later is refused with [`MobError::AdmissionClosed`]. Work
+    /// that left its caller under a work guard and has not ended makes the
+    /// mob busy too (it is counted with the runs), so a wake that an
+    /// admitted peer wake ask is about to send is not closed under. A busy
     /// mob is left untouched. Closing does not stop or tear down anything;
     /// use Stop, Shutdown or Destroy afterwards.
     ///
@@ -6970,6 +7283,47 @@ impl MobHandle {
             key,
             target_comms,
             peer,
+            reply_tx,
+        })
+        .await?
+    }
+
+    /// Record the wake contact of the external peer `external_peer_name` of
+    /// the member `local`, or clear it with `None`.
+    ///
+    /// The peer is a member of a mob in another process, and the contact is
+    /// what that mob gives beside the member's endpoint
+    /// ([`MobMemberPeerEndpoint::wake_contact`]). A send of `local` to that
+    /// peer that finds nothing listening at the peer's address then asks
+    /// the contact once to make the peer ready. The contact gets no trust
+    /// row: a message it signs gains no admission at `local`.
+    ///
+    /// This is a cache the host supplies, not a fact of the mob. The host
+    /// holds the link and the contact that came with it, and gives the
+    /// contact again whenever it may have been lost. The mob keeps it in
+    /// its process for an edge it holds (the member must be wired to that
+    /// peer), sets it on the member's comms runtime now when the member is
+    /// built and whenever the peer's trust row is installed again, and ends
+    /// it with the edge, once the edge has ended. The mob judges that by
+    /// the edges it holds, not by a call's answer: an unwire that fails and
+    /// leaves the edge leaves the contact with it, one that fails after
+    /// the edge was gone ends the contact, and a later edge of the same
+    /// member name and peer name takes no earlier contact. A mob that starts
+    /// again holds none: until the host gives it again, nothing is asked. A
+    /// set the member's runtime refuses leaves no record.
+    pub async fn record_external_peer_wake_contact(
+        &self,
+        local: &AgentIdentity,
+        external_peer_name: &str,
+        contact: Option<TrustedPeerDescriptor>,
+    ) -> Result<(), MobError> {
+        let key = mob_dsl::ExternalPeerKey::new(
+            mob_dsl::AgentIdentity::from_domain(local),
+            mob_dsl::PeerName::from(external_peer_name),
+        );
+        self.send_actor_command(|reply_tx| MobCommand::RecordExternalPeerWakeContact {
+            key,
+            contact,
             reply_tx,
         })
         .await?
@@ -7093,7 +7447,10 @@ pub struct MobEventsSubscription {
 
 /// Store catch-up reads a structural subscription performed. Live delivery
 /// takes none; a start after an explicit cursor, a cursor gap or a lagged
-/// broadcast takes one. Counted only in tests.
+/// broadcast takes one. A host's record in the journal
+/// ([`crate::event::MobJournalRecord`]) takes a cursor and is not delivered,
+/// so the event after it arrives across such a gap: it is delivered after
+/// one catch-up read that finds nothing. Counted only in tests.
 #[derive(Clone, Default)]
 struct StructuralCatchUpReads {
     #[cfg(test)]
@@ -7331,6 +7688,12 @@ impl ResumedMemberView {
 ///   each member whose live actor the stop kept: the actor is kept only when
 ///   it runs the auth binding the answer names, and otherwise the member is
 ///   rebuilt on that binding.
+/// - When [`MobHandle::reload_member_registration`] rebuilds an ordinary
+///   member, it asks [`customize_resume`](Self::customize_resume) once for
+///   that rebuild. For a store-owned member the build combines the returned
+///   [`SpawnMemberSpec::inherited_tool_filter`] with the session's recorded
+///   ceiling before choosing tool categories. Omitting the filter keeps the
+///   recorded ceiling; a new filter cannot widen it.
 /// - The first build of a dormant seat's member, which creates the session
 ///   its seat named: [`customize_resume`](Self::customize_resume) too, with
 ///   the build inputs of the seat's spec already on the request, as a
@@ -8498,6 +8861,32 @@ impl MobHandle {
             .cloned()
     }
 
+    /// Whether this composition of the mob may act on the mob's shared
+    /// store, as the mob's machine holds it.
+    ///
+    /// It is the value the mob was built with
+    /// ([`super::MobBuilder::with_composition_authority`]): the builder
+    /// seeds it into the machine on a create and on a resume before any
+    /// handle of the mob exists, and no input changes it afterwards. So
+    /// a handle that may read it answers it from the first moment a host
+    /// can hold one, the read handle given to the pre-activation hook
+    /// included, and a host that needs the fact reads it here and keeps no
+    /// copy of its own. The read asks no actor and waits for nothing.
+    ///
+    /// It is a read of the machine's state and stands on the same right as
+    /// the other reads of it ([`Self::member_generation_ended`] among them):
+    /// the handle's principal must hold the List scope in the state the
+    /// actor last published.
+    ///
+    /// # Errors
+    /// [`MobError::ScopeDenied`], naming the List scope, where the handle's
+    /// principal does not hold it: nothing of the state is answered.
+    pub fn composition_authority(&self) -> Result<crate::MobCompositionAuthority, MobError> {
+        self.read_published_machine_state(crate::ControlScope::List, |state| {
+            crate::MobCompositionAuthority::from_machine_kind(state.composition_authority)
+        })
+    }
+
     /// The custody restore a start deferred for `agent_identity`, as
     /// MobMachine records it in the state the actor last published.
     fn custody_deferral_for(
@@ -9364,18 +9753,33 @@ impl MobHandle {
     fn execute_machine_command(&self, command: MobMachineCommand) -> BoxedMachineCommandFuture {
         let handle = self.clone();
         match command {
-            MobMachineCommand::SubmitWork(cmd) => {
-                Box::pin(async move { handle.submit_work_command(cmd).await })
-            }
+            MobMachineCommand::SubmitWork(cmd) => self.execute_submit_work(cmd, None),
             command => Box::pin(meerkat_runtime::stack_relief::relieve_caller_stack(
                 move || async move { handle.execute_machine_command_inner(command).await },
             )),
         }
     }
 
+    /// The inline SubmitWork route of [`Self::execute_machine_command`], for
+    /// a submitter that hands the actor a channel for its typed refusal of a
+    /// turn context on an autonomous lane.
+    fn execute_submit_work(
+        &self,
+        cmd: Box<crate::mob_machine::SubmitWorkCommand>,
+        turn_context_refusal_tx: Option<TurnContextRefusalSender>,
+    ) -> BoxedMachineCommandFuture {
+        let handle = self.clone();
+        Box::pin(async move {
+            handle
+                .submit_work_command(cmd, turn_context_refusal_tx)
+                .await
+        })
+    }
+
     async fn submit_work_command(
         &self,
         cmd: Box<crate::mob_machine::SubmitWorkCommand>,
+        turn_context_refusal_tx: Option<TurnContextRefusalSender>,
     ) -> Result<MobMachineCommandResult, MobError> {
         // Shell dispatch is a thin forward: the mob actor owns work-origin
         // legality via the MobMachine DSL. There is no origin re-decision
@@ -9383,6 +9787,7 @@ impl MobHandle {
         // rejects.
         let receipt_work_ref = cmd.work_ref.clone();
         let mut payload = submit_work_payload(cmd)?;
+        payload.turn_context_refusal_tx = turn_context_refusal_tx;
         // The member lane sends the runtime's canonical admission before it
         // answers, so once the answer is in it is read without waiting.
         let (admission_tx, mut admission_rx) = tokio::sync::oneshot::channel();
@@ -9507,7 +9912,7 @@ impl MobHandle {
                     .await??;
                 Ok(MobMachineCommandResult::Unit)
             }
-            MobMachineCommand::SubmitWork(cmd) => self.submit_work_command(cmd).await,
+            MobMachineCommand::SubmitWork(cmd) => self.submit_work_command(cmd, None).await,
             MobMachineCommand::CancelWork { work_ref } => {
                 // No work-tracking ledger backs per-unit cancellation, so
                 // there is no authority that can locate and cancel an
@@ -10213,6 +10618,9 @@ impl MobHandle {
     /// Per-spawn profile and model overrides are applied. A definition-level
     /// realm reference without a captured override is refused because
     /// re-resolving mutable realm state would not prove what built the source.
+    /// A council source restriction of the member's role (`council outside
+    /// <mob> ...` in `tools.deny`) is answered as the plain `council` deny:
+    /// the profile is for a fork that runs outside this mob's definition.
     pub async fn effective_member_profile(
         &self,
         identity: &AgentIdentity,
@@ -10254,6 +10662,19 @@ impl MobHandle {
         profile.image_generation_provider = profile
             .image_generation_provider
             .or(self.definition.image_generation_provider);
+        // The profile is handed to a fork of the member, which runs in
+        // another mob: a council source restriction of the member's role in
+        // this mob's definition goes with it as the plain `council` deny, so
+        // the fork convenes nothing where the member is restricted. The
+        // role's current profile is asked, since a member's recorded profile
+        // holds no copy of the restriction.
+        crate::council_restriction::hand_out_of_role(
+            &mut profile,
+            self.definition
+                .profiles
+                .get(&entry.role)
+                .and_then(crate::profile::ProfileBinding::as_inline),
+        );
         Ok(MemberExecutionProfileWitness {
             generation: entry.generation,
             profile,
@@ -10265,13 +10686,42 @@ impl MobHandle {
     pub fn owner_bridge_session_lifecycle_authority(
         &self,
     ) -> Option<OwnerBridgeSessionLifecycleAuthority> {
+        self.owner_bridge_session_lifecycle()
+            .map(|lifecycle| lifecycle.authority)
+    }
+
+    /// Read-only projection of the same authority together with whether the
+    /// host cleared the owner-archive cleanup, both from one snapshot of the
+    /// generated machine's state.
+    #[doc(hidden)]
+    pub fn owner_bridge_session_lifecycle(&self) -> Option<OwnerBridgeSessionLifecycle> {
         let machine_state = self.machine_state_watch_rx.borrow();
         let bridge_session_id = machine_state.owner_bridge_session_id.as_ref()?;
-        Some(OwnerBridgeSessionLifecycleAuthority {
-            bridge_session_id: SessionId::parse(&bridge_session_id.0).ok()?,
-            destroy_on_owner_archive: machine_state.owner_bridge_destroy_on_archive,
-            implicit_delegation_mob: machine_state.implicit_delegation_mob,
+        Some(OwnerBridgeSessionLifecycle {
+            authority: OwnerBridgeSessionLifecycleAuthority {
+                bridge_session_id: SessionId::parse(&bridge_session_id.0).ok()?,
+                destroy_on_owner_archive: machine_state.owner_bridge_destroy_on_archive,
+                implicit_delegation_mob: machine_state.implicit_delegation_mob,
+            },
+            owner_archive_cleanup_cleared: machine_state.owner_archive_cleanup_cleared,
         })
+    }
+
+    /// Keep this mob past the archive of its owner session: MobMachine
+    /// clears the owner-archive cleanup the mob's binding owes, and the mob
+    /// records it, so a later start of the host resumes the mob although its
+    /// owner session is archived. The binding itself is untouched: the mob
+    /// stays indexed to its owner session and stays a mob a member created.
+    ///
+    /// A host act: nothing calls it at a retire, at a restore or at an
+    /// upgrade, and no agent tool reaches it. Answers what this call did
+    /// ([`OwnerArchiveCleanupClear`]): it cleared the cleanup, there was
+    /// nothing to clear, or the mob owes the cleanup and the call did not
+    /// record that it is cleared, with why. Gated by
+    /// [`crate::ControlScope::Retire`].
+    pub async fn clear_owner_archive_cleanup(&self) -> Result<OwnerArchiveCleanupClear, MobError> {
+        self.send_actor_command(|reply_tx| MobCommand::ClearOwnerArchiveCleanup { reply_tx })
+            .await?
     }
 
     /// Answer a presented callback claim token with the verifier this mob's
@@ -10305,6 +10755,39 @@ impl MobHandle {
             .await?)
     }
 
+    /// The site labels of this mob's open work guards, sorted. Test support
+    /// only: it lets a row say which guarded work an observation counted.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn open_work_guard_labels_for_test(&self) -> Vec<&'static str> {
+        self.work_guards.open_labels()
+    }
+
+    /// The mark of this mob's guarded work, for a reader that takes it
+    /// twice and compares: the number of work guards the mob ever handed
+    /// out, when none of them is open now, and `None` while one is open.
+    /// Two equal marks say that no guard was open at either reading and
+    /// none was taken between them, so no guarded work of this mob was in
+    /// flight at any time from the first reading to the second. It is the
+    /// comparison the mob's own idle scan makes between its two passes,
+    /// where a moved total reads as evidence that moved. Nothing is
+    /// decided on it here.
+    #[doc(hidden)]
+    pub fn guarded_work_quiet_mark(&self) -> Option<u64> {
+        let reading = self.work_guards.reading();
+        (reading.open == 0).then_some(reading.total)
+    }
+
+    /// Take a work guard of this mob and settle it at once: guarded work
+    /// that began and ended and leaves nothing open. Test support only: it
+    /// lets a row of another crate move the mob's guarded work between two
+    /// readings. No product path calls it.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn take_and_settle_work_guard_for_test(&self, label: &'static str) {
+        self.work_guards.take(label).settle();
+    }
+
     /// Mob ID.
     pub fn mob_id(&self) -> &MobId {
         &self.definition.id
@@ -10319,6 +10802,110 @@ impl MobHandle {
     /// reaches a later one.
     pub fn incarnation(&self) -> meerkat_core::service::MobIncarnationId {
         self.incarnation
+    }
+
+    /// This mob's answers about its members for work orders
+    /// ([`meerkat::WorkOrderHostFacts`]): a member's current seat, whether
+    /// a seat has ended, and that a member the mob places is named by no
+    /// declaration (a mob holds none). Every answer is read, at the call,
+    /// from the machine state this mob's actor publishes; nothing is kept
+    /// between calls. An order input's commit is held on them through the
+    /// publication of that state and the roster's guards
+    /// ([`Self::while_member_generation`],
+    /// [`Self::while_member_generation_known_ended`]). The mob runtime
+    /// installs the same answers on each member's WorkGraph service it
+    /// binds, unless its host supplied others
+    /// ([`super::MobBuilder::with_work_order_host_facts`]); a host installs
+    /// them on the service another party of this mob uses. They hold a
+    /// clone of this handle that does not keep the mob open for its owners.
+    /// See [`crate::MobWorkOrderHostFacts`].
+    pub fn work_order_host_facts(&self) -> crate::MobWorkOrderHostFacts {
+        crate::MobWorkOrderHostFacts::new(self.non_owning(), self.machine_state_watch_rx.clone())
+    }
+
+    /// This mob's answers for the responsibility register
+    /// ([`meerkat::WorkRegisterHostFacts`]): a member's current seat, and
+    /// the decision grants and the successions of the host's record of
+    /// declared rows, as the table this load of the mob holds gives them
+    /// ([`Self::work_declared_rows_writer`] writes it). A register input's
+    /// commit is held on them. Where the host asked for the register tools
+    /// on member surfaces
+    /// ([`super::MobBuilder::with_member_work_register_tools`]) the mob
+    /// runtime installs the same answers on each member's register
+    /// service, unless its host supplied others
+    /// ([`super::MobBuilder::with_work_register_host_facts`]); a host
+    /// installs them on the register service another party of this mob
+    /// uses. See [`crate::MobWorkRegisterHostFacts`].
+    pub fn work_register_host_facts(&self) -> crate::MobWorkRegisterHostFacts {
+        crate::MobWorkRegisterHostFacts::new(
+            self.work_order_host_facts(),
+            Arc::clone(&self.work_register_records),
+        )
+    }
+
+    /// The writer of the table this load of the mob answers its declared
+    /// rows from ([`crate::MobWorkDeclaredRowsWriter`]): the decision grants
+    /// and the successions of the host's record
+    /// ([`meerkat::WorkDeclaredRows`]). The host takes it ONCE for a load
+    /// and hands it every image the declared rows machine states
+    /// ([`crate::MobWorkDeclaredRowsWriter::bring_to`]); nothing else
+    /// changes what [`Self::work_register_host_facts`] answers about a grant
+    /// or a succession. A mob that is created or resumed holds no image, and
+    /// answers "not known" until its host has brought one.
+    ///
+    /// Host code only: through a handle on the owner's lane that acts for
+    /// no agent ([`crate::MobWorkRegisterHostError::NotTheHost`]
+    /// otherwise). A member's own tools, a console principal and a surface
+    /// acting for an agent hold other handles and are given no writer. The
+    /// writer is the capability: the lane is read here, at the take, and
+    /// no call of the writer reads one.
+    ///
+    /// A load gives ONE writer: a second take is refused
+    /// ([`crate::MobWorkRegisterHostError::WriterTaken`]), whoever asks.
+    /// The table is as true as the one holder of its writer, and an image
+    /// proves a machine, not whose record it was; so the host takes the
+    /// writer where it loads the mob, before any other code it runs on the
+    /// owner's lane can, and keeps it for the life of the load: where the
+    /// writer is dropped the table is left with no image and the load
+    /// answers "not known".
+    ///
+    /// The check tells lanes apart, not holders. Any Rust code that holds a
+    /// handle of this mob can rebind it to the owner's lane
+    /// ([`Self::with_command_authority`] with
+    /// `CommandAuthority::principal(MobControlPrincipal::Owner)`), as the
+    /// builder does for the handle it returns. So "only the host writes"
+    /// means: only code the host runs on the owner's lane. A surface that
+    /// carries an agent's request must bind the lane that says so
+    /// (`CommandAuthority::principal_for_agent`, or the agent lane, as the
+    /// mob's own member tools do), and is then refused here.
+    ///
+    /// The mob writes no event for a row; the host that keeps the record
+    /// emits its own.
+    ///
+    /// # Errors
+    /// [`crate::MobWorkRegisterHostError::NotTheHost`] where the handle is
+    /// not on the owner's lane or acts for an agent, and
+    /// [`crate::MobWorkRegisterHostError::WriterTaken`] where the writer of
+    /// this load was taken before.
+    pub fn work_declared_rows_writer(
+        &self,
+    ) -> Result<crate::MobWorkDeclaredRowsWriter, crate::MobWorkRegisterHostError> {
+        crate::MobWorkDeclaredRowsWriter::take(
+            self.mob_id().clone(),
+            Arc::clone(&self.work_register_records),
+            self,
+        )
+    }
+
+    /// Whether this handle is on the owner's lane and acts for no agent:
+    /// the lane a host takes the writer of the mob's table of declared
+    /// rows on.
+    pub(crate) fn on_the_hosts_lane(&self) -> bool {
+        let owner = matches!(
+            self.command_authority.control_principal(),
+            Some(crate::control_policy::MobControlPrincipal::Owner)
+        );
+        owner && !self.command_authority.acts_for_agent()
     }
 
     /// What the member plan of this mob's latest start (its resume, or the
@@ -10839,6 +11426,21 @@ impl MobHandle {
         )
     }
 
+    /// Where MobMachine holds the quiesce of each retiring placed member's
+    /// host, one value for each marked incarnation, for tests.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn placed_retirement_quiesce_for_test(
+        &self,
+    ) -> Vec<crate::machines::mob_machine::PlacedRetirementQuiesce> {
+        self.machine_state_watch_rx
+            .borrow()
+            .placed_retirement_quiesce
+            .values()
+            .copied()
+            .collect()
+    }
+
     /// The witness that this mob's runtime runs at [`Self::incarnation`], for
     /// the mob operator grants
     /// (`meerkat_runtime::mob_operator_authority::grant_manage_mob` and the
@@ -11238,6 +11840,51 @@ impl MobHandle {
         })?
     }
 
+    /// Where `identity` stands in this mob's member lifecycle, as MobMachine
+    /// holds it now: active, retiring, broken, completed (its retirement is
+    /// recorded and it holds no runtime binding) or unknown (the mob has no
+    /// record of the identity). A completed member is told apart from an
+    /// identity the mob never held. Read as [`Self::identity_entry`] is: no
+    /// actor command, no wake, the [`crate::ControlScope::List`] scope.
+    pub fn member_lifecycle_status(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Result<MobMemberStatus, MobError> {
+        let dsl_identity = mob_dsl::AgentIdentity::from_domain(identity);
+        self.read_published_machine_state(crate::ControlScope::List, |state| {
+            match state.member_lifecycle_for_identity(&dsl_identity).status {
+                mob_dsl::MobMemberLifecycleStatus::Active => MobMemberStatus::Active,
+                mob_dsl::MobMemberLifecycleStatus::Retiring => MobMemberStatus::Retiring,
+                mob_dsl::MobMemberLifecycleStatus::Broken => MobMemberStatus::Broken,
+                mob_dsl::MobMemberLifecycleStatus::Completed => MobMemberStatus::Completed,
+                mob_dsl::MobMemberLifecycleStatus::Unknown => MobMemberStatus::Unknown,
+            }
+        })
+    }
+
+    /// Whether MobMachine records that `identity`'s life in this mob ended
+    /// and nothing follows it: its retirement is complete, it holds no
+    /// runtime binding, no lifecycle operation of it is in flight (a spawn,
+    /// a wake, a retirement, an entry's removal, archive or construction),
+    /// and no respawn holds a successor owed to it. A worker's respawn is a
+    /// retirement followed by a spawn, and the mob answers other commands
+    /// between the two: in that window the identity reads completed and is
+    /// not ended, because MobMachine holds its respawn. An identity the mob
+    /// never held is not ended either.
+    ///
+    /// One read of one published state, as [`Self::identity_entry`] is: no
+    /// actor command, no wake, the [`crate::ControlScope::List`] scope.
+    pub fn member_life_ended(&self, identity: &AgentIdentity) -> Result<bool, MobError> {
+        let dsl_identity = mob_dsl::AgentIdentity::from_domain(identity);
+        self.read_published_machine_state(crate::ControlScope::List, |state| {
+            state.member_lifecycle_for_identity(&dsl_identity).status
+                == mob_dsl::MobMemberLifecycleStatus::Completed
+                && !state.identity_to_runtime.contains_key(&dsl_identity)
+                && !state.pending_respawn_topology.contains(&dsl_identity)
+                && !state.member_lifecycle_in_flight_for_identity(&dsl_identity)
+        })
+    }
+
     /// One page of the mob's removed names, of either custody, in identity
     /// order: the names after `after` (from the first with `None`), at most
     /// `limit` of them, clamped to 1..=[`super::IDENTITY_ENTRY_PAGE_MAX`].
@@ -11272,6 +11919,111 @@ impl MobHandle {
         Ok(store
             .observe_created_identity(self.mob_id(), identity)
             .await?)
+    }
+
+    /// The names of the tools `identity`'s member has by its row's tool
+    /// overrides alone, beyond what its profile gives
+    /// ([`crate::identity::IdentityToolOverrides::tool_names_beyond_the_profile`]),
+    /// under the member's effective profile
+    /// ([`Self::effective_member_profile`]) and the mob's definition. None
+    /// for an identity with no row in the mob's identity store, for a row
+    /// with no spec, and for a row whose spec holds no tool overrides: the
+    /// profile is not read for those. It answers what the row gives now.
+    ///
+    /// A row this build cannot read, a store read that fails, and a
+    /// profile that cannot be read for a row that holds overrides (the
+    /// identity holds no member, or its role is bound to a realm profile
+    /// with no captured override) are this function's error: what the row
+    /// gives beyond the profile is then not known, and it is never
+    /// answered as nothing. A store read, as [`Self::identity_record`] is.
+    ///
+    /// The row is read as it stands at the call, while the member keeps
+    /// what it was built with until its next build. What is kept from a
+    /// child the member spawns is therefore not these names: see
+    /// [`Self::tool_names_kept_from_a_child_of`].
+    pub async fn tool_names_beyond_the_profile(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Result<std::collections::BTreeSet<&'static str>, MobError> {
+        let overrides = match self.identity_record(identity).await? {
+            None => return Ok(std::collections::BTreeSet::new()),
+            Some(crate::identity::CreatedIdentityObservation::Created(record)) => {
+                match record.spec {
+                    Some(spec) if !spec.tool_overrides.is_inherit() => spec.tool_overrides,
+                    Some(_) | None => return Ok(std::collections::BTreeSet::new()),
+                }
+            }
+            Some(_) => {
+                return Err(MobError::Internal(format!(
+                    "the identity store holds a row of '{identity}' that this build cannot read: \
+                     the tools its row gives beyond its profile are not known"
+                )));
+            }
+        };
+        let profile = self.effective_member_profile(identity).await?;
+        Ok(overrides.tool_names_beyond_the_profile(&profile.tools, &self.definition))
+    }
+
+    /// The names kept from a child `identity`'s member spawns under a
+    /// ceiling of its own visible tools: every tool a row of the mob's
+    /// identity store could give the member beyond its profile
+    /// ([`crate::identity::IdentityToolOverrides::tool_names_overrides_can_give_beyond`]),
+    /// whatever the row names at the call. A tool choice is the one
+    /// identity's, so the ceiling of a child is what the identity's
+    /// profile gives. The set holds what the row gives in every state of
+    /// the row, so a row that handed a tool back while its member still
+    /// runs on its earlier build changes nothing for a child: the tool was
+    /// never within its ceiling.
+    ///
+    /// None for an identity with no row in the mob's identity store and
+    /// for a row with no spec: no row gives such a member a tool, and its
+    /// profile is not read. For every other identity the profile is the
+    /// one the member's next build resolves: the profile its seating
+    /// captured, else its role's through the mob's definition, a realm
+    /// profile included.
+    ///
+    /// A row this build cannot read, a store read that fails, an identity
+    /// that holds no member and a profile that cannot be resolved are this
+    /// function's error: what a row could give beyond the profile is then
+    /// not known, and it is never answered as nothing.
+    pub async fn tool_names_kept_from_a_child_of(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Result<std::collections::BTreeSet<&'static str>, MobError> {
+        match self.identity_record(identity).await? {
+            None => return Ok(std::collections::BTreeSet::new()),
+            Some(crate::identity::CreatedIdentityObservation::Created(record)) => {
+                if record.spec.is_none() {
+                    return Ok(std::collections::BTreeSet::new());
+                }
+            }
+            Some(_) => {
+                return Err(MobError::Internal(format!(
+                    "the identity store holds a row of '{identity}' that this build cannot read: \
+                     the tools a row gives its member beyond its profile are not known"
+                )));
+            }
+        }
+        let entry = self
+            .roster
+            .read()
+            .await
+            .get(identity)
+            .cloned()
+            .ok_or_else(|| MobError::MemberNotFound(identity.clone()))?;
+        let profile = match entry.effective_profile_override {
+            Some(profile) => profile,
+            None => {
+                self.definition
+                    .resolve_profile(&entry.role, self.realm_profile_store.as_ref())
+                    .await?
+            }
+        };
+        Ok(
+            crate::identity::IdentityToolOverrides::tool_names_overrides_can_give_beyond(
+                &profile.tools,
+            ),
+        )
     }
 
     /// [`Self::identity_record`] for many identities at once: each named
@@ -11537,9 +12289,32 @@ impl MobHandle {
     /// retirements (with the session, the entry, the cause and the rotation
     /// that ended the incarnation), member resets and mob resets. Each fact
     /// is one MobMachine decided in the step that wrote its row
-    /// ([`super::MemberLifecycleEvent`]). The page's `next` is the cursor to
-    /// read the next page after; a page that read nothing answers the cursor
-    /// it was asked for.
+    /// ([`super::MemberLifecycleEvent`]). A retirement also says what is
+    /// known of the background shell jobs its session left not ended, which
+    /// is the session service's answer recorded beside the machine's facts:
+    /// `Some` with the list when the retirement's read answered (an empty
+    /// list is that read's word that none was left), `None` when it is not
+    /// known (no session was archived, the service could not say or refused
+    /// the read, or the row is an earlier release's). `None` is never "no
+    /// job survived".
+    ///
+    /// The page's `next` is the cursor to read the next page after. A page
+    /// that filled its limit answers the cursor of its last event. A page
+    /// that read every event after `after` (fewer than its limit, or none)
+    /// stands at the journal's end: it answers the larger of the page's own
+    /// next (its last event, or `after` when it read none) and the
+    /// journal's latest cursor as it was read before the page's events. An
+    /// event that lands between those two reads is in the page, and `next`
+    /// is then that event's cursor. The journal's latest cursor is a host's
+    /// record's when records are the journal's last rows (a record takes a
+    /// cursor of the journal and is no event), so a caller that reads the
+    /// journal up to its latest cursor gets there. No event is passed over:
+    /// every row at or before that cursor was in the journal before the
+    /// events were read, and a read that answers fewer events than its limit
+    /// answers every event after its cursor. With nothing after `after`,
+    /// `next` is `after`. A prune or a clear between the page's two reads
+    /// can make a page that then reads nothing answer the latest cursor it
+    /// read first; nothing that exists is passed over.
     ///
     /// A store read: no actor command (a busy actor cannot delay it), and it
     /// never wakes a member. The handle's principal must hold
@@ -11551,12 +12326,17 @@ impl MobHandle {
     ) -> Result<super::MemberLifecyclePage, MobError> {
         self.read_published_machine_state(crate::ControlScope::SubscribeEvents, |_| ())?;
         let limit = limit.clamp(1, super::IDENTITY_ENTRY_PAGE_MAX);
+        // Read before the events: every row at or before this cursor is in
+        // the journal when the events are read.
+        let latest = self.events.latest_cursor().await?;
         let events = self.events.poll(after.get(), limit).await?;
-        Ok(super::identity_entry::member_lifecycle_page(
-            self.mob_id(),
-            after,
-            &events,
-        ))
+        let mut page = super::identity_entry::member_lifecycle_page(self.mob_id(), after, &events);
+        if events.len() < limit {
+            // The read answered every event after `after`: the rows up to
+            // `latest` that it did not answer are a host's records.
+            page.next = page.next.max(super::MobJournalCursor::new(latest));
+        }
+        Ok(page)
     }
 
     /// Adopt a legacy member as an identity entry, once, in the first
@@ -11787,6 +12567,189 @@ impl MobHandle {
         }
     }
 
+    /// Run `operation` once while the roster holds `identity` at
+    /// `generation`, and answer its result.
+    ///
+    /// The roster's read side is held across the operation, so the roster
+    /// AS LOADED does not change while it runs: a host uses it to commit
+    /// something that is pinned to the seat. With the operation not run:
+    /// [`RosterGuard::NotSo`] when the roster holds no such member at that
+    /// generation, which it read under its read side, and
+    /// [`RosterGuard::RosterChanging`] when the read side could not be
+    /// taken at this moment, which says nothing about the member. It asks
+    /// the actor nothing and waits for nothing, and the operation must not
+    /// wait for this mob.
+    ///
+    /// What it orders against is the loaded roster, which TRAILS the mob's
+    /// event log: the actor appends a seat's event (a spawn, a retirement,
+    /// a respawn) first and takes the roster's write side afterwards. So
+    /// the operation can run after a member's retirement or respawn is
+    /// already durable and before the roster shows it. That direction is
+    /// the safe one for a write pinned to a seat: it lands pinned to a
+    /// placement that has ended, which nobody can ever be again. The other
+    /// direction does not occur: the roster never shows a generation whose
+    /// event is not yet durable (every site that changes a seat folds
+    /// stored events, and a spawn's row is appended before its activation
+    /// adds the member), so nothing is pinned to a placement that never
+    /// came to exist.
+    ///
+    /// A roster change of ANY member refuses meanwhile, not only one of
+    /// `identity`: the answer is [`RosterGuard::RosterChanging`] though
+    /// nothing about this member changed. A caller treats that as "not
+    /// now" and may try again; it is never "the member is not there".
+    pub fn while_member_generation<T>(
+        &self,
+        identity: &AgentIdentity,
+        generation: crate::ids::Generation,
+        operation: impl FnOnce() -> T,
+    ) -> RosterGuard<T> {
+        let Ok(roster) = self.roster.try_read() else {
+            return RosterGuard::RosterChanging;
+        };
+        match roster.get_by_identity(identity) {
+            Some(entry) if entry.generation == generation => RosterGuard::Ran(operation()),
+            _ => RosterGuard::NotSo,
+        }
+    }
+
+    /// Whether this mob KNOWS that the placement of `identity` at
+    /// `generation` has ended: [`MemberGenerationEnd::Ended`] it has,
+    /// [`MemberGenerationEnd::Stands`] it stands,
+    /// [`MemberGenerationEnd::CannotTell`] this mob read its record and the
+    /// record does not say, and [`MemberGenerationEnd::RosterChanging`] the
+    /// roster's read side could not be taken at this moment, so nothing
+    /// was read.
+    ///
+    /// "Ended" is said on positive knowledge only, never from a member's
+    /// absence. The knowledge is MobMachine's, as the actor last published
+    /// it: the machine keeps the last generation it placed an identity in
+    /// after the identity's retirement (and through a reset of the mob, as
+    /// the identity's high-water), writes it in the same step as the
+    /// identity's binding to its runtime, and removes that binding only at
+    /// the terminal step of a retirement. So:
+    ///
+    /// - it STANDS where the roster holds the member at that generation, or
+    ///   the machine binds the identity at that generation;
+    /// - it has ENDED where the machine binds the identity at a later
+    ///   generation, or binds it to nothing and has placed it at that
+    ///   generation or a later one (a retirement on record). Every later
+    ///   placement mints above the last, so that generation never stands
+    ///   again in this incarnation of the mob;
+    /// - it CANNOT TELL of an identity the machine never placed, of a
+    ///   generation above every one it placed, and where the handle's
+    ///   principal may not read the machine's state. Those are what its
+    ///   record decides; a later call answers the same;
+    /// - while the roster is being changed it read NOTHING
+    ///   ([`MemberGenerationEnd::RosterChanging`]): that is not "cannot
+    ///   tell", and the same call can be made again.
+    ///
+    /// Ask it only of a generation that was READ from this mob (a seat a
+    /// host answered from this roster, as a work order's pin is). For an
+    /// identity bound to nothing it says "ended" of EVERY generation at or
+    /// below the last one placed, whether that generation was ever held or
+    /// not: it does not know which numbers below the last were minted.
+    ///
+    /// It says nothing of another incarnation of the mob (a destroy and a
+    /// create under the same id start the counts again): a caller compares
+    /// [`Self::incarnation`] first. A log written before the high-water
+    /// existed may have reused a generation across a reset; this reads the
+    /// current state and is right for it.
+    pub fn member_generation_ended(
+        &self,
+        identity: &AgentIdentity,
+        generation: crate::ids::Generation,
+    ) -> MemberGenerationEnd {
+        let Ok(roster) = self.roster.try_read() else {
+            return MemberGenerationEnd::RosterChanging;
+        };
+        match self.generation_ended_under(&roster, identity, generation) {
+            Some(true) => MemberGenerationEnd::Ended,
+            Some(false) => MemberGenerationEnd::Stands,
+            None => MemberGenerationEnd::CannotTell,
+        }
+    }
+
+    /// Run `operation` once while this mob knows that the placement of
+    /// `identity` at `generation` was once held and has since ended
+    /// ([`Self::member_generation_ended`] answers "ended"), and answer
+    /// its result. The roster's read side is held across the operation and
+    /// the answer is read under it. With the operation not run:
+    /// [`RosterGuard::NotSo`] where the placement stands and where this mob
+    /// cannot tell, both read under the read side, and
+    /// [`RosterGuard::RosterChanging`] while the roster is being changed,
+    /// when nothing was read.
+    ///
+    /// A host uses it to commit something that stands on a seat having
+    /// ended: the end of a work order whose holder is gone.
+    pub fn while_member_generation_known_ended<T>(
+        &self,
+        identity: &AgentIdentity,
+        generation: crate::ids::Generation,
+        operation: impl FnOnce() -> T,
+    ) -> RosterGuard<T> {
+        let Ok(roster) = self.roster.try_read() else {
+            return RosterGuard::RosterChanging;
+        };
+        if self.generation_ended_under(&roster, identity, generation) == Some(true) {
+            RosterGuard::Ran(operation())
+        } else {
+            RosterGuard::NotSo
+        }
+    }
+
+    /// [`Self::member_generation_ended`], with the roster's read side held
+    /// by the caller.
+    fn generation_ended_under(
+        &self,
+        roster: &RosterAuthority,
+        identity: &AgentIdentity,
+        generation: crate::ids::Generation,
+    ) -> Option<bool> {
+        if roster
+            .get_by_identity(identity)
+            .is_some_and(|entry| entry.generation == generation)
+        {
+            return Some(false);
+        }
+        let wanted = generation.get();
+        self.read_published_machine_state(crate::ControlScope::List, |state| {
+            let key = mob_dsl::AgentIdentity::from_domain(identity);
+            let retained = state
+                .identity_runtime_generations
+                .get(&key)
+                .map(|generation| generation.0);
+            let highwater = state
+                .identity_generation_highwater
+                .get(&key)
+                .map(|generation| generation.0);
+            let last = retained.max(highwater)?;
+            if state.identity_to_runtime.contains_key(&key) {
+                // The generation is written in the same step as the
+                // binding, so the retained one is the bound one.
+                match wanted.cmp(&retained?) {
+                    std::cmp::Ordering::Equal => Some(false),
+                    std::cmp::Ordering::Less => Some(true),
+                    std::cmp::Ordering::Greater => None,
+                }
+            } else if wanted <= last {
+                Some(true)
+            } else {
+                None
+            }
+        })
+        .ok()?
+    }
+
+    /// Hold the roster's write side until the returned value is dropped, as
+    /// a roster change in progress does: a row uses it to show what a
+    /// reader of [`Self::while_member_generation`] gets meanwhile. Exposed
+    /// only by test builds.
+    #[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]
+    #[doc(hidden)]
+    pub async fn hold_roster_write_for_test(&self) -> Box<dyn std::any::Any + Send> {
+        Box::new(Arc::clone(&self.roster).write_owned().await)
+    }
+
     /// Snapshot of the current roster.
     pub async fn roster(&self) -> Roster {
         match self
@@ -11819,8 +12782,10 @@ impl MobHandle {
     /// `unwire_members`, `list_members`, `spawn_member` and
     /// `spawn_many_members` (the source of a fork launch, and the member a
     /// resumed session is bound to), and the mob tools' `mob_check_member`,
-    /// `mob_retire_member`, `mob_wire`, `mob_unwire`, `mob_list_members`,
-    /// `council` and `mob_destroy` (the members its report names).
+    /// `mob_member_inbox`, `mob_member_input_cause`, `mob_member_load`,
+    /// `mob_retire_member`, `mob_wire`, `mob_unwire`,
+    /// `mob_list_members`, `council` and `mob_destroy` (the members its
+    /// report names).
     ///
     /// A hidden member is one the caller's tools answer exactly as a member
     /// the mob does not hold: a tool that names it answers member not
@@ -14009,10 +14974,12 @@ impl MobHandle {
             Some(MobMemberEndpointStatus::Local(descriptor)) => Some(MobMemberPeerEndpoint {
                 descriptor,
                 owner: MobMemberEndpointOwner::Local,
+                wake_contact: self.peer_wake_contact().await,
             }),
             Some(MobMemberEndpointStatus::Host(descriptor)) => Some(MobMemberPeerEndpoint {
                 descriptor,
                 owner: MobMemberEndpointOwner::Host,
+                wake_contact: self.peer_wake_contact().await,
             }),
             Some(
                 MobMemberEndpointStatus::LocalUnavailable { .. }
@@ -14337,6 +15304,66 @@ impl MobHandle {
             .and_then(|entry| entry.member_ref.bridge_session_id().cloned())
     }
 
+    /// The members of this mob, live in this process, whose dispatched work
+    /// reports to `owner_session_id`, a session other than their own: the
+    /// members another session seated under its owner context (the member
+    /// spawn tools do) that have not been built under their own session
+    /// since. When that owner session's registration ends (its member is
+    /// retired, or released), their dispatches are refused until each is
+    /// released ([`Self::release_member`]) and woken, which builds it under
+    /// its own session.
+    ///
+    /// It reads the mob's live operation bindings, not the stored spawn
+    /// records, and acts on nothing. A member MobMachine holds Dormant (not
+    /// materialized in this process) is left out: its next wake reads its
+    /// owner again, and builds it under its own session once that owner has
+    /// ended. Sorted by identity.
+    pub async fn members_reporting_to_session(
+        &self,
+        owner_session_id: &SessionId,
+    ) -> Vec<AgentIdentity> {
+        #[cfg(feature = "runtime-adapter")]
+        {
+            let sessions = self
+                .session_ops_adapter
+                .sessions_reporting_to(owner_session_id);
+            let mut members = Vec::new();
+            for session_id in sessions {
+                let identity = self
+                    .roster
+                    .read()
+                    .await
+                    .list_all()
+                    .find(|entry| {
+                        entry
+                            .member_ref
+                            .bridge_session_id()
+                            .is_some_and(|bound| bound == &session_id)
+                    })
+                    .map(|entry| entry.agent_identity.clone());
+                let Some(identity) = identity else {
+                    continue;
+                };
+                // Residency is MobMachine state: a member the machine holds
+                // Dormant is not materialized in this process.
+                let dormant = super::boot_plan::domain_member_is_dormant(
+                    &self.machine_state_watch_rx.borrow(),
+                    &identity,
+                );
+                if !dormant {
+                    members.push(identity);
+                }
+            }
+            members.sort_by_key(ToString::to_string);
+            members
+        }
+        #[cfg(not(feature = "runtime-adapter"))]
+        {
+            let _ = owner_session_id;
+            Vec::new()
+        }
+    }
+
     /// Submit one already-bound governed input to a member's current
     /// session through its native admission.
     ///
@@ -14545,12 +15572,14 @@ impl MobHandle {
             llm_identity_applied_tx: None,
             // The governed delivery forwards its admission itself.
             admission_tx: None,
+            turn_context_refusal_tx: None,
             ack_mode: crate::mob_machine::SubmitWorkAckMode::IngressAccepted,
             content_attribution: crate::mob_machine::WorkContentAttribution::Conversational,
             // A governed input's requester is its own association's; the
             // member's native admission alone reads it.
             requester: None,
             sender_label: None,
+            operator_notice: None,
             // Governed input is bound to the session read above: the
             // admission refuses it if the member's binding moved since.
             expected_session_id: Some(session_id.clone()),
@@ -14559,6 +15588,7 @@ impl MobHandle {
                 admission_tx,
                 custody,
             })),
+            attention_continuation: None,
         });
         self.send_actor_command(|reply_tx| MobCommand::SubmitWork { payload, reply_tx })
             .await??;
@@ -14566,6 +15596,138 @@ impl MobHandle {
         let admission = admission_rx.await.map_err(|_| {
             MobError::Internal(
                 "governed input was admitted without its canonical admission".to_string(),
+            )
+        })?;
+        Ok(MemberTurnHandle {
+            receipt: MemberDeliveryReceipt {
+                identity: identity.clone(),
+                agent_runtime_id: runtime_id,
+                fence_token,
+                handling_mode,
+                // The handle answers it (`MemberTurnHandle::admission`).
+                admission: None,
+            },
+            session_id: Some(session_id),
+            completion_rx,
+            llm_identity_applied_rx: None,
+            admission: Some(admission),
+        })
+    }
+
+    /// Hand one WorkGraph attention continuation to a member's current
+    /// session through its native admission, as internal work of the mob.
+    ///
+    /// It is ordinary internal work to the mob: the same MobMachine
+    /// SubmitWork admission and ingress effect, the same per-member
+    /// admission lane, ordering and wake (a member that is seated and not
+    /// materialized is woken for it, as for any delivery of content); only
+    /// the realization admits the continuation instead of building a turn
+    /// from content. No prompt is ever built from it. The answer comes once
+    /// the member's session admitted the continuation: the handle carries
+    /// the session's canonical admission, which says whether an earlier
+    /// handover of the same continuation was matched. Everything else is a
+    /// refusal and nothing was handed over: a member hosted elsewhere or
+    /// without a session binding ([`MobError::UnsupportedForMode`]), a wake
+    /// that was refused or failed, a provisioner that admits no
+    /// continuation, and the session's own refusal
+    /// ([`MobError::MemberInputRefused`]).
+    ///
+    /// Its one caller is the mob's idle pursuit, which exists on native
+    /// targets only.
+    #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+    pub(crate) async fn start_attention_continuation(
+        &self,
+        identity: &AgentIdentity,
+        input: meerkat_runtime::ContinuationInput,
+    ) -> Result<MemberTurnHandle, MobError> {
+        if input.continuation_kind != meerkat_runtime::ContinuationKind::WorkgraphAttention {
+            return Err(MobError::Internal(
+                "only a WorkGraph attention continuation is handed over through this door"
+                    .to_string(),
+            ));
+        }
+        let handling_mode = input.handling_mode;
+        let domain_identity = AgentIdentity::from(identity.as_str());
+        let machine_state = self.machine_state_watch_rx.borrow().clone();
+        let Some((runtime_id, fence_token)) = machine_state
+            .member_runtime_material_for_identity(&mob_dsl::AgentIdentity::from_domain(
+                &domain_identity,
+            ))
+            .map(|material| material.to_domain_for_identity(&domain_identity))
+        else {
+            return Err(self
+                .resolve_submit_work_missing_runtime_rejection(
+                    identity,
+                    WorkOrigin::Internal,
+                    "start_attention_continuation",
+                )
+                .await);
+        };
+        let session_id =
+            Self::machine_bridge_session_id_for_identity(&domain_identity, &machine_state)
+                .ok_or_else(|| MobError::UnsupportedForMode {
+                    mode: crate::MobRuntimeMode::TurnDriven,
+                    reason: super::state::ATTENTION_CONTINUATION_NEEDS_LOCAL_SESSION.to_string(),
+                })?;
+        // The contract of this door: the continuation is the hand-over of a
+        // started attention turn, under that start's key. One that carries
+        // no readable start, or another key, is refused here, before
+        // anything is admitted: it would run as an ordinary input, which no
+        // check before dispatch keeps from being sent again.
+        if !super::state::attention_continuation_carries_its_start(&input) {
+            return Err(MobError::AttentionContinuationUnbound { session_id });
+        }
+        let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
+        let (admission_tx, admission_rx) = tokio::sync::oneshot::channel();
+        // The same SubmitWork admission, member lane and settlement as any
+        // internal work; only the realization carries the continuation.
+        let payload = Box::new(super::state::SubmitWorkPayload {
+            runtime_id: runtime_id.clone(),
+            fence_token,
+            work_ref: WorkRef::new(),
+            content: meerkat_core::types::ContentInput::Text(String::new()),
+            origin: WorkOrigin::Internal,
+            system_prompt: None,
+            injected_context: Vec::new(),
+            interaction_id: None,
+            objective_id: None,
+            handling_mode,
+            external_delivery_identity: None,
+            turn_metadata: None,
+            event_tx: None,
+            completion_tx: Some(completion_tx),
+            bounded_result_spec: None,
+            llm_identity_applied_tx: None,
+            // The continuation's delivery forwards its admission itself.
+            admission_tx: None,
+            // This hands over a started turn with no request-only context;
+            // it has no scheduled-wake refusal receiver.
+            turn_context_refusal_tx: None,
+            ack_mode: crate::mob_machine::SubmitWorkAckMode::IngressAccepted,
+            // Not read for a continuation: no turn request is built from it,
+            // so nothing is lowered from this value.
+            content_attribution: crate::mob_machine::WorkContentAttribution::Conversational,
+            requester: None,
+            sender_label: None,
+            // No operator notice: only host human input carries one, and
+            // a continuation is internal work of the mob.
+            operator_notice: None,
+            // Bound to the session read above: the admission refuses it if
+            // the member's binding moved since.
+            expected_session_id: Some(session_id.clone()),
+            governed_input: None,
+            attention_continuation: Some(Box::new(super::state::AttentionContinuationDelivery {
+                input,
+                admission_tx,
+            })),
+        });
+        self.send_actor_command(|reply_tx| MobCommand::SubmitWork { payload, reply_tx })
+            .await??;
+        // The member lane forwards the native admission before it answers.
+        let admission = admission_rx.await.map_err(|_| {
+            MobError::Internal(
+                "a WorkGraph attention continuation was admitted without its canonical admission"
+                    .to_string(),
             )
         })?;
         Ok(MemberTurnHandle {
@@ -14614,6 +15776,8 @@ impl MobHandle {
         tool_name: &str,
         authority_context: &MobToolAuthorityContext,
     ) -> Result<(), MobError> {
+        #[cfg(any(test, feature = "test-support"))]
+        run_operator_action_provenance_test_gate(&self.definition().id).await;
         match self
             .execute_machine_command(MobMachineCommand::RecordOperatorActionProvenance {
                 tool_name: tool_name.to_string(),
@@ -16944,6 +18108,18 @@ impl MobHandle {
     /// epoch, and capability record. A failed ceremony leaves the machine in
     /// the `Requested` bind phase; retrying `bind_host` is idempotent
     /// (DEC-P2-10) and `revoke_host` clears the window.
+    ///
+    /// A bind whose send made no connection to the host's address (nothing
+    /// listens there, the host does not answer within the send's wait, or
+    /// the address is one that is never dialled) is refused with
+    /// [`MobError::HostUnreachable`]: nothing was sent, the window stays
+    /// `Requested` and the mob keeps running. So does a first bind the host
+    /// refuses without changing anything (a wrong token, a host already
+    /// bound for this mob id by another supervisor): the answer is the
+    /// host's rejection, [`MobError::BridgeCommandRejected`]. A bind that the
+    /// host's address took and that got no usable answer has an uncertain
+    /// outcome, [`MobError::HostCommandOutcomeUncertain`]: the mob's actor
+    /// stops until a cold restart, after which the same bind is retried.
     pub async fn bind_host(&self, request: HostBindRequest) -> Result<HostBindReport, MobError> {
         self.send_actor_command(|reply_tx| MobCommand::BindHost {
             request: Box::new(request),
@@ -16989,6 +18165,23 @@ impl MobHandle {
     /// durable terminal receipt after disposing every materialized member;
     /// only then are the controlling machine facts and durable authority row
     /// cleared. Reply loss is retryable through the host's durable receipt.
+    ///
+    /// A revoke whose send made no connection to the host's address (the
+    /// host is down) is refused with [`MobError::HostUnreachable`]: nothing
+    /// was sent, the host stays bound and the mob keeps running. The refused
+    /// revoke stays started, and until it went through the mob treats the
+    /// host as being revoked: a bind of that host is refused; a supervisor
+    /// rotation and a destroy, reset or complete of the mob are refused as
+    /// unfinished; live-channel operations for the members placed on the
+    /// host are refused. The same revoke goes through once the host answers
+    /// at its address, and a restart of the controlling mob takes it up
+    /// again with nobody asking, pausing longer between tries (up to a
+    /// minute) while the host stays unreachable.
+    ///
+    /// A revoke that the host's address took and that got no usable answer
+    /// has an uncertain outcome, [`MobError::HostCommandOutcomeUncertain`]:
+    /// the mob's actor stops until a cold restart.
+    ///
     /// `host_id` is the canonical peer id from [`HostBindReport::host_id`].
     /// Returns the typed [`HostRevokeReport`] naming placements affected on
     /// the controlling side.
@@ -17475,7 +18668,7 @@ impl MobHandle {
             expected_session_id: None,
         });
         let admission = match self
-            .execute_machine_command(MobMachineCommand::SubmitWork(cmd))
+            .execute_submit_work(cmd, observers.turn_context_refusal_tx)
             .await?
         {
             MobMachineCommandResult::WorkReceipt { admission, .. } => admission,
@@ -18294,6 +19487,29 @@ impl MobHandle {
         handling_mode: HandlingMode,
         delivery_identity: crate::store::MobDeliveryIdentity,
     ) -> Result<WorkDeliveryReceipt, MobError> {
+        self.submit_work_with_delivery_identity_observed(
+            runtime_id,
+            fence_token,
+            spec,
+            handling_mode,
+            delivery_identity,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::submit_work_with_mode_and_delivery_identity`], with the
+    /// channel on which the actor tells its typed refusal of a turn context
+    /// on an autonomous lane.
+    async fn submit_work_with_delivery_identity_observed(
+        &self,
+        runtime_id: AgentRuntimeId,
+        fence_token: FenceToken,
+        spec: WorkSpec,
+        handling_mode: HandlingMode,
+        delivery_identity: crate::store::MobDeliveryIdentity,
+        turn_context_refusal_tx: Option<TurnContextRefusalSender>,
+    ) -> Result<WorkDeliveryReceipt, MobError> {
         delivery_identity.validate()?;
         let work_ref = WorkRef::for_delivery(
             &self.definition.id,
@@ -18317,7 +19533,7 @@ impl MobHandle {
             expected_session_id: None,
         });
         match self
-            .execute_machine_command(MobMachineCommand::SubmitWork(cmd))
+            .execute_submit_work(cmd, turn_context_refusal_tx)
             .await?
         {
             MobMachineCommandResult::WorkReceipt {
@@ -18331,6 +19547,63 @@ impl MobHandle {
             _ => Err(MobError::Internal(
                 "unexpected command result variant".into(),
             )),
+        }
+    }
+
+    /// Submit a scheduled wake's work under one stable caller-owned delivery
+    /// identity ([`Self::submit_work_with_mode_and_delivery_identity`]),
+    /// with the request-only context its host composed for the turn it
+    /// starts. `spec` is the work without that context.
+    ///
+    /// The context rides the turn where the member's delivery lane carries
+    /// one. An autonomous member's inbox delivery carries none: the mob
+    /// actor refuses such a submit when it validates it, before anything is
+    /// admitted, and tells this method so as a typed fact beside the
+    /// refusal. The work is then submitted again under the same delivery
+    /// identity, without the context, and the answer says
+    /// [`ScheduledWakeContext::NotCarried`]. Every other refusal is returned
+    /// as it is, another refusal of an autonomous member included. Which
+    /// lane carries a context is the actor's rule and is not read here, and
+    /// neither are the words of its refusal.
+    pub async fn submit_scheduled_wake(
+        &self,
+        runtime_id: AgentRuntimeId,
+        fence_token: FenceToken,
+        spec: WorkSpec,
+        context: meerkat_core::lifecycle::run_primitive::TurnRequestContext,
+        handling_mode: HandlingMode,
+        delivery_identity: crate::store::MobDeliveryIdentity,
+    ) -> Result<(WorkDeliveryReceipt, ScheduledWakeContext), MobError> {
+        let (refusal_tx, mut refusal_rx) = tokio::sync::oneshot::channel();
+        let submitted = self
+            .submit_work_with_delivery_identity_observed(
+                runtime_id.clone(),
+                fence_token,
+                spec.clone().with_transient_turn_context(context),
+                handling_mode,
+                delivery_identity.clone(),
+                Some(refusal_tx),
+            )
+            .await;
+        // The actor tells the fact before it answers, so it is here to read.
+        let context_refused = refusal_rx.try_recv().is_ok();
+        match submitted {
+            Ok(receipt) => Ok((receipt, ScheduledWakeContext::Carried)),
+            // Refused at validation, before anything was admitted, and the
+            // actor told why: the work is submitted without the context
+            // under the same delivery identity.
+            Err(_) if context_refused => self
+                .submit_work_with_delivery_identity_observed(
+                    runtime_id,
+                    fence_token,
+                    spec,
+                    handling_mode,
+                    delivery_identity,
+                    None,
+                )
+                .await
+                .map(|receipt| (receipt, ScheduledWakeContext::NotCarried)),
+            Err(error) => Err(error),
         }
     }
 
@@ -18407,6 +19680,29 @@ impl MobHandle {
         delivery_identity: crate::store::MobDeliveryIdentity,
         deadline: Instant,
     ) -> Result<WorkDeliveryReceipt, MobError> {
+        self.submit_work_at_scope_bounded_observed(
+            scope,
+            spec,
+            handling_mode,
+            delivery_identity,
+            deadline,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::submit_work_with_mode_and_delivery_identity_bounded`], with
+    /// the channel on which the actor tells its typed refusal of a turn
+    /// context on an autonomous lane.
+    async fn submit_work_at_scope_bounded_observed(
+        &self,
+        scope: &super::MemberDeliveryScope,
+        spec: WorkSpec,
+        handling_mode: HandlingMode,
+        delivery_identity: crate::store::MobDeliveryIdentity,
+        deadline: Instant,
+        turn_context_refusal_tx: Option<TurnContextRefusalSender>,
+    ) -> Result<WorkDeliveryReceipt, MobError> {
         self.require_scope_incarnation(scope).await?;
         delivery_identity.validate()?;
         let runtime_id = scope.runtime_id().clone();
@@ -18431,7 +19727,56 @@ impl MobHandle {
             content_attribution: crate::mob_machine::WorkContentAttribution::Conversational,
             expected_session_id: Some(scope.session_id().clone()),
         });
-        self.submit_work_command_bounded(cmd, deadline).await
+        self.submit_work_command_bounded_observed(cmd, deadline, turn_context_refusal_tx)
+            .await
+    }
+
+    /// [`Self::submit_scheduled_wake`] to the exact member session a host
+    /// captured with [`Self::capture_member_delivery_scope`], with a caller
+    /// deadline: the scope and deadline contract of
+    /// [`Self::submit_work_with_mode_and_delivery_identity_bounded`] holds
+    /// for the submit with the context and for the one without it, and both
+    /// share the one `deadline`. `spec` is the work without the context.
+    pub async fn submit_scheduled_wake_bounded(
+        &self,
+        scope: &super::MemberDeliveryScope,
+        spec: WorkSpec,
+        context: meerkat_core::lifecycle::run_primitive::TurnRequestContext,
+        handling_mode: HandlingMode,
+        delivery_identity: crate::store::MobDeliveryIdentity,
+        deadline: Instant,
+    ) -> Result<(WorkDeliveryReceipt, ScheduledWakeContext), MobError> {
+        let (refusal_tx, mut refusal_rx) = tokio::sync::oneshot::channel();
+        let submitted = self
+            .submit_work_at_scope_bounded_observed(
+                scope,
+                spec.clone().with_transient_turn_context(context),
+                handling_mode,
+                delivery_identity.clone(),
+                deadline,
+                Some(refusal_tx),
+            )
+            .await;
+        // The actor tells the fact before it answers, so it is here to read.
+        let context_refused = refusal_rx.try_recv().is_ok();
+        match submitted {
+            Ok(receipt) => Ok((receipt, ScheduledWakeContext::Carried)),
+            // Refused at validation, before anything was admitted, and the
+            // actor told why: the work is submitted without the context
+            // under the same delivery identity.
+            Err(_) if context_refused => self
+                .submit_work_at_scope_bounded_observed(
+                    scope,
+                    spec,
+                    handling_mode,
+                    delivery_identity,
+                    deadline,
+                    None,
+                )
+                .await
+                .map(|receipt| (receipt, ScheduledWakeContext::NotCarried)),
+            Err(error) => Err(error),
+        }
     }
 
     /// Submit conversational human input explicitly designated by a trusted host.
@@ -18672,13 +20017,27 @@ impl MobHandle {
         cmd: Box<crate::mob_machine::SubmitWorkCommand>,
         deadline: Instant,
     ) -> Result<WorkDeliveryReceipt, MobError> {
+        self.submit_work_command_bounded_observed(cmd, deadline, None)
+            .await
+    }
+
+    /// [`Self::submit_work_command_bounded`], with the channel on which the
+    /// actor tells its typed refusal of a turn context on an autonomous
+    /// lane.
+    async fn submit_work_command_bounded_observed(
+        &self,
+        cmd: Box<crate::mob_machine::SubmitWorkCommand>,
+        deadline: Instant,
+        turn_context_refusal_tx: Option<TurnContextRefusalSender>,
+    ) -> Result<WorkDeliveryReceipt, MobError> {
         let runtime_id = cmd.runtime_id.clone();
         let work_ref = cmd.work_ref.clone();
         let stage = WorkAdmissionStage::from_ack(cmd.ack_mode);
         // Generated SubmitWork authority admitted this exact session when one
         // was named (it refuses a moved binding as StaleSessionBinding).
         let session_id = cmd.expected_session_id.clone();
-        let payload = submit_work_payload(cmd)?;
+        let mut payload = submit_work_payload(cmd)?;
+        payload.turn_context_refusal_tx = turn_context_refusal_tx;
         self.send_actor_command_until(deadline, |reply_tx| MobCommand::SubmitWork {
             payload,
             reply_tx,
@@ -18749,6 +20108,108 @@ impl MobHandle {
     /// [`MemberAdmissionBacklogSnapshot`].
     pub fn member_admission_backlog(&self) -> MemberAdmissionBacklogSnapshot {
         self.member_admission_backlog.snapshot()
+    }
+
+    /// The limits in force on this mob's per-member admission lanes.
+    #[must_use]
+    pub const fn member_admission_limits(&self) -> MemberAdmissionLimits {
+        MemberAdmissionLimits {
+            lane_capacity: MEMBER_ADMISSION_LANE_CAPACITY,
+        }
+    }
+
+    /// The member's progress as MobMachine last recorded it, read from the
+    /// published machine state: it enters no actor queue, reads no session
+    /// and wakes no member, so it answers for every member of a large mob at
+    /// the cost of one roster read and one borrow.
+    ///
+    /// MobMachine records a member's progress when a status read
+    /// ([`Self::member_status`]) observes the member: the member's session
+    /// answers the read's execution snapshot within the time the read waits
+    /// for it. A member in a turn answers only when the turn ends, so a
+    /// read that meets it in a turn longer than that wait answers the run
+    /// state as the runtime holds it, with health unknown, and records
+    /// nothing. This is therefore as fresh as the last status read that
+    /// observed the member; `last_progress_at_ms` says when the member last
+    /// advanced. `None` when the machine holds no observation of the
+    /// member: no status read has observed it, or the mob holds no member
+    /// under the name. The machine keeps a
+    /// retired member's last record under its name until a member is next
+    /// spawned under it, so the record is answered only for a member the
+    /// roster lists: a retired member's name reads `None`. The roster read
+    /// is waited for, so `None` never stands for a roster that could not be
+    /// read. The wait is the roster lock's, so it can last as long as a
+    /// roster write does: the apply of a member wake holds the roster while
+    /// it restores the member, and a read that meets it answers after it.
+    /// A member the machine holds Dormant has no
+    /// run open here and reads as [`Self::member_status`] reads it, with no
+    /// observation needed.
+    ///
+    /// Observation only: nothing that decides routing, admission or
+    /// membership reads this.
+    #[must_use]
+    pub async fn member_recorded_progress(
+        &self,
+        member: &AgentIdentity,
+    ) -> Option<MemberProgressSnapshot> {
+        let dsl_identity = mob_dsl::AgentIdentity::from_domain(member);
+        // MobMachine keeps the last record under a name until a member is
+        // next spawned, recovered, seated or rotated under it, so a retired
+        // member's name still holds the retired member's record. Only a
+        // member the roster lists is answered. The roster read is waited
+        // for, as the member listing waits for it: a read that could not be
+        // made is never answered as "no record".
+        let listed = self.roster.read().await.get(member).is_some();
+        // Watch-borrow discipline: the guard is taken after the roster read
+        // and never crosses an await.
+        let state = self.machine_state_watch_rx.borrow();
+        if super::boot_plan::member_is_dormant(&state, &dsl_identity) {
+            return Some(super::actor::dormant_member_progress(&state, &dsl_identity));
+        }
+        state.member_last_observed_at_ms.get(&dsl_identity)?;
+        if !listed {
+            return None;
+        }
+        let run_state = if state
+            .member_run_open
+            .get(&dsl_identity)
+            .copied()
+            .unwrap_or(false)
+        {
+            MemberRunState::RunOpen
+        } else {
+            MemberRunState::Idle
+        };
+        let last_progress_event = match state.member_last_progress_event.get(&dsl_identity) {
+            Some(mob_dsl::MemberProgressEventKind::ExecutionAdvanced) => {
+                MemberProgressEvent::ExecutionAdvanced
+            }
+            Some(mob_dsl::MemberProgressEventKind::BecameIdle) => MemberProgressEvent::BecameIdle,
+            Some(mob_dsl::MemberProgressEventKind::Unchanged) | None => {
+                MemberProgressEvent::Unchanged
+            }
+        };
+        let health = match state.member_health_class.get(&dsl_identity) {
+            Some(mob_dsl::MemberHealthClass::Healthy) => MemberHealthClass::Healthy,
+            Some(mob_dsl::MemberHealthClass::Degraded) => MemberHealthClass::Degraded,
+            Some(mob_dsl::MemberHealthClass::Wedged) => MemberHealthClass::Wedged,
+            Some(mob_dsl::MemberHealthClass::Unknown) | None => MemberHealthClass::Unknown,
+        };
+        Some(MemberProgressSnapshot {
+            run_state,
+            in_flight_work: state
+                .member_in_flight_work
+                .get(&dsl_identity)
+                .copied()
+                .unwrap_or(0),
+            last_progress_at_ms: state
+                .member_last_progress_at_ms
+                .get(&dsl_identity)
+                .copied()
+                .unwrap_or(0),
+            last_progress_event,
+            health,
+        })
     }
 
     /// Always refused: per-unit cancellation is unsupported and nothing is cancelled.
@@ -19269,14 +20730,14 @@ impl MobHandle {
     #[cfg(all(test, feature = "runtime-adapter"))]
     pub(crate) async fn debug_inject_kickoff_outcome(
         &self,
-        agent_identity: AgentIdentity,
+        runtime_id: AgentRuntimeId,
         outcome: Result<
             meerkat_runtime::completion::CompletionOutcome,
             meerkat_runtime::completion::CompletionWaitError,
         >,
     ) -> Result<(), MobError> {
         self.send_actor_command(|ack_tx| MobCommand::KickoffOutcomeResolved {
-            agent_identity,
+            runtime_id,
             outcome,
             ack_tx,
         })
@@ -19457,6 +20918,65 @@ impl MobHandle {
         assert!(
             replaced.is_none(),
             "member status read test gate already armed for this identity"
+        );
+        (entered_rx, release_tx)
+    }
+
+    /// Hold the next [`Self::observe_idle`] of the mob `mob_id`, through any
+    /// handle in this process, before the mob's actor is asked. The first
+    /// receiver resolves when an observation reaches the gate; sending on
+    /// (or dropping) the returned sender lets it go on. Nothing else of the
+    /// mob is held: its actor serves every other command meanwhile. It lets
+    /// a row make one mob late for a read that asks several mobs. Exposed
+    /// only by test builds.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn arm_idle_observation_test_gate(
+        mob_id: MobId,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        // Keyed by mob: concurrently running tests each hold their own
+        // mob's observation.
+        let replaced = IDLE_OBSERVATION_TEST_GATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(mob_id, (entered_tx, release_rx));
+        assert!(
+            replaced.is_none(),
+            "idle observation test gate already armed for this mob"
+        );
+        (entered_rx, release_tx)
+    }
+
+    /// Hold the next operator provenance append of mob `mob_id`
+    /// ([`Self::record_operator_action_provenance`]) before it reaches the
+    /// mob's actor: what an append that waits behind a busy actor looks like
+    /// to its caller. The receiver resolves when an append reaches the gate;
+    /// sending on (or dropping) the returned sender lets it go on. Nothing
+    /// else of the mob is held. Exposed only by test builds.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn arm_operator_action_provenance_test_gate(
+        mob_id: MobId,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        // Keyed by mob: concurrently running tests each hold their own
+        // mob's append.
+        let replaced = OPERATOR_ACTION_PROVENANCE_TEST_GATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(mob_id, (entered_tx, release_rx));
+        assert!(
+            replaced.is_none(),
+            "operator action provenance test gate already armed for this mob"
         );
         (entered_rx, release_tx)
     }
@@ -21359,7 +22879,11 @@ impl MobHandle {
         let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
         let supervisor = self.clone();
         let child = fork.agent_identity.clone();
-        let supervisor_task = tokio::spawn(async move {
+        // Between the child's run and the command that ends a failed or
+        // overdue child only this task carries it: it holds a work guard
+        // from here to its end.
+        let work_guard = self.work_guards.take("detached_fork_child_supervisor");
+        let supervisor_task = tokio::spawn(work_guard.settled_after(async move {
             let wait = turn.wait_bounded(result_spec);
             let outcome = match max_run {
                 None => match wait.await {
@@ -21389,7 +22913,7 @@ impl MobHandle {
             // The forker may have stopped listening; the child's fate above
             // does not depend on it.
             let _ = outcome_tx.send(outcome);
-        });
+        }));
         // The supervisor now owns the run; the handle goes to the caller,
         // armed until the caller takes it.
         let run = ForkChildRun {
@@ -22909,6 +24433,73 @@ impl MobHandle {
             .await
     }
 
+    /// The mob's wake contact (see [`MobMemberPeerEndpoint::wake_contact`]):
+    /// the descriptor of the mob's supervisor runtime, whose inbox is served
+    /// for as long as the mob runs, at the address another process dials.
+    /// `None` when that runtime has no socket address.
+    async fn peer_wake_contact(&self) -> Option<TrustedPeerDescriptor> {
+        self.supervisor_bridge.routable_descriptor().await
+    }
+
+    /// The mob's verdict on a peer wake ask: a sender in another process,
+    /// whose verified signing key has the id `signer`, asks the mob to make
+    /// the member whose endpoint has the id `recipient` ready for an
+    /// envelope.
+    ///
+    /// The member is found by its endpoint's peer id; MobMachine then
+    /// decides whether one of that member's external peer edges names the
+    /// signer (`ResolvePeerWakeAdmission`). Answers the member of an ask the
+    /// mob admits. An ask for a peer id no member holds, from a signer no
+    /// edge names, or to a mob that is not running answers `None`; nothing
+    /// is changed either way.
+    pub(crate) async fn resolve_peer_wake_admission(
+        &self,
+        recipient: &meerkat_core::comms::PeerId,
+        signer: &meerkat_core::comms::PeerId,
+    ) -> Option<AgentIdentity> {
+        let recipient = mob_dsl::PeerId(recipient.as_str());
+        let signer = mob_dsl::PeerId(signer.as_str());
+        let member = self
+            .machine_state_watch_rx
+            .borrow()
+            .member_peer_ids
+            .iter()
+            .find_map(|(identity, peer_id)| (*peer_id == recipient).then(|| identity.clone()))?;
+        let effects = self
+            .apply_machine_input_effects(mob_dsl::MobMachineInput::ResolvePeerWakeAdmission {
+                agent_identity: member.clone(),
+                signer_peer_id: signer.clone(),
+            })
+            .await
+            .ok()?;
+        effects
+            .into_iter()
+            .any(|effect| {
+                matches!(
+                    effect,
+                    mob_dsl::MobMachineEffect::PeerWakeAdmissionResolved {
+                        agent_identity,
+                        signer_peer_id,
+                        linked: true,
+                    } if agent_identity == member && signer_peer_id == signer
+                )
+            })
+            .then(|| AgentIdentity::from(member.0.as_str()))
+    }
+
+    /// Wake `identity` for a peer wake ask the mob admitted
+    /// ([`Self::resolve_peer_wake_admission`]): `WakeMember` with cause
+    /// PeerDelivery, as a peer send in this process applies it. Its own
+    /// verdict stands: a member that is live already stays as it is, and a
+    /// wake in flight is joined.
+    pub(crate) async fn wake_member_for_peer_delivery(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Result<(), MobError> {
+        self.wake_member(identity, mob_dsl::MemberWakeCause::PeerDelivery)
+            .await
+    }
+
     /// Apply `WakeMember` for `identity` and wait for its answer. The live
     /// session probe is the observation that MobMachine's drift arm needs for
     /// a member it holds Live whose materialization is gone; it decides
@@ -22956,7 +24547,10 @@ impl MobHandle {
     /// has nothing to release. Refused retryably
     /// ([`MobError::LifecycleOperationPending`]) while it is being woken,
     /// while its runtime binding has not landed yet (right after a spawn),
-    /// or while it has work in flight: nothing is closed or interrupted. A
+    /// while it has work in flight, or while another call is closing its
+    /// registration and that close does not end within the bound of a
+    /// member's retire: nothing is closed or interrupted by this call. The
+    /// release waits for such a close, so it may take up to that bound. A
     /// placed member, and a member wired to a placed member (which reaches
     /// it only while it is live), is refused with
     /// [`MobError::UnsupportedForMode`].
@@ -22971,15 +24565,69 @@ impl MobHandle {
     /// discard the session it keeps, and its next delivery could not wake it
     /// on that session. A host that releases idle members to free memory
     /// frees nothing on such a service.
+    ///
+    /// A release that closes the member's registration ends the operations
+    /// its reporters run under it (the members whose dispatched work reports
+    /// to its session): each reporter is refused until its host releases it
+    /// by name ([`Self::release_member_from_operation_owner`]); waking the
+    /// member again does not rebind them.
     pub async fn release_member(&self, identity: &AgentIdentity) -> Result<(), MobError> {
+        self.release_member_detailed(identity).await.map(|_| ())
+    }
+
+    /// [`Self::release_member`], answering what the release did: the
+    /// member's live registration was closed, or the call released nothing.
+    /// It records nothing about the owner the member's dispatched work
+    /// reports to ([`Self::release_member_from_operation_owner`] does).
+    pub async fn release_member_detailed(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Result<MemberReleaseDetail, MobError> {
+        self.send_member_release(identity, super::state::MemberReleaseKind::Resting)
+            .await
+    }
+
+    /// The host's release of `identity` from an operation owner that ended.
+    ///
+    /// A member whose dispatched work reports to another member's session is
+    /// held once that session's member ended: an explicit resume does not
+    /// rebuild it until its host releases it. This is that release. It does
+    /// what [`Self::release_member`] does, with the same refusals, and
+    /// records the release for the member incarnation that sat when the call
+    /// was admitted: its runtime id and fence on its session, read in the
+    /// actor step that admits the call. A member that was rotated before the
+    /// release applied is not released from its owner: the answer is
+    /// [`MemberReleaseDetail::Stale`] and the hold stands for the
+    /// incarnation that sits now. Nothing is recorded for a member that has
+    /// no session.
+    ///
+    /// Answers [`MemberReleaseDetail::Released`] when the member's live
+    /// registration was closed or its release was newly recorded, and
+    /// [`MemberReleaseDetail::NothingToRelease`] otherwise.
+    pub async fn release_member_from_operation_owner(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Result<MemberReleaseDetail, MobError> {
+        self.send_member_release(
+            identity,
+            super::state::MemberReleaseKind::FromOperationOwner,
+        )
+        .await
+    }
+
+    async fn send_member_release(
+        &self,
+        identity: &AgentIdentity,
+        kind: super::state::MemberReleaseKind,
+    ) -> Result<MemberReleaseDetail, MobError> {
         let agent_identity = identity.clone();
         self.send_actor_command(move |reply_tx| MobCommand::ReleaseMember {
             agent_identity,
             scope: None,
+            kind,
             reply_tx,
         })
         .await?
-        .map(|_| ())
     }
 
     /// [`Self::release_member`] for exactly the member incarnation `scope`
@@ -22996,11 +24644,55 @@ impl MobHandle {
         &self,
         scope: &super::MemberDeliveryScope,
     ) -> Result<super::ReleaseOutcome, MobError> {
+        self.release_member_at_scope_detailed(scope)
+            .await
+            .map(|detail| match detail {
+                MemberReleaseDetail::Stale => super::ReleaseOutcome::Stale,
+                MemberReleaseDetail::Released | MemberReleaseDetail::NothingToRelease => {
+                    super::ReleaseOutcome::Released
+                }
+            })
+    }
+
+    /// [`Self::release_member_at_scope`], answering what the release did:
+    /// the member's live registration was closed, the call released
+    /// nothing, or the scope is not current. It records nothing about the
+    /// owner the member's dispatched work reports to
+    /// ([`Self::release_member_from_operation_owner_at_scope`] does).
+    pub async fn release_member_at_scope_detailed(
+        &self,
+        scope: &super::MemberDeliveryScope,
+    ) -> Result<MemberReleaseDetail, MobError> {
+        self.send_member_release_at_scope(scope, super::state::MemberReleaseKind::Resting)
+            .await
+    }
+
+    /// [`Self::release_member_from_operation_owner`] for exactly the member
+    /// incarnation `scope` names, checked as
+    /// [`Self::release_member_at_scope`] checks it. A scope that is not
+    /// current answers [`MemberReleaseDetail::Stale`]: nothing is released
+    /// and nothing is recorded.
+    pub async fn release_member_from_operation_owner_at_scope(
+        &self,
+        scope: &super::MemberDeliveryScope,
+    ) -> Result<MemberReleaseDetail, MobError> {
+        self.send_member_release_at_scope(
+            scope,
+            super::state::MemberReleaseKind::FromOperationOwner,
+        )
+        .await
+    }
+
+    async fn send_member_release_at_scope(
+        &self,
+        scope: &super::MemberDeliveryScope,
+        kind: super::state::MemberReleaseKind,
+    ) -> Result<MemberReleaseDetail, MobError> {
         // A scope from another incarnation of this mob names no member of
         // this one.
         match self.require_scope_incarnation(scope).await {
             Ok(()) => {}
-            Err(MobError::IncarnationMismatch { .. }) => return Ok(super::ReleaseOutcome::Stale),
+            Err(MobError::IncarnationMismatch { .. }) => return Ok(MemberReleaseDetail::Stale),
             Err(error) => return Err(error),
         }
         let agent_identity = scope.agent_identity().clone();
@@ -23008,6 +24700,7 @@ impl MobHandle {
         self.send_actor_command(move |reply_tx| MobCommand::ReleaseMember {
             agent_identity,
             scope: Some(scope),
+            kind,
             reply_tx,
         })
         .await?
@@ -23962,6 +25655,74 @@ impl MemberHandle {
         .await
     }
 
+    /// Submit a scheduled wake: external work under one caller-stable durable
+    /// admission identity, queued, with the request-only context its host
+    /// composed for the turn it starts.
+    ///
+    /// The context rides the turn where the member's delivery lane carries
+    /// one. An autonomous member's inbox delivery carries none: the mob
+    /// actor refuses such a send when it validates it, before anything is
+    /// admitted, and tells this method so as a typed fact beside the
+    /// refusal. This method then makes the released delivery
+    /// ([`Self::send_with_render_metadata_and_external_identity`]) under
+    /// the same identity, without the context, and answers
+    /// [`ScheduledWakeContext::NotCarried`]. Every other refusal is
+    /// returned as it is, another refusal of an autonomous member included.
+    /// Which lane carries a context is the actor's rule and is not read
+    /// here, and neither are the words of its refusal.
+    pub async fn send_scheduled_wake(
+        &self,
+        content: impl Into<meerkat_core::types::ContentInput>,
+        render_metadata: Option<RenderMetadata>,
+        identity: crate::store::MobExternalDeliveryIdentity,
+        context: meerkat_core::lifecycle::run_primitive::TurnRequestContext,
+    ) -> Result<ScheduledWakeContext, MobError> {
+        let content = content.into();
+        let with_context = RuntimeTurnMetadata {
+            render_metadata: render_metadata.clone(),
+            transient_turn_context: Some(context),
+            ..Default::default()
+        };
+        let (refusal_tx, mut refusal_rx) = tokio::sync::oneshot::channel();
+        let sent = self
+            .mob
+            .external_turn_for_member(
+                self.agent_identity.clone(),
+                content.clone(),
+                HandlingMode::Queue,
+                Some(with_context),
+                Some(identity.clone()),
+                MemberTurnObservers {
+                    turn_context_refusal_tx: Some(refusal_tx),
+                    ..Default::default()
+                },
+            )
+            .await;
+        // The actor tells the fact before it answers, so it is here to read.
+        let context_refused = refusal_rx.try_recv().is_ok();
+        match sent {
+            Ok(_) => Ok(ScheduledWakeContext::Carried),
+            // Refused at validation, before anything was admitted, and the
+            // actor told why: the released delivery is made under the same
+            // identity.
+            Err(_) if context_refused => {
+                tracing::info!(
+                    member = %self.agent_identity,
+                    "a scheduled wake reaches an autonomous member without its request-only context: the member's inbox delivery carries none"
+                );
+                self.send_with_render_metadata_and_external_identity(
+                    content,
+                    HandlingMode::Queue,
+                    render_metadata,
+                    identity,
+                )
+                .await
+                .map(|_| ScheduledWakeContext::NotCarried)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Start an external member turn with host-owned runtime options and an
     /// optional live event stream.
     ///
@@ -23993,6 +25754,7 @@ impl MemberHandle {
                     completion_tx: Some(completion_tx),
                     bounded_result_spec: None,
                     llm_identity_applied_tx: Some(llm_identity_applied_tx),
+                    turn_context_refusal_tx: None,
                 },
             )
             .await?;
@@ -24044,6 +25806,7 @@ impl MemberHandle {
                     completion_tx: Some(completion_tx),
                     bounded_result_spec: Some(result_spec),
                     llm_identity_applied_tx: Some(llm_identity_applied_tx),
+                    turn_context_refusal_tx: None,
                 },
             )
             .await?;
@@ -24090,6 +25853,7 @@ impl MemberHandle {
                     completion_tx,
                     bounded_result_spec: None,
                     llm_identity_applied_tx: None,
+                    turn_context_refusal_tx: None,
                 },
             )
             .await?;
@@ -25993,6 +27757,183 @@ mod tests {
         );
     }
 
+    /// A superseded terminal is an internal error at the two public readers
+    /// of an exact-turn completion: no typed public answer is defined for it.
+    /// Each answers the same text, which names no input, the bounded one
+    /// inside its plumbing failure with the admitted session.
+    #[test]
+    fn a_superseded_terminal_is_an_internal_error_at_the_public_readers() {
+        let session_id = SessionId::new();
+        let input_id = meerkat_core::lifecycle::InputId::new();
+        let later = meerkat_core::lifecycle::InputId::new();
+        let superseded = || ExactTurnCompletion {
+            session_id: session_id.clone(),
+            terminal: ExactTurnTerminal::Superseded {
+                input_id: input_id.clone(),
+                superseded_by: later.clone(),
+            },
+        };
+        let names_no_input = |text: &str| {
+            !text.contains(&input_id.to_string()) && !text.contains(&later.to_string())
+        };
+
+        match legacy_exact_turn_result(superseded()) {
+            Err(MobError::Internal(text)) => {
+                assert_eq!(text, SUPERSEDED_TURN_HAS_NO_PUBLIC_ANSWER);
+                assert!(names_no_input(&text), "{text}");
+            }
+            other => panic!("expected an internal error, got {other:?}"),
+        }
+
+        let spec = BoundedResultSpec::new("superseded", 64).expect("bounded spec");
+        match bounded_exact_turn_result(superseded(), &session_id, &spec) {
+            Err(BoundedTurnFailure::CompletionPlumbing {
+                admitted_session_id,
+                error: MobError::Internal(text),
+            }) => {
+                assert_eq!(admitted_session_id, session_id);
+                assert_eq!(text, SUPERSEDED_TURN_HAS_NO_PUBLIC_ANSWER);
+                assert!(names_no_input(&text), "{text}");
+            }
+            other => panic!("expected a plumbing failure, got {other:?}"),
+        }
+    }
+
+    /// The superseded terminal is made in one place, the completion adapter,
+    /// from the typed wait answer; nothing else in the provisioner makes
+    /// one. Which doors can hand out a turn that ends this way is another
+    /// row's: only the mob's own hand-over of a continuation can, since a
+    /// governed input is admitted through the exact-prompt contract.
+    #[test]
+    fn the_superseded_terminal_is_made_in_one_place_from_the_typed_wait_answer() {
+        // The needles are built from parts so this row's own text is not
+        // what it finds.
+        let provisioner_source = include_str!("provisioner.rs");
+        let start = provisioner_source
+            .find("fn runtime_completion_to_exact_turn")
+            .expect("exact runtime completion adapter");
+        let end = provisioner_source[start..]
+            .find("fn runtime_completion_to_mob_result")
+            .map(|offset| start + offset)
+            .expect("next adapter boundary");
+        let exact_adapter = &provisioner_source[start..end];
+        let made = ["ExactTurnTerminal::", "Superseded {"].concat();
+        let answer = ["CompletionWaitError::", "Superseded {"].concat();
+        assert_eq!(
+            exact_adapter.matches(&made).count(),
+            1,
+            "the adapter makes the superseded terminal once"
+        );
+        assert!(
+            exact_adapter.contains(&answer),
+            "the superseded terminal is made from the typed wait answer"
+        );
+        // Product code names the terminal by its path from this module; the
+        // provisioner's own rows name it through an import. The file has
+        // product code after its first test module, so the whole file is
+        // read.
+        let made_by_path = ["super::handle::ExactTurnTerminal::", "Superseded {"].concat();
+        assert_eq!(
+            provisioner_source.matches(&made_by_path).count(),
+            1,
+            "the provisioner makes a superseded terminal at one place"
+        );
+        assert!(
+            exact_adapter.contains(&made_by_path),
+            "that place is the completion adapter"
+        );
+    }
+
+    /// A member's governed input is admitted through the exact-prompt replay
+    /// contract and through no other: every governed admission of the
+    /// provisioner that reaches the runtime's admission names that contract.
+    /// The runtime refuses every input that is no prompt under it, so a
+    /// governed-input door hands no continuation to a member.
+    #[test]
+    fn a_governed_input_is_admitted_through_the_exact_prompt_contract_only() {
+        // The whole file is read: its product code continues after its
+        // first test module. The needles are built from parts so this
+        // row's own text is not what it finds.
+        let provisioner_source = include_str!("provisioner.rs");
+        let governed = ["async fn admit_", "governed_input("].concat();
+        let admits = ["admit_runtime_input_with_", "replay_policy("].concat();
+        let exact_prompt = ["InputReplayPolicy::", "ExactPrompt"].concat();
+        let key_only = ["InputReplayPolicy::", "KeyOnly"].concat();
+        let mut admitting = 0;
+        for (start, _) in provisioner_source.match_indices(&governed) {
+            // One method: to the first closing brace at a method's depth.
+            let rest = &provisioner_source[start + governed.len()..];
+            let end = rest.find("\n    }\n").unwrap_or(rest.len());
+            let body = &rest[..end];
+            if !body.contains(&admits) {
+                continue;
+            }
+            admitting += 1;
+            assert!(
+                body.contains(&exact_prompt),
+                "a governed admission that reaches the runtime names the exact-prompt contract"
+            );
+            assert!(
+                !body.contains(&key_only),
+                "a governed admission never names the key-only contract"
+            );
+        }
+        assert_eq!(
+            admitting, 1,
+            "one governed admission of the provisioner reaches the runtime's admission"
+        );
+    }
+
+    /// A WorkGraph attention continuation is internal work of the mob and
+    /// carries no operator notice: only host human input carries one. The
+    /// hand-over's payload states none, and the one admission of a
+    /// continuation that reaches the runtime's admission hands it none.
+    #[test]
+    fn an_attention_continuation_is_handed_over_with_no_operator_notice() {
+        // The whole files are read; the needles are built from parts so
+        // this row's own text is not what it finds.
+        let provisioner_source = include_str!("provisioner.rs");
+        let continuation = ["async fn admit_", "attention_continuation("].concat();
+        let admits = ["admit_runtime_input_with_", "replay_policy("].concat();
+        let mut admitting = 0;
+        for (start, _) in provisioner_source.match_indices(&continuation) {
+            // One method: to the first closing brace at a method's depth.
+            let rest = &provisioner_source[start + continuation.len()..];
+            let end = rest.find("\n    }\n").unwrap_or(rest.len());
+            let body = &rest[..end];
+            let Some(call_at) = body.find(&admits) else {
+                continue;
+            };
+            admitting += 1;
+            let call = &body[call_at..];
+            let arguments = &call[..call.find("\n        )").expect("the end of the call")];
+            // The call's last two arguments are the custody and the
+            // operator notice.
+            let last_two: Vec<&str> = arguments.lines().rev().take(2).map(str::trim).collect();
+            assert_eq!(
+                last_two,
+                vec!["None,", "None,"],
+                "a continuation is admitted with no custody and no operator notice: {arguments}"
+            );
+        }
+        assert_eq!(
+            admitting, 1,
+            "one admission of a continuation reaches the runtime's admission"
+        );
+
+        let handle_source = include_str!("handle.rs");
+        let door = ["async fn start_", "attention_continuation("].concat();
+        let start = handle_source.find(&door).expect("the hand-over's door");
+        let rest = &handle_source[start..];
+        let end = rest.find("\n    }\n").unwrap_or(rest.len());
+        let stated = ["operator_", "notice: None,"].concat();
+        assert_eq!(
+            rest[..end].matches(&stated).count(),
+            1,
+            "the hand-over's payload states no operator notice"
+        );
+    }
+
     #[test]
     fn exact_turn_bounded_path_has_no_observational_or_clock_fallback() {
         let handle_source = include_str!("handle.rs");
@@ -26133,6 +28074,44 @@ static MEMBER_STATUS_READ_TEST_GATE: std::sync::Mutex<
     std::collections::BTreeMap<AgentIdentity, MemberStatusReadTestGate>,
 > = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Armed gates of [`MobHandle::arm_idle_observation_test_gate`], one per
+/// mob.
+#[cfg(any(test, feature = "test-support"))]
+static IDLE_OBSERVATION_TEST_GATE: std::sync::Mutex<
+    std::collections::BTreeMap<MobId, MemberStatusReadTestGate>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(any(test, feature = "test-support"))]
+async fn run_idle_observation_test_gate(mob_id: &MobId) {
+    let armed = IDLE_OBSERVATION_TEST_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(mob_id);
+    if let Some((entered_tx, release_rx)) = armed {
+        let _ = entered_tx.send(());
+        let _ = release_rx.await;
+    }
+}
+
+/// Armed gates of [`MobHandle::arm_operator_action_provenance_test_gate`],
+/// one per mob.
+#[cfg(any(test, feature = "test-support"))]
+static OPERATOR_ACTION_PROVENANCE_TEST_GATE: std::sync::Mutex<
+    std::collections::BTreeMap<MobId, MemberStatusReadTestGate>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(any(test, feature = "test-support"))]
+async fn run_operator_action_provenance_test_gate(mob_id: &MobId) {
+    let armed = OPERATOR_ACTION_PROVENANCE_TEST_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(mob_id);
+    if let Some((entered_tx, release_rx)) = armed {
+        let _ = entered_tx.send(());
+        let _ = release_rx.await;
+    }
+}
+
 /// Where a test holds one member turn admission (see
 /// [`MobHandle::arm_member_turn_admission_test_gate`]).
 #[cfg(any(test, feature = "test-support"))]
@@ -26179,4 +28158,54 @@ async fn run_member_status_read_test_gate(identity: &AgentIdentity) {
         let _ = entered_tx.send(());
         let _ = release_rx.await;
     }
+}
+
+/// What a guard of the roster answered
+/// ([`MobHandle::while_member_generation`],
+/// [`MobHandle::while_member_generation_known_ended`]).
+///
+/// Three answers. "Not so" is a fact, read under the roster's read side.
+/// "The roster is being changed" is the absence of one: the read side could
+/// not be taken at that moment, nothing was read, and the same call can be
+/// made again. A caller that tells its own caller "this holds no longer"
+/// for the first must not say it for the second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+#[non_exhaustive]
+pub enum RosterGuard<T> {
+    /// What the guard asks for held under the roster's read side, and the
+    /// operation ran once inside it: its result.
+    Ran(T),
+    /// The roster's read side was taken, and what the guard asks for does
+    /// not hold. The operation did not run.
+    NotSo,
+    /// The roster's read side could not be taken at this moment: a roster
+    /// change, of any member, is in progress. Nothing was read and the
+    /// operation did not run.
+    RosterChanging,
+}
+
+/// What a mob knows of the end of one placement of a member
+/// ([`MobHandle::member_generation_ended`]).
+///
+/// Four answers. Three are read from the mob's record under the roster's
+/// read side. "The roster is being changed" is the absence of a reading:
+/// the read side could not be taken at that moment, and the same call can
+/// be made again. It is never "cannot tell", which is what the record
+/// decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+#[non_exhaustive]
+pub enum MemberGenerationEnd {
+    /// The mob knows that the placement was once held and has ended.
+    Ended,
+    /// The placement stands.
+    Stands,
+    /// The mob read its record, and the record does not say: an identity
+    /// it never placed, a generation above every one it placed, a
+    /// principal that may not read the machine's state.
+    CannotTell,
+    /// The roster's read side could not be taken at this moment: a roster
+    /// change, of any member, is in progress. Nothing was read.
+    RosterChanging,
 }

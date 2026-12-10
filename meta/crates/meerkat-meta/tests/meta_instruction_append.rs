@@ -755,13 +755,49 @@ fn child_root_released(outcome: &meerkat_meta::ChildMobStandDownOutcome) -> bool
 /// The wait a reopen makes (`support/custody_wait.rs`) lasts until nothing
 /// holds the execution custody: a shared lock on the custody file, released
 /// a while later from another thread, keeps the wait until that release. With
-/// no holder the wait returns at once. Where the kernel's lock table cannot
-/// name the file (btrfs subvolumes, overlayfs) nothing can be read, and the
-/// wait returns at once while the lock is held too.
+/// no holder the wait returns at once.
+///
+/// What the row asserts is chosen by what the wait's own readings saw, which
+/// the wait reports, and by nothing else. A wait that read the holder and
+/// then three free readings in a row must have lasted the whole hold, by the
+/// row's own clock against the 400 ms it holds the lock. That is the proof
+/// that the wait lasts until the release, and it fails when the wait reports
+/// a release the row has not made. That such a wait ends once the lock is
+/// free is its own report: it ended on its free readings, and a wait that
+/// still names a holder at its bound says so and fails the row. A wait that
+/// read no holder must have returned at once: it made no pause between its
+/// readings, which the wait counts where it pauses. That outcome, and a wait
+/// that could not make a reading, prove nothing of the release: where the
+/// kernel's lock table cannot name the file (btrfs subvolumes, overlayfs)
+/// nothing can be read, and one reading can skip a held entry (the kernel
+/// hands the table out a page at a time and resumes by position). Such a run
+/// passes and says so in a printed line.
+///
+/// The three readings made before the wait are printed and decide nothing:
+/// beside a wait that read no holder they tell whether a reading could name
+/// the holder here.
+///
+/// No assertion is an upper bound on elapsed time: "at once" is that the
+/// wait made no pause, which a host that is slow over the lock table does
+/// not change. The times are printed.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reopen_waits_until_the_execution_custody_is_released() {
+    use custody_wait::CustodyWait;
+
     const HELD_FOR: Duration = Duration::from_millis(400);
+    /// The readings of the lock table printed before the wait, as many as
+    /// the wait asks free in a row.
+    const TABLE_READINGS: usize = 3;
+    /// What one reading said: a failed read is also a custody file whose
+    /// metadata could not be read.
+    fn reading_words(reading: Option<bool>) -> &'static str {
+        match reading {
+            Some(true) => "named a holder",
+            Some(false) => "named none",
+            None => "the read failed",
+        }
+    }
     let temp = tempfile::tempdir().unwrap();
     let mut custody = temp
         .path()
@@ -777,38 +813,184 @@ async fn a_reopen_waits_until_the_execution_custody_is_released() {
         .expect("create the custody file");
     held.lock_shared()
         .expect("hold the custody as a hosted runtime does");
-    let readable = custody_wait::custody_holder_named(Path::new(&custody)) == Some(true);
+    let readings: [Option<bool>; TABLE_READINGS] =
+        std::array::from_fn(|_| custody_wait::custody_holder_named(Path::new(&custody)));
+    let before = readings.map(reading_words).join(", ");
+    eprintln!("the lock table's readings of the held custody before the wait: {before}");
 
     let started = std::time::Instant::now();
     let release = std::thread::spawn(move || {
         std::thread::sleep(HELD_FOR);
         drop(held);
     });
-    custody_wait::predecessor_custody_released(temp.path()).await;
+    let (outcome, pauses) = custody_wait::predecessor_custody_wait_counted(temp.path()).await;
     let waited = started.elapsed();
-    if readable {
-        assert!(
+    eprintln!(
+        "the wait's own outcome: {outcome:?} ({}) after {waited:?} and {pauses} pauses",
+        outcome_words(outcome)
+    );
+    match outcome {
+        // The wait ended on its free readings, not at its bound: that is
+        // what this outcome says, and a host's speed does not change it.
+        CustodyWait::HeldThenReleased => assert!(
             waited >= HELD_FOR,
             "the wait ended after {waited:?}, before the holder released"
-        );
-        assert!(
-            waited < Duration::from_secs(5),
-            "the wait went on for {waited:?} after the holder released"
-        );
-    } else {
-        assert!(
-            waited < HELD_FOR,
-            "a lock the table cannot name was waited on for {waited:?}"
-        );
+        ),
+        CustodyWait::NeverSeen => {
+            assert_eq!(
+                pauses, 0,
+                "a wait that read no holder paused {pauses} times, so it did not return at \
+                 once ({waited:?} after the row's clock started)"
+            );
+            eprintln!("{}", release_not_observed_line(outcome, waited, &before));
+        }
+        CustodyWait::Unavailable => {
+            eprintln!("{}", release_not_observed_line(outcome, waited, &before));
+        }
+        CustodyWait::TimedOut => panic!(
+            "the wait still named a holder at its bound, {waited:?} after its start, though \
+             the holder released after {HELD_FOR:?}"
+        ),
     }
     release.join().expect("the holder's thread");
 
     let started = std::time::Instant::now();
-    custody_wait::predecessor_custody_released(temp.path()).await;
+    let (outcome, pauses) = custody_wait::predecessor_custody_wait_counted(temp.path()).await;
     let waited = started.elapsed();
+    eprintln!(
+        "with no holder the wait's own outcome: {outcome:?} ({}) after {waited:?} and \
+         {pauses} pauses",
+        outcome_words(outcome)
+    );
     assert!(
-        waited < Duration::from_secs(1),
-        "with no holder the wait took {waited:?}"
+        matches!(outcome, CustodyWait::NeverSeen | CustodyWait::Unavailable),
+        "with no holder the wait reported {outcome:?}"
+    );
+    // At once: the wait did not pause between its readings, whatever each
+    // reading took.
+    assert_eq!(
+        pauses, 0,
+        "with no holder the wait paused {pauses} times in {waited:?}, so it did not return \
+         at once"
+    );
+}
+
+/// What a wait saw, in words (`support/custody_wait.rs`).
+fn outcome_words(outcome: custody_wait::CustodyWait) -> &'static str {
+    match outcome {
+        custody_wait::CustodyWait::HeldThenReleased => {
+            "a reading named a holder, then three readings in a row named none"
+        }
+        custody_wait::CustodyWait::NeverSeen => "no reading named a holder",
+        custody_wait::CustodyWait::Unavailable => "a reading could not be made",
+        custody_wait::CustodyWait::TimedOut => "a holder was still named at the bound",
+    }
+}
+
+/// The line the custody wait row prints when its wait did not observe the
+/// release: what the wait saw instead, what the readings made `before` the
+/// wait said (they show a holder the table named and the wait did not read),
+/// and that the run proves nothing of the release.
+fn release_not_observed_line(
+    outcome: custody_wait::CustodyWait,
+    waited: Duration,
+    before: &str,
+) -> String {
+    format!(
+        "the wait did not observe the release ({}, {} ms after the row's clock started; the \
+         readings made before the wait: {before}); this run is no proof that the wait lasts \
+         until the release",
+        outcome_words(outcome),
+        waited.as_millis()
+    )
+}
+
+/// The control of the wait: on scripted readings, with no lock table and no
+/// file, the wait's loop (`support/custody_wait.rs`) reports what those
+/// readings were, takes exactly as many as it needs, and pauses once after
+/// each reading that names a holder and never after another. A wait that
+/// ignored a holder it read would report on the first script that it read
+/// none, after three readings, and fail here; so would a wait that paused
+/// after a free reading.
+#[tokio::test]
+async fn a_reopen_wait_reports_what_its_own_readings_saw() {
+    use custody_wait::CustodyWait;
+
+    const HELD: Option<bool> = Some(true);
+    const FREE: Option<bool> = Some(false);
+    const FAILED: Option<bool> = None;
+    /// The wait's loop on `script`: what it reported, how many readings it
+    /// took, and how many pauses it made. A reading asked past the script's
+    /// end is one that could not be made: it ends a wait that asks for it,
+    /// and shows in the count.
+    async fn wait_on(bound: Duration, script: &[Option<bool>]) -> (CustodyWait, usize, usize) {
+        let mut taken = 0;
+        let (outcome, pauses) = custody_wait::wait_for_release(bound, || {
+            let reading = script.get(taken).copied().unwrap_or(FAILED);
+            taken += 1;
+            reading
+        })
+        .await;
+        (outcome, taken, pauses)
+    }
+    let bound = Duration::from_secs(10);
+
+    assert_eq!(
+        wait_on(bound, &[HELD, HELD, FREE, FREE, FREE]).await,
+        (CustodyWait::HeldThenReleased, 5, 2),
+        "a holder read, then three free readings in a row"
+    );
+    assert_eq!(
+        wait_on(bound, &[FREE, FREE, HELD, FREE, FREE, FREE]).await,
+        (CustodyWait::HeldThenReleased, 6, 1),
+        "a holder read after two free readings is not ignored"
+    );
+    assert_eq!(
+        wait_on(bound, &[HELD, FREE, FREE, HELD, FREE, FREE, FREE]).await,
+        (CustodyWait::HeldThenReleased, 7, 2),
+        "the free readings count again from zero after a holder"
+    );
+    assert_eq!(
+        wait_on(bound, &[FREE, FREE, FREE]).await,
+        (CustodyWait::NeverSeen, 3, 0),
+        "three free readings and no holder, with no pause"
+    );
+    assert_eq!(
+        wait_on(bound, &[HELD, FAILED]).await,
+        (CustodyWait::Unavailable, 2, 1),
+        "a reading that could not be made ends the wait, a holder read before it or not"
+    );
+    assert_eq!(
+        wait_on(bound, &[FAILED]).await,
+        (CustodyWait::Unavailable, 1, 0),
+        "a first reading that could not be made"
+    );
+    assert_eq!(
+        wait_on(Duration::ZERO, &[HELD]).await,
+        (CustodyWait::TimedOut, 1, 0),
+        "a holder still named at the bound"
+    );
+
+    // The line the row prints for a wait that did not observe the release.
+    assert_eq!(
+        release_not_observed_line(
+            CustodyWait::NeverSeen,
+            Duration::from_millis(2),
+            "named a holder, named none, the read failed"
+        ),
+        "the wait did not observe the release (no reading named a holder, 2 ms after the row's \
+         clock started; the readings made before the wait: named a holder, named none, the \
+         read failed); this run is no proof that the wait lasts until the release"
+    );
+    assert_eq!(
+        release_not_observed_line(
+            CustodyWait::Unavailable,
+            Duration::from_millis(7),
+            "named none, named none, named none"
+        ),
+        "the wait did not observe the release (a reading could not be made, 7 ms after the \
+         row's clock started; the readings made before the wait: named none, named none, \
+         named none); this run is no proof that the wait lasts until the release"
     );
 }
 
@@ -3430,11 +3612,13 @@ async fn the_record_carries_the_specs_sections_only() {
     rig.shutdown().await;
 }
 
-/// A model that takes a system instruction only ahead of the conversation:
-/// the change is recorded, the step answers `applies_after_compaction`, the
-/// agent's next run carries no entry, and the status read says why.
+/// A model that takes a system instruction only ahead of the conversation
+/// takes a change at its next run, as every other model does: the change is
+/// recorded, the step answers `applies_at_next_run`, the agent's next run
+/// carries the entry ahead of the conversation, with no compaction, and the
+/// status read says the change is in effect.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_leading_prefix_only_model_answers_applies_after_compaction() {
+async fn a_leading_prefix_only_model_takes_the_change_at_its_next_run() {
     let temp = tempfile::tempdir().unwrap();
     let mut rig = boot(temp.path(), &fresh_mob_id(), vec![configured_spec(&[])]).await;
     rig.create_spec(created_spec_on("prefix", &["Keep ALPHA records."]))
@@ -3450,19 +3634,51 @@ async fn a_leading_prefix_only_model_answers_applies_after_compaction() {
     assert_eq!(
         rig.after_update(&["Keep ALPHA records."], &["Keep BETA records."])
             .await,
-        InstructionOutcome::AppliesAfterCompaction
+        InstructionOutcome::AppliesAtNextRun
     );
     rig.recorded(CREATED).await;
-    rig.turn(CREATED, "SECOND-TURN").await;
-    assert!(
-        entries(&rig.request_messages("SECOND-TURN")).is_empty(),
-        "no entry is appended after conversation rows for such a model"
-    );
     let status = rig.status(CREATED).await;
     assert_eq!(
         status["members"][0]["slots"][0]["state"],
-        json!({"state": "pending", "reason": "leading_prefix_only_lowering"}),
-        "the status read says why the change is pending: {status:#?}"
+        json!({"state": "pending", "reason": "awaiting_run_start"}),
+        "the recorded change waits for the agent's next run: {status:#?}"
+    );
+    rig.turn(CREATED, "SECOND-TURN").await;
+    let request = rig.request_messages("SECOND-TURN");
+    let carried = entries(&request);
+    assert_eq!(
+        carried
+            .iter()
+            .filter(|entry| carries(entry, &["Keep BETA records."]))
+            .count(),
+        1,
+        "the next run carries the updated entry exactly once: {carried:#?}"
+    );
+    let conversation = request
+        .iter()
+        .position(|message| message["role"] != "system")
+        .expect("the request holds conversation rows");
+    assert!(
+        conversation > 1
+            && request[conversation..]
+                .iter()
+                .all(|message| message["role"] != "system"),
+        "every system row, the entry included, stands ahead of the conversation: {request:#?}"
+    );
+    assert!(
+        request[conversation..].iter().any(|message| {
+            message["role"] == "user"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("FIRST-TURN"))
+        }),
+        "the conversation is the one the agent had: nothing was compacted: {request:#?}"
+    );
+    let status = rig.status(CREATED).await;
+    assert_eq!(
+        status["members"][0]["slots"][0]["state"]["state"],
+        json!("effective"),
+        "the status read says the change is in effect: {status:#?}"
     );
     rig.shutdown().await;
 }
@@ -3474,7 +3690,7 @@ async fn a_leading_prefix_only_model_answers_applies_after_compaction() {
 async fn an_update_during_a_run_in_flight_answers_by_the_agents_model() {
     for (profile, expected) in [
         ("worker", InstructionOutcome::AppliesAtNextRun),
-        ("prefix", InstructionOutcome::AppliesAfterCompaction),
+        ("prefix", InstructionOutcome::AppliesAtNextRun),
     ] {
         let temp = tempfile::tempdir().unwrap();
         let mut rig = boot(temp.path(), &fresh_mob_id(), vec![configured_spec(&[])]).await;

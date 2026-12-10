@@ -12,6 +12,7 @@ machine! {
         state {
             lifecycle_phase: AuthPhase,
             entity_statuses: Map<String, String>,
+            statuses_at_drain: Map<String, String>,
             entity_seq: Map<String, u64>,
             next_seq: u64,
             active_count: u64,
@@ -19,6 +20,7 @@ machine! {
 
         init(Active) {
             entity_statuses = EmptyMap,
+            statuses_at_drain = EmptyMap,
             entity_seq = EmptyMap,
             next_seq = 0,
             active_count = 0,
@@ -112,7 +114,7 @@ machine! {
         transition StartDrain {
             on input Drain
             guard { self.lifecycle_phase == Phase::Active }
-            update {}
+            update { self.statuses_at_drain = self.entity_statuses; }
             to Draining
         }
 
@@ -131,5 +133,45 @@ machine! {
             update {}
             to Active
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assigning_a_map_field_keeps_the_source_and_copies_its_entries() {
+        let mut authority = MapKeyedAuthorityAuthority::new();
+        let id = "worker".to_owned();
+        MapKeyedAuthorityMutator::apply(
+            &mut authority,
+            AuthInput::Register {
+                entity_id: id.clone(),
+            },
+        )
+        .expect("register before taking the snapshot");
+        MapKeyedAuthorityMutator::apply(&mut authority, AuthInput::Drain)
+            .expect("copy statuses at drain");
+        let state = authority.state();
+        assert_eq!(
+            state.entity_statuses.get(&id).map(String::as_str),
+            Some("registered")
+        );
+        assert_eq!(state.statuses_at_drain, state.entity_statuses);
+
+        MapKeyedAuthorityMutator::apply(
+            &mut authority,
+            AuthInput::Remove {
+                entity_id: id.clone(),
+            },
+        )
+        .expect("remove the live entry");
+        let state = authority.state();
+        assert!(!state.entity_statuses.contains_key(&id));
+        assert_eq!(
+            state.statuses_at_drain.get(&id).map(String::as_str),
+            Some("registered")
+        );
     }
 }

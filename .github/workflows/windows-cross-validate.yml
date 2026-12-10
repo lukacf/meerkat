@@ -19,7 +19,7 @@ jobs:
     name: Cross-compile Windows binaries on Linux
     runs-on: ubuntu-24.04
     # Same build as release.yml's build_binaries_windows_cross; see its measured durations.
-    timeout-minutes: 150
+    timeout-minutes: 240
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:

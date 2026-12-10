@@ -64,6 +64,39 @@ machine! {
             // classification so the abandonment is a machine fact, never a
             // silent drop.
             stale_completion_arrivals: u64,
+            // Latest wins among overdue occurrences, a choice of the catch-up
+            // misfire policy the occurrence was planned under. Where it is
+            // set, a never-claimed Pending occurrence ends Superseded when a
+            // later occurrence of the same schedule and revision is due too,
+            // and `superseded_by_occurrence` names that occurrence, beside
+            // its own revision in `superseded_by_revision`. The store
+            // observes which later occurrence is due; this machine decides.
+            // A state stored before these fields recovers as false and None:
+            // every occurrence it holds fires as before.
+            overdue_latest_only: bool,
+            superseded_by_occurrence: Option<OccurrenceId>,
+            // How many due times of its schedule this occurrence stands for.
+            // Under latest only the planner resumes at the newest due time
+            // that has passed, so the due times between its cursor and that
+            // one are never planned: the occurrence planned for it is
+            // admitted with how many they were (PlanStandsFor, beside its
+            // PlanOccurrence). When the occurrence is claimed for the
+            // first time, its claimer states every due time its wake
+            // replaces: those never planned, each occurrence that ended
+            // for it, and what each of those stood for in turn
+            // (RecordReplacedDueTimes, beside its Claim), and the count is
+            // raised to that number. It never falls and is set by no other
+            // input. Absent when the occurrence stands for none, and on
+            // every occurrence stored before the field.
+            missed_due_times: Option<u64>,
+            // A schedule can name a condition its host checks when an
+            // occurrence is delivered. The host reports whether it is met
+            // (ResolveCondition) and this machine decides what follows: an
+            // occurrence whose condition is not met ends Skipped without a
+            // dispatch ever starting. Such a skip carries no failure class,
+            // so this member is its typed reason. A state stored before the
+            // member recovers as false.
+            condition_not_met: bool,
         }
 
         init(Pending) {
@@ -109,6 +142,10 @@ machine! {
             late_completion_resolution = None,
             late_completion_detail = None,
             stale_completion_arrivals = 0,
+            overdue_latest_only = false,
+            superseded_by_occurrence = None,
+            missed_due_times = None,
+            condition_not_met = false,
         }
 
         terminal [Completed, Skipped, Misfired, Superseded, DeliveryFailed]
@@ -307,6 +344,54 @@ machine! {
                 admission_evidence: Enum<AdmissionEvidence>,
                 at_utc_ms: u64
             },
+            // Latest wins among overdue occurrences. The store's claim scan
+            // observes a later occurrence that is due and still pending, and
+            // states its id, its schedule, its revision and its due time. The
+            // occurrence authority decides: only an occurrence planned with
+            // the choice, never claimed and still Pending ends Superseded,
+            // and only by an occurrence of its own schedule and revision that
+            // is due later than it and due by now.
+            SupersedeByLaterDue {
+                later_occurrence_id: OccurrenceId,
+                later_schedule_id: ScheduleId,
+                later_schedule_revision: u64,
+                later_due_at_utc_ms: u64,
+                at_utc_ms: u64
+            },
+            // What a planned occurrence stands for under its schedule's
+            // overdue choice: whether the schedule fires the newest only,
+            // and how many due times that were never planned this
+            // occurrence stands for. It is the companion of PlanOccurrence,
+            // which keeps its released members: the planner applies it
+            // after the plan, under one hold of the machine and in the
+            // plan's own write, so no stored occurrence shows the state
+            // between the two. The machine admits the choice only beside
+            // a misfire policy that catches up and a count only under the
+            // choice, never a count of zero. Appended last: no existing
+            // input's discriminant moves.
+            PlanStandsFor {
+                overdue_latest_only: bool,
+                missed_due_times: Option<u64>
+            },
+            // Latest only: every due time the wake of this occurrence
+            // replaces, as the store counted them in the claim's own
+            // transaction. It is the companion of Claim, which keeps its
+            // released members: the claimer applies it right after the
+            // first claim, under one hold of the machine and in the
+            // claim's own write. The machine admits it only on an
+            // occurrence claimed for the first time whose dispatch has
+            // not started, so no count exists without its claim.
+            // Appended last.
+            RecordReplacedDueTimes { replaced_due_times: u64 },
+            // The host's verdict on the condition the occurrence's schedule
+            // names, reported while the occurrence is claimed and before
+            // its dispatch starts. The host says only met or not met; the
+            // machine decides what follows. Appended last.
+            ResolveCondition {
+                met: bool,
+                detail: Option<String>,
+                at_utc_ms: u64
+            },
         }
 
         effect OccurrenceLifecycleEffect {
@@ -404,8 +489,46 @@ machine! {
             !is_live_claim_phase(self.lifecycle_phase) || self.claimed_by != None
         }
 
+        // Every superseded occurrence records a revision, as before. One
+        // that a later due occurrence replaced (latest wins) records the
+        // revision it ended under, its own, and names that occurrence in
+        // `superseded_by_occurrence`: a reader of an earlier release recovers
+        // it as a well-formed superseded occurrence.
         invariant superseded_records_revision {
             self.lifecycle_phase != Phase::Superseded || self.superseded_by_revision != None
+        }
+
+        invariant superseded_by_occurrence_only_when_superseded {
+            self.superseded_by_occurrence == None || self.lifecycle_phase == Phase::Superseded
+        }
+
+        invariant superseded_by_occurrence_ends_under_its_own_revision {
+            self.superseded_by_occurrence == None
+            || (
+                self.superseded_by_revision != None
+                && self.superseded_by_revision.get("value") == self.schedule_revision
+            )
+        }
+
+        invariant superseded_by_occurrence_only_under_latest_only {
+            self.superseded_by_occurrence == None || self.overdue_latest_only == true
+        }
+
+        invariant latest_only_only_under_catch_up_within {
+            self.overdue_latest_only == false
+                || self.misfire_policy == MisfirePolicy::CatchUpWithin
+        }
+
+        invariant missed_due_times_only_under_latest_only {
+            self.missed_due_times == None || self.overdue_latest_only == true
+        }
+
+        invariant condition_not_met_only_when_skipped {
+            self.condition_not_met == false || self.lifecycle_phase == Phase::Skipped
+        }
+
+        invariant missed_due_times_is_never_zero {
+            self.missed_due_times != Some(0)
         }
 
         invariant delivery_failed_records_failure_class {
@@ -484,7 +607,10 @@ machine! {
             per_phase [Pending, Claimed, Dispatching, AwaitingCompletion, Completed, Skipped, Misfired, Superseded, DeliveryFailed]
             on input ClassifyTransitionFailure { refusal_kind, trigger }
             guard "plan_rejected" {
-                trigger == OccurrenceLifecycleInputVariant::PlanOccurrence
+                (
+                    trigger == OccurrenceLifecycleInputVariant::PlanOccurrence
+                    || trigger == OccurrenceLifecycleInputVariant::PlanStandsFor
+                )
                 && (
                     refusal_kind == OccurrenceTransitionFailureRefusalKind::GuardRejected
                     || refusal_kind == OccurrenceTransitionFailureRefusalKind::NoMatchingTransition
@@ -721,6 +847,7 @@ machine! {
                     || trigger == OccurrenceLifecycleInputVariant::ResolveReclaimExhausted
                     || trigger == OccurrenceLifecycleInputVariant::ResolveUnprovenLateNotAdmitted
                     || trigger == OccurrenceLifecycleInputVariant::Supersede
+                    || trigger == OccurrenceLifecycleInputVariant::SupersedeByLaterDue
                 )
                 && (
                     refusal_kind == OccurrenceTransitionFailureRefusalKind::GuardRejected
@@ -825,6 +952,7 @@ machine! {
                 && self.target_materialized_session_id == None
                 && self.completed_at_utc_ms == None
                 && self.superseded_by_revision == None
+                && self.superseded_by_occurrence == None
                 && misfire_deadline_utc_ms >= due_at_utc_ms
             }
             update {
@@ -870,6 +998,13 @@ machine! {
                 self.late_completion_resolution = None;
                 self.late_completion_detail = None;
                 self.stale_completion_arrivals = 0;
+                // A plan starts as an occurrence of a schedule that fires
+                // each overdue one and stands for no missed due time.
+                // The choice and a count arrive by PlanStandsFor.
+                self.overdue_latest_only = false;
+                self.superseded_by_occurrence = None;
+                self.missed_due_times = None;
+                self.condition_not_met = false;
             }
             to Pending
         }
@@ -2574,6 +2709,159 @@ machine! {
             guard { self.lifecycle_phase == Phase::Superseded }
             update {}
             to Superseded
+        }
+
+        // --- Latest wins among overdue occurrences ---
+        //
+        // Only a never-claimed Pending occurrence: one that was claimed
+        // before may have reached its target, and its outcome belongs to the
+        // reclaim rules. The later occurrence must be due, so an occurrence
+        // is never ended for one that cannot fire yet. No acknowledgement
+        // goes to the schedule: its account is of revision supersessions.
+        // There is no arm from any other phase: the store offers this only
+        // for a Pending row inside its own scan, and a refusal fails that
+        // row closed.
+        transition SupersedeByLaterDueFromPending {
+            on input SupersedeByLaterDue {
+                later_occurrence_id,
+                later_schedule_id,
+                later_schedule_revision,
+                later_due_at_utc_ms,
+                at_utc_ms
+            }
+            guard {
+                self.lifecycle_phase == Phase::Pending
+                && self.overdue_latest_only == true
+                && self.attempt_count == 0
+                && later_occurrence_id != self.occurrence_id
+                && later_schedule_id == self.schedule_id
+                && later_schedule_revision == self.schedule_revision
+                && later_due_at_utc_ms > self.due_at_utc_ms
+                && later_due_at_utc_ms <= at_utc_ms
+            }
+            update {
+                self.superseded_by_occurrence = Some(later_occurrence_id);
+                self.superseded_by_revision = Some(self.schedule_revision);
+                self.completed_at_utc_ms = Some(at_utc_ms);
+                self.receipt_recorded_at_utc_ms = Some(at_utc_ms);
+                self.receipt_stage = Some(DeliveryReceiptStage::Superseded);
+                self.receipt_failure_class = None;
+                self.receipt_detail = None;
+            }
+            to Superseded
+            emit Superseded
+        }
+
+        // --- What a plan stands for, and what a wake replaces (appended inputs) ---
+        //
+        // PlanOccurrence and Claim keep their released members. What the
+        // planner and the claimer state beyond them arrives here, applied
+        // by the same caller act beside the released input: after the
+        // plan, and after the first claim. Neither says anything to the
+        // outside.
+
+        // Only an occurrence as its plan left it: Pending, never claimed,
+        // with no choice and no count yet. The newest only is a choice
+        // among the occurrences a catch-up window holds, and a count is
+        // carried only under it.
+        transition PlanStandsForFromPending {
+            on input PlanStandsFor { overdue_latest_only, missed_due_times }
+            guard {
+                self.lifecycle_phase == Phase::Pending
+                && self.attempt_count == 0
+                && self.claimed_by == None
+                && self.superseded_by_occurrence == None
+                && self.overdue_latest_only == false
+                && self.missed_due_times == None
+                && (missed_due_times == None || overdue_latest_only == true)
+                && missed_due_times != Some(0)
+                && (overdue_latest_only == false
+                    || self.misfire_policy == MisfirePolicy::CatchUpWithin)
+            }
+            update {
+                self.overdue_latest_only = overdue_latest_only;
+                self.missed_due_times = missed_due_times;
+            }
+            to Pending
+        }
+
+        // The count of what the wake replaces belongs to the first claim:
+        // it is admitted only on an occurrence that is Claimed for the
+        // first time and whose dispatch has not started, planned under
+        // latest only, never zero, and never below what the occurrence
+        // already stands for. A Pending occurrence refuses it, so no
+        // count exists without its claim; a reclaim refuses it, so the
+        // number is never restated; and once the dispatch has started
+        // the wake's facts are fixed.
+        transition RecordReplacedDueTimesFromClaimed {
+            on input RecordReplacedDueTimes { replaced_due_times }
+            guard {
+                self.lifecycle_phase == Phase::Claimed
+                && self.attempt_count == 1
+                && self.delivery_correlation_id == None
+                && self.dispatched_at_utc_ms == None
+                && self.receipt_stage == None
+                && self.overdue_latest_only == true
+                && replaced_due_times > 0
+                && (self.missed_due_times == None
+                    || self.missed_due_times.get("value") <= replaced_due_times)
+            }
+            update {
+                self.missed_due_times = Some(replaced_due_times);
+            }
+            to Claimed
+        }
+        // A refused count has no refusal class of its own: the released
+        // claim refusal classes keep their released guards, and a class
+        // for it would be one more transition for each phase. The claim
+        // it came with is refused with it, and the caller is answered
+        // that the refusal has no class.
+
+        // The condition's verdict belongs to a claimed occurrence whose
+        // dispatch has not started: a Pending occurrence, one that is being
+        // dispatched and an ended one refuse it, so a verdict can neither
+        // end an occurrence that is in flight nor one nobody claimed. A
+        // condition that is met changes nothing: the occurrence stays
+        // claimed and its claimer goes on to the dispatch.
+        transition ConditionMetFromClaimed {
+            on input ResolveCondition { met, detail, at_utc_ms }
+            guard {
+                self.lifecycle_phase == Phase::Claimed
+                && self.delivery_correlation_id == None
+                && self.dispatched_at_utc_ms == None
+                && self.receipt_stage == None
+            }
+            guard "met" { met == true }
+            to Claimed
+        }
+
+        // A condition that is not met ends the occurrence Skipped, with a
+        // skip receipt and no failure class: nothing failed. It never
+        // fires, and `condition_not_met` says why it was skipped.
+        transition ConditionNotMetSkipsFromClaimed {
+            on input ResolveCondition { met, detail, at_utc_ms }
+            guard {
+                self.lifecycle_phase == Phase::Claimed
+                && self.delivery_correlation_id == None
+                && self.dispatched_at_utc_ms == None
+                && self.receipt_stage == None
+            }
+            guard "not_met" { met == false }
+            update {
+                self.condition_not_met = true;
+                self.failure_detail = detail;
+                self.completed_at_utc_ms = Some(at_utc_ms);
+                self.receipt_recorded_at_utc_ms = Some(at_utc_ms);
+                self.receipt_stage = Some(DeliveryReceiptStage::Skipped);
+                self.receipt_failure_class = None;
+                self.receipt_detail = detail;
+                self.claimed_by = None;
+                self.lease_expires_at_utc_ms = None;
+                self.claim_token = None;
+                self.delivery_correlation_id = None;
+            }
+            to Skipped
+            emit Skipped
         }
     }
 }

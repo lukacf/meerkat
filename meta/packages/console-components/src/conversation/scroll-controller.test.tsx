@@ -189,6 +189,18 @@ describe("conversation scroll intent", () => {
     expect(screen.getByTestId("mode")).toHaveTextContent("reading-history");
     selection.removeAllRanges();
   });
+  // A typed key moves the caret of a text field, and the browser announces that at the field itself. It selects
+  // nothing in the transcript, so the document's selection is not read for it: that read makes the browser lay the
+  // page out at once when a streamed token has just changed it, on every key.
+  test("a caret that moves in a text field reads no selection, and a change of the document's selection is still read", () => {
+    render(<><Harness /><textarea data-testid="composer" /></>);
+    const read = vi.spyOn(document, "getSelection");
+    fireEvent(screen.getByTestId("composer"), new Event("selectionchange", { bubbles: true }));
+    expect(read).not.toHaveBeenCalled();
+    expect(screen.getByTestId("mode")).toHaveTextContent("following-end");
+    fireEvent(document, new Event("selectionchange"));
+    expect(read).toHaveBeenCalledTimes(1);
+  });
   test("pointer interaction captures a browser-revealed position before a focus render can restore the old anchor", () => {
     const view = render(<Harness />);
     const viewport = screen.getByTestId("viewport");

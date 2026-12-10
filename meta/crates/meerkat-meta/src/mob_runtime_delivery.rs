@@ -159,10 +159,11 @@ impl MobRuntimeDelivery {
     /// once armed, the delivery owner commits each notice that approval owner
     /// owes the hosting domain of this inbox's store into this inbox, and
     /// confirms it against that owner when a governed runtime admits it
-    /// (Meerkat's `ConsentNoticeProjector`). It also installs the runtime's
-    /// runless-terminal hint on this delivery's bindings, so a parked consent
-    /// whose admitted notice input ended without a run is settled by the next
-    /// round. The gateway passes exactly the issuer of the host's review
+    /// (Meerkat's `ConsentNoticeProjector`). The armed owner hears the
+    /// runtime's runless-terminal hint on this delivery's bindings, with or
+    /// without an issuer, so a parked consent whose admitted notice input
+    /// ended without a run is settled by the next round. The gateway passes
+    /// exactly the issuer of the host's review
     /// (`BoundOperationReview::consent_notice_issuer`). A store without a
     /// hosting domain scopes no consent, so nothing is owed there and nothing
     /// is composed. Without an issuer, the default, no consent notice is
@@ -298,17 +299,20 @@ impl MobRuntimeDelivery {
             None,
         )
         .with_continuation_bindings(Arc::clone(&self.bindings));
+        // Each terminal the runtime makes readable without a run (a queued
+        // input cancelled, superseded or coalesced, a stop, a retirement
+        // with no run in flight) is routed into the source changes this
+        // owner subscribes to, whether or not a consent notice issuer is
+        // composed: no run settles and no attachment commits then, so
+        // nothing else would retry a delivery the owner holds blocked. The
+        // hint holds these bindings weakly.
+        self.bindings.announce_runless_input_terminals_of(&runtime);
         // The same owner, over the same inbox, also projects the consent
-        // notices the host's issuer owes, when there is one.
+        // notices the host's issuer owes, when there is one. A round that
+        // settles a parked consent whose admitted notice input ended without
+        // a run starts on that same hint.
         let host = Arc::new(match self.consent_notice_projector(&runtime) {
-            Some(projector) => {
-                // A round that settles a parked consent whose admitted notice
-                // input ended without a run starts on the runtime's runless
-                // terminal hint, routed into the source changes this owner
-                // subscribes to. The hint holds these bindings weakly.
-                self.bindings.announce_runless_input_terminals_of(&runtime);
-                host.with_consent_notices(projector)
-            }
+            Some(projector) => host.with_consent_notices(projector),
             None => host,
         });
         let handle = self
@@ -510,6 +514,7 @@ impl ContinuationSourceAnnouncer {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
@@ -804,7 +809,11 @@ mod tests {
         let storage = spec.storage.clone();
         let spec = spec.with_runtime_delivery(MobRuntimeDelivery::new(store, fixture.jobs));
         assert!(matches!(
-            MobRuntime::prepare(spec).await,
+            MobRuntime::prepare(
+                spec,
+                crate::unified_runtime::work_order_exchange_host::WorkOrderHostPart::StandsAlone
+            )
+            .await,
             Err(MobRuntimeError::Delivery(
                 MobRuntimeDeliveryError::CompositionChanged
             ))
@@ -880,9 +889,12 @@ mod tests {
         let spec = spec
             .with_host_job_source(host)
             .expect("a selected delivery");
-        let (runtime, pending) = MobRuntime::prepare(spec)
-            .await
-            .expect("prepare with the host's job source");
+        let (runtime, pending) = MobRuntime::prepare(
+            spec,
+            crate::unified_runtime::work_order_exchange_host::WorkOrderHostPart::StandsAlone,
+        )
+        .await
+        .expect("prepare with the host's job source");
         assert!(pending.is_none());
         let state = runtime
             .process
@@ -971,9 +983,12 @@ mod tests {
         let spec = spec.with_child_application_tool_policy(
             meerkat_core::ApplicationToolPolicyBinding::Unmanaged,
         );
-        let (runtime, pending) = MobRuntime::prepare(spec)
-            .await
-            .expect("prepare after policy replacement");
+        let (runtime, pending) = MobRuntime::prepare(
+            spec,
+            crate::unified_runtime::work_order_exchange_host::WorkOrderHostPart::StandsAlone,
+        )
+        .await
+        .expect("prepare after policy replacement");
         assert!(pending.is_none());
         let current = runtime
             .process
@@ -1023,7 +1038,11 @@ mod tests {
             .expect("owner")
             .with_runtime_delivery(fixture.delivery.clone());
         assert!(matches!(
-            MobRuntime::prepare(spec).await,
+            MobRuntime::prepare(
+                spec,
+                crate::unified_runtime::work_order_exchange_host::WorkOrderHostPart::StandsAlone
+            )
+            .await,
             Err(MobRuntimeError::Delivery(
                 MobRuntimeDeliveryError::AlreadyArmed(_)
             ))
@@ -1171,7 +1190,12 @@ mod tests {
             if !identity_first {
                 spec.identity_runtime_slot = None;
             }
-            let (runtime, pending) = MobRuntime::prepare(spec).await.expect("prepare restore");
+            let (runtime, pending) = MobRuntime::prepare(
+                spec,
+                crate::unified_runtime::work_order_exchange_host::WorkOrderHostPart::StandsAlone,
+            )
+            .await
+            .expect("prepare restore");
             assert!(fixture.delivery.is_running(), "owner is armed on return");
             let state = runtime
                 .process
@@ -1905,5 +1929,740 @@ mod tests {
             "both notices are receipted with the inputs they were admitted as"
         );
         runtime.handle().shutdown().await.expect("shutdown");
+    }
+
+    /// The armed owner hears its runtime's runless input terminals whether
+    /// or not a consent notice issuer is composed.
+    mod runless_terminals_without_an_issuer {
+        use super::*;
+
+        /// A continuation for `key`, queued for its owner.
+        fn continuation(key: &str) -> meerkat::ContinuationDelivery {
+            meerkat::ContinuationDelivery {
+                key: meerkat::ContinuationKey::new(key).expect("key"),
+                result: meerkat::ContinuationResultRef {
+                    producer: meerkat::ContinuationProducer::Host {
+                        namespace: "tasks".into(),
+                    },
+                    producer_id: "op-1".into(),
+                    result_digest: "sha256:result".into(),
+                    summary: None,
+                },
+                body: "result".into(),
+                handling: meerkat::ContinuationHandling::Queue,
+            }
+        }
+
+        /// A delivery the owner holds blocked is retried when an accepted
+        /// input of its runtime ends without a run, on a delivery composed
+        /// without a consent notice issuer. The row commits a continuation
+        /// for a member address no session serves, which the owner holds
+        /// blocked, and has a second continuation admitted into a registered
+        /// session no executor serves, where it stays a queued input. Once
+        /// the owner is quiet, the runtime cancels that queued input: no run
+        /// settles, no attachment commits and nothing is committed to the
+        /// inbox, so only the runtime's runless-terminal hint can wake the
+        /// owner, whose next pass asks for the blocked address again.
+        #[tokio::test]
+        async fn a_blocked_delivery_is_retried_when_a_queued_input_ends_without_a_run() {
+            let dir = tempfile::tempdir().expect("temp");
+            let fixture = memory_fixture(dir.path());
+            let session = meerkat_core::types::SessionId::new();
+            fixture
+                .machine
+                .register_session(session.clone())
+                .await
+                .expect("register the destination session");
+            let runtime = MobRuntime::bootstrap(fixture.spec)
+                .await
+                .expect("first boot");
+            let mut passes = owner_passes(&fixture.delivery);
+
+            let unserved = meerkat::member_delivery_address(
+                "team",
+                "6a1d3c58-2f0e-4b7a-9c41-8e5d2b0f7a13"
+                    .parse()
+                    .expect("canonical mob incarnation id"),
+                "worker",
+                1,
+            )
+            .expect("address");
+            fixture
+                .delivery
+                .inbox()
+                .submit(
+                    &unserved,
+                    meerkat_runtime::RuntimeDeliverySubmission::new(
+                        meerkat_runtime::RuntimeDeliveryId::new("continuation:member").expect("id"),
+                        meerkat_runtime::RuntimeDeliveryKind::Continuation,
+                        "host:tasks",
+                        1,
+                        "task-unserved",
+                        serde_json::to_vec(&continuation("task-unserved")).expect("encode"),
+                    )
+                    .expect("submission"),
+                )
+                .await
+                .expect("commit the row for the unserved address");
+            tokio::time::timeout(
+                EVENT_GUARD,
+                passes.wait_for(|pass| pass.blocked_runtimes.contains(&unserved)),
+            )
+            .await
+            .expect("the owner holds the unserved address blocked")
+            .expect("owner pass channel open");
+
+            let continuations = meerkat::ContinuationOwnerService::new(
+                fixture.delivery.inbox(),
+                Arc::new(meerkat::SessionAddressResolver),
+                Arc::clone(&fixture.machine),
+            );
+            let owner = meerkat::ContinuationOwner::Session {
+                session_id: session.clone(),
+            };
+            continuations
+                .submit(&owner, continuation("task-queued"), 1)
+                .await
+                .expect("commit the continuation for the registered session");
+            let queued_input = tokio::time::timeout(EVENT_GUARD, async {
+                loop {
+                    if let meerkat::ContinuationStatus::Applied { input, .. } = continuations
+                        .continuation_status(
+                            &owner,
+                            &meerkat::ContinuationKey::new("task-queued").expect("key"),
+                        )
+                        .await
+                        .expect("status")
+                    {
+                        break input;
+                    }
+                    passes.changed().await.expect("owner pass channel open");
+                }
+            })
+            .await
+            .expect("the owner admits the continuation into the registered session");
+            assert_eq!(
+                input_terminal(&fixture.machine, &session, &queued_input).await,
+                None,
+                "no executor serves the session: the admitted input stays queued"
+            );
+
+            owner_settled(&mut passes).await;
+            let quiet = passes.borrow_and_update().clone();
+            assert!(
+                quiet.blocked_runtimes.contains(&unserved),
+                "the unserved address is still held blocked: {quiet:?}"
+            );
+
+            assert!(
+                fixture
+                    .machine
+                    .cancel_input_if_present(&session, &queued_input, "the work was withdrawn")
+                    .await
+                    .expect("cancel the queued input"),
+                "the queued input is observed"
+            );
+            assert_eq!(
+                input_terminal(&fixture.machine, &session, &queued_input).await,
+                Some(
+                    meerkat_runtime::input_state::InputTerminalOutcome::Abandoned {
+                        reason: meerkat_runtime::input_state::InputAbandonReason::Cancelled,
+                    }
+                ),
+                "the runtime abandoned the queued input without a run"
+            );
+            let retried = tokio::time::timeout(
+                EVENT_GUARD,
+                passes.wait_for(|pass| pass.generation > quiet.generation),
+            )
+            .await
+            .expect("the runless terminal wakes the owner, which retries what it holds blocked")
+            .expect("owner pass channel open")
+            .clone();
+            assert!(
+                retried.blocked_runtimes.contains(&unserved),
+                "the retry asked for the unserved address again and it is still not served: \
+                 {retried:?}"
+            );
+            runtime.handle().shutdown().await.expect("shutdown");
+        }
+    }
+
+    /// A keyed send the host commits for a member whose operation owner
+    /// ended stays pending until the host releases the member. Its original
+    /// inbox sequence is then applied once; replay adds no request or input.
+    mod kept_for_a_member_whose_operation_owner_ended {
+        use super::*;
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        use meerkat_client::types::LlmStream;
+        use meerkat_client::{LlmClient, LlmDoneOutcome, LlmError, LlmEvent, LlmRequest};
+        use meerkat_contracts::{MobReleaseOutcome, WireContinuationStatus};
+        use meerkat_core::{ContentInput, HandlingMode};
+        use meerkat_mob::{AgentIdentity, MobError, MobRuntimeMode, SpawnMemberSpec};
+
+        type Service = meerkat_session::PersistentSessionService<meerkat::FactoryAgentBuilder>;
+
+        /// The profile every member is seated under.
+        const ROLE: &str = "worker";
+        /// The member the survivor is seated under, which is then retired.
+        const SEATING: &str = "seating";
+        /// The member seated under the seating member's session.
+        const SURVIVOR: &str = "survivor";
+        /// Work the seating member does, so that it has a session.
+        const WORK_P: &str = "KEPT-ROW-WORK-P";
+        /// Work the survivor does before its operation owner ends.
+        const WORK_A: &str = "KEPT-ROW-WORK-A";
+        /// Work sent to the survivor after its operation owner ended, which
+        /// is refused.
+        const WORK_B: &str = "KEPT-ROW-WORK-B";
+        /// The keyed send that is kept and then delivered.
+        const KEPT: &str = "KEPT-ROW-WORK-K";
+        const KEY: &str = "kept-for-a-held-member-1";
+
+        /// The bound of every wait on a verb or a send.
+        const BOUND: Duration = Duration::from_mins(1);
+        /// The bound for observing inbox application or a model request.
+        const SERVED_WAIT: Duration = Duration::from_secs(30);
+        /// The observation window for unexpected requests while held or on replay.
+        const HELD_WAIT: Duration = Duration::from_millis(750);
+
+        /// The text of every model request, in order.
+        type Requests = Arc<Mutex<Vec<String>>>;
+
+        /// A model that records each request and answers "ok". No request
+        /// leaves the process.
+        struct RecordingModel {
+            requests: Requests,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmClient for RecordingModel {
+            fn project_replay_messages(
+                &self,
+                messages: &[meerkat_core::Message],
+            ) -> Result<Vec<meerkat_core::Message>, LlmError> {
+                Ok(messages.to_vec())
+            }
+
+            fn stream<'a>(&'a self, request: &'a LlmRequest) -> LlmStream<'a> {
+                self.requests
+                    .lock()
+                    .expect("the requests lock")
+                    .push(format!("{:?}", request.messages));
+                Box::pin(futures::stream::iter([
+                    Ok(LlmEvent::TextDelta {
+                        delta: "ok".to_string(),
+                        meta: None,
+                    }),
+                    Ok(LlmEvent::UsageUpdate {
+                        usage: meerkat_core::TurnUsage::host_declared(
+                            meerkat_core::Provider::OpenAI,
+                            &request.model,
+                            meerkat_core::Usage::default(),
+                        ),
+                    }),
+                    Ok(LlmEvent::Done {
+                        outcome: LlmDoneOutcome::success(meerkat_core::StopReason::EndTurn),
+                    }),
+                ]))
+            }
+
+            fn provider(&self) -> meerkat_core::Provider {
+                meerkat_core::Provider::OpenAI
+            }
+
+            async fn health_check(&self) -> Result<(), LlmError> {
+                Ok(())
+            }
+        }
+
+        /// A host over in-memory stores whose members are built with the
+        /// recording model, with its delivery armed and its mob tools state
+        /// installed, as a gateway's launch composes them.
+        struct Host {
+            runtime: MobRuntime,
+            delivery: MobRuntimeDelivery,
+            state: Arc<meerkat_mob_mcp::MobMcpState>,
+            service: Arc<Service>,
+            mob: meerkat_mob::MobId,
+            requests: Requests,
+        }
+
+        impl Host {
+            async fn start(path: &std::path::Path) -> Self {
+                let requests = Requests::default();
+                let store: Arc<dyn meerkat_runtime::RuntimeStore> =
+                    Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
+                let blobs: Arc<dyn meerkat_core::BlobStore> =
+                    Arc::new(crate::blob_store::Base64BlobStoreAdapter::new(Arc::new(
+                        crate::blob_store::ObjectStoreBlobStore::memory(),
+                    )));
+                let machine = Arc::new(
+                    meerkat_runtime::MeerkatMachine::persistent(
+                        Arc::clone(&store),
+                        Arc::clone(&blobs),
+                    )
+                    .expect("machine"),
+                );
+                let jobs: Arc<dyn meerkat::DetachedJobStore> =
+                    Arc::new(meerkat::MemoryDetachedJobStore::new());
+                let mut builder = meerkat::FactoryAgentBuilder::new(
+                    meerkat::AgentFactory::new(path).builtins(false).comms(true),
+                    meerkat::Config::default(),
+                );
+                builder.default_detached_job_store = Some(Arc::clone(&jobs));
+                builder.default_llm_client = Some(Arc::new(RecordingModel {
+                    requests: Arc::clone(&requests),
+                }));
+                let service = Arc::new(meerkat_session::PersistentSessionService::new(
+                    builder,
+                    8,
+                    Arc::new(meerkat::MemoryStore::new()),
+                    Arc::clone(&store),
+                    blobs,
+                ));
+                let definition = meerkat_mob::MobDefinition::from_toml(&format!(
+                    "[mob]\nid = \"kept-{}\"\n\n[profiles.{ROLE}]\nmodel = \"gpt-5.5\"\n\
+                     external_addressable = true\n\n\
+                     [profiles.{ROLE}.tools]\ncomms = true\n",
+                    uuid::Uuid::new_v4()
+                ))
+                .expect("definition");
+                let mob = definition.id.clone();
+                let delivery = MobRuntimeDelivery::new(store, jobs);
+                let spec = MobBootstrapSpec::new(
+                    definition,
+                    meerkat_mob::MobStorage::in_memory(),
+                    Arc::clone(&service) as Arc<dyn meerkat_mob::MobSessionService>,
+                )
+                .with_session_runtime_adapter(machine)
+                .expect("acquire owner")
+                .with_runtime_delivery(delivery.clone())
+                .with_agent_mob_tools(Arc::new(std::sync::RwLock::new(None)))
+                .expect("install the mob tools state");
+                let runtime = MobRuntime::bootstrap(spec).await.expect("boot");
+                let state = runtime
+                    .agent_mob_mcp_state()
+                    .expect("the launch installs the mob tools state");
+                Self {
+                    runtime,
+                    delivery,
+                    state,
+                    service,
+                    mob,
+                    requests,
+                }
+            }
+
+            /// Read the address the first commit bound to this key, not the current address.
+            async fn committed_address(
+                &self,
+                delivery_id: &str,
+            ) -> meerkat_runtime::LogicalRuntimeId {
+                use meerkat::ContinuationStatus;
+
+                let owner = meerkat::ContinuationOwner::Member {
+                    mob_id: self.mob.to_string(),
+                    identity: SURVIVOR.to_string(),
+                };
+                let key = meerkat::ContinuationKey::new(format!(
+                    "{}{KEY}",
+                    meerkat_mob_mcp::MEMBER_SEND_CONTINUATION_KEY_PREFIX
+                ))
+                .expect("member send key");
+                let status = self
+                    .state
+                    .continuation_service()
+                    .expect("continuation service")
+                    .continuation_status(&owner, &key)
+                    .await
+                    .expect("read the first binding");
+                let receipt = match status {
+                    ContinuationStatus::Pending { receipt, .. }
+                    | ContinuationStatus::Applied { receipt, .. }
+                    | ContinuationStatus::Stranded { receipt, .. }
+                    | ContinuationStatus::Refused { receipt, .. } => receipt,
+                    ContinuationStatus::NotCommitted => panic!("the accepted key has no binding"),
+                };
+                assert_eq!(
+                    receipt.delivery_id, delivery_id,
+                    "read the original delivery"
+                );
+                meerkat_runtime::LogicalRuntimeId::new(receipt.address)
+            }
+
+            /// Number of retained input rows admitted under the host delivery ID. This is
+            /// an admission count, not the delivery inbox's application verdict.
+            async fn admitted_inputs(
+                &self,
+                session: &meerkat_core::SessionId,
+                delivery_id: &str,
+            ) -> usize {
+                use meerkat_runtime::store::InputStateRow;
+
+                self.delivery
+                    .store
+                    .as_ref()
+                    .expect("fixture runtime store")
+                    .load_input_states(&meerkat_runtime::LogicalRuntimeId::for_session(session))
+                    .await
+                    .expect("read the survivor's retained inputs")
+                    .into_iter()
+                    .filter(|row| match row {
+                        InputStateRow::Decoded(input) => {
+                            input.admitted_under_idempotency_key(delivery_id)
+                        }
+                        InputStateRow::Corrupt { .. } => {
+                            panic!("a fixture input could not be decoded")
+                        }
+                    })
+                    .count()
+            }
+
+            /// The requests so far that hold `work`.
+            fn requests_holding(&self, work: &str) -> usize {
+                self.requests
+                    .lock()
+                    .expect("the requests lock")
+                    .iter()
+                    .filter(|request| request.contains(work))
+                    .count()
+            }
+
+            /// Wait, up to `wait`, for a model request that holds `work`.
+            async fn await_request(&self, work: &str, wait: Duration) -> bool {
+                let deadline = std::time::Instant::now() + wait;
+                while self.requests_holding(work) == 0 {
+                    if std::time::Instant::now() >= deadline {
+                        return false;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                true
+            }
+
+            /// A send the setup needs admitted and done.
+            async fn done(&self, member: &str, work: &str) {
+                let sending = self.state.mob_member_send(
+                    &self.mob,
+                    AgentIdentity::from(member),
+                    ContentInput::Text(work.to_string()),
+                    HandlingMode::Queue,
+                    None,
+                );
+                tokio::time::timeout(BOUND, sending)
+                    .await
+                    .expect("setup: the send answers within the bound")
+                    .unwrap_or_else(|error| {
+                        panic!("setup: the send of {work} to {member}: {error}")
+                    });
+                assert!(
+                    self.await_request(work, SERVED_WAIT).await,
+                    "setup: the model was never asked for {work}"
+                );
+            }
+
+            /// The session `member` is bound to.
+            async fn session_of(&self, member: &str) -> meerkat_core::SessionId {
+                self.state
+                    .mob_resolve_bridge_session_id(&self.mob, &AgentIdentity::from(member))
+                    .await
+                    .expect("setup: resolve the member's session")
+                    .expect("setup: the member is bound to a session")
+            }
+
+            /// The keyed send of [`KEPT`] to the survivor through the host's
+            /// keyed door, the one a gateway's keyed send commits through.
+            async fn keyed(&self) -> Result<meerkat_contracts::WireContinuationReceipt, MobError> {
+                let sending = self.state.mob_member_send_keyed_as_host(
+                    &self.mob,
+                    AgentIdentity::from(SURVIVOR),
+                    ContentInput::Text(KEPT.to_string()),
+                    HandlingMode::Queue,
+                    KEY,
+                );
+                tokio::time::timeout(BOUND, sending)
+                    .await
+                    .expect("the keyed send answers within the bound")
+            }
+
+            /// The host's release of the survivor, once it is idle: what it
+            /// answered.
+            async fn release_survivor(
+                &self,
+            ) -> Result<meerkat_mob_mcp::MobMemberRelease, MobError> {
+                let identity = AgentIdentity::from(SURVIVOR);
+                tokio::time::timeout(BOUND, async {
+                    loop {
+                        match self
+                            .state
+                            .mob_release_member_reporting(&self.mob, &identity)
+                            .await
+                        {
+                            Err(MobError::LifecycleOperationPending { .. }) => {
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                            }
+                            answered => break answered,
+                        }
+                    }
+                })
+                .await
+                .expect("the release answers within the bound")
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_keyed_send_kept_for_the_member_is_delivered_once_after_its_release() {
+            let dir = tempfile::tempdir().expect("temp");
+            let host = Host::start(dir.path()).await;
+            let handle = host.runtime.handle();
+
+            // The seating member is seated by the host and has a session.
+            let mut seating = SpawnMemberSpec::new(ROLE, SEATING);
+            seating.runtime_mode = Some(MobRuntimeMode::TurnDriven);
+            tokio::time::timeout(BOUND, handle.spawn_spec(seating))
+                .await
+                .expect("setup: the spawn answers within the bound")
+                .expect("setup: the seating member is seated");
+            host.done(SEATING, WORK_P).await;
+
+            // The survivor is seated under the seating member's session, as
+            // a member's own spawn tool does, and does work A.
+            let owner = host.session_of(SEATING).await;
+            let mut survivor = SpawnMemberSpec::new(ROLE, SURVIVOR);
+            survivor.runtime_mode = Some(MobRuntimeMode::TurnDriven);
+            tokio::time::timeout(
+                BOUND,
+                handle.spawn_spec_with_generated_owner_context(survivor, owner),
+            )
+            .await
+            .expect("setup: the spawn answers within the bound")
+            .expect("setup: the survivor is seated under its seating member's session");
+            host.done(SURVIVOR, WORK_A).await;
+
+            // The seating member is retired: the survivor's operation owner
+            // ended. Its live session is discarded, so that work for it has
+            // to wake it.
+            tokio::time::timeout(
+                BOUND,
+                host.state
+                    .mob_retire(&host.mob, AgentIdentity::from(SEATING)),
+            )
+            .await
+            .expect("setup: the retire answers within the bound")
+            .expect("setup: the seating member is retired");
+            // A send to the survivor is refused from then on: its dispatch
+            // would report to the retired member's session.
+            let refused = tokio::time::timeout(
+                BOUND,
+                host.state.mob_member_send(
+                    &host.mob,
+                    AgentIdentity::from(SURVIVOR),
+                    ContentInput::Text(WORK_B.to_string()),
+                    HandlingMode::Queue,
+                    None,
+                ),
+            )
+            .await
+            .expect("setup: the send answers within the bound")
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+            let session = host.session_of(SURVIVOR).await;
+            host.service
+                .discard_live_session(&session)
+                .await
+                .expect("setup: the survivor's live session is discarded");
+
+            // Kept: accepted with a pending receipt, the model asked nothing,
+            // a replay of the key answers the same delivery, still pending.
+            let mut passes = owner_passes(&host.delivery);
+            let before_send = passes.borrow_and_update().generation;
+            let first = host.keyed().await.expect("the keyed send is accepted");
+            let address = host.committed_address(&first.delivery_id).await;
+            let id = meerkat_runtime::RuntimeDeliveryId::new(first.delivery_id.clone())
+                .expect("delivery ID");
+            let inbox = host.delivery.inbox();
+            let inbox_status = || inbox.delivery_status(&address, &id);
+            // A pending row alone may mean the owner has not tried it yet.
+            // This fresh address has only the one keyed row. A completed pass
+            // on it is the witness of an attempt; the inbox still judges the row.
+            let saw_blocked = tokio::time::timeout(BOUND, async {
+                loop {
+                    let blocked = {
+                        let pass = passes.borrow_and_update();
+                        pass.generation > before_send && pass.blocked_runtimes.contains(&address)
+                    };
+                    if blocked {
+                        return true;
+                    }
+                    if !matches!(
+                        inbox_status().await.expect("read the original inbox row"),
+                        meerkat_runtime::RuntimeDeliveryStatus::Pending { .. }
+                    ) || passes.changed().await.is_err()
+                    {
+                        return false;
+                    }
+                }
+            })
+            .await
+            .unwrap_or(false);
+            tokio::time::sleep(HELD_WAIT).await;
+            let asked_while_kept = host.requests_holding(KEPT);
+            let admissions_before = host.admitted_inputs(&session, &first.delivery_id).await;
+            let state_before = inbox_status().await.expect("inbox state before release");
+            let pass_while_kept = host.delivery.last_pass();
+            let replay = host.keyed().await;
+            tokio::time::sleep(HELD_WAIT).await;
+            let kept_on_replay = (
+                host.requests_holding(KEPT),
+                host.admitted_inputs(&session, &first.delivery_id).await,
+            );
+            let state_on_held_replay = inbox_status()
+                .await
+                .expect("inbox state after replay while held");
+
+            let released = host.release_survivor().await;
+            let expected_applied = match &state_before {
+                meerkat_runtime::RuntimeDeliveryStatus::Pending { delivery_sequence } => {
+                    Some(meerkat_runtime::RuntimeDeliveryStatus::Applied {
+                        delivery_sequence: *delivery_sequence,
+                    })
+                }
+                _ => None,
+            };
+            // Only the original address, ID and sequence establish application.
+            // Keep the last actual verdict for the diagnostics on timeout.
+            let deadline = tokio::time::Instant::now() + SERVED_WAIT;
+            let mut state_after = tokio::time::timeout_at(deadline, inbox_status())
+                .await
+                .expect("inbox read within the bound")
+                .expect("inbox state after release");
+            if let Some(expected) = &expected_applied {
+                while &state_after != expected {
+                    let Ok(next) = tokio::time::timeout_at(deadline, async {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        inbox_status().await
+                    })
+                    .await
+                    else {
+                        break;
+                    };
+                    state_after = next.expect("read the original inbox row after release");
+                }
+            }
+            let delivered = host.await_request(KEPT, SERVED_WAIT).await;
+            let asked_after = host.requests_holding(KEPT);
+            let with_a = host
+                .requests
+                .lock()
+                .expect("the requests lock")
+                .iter()
+                .any(|request| request.contains(KEPT) && request.contains(WORK_A));
+            let pass_after = host.delivery.last_pass();
+            let admissions_after = host.admitted_inputs(&session, &first.delivery_id).await;
+            let after_replay = host.keyed().await.expect("replay after release");
+            tokio::time::sleep(HELD_WAIT).await;
+            let asked_on_replay = host.requests_holding(KEPT);
+            let admissions_on_replay = host.admitted_inputs(&session, &first.delivery_id).await;
+            let state_on_replay = inbox_status()
+                .await
+                .expect("inbox state after final replay");
+            println!(
+                "HOST KEYED DELIVERY {} (model requests, admitted inputs; inbox state) | \
+                 blocked attempt observed={saw_blocked} | before release: \
+                 ({asked_while_kept}, {admissions_before}); {state_before:?} | \
+                 replay while held: {kept_on_replay:?}; {state_on_held_replay:?} | \
+                 after release: ({asked_after}, {admissions_after}); {state_after:?} | \
+                 replay after release: ({asked_on_replay}, {admissions_on_replay}); {state_on_replay:?}",
+                first.delivery_id
+            );
+            let asked_refused = host.requests_holding(WORK_B);
+            println!(
+                "KEPT FOR A MEMBER WHOSE OPERATION OWNER ENDED | a send after the seating member's \
+                 retirement: {refused:?}, model requests holding it={asked_refused} | the keyed \
+                 send: {first:?} | model \
+                 requests holding it while kept={asked_while_kept} | the owner's pass while kept: \
+                 {pass_while_kept:?} | a replay of the key: {replay:?} | the release answered: \
+                 {released:?} | a model request holds it after the release={delivered} | model \
+                 requests holding it={asked_after}, with work A={with_a} | the owner's pass after: \
+                 {pass_after:?}"
+            );
+            host.runtime.handle().shutdown().await.expect("shutdown");
+
+            let replay = replay.expect("the replay is accepted");
+            let released = released.expect("the release of the survivor");
+            assert!(
+                refused.is_err() && asked_refused == 0,
+                "setup: a send to the survivor after its seating member's retirement is refused \
+                 and the model is asked nothing for it: {refused:?}"
+            );
+            assert_eq!(
+                first.status,
+                WireContinuationStatus::Pending,
+                "a keyed send to a member whose operation owner ended is accepted with a pending \
+                 receipt"
+            );
+            assert_eq!(
+                asked_while_kept, 0,
+                "the model is asked nothing for the kept send"
+            );
+            assert_eq!(
+                (replay.delivery_id.clone(), replay.status),
+                (first.delivery_id.clone(), WireContinuationStatus::Pending),
+                "a replay of the key answers the same delivery, still pending"
+            );
+            assert_eq!(
+                kept_on_replay,
+                (0, 0),
+                "replay while held adds no request or input"
+            );
+            assert!(
+                saw_blocked,
+                "the owner must attempt the pending delivery before the release: {pass_while_kept:?}"
+            );
+            assert_eq!(
+                released.release,
+                MobReleaseOutcome::Released,
+                "the host's release of the survivor answers that it released it"
+            );
+            assert!(delivered, "the model receives the kept work after release");
+            assert_eq!(asked_after, 1, "the kept send is delivered once");
+            assert_eq!(
+                (admissions_before, admissions_after),
+                (0, 1),
+                "one input is admitted only after release"
+            );
+            let Some(expected_applied) = expected_applied else {
+                panic!("before release: {state_before:?}");
+            };
+            assert_eq!(
+                state_on_held_replay, state_before,
+                "the same inbox row stays pending on replay"
+            );
+            assert_eq!(
+                state_after, expected_applied,
+                "the original inbox sequence must be applied within {SERVED_WAIT:?} of release"
+            );
+            assert_eq!(
+                state_on_replay, state_after,
+                "replay preserves the applied inbox row and sequence"
+            );
+            assert_eq!(
+                after_replay.delivery_id, first.delivery_id,
+                "replay returns the original delivery"
+            );
+            assert!(matches!(
+                after_replay.status,
+                WireContinuationStatus::Admitted { .. }
+            ));
+            assert_eq!(
+                (asked_on_replay, admissions_on_replay),
+                (1, 1),
+                "replay adds no request or input"
+            );
+            assert!(with_a, "its request holds the work the survivor did before");
+        }
     }
 }

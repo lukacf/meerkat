@@ -32,6 +32,16 @@ This guide is an overview. The reference documents below carry the detail; read 
 - `references/migration_0_9.md` - upgrading a 0.8 system to 0.9 (renames, config that no longer loads, behaviour changes), and 0.9.3 to 0.9.4.
 - `references/migration_0_5.md` - only if you're upgrading from 0.5 (`host_mode` → `keep_alive`, etc.).
 
+## Change instructions on a live or resumed session
+
+A Meta builder's `additional_instructions` are for a new conversation. A resume ignores them; it does **not** make the stored conversation's instructions immutable. Do not reset a session or add the same System text on every boot to change a standing rule.
+
+- **Set or revoke a standing rule.** For a standalone persistent session use `session/set_instruction`, `session/revoke_instruction` and `session/instruction_status`. For a mob member use the owning mob's `mob/` verbs, or `meta/set_instruction`, `meta/revoke_instruction` and `meta/instruction_status` on the Meta gateway. Write a higher revision of the same namespace and key. Check the member's **effective** status: a durable receipt is not delivery. On a supported route it applies at the next fresh run, not when an interrupted run resumes.
+- **Change a prompt rather than a rule.** `session/update_system_prompt` replaces the active version of one prompt key. `mob/append_system_context` adds an ordinary System row to the addressed member's session; it replaces nothing. Legacy `session/activate_instruction` appends an immutable revision at an idle boundary; prefer operator instructions for new standing policy.
+- **Clean up stale boot text.** `meta/prune_member_system_rows` removes explicitly selected ordinary rows in an audited edit; it does not revoke a standing rule. Compaction alone does not remove ordinary System rows.
+
+See [Changing instructions on an existing conversation](https://docs.rkat.ai/reference/session-contracts#changing-instructions-on-an-existing-conversation) for member selection, run boundaries and what survives compaction.
+
 ## Realm-first model
 
 `realm_id` is the logical sharing key across all surfaces.
@@ -298,7 +308,7 @@ references, and event snapshots. It is optional and enabled through
 - Agents mutate WorkGraph items through `workgraph_*` tools.
 - CLI/REST/RPC/SDK expose WorkGraph observability. CLI and trusted in-process
   hosts additionally expose narrow goal/attention controls.
-- CLI: `rkat workgraph list|show|ready|snapshot|events|goal-create|goal-status|goal-confirm|goal-close|attention-list|attention-pause|attention-resume`.
+- CLI: `rkat workgraph list|show|ready|snapshot|events|goal-create|goal-status|goal-confirm|goal-close|attention-list|attention-pause|attention-resume|attention-declare-restore|attention-reconcile`.
 - RPC: `workgraph/get`, `workgraph/list`, `workgraph/ready`,
   `workgraph/snapshot`, `workgraph/events`, `workgraph/goal/status`,
   `workgraph/attention/list`.
@@ -573,10 +583,11 @@ surface, not the old live-adapter/docs-refresh snapshot:
 - Mob persistence is SQLite/WAL-backed (`MobStorage::persistent()` opens `SqliteMobStores`). In-memory storage is used for tests, WASM and `rkat mob deploy`. The previous exclusive-handle mob store has been removed.
 - Rust hosts: a mob closes admission once the last exported `MobHandle` clone drops and it is idle (`MobError::AdmissionClosed` for later spawns, work, flows, wiring and resume; stop, destroy, retirement and reads stay available), so keep a handle for as long as the mob must admit work. Since 0.9.4 an admitted Shutdown, an admitted destroy, a durability fail-stop, a lost actor and a dispatch failure close admission too (reasons `shutdown`, `destroyed`, `durability fail-stop`, `actor lost`, `dispatch failure`), and `acquire_owner` is refused after any of them; while a Shutdown drains, other requests get the retryable `MobError::ShutdownInProgress`. A destroy removes the mob's database files only after its actor ended and its observer drained; while a handle or store in the process still holds it, every surface answers the retryable `mob_destroy_incomplete` and keeps the files: drop the handles and retry.
 - Prefabs are gone. All mob creation uses `MobDefinition` only (CLI, REST, RPC, MCP, SDKs).
-- `AgentMobToolSurface` in `meerkat-mob-mcp` has thirteen base definitions:
+- `AgentMobToolSurface` in `meerkat-mob-mcp` has sixteen base definitions:
   `delegate`, `conclude_objective`, `mob_create`, `mob_destroy`,
   `mob_spawn_member`, `fork_off`, `council`, `mob_retire_member`,
-  `mob_check_member`, `mob_list_members`, `mob_list`, `mob_wire`, `mob_unwire`.
+  `mob_check_member`, `mob_member_inbox`, `mob_member_input_cause`,
+  `mob_member_load`, `mob_list_members`, `mob_list`, `mob_wire`, `mob_unwire`.
   `conclude_objective` accepts the final outcome for this turn's pre-addressed
   kickoff objective. `fork_off` takes a task and child identity, forks a durable
   committed transcript prefix through the resume path, and retains the child.
@@ -600,7 +611,8 @@ and a `WireLiveChannelCapabilities` advert describing modalities, continuity,
 and tool semantics. Optional positive `seed_max_chars` requests a core-owned
 whole-turn seed suffix; omission preserves the full canonical seed.
 
-The catalog also has public `gpt-live-1` and experimental `gpt-live-1-codex`.
+The catalog also has public `gpt-live-1.1` (the default since 0.9.20) and
+`gpt-live-1`, and experimental `gpt-live-1-codex`.
 Public GPT Live requires opt-in `openai-live` (including WebRTC and session-store
 dependencies), a supported OpenAI API backend with API-key material, WebRTC
 transport, and provider-managed turns (not explicit commit). The host must
@@ -1251,13 +1263,13 @@ tools.
 
 ```toml
 # Default: three providers + Copilot backend; no persistent realm/comms/MCP/skills/memory/live activation
-meerkat = "=0.9.19"
+meerkat = "=0.9.22"
 
 # Single provider, minimal
-meerkat = { version = "=0.9.19", default-features = false, features = ["anthropic"] }
+meerkat = { version = "=0.9.22", default-features = false, features = ["anthropic"] }
 
 # Add persistence + memory + comms + live channels
-meerkat = { version = "=0.9.19", features = [
+meerkat = { version = "=0.9.22", features = [
     "jsonl-store", "session-store", "session-compaction",
     "memory-store-session", "comms", "mcp", "skills",
     "openai-realtime", "live", "live-webrtc"
@@ -1288,7 +1300,7 @@ surfaces. The default `rkat` feature set includes `memory-store` and
 builds:
 
 ```bash
-cargo install rkat --version "=0.9.19" --no-default-features --features "anthropic,openai,session-store,mcp"
+cargo install rkat --version "=0.9.22" --no-default-features --features "anthropic,openai,session-store,mcp"
 ```
 
 Disabled features return typed errors (e.g. `SessionError::PersistenceDisabled`) — no panics.
@@ -1660,7 +1672,7 @@ names) and `read_only`, but no `allow`; the `[tools]` config section has no
   - `AgentBuildConfig.wait_for_mcp: bool` field for programmatic surface control
 - **Scoped tool grants** (0.9.9) - a build gates built-in tool families and tool names (`grant_gated_tools` on `SessionBuildOptions`, `AgentBuildConfig` or RPC `session/create`): they are mounted hidden and refused at dispatch (`policy_denied`, code `tool_grant_required`) until a live grant opens them for a bounded window (at most 24 hours by default): `MeerkatMachine::grant_tool`, RPC `tool_grants/grant|revoke|list|audit`, Python `grant_tool`, TypeScript `grantTool`. A host can instead ask for a grant a person approves (0.9.11): RPC `tool_grants/request`, Python `request_tool_grant`, TypeScript `requestToolGrant`; a gated build's agent asks through its `request_tool_grant` tool. A gate that covers `web_search` turns the provider's native tools off. Details: `references/mcp_tools_skills_tools.md`.
 - **Composition** — most-restrictive wins (allow-lists intersect, deny-lists union, deny beats allow).
-- **Agent awareness** - a `tool_config_changed` event is emitted and a typed system notice ("Tool configuration changed: ...") is added to the conversation on any change. Notices are typed transcript rows; the literal `[SYSTEM NOTICE]` text prefix no longer exists.
+- **Agent awareness** - a `tool_config_changed` event is emitted on any change, and a typed system notice ("Tool configuration changed: ...") is added to the conversation when the tools the model is offered change; a change of the base list alone (a tool that joins or leaves behind a filter or the turn's overlay) writes the event only. Notices are typed transcript rows; the literal `[SYSTEM NOTICE]` text prefix no longer exists.
 
 Surface availability:
 

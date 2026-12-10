@@ -322,6 +322,56 @@ fn validate_bounded_component(
 pub type RestartClass = dsl::DetachedJobRestartClass;
 pub type JobPhase = dsl::DetachedJobPhase;
 pub type JobTerminalKind = dsl::DetachedJobTerminalKind;
+/// Why a queued job has not been claimed: the scope whose limit on running
+/// jobs held it at its last capacity judgement.
+pub type JobCapacityWait = dsl::DetachedJobCapacityWait;
+
+/// Why a job's cancel was requested, where the request named a cause (a fact
+/// of the job's own record). A request that names none, a caller's own
+/// cancel, has no value here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum JobCancelCause {
+    /// The session the job was started from was archived.
+    OriginSessionArchived,
+}
+
+impl JobCancelCause {
+    /// The cause as its stable word.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OriginSessionArchived => "origin_session_archived",
+        }
+    }
+}
+
+impl From<dsl::DetachedJobCancelCause> for JobCancelCause {
+    fn from(value: dsl::DetachedJobCancelCause) -> Self {
+        match value {
+            dsl::DetachedJobCancelCause::OriginSessionArchived => Self::OriginSessionArchived,
+        }
+    }
+}
+
+/// Whether the host event of a job's end was emitted (a fact of the job's
+/// own record, so it outlives the session registration that emitted it).
+pub type JobEndHostEvent = dsl::DetachedJobEndHostEvent;
+
+/// What claiming the host event of a job's end answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum JobEndHostEventClaim {
+    /// The record held the event as not emitted and now holds it as
+    /// emitted: the caller emits it.
+    RecordedNow,
+    /// The record already held the event as emitted: it is not emitted
+    /// again.
+    RecordedBefore,
+    /// The record was written before this fact existed. Nothing is known of
+    /// its event, and none is emitted on a guess.
+    Untracked,
+}
 
 /// Who applies a job's terminal outcome to the runtime that awaits it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

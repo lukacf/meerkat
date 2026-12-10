@@ -49,7 +49,12 @@ impl ConsoleScheduleDoor for APersonDecides {
         false
     }
 
-    async fn send(&self, _send: &ConsoleScheduledSend, _delivery_key: &str) -> Result<(), String> {
+    async fn send(
+        &self,
+        _send: &ConsoleScheduledSend,
+        _delivery_key: &str,
+        _fire: Option<crate::schedule_wiring::ConsoleFireOf>,
+    ) -> Result<(), String> {
         Ok(())
     }
 }
@@ -273,4 +278,652 @@ async fn a_second_mobs_agent_that_asks_a_person_in_a_turn_is_answered_that_none_
         "one set is held: the launch mob's agent's"
     );
     kept.shut_down().await;
+}
+
+// ---- The names a deny list may name on every member build ----
+
+mod deny_names_tests {
+    //! Rows for the names a profile's `tools.deny` may list on every member
+    //! build, whether or not the build carries a tool of that name: the stock
+    //! tools (`ask_user` and `alert_user`) and the eight identity tools.
+    //!
+    //! The identity tools are offered to a member only while the host's
+    //! identity surface is mounted on its session, so a member build can come
+    //! without them. The rows build such a request, pass it through the hook
+    //! every member build passes (`AskUserSlot::mount`), and hand what the hook
+    //! left to Core's factory, which judges the deny list. The profile, the mob
+    //! and the member are made up for the rows.
+
+    #![allow(clippy::panic)]
+
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use async_trait::async_trait;
+    use meerkat_core::ops::DeclaredToolRestriction;
+    use meerkat_core::service::{
+        CreateSessionRequest, DeferredPromptPolicy, InitialTurnPolicy, SessionBuildOptions,
+    };
+    use meerkat_core::{
+        AgentToolDispatcher, ToolCallView, ToolDef, ToolDispatchOutcome, ToolError,
+        ToolVocabularySource,
+    };
+    use serde_json::json;
+
+    use meerkat_core::alert_user::ALERT_USER_TOOL;
+    use meerkat_core::ask_user::ASK_USER_TOOL;
+
+    use crate::ask_user::{AskUserSlot, STOCK_MEMBER_TOOLS};
+    use crate::identity_creation::IDENTITY_TOOLS;
+
+    /// What a mob profile that denies `names` declares for its members' builds,
+    /// before any host adds its own names.
+    fn a_profile_that_denies(names: &[&str]) -> DeclaredToolRestriction {
+        DeclaredToolRestriction {
+            declared_by: "profile 'worker'".to_string(),
+            enabled_families: vec!["comms".to_string()],
+            read_only: false,
+            deny: names.iter().copied().collect(),
+            vocabulary: BTreeMap::new(),
+            deferred_mcp_servers: BTreeSet::new(),
+        }
+    }
+
+    /// A create request with build options: of a mob member when `member`, and
+    /// with `restriction` as its declared tool restriction.
+    fn a_build_request(
+        member: bool,
+        restriction: Option<DeclaredToolRestriction>,
+    ) -> CreateSessionRequest {
+        CreateSessionRequest {
+            model: "claude-sonnet-4-5".to_owned(),
+            prompt: "".into(),
+            injected_context: Vec::new(),
+            system_prompt: meerkat_core::SystemPromptOverride::Inherit,
+            max_tokens: None,
+            event_tx: None,
+            initial_turn: InitialTurnPolicy::Defer,
+            deferred_prompt_policy: DeferredPromptPolicy::Discard,
+            build: Some(SessionBuildOptions {
+                mob_member_binding: member.then(|| meerkat_core::MobMemberBinding {
+                    mob_id: "team".to_owned(),
+                    role: "worker".to_owned(),
+                    member: "worker-1".to_owned(),
+                }),
+                declared_tool_restriction: restriction,
+                ..Default::default()
+            }),
+            labels: None,
+        }
+    }
+
+    /// The request of a member of a profile that denies `denied`, as the hook
+    /// every member build passes leaves it.
+    fn a_member_build_after_the_hook(denied: &[&str]) -> CreateSessionRequest {
+        let mut req = a_build_request(true, Some(a_profile_that_denies(denied)));
+        AskUserSlot::default().mount(&mut req);
+        req
+    }
+
+    /// The names `req`'s declared restriction holds as its host tools names.
+    fn host_tools_names(req: &CreateSessionRequest) -> BTreeSet<String> {
+        req.build
+            .as_ref()
+            .and_then(|build| build.declared_tool_restriction.as_ref())
+            .and_then(|restriction| restriction.vocabulary.get(&ToolVocabularySource::HostTools))
+            .map(|names| {
+                names
+                    .0
+                    .iter()
+                    .map(|name| name.as_str().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Take the identity tools' names out of `req`'s host tools names: the
+    /// declaration with the stock names alone.
+    fn with_the_stock_names_alone(mut req: CreateSessionRequest) -> CreateSessionRequest {
+        if let Some(names) = req
+            .build
+            .as_mut()
+            .and_then(|build| build.declared_tool_restriction.as_mut())
+            .and_then(|restriction| {
+                restriction
+                    .vocabulary
+                    .get_mut(&ToolVocabularySource::HostTools)
+            })
+        {
+            names
+                .0
+                .retain(|name| STOCK_MEMBER_TOOLS.contains(&name.as_str()));
+        }
+        req
+    }
+
+    /// Tools of the build's host by name, standing in for tools mounted on a
+    /// build; each call that reaches one is recorded.
+    struct ToolsByName {
+        tools: Arc<[Arc<ToolDef>]>,
+        reached: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ToolsByName {
+        fn new(names: &[&str]) -> Self {
+            Self {
+                tools: names
+                    .iter()
+                    .map(|name| {
+                        Arc::new(ToolDef::new(
+                            *name,
+                            format!("{name}, a stand-in"),
+                            json!({ "type": "object" }),
+                        ))
+                    })
+                    .collect(),
+                reached: Arc::default(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl AgentToolDispatcher for ToolsByName {
+        fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+            Arc::clone(&self.tools)
+        }
+
+        async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
+            self.reached
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(call.name.to_string());
+            Ok(ToolDispatchOutcome::from(meerkat_core::ToolResult::new(
+                call.id.to_string(),
+                "ok".to_string(),
+                false,
+            )))
+        }
+    }
+
+    /// Build an agent with Core's factory from what the hook left on `req`: its
+    /// declared restriction and its host tools, with `mounted` beside them when
+    /// given, and no other tool of the host.
+    async fn built_by_the_factory(
+        req: CreateSessionRequest,
+        mounted: Option<Arc<dyn AgentToolDispatcher>>,
+    ) -> Result<meerkat::DynAgent, meerkat::BuildAgentError> {
+        let build = req.build.unwrap_or_default();
+        let host_tools = match (build.host_tools, mounted) {
+            (Some(of_the_hook), Some(mounted)) => {
+                Some(Arc::new(meerkat_core::DynamicToolComposite::new(vec![
+                    of_the_hook,
+                    mounted,
+                ])) as Arc<dyn AgentToolDispatcher>)
+            }
+            (of_the_hook, mounted) => of_the_hook.or(mounted),
+        };
+        let sessions = tempfile::tempdir().map_err(|error| {
+            meerkat::BuildAgentError::Config(format!(
+                "no directory for the row's sessions: {error}"
+            ))
+        })?;
+        meerkat::AgentFactory::new(sessions.path().join("sessions"))
+            .build_agent(
+                meerkat::AgentBuildConfig {
+                    llm_client_override: Some(Arc::new(meerkat_client::TestClient::default())),
+                    host_tools,
+                    declared_tool_restriction: build.declared_tool_restriction,
+                    ..meerkat::AgentBuildConfig::new("claude-sonnet-4-5")
+                },
+                &meerkat_core::Config::default(),
+            )
+            .await
+    }
+
+    /// The names of the tools `agent` offers.
+    fn offered(agent: &meerkat::DynAgent) -> BTreeSet<String> {
+        agent
+            .tool_scope()
+            .visible_tools()
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .collect()
+    }
+
+    /// What a build offers and what it lets be called.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Permissions {
+        /// The names of the tools the build offers.
+        offered: BTreeSet<String>,
+        /// For each stand-in tool, whether a call of it is let through.
+        callable: BTreeMap<String, bool>,
+        /// The calls that reached a stand-in tool, in order.
+        reached: Vec<String>,
+    }
+
+    /// Build `req` with the stand-in tools `mounted` beside the hook's host
+    /// tools, call each of them once and read what the build offered, let
+    /// through and let reach a tool.
+    async fn permissions_of(req: CreateSessionRequest, mounted: &[&str]) -> Permissions {
+        let tools = Arc::new(ToolsByName::new(mounted));
+        let reached = Arc::clone(&tools.reached);
+        let mut agent = match built_by_the_factory(req, Some(tools)).await {
+            Ok(agent) => agent,
+            Err(error) => panic!("the build with {mounted:?} mounted was refused: {error}"),
+        };
+        let offered = offered(&agent);
+        let mut callable = BTreeMap::new();
+        for name in mounted {
+            let outcome = match agent
+                .dispatch_external_tool_call(meerkat_core::ToolCall::new(
+                    format!("call-{name}"),
+                    (*name).to_string(),
+                    json!({}),
+                ))
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => panic!("the call of `{name}` was no tool result: {error:?}"),
+            };
+            callable.insert((*name).to_string(), !outcome.result.is_error);
+        }
+        let reached = reached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        Permissions {
+            offered,
+            callable,
+            reached,
+        }
+    }
+
+    /// Every member build with a declared restriction is told the eight
+    /// identity tools, beside the stock tools (`ask_user` and `alert_user`),
+    /// as names of its host tools, and no other name.
+    #[test]
+    fn a_member_build_is_told_the_identity_tools_as_host_tools_names() {
+        let told = host_tools_names(&a_member_build_after_the_hook(&["identity_archive"]));
+        assert!(told.contains(ASK_USER_TOOL), "{told:?}");
+        assert!(told.contains(ALERT_USER_TOOL), "{told:?}");
+        for name in STOCK_MEMBER_TOOLS.into_iter().chain(IDENTITY_TOOLS) {
+            assert!(
+                told.contains(name),
+                "a member build is not told `{name}`: {told:?}"
+            );
+        }
+        assert_eq!(
+            told.len(),
+            STOCK_MEMBER_TOOLS.len() + IDENTITY_TOOLS.len(),
+            "{told:?}"
+        );
+    }
+
+    /// A build that is no member build is told nothing, as before: its declared
+    /// restriction is its own.
+    #[test]
+    fn a_build_of_no_member_is_told_no_name() {
+        let mut req = a_build_request(false, Some(a_profile_that_denies(&["identity_archive"])));
+        AskUserSlot::default().mount(&mut req);
+        let told = host_tools_names(&req);
+        assert!(told.is_empty(), "{told:?}");
+    }
+
+    /// A member build that carries no identity tool takes a deny of each of the
+    /// eight: the entries are inert there, and the build offers no tool of
+    /// those names.
+    #[tokio::test]
+    async fn a_member_build_without_the_identity_tools_takes_a_deny_of_each() {
+        for denied in [&["identity_archive"][..], &IDENTITY_TOOLS[..]] {
+            let req = a_member_build_after_the_hook(denied);
+            let agent = match built_by_the_factory(req, None).await {
+                Ok(agent) => agent,
+                Err(error) => panic!(
+                    "a member build without the identity tools refused a deny of {denied:?}: {error}"
+                ),
+            };
+            let offered = offered(&agent);
+            for name in IDENTITY_TOOLS {
+                assert!(
+                    !offered.contains(name),
+                    "the row's build carries `{name}`: {offered:?}"
+                );
+            }
+        }
+    }
+
+    /// The same build still refuses a deny of a name that is in no vocabulary:
+    /// the names the host declares are the stock tools' and the identity
+    /// tools' and no more.
+    #[tokio::test]
+    async fn a_member_build_still_refuses_a_deny_of_a_name_nothing_declares() {
+        let req = a_member_build_after_the_hook(&["identity_archived"]);
+        match built_by_the_factory(req, None).await {
+            Err(meerkat::BuildAgentError::DeclaredToolUnknown(unknown)) => {
+                assert_eq!(unknown.tool, "identity_archived");
+            }
+            Err(other) => panic!("expected the unknown deny name to be refused, got: {other}"),
+            Ok(_) => panic!("a deny of a name in no vocabulary built"),
+        }
+    }
+
+    /// The control: declaring the eight names changes nothing a member is
+    /// offered or may call, and nothing a deny does. A build with tools of two
+    /// identity tool names and of another name mounted is built twice for each
+    /// deny list, once with the hook's declaration and once with the stock
+    /// names alone. Both builds offer the same tools, let the same calls
+    /// through and let the same calls reach a tool; a denied name is neither
+    /// offered nor callable in either, and every other mounted name is both.
+    #[tokio::test]
+    async fn declaring_the_names_changes_no_offered_or_callable_tool_and_no_denys_effect() {
+        const MOUNTED: [&str; 3] = ["identity_archive", "identity_list", "notes_probe"];
+        let deny_lists: [&[&str]; 7] = [
+            &[],
+            &["notes_probe"],
+            &["identity_archive"],
+            &["identity_archive", "identity_list"],
+            &[ASK_USER_TOOL],
+            &[ALERT_USER_TOOL],
+            &[ASK_USER_TOOL, ALERT_USER_TOOL],
+        ];
+        for denied in deny_lists {
+            let declared = permissions_of(a_member_build_after_the_hook(denied), &MOUNTED).await;
+            let stock_alone = permissions_of(
+                with_the_stock_names_alone(a_member_build_after_the_hook(denied)),
+                &MOUNTED,
+            )
+            .await;
+            assert_eq!(
+                declared, stock_alone,
+                "declaring the identity tools' names changed a build that denies {denied:?}"
+            );
+            for name in MOUNTED {
+                let is_denied = denied.contains(&name);
+                assert_eq!(
+                    declared.offered.contains(name),
+                    !is_denied,
+                    "`{name}` under a deny of {denied:?}: {:?}",
+                    declared.offered
+                );
+                assert_eq!(
+                    declared.callable.get(name),
+                    Some(&!is_denied),
+                    "`{name}` under a deny of {denied:?}"
+                );
+            }
+            let let_through: Vec<String> = MOUNTED
+                .iter()
+                .filter(|name| !denied.contains(*name))
+                .map(|name| (*name).to_string())
+                .collect();
+            assert_eq!(declared.reached, let_through, "under a deny of {denied:?}");
+            // Each stock tool is offered unless the profile denies it by
+            // name, and a deny of one leaves the other offered.
+            for stock in STOCK_MEMBER_TOOLS {
+                assert_eq!(
+                    declared.offered.contains(stock),
+                    !denied.contains(&stock),
+                    "`{stock}` under a deny of {denied:?}: {:?}",
+                    declared.offered
+                );
+            }
+        }
+    }
+}
+
+/// Rows of a destroy of a mob of the host whose request is abandoned while
+/// the host releases what it kept for the mob.
+///
+/// The fixture is the launch of the agent memory rows with its second mob,
+/// which is the mob the rows destroy, on a launch that records its storage
+/// layout (so each mob it hosts has a directory of its own for its stores)
+/// and binds the release of a hosted mob's memory, as a gateway does. A
+/// third mob is built by the mob set while the task that follows the set is
+/// held, and a destroy asks for no pass, so the first pass after the third
+/// mob's build is the one the destroy's release makes. That pass is stood
+/// still between taking the third mob's wiring and putting its entry in,
+/// and the destroy's request is dropped there.
+mod a_destroy_that_is_abandoned {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use meerkat_mob::MobId;
+
+    use super::super::mob_entries_tests::{set_of, shut_down};
+    use super::super::mob_memory_tests::{
+        KeptMemory, config_of_the_launch, definition_keeping_memory, launch_with_memory,
+        with_a_second_mob,
+    };
+    use crate::hosted_mob_state::BLOBS;
+    use crate::memory::sqlite_store::HOSTED_MOBS_DIR;
+    use crate::rpc::mob_addressing::MobRefusalDoor;
+    use crate::rpc::mob_hosting::{MOBS_DESTROY, handle_mob_hosting_method};
+    use crate::storage_layout::MetaStorageLayout;
+
+    /// How long a row waits for a step of the host before it says that the
+    /// step did not come.
+    const A_STEP: Duration = Duration::from_mins(1);
+
+    /// What a row reads after the abandoned destroy.
+    struct Abandoned {
+        kept: KeptMemory,
+        /// The mob the destroy named.
+        destroyed: MobId,
+        /// The mob whose entry the destroy's release was making.
+        built: MobId,
+        /// The topology state file beside the destroyed mob's store, when
+        /// the mob had a store file.
+        state_of_the_destroyed: Option<PathBuf>,
+        /// The blob store of the destroyed mob, in the mob's own directory:
+        /// one of the stores that go with a mob.
+        blobs_of_the_destroyed: PathBuf,
+        /// The directory of the destroyed mob's memory.
+        memory_of_the_destroyed: PathBuf,
+    }
+
+    /// The destroy of the second mob, dropped while its release's pass
+    /// stands between taking the third mob's wiring and putting its entry
+    /// in; then the standstill ended, and the table's tasks at rest.
+    async fn a_destroy_dropped_in_its_release(temp: &tempfile::TempDir) -> Abandoned {
+        let state_dir = temp.path().join("state");
+        std::fs::create_dir_all(&state_dir).expect("the launch's state directory");
+        let layout = MetaStorageLayout::with_injected_roots(state_dir, None);
+        let kept = with_a_second_mob(
+            launch_with_memory(temp, config_of_the_launch(), move |spec| {
+                spec.with_meta_storage_layout(layout)
+            })
+            .await,
+        )
+        .await;
+        let destroyed = kept.second_id.clone();
+        let table = Arc::clone(kept.host.other_mobs());
+        assert!(
+            kept.second_context().await.is_some(),
+            "the second mob resolves before its destroy"
+        );
+        assert!(
+            table.entry_in_tests(&destroyed).is_some(),
+            "the second mob has its entry before its destroy"
+        );
+
+        // What the host keeps for the second mob: a topology state file
+        // beside its store when it has a store file, the stores in its own
+        // directory, and its memory directory.
+        let set = set_of(&kept.host);
+        let state_of_the_destroyed =
+            super::super::mob_topology::state_path_of(&set, &kept.second_handle().await);
+        if let Some(state) = &state_of_the_destroyed
+            && !state.exists()
+        {
+            std::fs::write(state, b"{}").expect("a topology state file beside the store");
+        }
+        let blobs_of_the_destroyed = kept
+            .host
+            .mob_runtime()
+            .hosted_mob_state()
+            .and_then(|state| state.path_of(&destroyed, &BLOBS))
+            .expect("the launch keeps a directory for the stores of each mob it hosts");
+        std::fs::create_dir_all(&blobs_of_the_destroyed).expect("the mob's blob store");
+        std::fs::write(blobs_of_the_destroyed.join("a-blob"), b"kept for the mob")
+            .expect("a file in the mob's blob store");
+        let memory_of_the_destroyed = kept.of_the_second().root().to_path_buf();
+        assert_eq!(
+            memory_of_the_destroyed,
+            temp.path()
+                .join("agent-memory")
+                .join(HOSTED_MOBS_DIR)
+                .join(destroyed.as_str()),
+            "the second mob's memory is its own directory"
+        );
+        assert!(
+            memory_of_the_destroyed.exists(),
+            "the second mob's memory directory stands before the destroy"
+        );
+        // What a gateway that keeps memory for the mobs it hosts gives its
+        // runtime: the release of a hosted mob's memory, over the launch's
+        // own store.
+        kept.host
+            .mob_runtime()
+            .mob_memory_release()
+            .bind(Arc::new(kept.of_the_launch.clone()));
+
+        // From here a pass runs only when a request asks for one.
+        table.hold_the_follower_in_tests().await;
+        table.destroys_ask_for_no_pass_in_tests();
+        let of_the_built = definition_keeping_memory("built");
+        let built = of_the_built.id.clone();
+        Box::pin(set.mob_create_definition(of_the_built))
+            .await
+            .expect("the mob set builds a third mob for the host");
+        assert!(
+            table.entry_in_tests(&built).is_none(),
+            "no pass made the third mob's entry yet"
+        );
+
+        table.stand_the_next_pass_still_in_tests();
+        let resolver = kept.host.mob_resolver();
+        let named = destroyed.clone();
+        let destroy = tokio::spawn(async move {
+            handle_mob_hosting_method(
+                &resolver,
+                MobRefusalDoor::Host,
+                MOBS_DESTROY,
+                &serde_json::json!({ "mob_id": named.as_str() }),
+            )
+            .await
+        });
+        tokio::time::timeout(A_STEP, table.a_pass_stands_still_in_tests())
+            .await
+            .expect("the destroy's release makes the pass that takes the third mob's wiring");
+        // The request is abandoned: its future is dropped where it waits.
+        destroy.abort();
+        let _ = destroy.await;
+        table.end_the_standstill_in_tests();
+        tokio::time::timeout(A_STEP, async {
+            while table.pass_tasks_running_in_tests() > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the table's tasks come to rest");
+        Abandoned {
+            kept,
+            destroyed,
+            built,
+            state_of_the_destroyed,
+            blobs_of_the_destroyed,
+            memory_of_the_destroyed,
+        }
+    }
+
+    /// A destroy that is abandoned while its release makes another mob's
+    /// entry leaves that entry made: the table holds it, and a request that
+    /// names the mob resolves it.
+    #[tokio::test]
+    async fn an_abandoned_destroy_leaves_the_entry_it_was_making_made() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let abandoned = a_destroy_dropped_in_its_release(&temp).await;
+        let table = Arc::clone(abandoned.kept.host.other_mobs());
+        assert!(
+            table.entry_in_tests(&abandoned.built).is_some(),
+            "the table holds the entry of the mob the abandoned destroy's release was making"
+        );
+        assert!(
+            abandoned
+                .kept
+                .host
+                .resolve_mob(Some(&abandoned.built))
+                .await
+                .is_ok(),
+            "a request that names that mob resolves it"
+        );
+        assert!(
+            table.entry_in_tests(&abandoned.destroyed).is_none(),
+            "the destroyed mob's entry went"
+        );
+        shut_down(&abandoned.kept.host, &[&abandoned.built]).await;
+    }
+
+    /// A destroy that is abandoned while the host releases what it kept
+    /// for the mob has released the mob's memory all the same, and its
+    /// topology state file where the mob has a store file: the mob of this
+    /// launch has none, so that half is not read here. A repeat of the
+    /// destroy finds no mob of the host under the id and releases nothing:
+    /// what stands under the id after the first release stays.
+    #[tokio::test]
+    async fn an_abandoned_destroy_has_released_what_the_host_kept() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let abandoned = a_destroy_dropped_in_its_release(&temp).await;
+        if let Some(state) = &abandoned.state_of_the_destroyed {
+            assert!(
+                !state.exists(),
+                "the destroyed mob's topology state file is gone"
+            );
+        }
+        assert!(
+            !abandoned.memory_of_the_destroyed.exists(),
+            "the destroyed mob's memory directory is gone"
+        );
+
+        // What stands under the id from here on is not the destroyed mob's.
+        std::fs::create_dir_all(&abandoned.memory_of_the_destroyed)
+            .expect("a directory under the destroyed mob's id");
+        if let Some(state) = &abandoned.state_of_the_destroyed {
+            std::fs::write(state, b"{}").expect("a file under the destroyed mob's store name");
+        }
+        let repeated = handle_mob_hosting_method(
+            &abandoned.kept.host.mob_resolver(),
+            MobRefusalDoor::Host,
+            MOBS_DESTROY,
+            &serde_json::json!({ "mob_id": abandoned.destroyed.as_str() }),
+        )
+        .await;
+        assert!(
+            repeated.is_err(),
+            "a repeat of the destroy finds no mob of the host under the id"
+        );
+        assert!(
+            abandoned.memory_of_the_destroyed.exists(),
+            "the repeat releases no memory"
+        );
+        if let Some(state) = &abandoned.state_of_the_destroyed {
+            assert!(state.exists(), "the repeat removes no topology state");
+        }
+        shut_down(&abandoned.kept.host, &[&abandoned.built]).await;
+    }
+
+    /// A destroy that is abandoned while the host releases what it kept
+    /// for the mob has released the stores that go with the mob, in the
+    /// mob's own directory, all the same.
+    #[tokio::test]
+    async fn an_abandoned_destroy_has_released_the_stores_that_go_with_the_mob() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let abandoned = a_destroy_dropped_in_its_release(&temp).await;
+        assert!(
+            !abandoned.blobs_of_the_destroyed.exists(),
+            "the destroyed mob's blob store is gone"
+        );
+        shut_down(&abandoned.kept.host, &[&abandoned.built]).await;
+    }
 }

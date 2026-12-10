@@ -4,12 +4,14 @@
 //! Implementations may be ephemeral (in-memory only) or persistent (backed by a store).
 
 pub mod context_append;
+pub mod guidance;
 pub mod operator_instructions;
 pub mod transport;
 pub use context_append::{
     ContextControlFacts, PreparedSystemContextAppend, SystemContextAppendControl,
     SystemContextControlRequest,
 };
+pub use guidance::{SessionGuidanceRead, SessionGuidanceReadError, SessionServiceGuidanceExt};
 pub use operator_instructions::{
     SessionInstructionError, SessionInstructionRead, SessionServiceInstructionExt,
 };
@@ -345,6 +347,61 @@ impl SessionProviderAuthFailure {
     }
 }
 
+/// A provider-auth failure with what its provider runtime added to the
+/// kind ([`crate::AuthFailureDetail`]): `token_exchange_refused` on a
+/// `source_unavailable` failure says the provider refused the account's
+/// token exchange without naming a reason. No detail means nothing is
+/// added.
+///
+/// The released [`SessionProviderAuthFailure`] keeps its members; the detail
+/// rides beside it here in process, and on the wire as the member `detail`
+/// of the same provider-auth data, by its name. It is never the provider's
+/// own words, and a name this build does not know reads as no detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DetailedProviderAuthFailure {
+    pub failure: SessionProviderAuthFailure,
+    pub detail: Option<crate::AuthFailureDetail>,
+}
+
+impl DetailedProviderAuthFailure {
+    /// Structured-data key of the detail's name beside the failure's members.
+    pub const DETAIL_KEY: &'static str = "detail";
+
+    pub fn new(
+        failure: SessionProviderAuthFailure,
+        detail: Option<crate::AuthFailureDetail>,
+    ) -> Self {
+        Self { failure, detail }
+    }
+
+    /// The failure's payload ([`SessionProviderAuthFailure::structured_data`])
+    /// with the detail's name as the member `detail`, when there is one.
+    pub fn structured_data(&self) -> serde_json::Value {
+        let mut data = self.failure.structured_data();
+        if let (Some(detail), Some(data)) = (self.detail, data.as_object_mut()) {
+            data.insert(
+                Self::DETAIL_KEY.to_string(),
+                serde_json::Value::String(detail.as_str().to_string()),
+            );
+        }
+        data
+    }
+
+    /// The failure's public message. A detail follows it by its name and by
+    /// the sentence that says what to do; the provider's own words never do.
+    pub fn public_message(&self) -> String {
+        let mut message = self.failure.public_message();
+        if let Some(detail) = self.detail {
+            message.push_str(" detail=");
+            message.push_str(detail.as_str());
+            message.push_str(". ");
+            message.push_str(detail.what_to_do());
+        }
+        message
+    }
+}
+
 /// Stable structured cause carried when a resumed or hot-swapped session
 /// switches provider and no route for the new provider shares the session's
 /// credential account.
@@ -387,6 +444,121 @@ impl SessionCredentialAccountRouteFailure {
             self.realm_id,
             self.account
         )
+    }
+}
+
+/// What the account behind a session's route states about a model it does
+/// not serve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "jsonschema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SessionAccountModelRefusalReason {
+    /// The account's model list does not name the model.
+    NotOffered,
+    /// The account lists the model with a policy state that is not
+    /// `enabled`.
+    PolicyNotEnabled,
+    /// The account lists the model with an empty endpoint list.
+    NoEndpoints,
+    /// The account offers the model only on endpoints Meerkat does not
+    /// speak.
+    UnsupportedEndpoints,
+}
+
+impl SessionAccountModelRefusalReason {
+    /// The reason's wire word.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotOffered => "not_offered",
+            Self::PolicyNotEnabled => "policy_not_enabled",
+            Self::NoEndpoints => "no_endpoints",
+            Self::UnsupportedEndpoints => "unsupported_endpoints",
+        }
+    }
+}
+
+/// Stable structured cause carried when a session cannot be built because
+/// the account behind its route does not serve the model the caller named.
+///
+/// The caller chose the model, so surfaces answer the invalid-params class
+/// and the refusal is not retryable as sent: another model, or a change on
+/// the account, is needed. `available` holds the ids the account offers
+/// when it does not name the model, and `policy_state` the state the
+/// account states when its policy for the model is not `enabled`. No
+/// credential material and none of the provider's own words are carried.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "jsonschema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct SessionAccountModelRefusal {
+    pub reason: SessionAccountModelRefusalReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<Provider>,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realm_id: Option<crate::RealmId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_id: Option<crate::BindingId>,
+}
+
+impl SessionAccountModelRefusal {
+    /// A refusal of `model` for `reason`, naming nothing else.
+    pub fn new(reason: SessionAccountModelRefusalReason, model: impl Into<String>) -> Self {
+        Self {
+            reason,
+            provider: None,
+            model: model.into(),
+            available: Vec::new(),
+            policy_state: None,
+            realm_id: None,
+            binding_id: None,
+        }
+    }
+
+    /// The provider family of the route that was asked.
+    #[must_use]
+    pub fn with_provider(mut self, provider: Provider) -> Self {
+        self.provider = Some(provider);
+        self
+    }
+
+    /// The model ids the account offers.
+    #[must_use]
+    pub fn with_available(mut self, available: Vec<String>) -> Self {
+        self.available = available;
+        self
+    }
+
+    /// The policy state the account states for the model.
+    #[must_use]
+    pub fn with_policy_state(mut self, state: impl Into<String>) -> Self {
+        self.policy_state = Some(state.into());
+        self
+    }
+
+    /// The binding of the route that was asked.
+    #[must_use]
+    pub fn with_binding(mut self, realm_id: crate::RealmId, binding_id: crate::BindingId) -> Self {
+        self.realm_id = Some(realm_id);
+        self.binding_id = Some(binding_id);
+        self
+    }
+
+    /// Stable secret-free payload for session, RPC, REST, MCP and CLI
+    /// surfaces: the kind, `retryable` false, and the refusal itself. It
+    /// stays a build failure of the model identity
+    /// ([`SessionError::is_build_llm_identity_unresolvable`]).
+    pub fn structured_data(&self) -> serde_json::Value {
+        serde_json::json!({
+            "kind": SessionError::ACCOUNT_MODEL_REFUSED_KIND,
+            "retryable": false,
+            (SessionError::ACCOUNT_MODEL_REFUSAL_KEY): self,
+            (SessionError::AGENT_BUILD_FAILURE_CAUSE_KEY): SessionError::LLM_IDENTITY_UNRESOLVABLE_CAUSE,
+        })
     }
 }
 
@@ -491,6 +663,55 @@ impl SessionError {
         }
     }
 
+    /// [`Self::provider_auth_failure`] with what the provider runtime added
+    /// to the failure's kind: the detail's name is the member `detail` of
+    /// the same data, and the message ends with what to do. Without a
+    /// detail this is exactly [`Self::provider_auth_failure`].
+    pub fn provider_auth_failure_with_detail(
+        failure: SessionProviderAuthFailure,
+        detail: Option<crate::AuthFailureDetail>,
+    ) -> Self {
+        let detailed = DetailedProviderAuthFailure::new(failure, detail);
+        Self::FailedWithData {
+            message: detailed.public_message(),
+            data: detailed.structured_data(),
+        }
+    }
+
+    /// What the provider runtime added to the kind of the provider-auth
+    /// failure this session error carries, if it carries one with a detail
+    /// this build knows.
+    pub fn provider_auth_failure_detail(&self) -> Option<crate::AuthFailureDetail> {
+        self.detailed_provider_auth_failure_data()
+            .and_then(|detailed| detailed.detail)
+    }
+
+    /// Read the typed provider-auth projection with its detail, if this
+    /// session error carries one. Unknown or malformed structured data fails
+    /// closed as `None`.
+    pub fn detailed_provider_auth_failure_data(&self) -> Option<DetailedProviderAuthFailure> {
+        let Self::FailedWithData { data, .. } = self.primary_error() else {
+            return None;
+        };
+        Self::detailed_provider_auth_failure_from_data(data)
+    }
+
+    /// Read a provider-auth failure and its detail back off the wire: the
+    /// typed projection [`DetailedProviderAuthFailure::structured_data`]
+    /// gives. A missing member `detail`, a value that is not a string, and a
+    /// name this build does not know all read as no detail; the failure
+    /// itself reads as [`Self::provider_auth_failure_from_data`] reads it.
+    pub fn detailed_provider_auth_failure_from_data(
+        data: &serde_json::Value,
+    ) -> Option<DetailedProviderAuthFailure> {
+        let failure = Self::provider_auth_failure_from_data(data)?;
+        let detail = data
+            .get(DetailedProviderAuthFailure::DETAIL_KEY)
+            .and_then(serde_json::Value::as_str)
+            .and_then(crate::AuthFailureDetail::from_name);
+        Some(DetailedProviderAuthFailure::new(failure, detail))
+    }
+
     /// Preserve a typed credential-account route refusal across the generic
     /// session-builder and Meta/RPC boundaries. It stays an
     /// [`Self::is_build_llm_identity_unresolvable`] build failure.
@@ -526,6 +747,15 @@ impl SessionError {
         let Self::FailedWithData { data, .. } = self.primary_error() else {
             return None;
         };
+        Self::provider_auth_failure_from_data(data)
+    }
+
+    /// Read a provider-auth failure back off the wire: the typed projection
+    /// [`SessionProviderAuthFailure::structured_data`] gives. Other or
+    /// malformed structured data fails closed as `None`.
+    pub fn provider_auth_failure_from_data(
+        data: &serde_json::Value,
+    ) -> Option<SessionProviderAuthFailure> {
         if data
             .get(Self::PROVIDER_AUTH_CAUSE_KEY)
             .and_then(serde_json::Value::as_str)
@@ -673,6 +903,39 @@ impl SessionError {
         )
     }
 
+    /// Structured-data `kind` of [`Self::session_limit_reached`].
+    pub const SESSION_LIMIT_REACHED_KIND: &'static str = "session_limit_reached";
+
+    /// A session service refused work for its limit on sessions with live
+    /// work: `active` of its `max_sessions` places were taken (by a session
+    /// being created, a first turn that waits to start, a turn that runs or
+    /// has been admitted). Nothing was created and nothing ran. A place is
+    /// free again when such work ends, so the same request can succeed
+    /// later; whether a caller asks again is the caller's decision. The
+    /// structured data carries the kind and both counts, so a host never
+    /// reads the message. The refusal keeps the codes it had as an agent
+    /// error ([`Self::code`], and the wire codes a surface answers it with).
+    pub fn session_limit_reached(active: usize, max_sessions: usize) -> Self {
+        Self::FailedWithData {
+            message: format!("Max sessions reached ({active}/{max_sessions})"),
+            data: serde_json::json!({
+                "kind": Self::SESSION_LIMIT_REACHED_KIND,
+                "active": active,
+                "max_sessions": max_sessions,
+            }),
+        }
+    }
+
+    /// Whether this error is a [`Self::session_limit_reached`].
+    pub fn is_session_limit_reached(&self) -> bool {
+        matches!(
+            self.primary_error(),
+            Self::FailedWithData { data, .. }
+                if data.get("kind").and_then(serde_json::Value::as_str)
+                    == Some(Self::SESSION_LIMIT_REACHED_KIND)
+        )
+    }
+
     /// Structured-data `kind` of [`Self::fork_source_build_state_missing`].
     pub const FORK_SOURCE_BUILD_STATE_MISSING_KIND: &'static str =
         "fork_source_build_state_missing";
@@ -783,6 +1046,53 @@ impl SessionError {
         )
     }
 
+    /// Structured-data `kind` of [`Self::account_model_refused`].
+    pub const ACCOUNT_MODEL_REFUSED_KIND: &'static str = "account_model_refused";
+
+    /// Structured-data key of the typed refusal
+    /// ([`SessionAccountModelRefusal`]) beside
+    /// [`Self::ACCOUNT_MODEL_REFUSED_KIND`].
+    pub const ACCOUNT_MODEL_REFUSAL_KEY: &'static str = "account_model_refusal";
+
+    /// A session build refused because the account behind its route does
+    /// not serve the model the caller named. Nothing was built and nothing
+    /// was sent. `message` is the account's statement as text; the data is
+    /// the typed refusal ([`SessionAccountModelRefusal::structured_data`]).
+    /// Surfaces answer the invalid-params class, and it stays an
+    /// [`Self::is_build_llm_identity_unresolvable`] build failure.
+    pub fn account_model_refused(
+        refusal: SessionAccountModelRefusal,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::FailedWithData {
+            message: message.into(),
+            data: refusal.structured_data(),
+        }
+    }
+
+    /// Whether this error is a [`Self::account_model_refused`].
+    pub fn is_account_model_refused(&self) -> bool {
+        matches!(
+            self.primary_error(),
+            Self::FailedWithData { data, .. }
+                if data.get("kind").and_then(serde_json::Value::as_str)
+                    == Some(Self::ACCOUNT_MODEL_REFUSED_KIND)
+        )
+    }
+
+    /// Read the typed refusal of a [`Self::account_model_refused`], if this
+    /// session error carries one. Other data, malformed data and a reason
+    /// this build does not know fail closed as `None`.
+    pub fn account_model_refusal_data(&self) -> Option<SessionAccountModelRefusal> {
+        if !self.is_account_model_refused() {
+            return None;
+        }
+        let Self::FailedWithData { data, .. } = self.primary_error() else {
+            return None;
+        };
+        serde_json::from_value(data.get(Self::ACCOUNT_MODEL_REFUSAL_KEY)?.clone()).ok()
+    }
+
     /// Structured-data `kind` of a [`Self::ServedElsewhere`] refusal on the
     /// wire, where it travels under the session-busy code.
     pub const SERVED_ELSEWHERE_KIND: &'static str = "session_served_elsewhere";
@@ -804,9 +1114,9 @@ impl SessionError {
     /// Structured-data `kind` of a refused `reasoning_effort` level
     /// ([`crate::error::AgentError::ReasoningEffortRefused`]) on the wire.
     /// The `reasoning_effort_refusal` member carries the typed refusal; the
-    /// advisory `retryable` member beside it is `true` only for the
-    /// transient reason
-    /// ([`crate::ReasoningEffortRefusalReason::is_transient`]).
+    /// advisory `retryable` member beside it follows the instance classifier
+    /// ([`crate::ReasoningEffortRefusal::is_retryable`]), including a known
+    /// cause that requires a new sign-in.
     pub const REASONING_EFFORT_REFUSED_KIND: &'static str = "reasoning_effort_refused";
 
     /// Return a stable error code string for wire formats.
@@ -833,6 +1143,9 @@ impl SessionError {
             Self::ExternalWriteFenceBackoff { .. } => "SESSION_EXTERNAL_WRITE_FENCE_BACKOFF",
             Self::ForkInstructionRefused(_) => "FORK_INSTRUCTION_REFUSED",
             Self::Agent(_) => "AGENT_ERROR",
+            // A refusal for the session limit was an agent error before it
+            // was typed, and keeps that code.
+            Self::FailedWithData { .. } if self.is_session_limit_reached() => "AGENT_ERROR",
             Self::FailedWithData { .. } => "SESSION_ERROR",
             Self::CapabilityUnavailable(_) => "CAPABILITY_UNAVAILABLE",
         }
@@ -887,7 +1200,7 @@ impl SessionError {
             Self::Agent(crate::error::AgentError::ReasoningEffortRefused(refusal)) => {
                 Some(serde_json::json!({
                     "kind": Self::REASONING_EFFORT_REFUSED_KIND,
-                    "retryable": refusal.reason.is_transient(),
+                    "retryable": refusal.is_retryable(),
                     "reasoning_effort_refusal": refusal,
                 }))
             }
@@ -936,7 +1249,8 @@ impl SessionError {
     /// Read a refused `reasoning_effort` level back off the wire: the typed
     /// refusal of the [`Self::REASONING_EFFORT_REFUSED_KIND`] projection
     /// [`Self::structured_data`] gives. The advisory `retryable` member is
-    /// not read: the refusal's reason states it. Other or malformed
+    /// not read: the refusal read back states it
+    /// ([`crate::ReasoningEffortRefusal::is_retryable`]). Other or malformed
     /// structured data fails closed as `None`.
     pub fn reasoning_effort_refusal_from_data(
         data: &serde_json::Value,
@@ -1278,6 +1592,14 @@ pub enum SessionBuildIntent {
     Mint,
 }
 
+impl SessionBuildIntent {
+    /// A build with no session carrier mints a fresh session. With a carrier,
+    /// its declared intent distinguishes a pre-assigned mint from a resume.
+    pub fn for_carrier(self, carrier: Option<&Session>) -> Self {
+        if carrier.is_some() { self } else { Self::Mint }
+    }
+}
+
 /// Optional build-time options used by factory-backed session builders.
 #[derive(Clone)]
 pub struct SessionBuildOptions {
@@ -1570,6 +1892,14 @@ pub struct SessionBuildOptions {
     /// and recomputed on every build rather than persisted into the launch
     /// policy. Process-local like the build request itself.
     pub declared_tool_restriction: Option<crate::ops::DeclaredToolRestriction>,
+    /// What the host of this build says about tool discovery: whether the
+    /// build's tools may wait behind the deferred tool catalog, and which of
+    /// them are sent with every request all the same. Set by host code only
+    /// (a mob's member build sets it from the member's profile): it has no
+    /// wire form, no tool sets it, and nothing a model writes reaches it.
+    /// The default states nothing, and a build then does what it did before
+    /// the field existed. Recomputed on every build rather than persisted.
+    pub tool_discovery: crate::ToolDiscovery,
     /// Process-local authority awaited at the outermost actual tool-dispatch
     /// boundary. This carrier is intentionally absent from serialized
     /// contracts and durable metadata; its owner must reconstruct it from
@@ -2170,19 +2500,46 @@ pub struct ParentToolCompositionAuthority {
 struct ParentToolCompositionAuthorityInner {
     tool_scope: RwLock<Option<crate::ToolScope>>,
     resolved_tool_access_policy: Option<crate::ops::ToolAccessPolicy>,
+    session_id: crate::SessionId,
+    build_intent: SessionBuildIntent,
+    member_binding: Option<crate::MobMemberBinding>,
 }
 
 impl ParentToolCompositionAuthority {
     #[cfg_attr(not(meerkat_internal_agent_factory_build), allow(dead_code))]
     fn new_from_agent_factory_composition(
         resolved_tool_access_policy: Option<crate::ops::ToolAccessPolicy>,
+        session_id: crate::SessionId,
+        build_intent: SessionBuildIntent,
+        member_binding: Option<crate::MobMemberBinding>,
     ) -> Self {
         Self {
             inner: Arc::new(ParentToolCompositionAuthorityInner {
                 tool_scope: RwLock::new(None),
                 resolved_tool_access_policy,
+                session_id,
+                build_intent,
+                member_binding,
             }),
         }
+    }
+
+    /// The session the factory built, whether it minted or resumed that
+    /// session, and the member binding it resolved. A resume with no binding
+    /// is unclassified: an older member session need not record one. These
+    /// are facts about the build, not a current role or a grant.
+    pub fn session_member_binding(
+        &self,
+    ) -> (
+        &crate::SessionId,
+        SessionBuildIntent,
+        Option<&crate::MobMemberBinding>,
+    ) {
+        (
+            &self.inner.session_id,
+            self.inner.build_intent,
+            self.inner.member_binding.as_ref(),
+        )
     }
 
     #[cfg_attr(not(meerkat_internal_agent_factory_build), allow(dead_code))]
@@ -2338,17 +2695,23 @@ fn validate_agent_factory_parent_tool_composition_bridge_token(
 #[doc(hidden)]
 #[allow(improper_ctypes_definitions, unsafe_code)]
 #[unsafe(export_name = concat!(
-    "__meerkat_agent_factory_parent_tool_composition_authority_new_v2_",
+    "__meerkat_agent_factory_parent_tool_composition_authority_new_v4_",
     env!("MEERKAT_AGENT_FACTORY_POLICY_BRIDGE_SYMBOL_SUFFIX")
 ))]
 pub(crate) extern "Rust" fn agent_factory_parent_tool_composition_authority_new(
     token: &'static (dyn std::any::Any + Send + Sync),
     resolved_tool_access_policy: Option<crate::ops::ToolAccessPolicy>,
+    session_id: crate::SessionId,
+    build_intent: SessionBuildIntent,
+    member_binding: Option<crate::MobMemberBinding>,
 ) -> Result<ParentToolCompositionAuthority, String> {
     validate_agent_factory_parent_tool_composition_bridge_token(token)?;
     Ok(
         ParentToolCompositionAuthority::new_from_agent_factory_composition(
             resolved_tool_access_policy,
+            session_id,
+            build_intent,
+            member_binding,
         ),
     )
 }
@@ -2418,6 +2781,11 @@ pub struct MobToolsBuildArgs {
     pub comms_runtime: Option<Arc<dyn crate::agent::CommsRuntime>>,
     /// Context for capturing a snapshot of the parent agent's visible tools.
     pub snapshot_context: MobToolSnapshotContext,
+    /// What the owning agent's build says about tool discovery
+    /// ([`SessionBuildOptions::tool_discovery`]), so that a mob tool surface
+    /// built for the agent reads the same choice as the rest of its build.
+    /// Host-set, like the build's own value.
+    pub tool_discovery: crate::ToolDiscovery,
 }
 
 /// Factory trait for late-binding mob tool construction.
@@ -2474,6 +2842,16 @@ pub struct ResumeOverrideMask {
 }
 
 impl SessionBuildOptions {
+    /// Allocate the ID for a new build and keep its original in-process seed.
+    /// Unlike `mint_session_with_id`, this cannot claim a caller-selected ID.
+    pub fn mint_fresh_session(&mut self) -> SessionId {
+        let session = Session::new();
+        let id = session.id().clone();
+        self.resume_session = Some(session);
+        self.resume_session_intent = SessionBuildIntent::Mint;
+        id
+    }
+
     /// Seat this build on a new session minted under the pre-assigned
     /// `session_id`.
     pub fn mint_session_with_id(&mut self, session_id: SessionId) {
@@ -2492,10 +2870,8 @@ impl SessionBuildOptions {
     /// pre-assigned id of a mint, [`SessionBuildIntent::Resume`] when it
     /// continues the session it carries.
     pub fn session_build_intent(&self) -> SessionBuildIntent {
-        match self.resume_session {
-            None => SessionBuildIntent::Mint,
-            Some(_) => self.resume_session_intent,
-        }
+        self.resume_session_intent
+            .for_carrier(self.resume_session.as_ref())
     }
 
     /// Apply the shared rehydration rule for mob operator access.
@@ -2608,6 +2984,7 @@ impl Default for SessionBuildOptions {
             initial_tool_visibility_state: None,
             tool_access_policy: None,
             declared_tool_restriction: None,
+            tool_discovery: crate::ToolDiscovery::default(),
             tool_dispatch_admission: None,
             grant_gated_tools: None,
             grant_gated_tools_where_mounted: None,
@@ -2975,6 +3352,49 @@ pub enum AppendSystemContextStatus {
 pub const TURN_DEFERRED_TOOL_AUTHORITIES_CONTEXT_KEY: &str =
     "meerkat.turn_deferred_tool_authorities";
 
+/// Per-turn dispatch-context entry (`true`) by which the host that starts a
+/// turn says the turn owes an answer in a required form, as a run with an
+/// output schema does: a flow step whose output is JSON. A turn that carries
+/// it cannot end by declaring no action; the declaring call is answered with
+/// [`crate::no_action::NoActionRefusal::OutputFormRequired`]. The entry is
+/// the host's, never the agent's, and like all dispatch context it does not
+/// cross the wire: a member placed on another host does not receive it.
+pub const TURN_OUTPUT_FORM_REQUIRED_CONTEXT_KEY: &str = "meerkat.turn_output_form_required";
+
+/// Per-turn dispatch-context entry (`true`) by which the runtime that starts
+/// a turn says the turn answers a prompt a person or a caller sent: one of
+/// the inputs the turn starts with is an operator prompt. Whoever sent that
+/// prompt waits for an answer, so the turn cannot end by declaring no
+/// action; the declaring call is answered with
+/// [`crate::no_action::NoActionRefusal::AnswersOperatorPrompt`] and the turn
+/// goes on. The tools the turn is offered are not changed by it. A turn
+/// started by a schedule, a job's end, a peer's message, a flow step, an
+/// event or a continuation carries no such entry, and neither does a turn
+/// whose operator prompts all say they are host work
+/// ([`OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY`]). The entry is the
+/// runtime's, never the agent's, and like all dispatch context it does not
+/// cross the wire.
+pub const TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY: &str = "meerkat.turn_answers_operator_prompt";
+
+/// Dispatch-context entry (`true`) on an operator prompt's OWN turn
+/// metadata by which the trusted host that built the prompt says it is work
+/// the host gives the agent and nobody waits on it for an answer in prose:
+/// a schedule's fire, a message of another agent, delegated work, admitted
+/// as a prompt of the operator origin. The runtime reads it where it decides
+/// whether a turn answers an operator prompt
+/// ([`TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY`]): a prompt that carries it
+/// does not make the turn a caller's turn, so the turn may end by declaring
+/// no action. It says nothing else about the prompt: its origin, its
+/// requester and its authority are what they were.
+///
+/// The entry is the host's, set in process, never the agent's and never a
+/// caller's: like all dispatch context it does not cross the wire. The
+/// runtime takes it off the prompt's metadata before it reads that metadata
+/// for anything else, so it is no tool overlay of the turn, it never reaches
+/// a dispatcher, and a prompt with it has the replay identity of the same
+/// prompt without it.
+pub const OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY: &str = "meerkat.operator_prompt_is_host_work";
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TurnToolOverlay {
@@ -2998,6 +3418,50 @@ pub struct TurnToolOverlay {
 }
 
 impl TurnToolOverlay {
+    /// Whether this overlay holds nothing but statements the runtime or a
+    /// host makes about a turn or its prompt
+    /// ([`TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY`],
+    /// [`OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY`]): it allows, blocks and
+    /// chooses no tool, and its dispatch context holds no other entry. Such
+    /// an overlay is nobody's tool selection for the turn.
+    #[must_use]
+    pub fn holds_only_turn_statements(&self) -> bool {
+        self.allowed_tools.is_none()
+            && self.blocked_tools.is_none()
+            && self.tool_choice_plan.is_empty()
+            && !self.dispatch_context.is_empty()
+            && self.dispatch_context.keys().all(|key| {
+                key == TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY
+                    || key == OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY
+            })
+    }
+
+    /// The overlay a turn takes from the overlay its turn metadata carries
+    /// and the flat overlay of its request.
+    ///
+    /// The metadata's overlay stands where the metadata has one, and the
+    /// flat overlay fills in where it has none: the rule every reader of
+    /// the two has always applied. One case is decided apart. An overlay
+    /// that holds only turn statements
+    /// ([`Self::holds_only_turn_statements`]) is nobody's tool selection,
+    /// so it does not stand in for a flat overlay: the flat overlay is
+    /// taken, and the statements are carried on it. Metadata a runtime
+    /// stamped for a prompt always holds such a statement, and a caller's
+    /// flat overlay beside it still decides the turn's tools.
+    #[must_use]
+    pub fn of_turn_metadata_or_request(metadata: Option<Self>, flat: Option<Self>) -> Option<Self> {
+        match (metadata, flat) {
+            (Some(statements), Some(mut flat)) if statements.holds_only_turn_statements() => {
+                // The statements are the metadata's to make: they stand over
+                // an entry of the same name on the flat overlay.
+                flat.dispatch_context.extend(statements.dispatch_context);
+                Some(flat)
+            }
+            (Some(metadata), _) => Some(metadata),
+            (None, flat) => flat,
+        }
+    }
+
     /// Return a wire-projectable overlay by explicitly dropping host/runtime
     /// dispatch metadata.
     ///
@@ -4065,6 +4529,38 @@ pub trait SessionService: Send + Sync {
         ))
     }
 
+    /// The session's no-action record: the id and the declared reason of a
+    /// run that ended by declaring no action
+    /// ([`crate::Session::no_action_record`]), read from the session this
+    /// service holds. The record always names its run: a caller compares
+    /// [`crate::no_action::NoActionRecord::run_id`] with the run it asks
+    /// about ([`crate::no_action::NoActionRecord::for_run`]). `Ok(None)`
+    /// when nothing is on record: no run declared, something was saved
+    /// after the declared run, a later run is known to the service, or the
+    /// stored member is not consistent with the session.
+    ///
+    /// What a service knows of a later run: a service that reads a stored
+    /// document knows a later run once that run has stored anything, a
+    /// round's commit included, or once the service itself hosts it. A later
+    /// run that stored nothing and that the answering service does not host
+    /// (its process ended, it failed in a way that discards its session, or
+    /// another process hosts it and it has not committed yet) is not known
+    /// to the read, which then still answers the EARLIER run's record,
+    /// under the earlier run's id. A service that answers from the live
+    /// session's own task waits for a running turn to end.
+    ///
+    /// A run's result and its terminal events carry nothing of a
+    /// declaration; this read is the way to ask. The default answers that
+    /// the read is unavailable.
+    async fn read_no_action_record(
+        &self,
+        _id: &SessionId,
+    ) -> Result<Option<crate::no_action::NoActionRecord>, SessionError> {
+        Err(SessionError::Unsupported(
+            "the no-action record read is unavailable".into(),
+        ))
+    }
+
     /// Create a new session and run the first turn.
     async fn create_session(&self, req: CreateSessionRequest) -> Result<RunResult, SessionError>;
 
@@ -4635,6 +5131,107 @@ impl dyn SessionService {
 mod tests {
     use super::*;
 
+    fn refused_account_model() -> SessionAccountModelRefusal {
+        SessionAccountModelRefusal::new(SessionAccountModelRefusalReason::NotOffered, "asked-model")
+            .with_provider(Provider::OpenAI)
+            .with_available(vec![
+                "offered-model-one".to_string(),
+                "offered-model-two".to_string(),
+            ])
+            .with_binding(
+                crate::RealmId::parse("global").unwrap(),
+                crate::BindingId::parse("copilot_openai").unwrap(),
+            )
+    }
+
+    /// The session error of a model the account does not serve carries the
+    /// typed kind, `retryable` false and the refusal; it stays a build
+    /// failure of the model identity, and its text is the one it was given.
+    #[test]
+    fn an_account_model_refusal_carries_its_kind_and_its_typed_statement() {
+        let refusal = refused_account_model();
+        let error = SessionError::account_model_refused(
+            refusal.clone(),
+            "account model refused: it offers: offered-model-one, offered-model-two",
+        );
+        assert_eq!(
+            error.structured_data(),
+            Some(serde_json::json!({
+                "kind": "account_model_refused",
+                "retryable": false,
+                "account_model_refusal": {
+                    "reason": "not_offered",
+                    "provider": "openai",
+                    "model": "asked-model",
+                    "available": ["offered-model-one", "offered-model-two"],
+                    "realm_id": "global",
+                    "binding_id": "copilot_openai",
+                },
+                "agent_build_failure_cause": "LlmIdentityUnresolvable",
+            }))
+        );
+        assert!(error.is_account_model_refused());
+        assert!(error.is_build_llm_identity_unresolvable());
+        assert_eq!(error.account_model_refusal_data(), Some(refusal));
+        assert_eq!(
+            error.to_string(),
+            "account model refused: it offers: offered-model-one, offered-model-two"
+        );
+        assert_eq!(error.provider_auth_failure_data(), None);
+    }
+
+    /// Each reason has one wire word, the word its serialized form holds,
+    /// and a refusal that names nothing optional serializes none of it.
+    #[test]
+    fn an_account_model_refusal_reason_has_one_wire_word() {
+        use SessionAccountModelRefusalReason as Reason;
+        for (reason, word) in [
+            (Reason::NotOffered, "not_offered"),
+            (Reason::PolicyNotEnabled, "policy_not_enabled"),
+            (Reason::NoEndpoints, "no_endpoints"),
+            (Reason::UnsupportedEndpoints, "unsupported_endpoints"),
+        ] {
+            assert_eq!(reason.as_str(), word);
+            assert_eq!(
+                serde_json::to_value(SessionAccountModelRefusal::new(reason, "m")).unwrap(),
+                serde_json::json!({"reason": word, "model": "m"})
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(
+                SessionAccountModelRefusal::new(Reason::PolicyNotEnabled, "m")
+                    .with_policy_state("disabled")
+            )
+            .unwrap(),
+            serde_json::json!({
+                "reason": "policy_not_enabled",
+                "model": "m",
+                "policy_state": "disabled",
+            })
+        );
+    }
+
+    /// Only the typed kind makes a session error an account model refusal:
+    /// another build failure is none, and data with the kind but a reason
+    /// this build does not know is read as no typed refusal.
+    #[test]
+    fn only_the_typed_kind_is_read_as_an_account_model_refusal() {
+        let other = SessionError::build_llm_identity_unresolvable("provider client build failed");
+        assert!(!other.is_account_model_refused());
+        assert_eq!(other.account_model_refusal_data(), None);
+
+        let newer = SessionError::FailedWithData {
+            message: "account model refused".to_string(),
+            data: serde_json::json!({
+                "kind": "account_model_refused",
+                "retryable": false,
+                "account_model_refusal": {"reason": "a_later_reason", "model": "m"},
+            }),
+        };
+        assert!(newer.is_account_model_refused());
+        assert_eq!(newer.account_model_refusal_data(), None);
+    }
+
     /// A visibility owner holding one fixed projection.
     struct FixedVisibilityOwner(crate::SessionToolVisibilityState);
 
@@ -4738,7 +5335,12 @@ mod tests {
             "a gated name no grant opened stays hidden"
         );
 
-        let authority = ParentToolCompositionAuthority::new_from_agent_factory_composition(None);
+        let authority = ParentToolCompositionAuthority::new_from_agent_factory_composition(
+            None,
+            crate::SessionId::new(),
+            SessionBuildIntent::Mint,
+            None,
+        );
         authority.set_tool_scope_from_agent_factory_composition(&scope);
         let snapshot = authority
             .snapshot_visible_tools()
@@ -4857,7 +5459,12 @@ mod tests {
             crate::tool_scope::generated_test_tool_visibility_owner_from(visibility_owner),
         )
         .expect("tool scope");
-        let authority = ParentToolCompositionAuthority::new_from_agent_factory_composition(None);
+        let authority = ParentToolCompositionAuthority::new_from_agent_factory_composition(
+            None,
+            crate::SessionId::new(),
+            SessionBuildIntent::Mint,
+            None,
+        );
         authority.set_tool_scope_from_agent_factory_composition(&scope);
 
         for open_first in [true, false] {
@@ -4993,6 +5600,45 @@ mod tests {
                 data: serde_json::json!({"kind": "something_else"}),
             }
             .is_runtime_teardown_in_progress()
+        );
+    }
+
+    /// A refusal for the session limit is typed: its data names the kind
+    /// and both counts, its message is the limit's sentence, and its code is
+    /// the one it had as an agent error. The settlement diagnostics it may
+    /// carry change neither. Another structured failure is not this
+    /// refusal and keeps the structured failures' code.
+    #[test]
+    fn a_session_limit_refusal_is_typed_and_keeps_its_agent_error_code() {
+        let error = SessionError::session_limit_reached(16, 16);
+        assert!(error.is_session_limit_reached());
+        assert_eq!(
+            error.structured_data(),
+            Some(serde_json::json!({
+                "kind": SessionError::SESSION_LIMIT_REACHED_KIND,
+                "active": 16,
+                "max_sessions": 16,
+            }))
+        );
+        assert_eq!(error.to_string(), "Max sessions reached (16/16)");
+        assert_eq!(error.code(), "AGENT_ERROR");
+
+        let settled = error.with_settlement_failures(vec![settlement_marker()]);
+        assert!(settled.is_session_limit_reached());
+        assert_eq!(settled.code(), "AGENT_ERROR");
+
+        let other = SessionError::FailedWithData {
+            message: "other".to_string(),
+            data: serde_json::json!({"kind": "something_else"}),
+        };
+        assert!(!other.is_session_limit_reached());
+        assert_eq!(other.code(), "SESSION_ERROR");
+        assert!(
+            !SessionError::Agent(crate::error::AgentError::InternalError(
+                "Max sessions reached (16/16)".to_string()
+            ))
+            .is_session_limit_reached(),
+            "the refusal is read from its data, never from a message"
         );
     }
 
@@ -5165,6 +5811,7 @@ mod tests {
             | AgentError::HookExecutionFailed { .. }
             | AgentError::HookConfigInvalid { .. }
             | AgentError::TerminalFailure { .. }
+            | AgentError::EmptyProviderResponse { .. }
             | AgentError::NoPendingBoundary
             | AgentError::ControlAppendBlockedByCallbackBatch
             | AgentError::DurableSnapshotSyncUnsupported
@@ -5213,6 +5860,102 @@ mod tests {
         assert_eq!(with_data, 2);
     }
 
+    /// A detail rides beside the released failure: in the typed data by its
+    /// name, read back by the detailed readers, and in the message with what
+    /// to do. The released failure and its released reader are unchanged by
+    /// it. Data that carries a name this build does not know reads as the
+    /// same failure without a detail, and so does data written without the
+    /// member.
+    #[test]
+    fn provider_auth_failure_projects_its_detail_by_name() {
+        let plain = SessionProviderAuthFailure {
+            kind: crate::AuthErrorKind::SourceUnavailable,
+            provider: Provider::OpenAI,
+            realm_id: Some(crate::RealmId::parse("global").unwrap()),
+            binding_id: Some(crate::BindingId::parse("copilot_openai").unwrap()),
+        };
+        let refused = Some(crate::AuthFailureDetail::TokenExchangeRefused);
+
+        let error = SessionError::provider_auth_failure_with_detail(plain.clone(), refused);
+        assert_eq!(
+            error.to_string(),
+            DetailedProviderAuthFailure::new(plain.clone(), refused).public_message()
+        );
+        assert!(
+            error.to_string().ends_with(
+                "provider authentication failed: provider=openai kind=source_unavailable \
+                 binding=global/copilot_openai detail=token_exchange_refused. The provider \
+                 refused the account's token exchange and named neither a rate limit nor an \
+                 action on the account: try again, and if it is refused again, sign in again \
+                 or check the account's access."
+            ),
+            "{error}"
+        );
+        let data = error.structured_data().unwrap();
+        assert_eq!(data["kind"], "source_unavailable");
+        assert_eq!(data["detail"], "token_exchange_refused");
+        assert_eq!(error.provider_auth_failure_detail(), refused);
+        assert_eq!(
+            SessionError::detailed_provider_auth_failure_from_data(&data),
+            Some(DetailedProviderAuthFailure::new(plain.clone(), refused))
+        );
+        // The released reader reads the released failure from the same data.
+        assert_eq!(
+            SessionError::provider_auth_failure_from_data(&data),
+            Some(plain.clone())
+        );
+        assert_eq!(error.provider_auth_failure_data(), Some(plain.clone()));
+
+        // No detail: exactly the released error.
+        assert_eq!(
+            plain.public_message(),
+            "provider authentication failed: provider=openai kind=source_unavailable \
+             binding=global/copilot_openai"
+        );
+        let without = SessionError::provider_auth_failure_with_detail(plain.clone(), None);
+        let released = SessionError::provider_auth_failure(plain.clone());
+        assert_eq!(without.to_string(), released.to_string());
+        assert_eq!(without.structured_data(), released.structured_data());
+        let data = released.structured_data().unwrap();
+        assert!(data.get("detail").is_none(), "{data}");
+        assert_eq!(released.provider_auth_failure_detail(), None);
+        assert_eq!(
+            SessionError::detailed_provider_auth_failure_from_data(&data),
+            Some(DetailedProviderAuthFailure::new(plain.clone(), None))
+        );
+
+        // A later build's detail: the typed failure still reads, with its
+        // cause, kind, provider and binding as sent and with no detail.
+        let mut later = data;
+        later["detail"] = serde_json::json!("a_later_detail");
+        assert_eq!(later["cause"], "provider_auth");
+        let read = SessionError::detailed_provider_auth_failure_from_data(&later)
+            .expect("data with a detail this build does not know still reads typed");
+        assert_eq!(read, DetailedProviderAuthFailure::new(plain, None));
+        assert_eq!(read.failure.kind, crate::AuthErrorKind::SourceUnavailable);
+        assert!(
+            read.failure.kind.clears_on_its_own(),
+            "the kind reads as sent"
+        );
+        // The name this build could not classify is not carried on: what
+        // this build writes for the failure it read has no detail, and the
+        // name appears under no other member and not in the message.
+        let rewritten =
+            SessionError::provider_auth_failure_with_detail(read.failure.clone(), read.detail);
+        let rewritten_data = rewritten.structured_data().unwrap();
+        assert!(rewritten_data.get("detail").is_none(), "{rewritten_data}");
+        assert!(
+            !rewritten_data.to_string().contains("a_later_detail"),
+            "{rewritten_data}"
+        );
+        assert!(!read.public_message().contains("a_later_detail"));
+        assert_eq!(rewritten_data["cause"], later["cause"]);
+        assert_eq!(rewritten_data["kind"], later["kind"]);
+        assert_eq!(rewritten_data["provider"], later["provider"]);
+        assert_eq!(rewritten_data["realm_id"], later["realm_id"]);
+        assert_eq!(rewritten_data["binding_id"], later["binding_id"]);
+    }
+
     #[test]
     fn provider_auth_failure_projects_every_kind_without_secret_fields() {
         let kinds = [
@@ -5245,8 +5988,20 @@ mod tests {
                 binding_id: Some(crate::BindingId::parse("openai").unwrap()),
             };
             let error = SessionError::provider_auth_failure(failure.clone());
-            assert_eq!(error.provider_auth_failure_data(), Some(failure));
+            assert_eq!(error.provider_auth_failure_data(), Some(failure.clone()));
             let data = error.structured_data().unwrap();
+            // The same projection reads back off the plain data a surface
+            // carries; data of another cause fails closed.
+            assert_eq!(
+                SessionError::provider_auth_failure_from_data(&data),
+                Some(failure)
+            );
+            let mut another_cause = data.clone();
+            another_cause["cause"] = serde_json::json!("credential_account_route");
+            assert_eq!(
+                SessionError::provider_auth_failure_from_data(&another_cause),
+                None
+            );
             assert_eq!(data["kind"], kind.as_str());
             assert!(data.get("primary_secret").is_none());
             assert!(data.get("refresh_token").is_none());
@@ -5345,6 +6100,155 @@ mod tests {
             TurnToolOverlayComposeError::ConflictingDispatchContext {
                 key: crate::comms::COMMS_PEER_REPLY_DISPATCH_CONTEXT_KEY.to_string(),
             }
+        );
+    }
+
+    fn overlay_of_turn_statements() -> TurnToolOverlay {
+        TurnToolOverlay {
+            dispatch_context: BTreeMap::from([(
+                TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY.to_string(),
+                serde_json::json!(true),
+            )]),
+            ..Default::default()
+        }
+    }
+
+    fn overlay_blocking(tool: &str) -> TurnToolOverlay {
+        TurnToolOverlay {
+            blocked_tools: Some(vec![crate::types::ToolName::from(tool)]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_overlay_of_turn_statements_alone_is_nobodys_tool_selection() {
+        assert!(overlay_of_turn_statements().holds_only_turn_statements());
+        assert!(
+            TurnToolOverlay {
+                dispatch_context: BTreeMap::from([
+                    (
+                        TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY.to_string(),
+                        serde_json::json!(true),
+                    ),
+                    (
+                        OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY.to_string(),
+                        serde_json::json!(true),
+                    ),
+                ]),
+                ..Default::default()
+            }
+            .holds_only_turn_statements(),
+            "both statements together are still statements only"
+        );
+
+        assert!(
+            !TurnToolOverlay::default().holds_only_turn_statements(),
+            "an overlay that holds nothing holds no statement"
+        );
+        assert!(
+            !overlay_blocking("shell").holds_only_turn_statements(),
+            "a block list is a tool selection"
+        );
+        let mut with_block = overlay_of_turn_statements();
+        with_block.blocked_tools = Some(vec![crate::types::ToolName::from("shell")]);
+        assert!(!with_block.holds_only_turn_statements());
+        let mut with_allow = overlay_of_turn_statements();
+        with_allow.allowed_tools = Some(Vec::new());
+        assert!(
+            !with_allow.holds_only_turn_statements(),
+            "an empty allow list allows nothing: a tool selection"
+        );
+        let mut with_choice = overlay_of_turn_statements();
+        with_choice.tool_choice_plan = vec![crate::lifecycle::run_primitive::ToolChoice::Required];
+        assert!(!with_choice.holds_only_turn_statements());
+        let mut with_other_entry = overlay_of_turn_statements();
+        with_other_entry.dispatch_context.insert(
+            crate::comms::COMMS_PEER_REPLY_DISPATCH_CONTEXT_KEY.to_string(),
+            serde_json::json!({"deliveries": []}),
+        );
+        assert!(
+            !with_other_entry.holds_only_turn_statements(),
+            "another producer's dispatch entry is not a turn statement"
+        );
+    }
+
+    /// Metadata a runtime stamped for a prompt holds an overlay of
+    /// statements only. A request's flat overlay beside it still decides
+    /// the turn's tools, and the statements are carried on it.
+    #[test]
+    fn turn_statements_in_metadata_do_not_stand_in_for_a_requests_flat_overlay() {
+        let resolved = TurnToolOverlay::of_turn_metadata_or_request(
+            Some(overlay_of_turn_statements()),
+            Some(overlay_blocking("shell")),
+        )
+        .expect("an overlay");
+
+        assert_eq!(
+            resolved.blocked_tools,
+            Some(vec![crate::types::ToolName::from("shell")]),
+            "the flat overlay's block list is the turn's"
+        );
+        assert_eq!(
+            resolved
+                .dispatch_context
+                .get(TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY),
+            Some(&serde_json::json!(true)),
+            "the statement is carried on the flat overlay"
+        );
+    }
+
+    #[test]
+    fn a_turn_statement_in_metadata_stands_over_the_same_entry_on_a_flat_overlay() {
+        let mut flat = overlay_blocking("shell");
+        flat.dispatch_context.insert(
+            TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY.to_string(),
+            serde_json::json!(false),
+        );
+
+        let resolved = TurnToolOverlay::of_turn_metadata_or_request(
+            Some(overlay_of_turn_statements()),
+            Some(flat),
+        )
+        .expect("an overlay");
+
+        assert_eq!(
+            resolved
+                .dispatch_context
+                .get(TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY),
+            Some(&serde_json::json!(true)),
+            "the statement is the metadata's to make"
+        );
+    }
+
+    /// Everything else is read as it always was: the metadata's overlay
+    /// where the metadata has one, the flat overlay where it has none.
+    #[test]
+    fn a_tool_selection_in_metadata_still_stands_over_a_requests_flat_overlay() {
+        let mut selection = overlay_of_turn_statements();
+        selection.blocked_tools = Some(vec![crate::types::ToolName::from("from_metadata")]);
+
+        assert_eq!(
+            TurnToolOverlay::of_turn_metadata_or_request(
+                Some(selection.clone()),
+                Some(overlay_blocking("from_request")),
+            ),
+            Some(selection)
+        );
+        assert_eq!(
+            TurnToolOverlay::of_turn_metadata_or_request(Some(overlay_of_turn_statements()), None),
+            Some(overlay_of_turn_statements()),
+            "with no flat overlay the statements are the turn's overlay"
+        );
+        assert_eq!(
+            TurnToolOverlay::of_turn_metadata_or_request(
+                None,
+                Some(overlay_blocking("from_request"))
+            ),
+            Some(overlay_blocking("from_request"))
+        );
+        assert_eq!(
+            TurnToolOverlay::of_turn_metadata_or_request(None, None),
+            None
         );
     }
 
@@ -5696,9 +6600,22 @@ mod tests {
         let policy = crate::ops::ToolAccessPolicy::DenyList(
             ["restricted".to_string()].into_iter().collect(),
         );
-        let authority = ParentToolCompositionAuthority::new_from_agent_factory_composition(Some(
-            policy.clone(),
-        ));
+        let session = crate::SessionId::new();
+        let member = crate::MobMemberBinding {
+            mob_id: "team".into(),
+            role: "reviewer".into(),
+            member: "one".into(),
+        };
+        let authority = ParentToolCompositionAuthority::new_from_agent_factory_composition(
+            Some(policy.clone()),
+            session.clone(),
+            SessionBuildIntent::Resume,
+            Some(member.clone()),
+        );
+        assert_eq!(
+            authority.session_member_binding(),
+            (&session, SessionBuildIntent::Resume, Some(&member))
+        );
         authority.set_tool_scope_from_agent_factory_composition(&tool_scope);
         let ctx = MobToolSnapshotContext::ParentOwned(authority);
         match ctx {

@@ -528,9 +528,56 @@ impl PreparedInstalledToolPolicy {
     }
 }
 
+/// The source the runtime's catalog control dispatcher gives its two tools.
+/// The dispatcher keeps the value private; a row holds this copy to the
+/// identities the dispatcher really offers.
+const CATALOG_CONTROL_SOURCE: &str = "control_plane";
+
+/// Whether `identity` is one of the runtime's two deferred catalog controls:
+/// the search or the load tool by name AND by the control dispatcher's own
+/// provenance. The runtime composes the two for a member whenever its
+/// catalog is exact, whatever its host recorded, so a host's record made on
+/// a runtime that did not compose them cannot name them. A tool a host
+/// registers under one of the two names is not a control and is judged as
+/// any other tool. The grant request tool is not a control either.
+pub(crate) fn is_runtime_catalog_control(identity: &ToolIdentity) -> bool {
+    let name = identity.name.as_str();
+    (name == meerkat_core::tool_catalog::TOOL_CATALOG_SEARCH_NAME
+        || name == meerkat_core::tool_catalog::TOOL_CATALOG_LOAD_NAME)
+        && identity.provenance.as_ref().is_some_and(|provenance| {
+            provenance.kind == meerkat_core::ToolSourceKind::Builtin
+                && provenance.source_id.as_str() == CATALOG_CONTROL_SOURCE
+                && provenance.artifact.is_none()
+        })
+}
+
+/// Whether a host's `recorded` identities answer for `identity`: the record
+/// holds it, or it is one of the runtime's catalog controls.
+pub(crate) fn recorded_or_catalog_control(
+    recorded: &[ToolIdentity],
+    identity: &ToolIdentity,
+) -> bool {
+    is_runtime_catalog_control(identity) || recorded.contains(identity)
+}
+
+/// Whether two recorded native surfaces are the same once the runtime's
+/// catalog controls are left out of both. Each is as its builder made it,
+/// in name order.
+pub(crate) fn same_apart_from_catalog_controls(
+    left: &[ToolIdentity],
+    right: &[ToolIdentity],
+) -> bool {
+    left.iter()
+        .filter(|identity| !is_runtime_catalog_control(identity))
+        .eq(right
+            .iter()
+            .filter(|identity| !is_runtime_catalog_control(identity)))
+}
+
 /// Full actual identities require installed associations, even if hidden by
 /// static filters. An honestly Complete catalog contributes its exact entries;
-/// VisibleOnly never becomes a guessed deferred inventory.
+/// VisibleOnly never becomes a guessed deferred inventory. The runtime's two
+/// catalog controls are its own and need no association.
 pub(super) fn validate_installed_surface(
     surface: &PreparedToolSurface,
     installed: &[ToolIdentity],
@@ -538,13 +585,13 @@ pub(super) fn validate_installed_surface(
     if surface
         .tools
         .iter()
-        .any(|identity| !installed.contains(identity))
+        .any(|identity| !recorded_or_catalog_control(installed, identity))
         || surface
             .projected
             .iter()
             .any(|identity| !surface.tools.contains(identity))
         || matches!(&surface.catalog, PreparedToolCatalog::Complete(entries)
-            if entries.iter().any(|entry| !installed.contains(&entry.identity)))
+            if entries.iter().any(|entry| !recorded_or_catalog_control(installed, &entry.identity)))
     {
         return Err(HostLifetimeError::InvalidSelection);
     }
@@ -706,6 +753,167 @@ mod tests {
         };
         assert!(validate_installed_surface(&unknown, &[lazy]).is_ok());
         assert!(!unknown.contains(&identity("lazy")));
+    }
+    /// The identities the runtime's own control dispatcher offers.
+    fn runtime_catalog_controls() -> Vec<ToolIdentity> {
+        use meerkat_core::AgentToolDispatcher;
+        let controls = meerkat_tools::CatalogControlDispatcher::new(
+            Arc::new(meerkat::McpRouter::new_with_stdio_profile(
+                meerkat::McpStdioLaunchProfile::trusted_host(),
+            )),
+            Arc::new(meerkat_tools::CatalogControlVisibilityProvider::new()),
+        );
+        controls
+            .tools()
+            .iter()
+            .map(|tool| tool.identity())
+            .collect()
+    }
+    fn named(name: &str, kind: meerkat_core::ToolSourceKind, source: &str) -> ToolIdentity {
+        ToolIdentity {
+            name: name.into(),
+            provenance: Some(meerkat_core::ToolProvenance::new(kind, source)),
+        }
+    }
+    fn complete(identities: &[ToolIdentity]) -> PreparedToolSurface {
+        PreparedToolSurface {
+            tools: vec![],
+            projected: vec![],
+            catalog: PreparedToolCatalog::Complete(
+                identities
+                    .iter()
+                    .map(|identity| meerkat_core::PreparedCatalogEntry {
+                        identity: identity.clone(),
+                        plane: meerkat_core::ToolPlaneClass::Session,
+                        callability: meerkat_core::ToolCallability::Callable,
+                        deferred_eligible: true,
+                    })
+                    .collect(),
+            ),
+        }
+    }
+    #[test]
+    fn the_catalog_controls_are_the_two_the_runtimes_control_dispatcher_offers() {
+        let controls = runtime_catalog_controls();
+        let mut names: Vec<&str> = controls
+            .iter()
+            .map(|identity| identity.name.as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                meerkat_core::tool_catalog::TOOL_CATALOG_LOAD_NAME,
+                meerkat_core::tool_catalog::TOOL_CATALOG_SEARCH_NAME,
+            ]
+        );
+        for control in &controls {
+            assert!(is_runtime_catalog_control(control), "{control:?}");
+        }
+        // A record that names neither answers for both, in the tools and in
+        // a complete catalog, and still answers for nothing else.
+        let recorded = identity("research");
+        let mut tools = controls.clone();
+        tools.push(recorded.clone());
+        let surface = PreparedToolSurface {
+            tools: tools.clone(),
+            projected: tools.clone(),
+            catalog: PreparedToolCatalog::VisibleOnly,
+        };
+        assert!(validate_installed_surface(&surface, std::slice::from_ref(&recorded)).is_ok());
+        assert!(validate_installed_surface(&surface, &[]).is_err());
+        assert!(
+            validate_installed_surface(&complete(&tools), std::slice::from_ref(&recorded)).is_ok()
+        );
+        assert!(validate_installed_surface(&complete(&tools), &[]).is_err());
+    }
+    #[test]
+    fn a_tool_under_a_control_name_from_another_source_is_still_judged() {
+        use meerkat_core::ToolSourceKind;
+        let search = meerkat_core::tool_catalog::TOOL_CATALOG_SEARCH_NAME;
+        let load = meerkat_core::tool_catalog::TOOL_CATALOG_LOAD_NAME;
+        let impostors = [
+            named(search, ToolSourceKind::Callback, "host"),
+            named(load, ToolSourceKind::Callback, "host"),
+            named(search, ToolSourceKind::Callback, CATALOG_CONTROL_SOURCE),
+            named(load, ToolSourceKind::Mcp, CATALOG_CONTROL_SOURCE),
+            named(search, ToolSourceKind::Builtin, "builtin"),
+            ToolIdentity {
+                name: load.into(),
+                provenance: None,
+            },
+            // The grant request tool is the runtime's too, and is no control.
+            named(
+                meerkat_core::tool_grant::REQUEST_TOOL_GRANT_TOOL,
+                ToolSourceKind::Builtin,
+                CATALOG_CONTROL_SOURCE,
+            ),
+        ];
+        for impostor in &impostors {
+            assert!(!is_runtime_catalog_control(impostor), "{impostor:?}");
+            assert!(!recorded_or_catalog_control(&[], impostor), "{impostor:?}");
+            let surface = PreparedToolSurface {
+                tools: vec![impostor.clone()],
+                projected: vec![impostor.clone()],
+                catalog: PreparedToolCatalog::VisibleOnly,
+            };
+            assert!(
+                validate_installed_surface(&surface, &[]).is_err(),
+                "{impostor:?}"
+            );
+            assert!(
+                validate_installed_surface(&complete(std::slice::from_ref(impostor)), &[]).is_err(),
+                "{impostor:?}"
+            );
+            // The record that does name it answers for it, as for any tool.
+            assert!(recorded_or_catalog_control(
+                std::slice::from_ref(impostor),
+                impostor
+            ));
+            // And a recorded list that gained it is another list.
+            assert!(!same_apart_from_catalog_controls(
+                &[],
+                std::slice::from_ref(impostor)
+            ));
+        }
+    }
+    #[test]
+    fn recorded_surfaces_are_compared_apart_from_the_catalog_controls() {
+        let by_name = |mut identities: Vec<ToolIdentity>| {
+            identities.sort_by(|left, right| left.name.cmp(&right.name));
+            identities
+        };
+        // Names on both sides of the two controls in name order.
+        let recorded = by_name(vec![identity("research"), identity("write_report")]);
+        let mut with_controls = recorded.clone();
+        with_controls.extend(runtime_catalog_controls());
+        let with_controls = by_name(with_controls);
+        assert_ne!(recorded, with_controls);
+        assert!(same_apart_from_catalog_controls(&recorded, &with_controls));
+        assert!(same_apart_from_catalog_controls(&with_controls, &recorded));
+        assert!(same_apart_from_catalog_controls(&recorded, &recorded));
+        assert!(same_apart_from_catalog_controls(
+            &with_controls,
+            &with_controls
+        ));
+        // Any other difference is a difference.
+        let mut gained = with_controls.clone();
+        gained.push(identity("zeta"));
+        assert!(!same_apart_from_catalog_controls(&recorded, &gained));
+        assert!(!same_apart_from_catalog_controls(
+            &recorded,
+            &with_controls[1..]
+        ));
+        assert!(!same_apart_from_catalog_controls(&recorded, &[]));
+        let mut another_source = recorded.clone();
+        another_source[0].provenance = Some(meerkat_core::ToolProvenance::new(
+            meerkat_core::ToolSourceKind::Callback,
+            "host",
+        ));
+        assert!(!same_apart_from_catalog_controls(
+            &recorded,
+            &another_source
+        ));
     }
     #[test]
     fn successor_keeps_actual_provider_and_registry_and_fences_prior_desired_revision() {

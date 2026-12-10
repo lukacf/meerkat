@@ -49,7 +49,7 @@ use crate::memory::records::{
 use crate::memory::review::{
     QuarantineReviewError, QuarantineReviewOutcome, QuarantineReviewRequest,
 };
-use crate::memory::staged::{StageToken, StagedMemoryStore};
+use crate::memory::staged::{CommitReceipt, StageToken, StagedMemoryStore};
 use crate::memory::taint::LlmWriteGate;
 
 // ---------------------------------------------------------------------------
@@ -162,6 +162,51 @@ pub struct PendingPromotion {
     pub created_at_ms: u64,
 }
 
+/// The prefix of the ids `propose` mints. A gated promotion whose
+/// `record_id` carries it was made from a proposal; any other was made from
+/// a record.
+pub(crate) const PROPOSAL_ID_PREFIX: &str = "prop-";
+
+/// What [`StewardStore::commit_gated_promotion`] did for the promotion that
+/// waits on a gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GatedPromotionCommit {
+    /// This call applied the promotion's staged batch, resolved the
+    /// proposal it was made from (where it was made from one) as accepted
+    /// and settled the promotion committed.
+    Committed(CommitReceipt),
+    /// The store shows that the promotion's staged batch was applied before
+    /// this call and the promotion was left waiting (a process ended in
+    /// between). This call resolved the proposal and settled the promotion
+    /// committed, and applied nothing. `memory_ids` are the records the
+    /// batch wrote, in op order.
+    AlreadyApplied { memory_ids: Vec<MemoryId> },
+    /// No promotion waits on the gate: none was staged under it, or it was
+    /// settled before. Nothing was written.
+    NotPending,
+}
+
+/// What [`StewardStore::end_gated_promotion`] did for the promotion that
+/// waits on a gate that ended with no approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GatedPromotionEnd {
+    /// This call discarded the promotion's staged batch and settled the
+    /// promotion as it was asked to (`denied` or `expired`).
+    Ended,
+    /// The store shows that the promotion's staged batch was applied before
+    /// this call and the promotion was left waiting (a process ended in
+    /// between). A promotion that is published stays published: this call
+    /// resolved the proposal it was made from (where it was made from one)
+    /// as accepted and settled the promotion committed, and discarded
+    /// nothing. `memory_ids` are the records the batch wrote, in op order.
+    AlreadyApplied { memory_ids: Vec<MemoryId> },
+    /// No promotion waits on the gate: none was staged under it, or it was
+    /// settled before. Nothing was written.
+    NotPending,
+}
+
 /// One persisted dream run (§8.5): the durable verdict sheet — phases,
 /// verdict counters, and skips as `DreamRun::detail()` JSON — written by the
 /// steward at the end of every pipeline run (one row per partition run).
@@ -178,7 +223,8 @@ pub struct PersistedDreamRun {
 
 /// One usage-audit verdict awaiting (or holding) operator review — the
 /// "memories you might want to correct" queue (§16 Q6). `resolved_at_ms`
-/// NULL = open.
+/// NULL = open. `resolution` is what settled it, as text:
+/// [`crate::memory::verdicts::ReadResolution::of_verdict`] reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DreamAuditVerdict {
     pub run_id: String,
@@ -208,6 +254,20 @@ pub trait StewardStore: StagedMemoryStore + TombstoneSource {
     /// Per-scope counts and byte totals for a realm — the orient phase's
     /// one cheap aggregate.
     async fn scope_overview(&self, realm: &str) -> Result<Vec<ScopeOverview>, AgentMemoryError>;
+
+    /// Count one load-bearing verdict on the exact revision in `scope`.
+    /// Check the realm, scope and non-tombstoned row at the write. Return
+    /// `false` if that row no longer exists there. A provider with only
+    /// unscoped usage marking cannot safely make this write.
+    async fn mark_judged_useful_in_scope(
+        &self,
+        _scope: &MemoryScope,
+        _id: &str,
+    ) -> Result<bool, AgentMemoryError> {
+        Err(AgentMemoryError::Unsupported(
+            "provider does not support scope-bound usage marking".to_string(),
+        ))
+    }
 
     /// Pending/held proposals, oldest first (§8.5 promotion queue).
     async fn pending_proposals(
@@ -387,6 +447,115 @@ pub trait StewardStore: StagedMemoryStore + TombstoneSource {
         new_pending_id: &str,
     ) -> Result<bool, AgentMemoryError>;
 
+    /// Apply the approval of the gated promotion that waits on
+    /// `pending_id`: commit its staged batch, resolve the proposal it was
+    /// made from (where it was made from one) as `accepted`, and settle the
+    /// promotion `committed`. The three writes are one decision.
+    ///
+    /// The bundled store makes them one transaction, so that all of them
+    /// are written or none, and tells a batch that was applied before this
+    /// call apart by what the batch's own transaction left
+    /// ([`GatedPromotionCommit::AlreadyApplied`]).
+    ///
+    /// This default makes the three existing calls one after the other:
+    /// the batch, then the proposal, then the promotion. A store that keeps
+    /// it applies the batch or not as its [`StagedMemoryStore::commit`]
+    /// does; once the batch is applied, a later call that fails is logged
+    /// and does not undo it. A process that ends after the batch and before
+    /// the proposal's resolution leaves the proposal open behind a batch
+    /// this default cannot recognise afterwards; one that ends after the
+    /// proposal's resolution leaves a promotion that still waits, and no
+    /// open proposal.
+    ///
+    /// An error means the approval was not applied: the batch is as it was
+    /// before the call.
+    async fn commit_gated_promotion(
+        &self,
+        realm: &str,
+        pending_id: &str,
+    ) -> Result<GatedPromotionCommit, AgentMemoryError> {
+        let Some(promotion) = self.pending_promotion_by_id(realm, pending_id).await? else {
+            return Ok(GatedPromotionCommit::NotPending);
+        };
+        let receipt = self
+            .commit(StageToken {
+                realm: realm.to_string(),
+                token: promotion.stage_token.clone(),
+            })
+            .await?;
+        if promotion.record_id.starts_with(PROPOSAL_ID_PREFIX)
+            && let Err(error) = self
+                .set_proposal_status(realm, &promotion.record_id, "accepted")
+                .await
+        {
+            tracing::warn!(
+                pending_id,
+                proposal_id = %promotion.record_id,
+                %error,
+                "agent memory: a gated promotion was committed and its proposal could not be \
+                 resolved"
+            );
+        }
+        if let Err(error) = self
+            .resolve_pending_promotion(realm, pending_id, "committed")
+            .await
+        {
+            tracing::warn!(
+                pending_id,
+                %error,
+                "agent memory: a gated promotion was committed and could not be settled"
+            );
+        }
+        Ok(GatedPromotionCommit::Committed(receipt))
+    }
+
+    /// End the gated promotion that waits on `pending_id` where its gate
+    /// ended with no approval: discard its staged batch and settle the
+    /// promotion `status` (`denied` or `expired`). The two writes are one
+    /// decision.
+    ///
+    /// A promotion whose batch was applied is published, whatever became of
+    /// its gate afterwards. The bundled store makes the look-up and the
+    /// writes one transaction, tells a batch that was applied before this
+    /// call apart by what the batch's own transaction left, as
+    /// [`Self::commit_gated_promotion`] does, and settles such a promotion
+    /// committed ([`GatedPromotionEnd::AlreadyApplied`]).
+    ///
+    /// This default makes the two existing calls one after the other: the
+    /// discard, then the settlement. A store that keeps it cannot recognise
+    /// an applied batch here, and settles the promotion as it was asked to.
+    async fn end_gated_promotion(
+        &self,
+        realm: &str,
+        pending_id: &str,
+        status: &str,
+    ) -> Result<GatedPromotionEnd, AgentMemoryError> {
+        let Some(promotion) = self.pending_promotion_by_id(realm, pending_id).await? else {
+            return Ok(GatedPromotionEnd::NotPending);
+        };
+        if let Err(error) = self
+            .discard_stage(StageToken {
+                realm: realm.to_string(),
+                token: promotion.stage_token.clone(),
+            })
+            .await
+        {
+            tracing::warn!(
+                pending_id,
+                %error,
+                "agent memory: the staged batch of a gated promotion could not be discarded"
+            );
+        }
+        if self
+            .resolve_pending_promotion(realm, pending_id, status)
+            .await?
+        {
+            Ok(GatedPromotionEnd::Ended)
+        } else {
+            Ok(GatedPromotionEnd::NotPending)
+        }
+    }
+
     /// Discard a staged-but-uncommitted batch (denied/expired gated
     /// promotions; §8.5 crash semantics keep this safe — an unapplied stage
     /// row is never visible).
@@ -402,12 +571,34 @@ pub trait StewardStore: StagedMemoryStore + TombstoneSource {
     /// Record the usage-audit verdicts of one dream run. Only non-clean
     /// verdicts belong here (the review queue); load-bearing records are
     /// counted in the run detail, not queued.
+    ///
+    /// A verdict stays open until the revision it judges is superseded or
+    /// tombstoned, or its record's keeper answers that the record is kept
+    /// ([`crate::memory::verdicts`]). A store settles a verdict in the write
+    /// that retires its revision, and stores a verdict on a revision that
+    /// was retired before as settled.
     async fn save_dream_audit_verdicts(
         &self,
         realm: &str,
         run_id: &str,
         verdicts: Vec<(String, String, String)>,
     ) -> Result<(), AgentMemoryError>;
+
+    /// The revisions among `revisions` whose keeper answered that the
+    /// record is kept: each carries a settled usage-audit verdict whose
+    /// resolution is a keep ([`crate::memory::verdicts::VerdictResolution`]).
+    /// The usage audit does not judge such a revision again: the answer
+    /// stands while that revision is the record's content, and a record
+    /// that is rewritten is a new revision. The default, for a store that
+    /// keeps no such answer, names none.
+    async fn kept_revisions(
+        &self,
+        realm: &str,
+        revisions: &[String],
+    ) -> Result<std::collections::BTreeSet<String>, AgentMemoryError> {
+        let _ = (realm, revisions);
+        Ok(std::collections::BTreeSet::new())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -513,11 +704,34 @@ pub trait MemoryPanelStore: StewardStore {
 
     /// Open (unresolved) audit verdicts, newest first — the operator review
     /// queue. One row per (run, record); the console dedups by record.
+    /// A verdict on a record that was forgotten or purged since is not
+    /// listed: the queue is of records somebody might still correct, and
+    /// `limit` counts only those.
     async fn open_dream_audit_verdicts(
         &self,
         realm: &str,
         limit: usize,
     ) -> Result<Vec<DreamAuditVerdict>, AgentMemoryError>;
+
+    /// The verdicts a keep settled on revisions that are still active, the
+    /// newest keep first, at most `limit` of them: what a person reads to
+    /// see which verdicts were answered, by whom and why. Each row carries
+    /// `resolved_at_ms` (when it was kept) and `resolution`, the stored form
+    /// of a [`crate::memory::verdicts::VerdictResolution::Kept`]; the
+    /// console lists the rows whose resolution reads as one
+    /// ([`crate::memory::verdicts::ReadResolution`]) and no other.
+    ///
+    /// A store answers no verdict of a revision that was rewritten or
+    /// forgotten since, so none of a record whose content was purged. The
+    /// default answers none: a store that records no keep has none to list.
+    async fn kept_dream_audit_verdicts(
+        &self,
+        realm: &str,
+        limit: usize,
+    ) -> Result<Vec<DreamAuditVerdict>, AgentMemoryError> {
+        let _ = (realm, limit);
+        Ok(Vec::new())
+    }
 
     /// Dream-run summaries reconstructed from steward audit rows, newest
     /// run first. Bounded scan; runs older than the scan window fall off

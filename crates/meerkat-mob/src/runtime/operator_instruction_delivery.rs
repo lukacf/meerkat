@@ -17,7 +17,13 @@
 //!   separate bounded lanes, so a live session that holds its turn boundary
 //!   never stalls the dormant fan-out. A placed member's session is on its
 //!   member host, which records the snapshot there
-//!   (`runtime::placed_member_instruction`), in a third lane;
+//!   (`runtime::placed_member_instruction`), in a third lane. A member that
+//!   is not loaded and whose session is not there to take the record (one
+//!   seated on a conversation that stays archived until its wake) is asked
+//!   once: only its wake changes that answer, and the record is tried again
+//!   at the wake (by the wake's own step where a delivery causes the wake,
+//!   and by this owner at once when the member is Live), so it waits for the
+//!   wake and not for a timer;
 //! - the status read.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -350,7 +356,7 @@ pub(crate) struct OperatorInstructionDeliveryShared {
     /// The mob this bookkeeping is of: a host serves several mobs, and a
     /// member's name alone does not say which one a warning is about.
     mob_id: MobId,
-    last_failures: std::sync::Mutex<BTreeMap<AgentIdentity, RetryFailure>>,
+    last_failures: std::sync::Mutex<BTreeMap<AgentIdentity, (RetryFailure, FailureStanding)>>,
     member_locks: std::sync::Mutex<BTreeMap<AgentIdentity, Arc<tokio::sync::Mutex<u64>>>>,
     pub(crate) dormant_concurrency: usize,
 }
@@ -362,6 +368,10 @@ pub(crate) struct OperatorInstructionDeliveryShared {
 pub(crate) struct RetryFailure {
     pub(crate) class: String,
     pub(crate) text: String,
+    /// The member's session that answered that it is not there to take the
+    /// record. For a member that is not loaded and still bound to it, only
+    /// the member's wake changes that answer ([`wait_for_wake`]).
+    absent_session: Option<SessionId>,
 }
 
 impl RetryFailure {
@@ -369,17 +379,30 @@ impl RetryFailure {
         Self {
             class: class.into(),
             text: text.into(),
+            absent_session: None,
         }
     }
 }
 
-/// What the one warning for a member's failed record names: the mob, the
-/// member and the failure's typed class. Never the failure's text.
+/// How the mob stands to a member's kept failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureStanding {
+    /// The mob tries the record again on its back-off.
+    Retried,
+    /// The record waits for the member's wake, which tries it again: nothing
+    /// is tried while the member is not loaded.
+    WaitsForWake,
+}
+
+/// What the one log line for a member's kept failure names: the mob, the
+/// member, the failure's typed class and how the mob stands to it. Never the
+/// failure's text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MemberFailureWarning {
     mob_id: MobId,
     agent_identity: AgentIdentity,
     class: String,
+    standing: FailureStanding,
 }
 
 impl OperatorInstructionDeliveryShared {
@@ -415,46 +438,93 @@ impl OperatorInstructionDeliveryShared {
         agent_identity: &AgentIdentity,
         failure: RetryFailure,
     ) -> Option<MemberFailureWarning> {
+        self.keep_failure(agent_identity, failure, FailureStanding::Retried)
+    }
+
+    /// Keep `failure` as the last failure of a member whose record waits
+    /// for its wake: the member is not loaded and its session is not there
+    /// to take the record. For a conversation that stays archived until the
+    /// wake that is no fault, and only the wake changes it. A session whose
+    /// stored row is gone answers the same way, and nothing here tells the
+    /// two apart: for that one the line says less than is wrong, until the
+    /// member is woken. Logged once, at INFO, by the rule of
+    /// [`Self::record_failure`]. Answers the line it logged, if it logged
+    /// one.
+    fn record_wait_for_wake(
+        &self,
+        agent_identity: &AgentIdentity,
+        failure: RetryFailure,
+    ) -> Option<MemberFailureWarning> {
+        self.keep_failure(agent_identity, failure, FailureStanding::WaitsForWake)
+    }
+
+    fn keep_failure(
+        &self,
+        agent_identity: &AgentIdentity,
+        failure: RetryFailure,
+        standing: FailureStanding,
+    ) -> Option<MemberFailureWarning> {
         let class = failure.class.clone();
         let previous = self
             .last_failures
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(agent_identity.clone(), failure);
-        if previous.is_some_and(|previous| previous.class == class) {
+            .insert(agent_identity.clone(), (failure, standing));
+        if previous.is_some_and(|(previous, previous_standing)| {
+            previous.class == class && previous_standing == standing
+        }) {
             return None;
         }
         let warning = MemberFailureWarning {
             mob_id: self.mob_id.clone(),
             agent_identity: agent_identity.clone(),
             class,
+            standing,
         };
-        tracing::warn!(
-            mob_id = %warning.mob_id,
-            agent_identity = %warning.agent_identity,
-            failure = %warning.class,
-            "a member's operator instruction record failed; the member stays owed and the mob \
-             goes on trying (logged again only when the failure's class changes)"
-        );
+        match standing {
+            FailureStanding::Retried => tracing::warn!(
+                mob_id = %warning.mob_id,
+                agent_identity = %warning.agent_identity,
+                failure = %warning.class,
+                "a member's operator instruction record failed; the member stays owed and the \
+                 mob goes on trying (logged again only when the failure's class changes)"
+            ),
+            FailureStanding::WaitsForWake => tracing::info!(
+                mob_id = %warning.mob_id,
+                agent_identity = %warning.agent_identity,
+                reason = %warning.class,
+                "a member's operator instruction record waits for the member's wake: its \
+                 session takes no record while the member is not loaded, and the record is \
+                 tried again when the member wakes"
+            ),
+        }
         Some(warning)
     }
 
     /// Forget the member's last failure: its session answered the record.
-    /// A record that landed (`recorded`) after failing is logged once, so
-    /// the log shows the failure's end; the next failure warns again.
+    /// A record that landed (`recorded`) after failing, or after waiting for
+    /// the member's wake, is logged once, so the log shows the end; the next
+    /// failure is logged again.
     fn clear_failure(&self, agent_identity: &AgentIdentity, recorded: bool) {
         let failed = self
             .last_failures
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(agent_identity);
-        if let (Some(failed), true) = (failed, recorded) {
-            tracing::info!(
+        match (failed, recorded) {
+            (Some((failed, FailureStanding::Retried)), true) => tracing::info!(
                 mob_id = %self.mob_id,
                 agent_identity = %agent_identity,
                 failure = %failed.class,
                 "a member's operator instruction record landed after failing"
-            );
+            ),
+            (Some((waited, FailureStanding::WaitsForWake)), true) => tracing::info!(
+                mob_id = %self.mob_id,
+                agent_identity = %agent_identity,
+                reason = %waited.class,
+                "a member's operator instruction record that waited for the member's wake landed"
+            ),
+            _ => {}
         }
     }
 
@@ -463,7 +533,14 @@ impl OperatorInstructionDeliveryShared {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(agent_identity)
-            .map(|failure| failure.text.clone())
+            .map(|(failure, standing)| match standing {
+                FailureStanding::Retried => failure.text.clone(),
+                FailureStanding::WaitsForWake => format!(
+                    "the record waits for the member's wake, which tries it again: the \
+                     member's session takes no record while the member is not loaded ({})",
+                    failure.text
+                ),
+            })
     }
 
     /// Drop the bookkeeping of members `state` no longer seats. It reads the
@@ -1256,10 +1333,20 @@ fn classify_delivery_result(
         })
     };
     let retry = |error: &SessionInstructionError| {
-        DeliveryResult::Retry(RetryFailure::new(
-            record_failure_class(error),
-            error.to_string(),
-        ))
+        DeliveryResult::Retry(RetryFailure {
+            class: record_failure_class(error),
+            text: error.to_string(),
+            // The session is not there for the record: it was never loaded
+            // in this process, or its owner holds it archived until the
+            // member's wake.
+            absent_session: matches!(
+                error,
+                SessionInstructionError::Session(
+                    meerkat_core::service::SessionError::NotFound { .. }
+                )
+            )
+            .then(|| session_id.clone()),
+        })
     };
     match result {
         // The session holds a later generation under this mob's id than the
@@ -1395,6 +1482,12 @@ struct RetryState {
     /// member is Live again its retry starts over, so every wake of an owed
     /// member is an attempt, by whichever path the member was materialized.
     seen_not_live: bool,
+    /// Set while the member's record waits for the member's wake
+    /// ([`wait_for_wake`]): the session the member was bound to when that
+    /// session answered that it is not there. No attempt is due while it is
+    /// set; the retry starts over when the member is Live, when the member
+    /// is bound to another session, or when it is owed another generation.
+    waits_on_session: Option<mob_dsl::SessionId>,
 }
 
 /// Whether `identity` is materialized Live in `state`.
@@ -1407,13 +1500,37 @@ fn member_is_live(state: &mob_dsl::MobMachineState, identity: &AgentIdentity) ->
     )
 }
 
+/// The session `identity` is bound to in `state`.
+fn bound_session<'a>(
+    state: &'a mob_dsl::MobMachineState,
+    identity: &AgentIdentity,
+) -> Option<&'a mob_dsl::SessionId> {
+    state
+        .member_session_bindings
+        .get(&mob_dsl::AgentIdentity::from_domain(identity))
+}
+
 /// Follow one member's materialization in its retry: answer whether the
 /// retry still stands. A retry stands for the obligation it was armed for
 /// (`owed_generation`: a later generation, or a member no longer owed, starts
 /// over) until the member wakes: one that a scan saw not Live and that is
-/// Live now starts over, and is tried at once.
-fn retry_stands(state: &mut RetryState, owed_generation: Option<u64>, live: bool) -> bool {
+/// Live now starts over, and is tried at once. A retry that waits for the
+/// member's wake also starts over when the member is bound to another
+/// session than the one that answered (`bound_session`).
+fn retry_stands(
+    state: &mut RetryState,
+    owed_generation: Option<u64>,
+    live: bool,
+    bound_session: Option<&mob_dsl::SessionId>,
+) -> bool {
     if owed_generation != Some(state.owed_generation) {
+        return false;
+    }
+    if state
+        .waits_on_session
+        .as_ref()
+        .is_some_and(|session| bound_session != Some(session))
+    {
         return false;
     }
     if !live {
@@ -1470,7 +1587,9 @@ fn deliverable_members(
 /// The delivery owner of one mob: an actor-lifetime task that delivers every
 /// owed member's snapshot. Its wake is the machine-state watch (a write, a
 /// seat, a born session and every feedback publish it), with a slow safety
-/// scan and per-member retry backoff for retryable failures.
+/// scan and per-member retry backoff for retryable failures. A member that
+/// is not loaded and whose session is not there to take the record has no
+/// back-off: its record waits for the member's wake ([`wait_for_wake`]).
 pub(crate) struct OperatorInstructionDeliveryReconciler {
     handle: MobHandle,
     shared: Arc<OperatorInstructionDeliveryShared>,
@@ -1480,10 +1599,16 @@ pub(crate) struct OperatorInstructionDeliveryReconciler {
 /// (`None` when MobMachine had nothing to deliver).
 type DeliveryAttempt = (AgentIdentity, Option<DeliveryResult>);
 
+/// A delivery attempt's end with the work guard the delivery has held since
+/// it entered its lane (see `work_guard`): the guard goes on into the
+/// feedback of a settled outcome and ends when that feedback has landed.
+type GuardedDeliveryAttempt = (DeliveryAttempt, super::work_guard::WorkGuard);
+
 #[cfg(not(target_arch = "wasm32"))]
-type DeliveryFuture = std::pin::Pin<Box<dyn std::future::Future<Output = DeliveryAttempt> + Send>>;
+type DeliveryFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = GuardedDeliveryAttempt> + Send>>;
 #[cfg(target_arch = "wasm32")]
-type DeliveryFuture = std::pin::Pin<Box<dyn std::future::Future<Output = DeliveryAttempt>>>;
+type DeliveryFuture = std::pin::Pin<Box<dyn std::future::Future<Output = GuardedDeliveryAttempt>>>;
 
 /// One delivery wave's feedback to the actor: the members it carries and
 /// whether it reached MobMachine.
@@ -1498,7 +1623,7 @@ type FeedbackFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Feedbac
 enum DeliveryWake {
     Closed,
     MachineChanged,
-    Settled(DeliveryAttempt),
+    Settled(GuardedDeliveryAttempt),
     Fed(FeedbackResult),
     ScanDue,
 }
@@ -1625,6 +1750,7 @@ impl OperatorInstructionDeliveryReconciler {
                     retry,
                     owed.get(identity).copied(),
                     member_is_live(&state, identity),
+                    bound_session(&state, identity),
                 )
             });
             candidates
@@ -1634,8 +1760,11 @@ impl OperatorInstructionDeliveryReconciler {
             if lanes.in_flight.contains(&identity) || lanes.feeding.contains(&identity) {
                 continue;
             }
+            // A record that waits for its member's wake is not due on any
+            // clock: its retry stands until a fact ends it (above).
             if lanes.retry.get(&identity).is_some_and(|state| {
-                state.owed_generation == generation && now < state.next_attempt
+                state.owed_generation == generation
+                    && (state.waits_on_session.is_some() || now < state.next_attempt)
             }) {
                 continue;
             }
@@ -1648,20 +1777,21 @@ impl OperatorInstructionDeliveryReconciler {
                 continue;
             }
             lanes.in_flight.insert(identity.clone());
-            pool.push(Box::pin(Self::deliver_one(
-                self.handle.clone(),
-                Arc::clone(&self.shared),
-                identity,
-            )));
+            // A delivery in flight holds a work guard, taken here where it
+            // enters its lane and carried to the end of its feedback.
+            let work_guard = self.handle.work_guards.take("member_instruction_delivery");
+            let delivery =
+                Self::deliver_one(self.handle.clone(), Arc::clone(&self.shared), identity);
+            pool.push(Box::pin(async move { (delivery.await, work_guard) }));
         }
-        lanes
-            .retry
-            .values()
-            .map(|state| state.next_attempt.saturating_duration_since(now))
-            .min()
-            .unwrap_or(super::RECONCILE_SAFETY_INTERVAL)
-            .max(SCAN_DEBOUNCE)
-            .min(super::RECONCILE_SAFETY_INTERVAL)
+        next_scan_in(&lanes.retry, now)
+    }
+
+    /// Whether `identity` is not Live and bound to `session`, in the
+    /// published state.
+    fn sleeps_on(&self, identity: &AgentIdentity, session: &mob_dsl::SessionId) -> bool {
+        let state = self.handle.machine_state_watch_rx.borrow();
+        !member_is_live(&state, identity) && bound_session(&state, identity) == Some(session)
     }
 
     /// One member's delivery: MobMachine prepares it, then the member's
@@ -1732,7 +1862,7 @@ impl OperatorInstructionDeliveryReconciler {
     /// and feed their outcomes to MobMachine in one batch (one journal row
     /// for the recorded ones). The feedback runs beside the lanes, so a
     /// delivery in flight keeps moving while the actor answers it.
-    fn settle(&self, first: DeliveryAttempt, lanes: &mut DeliveryLanes) {
+    fn settle(&self, first: GuardedDeliveryAttempt, lanes: &mut DeliveryLanes) {
         let mut settled = vec![first];
         while let Some(Some(next)) = lanes.live.next().now_or_never() {
             settled.push(next);
@@ -1746,12 +1876,19 @@ impl OperatorInstructionDeliveryReconciler {
         let owed = self.owed_generations();
         let mut outcomes = Vec::new();
         let mut members = Vec::new();
-        for (identity, result) in settled {
+        // The guards of the deliveries whose outcome goes to MobMachine:
+        // they end when the feedback below has landed.
+        let mut feeding_guards = Vec::new();
+        for ((identity, result), work_guard) in settled {
             lanes.in_flight.remove(&identity);
             match result {
                 // MobMachine had nothing to deliver now.
-                None => back_off(&mut lanes.retry, &owed, &identity),
+                None => {
+                    back_off(&mut lanes.retry, &owed, &identity);
+                    work_guard.settle();
+                }
                 Some(DeliveryResult::Settled(outcome)) => {
+                    feeding_guards.push(work_guard);
                     lanes.retry.remove(&identity);
                     self.shared.clear_failure(
                         &identity,
@@ -1770,8 +1907,27 @@ impl OperatorInstructionDeliveryReconciler {
                         failure = %failure.text,
                         "operator instruction delivery failed"
                     );
-                    self.shared.record_failure(&identity, failure);
-                    back_off(&mut lanes.retry, &owed, &identity);
+                    // A member that is not loaded and whose session, the one
+                    // it is still bound to, is not there to take the record:
+                    // only the member's wake changes that answer, and the
+                    // record is tried again at the wake. It waits for the
+                    // wake; no clock asks the member's session again.
+                    let waits_on = failure
+                        .absent_session
+                        .as_ref()
+                        .map(mob_dsl::SessionId::from_domain)
+                        .filter(|session| self.sleeps_on(&identity, session));
+                    match waits_on {
+                        Some(session) => {
+                            self.shared.record_wait_for_wake(&identity, failure);
+                            wait_for_wake(&mut lanes.retry, &owed, &identity, session);
+                        }
+                        None => {
+                            self.shared.record_failure(&identity, failure);
+                            back_off(&mut lanes.retry, &owed, &identity);
+                        }
+                    }
+                    work_guard.settle();
                 }
             }
         }
@@ -1781,9 +1937,30 @@ impl OperatorInstructionDeliveryReconciler {
         let handle = self.handle.clone();
         lanes.feedback.push(Box::pin(async move {
             let result = handle.settle_member_instruction_deliveries(outcomes).await;
+            for work_guard in feeding_guards {
+                work_guard.settle();
+            }
             (members, result)
         }));
     }
+}
+
+/// How long until the next scan is due, from the retries that stand: the
+/// soonest attempt that is on a clock, never sooner than the debounce and
+/// never later than the safety interval. A record that waits for its
+/// member's wake is on no clock and sets no scan: what ends its wait is a
+/// change of the machine's state, which wakes the owner by itself. Counting
+/// it here would have the owner scan at the debounce's pace for as long as
+/// the record waits.
+fn next_scan_in(retry: &BTreeMap<AgentIdentity, RetryState>, now: Instant) -> Duration {
+    retry
+        .values()
+        .filter(|state| state.waits_on_session.is_none())
+        .map(|state| state.next_attempt.saturating_duration_since(now))
+        .min()
+        .unwrap_or(super::RECONCILE_SAFETY_INTERVAL)
+        .max(SCAN_DEBOUNCE)
+        .min(super::RECONCILE_SAFETY_INTERVAL)
 }
 
 /// A member still owed waits before its next attempt, longer each time, so
@@ -1804,13 +1981,50 @@ fn back_off(
         delay: FIRST_RETRY_DELAY,
         next_attempt: now,
         seen_not_live: false,
+        waits_on_session: None,
     });
     if state.owed_generation != owed_generation {
         state.owed_generation = owed_generation;
         state.delay = FIRST_RETRY_DELAY;
     }
+    // An attempt that is backed off is on a clock again.
+    state.waits_on_session = None;
     state.next_attempt = now + state.delay;
     state.delay = (state.delay * 2).min(MAX_RETRY_DELAY);
+}
+
+/// A member still owed whose record waits for its wake: the member is not
+/// Live and `session`, the one it is bound to, answered that it is not there
+/// to take the record. Only the member's wake changes that answer, and the
+/// record is tried again at the wake: by the wake's own step where a
+/// delivery causes the wake, within that step's bounds, and by this owner
+/// at once when the member is Live. So nothing is due on a clock: the retry
+/// stands until the member is Live, is bound to another session or is owed
+/// another generation ([`retry_stands`]), and is tried at once then. The
+/// wait changes nothing in what a wake orders before a run (the mobs guide,
+/// "Operator instructions", has those limits). A member no longer owed is
+/// forgotten.
+fn wait_for_wake(
+    retry: &mut BTreeMap<AgentIdentity, RetryState>,
+    owed: &BTreeMap<AgentIdentity, u64>,
+    identity: &AgentIdentity,
+    session: mob_dsl::SessionId,
+) {
+    let Some(owed_generation) = owed.get(identity).copied() else {
+        retry.remove(identity);
+        return;
+    };
+    retry.insert(
+        identity.clone(),
+        RetryState {
+            owed_generation,
+            delay: FIRST_RETRY_DELAY,
+            next_attempt: Instant::now(),
+            // The member is not Live now: its wake starts the retry over.
+            seen_not_live: true,
+            waits_on_session: Some(session),
+        },
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2094,20 +2308,13 @@ impl MobHandle {
             ),
         };
         let live_channel_open = self.member_live_channel_open(session_id.as_ref()).await;
-        // The session's resolved lowering, as its service reads it; without
-        // one, the model's resolved capabilities (a dormant member's from
-        // the catalog, read-only) tell whether it lowers only inside the
-        // leading System prefix.
-        let lowering = match read.as_ref().and_then(|read| read.lowering) {
-            Some(lowering) => lowering,
-            None => {
-                if !unborn && self.member_lowers_leading_prefix_only(identity).await {
-                    meerkat_core::InstructionLowering::LeadingPrefixOnly
-                } else {
-                    meerkat_core::InstructionLowering::MidConversation
-                }
-            }
-        };
+        // The session's resolved lowering, as its service reads it. Every
+        // lowering that carries an entry applies a recorded change at the
+        // next fresh run start (a model that lowers System rows only inside
+        // the leading prefix is asked with the entry placed there). A read
+        // that tells no lowering is answered as a wire that carries no
+        // entry (`slot_status_lowering`).
+        let lowering = slot_status_lowering(read.as_ref());
         // The records of the member's snapshot: the shared records, its own
         // and, for a fork-derived member, the records written for its fork
         // lineage root and its forks (the root MobMachine holds for it).
@@ -2176,19 +2383,6 @@ impl MobHandle {
     #[cfg(not(feature = "openai-live"))]
     async fn member_live_channel_open(&self, _session_id: Option<&SessionId>) -> bool {
         false
-    }
-
-    /// Whether a member's model takes System rows only inside the leading
-    /// System prefix, from its resolved capabilities (a live member's
-    /// registration, a dormant member's model from the catalog).
-    async fn member_lowers_leading_prefix_only(&self, identity: &AgentIdentity) -> bool {
-        match self.member_status(identity).await {
-            Ok(snapshot) => snapshot
-                .resolved_capabilities
-                .as_ref()
-                .is_some_and(|capabilities| !capabilities.mid_conversation_system_messages),
-            Err(_) => false,
-        }
     }
 
     /// MobMachine prepares one owed member's delivery.
@@ -2412,10 +2606,10 @@ fn member_slot_status(
                 meerkat_core::InstructionLowering::Unavailable => {
                     MemberInstructionPendingReason::LoweringUnavailable
                 }
-                meerkat_core::InstructionLowering::LeadingPrefixOnly => {
-                    MemberInstructionPendingReason::LeadingPrefixOnlyLowering
-                }
-                meerkat_core::InstructionLowering::MidConversation => {
+                // A model that lowers System rows only inside the leading
+                // prefix takes the change at its next fresh run start too.
+                meerkat_core::InstructionLowering::LeadingPrefixOnly
+                | meerkat_core::InstructionLowering::MidConversation => {
                     MemberInstructionPendingReason::AwaitingRunStart
                 }
             },
@@ -2428,6 +2622,19 @@ fn member_slot_status(
         effective,
         state: state_of_slot,
     }
+}
+
+/// The lowering a member's slot status is answered with: the one the
+/// member's session service read, and for a read that tells none (a
+/// session without metadata, a service that cannot tell) the wire that
+/// carries no entry. A status that answered such a slot "the next run"
+/// would promise what the member may not get; the answer to the update
+/// itself is the same for a lowering that was not read.
+fn slot_status_lowering(
+    read: Option<&meerkat_core::service::SessionInstructionRead>,
+) -> meerkat_core::InstructionLowering {
+    read.and_then(|read| read.lowering)
+        .unwrap_or(meerkat_core::InstructionLowering::Unavailable)
 }
 
 // ---------------------------------------------------------------------------
@@ -2887,20 +3094,38 @@ mod tests {
                 "{expected:?}"
             );
         }
-        for failure in [
-            SessionInstructionError::Session(SessionError::NotFound {
-                id: session_id.clone(),
-            }),
-            SessionInstructionError::Session(SessionError::Store(Box::new(std::io::Error::other(
-                "the session store is unavailable",
-            )))),
-            SessionInstructionError::Refused(InstructionWriteError::OwnedByMob),
+        // Every one of them is tried again. Only a session that is not there
+        // is one a member that is not loaded waits for its wake on: the
+        // failure names that session.
+        for (failure, absent) in [
+            (
+                SessionInstructionError::Session(SessionError::NotFound {
+                    id: session_id.clone(),
+                }),
+                true,
+            ),
+            (
+                SessionInstructionError::Session(SessionError::Store(Box::new(
+                    std::io::Error::other("the session store is unavailable"),
+                ))),
+                false,
+            ),
+            (
+                SessionInstructionError::Refused(InstructionWriteError::OwnedByMob),
+                false,
+            ),
         ] {
             let shown = failure.to_string();
-            assert!(
-                matches!(classify(Err(failure)), DeliveryResult::Retry(_)),
-                "{shown} leaves the member owed"
-            );
+            match classify(Err(failure)) {
+                DeliveryResult::Retry(retry) => {
+                    assert_eq!(
+                        retry.absent_session,
+                        absent.then(|| session_id.clone()),
+                        "{shown}"
+                    );
+                }
+                DeliveryResult::Settled(_) => panic!("{shown} leaves the member owed"),
+            }
         }
     }
 
@@ -2915,19 +3140,207 @@ mod tests {
             delay: FIRST_RETRY_DELAY,
             next_attempt: Instant::now(),
             seen_not_live: false,
+            waits_on_session: None,
         };
         // Live all along: the back-off stands.
         let mut retry = armed();
-        assert!(retry_stands(&mut retry, Some(4), true));
-        assert!(retry_stands(&mut retry, Some(4), true));
+        assert!(retry_stands(&mut retry, Some(4), true, None));
+        assert!(retry_stands(&mut retry, Some(4), true, None));
         // Dormant or waking, then Live again: it starts over.
         let mut retry = armed();
-        assert!(retry_stands(&mut retry, Some(4), false));
-        assert!(retry_stands(&mut retry, Some(4), false));
-        assert!(!retry_stands(&mut retry, Some(4), true));
+        assert!(retry_stands(&mut retry, Some(4), false, None));
+        assert!(retry_stands(&mut retry, Some(4), false, None));
+        assert!(!retry_stands(&mut retry, Some(4), true, None));
         // Another obligation, or none, starts over whatever the residency.
-        assert!(!retry_stands(&mut armed(), Some(5), true));
-        assert!(!retry_stands(&mut armed(), None, false));
+        assert!(!retry_stands(&mut armed(), Some(5), true, None));
+        assert!(!retry_stands(&mut armed(), None, false, None));
+    }
+
+    /// A record that waits for its member's wake is due on no clock. It
+    /// stands while the member is not Live, bound to the session that
+    /// answered and owed the same generation; the member's wake, another
+    /// session or another generation starts it over, and a member no longer
+    /// owed keeps no wait.
+    #[test]
+    fn a_record_that_waits_for_the_wake_starts_over_on_a_fact_only() {
+        let member = AgentIdentity::from("member");
+        let session = mob_dsl::SessionId::from_domain(&SessionId::new());
+        let other = mob_dsl::SessionId::from_domain(&SessionId::new());
+        let owed = BTreeMap::from([(member.clone(), 4_u64)]);
+        let waiting = || {
+            let mut retry = BTreeMap::new();
+            wait_for_wake(&mut retry, &owed, &member, session.clone());
+            retry.remove(&member).expect("the member's record waits")
+        };
+        // The member sleeps on the session that answered: the wait stands,
+        // scan after scan.
+        let mut retry = waiting();
+        assert_eq!(retry.waits_on_session.as_ref(), Some(&session));
+        assert!(retry_stands(&mut retry, Some(4), false, Some(&session)));
+        assert!(retry_stands(&mut retry, Some(4), false, Some(&session)));
+        // The member is Live: it starts over, and is tried at once.
+        assert!(!retry_stands(&mut retry, Some(4), true, Some(&session)));
+        assert!(!retry_stands(&mut waiting(), Some(4), true, Some(&session)));
+        // Another session, no session, another generation or no obligation:
+        // it starts over.
+        assert!(!retry_stands(&mut waiting(), Some(4), false, Some(&other)));
+        assert!(!retry_stands(&mut waiting(), Some(4), false, None));
+        assert!(!retry_stands(
+            &mut waiting(),
+            Some(5),
+            false,
+            Some(&session)
+        ));
+        assert!(!retry_stands(&mut waiting(), None, false, Some(&session)));
+        // A member that is no longer owed keeps no wait.
+        let mut retry = BTreeMap::new();
+        wait_for_wake(&mut retry, &BTreeMap::new(), &member, session.clone());
+        assert!(retry.is_empty());
+        // An attempt that is backed off is on its clock again.
+        let mut retry = BTreeMap::new();
+        wait_for_wake(&mut retry, &owed, &member, session);
+        back_off(&mut retry, &owed, &member);
+        assert!(
+            retry
+                .get(&member)
+                .expect("the retry is armed")
+                .waits_on_session
+                .is_none()
+        );
+    }
+
+    /// A record that waits for its member's wake sets no scan. With nothing
+    /// else to retry the next scan is the safety interval away: the wait's
+    /// own `next_attempt` is the moment it was armed, and a scan that
+    /// counted it would be due at the debounce, for as long as the record
+    /// waits. A retry on its back-off still sets the next scan, beside a
+    /// waiting record too.
+    #[test]
+    fn a_record_that_waits_for_the_wake_sets_no_scan() {
+        let waiting = AgentIdentity::from("waiting");
+        let retried = AgentIdentity::from("retried");
+        let session = mob_dsl::SessionId::from_domain(&SessionId::new());
+        let owed = BTreeMap::from([(waiting.clone(), 4_u64), (retried.clone(), 4_u64)]);
+        let safety = crate::runtime::RECONCILE_SAFETY_INTERVAL;
+
+        // Nothing to retry: the safety interval.
+        assert_eq!(next_scan_in(&BTreeMap::new(), Instant::now()), safety);
+
+        // A record that waits, and nothing else: still the safety interval.
+        let mut retry = BTreeMap::new();
+        wait_for_wake(&mut retry, &owed, &waiting, session);
+        assert_eq!(
+            next_scan_in(&retry, Instant::now()),
+            safety,
+            "a waiting record is on no clock and sets no scan"
+        );
+
+        // A retry on its back-off beside it sets the next scan.
+        back_off(&mut retry, &owed, &retried);
+        let due = next_scan_in(&retry, Instant::now());
+        assert!(
+            (SCAN_DEBOUNCE..=FIRST_RETRY_DELAY).contains(&due),
+            "the back-off's first delay sets the next scan: {due:?}"
+        );
+    }
+
+    /// The level of every event emitted on this thread while the guard
+    /// lives.
+    fn capture_levels() -> (
+        Arc<std::sync::Mutex<Vec<tracing::Level>>>,
+        tracing::subscriber::DefaultGuard,
+    ) {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        struct Levels(Arc<std::sync::Mutex<Vec<tracing::Level>>>);
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Levels {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                self.0
+                    .lock()
+                    .expect("captured levels lock")
+                    .push(*event.metadata().level());
+            }
+        }
+
+        let levels = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(Levels(Arc::clone(&levels))),
+        );
+        (levels, guard)
+    }
+
+    /// A record that waits for its member's wake is no failure. It is kept
+    /// for the status read with words that say what it waits for, and it is
+    /// reported once, at INFO, never as a warning. The same answer from a
+    /// member the mob goes on trying is a failure, and warns.
+    #[test]
+    fn a_record_that_waits_for_the_wake_is_reported_as_waiting_not_as_failed() {
+        let mob_id = MobId::from("a-mob");
+        let shared = OperatorInstructionDeliveryShared::new(mob_id.clone(), 1);
+        let member = AgentIdentity::from("member");
+        let absent = || RetryFailure {
+            class: "SESSION_NOT_FOUND".to_string(),
+            text: "session not found: a-session".to_string(),
+            absent_session: Some(SessionId::new()),
+        };
+        let line = |standing| {
+            Some(MemberFailureWarning {
+                mob_id: mob_id.clone(),
+                agent_identity: member.clone(),
+                class: "SESSION_NOT_FOUND".to_string(),
+                standing,
+            })
+        };
+        let (levels, _guard) = capture_levels();
+        let logged = || levels.lock().expect("captured levels lock").clone();
+
+        assert_eq!(
+            shared.record_wait_for_wake(&member, absent()),
+            line(FailureStanding::WaitsForWake)
+        );
+        assert_eq!(shared.record_wait_for_wake(&member, absent()), None);
+        assert_eq!(logged(), vec![tracing::Level::INFO]);
+        let shown = shared
+            .last_failure(&member)
+            .expect("the wait is kept for the status read");
+        assert!(
+            shown.contains("waits for the member's wake")
+                && shown.contains("session not found: a-session"),
+            "{shown}"
+        );
+
+        // The same class from a member the mob goes on trying is a failure.
+        assert_eq!(
+            shared.record_failure(&member, absent()),
+            line(FailureStanding::Retried)
+        );
+        assert_eq!(
+            shared.last_failure(&member).as_deref(),
+            Some("session not found: a-session")
+        );
+        assert_eq!(logged(), vec![tracing::Level::INFO, tracing::Level::WARN]);
+
+        // A record that landed after waiting is one more INFO line.
+        assert_eq!(
+            shared.record_wait_for_wake(&member, absent()),
+            line(FailureStanding::WaitsForWake)
+        );
+        shared.clear_failure(&member, true);
+        assert_eq!(shared.last_failure(&member), None);
+        assert_eq!(
+            logged(),
+            vec![
+                tracing::Level::INFO,
+                tracing::Level::WARN,
+                tracing::Level::INFO,
+                tracing::Level::INFO
+            ]
+        );
     }
 
     /// A member's failure is warned once: at its first failure, and again
@@ -2954,6 +3367,7 @@ mod tests {
                 mob_id: mob_id.clone(),
                 agent_identity: agent_identity.clone(),
                 class: class.to_string(),
+                standing: FailureStanding::Retried,
             })
         };
         assert_eq!(
@@ -3067,7 +3481,7 @@ mod tests {
             ),
             (
                 meerkat_core::InstructionLowering::LeadingPrefixOnly,
-                MemberInstructionPendingReason::LeadingPrefixOnlyLowering,
+                MemberInstructionPendingReason::AwaitingRunStart,
             ),
             (
                 meerkat_core::InstructionLowering::MidConversation,
@@ -3088,6 +3502,80 @@ mod tests {
                 status.state,
                 MemberInstructionSlotState::Pending { reason },
                 "{lowering:?}"
+            );
+        }
+    }
+
+    /// A session read that tells no lowering (a session without metadata, a
+    /// service that cannot tell) is answered as a wire that carries no
+    /// entry: the status promises no next run the member may not get, as the
+    /// answer to the update itself does. A read lowering is answered as it
+    /// reads.
+    #[test]
+    fn a_recorded_slot_whose_lowering_was_not_read_promises_no_next_run() {
+        let identity = AgentIdentity::from("member");
+        let mut session = Session::new();
+        session
+            .record_instruction_target(InstructionTargetRecord {
+                mob_id: "mob".to_string(),
+                agent_identity: "member".to_string(),
+                generation: 1,
+                slots: vec![InstructionTargetRecordSlot {
+                    slot: tone(),
+                    revision: InstructionRevision::new(1).unwrap(),
+                    body: Some("Be brief.".to_string()),
+                }],
+            })
+            .expect("the snapshot records");
+        let read_with = |lowering| SessionInstructionRead {
+            target: session
+                .instruction_target_state()
+                .expect("the target reads"),
+            effective: meerkat_core::effective_operator_instructions(
+                session.id(),
+                session.messages(),
+            )
+            .expect("nothing is in effect yet"),
+            lowering,
+        };
+        let record = OperatorInstructionRecordStatus {
+            slot: tone(),
+            revision: InstructionRevision::new(1).unwrap(),
+            effect: meerkat_core::InstructionEffect::Active,
+            target: OperatorInstructionTarget::Mob,
+            content_sha256: None,
+            body_bytes: Some(9),
+        };
+        for (lowering, reason) in [
+            (None, MemberInstructionPendingReason::LoweringUnavailable),
+            (
+                Some(meerkat_core::InstructionLowering::Unavailable),
+                MemberInstructionPendingReason::LoweringUnavailable,
+            ),
+            (
+                Some(meerkat_core::InstructionLowering::LeadingPrefixOnly),
+                MemberInstructionPendingReason::AwaitingRunStart,
+            ),
+            (
+                Some(meerkat_core::InstructionLowering::MidConversation),
+                MemberInstructionPendingReason::AwaitingRunStart,
+            ),
+        ] {
+            let read = read_with(lowering);
+            let status = member_slot_status(
+                &record,
+                &identity,
+                "worker",
+                None,
+                Some(&read),
+                &MemberInstructionDeliveryState::Current,
+                false,
+                slot_status_lowering(Some(&read)),
+            );
+            assert_eq!(
+                status.state,
+                MemberInstructionSlotState::Pending { reason },
+                "a read whose lowering is {lowering:?}"
             );
         }
     }

@@ -62,13 +62,14 @@ impl ApprovalControllerCustody for BusyCustody {
     }
 }
 
-/// The decision store, whose read of one decision answers unavailable or a
-/// row this binary cannot decode, when the row sets it.
+/// The decision store, whose read of one decision answers unavailable, a
+/// row this binary cannot decode, or no row at all, when the row sets it.
 #[derive(Default)]
 struct DecisionRows {
     inner: InMemoryDecisionStore,
     unavailable: Mutex<Option<DecisionId>>,
     unreadable: Mutex<Option<DecisionId>>,
+    missing: Mutex<Option<DecisionId>>,
 }
 
 impl DecisionRows {
@@ -80,9 +81,14 @@ impl DecisionRows {
         *self.unreadable.lock().expect("unreadable") = Some(decision.clone());
     }
 
+    fn missing_for(&self, decision: &DecisionId) {
+        *self.missing.lock().expect("missing") = Some(decision.clone());
+    }
+
     fn readable(&self) {
         *self.unavailable.lock().expect("unavailable") = None;
         *self.unreadable.lock().expect("unreadable") = None;
+        *self.missing.lock().expect("missing") = None;
     }
 }
 
@@ -90,6 +96,9 @@ impl DecisionStore for DecisionRows {
     fn get(&self, decision_id: &DecisionId) -> Result<Option<DecisionRow>, ApprovalStoreError> {
         if self.unavailable.lock().expect("unavailable").as_ref() == Some(decision_id) {
             return Err(ApprovalStoreError::Contended);
+        }
+        if self.missing.lock().expect("missing").as_ref() == Some(decision_id) {
+            return Ok(None);
         }
         if self.unreadable.lock().expect("unreadable").as_ref() == Some(decision_id) {
             return Ok(Some(DecisionRow::Unreadable(UnreadableDecision::new(
@@ -194,6 +203,320 @@ async fn a_controller_grant_whose_custody_refuses_every_try_is_revoked_by_the_ne
         fixture.stored(&decision).state.cleanup,
         DecisionCleanup::Settled
     );
+}
+
+/// Whether the grant owner lists the branch controller grant of `decision`
+/// as issued and not revoked.
+fn controller_unrevoked(owner: &LocalGrantAuthority, decision: &DecisionId) -> bool {
+    let controller = branch_controller_grant_id(decision).expect("the derived id");
+    !owner
+        .unrevoked_grants(|id| *id == controller)
+        .expect("the grant owner lists its unrevoked grants")
+        .is_empty()
+}
+
+/// A watcher's attempts at the cleanup of `decision`, as the approved
+/// work's watcher makes them once the work ended.
+fn watching(
+    fixture: &Fixture,
+    decision: &DecisionId,
+) -> tokio::task::JoinHandle<executor::WatchedCleanup> {
+    let composition = Arc::downgrade(&fixture.grants.0);
+    let decision = decision.clone();
+    tokio::spawn(async move { ApprovalGrants::clean_up_until_done(composition, &decision).await })
+}
+
+/// How a watcher's attempts ended, within a bound far past its longest pause.
+async fn watched(
+    watcher: tokio::task::JoinHandle<executor::WatchedCleanup>,
+) -> executor::WatchedCleanup {
+    tokio::time::timeout(std::time::Duration::from_mins(10), watcher)
+        .await
+        .expect("the watcher's attempts end")
+        .expect("the watcher does not panic")
+}
+
+/// Wait until the custody was asked to revoke `tries` times, within a bound
+/// far past the watcher's longest pause.
+async fn tried(custody: &BusyCustody, tries: u32) {
+    tokio::time::timeout(std::time::Duration::from_mins(10), async {
+        while custody.tries() < tries {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the watcher attempts the revocation {tries} times: {} made",
+            custody.tries()
+        )
+    });
+}
+
+/// One refused attempt does not discharge a watcher's cleanup: while the
+/// runtime's custody refuses the revocation, each attempt leaves the grant
+/// unrevoked and the cleanup owed, and the watcher attempts again; once the
+/// custody frees, its next attempt revokes the grant and settles the
+/// decision's cleanup, with no pass.
+#[tokio::test(start_paused = true)]
+async fn a_watchers_refused_cleanup_is_attempted_again_until_it_is_done() {
+    let custody = BusyCustody::busy();
+    let fixture = Fixture::with(Terms {
+        custody: Some(custody.clone()),
+        ..Terms::default()
+    });
+    let decision = executed(&fixture).await;
+    let watcher = watching(&fixture, &decision);
+    tried(&custody, 3).await;
+    assert!(
+        !watcher.is_finished(),
+        "a refused attempt does not end the watcher"
+    );
+    assert!(
+        controller_unrevoked(&fixture.owner, &decision),
+        "the busy custody revoked nothing"
+    );
+    assert_eq!(
+        fixture.stored(&decision).state.cleanup,
+        DecisionCleanup::Owed,
+        "the decision still owes its cleanup"
+    );
+    let refused = custody.tries();
+    custody.free();
+    assert_eq!(watched(watcher).await, executor::WatchedCleanup::Done);
+    assert_eq!(
+        custody.tries(),
+        refused + 1,
+        "the first attempt after the custody freed revoked the grant"
+    );
+    assert!(
+        !controller_unrevoked(&fixture.owner, &decision),
+        "the watcher's next attempt revoked the retired branch's controller grant"
+    );
+    assert_eq!(
+        fixture.stored(&decision).state.cleanup,
+        DecisionCleanup::Settled
+    );
+}
+
+/// A cleanup that is refused at every attempt is attempted at the back-off's
+/// bound, not in a spin: in ten minutes the watcher makes its first attempt,
+/// twelve more after pauses that double from 10 ms, and then one every 30 s.
+#[tokio::test(start_paused = true)]
+async fn a_persistently_refused_cleanup_is_attempted_at_the_back_offs_bound() {
+    let custody = BusyCustody::busy();
+    let fixture = Fixture::with(Terms {
+        custody: Some(custody.clone()),
+        ..Terms::default()
+    });
+    let decision = executed(&fixture).await;
+    let watcher = watching(&fixture, &decision);
+    tokio::time::sleep(std::time::Duration::from_mins(10)).await;
+    assert_eq!(
+        custody.tries(),
+        31,
+        "one attempt at once, twelve after pauses doubling from 10 ms (40.95 s in all), \
+         then one every 30 s"
+    );
+    assert!(
+        !watcher.is_finished(),
+        "the watcher keeps attempting while the runtime lives"
+    );
+    assert!(
+        controller_unrevoked(&fixture.owner, &decision),
+        "the busy custody revoked nothing"
+    );
+}
+
+/// A watcher's attempts end without the cleanup once the runtime's custody
+/// object is dropped (that is how the end of the runtime the branch ran in
+/// is read): the grant stays unrevoked and the cleanup owed, for the next
+/// runtime's pass.
+#[tokio::test(start_paused = true)]
+async fn a_watchers_attempts_end_when_the_runtimes_custody_is_gone() {
+    let custody = BusyCustody::busy();
+    let fixture = Fixture::with(Terms {
+        custody: Some(custody.clone()),
+        ..Terms::default()
+    });
+    let decision = executed(&fixture).await;
+    let watcher = watching(&fixture, &decision);
+    tried(&custody, 2).await;
+    let Fixture {
+        _custody: runtime_custody,
+        owner,
+        decisions,
+        grants: _grants,
+        ..
+    } = fixture;
+    drop(runtime_custody);
+    drop(custody);
+    assert_eq!(
+        watched(watcher).await,
+        executor::WatchedCleanup::RuntimeEnded
+    );
+    assert!(
+        controller_unrevoked(&owner, &decision),
+        "nothing revoked the grant"
+    );
+    assert_eq!(
+        decisions
+            .get(&decision)
+            .expect("the decision")
+            .state
+            .cleanup,
+        DecisionCleanup::Owed,
+        "the cleanup stays owed for the next runtime's pass"
+    );
+}
+
+/// A watcher holds nothing of the host between two attempts: once the host
+/// drops its composition of approval-carried grants, the watcher's attempts
+/// end.
+#[tokio::test(start_paused = true)]
+async fn a_watcher_between_attempts_does_not_keep_its_composition_alive() {
+    let custody = BusyCustody::busy();
+    let fixture = Fixture::with(Terms {
+        custody: Some(custody.clone()),
+        ..Terms::default()
+    });
+    let decision = executed(&fixture).await;
+    let watcher = watching(&fixture, &decision);
+    tried(&custody, 2).await;
+    let Fixture { grants, .. } = fixture;
+    let composition = Arc::downgrade(&grants.0);
+    drop(grants);
+    assert!(
+        composition.upgrade().is_none(),
+        "between two attempts the host's is the only composition held"
+    );
+    assert_eq!(
+        watched(watcher).await,
+        executor::WatchedCleanup::RuntimeEnded
+    );
+}
+
+/// The runtime's native custody answering every revoke with one refusal of
+/// the grant owner, and counting the tries.
+struct RefusingCustody {
+    refusal: GrantRefusal,
+    tries: AtomicU32,
+}
+
+impl ApprovalControllerCustody for RefusingCustody {
+    fn revoke_controller(
+        &self,
+        _grants: &LocalGrantAuthority,
+        _issuer: &PrincipalRef,
+        _grant: &GrantLineageRef,
+    ) -> Result<(), GrantRefusal> {
+        self.tries.fetch_add(1, Ordering::SeqCst);
+        Err(self.refusal)
+    }
+}
+
+/// Which refusals of the grant owner a watcher attempts again: the ones
+/// that may clear by themselves, and no other.
+#[test]
+fn only_a_grant_owners_refusal_that_may_clear_is_attempted_again() {
+    for (refusal, clears) in [
+        (GrantRefusal::Unavailable, true),
+        (GrantRefusal::AdmissionFence, true),
+        (GrantRefusal::ControllerInUse, true),
+        (GrantRefusal::Denied, false),
+        (GrantRefusal::Duplicate, false),
+    ] {
+        assert_eq!(executor::may_clear(refusal), clears, "{refusal:?}");
+    }
+}
+
+/// A revocation the grant owner refuses with an answer that waiting does
+/// not change ends the watcher's attempts after the first: the cleanup is
+/// left to the host's pass, which attempts it as before.
+#[tokio::test(start_paused = true)]
+async fn a_revocation_refused_for_good_ends_the_watchers_attempts() {
+    let custody = Arc::new(RefusingCustody {
+        refusal: GrantRefusal::Denied,
+        tries: AtomicU32::new(0),
+    });
+    let fixture = Fixture::with(Terms {
+        custody: Some(custody.clone()),
+        ..Terms::default()
+    });
+    let decision = executed(&fixture).await;
+    settle_the_notice(&fixture, &decision);
+    let watcher = watching(&fixture, &decision);
+    assert_eq!(watched(watcher).await, executor::WatchedCleanup::Refused);
+    tokio::time::sleep(std::time::Duration::from_mins(10)).await;
+    assert_eq!(
+        custody.tries.load(Ordering::SeqCst),
+        1,
+        "the watcher made one attempt and none after"
+    );
+    assert!(
+        controller_unrevoked(&fixture.owner, &decision),
+        "nothing revoked the grant"
+    );
+    assert_eq!(
+        fixture.stored(&decision).state.cleanup,
+        DecisionCleanup::Owed,
+        "the cleanup stays owed for the host's pass"
+    );
+    let pass = fixture.executor_loop().pass().await;
+    assert!(
+        pass.outcomes.contains(&(
+            decision.clone(),
+            DecisionPassOutcome::Deferred(DecisionDeferral::CleanupUnsettled)
+        )),
+        "the pass attempts the cleanup as before: {pass:?}"
+    );
+    assert_eq!(custody.tries.load(Ordering::SeqCst), 2);
+}
+
+/// A watcher's attempts on a decision whose read, when its cleanup fact is
+/// settled, answers as `refuse` makes it: the attempts end after the first
+/// (the branch retired once, the grant revoked) and the cleanup fact is
+/// left as it is.
+async fn settle_refused_for_good(refuse: impl FnOnce(&DecisionRows, &DecisionId)) {
+    let rows = Arc::new(DecisionRows::default());
+    let fixture = Fixture::with(Terms {
+        store: Some(rows.clone()),
+        ..Terms::default()
+    });
+    let decision = executed(&fixture).await;
+    refuse(&rows, &decision);
+    let watcher = watching(&fixture, &decision);
+    assert_eq!(watched(watcher).await, executor::WatchedCleanup::Refused);
+    tokio::time::sleep(std::time::Duration::from_mins(10)).await;
+    assert_eq!(
+        fixture.branches.retired(),
+        vec![decision.clone()],
+        "the watcher made one attempt and none after"
+    );
+    assert!(
+        !controller_unrevoked(&fixture.owner, &decision),
+        "that attempt revoked the retired branch's controller grant"
+    );
+    rows.readable();
+    assert_eq!(
+        fixture.stored(&decision).state.cleanup,
+        DecisionCleanup::Owed,
+        "the cleanup fact is left as it was"
+    );
+}
+
+/// A decision that cannot be read when its cleanup fact is settled stays so
+/// however often it is asked: the watcher's attempts end.
+#[tokio::test(start_paused = true)]
+async fn a_decision_unreadable_at_the_settle_ends_the_watchers_attempts() {
+    settle_refused_for_good(DecisionRows::unreadable_for).await;
+}
+
+/// A decision that is not found when its cleanup fact is settled stays so
+/// however often it is asked: the watcher's attempts end.
+#[tokio::test(start_paused = true)]
+async fn a_decision_not_found_at_the_settle_ends_the_watchers_attempts() {
+    settle_refused_for_good(DecisionRows::missing_for).await;
 }
 
 #[tokio::test(start_paused = true)]

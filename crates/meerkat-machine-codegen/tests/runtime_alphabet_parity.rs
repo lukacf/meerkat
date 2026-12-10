@@ -446,6 +446,10 @@ fn assert_meerkat_runtime_internal_manifest_body_uses_typed_records(
         "{path} typed runtime-internal manifest must derive from production records"
     );
     assert!(
+        body.contains("canonical_meerkat_machine_later_runtime_internal_classifications()"),
+        "{path} typed runtime-internal manifest must also derive from the production records of the inputs classified after the released list"
+    );
+    assert!(
         body.contains("input.input_variant()"),
         "{path} typed runtime-internal manifest must expose typed generated input variants"
     );
@@ -454,15 +458,17 @@ fn assert_meerkat_runtime_internal_manifest_body_uses_typed_records(
 fn assert_meerkat_runtime_internal_classification_body_uses_typed_records(
     path: &str,
     start_marker: &str,
+    typed_records: &str,
+    local_manifest: &str,
 ) {
     let source = std::fs::read_to_string(repo_root().join(path)).expect("read manifest source");
     let body = function_body(&source, start_marker, "");
     assert!(
-        body.contains("MeerkatMachineRuntimeInternalInput::CLASSIFICATIONS"),
+        body.contains(typed_records),
         "{path} runtime-internal classifications must be backed by typed classification records"
     );
     assert!(
-        !body.contains("MeerkatMachineRuntimeInternalInput::ALL") && !body.contains(".map(|input|"),
+        !body.contains(local_manifest) && !body.contains(".map(|input|"),
         "{path} runtime-internal classifications must not walk a local input manifest and attach reasons afterward"
     );
 }
@@ -671,6 +677,14 @@ fn canonical_command_manifests_do_not_project_through_strings() {
     assert_meerkat_runtime_internal_classification_body_uses_typed_records(
         "crates/meerkat-runtime/src/meerkat_machine_types.rs",
         "pub fn canonical_meerkat_machine_runtime_internal_classifications",
+        "MeerkatMachineRuntimeInternalInput::CLASSIFICATIONS",
+        "MeerkatMachineRuntimeInternalInput::ALL",
+    );
+    assert_meerkat_runtime_internal_classification_body_uses_typed_records(
+        "crates/meerkat-runtime/src/meerkat_machine_types.rs",
+        "pub fn canonical_meerkat_machine_later_runtime_internal_classifications",
+        "MeerkatMachineLaterRuntimeInternalInput::CLASSIFICATIONS",
+        "MeerkatMachineLaterRuntimeInternalInput::ALL",
     );
     assert_command_manifest_body_uses_typed_variants(
         "crates/meerkat-mob/src/mob_machine.rs",

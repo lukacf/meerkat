@@ -711,6 +711,10 @@ pub fn resolve_effective_turn_config(
         // gate by being recovered.
         tool_access_policy: metadata.tooling.tool_access_policy.clone(),
         declared_tool_restriction: None,
+        // A tool discovery choice is the host's, made again by the build that
+        // owns it (a mob member's, from its profile); a generic recovery build
+        // states none.
+        tool_discovery: crate::ToolDiscovery::default(),
         // Process-local dispatch admission is generated operation authority,
         // not durable session metadata. Generic recovery cannot reconstruct
         // it and therefore leaves it absent; an owning live-operation runtime

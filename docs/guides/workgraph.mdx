@@ -51,6 +51,48 @@ Use `workgraph_create` for a durable commitment.
 }
 ```
 
+### What A Write Answers
+
+To an agent, every tool that writes an item (`workgraph_create`,
+`workgraph_claim`, `workgraph_release`, `workgraph_update`,
+`workgraph_policy_escalate`, `workgraph_block`, `workgraph_close`,
+`workgraph_add_evidence`) answers a short receipt of the write, not the item:
+
+```json
+{
+  "receipt": {
+    "id": "0190f3c2-7d1e-7c55-9d2b-5a1f0c3e9a10",
+    "revision": 1,
+    "status": "open",
+    "updated_at": "2026-05-18T09:00:00Z",
+    "changed": {
+      "kind": "created",
+      "title": "Prepare client visit transport reminder",
+      "priority": "high",
+      "due_at": "2026-05-19T08:00:00Z"
+    },
+    "seq": 41
+  }
+}
+```
+
+The receipt is enough to go on: `id` names the item, `revision` is the next
+write's `expected_revision`, `status` and `owner` say where the item stands,
+`changed` says what the write did, and `seq` is the write's place in the event
+history (`workgraph_events` with `after_seq` set to it reads what happened
+since). A create or an update that changes the item's finish-by target names
+it in `changed.finish_by`. It never repeats the description, the labels or the evidence, so
+writing to an item with a long history costs no more than writing to a new
+one. Read the whole item with `workgraph_get` when you need it, or pass
+`"answer": "full"` on a write to get the whole item as its answer. If that
+answer carries `targets_not_read` beside the item, the write happened and the
+item's finish-by target could not be read after it: read the item again, and
+do not repeat the write. A host that
+calls these tools directly through the MCP server gets the whole item when it
+names no `answer`, as before, and the receipt with `"answer": "receipt"`. The
+[reference](/reference/workgraph-reference#mutation-receipts) lists every
+field.
+
 ## Link Dependencies
 
 Use `workgraph_link` to describe relationships.
@@ -89,6 +131,25 @@ The policies are `require_success` (default), `propagate`, and `accept`.
 reconciles the finished children. `require_success` leaves the join
 unsatisfied; it does not reinterpret failure as success.
 
+A parent with a child for each entry is a checklist. Read the parent with its
+entries in one call:
+
+```json
+{
+  "id": "work_complete_release",
+  "namespace": "default",
+  "include_links": true
+}
+```
+
+The answer adds `links` to the item. A child is a link of kind `parent` with
+direction `incoming`, and carries the child's `id`, `title`, `status`, `owner`,
+`due_at`, `evidence_count` and `ready`: who holds each entry, its due time,
+how much evidence it has, and whether it can be taken now. An entry with a due
+time is not ready and cannot be claimed before that time, so `due_at` is a
+"not before", not a deadline. The same read
+answers what any item blocks and what blocks it, also after it is closed.
+
 ## Find Ready Work
 
 Use `workgraph_ready` instead of inferring readiness.
@@ -105,6 +166,12 @@ Ready work is what the machine says is claimable now: an `open` item with no
 unresolved blocker that is due or eligible, or an `in_progress` item whose lease
 has expired. Zero edges or a past date do not by themselves make an item ready;
 ask `workgraph_ready`.
+
+To an agent, `workgraph_ready` and `workgraph_list` answer one short row for
+each item (`rows`): its id, title, status, priority, owner, revision, due
+time, finish-by target, labels and evidence count. Claim with the row's `revision`; read the
+item with `workgraph_get` when you need its description or evidence, or pass
+`"answer": "full"` for the whole items.
 
 ## Claim Before Shared Work
 
@@ -202,10 +269,189 @@ Use `workgraph_close` only when terminal truth exists.
 Use `workgraph_release` if you stop before terminal completion and another
 agent should be able to claim the item.
 
-Completion policy still applies. Generic agent evidence is self-attested and
+A `blocked` item cannot be claimed and holds no claim. Close it directly, with
+no claim first: see
+[Closing a blocked item](/reference/workgraph-reference#closing-a-blocked-item).
+
+A completion policy applies to a close as `completed` only: `cancelled` and
+`failed` are not gated by it. Generic agent evidence is self-attested and
 cannot impersonate the reserved host, principal, supervisor, or reviewer
 confirmation kinds. Those typed confirmations are stamped only by trusted
 goal-confirm authority.
+
+## Wait With A Deadline
+
+Use `workgraph_wait` when your next step depends on an item somebody else
+is working on and you do not want to poll for it: a reviewer waiting for a
+fix, a planning agent waiting for a child task. The call answers at once and
+your turn goes on or ends. You are woken later, once, either because the
+item closed or because your deadline passed with the item still open.
+
+```json
+{
+  "id": "work_prepare_visit_reminder",
+  "namespace": "default",
+  "until": "closed",
+  "deadline_at": "2026-12-02T09:00:00Z"
+}
+```
+
+You do not name yourself: the waiter is the session, or the mob member,
+that makes the call. `deadline_at` must be in the future, and the item must
+still be open. The answer is a receipt with the wait and the id of the
+schedule that fires its deadline.
+
+**Version note for bare agent names.** In 0.9.21 a deadline wake owed to
+an item holder named only by an agent name stayed `owed`, even after a
+restart. In 0.9.22, the host can resolve that name to one eligible
+member in the mob that owns the realm, within seven days of the deadline.
+A host without a name resolver cannot deliver it. On upgrade, the same rule
+applies to wakes already owed: a recent one can arrive late. Check the
+current item before acting. The seven-day limit for a bare name is not a
+blanket deadline for session wakes or fully qualified member keys: the wake
+of a member owner key ends at that time only where the mob host states that
+the key's id names no member it wakes as a holder, and the stock mob hosts
+state nothing of a key.
+
+What you receive when the wait ends:
+
+- **The item closed first.** You get one turn that starts with `Your wait
+  on work item work_prepare_visit_reminder ended: the item closed.`
+- **The deadline passed first.** You get one turn that starts with `Your
+  wait on work item work_prepare_visit_reminder ended: its deadline passed
+  and the item was still open then.` The words say how the item stood at
+  the deadline, so read the item before you act on a wake that comes
+  late. If somebody holds a claim on the item at
+  that moment, WorkGraph also owes that holder one wake, and the host wakes
+  a holder that is a session or a mob member. A member is woken whether
+  the claim names it by its member owner key
+  (`mob/<mob_id>/agent/<agent_identity>`) or by its name alone
+  (`{"kind": "agent", "id": "<its name>"}`), which is what a member writes
+  when it claims an item as itself: the item is in the realm of its mob, and
+  the host wakes the member of that mob the name names, if it can name it
+  within seven days after the deadline. The claim decides who the holder
+  is: the member the claim names is woken, not the member that made the
+  call. A name no member of that mob has, and a member of another mob, are
+  not woken: such a wake ends as `undeliverable` seven days after the
+  deadline. Where a mob host states which members it wakes as holders, a
+  name or a member owner key that names none of them is not woken and ends
+  in the same way. A holder that is a principal or a label is not woken
+  either, and its wake stays `owed`. If the work still matters when your
+  deadline wake
+  comes, read the wait with `workgraph_wait_status`, and ask the holder
+  yourself unless its `owner_wake` is `delivered`.
+
+You can also wait for evidence, and wait on a checklist:
+
+- `"until": "evidence"` wakes you when the first evidence record is added to
+  the item after your call. What the item already held does not count. If
+  the item is closed first, the wait ends too: it reads `item_closed`, not
+  `satisfied`, and the wake says `no new evidence was added before the item
+  was closed`. The wake of such a wait tells you to read the item: it says
+  what ended the wait, not what the item now holds, and it states no count.
+- `"on": "checklist"` judges the wait over the item's direct entries (the
+  items linked to it with a `parent` edge) instead of the item. With
+  `"until": "closed"` you are woken when the checklist is complete as the
+  item's child policies count it. If the item itself is closed first, the
+  wake says `the item itself was closed before the checklist was complete`.
+  A checklist without entries is refused, and so is a wait for the close of
+  a checklist that is already complete.
+- Both together:
+  with `on: "checklist"`, `until: "evidence"` is met by the first evidence on any direct entry, whether written after the wait opened or brought by an entry linked after it opened.
+  The evidence counted over a checklist never falls:
+  nothing unlinks an entry and nothing removes an evidence record. Such a
+  wait does not end when the entries are done. A done entry still takes
+  evidence, so the wait goes on until evidence comes, the item itself is
+  closed or the deadline passes, and you can open it over entries that are
+  all done.
+
+On a store that keeps named audiences, a wait on a checklist is opened by,
+and its status row answered to, a reader of every audience of the namespace
+only; any other caller is refused the open, does not see the row, and can
+still wait on an item it is given. The refusal is the same whatever the
+item: what such a wait says is a fact of every entry, and an audience can
+hide an entry from a caller that is given the item.
+
+When one moment holds both, the condition counts: evidence on an item that
+is also closed, or a complete checklist under an item that is also closed,
+ends the wait as met.
+
+A wait costs the other writers of the store little. Every write of an item
+looks at the waits that item can end; whether a namespace holds a wait on a
+checklist is asked of the waits alone, and in a SQLite store the cost
+follows the number of waiting waits in the store's file. That question
+never visits a wait that has ended.
+
+With the prompt comes one line of typed facts, `Work wait wake: ` followed
+by a JSON object (the wait and item ids, the reason, the deadline and when
+the wait ended). A session reads that line as context of the woken turn
+only; it is not kept in the session's history. A mob member reads it as the
+last line of the prompt, and it stays in the member's history. Read the
+facts to decide what to do next; a wake is a notice that the wait ended,
+not a result of the work. Read the item with `workgraph_get` before acting.
+
+What you see in your schedule list: nothing of the wait. The host arms the
+wait's deadline as a schedule of its own, and the schedule tools do not list
+it or read it by id. The host deletes that schedule when the wait's last
+wake has ended. There is no cancel: a wait ends when its item closes or
+its deadline passes. Read how it stands with `workgraph_wait_status`.
+
+Three things to know:
+
+- `workgraph_wait` is offered only where a host fires wait deadlines. If it
+  is not in your tool list, no such host is running; schedule a check with
+  the schedule tools instead.
+- A wake can arrive twice if the host stopped right after delivering it.
+  Treat a second wake for the same `wait_id` as the first one repeated.
+- A wake waits for you. If you cannot be woken when the wait ends (your
+  mob is stopped, or you are a member being respawned), the host delivers
+  it when you can.
+
+The [WorkGraph reference](/reference/workgraph-reference#waits) has the
+wait's record, how a wake ends and the full list of limits.
+
+### Read How Your Waits Stand
+
+Use `workgraph_wait_status` to see what became of the waits you opened: which
+still wait, which ended, and whether the wake a wait owes you has reached you.
+
+```json
+{
+  "owed_only": true
+}
+```
+
+With no arguments it lists, newest first, your waits that still wait and your
+waits that owe a wake. `id` keeps the waits on one item, `owed_only` the waits
+that owe a wake, and `limit` bounds the list (50 by default, at most 200).
+A wait that ended and owes nothing is not in the list: read it with its
+`wait_id`.
+
+Each row holds the wait's id, its item, what it waits for, its deadline, when
+it was opened, its `state` (`waiting`, `satisfied`, `timed_out`, or
+`item_closed` for a wait for evidence whose item was closed first), when it
+ended, and two wake
+words: `waiter_wake` for your own wake and `owner_wake` for the wake of the
+owner the item had when the wait timed out. A wake word is `not_owed`, `owed`,
+`delivered`, `undeliverable` or `owner_not_found`. `owed` means the wait ended
+and no host has delivered that wake yet. It is not a promise that one will:
+the wake of a holder the host cannot wake reads `owed` and nobody is woken
+for it. Where that holder is named as a member (a name no member of the
+wait's mob has, a member of another mob) it reads `undeliverable` from seven
+days after the deadline on; for a principal or a label it stays `owed`.
+A wait for evidence, and a wait on a checklist, also carry what they wait
+for (`on`, `evidence_count_at_open`)
+and, once ended, what ended them: `ended_by` is `condition_met`,
+`item_closed_first` or `deadline_passed`.
+
+You do not name yourself here either: the read answers the waits of the
+session, or the mob member, that makes the call, and a call that names a
+waiter is refused. Another agent's wait is not listed, and asked for by its
+id it is answered as a wait that does not exist.
+
+The read opens nothing and fires nothing. It is offered wherever your
+WorkGraph store keeps waits a host can serve, also while no host is running
+and `workgraph_wait` itself is not in your tool list.
 
 ## Goals And Attention
 
@@ -229,7 +475,9 @@ turn. Its delegated authority may permit evidence, requesting closure,
 closing a review item, or closing when policy allows. The injected
 `workgraph_attention_reassign` and `workgraph_policy_escalate` tools require
 the current attention authority projection; they are not free-standing public
-RPC mutations.
+RPC mutations. Every WorkGraph call of a turn under a binding is served only
+while that projection is current; see
+[Goal Attention Bindings](/reference/workgraph-reference#goal-attention-bindings).
 
 Use `goal-status` and `attention-list` to observe bindings. Pause/resume
 changes attention delivery only - it does not pause the WorkItem. Stopping or
@@ -240,7 +488,81 @@ superseding a binding also does not rewrite the item's terminal truth.
 Events may carry typed `item_ready`, `lease_expired`, and
 `namespace_terminal` facts. The first qualifying observation commits the fact
 with the mutation that proved it. WorkGraph is a ledger, not a timer: Schedule
-owns recurring readiness and lease-expiry sweeps.
+owns recurring readiness and lease-expiry sweeps, and a schedule host fires
+the deadline of a [wait](#wait-with-a-deadline).
+
+The store also records, beside each event, its `actor`: the caller whose call
+wrote it, as the host knows it. `workgraph_events` answers it with the event.
+For a tool call this is the member whose session made the call, or
+the session's own key when the session is no member's. It is never taken from
+the call's arguments. An event that WorkGraph derives while it serves a call
+names that caller too: a parent that a failed or cancelled child ends when a
+member tries to claim it is closed with that member as its actor, and a
+readiness observation names the caller of the service that observed it. An
+event written with no caller known to the host (a host's own service call, a
+call with no runtime identity, every event an earlier release wrote) has no
+`actor` and is nobody's own. An item write that the host marks for the
+attention weighing ledger names the writer the host set in its mark as the
+event's actor: a member's key, or the host operator's principal as a key of
+the kind principal. When the mark names nobody, the caller above is recorded.
+
+`workgraph_events` reads the feed after a sequence number and can narrow it:
+
+```json
+{ "after_seq": 412, "exclude_own": true, "labels": ["release"] }
+```
+
+- `exclude_own` leaves out the events the caller itself wrote and keeps the
+  ones with no actor. A surface with no caller bound by the host refuses it.
+- `labels` keeps the events of items that carried every listed label before
+  the event or after it. The update that takes a label off an item is still
+  in that label's feed (the store records the labels from before the change
+  beside the event, as `previous_labels`), so a follower of the label sees the item leave it
+  and follows the item by its id from there: the item's later events, its
+  close included, are in its new labels' feeds only. An item that still
+  carries the label when it closes has its close in that label's feed. An
+  event with no item is in no label's feed.
+
+Both are kept by WorkGraph itself, so a filtered read is never answered with
+an event outside its filters. One call of a filtered read examines a bounded
+stretch of the feed: at most 1,024 events, counted as the events the caller
+is given (an event an audience hides from the caller is passed over and is
+not counted). On the SQLite store a call also ends at 32 MiB of those events
+as the store holds them. That bound is soft: the call ends with the event
+that reaches it. The memory store, and a store of your own that does not
+override the bounded read (`read_public_event_records_for_reader` of
+`WorkGraphAttributedStore`), report no size, so a call on them is bounded by
+the 1,024 events alone. A page that says `truncated: true` is therefore
+either full, with its last event as `next_after_seq`, or it ended at that
+bound: then it holds the events the call kept, which may be fewer than
+`limit` or none, and its `next_after_seq` is the last event the call
+examined. Either way the call from `next_after_seq` reads on where this one
+ended, and a caller that follows it until `truncated` is false has read the
+whole filtered feed. The two
+filters are arguments of the `workgraph_events` tool (in Rust,
+`WorkGraphFeedFilter` with `WorkGraphService::events_page_in_feed`, which
+answers each event as a `WorkGraphEventRecord`: the event, its `actor` and
+its `previous_labels`). The `workgraph/events` method of the host surfaces
+(JSON-RPC, `GET /workgraph/events`, `rkat workgraph events --json`) takes no
+feed filter: it reads the whole feed, and answers each event with its `actor`
+and `previous_labels` too. The SDKs read that answer with
+`list_workgraph_event_records` (Python) and `listWorkGraphEventRecords`
+(TypeScript), beside `list_workgraph_events` and `listWorkGraphEvents`, which
+answer the events alone as before.
+
+Who wrote an event and the labels before it are recorded by the store, in
+the write that appends the event. The memory and SQLite stores record both.
+A custom store records them when it has an attributed face
+(`WorkGraphStore::attributed`, a `WorkGraphAttributedStore`); on one that
+has none, every event is nobody's own and a `workgraph_events` call with
+`exclude_own` or `labels` is refused with the store's unsupported-operation
+error. It is never answered in part.
+
+The host is asked who the caller is only for a call whose answer depends on
+it: a write, and an event read with `exclude_own`. If the host cannot answer,
+those calls are refused; `workgraph_get`, `workgraph_list`, `workgraph_ready`,
+`workgraph_snapshot` and an event read without `exclude_own` are answered as
+before.
 
 For long execution, keep the ownership split. A durable job owns attempts and
 results. When composed by a host, `JobTerminalEvidenceProjector` adds typed
@@ -257,14 +579,18 @@ run; WorkGraph still owns evidence and the closure decision.
 
 Operators and UIs can inspect WorkGraph without broad graph mutation:
 
-- CLI: `rkat workgraph list`, `show`, `ready`, `snapshot`, `events`; plus
+- CLI: `rkat workgraph list`, `show`, `ready`, `snapshot`, `events`, `waits`; plus
   narrow `goal-*` and `attention-*` controls for session-bound goals
 - REST: `GET /workgraph/items`, `/workgraph/ready`, `/workgraph/snapshot`,
   `/workgraph/events`, plus public `POST /workgraph/goal/status` and
   `/workgraph/attention/list` observability routes
 - RPC: `workgraph/get`, `workgraph/list`, `workgraph/ready`,
   `workgraph/snapshot`, `workgraph/events`, plus public
-  `workgraph/goal/status` and `workgraph/attention/list` observability methods
+  `workgraph/goal/status`, `workgraph/attention/list` and `workgraph/waits`
+  observability methods
+
+How waits and their wakes stand is read with `rkat workgraph waits` and with
+the RPC method `workgraph/waits`; it has no REST route.
 
 Goal and attention mutation APIs are trusted in-process host/runtime authority.
 The CLI exposes only the local session-first subset it can complete safely;

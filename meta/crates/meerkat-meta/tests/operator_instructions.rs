@@ -11,7 +11,7 @@
 //! operator instruction.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -30,6 +30,10 @@ use serde_json::{Value, json};
 
 #[path = "support/llm_usage.rs"]
 mod llm_usage;
+
+#[path = "support/identity_runtime_methods.rs"]
+mod identity_runtime_methods;
+use identity_runtime_methods::IDENTITY_RUNTIME_METHODS;
 
 const IDENTITY: &str = "identity:member-1";
 const PROFILE: &str = "parent";
@@ -580,5 +584,95 @@ async fn meta_instruction_verbs_are_never_agent_tools() {
             "agent tool '{tool}' is a host verb"
         );
     }
+    booted.unified.shutdown().await;
+}
+
+/// The names `meta/capabilities` lists under `methods`.
+fn listed_methods(capabilities: &Value) -> BTreeSet<String> {
+    result_of(capabilities)["methods"]
+        .as_array()
+        .expect("capabilities list their methods")
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
+/// `meta/capabilities` through the gateway's real dispatcher, handed no
+/// identity context: what the launch mob of a gateway that composed none is
+/// served with.
+async fn capabilities_without_an_identity_context(booted: &Booted) -> Value {
+    let raw = meerkat_meta::handle_unified_rpc_json(
+        &booted.unified,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "meta/capabilities", "params": {}})
+            .to_string(),
+        std::time::Duration::from_mins(1),
+        None,
+        None,
+    )
+    .await;
+    serde_json::from_str(&raw).expect("json-rpc response")
+}
+
+/// The hand-kept list `IDENTITY_RUNTIME_METHODS` is exactly what
+/// `meta/capabilities` lists for a dispatch with an identity context and
+/// does not list for one without. A method the product lists that way and
+/// the list does not name turns this red, and so does a name of the list
+/// the product does not list that way.
+///
+/// A red here asks for two edits by hand: the list, and the lists of the
+/// RPC reference's section "Methods that need an identity runtime"
+/// (`meta/docs/api/rpc.mdx`), which no row reads.
+///
+/// The row reads what `meta/capabilities` lists, not what each method's
+/// own step needs. A method that needs the identity context and is missing
+/// from the capabilities block is listed neither way and is not seen here.
+///
+/// "With" and "without" are two reads of ONE runtime, whose mob holds its
+/// identity runtime: the dispatch is handed the identity context, or none.
+/// That is all the listed methods and their block of `meta/capabilities`
+/// read. The families the mob's own identity runtime serves (the scoped
+/// tool grants among them) are so listed both ways and are not in the
+/// difference; the context gives no agent memory provider, so no agent
+/// memory method is listed either way.
+///
+/// The row is therefore no statement about a runtime with no identity
+/// runtime at all. Compared with such a runtime the lists differ by more
+/// than these methods: the scoped tool grant family is listed only where
+/// the dispatch's context or the mob holds an identity runtime.
+#[tokio::test(flavor = "multi_thread")]
+async fn meta_capabilities_lists_the_identity_runtime_methods_only_with_an_identity_context() {
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let booted = boot(&temp.path().join("state")).await;
+
+    let with = listed_methods(&rpc(&booted, "meta/capabilities", json!({})).await);
+    let without = listed_methods(&capabilities_without_an_identity_context(&booted).await);
+    let only_with: BTreeSet<&str> = with.difference(&without).map(String::as_str).collect();
+    let hand_kept: BTreeSet<&str> = IDENTITY_RUNTIME_METHODS.iter().copied().collect();
+
+    assert_eq!(
+        hand_kept.len(),
+        IDENTITY_RUNTIME_METHODS.len(),
+        "IDENTITY_RUNTIME_METHODS names a method twice"
+    );
+    let missing_from_the_list: Vec<&str> = only_with.difference(&hand_kept).copied().collect();
+    assert!(
+        missing_from_the_list.is_empty(),
+        "listed only with an identity context and not in IDENTITY_RUNTIME_METHODS: add them \
+         there and to the RPC reference's section \"Methods that need an identity runtime\": \
+         {missing_from_the_list:?}"
+    );
+    let not_listed_that_way: Vec<&str> = hand_kept.difference(&only_with).copied().collect();
+    assert!(
+        not_listed_that_way.is_empty(),
+        "in IDENTITY_RUNTIME_METHODS and not listed only with an identity context: take them \
+         out there and out of the RPC reference's section \"Methods that need an identity \
+         runtime\": {not_listed_that_way:?}"
+    );
+    let only_without: Vec<&str> = without.difference(&with).map(String::as_str).collect();
+    assert!(
+        only_without.is_empty(),
+        "listed without an identity context and not with one: {only_without:?}"
+    );
     booted.unified.shutdown().await;
 }

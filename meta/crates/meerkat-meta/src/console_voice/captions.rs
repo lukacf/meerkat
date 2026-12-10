@@ -93,6 +93,7 @@ pub(crate) enum VoicePlaybackHint {
 pub(crate) use hub::{VoiceCaptionHub, VoiceCaptionRegistration};
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod contract_tests {
     use super::*;
 
@@ -444,6 +445,7 @@ mod hub {
     }
 
     #[cfg(test)]
+    #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
     #[allow(clippy::expect_used)]
     mod tests {
         use super::*;

@@ -855,6 +855,343 @@ async fn persistent_adapter_accept() {
     assert!(outcome.is_accepted());
 }
 
+/// `make_prompt` with one inline image whose address is
+/// `image_prompt_blob_id(label)`.
+fn make_image_prompt(label: &str) -> Input {
+    let Input::Prompt(mut prompt) = make_prompt("look") else {
+        unreachable!("make_prompt makes a prompt input");
+    };
+    prompt.content = meerkat_core::types::ContentInput::Blocks(vec![
+        meerkat_core::types::ContentBlock::Text {
+            text: "look".to_string(),
+        },
+        meerkat_core::types::ContentBlock::Image {
+            media_type: "image/png".to_string(),
+            data: meerkat_core::types::ImageData::Inline {
+                data: format!("base64-{label}"),
+            },
+        },
+    ]);
+    Input::Prompt(prompt)
+}
+
+fn image_prompt_blob_id(label: &str) -> meerkat_core::BlobId {
+    meerkat_core::blob::content_blob_id("image/png", &format!("base64-{label}"))
+}
+
+/// A session whose owner gave its registration the session's own blob
+/// store keeps the images of the inputs its driver admits in that store,
+/// and nothing of them in the store the machine was made with.
+#[tokio::test]
+async fn a_session_given_its_own_blob_store_keeps_its_admitted_images_there() {
+    let store = Arc::new(meerkat_runtime::store::InMemoryRuntimeStore::new());
+    let of_the_machine = Arc::new(MemoryBlobStore::new());
+    let of_the_session = Arc::new(MemoryBlobStore::new());
+    let adapter = Arc::new(
+        MeerkatMachine::persistent(store, of_the_machine.clone()).expect("persistent machine"),
+    );
+    let sid = SessionId::new();
+    adapter
+        .register_session(sid.clone())
+        .await
+        .expect("register session");
+    assert!(
+        adapter
+            .bind_session_blob_store(&sid, of_the_session.clone())
+            .await,
+        "the registered session has a driver to give the store to"
+    );
+
+    let outcome = adapter
+        .accept_input(&sid, make_image_prompt("bound"))
+        .await
+        .unwrap();
+    assert!(outcome.is_accepted());
+
+    let blob_id = image_prompt_blob_id("bound");
+    assert!(
+        of_the_session.exists(&blob_id).await.unwrap(),
+        "the admitted input's image must be in the session's own store"
+    );
+    assert!(
+        !of_the_machine.exists(&blob_id).await.unwrap(),
+        "the admitted input's image must not be in the machine's store"
+    );
+}
+
+/// Control: a session nobody gave a store keeps its admitted images in the
+/// store the machine was made with, as before; and a session the machine
+/// has no registration for has no driver to be given one.
+#[tokio::test]
+async fn a_session_given_no_blob_store_keeps_its_admitted_images_in_the_machines() {
+    let store = Arc::new(meerkat_runtime::store::InMemoryRuntimeStore::new());
+    let of_the_machine = Arc::new(MemoryBlobStore::new());
+    let of_another_session = Arc::new(MemoryBlobStore::new());
+    let adapter = Arc::new(
+        MeerkatMachine::persistent(store, of_the_machine.clone()).expect("persistent machine"),
+    );
+    let sid = SessionId::new();
+    adapter
+        .register_session(sid.clone())
+        .await
+        .expect("register session");
+    assert!(
+        !adapter
+            .bind_session_blob_store(&SessionId::new(), of_another_session.clone())
+            .await,
+        "a session with no registration has no driver"
+    );
+
+    let outcome = adapter
+        .accept_input(&sid, make_image_prompt("unbound"))
+        .await
+        .unwrap();
+    assert!(outcome.is_accepted());
+
+    let blob_id = image_prompt_blob_id("unbound");
+    assert!(of_the_machine.exists(&blob_id).await.unwrap());
+    assert!(!of_another_session.exists(&blob_id).await.unwrap());
+}
+
+/// A session keeps the store its owner gave it: a session given one before
+/// it is registered is made with it, and so is a later registration of the
+/// session after its first one is gone.
+#[tokio::test]
+async fn a_sessions_blob_store_is_kept_for_its_later_registrations() {
+    let store = Arc::new(meerkat_runtime::store::InMemoryRuntimeStore::new());
+    let of_the_machine = Arc::new(MemoryBlobStore::new());
+    let of_the_session = Arc::new(MemoryBlobStore::new());
+    let adapter = Arc::new(
+        MeerkatMachine::persistent(store, of_the_machine.clone()).expect("persistent machine"),
+    );
+    let sid = SessionId::new();
+    assert!(
+        !adapter
+            .bind_session_blob_store(&sid, of_the_session.clone())
+            .await,
+        "no registration stands yet"
+    );
+    adapter
+        .register_session(sid.clone())
+        .await
+        .expect("register session");
+    let outcome = adapter
+        .accept_input(&sid, make_image_prompt("first-registration"))
+        .await
+        .unwrap();
+    assert!(outcome.is_accepted());
+    let blob_id = image_prompt_blob_id("first-registration");
+    assert!(of_the_session.exists(&blob_id).await.unwrap());
+    assert!(!of_the_machine.exists(&blob_id).await.unwrap());
+
+    adapter
+        .unregister_session(&sid)
+        .await
+        .expect("unregister session");
+    adapter
+        .register_session(sid.clone())
+        .await
+        .expect("register session again");
+    let outcome = adapter
+        .accept_input(&sid, make_image_prompt("later-registration"))
+        .await
+        .unwrap();
+    assert!(outcome.is_accepted());
+    let blob_id = image_prompt_blob_id("later-registration");
+    assert!(
+        of_the_session.exists(&blob_id).await.unwrap(),
+        "the later registration's driver must keep the session's own store"
+    );
+    assert!(!of_the_machine.exists(&blob_id).await.unwrap());
+}
+
+/// A blob store that takes nothing: what a host that must not let an
+/// unbound session write the machine's own store makes the machine with.
+struct TakesNothingBlobStore;
+
+#[async_trait::async_trait]
+impl BlobStore for TakesNothingBlobStore {
+    async fn put_image(
+        &self,
+        _media_type: &str,
+        _data: &str,
+    ) -> Result<meerkat_core::BlobRef, meerkat_core::BlobStoreError> {
+        Err(meerkat_core::BlobStoreError::Unsupported(
+            "no owner gave this session a blob store".to_string(),
+        ))
+    }
+
+    async fn get(
+        &self,
+        blob_id: &meerkat_core::BlobId,
+    ) -> Result<meerkat_core::BlobPayload, meerkat_core::BlobStoreError> {
+        Err(meerkat_core::BlobStoreError::NotFound(blob_id.clone()))
+    }
+
+    async fn delete(
+        &self,
+        _blob_id: &meerkat_core::BlobId,
+    ) -> Result<(), meerkat_core::BlobStoreError> {
+        Ok(())
+    }
+
+    fn is_persistent(&self) -> bool {
+        false
+    }
+}
+
+/// On a machine made with a store that takes nothing, a session no owner
+/// gave a store is refused an input that carries an image, and nothing of
+/// it is kept; an input with no image is admitted as ever; and once the
+/// session's owner gives it its store, the image is admitted and kept there.
+#[tokio::test]
+async fn a_session_given_no_blob_store_is_refused_an_image_where_the_machines_store_takes_none() {
+    let store = Arc::new(meerkat_runtime::store::InMemoryRuntimeStore::new());
+    let of_the_session = Arc::new(MemoryBlobStore::new());
+    let adapter = Arc::new(
+        MeerkatMachine::persistent(store, Arc::new(TakesNothingBlobStore))
+            .expect("persistent machine"),
+    );
+    let sid = SessionId::new();
+    adapter
+        .register_session(sid.clone())
+        .await
+        .expect("register session");
+
+    let text = adapter.accept_input(&sid, make_prompt("no image")).await;
+    assert!(
+        text.as_ref().is_ok_and(|outcome| outcome.is_accepted()),
+        "an input with no image needs no blob store: {text:?}"
+    );
+    let refused = adapter
+        .accept_input(&sid, make_image_prompt("unbound"))
+        .await;
+    assert!(
+        refused.is_err(),
+        "an image input of a session with no store must be refused: {refused:?}"
+    );
+    assert_eq!(
+        adapter.list_active_inputs(&sid).await.unwrap().len(),
+        1,
+        "the refused input must not be admitted"
+    );
+
+    assert!(
+        adapter
+            .bind_session_blob_store(&sid, of_the_session.clone())
+            .await
+    );
+    let outcome = adapter
+        .accept_input(&sid, make_image_prompt("bound"))
+        .await
+        .unwrap();
+    assert!(outcome.is_accepted());
+    assert!(
+        of_the_session
+            .exists(&image_prompt_blob_id("bound"))
+            .await
+            .unwrap()
+    );
+}
+
+/// The store a session's peer attachments are read from is the one its
+/// owner gave it, and the machine's own for a session no owner gave one: a
+/// blob only the session's store holds is found for that session and not
+/// for the other, and a blob only the machine's store holds is found for
+/// the other and not for that session.
+#[tokio::test]
+async fn a_sessions_peer_attachments_are_read_from_the_store_its_owner_gave_it() {
+    let store = Arc::new(meerkat_runtime::store::InMemoryRuntimeStore::new());
+    let of_the_machine = Arc::new(MemoryBlobStore::new());
+    let of_the_session = Arc::new(MemoryBlobStore::new());
+    let adapter = Arc::new(
+        MeerkatMachine::persistent(store, of_the_machine.clone()).expect("persistent machine"),
+    );
+    let given_a_store = SessionId::new();
+    let given_none = SessionId::new();
+    adapter
+        .bind_session_blob_store(&given_a_store, of_the_session.clone())
+        .await;
+    let in_the_sessions = of_the_session
+        .put_image("image/png", "base64-of-the-session")
+        .await
+        .unwrap()
+        .blob_id;
+    let in_the_machines = of_the_machine
+        .put_image("image/png", "base64-of-the-machine")
+        .await
+        .unwrap()
+        .blob_id;
+
+    let for_the_session = adapter
+        .peer_attachment_blob_store_of(&given_a_store)
+        .expect("the session's own store");
+    assert!(for_the_session.exists(&in_the_sessions).await.unwrap());
+    assert!(
+        !for_the_session.exists(&in_the_machines).await.unwrap(),
+        "a session with a store of its own is not shown the machine's blobs"
+    );
+    let for_the_other = adapter
+        .peer_attachment_blob_store_of(&given_none)
+        .expect("the machine's own store");
+    assert!(for_the_other.exists(&in_the_machines).await.unwrap());
+    assert!(
+        !for_the_other.exists(&in_the_sessions).await.unwrap(),
+        "a session no owner gave a store is not shown another session's blobs"
+    );
+}
+
+/// The store a session's sends read what they attach from is asked at each
+/// read: made before the session's owner gave the session its store, it
+/// finds the machine's blobs; from the moment the owner gives the store it
+/// finds that store's and no longer the machine's; and once the machine is
+/// gone it finds none.
+#[tokio::test]
+async fn a_sessions_store_for_its_sends_is_asked_at_each_read() {
+    let store = Arc::new(meerkat_runtime::store::InMemoryRuntimeStore::new());
+    let of_the_machine = Arc::new(MemoryBlobStore::new());
+    let of_the_session = Arc::new(MemoryBlobStore::new());
+    let adapter = Arc::new(
+        MeerkatMachine::persistent(store, of_the_machine.clone()).expect("persistent machine"),
+    );
+    let sid = SessionId::new();
+    let in_the_sessions = of_the_session
+        .put_image("image/png", "base64-of-the-session")
+        .await
+        .unwrap()
+        .blob_id;
+    let in_the_machines = of_the_machine
+        .put_image("image/png", "base64-of-the-machine")
+        .await
+        .unwrap()
+        .blob_id;
+
+    let for_sends = adapter.peer_attachment_blob_store_for_sends(&sid);
+    assert!(for_sends.exists(&in_the_machines).await.unwrap());
+    assert!(!for_sends.exists(&in_the_sessions).await.unwrap());
+
+    adapter
+        .bind_session_blob_store(&sid, of_the_session.clone())
+        .await;
+    assert!(for_sends.exists(&in_the_sessions).await.unwrap());
+    assert!(
+        for_sends
+            .get_with_encoded_limit(&in_the_sessions, usize::MAX)
+            .await
+            .is_ok()
+    );
+    assert!(
+        !for_sends.exists(&in_the_machines).await.unwrap(),
+        "once the session has its own store its sends read no blob of the machine's"
+    );
+
+    drop(adapter);
+    assert!(matches!(
+        for_sends.get(&in_the_sessions).await,
+        Err(meerkat_core::BlobStoreError::NotFound(_))
+    ));
+}
+
 #[tokio::test]
 async fn lifecycle_commit_failure_restores_pre_retire_authority() {
     let store = Arc::new(HarnessRuntimeStore::failing_lifecycle_commit());
@@ -1194,6 +1531,104 @@ async fn service_turn_terminal_atomic_commit_failure_rolls_back_lifecycle_public
     assert_eq!(
         store.load_session_snapshot(&runtime_id).await.unwrap(),
         snapshot_before
+    );
+}
+
+/// A direct service turn is committed by the machine's service-turn commit,
+/// not by the runtime loop. When it commits as a completed run, the job ends
+/// its boundary carried are taken with it. A hard-failure terminal committed
+/// the same way is a failed run and takes nothing: the next run of that
+/// session lists the ends again.
+#[tokio::test]
+async fn a_direct_service_turn_takes_the_ends_it_carried_only_when_it_commits_as_completed() {
+    use meerkat_core::ops_lifecycle::{CompletionCursorConsumer, OpsLifecycleRegistry};
+
+    // One session whose direct service turn carries the ends through `END`
+    // and then reaches the terminal `fails` asks for; the turn is committed
+    // through the service-turn commit. Answers the applied cursor after the
+    // commit and where another run of the session lists from.
+    const END: u64 = 3;
+    async fn commit_one_service_turn(fails: bool) -> (u64, u64, u64) {
+        let store = Arc::new(HarnessRuntimeStore::new());
+        let adapter = Arc::new(
+            MeerkatMachine::persistent(store.clone() as Arc<dyn RuntimeStore>, memory_blob_store())
+                .expect("persistent machine"),
+        );
+        let sid = SessionId::new();
+        let bindings = adapter
+            .prepare_bindings(sid.clone())
+            .await
+            .expect("prepare runtime bindings");
+        let registry = Arc::clone(bindings.ops_lifecycle());
+        let turn_identity = adapter
+            .capture_service_turn_identity(&sid)
+            .await
+            .expect("capture exact service-turn runtime identity");
+        let run_id = RunId::new();
+        bindings
+            .turn_state()
+            .start_immediate_append(run_id.clone())
+            .expect("start direct service turn");
+        // The turn's boundary places the ends in a request.
+        assert_eq!(
+            OpsLifecycleRegistry::carry_completion_cursor(registry.as_ref(), &run_id, END)
+                .expect("the boundary carries"),
+            END
+        );
+        if fails {
+            bindings
+                .turn_state()
+                .fatal_failure(
+                    run_id.clone(),
+                    meerkat_core::turn_execution_authority::TurnFailureSource::new(
+                        meerkat_core::turn_execution_authority::TurnFailureSourceKind::ToolError,
+                        "direct service tool failure",
+                    ),
+                )
+                .expect("terminalize direct service turn through generated authority");
+        } else {
+            bindings
+                .turn_state()
+                .primitive_applied(run_id.clone())
+                .expect("the service turn reaches its completed terminal");
+        }
+        let session_commit =
+            BoundSessionCommit::sealed(Arc::new(meerkat_core::Session::with_id(sid.clone())))
+                .unwrap();
+        let mut commit_lease = adapter
+            .prepare_service_turn_commit_lease(&turn_identity)
+            .await
+            .expect("acquire exact service-turn commit lease");
+        adapter
+            .commit_service_turn_terminal_receipt_with_lease(&mut commit_lease, session_commit)
+            .await
+            .expect("the service turn commits");
+        drop(commit_lease);
+
+        let applied = OpsLifecycleRegistry::completion_cursor(
+            registry.as_ref(),
+            CompletionCursorConsumer::AgentApplied,
+        )
+        .expect("the applied cursor is readable")
+        .unwrap_or(0);
+        let next = OpsLifecycleRegistry::classify_completion_told_through(
+            registry.as_ref(),
+            &RunId::new(),
+        )
+        .expect("the registry answers the classification")
+        .expect("the runtime registry carries");
+        (applied, next.cursor, next.first_told_after)
+    }
+
+    assert_eq!(
+        commit_one_service_turn(true).await,
+        (0, 0, END),
+        "a failed service turn takes nothing: the next run lists its ends again"
+    );
+    assert_eq!(
+        commit_one_service_turn(false).await,
+        (END, END, END),
+        "a completed service turn takes the ends it carried"
     );
 }
 
@@ -6716,6 +7151,1210 @@ async fn a_coalescing_admission_tells_the_host_once() {
             aggregate_id: second_id
         }),
         "the coalesced terminal is readable"
+    );
+}
+
+/// An attention continuation as its constructor builds it, for the
+/// projection `key` names and the binding `binding` names.
+fn built_attention_continuation(key: &str, binding: &str) -> Input {
+    use meerkat_core::lifecycle::run_primitive::{
+        ConversationAppend, ConversationAppendRole, CoreRenderable,
+    };
+
+    Input::Continuation(meerkat_runtime::ContinuationInput::workgraph_attention(
+        meerkat_runtime::identifiers::IdempotencyKey::new(key),
+        meerkat_runtime::identifiers::SupersessionKey::new(binding),
+        meerkat_core::service::TurnToolOverlay {
+            dispatch_context: [(
+                "workgraph.attention_projection".to_string(),
+                serde_json::json!({ "projection": key }),
+            )]
+            .into_iter()
+            .collect(),
+            ..meerkat_core::service::TurnToolOverlay::default()
+        },
+        ConversationAppend {
+            runtime_source: None,
+            role: ConversationAppendRole::SystemNotice,
+            content: CoreRenderable::Text {
+                text: format!("attention turn for {key}"),
+            },
+            identity: None,
+        },
+    ))
+}
+
+/// The same attention continuation handed over twice is one input: the
+/// second admission under the projection's key is answered as a duplicate
+/// of the first, which stays queued.
+#[tokio::test]
+async fn an_attention_continuation_handed_over_twice_is_one_input() {
+    let adapter = Arc::new(MeerkatMachine::ephemeral());
+    let sid = SessionId::new();
+    adapter
+        .register_session(sid.clone())
+        .await
+        .expect("register session");
+
+    // No executor serves the session, so the input stays queued.
+    let first = built_attention_continuation("projection-1", "binding-1");
+    let first_id = first.id().clone();
+    assert!(
+        adapter
+            .accept_input(&sid, first)
+            .await
+            .expect("the first hand-over is admitted")
+            .is_accepted()
+    );
+
+    let again = built_attention_continuation("projection-1", "binding-1");
+    let outcome = adapter
+        .accept_input(&sid, again)
+        .await
+        .expect("the second hand-over is answered");
+    assert!(
+        outcome.is_deduplicated(),
+        "the second hand-over of one projection is a duplicate: {outcome:?}"
+    );
+    assert_eq!(
+        adapter
+            .list_active_inputs(&sid)
+            .await
+            .expect("list the active inputs"),
+        vec![first_id],
+        "one input waits"
+    );
+}
+
+/// Two attention continuations of one binding, for two projections of it,
+/// carry the binding's key: the later one supersedes the earlier one that
+/// still waits, so one continuation waits, for the newest projection.
+#[tokio::test]
+async fn a_later_attention_continuation_supersedes_an_earlier_one_that_waits() {
+    let adapter = Arc::new(MeerkatMachine::ephemeral());
+    let sid = SessionId::new();
+    adapter
+        .register_session(sid.clone())
+        .await
+        .expect("register session");
+
+    let earlier = built_attention_continuation("projection-1", "binding-1");
+    let later = built_attention_continuation("projection-2", "binding-1");
+    assert_eq!(
+        earlier.header().supersession_key,
+        Some(meerkat_runtime::identifiers::SupersessionKey::new(
+            "binding-1"
+        )),
+        "a continuation carries its binding's key"
+    );
+    assert_eq!(
+        earlier.header().supersession_key,
+        later.header().supersession_key,
+        "both are continuations of one binding"
+    );
+    let earlier_id = earlier.id().clone();
+    let later_id = later.id().clone();
+
+    // No executor serves the session, so an admitted input stays queued.
+    for input in [earlier, later] {
+        assert!(
+            adapter
+                .accept_input(&sid, input)
+                .await
+                .expect("the hand-over is answered")
+                .is_accepted()
+        );
+    }
+    let earlier_state = adapter
+        .input_state(&sid, &earlier_id)
+        .await
+        .expect("read the earlier continuation")
+        .expect("the earlier continuation is recorded");
+    assert_eq!(
+        earlier_state.seed.terminal_outcome,
+        Some(InputTerminalOutcome::Superseded {
+            superseded_by: later_id.clone()
+        }),
+        "the later continuation supersedes the earlier one that waits"
+    );
+    assert_eq!(
+        adapter
+            .list_active_inputs(&sid)
+            .await
+            .expect("list the active inputs"),
+        vec![later_id],
+        "one continuation waits, for the newest projection"
+    );
+}
+
+/// Superseding a waiting attention continuation tells the host once, as a
+/// coalescing admission does.
+#[tokio::test]
+async fn superseding_a_waiting_attention_continuation_tells_the_host_once() {
+    let adapter = Arc::new(MeerkatMachine::ephemeral());
+    let sid = SessionId::new();
+    adapter
+        .register_session(sid.clone())
+        .await
+        .expect("register session");
+    let told = count_runless_input_terminal_hints(&adapter);
+
+    assert!(
+        adapter
+            .accept_input(
+                &sid,
+                built_attention_continuation("projection-1", "binding-1")
+            )
+            .await
+            .expect("the first hand-over is answered")
+            .is_accepted()
+    );
+    assert_eq!(
+        told.load(Ordering::SeqCst),
+        0,
+        "the first admission displaces nothing"
+    );
+    assert!(
+        adapter
+            .accept_input(
+                &sid,
+                built_attention_continuation("projection-2", "binding-1")
+            )
+            .await
+            .expect("the second hand-over is answered")
+            .is_accepted()
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while told.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("superseding the waiting continuation tells the host");
+    assert_eq!(
+        told.load(Ordering::SeqCst),
+        1,
+        "superseding the waiting continuation tells the host once"
+    );
+
+    // A third continuation of the binding supersedes the second. Its
+    // admission's boundary work follows the second's, so a second telling
+    // of the first supersession would be counted by now: two supersessions
+    // are two tellings.
+    assert!(
+        adapter
+            .accept_input(
+                &sid,
+                built_attention_continuation("projection-3", "binding-1")
+            )
+            .await
+            .expect("the third hand-over is answered")
+            .is_accepted()
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while told.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("superseding the second continuation tells the host");
+    assert_eq!(
+        told.load(Ordering::SeqCst),
+        2,
+        "each supersession tells the host once"
+    );
+}
+
+/// Attention continuations of two bindings do not supersede each other:
+/// both wait.
+#[tokio::test]
+async fn attention_continuations_of_two_bindings_both_wait() {
+    let adapter = Arc::new(MeerkatMachine::ephemeral());
+    let sid = SessionId::new();
+    adapter
+        .register_session(sid.clone())
+        .await
+        .expect("register session");
+
+    let one = built_attention_continuation("projection-1", "binding-1");
+    let other = built_attention_continuation("projection-2", "binding-2");
+    let one_id = one.id().clone();
+    let other_id = other.id().clone();
+    for input in [one, other] {
+        assert!(
+            adapter
+                .accept_input(&sid, input)
+                .await
+                .expect("the hand-over is answered")
+                .is_accepted()
+        );
+    }
+    let active = adapter
+        .list_active_inputs(&sid)
+        .await
+        .expect("list the active inputs");
+    assert!(
+        active.len() == 2 && active.contains(&one_id) && active.contains(&other_id),
+        "both continuations wait: {active:?}"
+    );
+    for id in [&one_id, &other_id] {
+        let state = adapter
+            .input_state(&sid, id)
+            .await
+            .expect("read the continuation")
+            .expect("the continuation is recorded");
+        assert_eq!(
+            state.seed.terminal_outcome, None,
+            "a continuation of another binding supersedes nothing"
+        );
+    }
+}
+
+/// The waiter of an attention continuation that a later one supersedes is
+/// answered: it is not left waiting for a turn that never comes.
+#[tokio::test]
+async fn the_waiter_of_a_superseded_attention_continuation_is_answered() {
+    let adapter = Arc::new(MeerkatMachine::ephemeral());
+    let sid = SessionId::new();
+    adapter
+        .register_session(sid.clone())
+        .await
+        .expect("register session");
+
+    let earlier = built_attention_continuation("projection-1", "binding-1");
+    let earlier_id = earlier.id().clone();
+    let (outcome, handle) = adapter
+        .accept_input_with_completion(&sid, earlier)
+        .await
+        .expect("the first hand-over is answered");
+    assert!(outcome.is_accepted());
+    let handle = handle.expect("an accepted continuation carries its completion");
+
+    let later = built_attention_continuation("projection-2", "binding-1");
+    let later_id = later.id().clone();
+    assert!(
+        adapter
+            .accept_input(&sid, later)
+            .await
+            .expect("the second hand-over is answered")
+            .is_accepted()
+    );
+
+    let answered = tokio::time::timeout(Duration::from_secs(5), handle.wait())
+        .await
+        .expect("the superseded continuation's waiter is answered");
+    assert!(
+        matches!(
+            &answered,
+            Err(meerkat_runtime::completion::CompletionWaitError::Superseded { superseded_by })
+                if superseded_by == &later_id
+        ),
+        "the waiter is answered that the later continuation superseded its input: {answered:?}"
+    );
+    let state = adapter
+        .input_state(&sid, &earlier_id)
+        .await
+        .expect("read the earlier continuation")
+        .expect("the earlier continuation is recorded");
+    assert_eq!(
+        state.seed.terminal_outcome,
+        Some(InputTerminalOutcome::Superseded {
+            superseded_by: later_id
+        }),
+        "the earlier continuation ended superseded"
+    );
+}
+
+/// An executor that records, for every turn it is asked for, the inputs the
+/// turn carries and whether the turn carries an attention projection, and
+/// holds its first turn until it is told to end it.
+struct RecordsTurnsAndHoldsTheFirst {
+    turns: Arc<std::sync::Mutex<Vec<RecordedTurn>>>,
+    first_turn_started: Arc<tokio::sync::Notify>,
+    first_turn_may_end: Arc<tokio::sync::Notify>,
+}
+
+/// One turn the executor was asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordedTurn {
+    inputs: Vec<InputId>,
+    /// The projection named in the turn's tool overlay, when it carries one.
+    projection: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl meerkat_core::lifecycle::CoreExecutor for RecordsTurnsAndHoldsTheFirst {
+    async fn apply(
+        &mut self,
+        run_id: RunId,
+        primitive: meerkat_core::lifecycle::run_primitive::RunPrimitive,
+    ) -> Result<
+        meerkat_core::lifecycle::core_executor::CoreApplyOutput,
+        meerkat_core::lifecycle::core_executor::CoreExecutorError,
+    > {
+        let contributing = primitive.contributing_input_ids().to_vec();
+        let projection = primitive
+            .turn_metadata()
+            .and_then(|metadata| metadata.turn_tool_overlay.as_ref())
+            .and_then(|overlay| {
+                overlay
+                    .dispatch_context
+                    .get("workgraph.attention_projection")
+            })
+            .and_then(|value| value.get("projection"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string);
+        let first = {
+            let mut turns = self.turns.lock().unwrap();
+            turns.push(RecordedTurn {
+                inputs: contributing.clone(),
+                projection,
+            });
+            turns.len() == 1
+        };
+        if first {
+            self.first_turn_started.notify_one();
+            self.first_turn_may_end.notified().await;
+        }
+        Ok(
+            meerkat_core::lifecycle::core_executor::CoreApplyOutput::with_untyped_snapshot(
+                RunBoundaryReceiptDraft {
+                    run_id,
+                    boundary: meerkat_core::lifecycle::run_primitive::RunApplyBoundary::RunStart,
+                    contributing_input_ids: contributing,
+                    conversation_digest: None,
+                    message_count: 0,
+                },
+                None,
+                None,
+            ),
+        )
+    }
+
+    async fn cancel_after_boundary(
+        &mut self,
+        _reason: String,
+    ) -> Result<(), meerkat_core::lifecycle::core_executor::CoreExecutorError> {
+        Ok(())
+    }
+
+    async fn stop_runtime_executor(
+        &mut self,
+        _reason: String,
+    ) -> Result<(), meerkat_core::lifecycle::core_executor::CoreExecutorError> {
+        Ok(())
+    }
+}
+
+/// A session whose executor holds its first turn: the turns it is asked
+/// for, and the two signals of the first turn.
+struct HeldFirstTurnSession {
+    adapter: Arc<MeerkatMachine>,
+    sid: SessionId,
+    turns: Arc<std::sync::Mutex<Vec<RecordedTurn>>>,
+    first_turn_started: Arc<tokio::sync::Notify>,
+    first_turn_may_end: Arc<tokio::sync::Notify>,
+}
+
+impl HeldFirstTurnSession {
+    async fn new() -> Self {
+        let turns = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let first_turn_started = Arc::new(tokio::sync::Notify::new());
+        let first_turn_may_end = Arc::new(tokio::sync::Notify::new());
+        let adapter = Arc::new(MeerkatMachine::ephemeral());
+        let sid = SessionId::new();
+        adapter
+            .register_session_with_executor(
+                sid.clone(),
+                Box::new(RecordsTurnsAndHoldsTheFirst {
+                    turns: Arc::clone(&turns),
+                    first_turn_started: Arc::clone(&first_turn_started),
+                    first_turn_may_end: Arc::clone(&first_turn_may_end),
+                }),
+            )
+            .await
+            .expect("runtime executor registration should succeed");
+        Self {
+            adapter,
+            sid,
+            turns,
+            first_turn_started,
+            first_turn_may_end,
+        }
+    }
+
+    /// Accept `first` and wait until its turn is held open.
+    async fn hold_a_turn_for(&self, first: Input) {
+        assert!(
+            self.adapter
+                .accept_input(&self.sid, first)
+                .await
+                .expect("the held turn's input is answered")
+                .is_accepted()
+        );
+        tokio::time::timeout(Duration::from_secs(10), self.first_turn_started.notified())
+            .await
+            .expect("the first turn starts");
+    }
+
+    /// Accept `input` while the first turn is held.
+    async fn accept_while_held(&self, input: Input) {
+        assert!(
+            self.adapter
+                .accept_input(&self.sid, input)
+                .await
+                .expect("an input that waits is answered")
+                .is_accepted()
+        );
+    }
+
+    /// Let the held turn end and wait until every one of `ids` is terminal.
+    /// Answers the terminals, in the order of `ids`, and the turns asked for.
+    ///
+    /// One more prompt, accepted after every listed input ended, takes the
+    /// last turn alone: a turn that a listed input started late is recorded
+    /// before it, so the turns answered are all the turns of the row.
+    async fn release_and_settle(
+        &self,
+        ids: &[InputId],
+    ) -> (Vec<Option<InputTerminalOutcome>>, Vec<RecordedTurn>) {
+        self.first_turn_may_end.notify_one();
+        let mut terminals = Vec::new();
+        for id in ids {
+            let state = wait_for_input_state_within(
+                &self.adapter,
+                &self.sid,
+                id,
+                Duration::from_secs(10),
+                "the input reaches a terminal",
+                |state| state.seed.terminal_outcome.is_some(),
+            )
+            .await;
+            terminals.push(state.seed.terminal_outcome);
+        }
+        let settling = make_prompt("the turn that settles the row");
+        let settling_id = settling.id().clone();
+        assert!(
+            self.adapter
+                .accept_input(&self.sid, settling)
+                .await
+                .expect("the settling prompt is answered")
+                .is_accepted()
+        );
+        wait_for_input_state_within(
+            &self.adapter,
+            &self.sid,
+            &settling_id,
+            Duration::from_secs(10),
+            "the settling prompt reaches a terminal",
+            |state| state.seed.terminal_outcome.is_some(),
+        )
+        .await;
+        let mut turns = self.turns.lock().unwrap().clone();
+        assert_eq!(
+            turns.pop(),
+            Some(RecordedTurn {
+                inputs: vec![settling_id],
+                projection: None,
+            }),
+            "the settling prompt takes the last turn alone: {turns:#?}"
+        );
+        (terminals, turns)
+    }
+}
+
+/// A plain peer message of the queue lane: an input that is no prompt and
+/// carries no turn settings of its own.
+fn waiting_peer_message(label: &str) -> Input {
+    Input::Peer(meerkat_runtime::input::PeerInput {
+        directed_interaction_id: None,
+        objective_id: None,
+        system_prompts: Vec::new(),
+        injected_context: Vec::new(),
+        sender_taint: None,
+        header: InputHeader {
+            ingress_context: None,
+            retained_resume: None,
+            authority_association: None,
+            id: InputId::new(),
+            timestamp: Utc::now(),
+            source: InputOrigin::Peer {
+                peer_id: "peer-1".into(),
+                display_identity: None,
+                runtime_id: None,
+            },
+            durability: InputDurability::Durable,
+            visibility: InputVisibility::default(),
+            idempotency_key: None,
+            supersession_key: None,
+            correlation_id: None,
+            requester: None,
+        },
+        convention: Some(meerkat_runtime::input::PeerConvention::Message),
+        content: format!("a message from a peer: {label}").into(),
+        payload: None,
+        handling_mode: None,
+        in_reply_to: None,
+    })
+}
+
+/// Two attention continuations of one binding wait behind a running turn:
+/// the earlier one is superseded and the later one takes exactly one turn,
+/// under its own projection.
+#[tokio::test]
+async fn two_attention_continuations_behind_a_running_turn_give_one_turn_for_the_newer() {
+    let session = HeldFirstTurnSession::new().await;
+    session
+        .hold_a_turn_for(make_prompt(
+            "the turn that runs while the continuations arrive",
+        ))
+        .await;
+
+    let earlier = built_attention_continuation("projection-1", "binding-1");
+    let later = built_attention_continuation("projection-2", "binding-1");
+    let earlier_id = earlier.id().clone();
+    let later_id = later.id().clone();
+    session.accept_while_held(earlier).await;
+    session.accept_while_held(later).await;
+
+    let (terminals, turns) = session
+        .release_and_settle(&[earlier_id, later_id.clone()])
+        .await;
+    assert_eq!(
+        terminals,
+        vec![
+            Some(InputTerminalOutcome::Superseded {
+                superseded_by: later_id.clone()
+            }),
+            Some(InputTerminalOutcome::Consumed),
+        ],
+        "the earlier continuation is superseded and the later one runs: {turns:#?}"
+    );
+    assert_eq!(
+        turns[1..],
+        [RecordedTurn {
+            inputs: vec![later_id],
+            projection: Some("projection-2".to_string()),
+        }],
+        "one turn follows the held one, the later continuation's, under its projection"
+    );
+}
+
+/// An attention continuation whose predecessor of the same binding is
+/// already running is not a replacement for it: the running one ends, and
+/// the later one takes the next turn.
+///
+/// The executor here accepts every turn, so this row does not show what an
+/// executor answers a projection that is no longer current when its turn
+/// is applied.
+#[tokio::test]
+async fn an_attention_continuation_behind_a_running_one_of_its_binding_takes_the_next_turn() {
+    let session = HeldFirstTurnSession::new().await;
+    let running = built_attention_continuation("projection-1", "binding-1");
+    let running_id = running.id().clone();
+    session.hold_a_turn_for(running).await;
+
+    let later = built_attention_continuation("projection-2", "binding-1");
+    let later_id = later.id().clone();
+    session.accept_while_held(later).await;
+
+    let (terminals, turns) = session
+        .release_and_settle(&[running_id.clone(), later_id.clone()])
+        .await;
+    assert_eq!(
+        terminals,
+        vec![
+            Some(InputTerminalOutcome::Consumed),
+            Some(InputTerminalOutcome::Consumed)
+        ],
+        "the running continuation is not superseded and both run: {turns:#?}"
+    );
+    assert_eq!(
+        turns,
+        vec![
+            RecordedTurn {
+                inputs: vec![running_id],
+                projection: Some("projection-1".to_string()),
+            },
+            RecordedTurn {
+                inputs: vec![later_id],
+                projection: Some("projection-2".to_string()),
+            },
+        ],
+        "two turns, each continuation's own"
+    );
+}
+
+/// Inputs that carry no attention projection are taken up as before: two
+/// peer messages that wait behind a running turn share one turn.
+#[tokio::test]
+async fn two_peer_messages_that_wait_behind_a_running_turn_share_one_turn() {
+    let session = HeldFirstTurnSession::new().await;
+    session
+        .hold_a_turn_for(make_prompt("the turn that runs while the messages arrive"))
+        .await;
+
+    let one = waiting_peer_message("one");
+    let other = waiting_peer_message("other");
+    let one_id = one.id().clone();
+    let other_id = other.id().clone();
+    session.accept_while_held(one).await;
+    session.accept_while_held(other).await;
+
+    let (terminals, turns) = session
+        .release_and_settle(&[one_id.clone(), other_id.clone()])
+        .await;
+    assert_eq!(
+        terminals,
+        vec![
+            Some(InputTerminalOutcome::Consumed),
+            Some(InputTerminalOutcome::Consumed)
+        ],
+        "both messages run: {turns:#?}"
+    );
+    assert_eq!(
+        turns[1..],
+        [RecordedTurn {
+            inputs: vec![one_id, other_id],
+            projection: None,
+        }],
+        "one turn follows the held one and carries both messages"
+    );
+}
+
+/// The inputs a session accepted and never ran, taken up after a restart:
+/// a store-backed session accepts `inputs` with no executor to run them,
+/// the machine is dropped, and a new machine on the same store registers
+/// the session with an executor that records its turns and holds none.
+/// Answers the terminals, in the order of `inputs`, and the turns.
+async fn turns_taken_after_a_restart(
+    inputs: Vec<Input>,
+) -> (Vec<Option<InputTerminalOutcome>>, Vec<RecordedTurn>) {
+    let store: Arc<dyn RuntimeStore> =
+        Arc::new(meerkat_runtime::store::InMemoryRuntimeStore::new());
+    let (sid, ids, _) = a_session_that_accepted(Arc::clone(&store), inputs).await;
+    restarted_on(store, sid)
+        .await
+        .release_and_settle(&ids)
+        .await
+}
+
+/// A session on `store`, with no executor, that accepted `inputs` in order
+/// and was dropped with its machine. Answers the session, the inputs' ids
+/// and, in their order, the terminal the STORE holds for each input once the
+/// machine is gone: what the first machine left behind before any restart.
+async fn a_session_that_accepted(
+    store: Arc<dyn RuntimeStore>,
+    inputs: Vec<Input>,
+) -> (SessionId, Vec<InputId>, Vec<Option<InputTerminalOutcome>>) {
+    let sid = SessionId::new();
+    let before = Arc::new(
+        MeerkatMachine::persistent(Arc::clone(&store), memory_blob_store())
+            .expect("persistent machine"),
+    );
+    before
+        .register_session(sid.clone())
+        .await
+        .expect("register session");
+    let ids: Vec<InputId> = inputs.iter().map(|input| input.id().clone()).collect();
+    for input in inputs {
+        assert!(
+            before
+                .accept_input(&sid, input)
+                .await
+                .expect("an input that waits is answered")
+                .is_accepted()
+        );
+    }
+    drop(before);
+    let left = stored_terminals(&store, &sid, &ids).await;
+    (sid, ids, left)
+}
+
+/// The terminal `store` itself holds for each of `ids`, in their order: read
+/// from the session's stored rows, through no machine.
+async fn stored_terminals(
+    store: &Arc<dyn RuntimeStore>,
+    sid: &SessionId,
+    ids: &[InputId],
+) -> Vec<Option<InputTerminalOutcome>> {
+    let runtime_id = LogicalRuntimeId::for_session(sid);
+    let mut terminals = Vec::new();
+    for id in ids {
+        terminals.push(
+            store
+                .load_input_state(&runtime_id, id)
+                .await
+                .expect("read the stored row")
+                .expect("the accepted input has a stored row")
+                .seed
+                .terminal_outcome,
+        );
+    }
+    terminals
+}
+
+/// A new machine on `store` that registers `sid` with an executor that
+/// records its turns and holds none: the restart of a session.
+async fn restarted_on(store: Arc<dyn RuntimeStore>, sid: SessionId) -> HeldFirstTurnSession {
+    let turns = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let first_turn_started = Arc::new(tokio::sync::Notify::new());
+    let first_turn_may_end = Arc::new(tokio::sync::Notify::new());
+    // Nothing holds the first turn after the restart.
+    first_turn_may_end.notify_one();
+    let adapter = Arc::new(
+        MeerkatMachine::persistent(store, memory_blob_store()).expect("persistent machine"),
+    );
+    adapter
+        .register_session_with_executor(
+            sid.clone(),
+            Box::new(RecordsTurnsAndHoldsTheFirst {
+                turns: Arc::clone(&turns),
+                first_turn_started: Arc::clone(&first_turn_started),
+                first_turn_may_end: Arc::clone(&first_turn_may_end),
+            }),
+        )
+        .await
+        .expect("the restart recovers the inputs that waited");
+    HeldFirstTurnSession {
+        adapter,
+        sid,
+        turns,
+        first_turn_started,
+        first_turn_may_end,
+    }
+}
+
+/// The exact-prompt admission takes prompts only: an attention continuation
+/// offered to it is refused and nothing is admitted, while the same
+/// continuation offered to the same session's attachment under the key-only
+/// replay contract is taken. A door that admits through the exact-prompt
+/// contract therefore hands no continuation to a session, so no turn it
+/// hands out can end superseded.
+#[tokio::test]
+async fn the_exact_prompt_admission_refuses_an_attention_continuation() {
+    use meerkat_runtime::accept::InputReplayPolicy;
+
+    let session = HeldFirstTurnSession::new().await;
+    let witness = session
+        .adapter
+        .current_executor_attachment_witness(&session.sid)
+        .await
+        .expect("the session's committed attachment");
+    let continuation = built_attention_continuation("projection-1", "binding-1");
+    let continuation_id = continuation.id().clone();
+
+    let refused = session
+        .adapter
+        .accept_input_with_completion_for_attachment_and_replay_policy(
+            &witness,
+            continuation.clone(),
+            InputReplayPolicy::ExactPrompt,
+        )
+        .await;
+    assert!(
+        matches!(
+            &refused,
+            Err(RuntimeDriverError::ValidationFailed { reason })
+                if reason.contains("requires a prompt")
+        ),
+        "the exact-prompt admission refuses an input that is no prompt: {:?}",
+        refused.as_ref().map(|(outcome, _)| outcome)
+    );
+    assert!(
+        session
+            .adapter
+            .input_state(&session.sid, &continuation_id)
+            .await
+            .expect("read the refused continuation")
+            .is_none(),
+        "the refused continuation is not admitted"
+    );
+
+    // The witness reading: the same input reaches this admission and is
+    // taken when the contract does not ask for a prompt.
+    let (taken, _) = session
+        .adapter
+        .accept_input_with_completion_for_attachment_and_replay_policy(
+            &witness,
+            continuation,
+            InputReplayPolicy::KeyOnly,
+        )
+        .await
+        .expect("the key-only admission answers the continuation");
+    assert!(
+        taken.is_accepted(),
+        "the same continuation is taken under the key-only contract"
+    );
+    // Nothing holds the turn the taken continuation starts.
+    session.first_turn_may_end.notify_one();
+}
+
+/// The queue mode a stored input's policy carries.
+async fn stored_queue_mode(
+    session: &HeldFirstTurnSession,
+    input_id: &InputId,
+) -> Option<meerkat_runtime::QueueMode> {
+    session
+        .adapter
+        .input_state(&session.sid, input_id)
+        .await
+        .expect("read the stored input")
+        .expect("the input is recorded")
+        .state
+        .policy
+        .map(|policy| policy.decision.queue_mode)
+}
+
+/// What a restart finds after a later attention continuation superseded an
+/// earlier one of its binding that waited: the earlier one stays ended
+/// superseded by the later one and takes no turn, the later one takes one
+/// turn under its own projection, and both stored policies read the queue
+/// mode they were admitted with.
+async fn assert_a_restart_keeps_the_supersession(
+    session: HeldFirstTurnSession,
+    earlier_id: InputId,
+    later_id: InputId,
+) {
+    let (terminals, turns) = session
+        .release_and_settle(&[earlier_id.clone(), later_id.clone()])
+        .await;
+    assert_eq!(
+        terminals,
+        vec![
+            Some(InputTerminalOutcome::Superseded {
+                superseded_by: later_id.clone()
+            }),
+            Some(InputTerminalOutcome::Consumed)
+        ],
+        "the earlier continuation stays superseded and the later one runs: {turns:#?}"
+    );
+    assert_eq!(
+        turns,
+        vec![RecordedTurn {
+            inputs: vec![later_id.clone()],
+            projection: Some("projection-2".to_string()),
+        }],
+        "one turn after the restart: the later continuation's, under its projection"
+    );
+    for input_id in [&earlier_id, &later_id] {
+        assert_eq!(
+            stored_queue_mode(&session, input_id).await,
+            Some(meerkat_runtime::QueueMode::Supersede),
+            "the stored policy reads the queue mode the continuation was admitted with"
+        );
+    }
+}
+
+/// What the first machine left in the store for two attention continuations
+/// of one binding, read from the stored rows once that machine is gone: the
+/// earlier one already ended superseded by the later one, and the later one
+/// still waits. A restart row that then finds the earlier one superseded
+/// shows that it STAYED so.
+fn assert_the_first_machine_left_the_earlier_superseded(
+    left: &[Option<InputTerminalOutcome>],
+    later_id: &InputId,
+) {
+    assert_eq!(
+        left,
+        [
+            Some(InputTerminalOutcome::Superseded {
+                superseded_by: later_id.clone()
+            }),
+            None
+        ],
+        "before the restart the earlier continuation is superseded and the later one waits"
+    );
+}
+
+/// A session restarted after a later attention continuation superseded an
+/// earlier one that waited runs the later one alone; the superseded one
+/// stays ended and takes no turn.
+#[tokio::test]
+async fn a_superseded_attention_continuation_stays_ended_after_a_restart() {
+    let earlier = built_attention_continuation("projection-1", "binding-1");
+    let later = built_attention_continuation("projection-2", "binding-1");
+    let earlier_id = earlier.id().clone();
+    let later_id = later.id().clone();
+
+    let store: Arc<dyn RuntimeStore> =
+        Arc::new(meerkat_runtime::store::InMemoryRuntimeStore::new());
+    let (sid, _, left) = a_session_that_accepted(Arc::clone(&store), vec![earlier, later]).await;
+    assert_the_first_machine_left_the_earlier_superseded(&left, &later_id);
+    assert_a_restart_keeps_the_supersession(restarted_on(store, sid).await, earlier_id, later_id)
+        .await;
+}
+
+/// The same over a store file that is closed and opened again: the second
+/// machine reads the superseded row and the waiting row from the file.
+#[cfg(feature = "sqlite-store")]
+#[tokio::test]
+async fn a_superseded_attention_continuation_stays_ended_after_a_store_file_is_reopened() {
+    let dir = tempfile::tempdir().expect("a directory for the store file");
+    let path = dir.path().join("runtime.sqlite3");
+    let earlier = built_attention_continuation("projection-1", "binding-1");
+    let later = built_attention_continuation("projection-2", "binding-1");
+    let earlier_id = earlier.id().clone();
+    let later_id = later.id().clone();
+
+    let sid = {
+        let store: Arc<dyn RuntimeStore> = Arc::new(
+            meerkat_runtime::store::SqliteRuntimeStore::new(path.clone())
+                .expect("the store file is created"),
+        );
+        let (sid, _, left) = a_session_that_accepted(store, vec![earlier, later]).await;
+        assert_the_first_machine_left_the_earlier_superseded(&left, &later_id);
+        sid
+    };
+    let reopened: Arc<dyn RuntimeStore> = Arc::new(
+        meerkat_runtime::store::SqliteRuntimeStore::new(path).expect("the store file is reopened"),
+    );
+    // The file itself, read through the second store before any machine
+    // registers the session.
+    assert_the_first_machine_left_the_earlier_superseded(
+        &stored_terminals(&reopened, &sid, &[earlier_id.clone(), later_id.clone()]).await,
+        &later_id,
+    );
+    assert_a_restart_keeps_the_supersession(
+        restarted_on(reopened, sid).await,
+        earlier_id,
+        later_id,
+    )
+    .await;
+}
+
+/// A restart after the waiter of the superseded continuation was answered
+/// changes nothing for the session: the later continuation runs alone and
+/// the earlier one stays ended as its waiter was told.
+#[tokio::test]
+async fn a_restart_after_the_superseded_waiter_was_answered_runs_the_later_continuation() {
+    let store: Arc<dyn RuntimeStore> =
+        Arc::new(meerkat_runtime::store::InMemoryRuntimeStore::new());
+    let sid = SessionId::new();
+    let earlier = built_attention_continuation("projection-1", "binding-1");
+    let later = built_attention_continuation("projection-2", "binding-1");
+    let earlier_id = earlier.id().clone();
+    let later_id = later.id().clone();
+    {
+        let before = Arc::new(
+            MeerkatMachine::persistent(Arc::clone(&store), memory_blob_store())
+                .expect("persistent machine"),
+        );
+        before
+            .register_session(sid.clone())
+            .await
+            .expect("register session");
+        let (outcome, handle) = before
+            .accept_input_with_completion(&sid, earlier)
+            .await
+            .expect("the first hand-over is answered");
+        assert!(outcome.is_accepted());
+        let handle = handle.expect("an accepted continuation carries its completion");
+        assert!(
+            before
+                .accept_input(&sid, later)
+                .await
+                .expect("the second hand-over is answered")
+                .is_accepted()
+        );
+        let answered = tokio::time::timeout(Duration::from_secs(5), handle.wait())
+            .await
+            .expect("the superseded continuation's waiter is answered");
+        assert!(
+            matches!(
+                &answered,
+                Err(meerkat_runtime::completion::CompletionWaitError::Superseded { superseded_by })
+                    if superseded_by == &later_id
+            ),
+            "the waiter is answered before the restart: {answered:?}"
+        );
+    }
+    // The store, read once the first machine is gone.
+    assert_the_first_machine_left_the_earlier_superseded(
+        &stored_terminals(&store, &sid, &[earlier_id.clone(), later_id.clone()]).await,
+        &later_id,
+    );
+    assert_a_restart_keeps_the_supersession(restarted_on(store, sid).await, earlier_id, later_id)
+        .await;
+}
+
+/// A peer message that waited beside the two continuations is taken up
+/// after the restart with the later one: both run once, and the superseded
+/// continuation is in no turn. Whether the message and the later
+/// continuation share one turn is left open here: the rows that ask for a
+/// continuation's turn of its own
+/// (`a_recovered_attention_continuation_takes_a_turn_of_its_own`) say what
+/// is wanted there.
+#[tokio::test]
+async fn a_restart_runs_a_peer_message_and_the_later_continuation_once_each() {
+    let message = waiting_peer_message("recovered beside a superseded continuation");
+    let earlier = built_attention_continuation("projection-1", "binding-1");
+    let later = built_attention_continuation("projection-2", "binding-1");
+    let message_id = message.id().clone();
+    let earlier_id = earlier.id().clone();
+    let later_id = later.id().clone();
+
+    let store: Arc<dyn RuntimeStore> =
+        Arc::new(meerkat_runtime::store::InMemoryRuntimeStore::new());
+    let (sid, ids, left) =
+        a_session_that_accepted(Arc::clone(&store), vec![message, earlier, later]).await;
+    assert_eq!(
+        left,
+        [
+            None,
+            Some(InputTerminalOutcome::Superseded {
+                superseded_by: later_id.clone()
+            }),
+            None
+        ],
+        "before the restart the message and the later continuation wait and the earlier \
+         continuation is superseded"
+    );
+    let (terminals, turns) = restarted_on(store, sid)
+        .await
+        .release_and_settle(&ids)
+        .await;
+    assert_eq!(
+        terminals,
+        vec![
+            Some(InputTerminalOutcome::Consumed),
+            Some(InputTerminalOutcome::Superseded {
+                superseded_by: later_id.clone()
+            }),
+            Some(InputTerminalOutcome::Consumed)
+        ],
+        "the message and the later continuation run; the earlier one stays superseded: \
+         {turns:#?}"
+    );
+    let turns_with = |input_id: &InputId| {
+        turns
+            .iter()
+            .filter(|turn| turn.inputs.contains(input_id))
+            .count()
+    };
+    assert_eq!(
+        turns_with(&message_id),
+        1,
+        "the message runs once: {turns:#?}"
+    );
+    assert_eq!(
+        turns_with(&later_id),
+        1,
+        "the later continuation runs once: {turns:#?}"
+    );
+    assert_eq!(
+        turns_with(&earlier_id),
+        0,
+        "the superseded continuation is in no turn: {turns:#?}"
+    );
+}
+
+/// Inputs that carry no attention projection are taken up after a restart
+/// as before: two recovered peer messages share one turn.
+#[tokio::test]
+async fn two_recovered_peer_messages_share_one_turn() {
+    let one = waiting_peer_message("recovered one");
+    let other = waiting_peer_message("recovered other");
+    let one_id = one.id().clone();
+    let other_id = other.id().clone();
+
+    let (terminals, turns) = turns_taken_after_a_restart(vec![one, other]).await;
+    assert_eq!(
+        terminals,
+        vec![
+            Some(InputTerminalOutcome::Consumed),
+            Some(InputTerminalOutcome::Consumed)
+        ],
+        "both recovered messages run: {turns:#?}"
+    );
+    assert_eq!(
+        turns,
+        vec![RecordedTurn {
+            inputs: vec![one_id, other_id],
+            projection: None,
+        }],
+        "one turn after the restart carries both messages"
+    );
+}
+
+/// An attention continuation that still waited when the process ended is
+/// taken up after the restart: the session registers again and the
+/// continuation takes its turn, under its projection.
+#[tokio::test]
+async fn a_waiting_attention_continuation_is_taken_up_after_a_restart() {
+    let continuation = built_attention_continuation("projection-1", "binding-1");
+    let continuation_id = continuation.id().clone();
+
+    let (terminals, turns) = turns_taken_after_a_restart(vec![continuation]).await;
+    assert_eq!(
+        terminals,
+        vec![Some(InputTerminalOutcome::Consumed)],
+        "the recovered continuation runs: {turns:#?}"
+    );
+    assert_eq!(
+        turns,
+        vec![RecordedTurn {
+            inputs: vec![continuation_id],
+            projection: Some("projection-1".to_string()),
+        }],
+        "one turn after the restart, the continuation's"
+    );
+}
+
+/// An attention continuation handed to a session whose runtime does not
+/// serve input is refused, not kept: a runtime that was retired answers
+/// that it is not ready and names its state, and a session the machine
+/// does not know is an error.
+#[tokio::test]
+async fn an_attention_continuation_for_a_runtime_that_serves_no_input_is_refused() {
+    let adapter = Arc::new(MeerkatMachine::ephemeral());
+    let sid = SessionId::new();
+    adapter
+        .register_session(sid.clone())
+        .await
+        .expect("register session");
+    let runtime_id = LogicalRuntimeId::for_session(&sid);
+    meerkat_runtime::traits::RuntimeControlPlane::retire(&*adapter, &runtime_id)
+        .await
+        .expect("retire the runtime");
+    assert_eq!(
+        adapter.runtime_state(&sid).await.expect("runtime state"),
+        RuntimeState::Retired
+    );
+
+    let retired = adapter
+        .accept_input(
+            &sid,
+            built_attention_continuation("projection-1", "binding-1"),
+        )
+        .await;
+    assert!(
+        matches!(
+            &retired,
+            Err(RuntimeDriverError::NotReady {
+                state: RuntimeState::Retired
+            })
+        ),
+        "a retired runtime answers that it is not ready and names its state: {retired:?}"
+    );
+    assert!(
+        adapter
+            .list_active_inputs(&sid)
+            .await
+            .expect("list the active inputs")
+            .is_empty(),
+        "the refused continuation is not kept"
+    );
+
+    let unknown = adapter
+        .accept_input(
+            &SessionId::new(),
+            built_attention_continuation("projection-2", "binding-2"),
+        )
+        .await;
+    assert!(
+        unknown.is_err(),
+        "a session the machine does not know is an error: {unknown:?}"
     );
 }
 

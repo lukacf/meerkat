@@ -27,7 +27,7 @@ Use this guide when you want:
 
 The comms system provides:
 
-- **Five LLM-facing tools**: `send_message`, `reply_to_peer`, `send_request`, `send_response`, and `peers`
+- **Seven LLM-facing tools**: `send_message`, `reply_to_peer`, `send_request`, `send_response`, `peers`, `acknowledge_arrival`, and `send_status`
 - **Three transport layers**: Unix Domain Sockets (UDS), TCP, and in-process (`inproc`)
 - **Ed25519 cryptographic identity**: Every agent has a keypair; all messages are signed
 - **Trust-based peer model**: Agents only accept messages from explicitly trusted peers
@@ -244,25 +244,34 @@ or composition authority. The shape is shown here for diagnostics only:
 
 ### Trust enforcement
 
-Incoming connections are validated in `handle_connection()` (`crates/meerkat-comms/src/io_task.rs`):
+Incoming connections are validated in `handle_connection()` (`crates/meerkat-comms/src/io_task.rs`). When peer auth is enabled (`require_peer_auth`), a frame is checked before it is decoded:
 
 <Steps>
-  <Step title="Read envelope">
-    Read the envelope from the stream (CBOR, length-prefixed).
+  <Step title="Read frame">
+    Read one frame from the stream (CBOR, length-prefixed). Its header is read from the frame as received: the envelope id, the two keys, the signature, and of the kind only its type and a request's intent. Nothing else is decoded yet. The type and the intent are read as plain text under text keys, in a frame that is a CBOR map itself, which is how Meerkat writes them; a frame that writes them another way (a byte string, the variant's position, a tagged value, or its map inside a tag) is refused without a decode attempt.
   </Step>
   <Step title="Verify signature">
-    Verify the Ed25519 signature (`envelope.verify()`) when peer auth is enabled (`require_peer_auth`).
+    Verify the Ed25519 signature over the frame as received.
   </Step>
   <Step title="Verify recipient">
-    Verify the envelope is addressed to us (`envelope.to == keypair.public_key()`).
+    Verify the envelope is addressed to us (`to == keypair.public_key()`).
   </Step>
-  <Step title="Admit through the inbox seam">
-    Pass the envelope to inbox admission (`inbox_sender.send_connection_ingress(...)`), where ingress classification checks the sender against the `TrustStore`. Untrusted senders are dropped with a typed admission reason (`untrusted_sender`).
+  <Step title="Judge the sender">
+    Ask the addressed inbox whether it takes this sender's envelope at all, with the judgement admission makes: a closed inbox, a full inbox, then a sender that is not in the `TrustStore` (`untrusted_sender`). A request with the supervisor bridge intent passes, as at admission. A frame refused here is never decoded.
+  </Step>
+  <Step title="Decode and admit through the inbox seam">
+    Decode the envelope and pass it to inbox admission (`inbox_sender.send_connection_ingress(...)`), where ingress classification checks the sender against the `TrustStore` again.
   </Step>
   <Step title="ACK or reject">
     If admitted: send an ACK (for `Message` and `Request` kinds). Any failed check returns a typed `IoTaskError` (invalid signature, misaddressed, inbox full, untrusted sender) so the listener records the rejection rather than silently dropping.
   </Step>
 </Steps>
+
+Without peer auth there is nothing to check: the frame is decoded at once, the recipient is verified, and admission judges the envelope. The answers a sender reads (an acknowledgement, the answer to a send status read) are checked in the same order where peer auth is enabled: signature, the peer the frame was sent to, the sender's own identity, then decode.
+
+<Warning>
+One frame is decoded for a sender the identity does not trust: a signed request whose intent is exactly `supervisor.bridge`. Mob control needs this door, because its requests can arrive before the receiving identity holds the sender's trust row: a supervisor's first bind of a member or of a host, a supervisor's requests to a host that has restarted or after a supervisor rotation, a member host's request to its controlling host, and a peer's ask that a mob wake one of its members. The signature on such a request proves only that its sender holds the key it names, and anybody can make a key. Whether the request is acted on is decided after the decode, by the bridge's own checks of the sender's authority. Before the decode the frame is bounded like every other frame: at most 1 MiB, and at most 256 levels of nesting. No other frame from an untrusted sender is decoded.
+</Warning>
 
 ## Transport layer
 
@@ -273,6 +282,53 @@ from framing. Plain external-event listeners use their own protocol, not this
 signed peer codec.
 
 **Signed peer TCP/UDS wire format**: 4 bytes (big-endian) payload length followed by CBOR-encoded `Envelope` (up to 1 MB max).
+
+A listener that authenticates its peers reads a frame as a generic CBOR tree before it checks it (see [Trust enforcement](#trust-enforcement)). While it checks a frame, the listener holds that tree, at most the tree of a frame of the limit, and the stack that the deepest frame the reader takes (256 levels) needs.
+
+### Message size
+
+A message, request or response to a peer over TCP or UDS has to fit one
+frame: `max_message_bytes` (1,048,576 by default, and never more than that).
+The size is counted on the encoded envelope as it would be written, with
+every image the message carries: an image named by `image_ref` travels as its
+bytes, so it counts in full. A message's delivery marks are written into the
+same frame and count too.
+
+A send that does not fit is refused before a connection is opened. The send
+fails with `SendError::MessageTooLarge { limit_bytes, actual_bytes,
+largest_attachment }`, and the comms tools answer an error that begins with
+`message_too_large`, with the message's size, the limit and, where the
+message carries inline media, the size and media type of the largest one.
+`largest_attachment` is about inline images and video only: an attachment a
+delivery mark names is a description (a name, a media type, a size, and
+where its content is or that it was too large to carry), it counts in the
+frame as that description, and it is never what `largest_attachment`
+reports. [Attachments](#attachments) says what a message attaches and when
+an inline image is left out of a message that is still sent.
+Nothing was sent and nothing is cut to fit. The same message is refused
+again, so the sender has to send less or send it in parts. The receiver is
+told nothing, because nothing reached it.
+
+The acknowledgement comes back as a frame of its own, and the sender reads it
+under the same limit. An acknowledgement that names the delivery marks the
+receiver took is a little larger than a plain one. With a limit set so low
+that the acknowledgement does not fit, the message is delivered and its send
+still fails, as for an acknowledgement that was lost; at such a limit a
+marked message can fail that way where the same message without marks is
+acknowledged.
+
+The size is judged only after the sender's own trust store has named the
+peer, so the answer says nothing about a peer the sender does not trust: a
+message of any size to such a peer answers `peer_not_found_or_not_trusted`.
+
+A mob that records a failed send by its failure class records this refusal
+under `transport`: `MobError::failure_class()` answers
+`MobFailureClass::Transport` for every comms send failure, this one
+included. The class does not tell a refusal that repeats from a fault that
+passes; the error does.
+
+A peer of the same process (`inproc://`) has no frame and no such limit: the
+same message reaches it whole.
 
 ### Address formats
 
@@ -402,6 +458,24 @@ uncertainty as `SendError::AmbiguousDelivery` with the envelope id. A receiver
 may have committed the envelope before the acknowledgement was lost, so this
 is not automatic retry authority.
 
+The same value (`ack_timeout_secs`) is the budget of the whole send to a
+trusted peer on a socket, not only of the wait for the ACK: the dial, the frame
+write and the wait for the ACK run under it together, from the moment the send
+dials. A dial that is left waiting (a host that does not answer) or a frame the
+peer does not take ends the send at that budget with the result of a missing
+ACK. That holds for a `Response` too: it waits for no ACK, so its dial and its
+frame write are the whole send. Where the dial never completed, nothing was
+sent, and the result still reads as ambiguous. A dial that is refused fails at
+once, as before. In earlier releases the dial and the frame write had no bound
+of their own, and a send to a host that did not answer waited as long as the
+operating system lets a connect wait, which is minutes. A reply sent to a
+callback address that a request declared keeps its own bound of 2 seconds.
+
+`ack_timeout_secs = 0` is not a budget of no length. It means that no ACK is
+waited for: the send is dialled and its frame written with no bound, as in
+earlier releases, a `Message` then ends at once as a send without an ACK, and
+a `Response` is delivered.
+
 <Accordion title="MessageIntent variants">
 The `MessageIntent` enum (`crates/meerkat-comms/src/agent/types.rs`) is the
 receiver-side classification of incoming requests and lifecycle notices. It is
@@ -431,9 +505,151 @@ request/response protocol stays fail-closed and schema-generated instead of
 free-form. An ordinary ask is `send_message` or `reply_to_peer`.
 </Accordion>
 
+## Attachments
+
+A peer message can attach files of the sending agent's blob store.
+`send_message` and `reply_to_peer` take an optional `attachments` argument:
+a list of at most 16 entries, each naming one stored blob.
+
+| Member | | Meaning |
+|--------|---|---------|
+| `blob_id` | required | The blob's id in the sending agent's own blob store. |
+| `name` | optional | What the receiver is shown as the file's name. For display only, at most 255 bytes. |
+| `inline` | optional | `true` carries the file in the message itself. An image only. |
+
+An entry states no media type and no size. The sending host reads both from
+the sender's blob store, and the size is the size of the blob's bytes as that
+store holds them. An entry that states either is refused as an unknown
+member.
+
+Only these two agent tools attach files: the host-side send surfaces
+(`comms/send` over JSON-RPC, REST and MCP, and the SDK clients that call it)
+and a mob host's own peer message (`MobHandle::send_peer_message`) have no
+`attachments` member, and a `comms/send` command that names one is refused
+when it is read.
+
+### A reference
+
+An entry without `inline` travels as a typed reference in the message's
+delivery marks: the name, the media type, the size and the blob id. It is a
+few bytes whatever the file's size, so a file larger than one message is
+still a reference. The file's bytes do not travel. The receiver reads them
+from the blob store its own host has, where they may not be readable: a
+reference names a blob of the sender's store, and a receiver on a host with
+another store is shown `not readable here`.
+
+### An inline image
+
+With `"inline": true` an image travels in the message itself, as a
+blob-backed `image_ref` block does; its name is not carried. Only an image
+can be inline. An entry of another media type that sets `inline` is refused
+as an invalid argument; it is not sent as a reference instead.
+
+The bound is per peer. When the image's own size is over the most one
+message to that peer carries (the frame limit of [Message size](#message-size);
+a peer of the same process has none), the image is left out and the message
+is still sent, with its text. The entry then travels as the typed fact that
+it was too large: its name, its media type, its size and the limit. The
+receiver is shown that fact, and the sender's tool result lists it:
+
+```json
+{
+  "status": "sent",
+  "kind": "peer_message",
+  "receipt": {},
+  "attachments_left_out": [
+    { "name": "capture.png", "media_type": "image/png", "size_bytes": 1051647, "limit_bytes": 1048576 }
+  ]
+}
+```
+
+Each inline entry is judged alone, by its own size. A message that is too
+large for any other reason is refused whole as `message_too_large` and
+nothing is cut from it: that is the answer for two images that each fit and
+together do not, for a text that is too long, and for an image that is under
+the limit as a file and over it as carried (an inline image travels as
+base64 text, about a third larger than the file).
+
+### What the receiver is shown
+
+The receiving host shows its agent one line for each attachment, before the
+message. The host derives each line from the typed fact; nothing is read
+back from the text. The media type, the size and where the bytes are come
+from the fact as the sending host stated it. A name in quotes is the
+sender's own word, and the first line says so.
+
+```text
+Attachments of the peer message that follows, stated by this host (a name in quotes is the sender's own word):
+[attachment: "report.pdf", application/pdf, 48213 bytes, stored as blob sha256:...]
+[attachment left out, too large: "capture.png", image/png, 1051647 bytes; a message to you carries at most 1048576 bytes]
+```
+
+For a reference the host asks its own blob store whether it holds a blob of
+that id. It asks for the blob within a size of nothing, never for the blob
+whole, and what is read to answer depends on the store: the memory store
+reads nothing; the disk store answers for a file over 64 KiB from the
+file's size and reads a file of 64 KiB or less; a store without a bounded
+read of its own reads the blob to answer. The host says whether its store
+holds a blob of that id and does not vouch for its content. A reference
+whose blob is not readable in the receiving host's blob store is shown
+without its blob id:
+
+```text
+[attachment: "report.pdf", application/pdf, 48213 bytes, not readable here]
+```
+
+That line is the same for a blob the store does not hold, a store that
+cannot answer and a host with no blob store. The store asked is the
+receiving runtime's own: a persistent runtime has the blob store it was
+built with, and an ephemeral runtime has none, so every reference a session
+of an ephemeral runtime receives is shown as not readable here. The line of
+an attachment that was left out states its name, media type, size and the
+limit, and nothing of the blob's id or the sender's store.
+
+Attachments are delivery marks, so they are read only from an authenticated
+sender, and a receiver on a release that does not know delivery marks reads
+past them: the message arrives there without its attachments.
+
+### Steered messages
+
+The lines are shown for a queued message. Both tools refuse `attachments`
+together with `"handling_mode": "steer"` as invalid arguments, with nothing
+sent: send the message queued. A steered message that a caller sends with
+attachments past the tools (the comms runtime's marked send) is delivered
+and never refused for them; its attachments stay on its input row and its
+agent is shown no lines.
+
+### How long the facts live
+
+The typed facts are kept on the runtime's input row of the message, which a
+persistent runtime keeps across a restart. They live as long as that row,
+not as long as the transcript: the transcript holds the lines the agent was
+shown, as text.
+
+### Refusals
+
+Each of these refuses the call before anything is sent:
+
+- `attachment_not_readable`: a blob an entry names is not readable in the
+  sender's blob store. The wording is the same for a blob the store does not
+  hold, a store that cannot be read and a sender with no blob store, with
+  `inline` or without, and it is asked before any size is looked at. A mob
+  member placed on another host attaches from that host's blob store: the
+  host gives the comms runtime it builds for the member the blob store of
+  its own runtime. That is the blob store of the realm of the host the
+  member is placed on, the one store every session of that realm reads by
+  blob id: nothing scopes it to the member or to its mob. A host whose
+  runtime is ephemeral has no blob store to give, and every attachment a
+  member placed on it names is refused this way.
+- `invalid attachments`: the message is steered; it names more than 16
+  attachments; an entry that is not an image sets `inline`; or a name or a
+  stored media type is longer than 255 bytes.
+
 ## LLM-facing tools
 
-Five tools are exposed to the LLM when comms is enabled.
+Seven tools are exposed to the LLM when comms is enabled, `acknowledge_arrival`
+only in a session whose host attached that session's acknowledgement
+authority.
 
 <Accordion title="send_message">
 Send a collaboration message to a peer.
@@ -458,7 +674,11 @@ Send a collaboration message to a peer.
   Delivery mode. Use `"queue"` for ordinary delivery or `"steer"` for immediate steer processing on runtime-backed sessions.
 </ParamField>
 
-**Response**: `{"status": "sent", "kind": "peer_message", "receipt": {...}}`
+<ParamField path="attachments" type="array">
+  Optional files of the sender's own blob store that the message attaches, at most 16, with a queued message only: `{"blob_id":"sha256:...","name":"report.pdf"}` for a reference, or with `"inline": true` for an image carried in the message. See [Attachments](#attachments).
+</ParamField>
+
+**Response**: `{"status": "sent", "kind": "peer_message", "receipt": {...}}`, with `attachments_left_out` beside them when an inline image was left out as too large.
 </Accordion>
 
 <Accordion title="reply_to_peer">
@@ -483,7 +703,11 @@ pre-addressed reply capability for each, so this tool deliberately has no
   Use `"queue"` for ordinary collaboration or `"steer"` for urgent preemption.
 </ParamField>
 
-**Response**: `{"status": "sent", "kind": "peer_message", "receipt": {...}}`
+<ParamField path="attachments" type="array">
+  Optional files of the sender's own blob store that the reply attaches, as for `send_message`. See [Attachments](#attachments).
+</ParamField>
+
+**Response**: `{"status": "sent", "kind": "peer_message", "receipt": {...}}`, with `attachments_left_out` as for `send_message`.
 
 The capability exists only for peer-message deliveries in the current turn.
 Calls fail with `no_reply_capability` when the turn holds no such message,
@@ -663,6 +887,229 @@ versioned extension envelope, while `meta` is supplementary display and
 discovery metadata only.
 </Accordion>
 
+<Accordion title="acknowledge_arrival">
+Record that the agent has seen an arrival, without replying to it. The
+acknowledgement is a fact of the receiving session only: it sends nothing to
+the sender, starts no work and returns none of the arrival's content.
+
+<ParamField path="delivery_id" type="string" required>
+  The id the arrival was shown with: the `Delivery ID` line of its notice. A
+  peer message shows its sender's envelope id; an urgent operator notice shows
+  its own id.
+</ParamField>
+
+**Response**: `{"kind": "...", "delivery_id": "...", "acknowledged_at": "..."}`.
+`acknowledged_at` (RFC 3339, UTC) is present on the first two kinds only.
+
+| `kind` | Meaning |
+|--------|---------|
+| `arrival_acknowledged` | Recorded now. |
+| `arrival_already_acknowledged` | Acknowledged before; `acknowledged_at` is the first time and nothing changed. |
+| `arrival_not_told` | The session holds the arrival, but no run of the session has taken it. Nothing was recorded. |
+| `arrival_closed` | The arrival's record has left the session's live state without an acknowledgement, which happens after its turn has ended. It can no longer be acknowledged, and nothing was recorded. Reached for an operator's notice; a peer message the session has let go of answers `no_acknowledgeable_arrival`. |
+| `arrival_ambiguous` | The id names more than one arrival the session holds now. Nothing was recorded. |
+| `no_acknowledgeable_arrival` | The id names no arrival of this session that can be acknowledged. Nothing was recorded. |
+
+How the id is read:
+
+- Only the session that calls the tool is looked at. An id that another
+  session holds, an id nobody holds and a request's id all answer
+  `no_acknowledgeable_arrival`, in the same words.
+- An arrival that is shown under the session's own id for it names itself
+  first. An urgent operator notice is shown so, and a peer can never make an
+  operator's notice ambiguous, or take its place, by sending under the same
+  id. An input of the session that is shown under no `Delivery ID` (an
+  ordinary prompt, a request, a response) is not named by its id.
+- Otherwise the id is matched against the peer messages the session holds now
+  whose notice shows it as their `Delivery ID`. One match is acknowledged.
+  A sender chooses its envelope id, so one id can arrive more than once: two
+  or more matches answer `arrival_ambiguous`, and none of them can be
+  acknowledged by that id while both are held. An arrival counts for as long
+  as the session's live state holds it: once an earlier arrival has left, a
+  later one under the same id is the only match and can be acknowledged.
+- A peer message can be acknowledged from the turn that shows it until the
+  session lets go of its record, which happens after that turn has ended.
+  After that the envelope's id names nothing in the session: a late
+  acknowledgement, and a second one of a message that was acknowledged in
+  time, both answer `no_acknowledgeable_arrival`. While the session still
+  holds the message, a second acknowledgement answers
+  `arrival_already_acknowledged`, as for any arrival. `arrival_closed`, and
+  `arrival_already_acknowledged` after the record has left, are reached only
+  for an arrival shown under the session's own id for it, such as an urgent
+  operator notice, whose stored record the session can still find. A session
+  without a durable store keeps such a notice's record in its live state, so
+  a late acknowledgement of the notice is still taken there.
+- A peer request shows a `Request ID`, never a `Delivery ID`. It is answered
+  with `send_response` and is not acknowledged by this tool.
+
+Two failures speak of the session, never of the arrival:
+`acknowledgement_failed: session_not_ready` (the session cannot take an
+acknowledgement now, for example while it is stopping; nothing was recorded,
+and a later call may succeed) and `acknowledgement_failed: record_failed` (the
+session could not write its record; treat the arrival as not acknowledged).
+
+Under governed work the tool is unavailable in this build. The tool is still
+listed, but a call is refused before the session is asked and nothing is
+recorded; in a stock governed realm the agent reads the tool error
+`operation_authorization_unavailable`.
+
+A deny list names single tools. A member whose six other comms tools
+(`send_message`, `reply_to_peer`, `send_request`, `send_response`, `peers`,
+`send_status`) are denied by name is still offered `acknowledge_arrival` where
+its host attaches the session's acknowledgement authority: the tool sends
+nothing and records in the member's own session only. To deny it, add its
+name to the list. A host of the earlier release does not know the name and
+refuses a deny list that holds it, unless the member's build leaves unknown
+names to call time (the three cases are in
+[Denying individual tools](/guides/mobs#denying-individual-tools)), so add it
+only where every host that reads the configuration runs this release.
+</Accordion>
+
+<Accordion title="send_status">
+Read what became of a message or request this agent sent earlier, by the
+`envelope_id` its send returned (`receipt.envelope_id`; for a request,
+`receipt.interaction_id` is the same id).
+
+It is a read of the agent's own send, not a message to the peer. The peer's
+runtime answers from the row it keeps for the input it admitted; nothing is
+delivered to the peer's agent, nothing is queued for it, it is not woken and
+a running turn is not interrupted. Use it instead of messaging a peer to ask
+whether it saw a message.
+
+**Input**:
+
+```json
+{ "envelope_id": "0193a1b2-7c3d-7e4f-8a5b-6c7d8e9f0a1b" }
+```
+
+**Response** while the peer has not run the input:
+
+```json
+{
+  "envelope_id": "0193a1b2-7c3d-7e4f-8a5b-6c7d8e9f0a1b",
+  "peer_id": "550e8400-e29b-41d4-a716-446655440001",
+  "sent_at": "2026-11-30T14:05:09.120Z",
+  "state": "queued",
+  "queued_for_ms": 41250,
+  "answered_by": "peer"
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `sent_at` | When the send returned to the sending session, by the sending host's clock, to the millisecond |
+| `peer_id` | The peer the send went to |
+| `state` | What became of the input at the peer (below) |
+| `queued_for_ms` | Only while `state` is `queued`: how long the peer's runtime has held the input, as the difference of two readings of the peer host's own clock. The sender's clock does not enter it |
+| `answered_by` | `peer` when the peer answered now; `last_recorded` when it did not |
+| `unanswered` | Only with `last_recorded`: `peer_not_reachable` or `peer_cannot_answer` |
+
+| `state` | Meaning |
+| --- | --- |
+| `queued` | Admitted by the peer's runtime; no run has taken it |
+| `running` | A run took it and has not finished with it |
+| `finished` | A run took it and finished with it: the peer's runtime counts the input as consumed. It does not say the run did what the message asked. For a request this is about the request's input; whether it was answered is the response's own fact |
+| `run_failed` | A run took it and failed |
+| `outcome_unknown` | A run consumed it at a boundary the peer's runtime recovered after a restart, and what the run did for it is not known |
+| `ended_without_run` | It ended before anything took it up: the peer was retired, reset, stopped or destroyed, or the input was cancelled or expired |
+| `ended_unfinished` | It had been taken up (a run held it, or an attempt at it was counted and it was queued again) and ended before a run finished with it |
+| `superseded`, `coalesced` | A later input replaced or absorbed it before a run took it |
+| `not_known_at_peer` | The peer answered and holds no input of this session under that id: it never received it, or keeps no record of it any more. `last_recorded_state` is added when an earlier answer of that peer is on record |
+| `unknown` | The peer did not answer and no earlier state is on record for the send |
+
+A state word a later release adds is none of these to this release: an asker
+cannot decode an answer that carries it and reads `peer_cannot_answer`.
+
+When the peer does not answer, nothing is guessed: `state` is the last state
+this session recorded for the send, `answered_by` is `last_recorded` and
+`unanswered` says why. A state is recorded from the peer's answer to an
+earlier read, and from the one answer a peer gives when an input it accepted
+ended there before a run finished with it (see
+[When a peer ends an accepted input](#when-a-peer-ends-an-accepted-input)):
+that answer's `ended_without_run` or `ended_unfinished` is kept for the send,
+so a read after the peer was retired still says how the input ended. Where
+that answer is not sent (the two were unwired first, the peer restarted or
+died), the last state stays the one an earlier read left on record, or
+`unknown`.
+A recorded end is never replaced by `queued` or `running`. The two sources
+can name one end differently: a peer asked directly says `run_failed` for an
+input whose run failed, where its end answer says `ended_unfinished`.
+`peer_not_reachable`: the peer is
+no longer a trusted peer of this session (the two were unwired; the peer is
+then not contacted at all), it has no live route or listener (it is not
+running), over a socket its host did not take the connection within the
+send budget, or, in process, it does not trust this session now.
+`peer_cannot_answer`: the peer was reached and gave no answer: it runs a
+release that does not serve this read, its host installed no runtime for it,
+it did not answer in time, or, over a socket, it does not trust this session
+now. In time means the budget a send has (`ack_timeout_secs`): over a socket
+the read's dial, its frame and its wait for the answer run under that one
+budget together, and in process the peer is waited for no longer than it.
+With `ack_timeout_secs = 0` a read waits no time for the answer: an answer
+that is not there at once is not waited for and reads `peer_cannot_answer`.
+Over a socket its dial and its frame have no bound, as for a send.
+Neither reason says anything about what the peer holds. A read never wakes
+a member: one that is seated and not running is not reachable until
+something else starts it.
+
+While a host is still restoring the trust rows of a member it has just
+built, a read of a send made to that member can answer
+`peer_cannot_answer` to its asker. At the acceptor of a host that serves a
+placed member's key, a read does not wait for the rows as a message does:
+the member does not trust the asker yet and the connection is closed. A
+message whose send stopped waiting at that acceptor inside the span (an
+ambiguous delivery) is dropped when the host sees its sender gone. A read
+of it answers `peer_cannot_answer` while the rows are owed; a read that
+answers `not_known_at_peer` once the asker's row is in says the message
+was not taken at the moment of that read (an envelope whose admission is
+still being resolved then can be taken just after, and a message sent
+again has a new id that the peer does not fold into the first), and then
+it is sent again. At a member's own socket
+listener that its mob holds until the rows are in, the read waits in the
+listener's queue with every other connection and is answered if the
+restore ends inside the read's budget; a held listener that ends with its
+runtime closes the waiting connection, which reads `peer_cannot_answer`
+too. A message whose send stopped waiting at such a listener can still be
+taken when the listener begins to accept: read it before sending it again,
+and right at the release take `not_known_at_peer` as of that moment too.
+What this paragraph says of a read is from the code; no test shows it.
+
+A send this session has no record of answers exactly
+
+```json
+{ "state": "not_recorded" }
+```
+
+and nobody is asked. That is the answer for an id this session did not send
+(another agent's send and an id nobody ever sent read the same bytes), for a
+send older than the record keeps (at least the last 256 sends of the session,
+at most 512), and for a send made before the session's runtime last started:
+the record is held in memory. A send is on record once it returned its
+receipt, and also when it returned an ambiguous delivery (no acknowledgement
+was observed, or the peer could not be reached: the envelope may or may not
+have left): that send's `envelope_id` reads like any other, and
+`not_known_at_peer` then says the peer holds no such input: it has not
+admitted it, or keeps it no more. A send that failed
+with any other error is not on record.
+
+The peer answers only the verified signer of the question, and only about
+inputs it admitted from that signer: the row is found under the asking peer's
+own id, so an id of somebody else's send answers `not_known_at_peer`, as an
+id nobody sent does. A peer that requires peer authentication and does not
+trust the asker sends it nothing. With peer authentication off
+(`require_peer_auth = false`) no signature is checked, as for any ingress in
+that mode: the asker is the key the question declares, so anyone who can
+reach the listener and knows a sender's key and an envelope id can read that
+input's state.
+
+`send_status` needs the session's comms runtime; without one it is marked
+unavailable with `RuntimeCommandAuthorityUnavailable`. Under governed work it
+states an operation target of its own that no grant lineage names, so
+governed work that selects a lineage for it is refused. A host that keeps
+comms tools from an agent by denying their names adds `send_status` to that
+list.
+</Accordion>
+
 ### Tool availability
 
 Comms tool availability is reported per tool via the catalog
@@ -671,7 +1118,12 @@ Comms tool availability is reported per tool via the catalog
 `reply_to_peer` still needs a valid runtime-minted reply capability when it is
 called. `send_request` and `send_response` require runtime command authority;
 without one they are marked unavailable with the typed reason
-`RuntimeCommandAuthorityUnavailable`.
+`RuntimeCommandAuthorityUnavailable`. `acknowledge_arrival` is offered only to
+a session whose host attached that session's acknowledgement authority, which
+the runtime-backed surfaces do; a session composed without one is not offered
+the tool, and a call reports the same typed reason. `send_status` reads
+through the session's comms runtime and is marked unavailable with the same
+reason when none is bound.
 
 ### Request and response across turns
 
@@ -711,6 +1163,243 @@ delivery), or write the fan-out and fan-in as a mob flow (`dispatch_mode:
 the [Mobs guide](/guides/mobs#flows)). `send_request` remains the correlated
 ask/reply protocol for its closed intent set, not a general "ask a peer and
 block" call.
+
+### When a peer ends an accepted input
+
+A peer that accepted a request or a plain message and then ended it before a
+run finished with it answers the sender once, with one of two outcomes
+(`ended_without_run`, `ended_unfinished`; see
+[Comms concepts](/concepts/comms)). This section lists where a receiving
+session ends for that answer, and what is not promised.
+
+An input that a committed round of a run had already applied is answered, as
+`ended_unfinished`, only when its session ends before it replied. A session
+ends at:
+
+- a retire of its runtime, also one whose later step fails;
+- the sweep of a retired runtime's pending inputs, once its durable commit
+  has landed, also when a later step of it fails;
+- a destroy of its runtime, once its durable commit has landed, also when a
+  later step of it fails;
+- a stop of its runtime that leaves the registration standing;
+- an unregister of its registration, whose teardown stops the runtime, also
+  the one the runtime starts itself when an executor reports that its session
+  requires teardown and the loop exits.
+
+Each of these runs a pass that sends what is owed, in work the runtime owns:
+a caller that goes away does not stop it. The pass of a destroy and of the
+sweep is owed where their durable commit lands and runs once. It runs when a
+step after that commit fails, when the caller is dropped while the destroy or
+the sweep is in flight or while the pass is sending, and when the destroy's
+own task ends before it answers. A pass takes its list of what is owed while
+no end of the session stands between its sweep and its commit, so it sends
+nothing for an end whose commit is still open. Where the runtime's cleanup
+runtime could not be started, the pass of a destroy, a sweep or an unregister
+runs in the future that released it, and one dropped unreleased is not run.
+
+A mob's retirement of a member ends the member's session through these, and
+so does a respawn that seats the successor on a new session: a sender reads
+at such a respawn what it reads at a retirement, and the successor holds none
+of the retired incarnation's records and answers nothing for them. A respawn
+that keeps the member's session retires and destroys no session. It cancels
+the member's current run, which is no end, then releases the old
+incarnation's registration by an unregister (the last entry above) and keeps
+the session for the successor. Where the session commits each round, that
+unregister keeps the eligible queued inputs queued for the successor's first
+wake; every other input ends stopped. A seat session that no build created
+has no registration, and a mob without a runtime adapter unregisters none:
+nothing is ended or sent then.
+
+These are not ends, and the session's record of such an input stands: a
+reset, the recall of one queued input (which ends that input and no other), a
+cancelled run, a run that was resumed and then failed (the runtime settles it
+in the process), the replacement of the runtime's executor, and a recycle.
+
+What is not promised. The answer tells a sender what became of its input when
+it arrives. It is not a delivery promise, and a sender that reads nothing has
+learned nothing about its input.
+
+- An owed answer is held in memory. It stops being owed when the receiving
+  runtime claims it to send it, before the transport is tried: when the
+  exact cancel of a queued input has ended it, when the input's own end is
+  observed, or in the pass an end of its session runs.
+  A claimed answer's send is tried once, no timer sends what stays owed, and
+  no store holds it.
+- The exact cancel of a queued input sends what the session owes before it
+  resolves the input's waiter, and a retire sends what it made owed before
+  it answers. Both send in work the runtime owns, and their sends are not
+  cut: a pass waits for its sends for 5 seconds and starts no further send
+  after that, so an answer it had not claimed stays owed, while a send it
+  has started stays with its transport until the transport answers. A send
+  to a peer on a socket ends at the send budget of its route (the configured
+  acknowledgement timeout, 30 seconds by default; a timeout configured as
+  zero sets no bound). A response handed to a
+  peer in the same process waits for room in that peer's queue and has no
+  bound of its own. The exact cancel and the retire answer their callers at
+  the bound of their pass, whatever is still in flight: a retire always
+  answers. A caller that is about to take the wire away waits for the
+  session's sends in flight first, under a bound of its own
+  (`MeerkatMachine::wait_owed_peer_end_answer_sends`).
+- A mob's retirement of a member whose runtime the retiring process itself
+  holds does that: it cancels the member's queued
+  inputs by the exact cancel of each and its active turn, detaches the
+  member's ingress, cancels in the same way what the member accepted in
+  between, then has the runtime send what the session still owes and waits
+  until
+  none of the session's owed answers has its send in flight, for at most 10
+  seconds (a third of the 30 seconds a retire gives its caller), and then
+  removes the member from its peers' trust. A retirement
+  that is taken up again waits those 10 seconds once. So an answer is handed
+  to its transport while its sender still accepts the member's frames,
+  unless its send outlasts that wait: the retirement goes on, the answer is
+  no longer owed, and it may meet a peer that no longer trusts the member
+  and drops it. For a placed member, whose runtime another host holds, the
+  retirement asks that host to do the same before it removes the member
+  from its peers' trust: the host ends what the member's session has
+  admitted, detaches the member's ingress, has the runtime send what the
+  session still owes and waits for those sends, for at most the same 10
+  seconds. The retirement waits for the host's answer for at most 15 seconds
+  (half of the 30 seconds a retire gives its caller) and goes on whatever
+  the answer is. A mob's destroy asks each placed member's host in the same
+  way before it cleans that member's wiring. A host that does not serve this request (it does not list
+  the feature `retirement_quiesce`) is not sent it: for a member placed on
+  such a host, and on a host that does not answer in time, the queued inputs
+  are ended only when the host releases the member at the archive, after the
+  trust is removed, and their answers can still reach nobody. A host that
+  answers the request late is recorded as unavailable and the retirement
+  goes on; the controller's next commands to that host queue behind the
+  host's work on the request. Where a placed spawn fails and is undone, the
+  host is asked in the same way before the undoing removes the member from
+  its peers' trust; an undoing whose host does not answer ends incomplete
+  with that trust in place, and a retire of the member takes it up again. A requester whose own queue is full and never drained for
+  that whole wait gets no answer from a retiring member. A peer's input that
+  the member accepts before its ingress is detached, while the retirement's
+  first cancels run or after them, is ended by the cancels that follow the
+  detach and is answered while the wire stands. One that had already started
+  a run is cancelled with its run and is answered the same way, by the
+  retirement's own send of what the session still owes. A frame that reaches
+  the member after the detach is never
+  admitted, and nothing is owed for it. The cancels run one
+  after another and each can take up to the bound of its pass, so over
+  several queued inputs the cancels and the wait can outlast those 30
+  seconds: the retire then answers that the retirement is in progress and
+  names its stage. From its durable start the retirement is the mob's own
+  and runs on to its end without another retire, the sends go on, and a
+  retire made while it runs is answered its stage at once.
+  The observer of an input's own end is a task nothing waits for, and it
+  claims before it sends. Its send is counted for the session from before
+  its claim until it returns, as the sends of a pass are, so the
+  retirement's wait covers it. An input that a run had taken when the
+  retirement cancelled the run, and an input recalled just before a
+  retirement, are ended by the run's terminal and by the recall, and that
+  observer sends their answers, when it gets to them. So after the
+  detach and the cancels that follow it the retirement has the runtime send
+  what the session still owes
+  (`MeerkatMachine::send_owed_peer_end_answers_before_wire_removal`) before
+  it waits, both within those 10 seconds: an answer the observer has not
+  claimed is claimed and sent by that pass, and one it has claimed is waited
+  for. The retirement hands that function the member's comms runtime. The
+  runtime holds none by then: a session's comms drain serves a comms runtime
+  only while the session's peer ingress is attached, and the pass of an
+  exact cancel and of a retire sends through the runtime that drain serves,
+  so after the ingress detach such a pass sends nothing. A comms runtime that
+  is not the session's sends nothing through the function, since every send
+  claims its answer through the runtime's own session first. The function
+  first ends the session for the records the runtime holds marked (a request
+  or a message whose input was abandoned with its effect already in the
+  session's history while the session lived on), so that their answers are
+  owed and sent while the wire stands; the retire that follows finds no
+  marked record left to end. It is for a retirement that ends the session: a
+  retirement that keeps the member's session for its next incarnation runs
+  neither it nor the wait. The function claims a send only where it can run
+  to its end: it sends in work the runtime's cleanup runtime owns and never
+  in its caller, so a caller's bound drops no claimed send; where that
+  cleanup runtime cannot be started it does nothing (no marked record is
+  ended, nothing is claimed), the answers the session owes stay owed, and
+  the retirement does not send them at this stage. It never reads what is
+  marked or owed without the session's mutation gate: where an end still
+  holds that gate when it is called, the call waits for it, within its
+  caller's bound (the retirement's bound for this stage) and, for its pass,
+  within the bound of a pass (a pass that waits past it sends nothing); on a
+  session that needs a durability reload such a wait can end at once. A host
+  that
+  detaches a session's peer ingress itself, ends the session and then takes
+  the wire away is to call it the same way, with the session's comms
+  runtime, and then wait.
+- The pass of a stop, of an unregister, of a destroy and of the sweep of a
+  retired runtime sends in work the runtime owns as well, and its sends are
+  not cut. The end waits for them for up to 5 seconds and goes on; the 5
+  seconds of a pass, a retire's and an exact cancel's too, are counted from
+  where the pass starts to wait for the session, not from the look-up of the
+  session before it. An answer
+  whose send is in flight then is already claimed: it is not owed any more,
+  its send is not repeated, and the end does not learn whether it reached
+  the peer. Such a send has no bound of the pass's own and stays with its
+  transport until the transport answers. Over a socket it ends at the
+  router's send budget (the configured acknowledgement timeout, 30 seconds
+  by default, and no bound where it is configured as zero). To a peer in the
+  same process whose queue is full it waits for room in that queue or for
+  the peer to go and has no bound of its own: one waiting task per claimed
+  answer stays while such a peer neither drains its queue nor goes, and the
+  end is not held by it. Where the runtime's own cleanup threads could not be started at all,
+  the sends run in the end itself, to their end. An answer a pass had not
+  reached stays owed and is sent at the next
+  end of the same registration, if one comes. The wait for a change to the
+  session that is under way when a pass starts counts in its bound: a pass
+  that waits past it sends nothing and leaves everything owed as it was.
+- An input whose run failed and that went back to its lane has not ended,
+  and the peer's record stands. Its delivery has no waiter left to observe a
+  later end: when it ends while its session lives on, its answer is owed and
+  is sent at the session's next end, if one comes. The same holds for an
+  input whose run a store fence gap suspended. Its waiter was answered at the
+  suspension, which is no end, and the run resumes in the same process with
+  the peer's record standing. A run suspended before a round of it committed
+  starts again from its inputs, and a failure of it sends the input back to
+  its lane as an ordinary run's does. A run suspended after a committed round
+  resumes from there, and when it fails its inputs end with it: the answer
+  for one the run had only staged is owed then and is sent at the session's
+  next end, if one comes, and one a committed round had applied keeps its
+  record until the session ends.
+- A session whose comms drain serves no runtime runs no pass.
+- A stop or an unregister that fails still runs its pass. The stop's cleanup
+  runs it whatever the cleanup answered. An unregister that fails after it
+  has stopped the session's comms drain starts its own as it fails, through
+  the runtime that drain served; a retry of that unregister finds the
+  drain's slot empty and sends nothing.
+- An end whose durable commit does not land sends nothing for the inputs it
+  would have ended: the store holds them as they were, and a registration
+  loaded from it may still run them. A destroy or a sweep of a retired
+  runtime runs no pass then. A stop or an unregister runs one, and on a
+  session that commits to a store the registration, which then needs a
+  durability reload, refuses its claims. A sweep that is refused before it
+  starts (the runtime is not retired, its registration is gone, or the
+  session is degraded) ends no input and runs no pass.
+- An end whose step fails after its durable commit (the archival of the
+  inputs it ended fails; for a destroy or a sweep also when the session's own
+  transition is not applied, or the publication of those inputs cannot be
+  prepared or fails) has failed, and its pass still runs. Where the archival
+  failed, a session that commits to a store needs a durability reload; having
+  degraded only after a committed end, it still applies the claim of an
+  answer it owes, and no other input, so the pass sends. An answer that pass
+  does not send (its transport refuses it, or the pass's bound is reached
+  first, which its wait for a change to the session that is under way counts
+  in) is discarded with the registration at the reload: no store holds
+  which answers were sent, so the registration loaded in its place cannot owe
+  them again. Where a commit of an unregister after its sweep's commit does
+  not land, the session needs an ordinary durability reload, since a commit
+  of its own is missing: it refuses the pass's claims, nothing is sent though
+  the end is in the store, and the answers are discarded with the
+  registration at the reload.
+- An archive of a session that has no registration in the process retires a
+  registration loaded from the store for the archive. It holds no record of
+  the peers the session's inputs came from, and it is removed again before
+  the pass, which then sends nothing.
+- Degraded reload. A registration that needs a durability reload is discarded
+  with no stop, retire or unregister, and the senders of the inputs it had
+  accepted read nothing: nothing is sent at the discard, and the registration
+  loaded from the store in its place holds no record of the peers those
+  inputs came from, so it owes nothing when it ends them. This is a limit of
+  the same class as a restart.
 
 ## Inbox
 
@@ -954,7 +1643,10 @@ let (tools_with_comms, usage_instructions) =
 
 This composes the base tool dispatcher with a `CommsToolSurface` (built from
 `CommsToolMaterial`) via `DynamicToolComposite`, registering `send_message`,
-`reply_to_peer`, `send_request`, `send_response`, and `peers`.
+`reply_to_peer`, `send_request`, `send_response`, `peers`, and `send_status`.
+It attaches no acknowledgement authority, so `acknowledge_arrival` is not
+offered by a surface composed this way: `AgentFactory` attaches one when it
+builds a session over runtime bindings its `MeerkatMachine` prepared.
 </Accordion>
 
 <Accordion title="Using AgentFactory">

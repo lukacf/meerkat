@@ -39,6 +39,8 @@ pub(crate) enum PageRead {
     Ready,
     Snapshot,
     Evidence,
+    /// The orders the bound actor is a party of (order_service.rs).
+    Orders,
 }
 
 impl PageRead {
@@ -48,6 +50,7 @@ impl PageRead {
             Self::Ready => "ready",
             Self::Snapshot => "snapshot",
             Self::Evidence => "evidence",
+            Self::Orders => "orders",
         }
     }
 }

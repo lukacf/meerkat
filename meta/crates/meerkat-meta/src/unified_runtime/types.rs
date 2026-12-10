@@ -1225,6 +1225,7 @@ impl Display for ErrorEvent {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod tests {
     use super::*;
 

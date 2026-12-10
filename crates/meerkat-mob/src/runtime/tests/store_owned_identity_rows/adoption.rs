@@ -1037,6 +1037,51 @@ async fn an_adopted_roster_member_carries_its_rows_labels_on_a_host_that_compose
     builds_with_labels(&mob, "listed", &session, &adopted.labels).await;
 }
 
+/// Row (RED): the STORED roster of a member adopted from a roster spec
+/// reads its row's labels, as its loaded roster entry does from the
+/// adoption on, while the member's last seat row is the one the adoption
+/// found. A cold read of the store's roster builds nothing and asks no
+/// mob.
+///
+/// RED on the old tree: the cold row carries the labels the member was
+/// seated with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_stored_roster_reads_an_adopted_roster_members_row_labels() {
+    let mob = StoreOwnedMob::new("stored-roster-adopted").await;
+    mob.service.set_keep_alive_turns_complete_immediately(true);
+    mob.declare(&["listed"]).await;
+    let seated_with = mob.spawn_row("listed").await.labels;
+    let adopted = spec("listed", "worker");
+    committed(
+        mob.adopt(
+            "adopt-listed",
+            "listed",
+            AdoptionSource::roster(adopted.clone()),
+        )
+        .await,
+    );
+    assert_ne!(
+        seated_with, adopted.labels,
+        "the row's labels differ from the seat row's"
+    );
+    let stored = mob
+        .storage
+        .stored_roster(mob.handle.mob_id())
+        .await
+        .expect("the stored roster");
+    let cold = stored
+        .iter()
+        .find(|member| member.agent_identity == id("listed"))
+        .expect("the stored row");
+    println!("ROW the adopted member's stored labels {:?}", cold.labels);
+    assert_eq!(
+        cold.labels,
+        seat(&mob, "listed").await.labels,
+        "the stored row reads what the loaded roster entry reads"
+    );
+    assert_eq!(cold.labels, adopted.labels, "the adopted row's labels");
+}
+
 /// Leave `name`'s row as a release before this one wrote it at an adoption:
 /// with no record that its seat is owed a label restamp.
 async fn leave_the_row_as_an_earlier_release_wrote_it(mob: &StoreOwnedMob, name: &str) {

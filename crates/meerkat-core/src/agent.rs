@@ -21,6 +21,9 @@ mod entered_operation;
 #[cfg(test)]
 mod entered_operation_tests;
 mod extraction;
+mod guidance_run_start;
+#[cfg(all(test, feature = "workspace-tests"))]
+mod guidance_run_start_tests;
 mod hook_impl;
 #[cfg(all(test, feature = "workspace-tests"))]
 mod hooks_behavior_tests;
@@ -34,6 +37,8 @@ mod operator_instruction_run_start_tests;
 #[cfg(all(test, feature = "workspace-tests"))]
 mod operator_instruction_turn_tests;
 pub(crate) mod reasoning_preference;
+#[cfg(all(test, feature = "workspace-tests"))]
+mod refusal_warning_capture;
 pub(crate) mod request_reasoning_effort;
 #[cfg(all(test, feature = "workspace-tests"))]
 mod request_reasoning_effort_tests;
@@ -181,6 +186,18 @@ pub trait AgentLlmRequestAttempt: Send + Sync {
         &self,
         assistant_message_id: crate::types::AssistantMessageId,
     ) -> Result<LlmStreamResult, AgentError>;
+
+    /// Dispatch with a run-local counter. An implementation that cannot
+    /// observe physical sends still serves the request, but cannot report an
+    /// exact count. A decorator forwards both the id and the counter.
+    async fn stream_response_counted(
+        &self,
+        assistant_message_id: crate::types::AssistantMessageId,
+        counter: &crate::ModelRequestCounter,
+    ) -> Result<LlmStreamResult, AgentError> {
+        counter.mark_unobserved();
+        self.stream_response(assistant_message_id).await
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,6 +281,32 @@ pub trait AgentLlmClient: Send + Sync {
     fn reasoning_route(&self) -> Option<crate::ReasoningRouteObservation> {
         None
     }
+
+    /// Observe held diagnostics after a strict judgment finds the selected
+    /// route's reasoning levels unavailable. A backend reports what it holds
+    /// and must return immediately: no waiting, blocking, credential
+    /// preparation or inference request.
+    /// Passive route observations and speculative probes do not invoke this
+    /// operation. Decorators forward it to their selected serving client.
+    fn on_reasoning_effort_unavailable(&self) -> crate::ReasoningEffortUnavailable {
+        crate::ReasoningEffortUnavailable::default()
+    }
+
+    /// Bring the source of this client's reasoning levels up to date, once,
+    /// before a run is refused because that source cannot be read now (the
+    /// account's model list is not loaded). A level that is refused prepares
+    /// no request, so without this nothing reads a sign-in renewed since, or
+    /// a list that could be loaded by now, and the same request would be
+    /// refused for ever. A backend whose levels come from account state does
+    /// here what preparing a request does for its credential and its
+    /// account's list, and nothing more: it may read the stored sign-in,
+    /// exchange it and load the list; it sends no inference request and
+    /// acquires no credential a request would not. It reports nothing: the
+    /// level is judged again after it, and
+    /// [`Self::on_reasoning_effort_unavailable`] says why a source is still
+    /// unreadable. The default does nothing. Decorators forward it to their
+    /// selected serving client.
+    async fn refresh_reasoning_effort_source(&self) {}
 
     /// The provider tag this client applies to a request that carries none:
     /// its own default fields, which a request's own tag replaces as a
@@ -388,6 +431,32 @@ pub trait AgentLlmClient: Send + Sync {
         }
         self.stream_response(messages, tools, max_tokens, temperature, provider_params)
             .await
+    }
+
+    /// The request-local (non-transcript) path with physical dispatch accounting.
+    /// A wrapper forwards the counter with the request to its selected client.
+    /// Legacy clients still run, but do not invent physical transport evidence.
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_response_authorized_counted(
+        &self,
+        messages: &[Message],
+        tools: &[Arc<ToolDef>],
+        max_tokens: u32,
+        temperature: Option<f32>,
+        provider_params: Option<&ProviderParamsOverride>,
+        authorization: Option<crate::LlmRequestAuthorization>,
+        counter: &crate::ModelRequestCounter,
+    ) -> Result<LlmStreamResult, AgentError> {
+        counter.mark_unobserved();
+        self.stream_response_authorized(
+            messages,
+            tools,
+            max_tokens,
+            temperature,
+            provider_params,
+            authorization,
+        )
+        .await
     }
 
     /// Measure the exact provider-lowered JSON request body for this invocation.
@@ -695,6 +764,51 @@ impl StickyModelFallbackActivationProof {
     }
 }
 
+/// Settle the tool-use blocks of an assistant message whose arguments are
+/// refused where they enter the session: the blocks of a fresh response, and
+/// the staged blocks of a round its run resumes.
+///
+/// A block whose call is already in `refused`, and every block whose
+/// arguments use a key the JSON layer reserves for itself or nest deeper
+/// than a session keeps, keeps its id and name with an empty argument
+/// object, so nothing refused is stored, replayed or dispatched. A call
+/// found here is added to `refused` under its id, and one warning is logged
+/// for it: the fact and the size of its arguments.
+///
+/// Provider tool content of the same message that has such a fault cannot be
+/// refused: the provider has run its tool. It is kept as its JSON text
+/// ([`crate::JsonEntryFault::keep_provider_tool_content_as_text`]), with one
+/// warning, so the message is stored and read back as it is.
+pub(crate) fn settle_refused_tool_use_blocks(
+    blocks: &mut [AssistantBlock],
+    refused: &mut std::collections::BTreeMap<String, crate::ToolArgumentsRefusal>,
+) -> Result<(), serde_json::Error> {
+    for block in blocks {
+        let (id, args) = match block {
+            AssistantBlock::ToolUse { id, args, .. } => (id, args),
+            AssistantBlock::ServerToolContent { kind, content, .. } => {
+                if let Some((fault, content_bytes)) =
+                    crate::JsonEntryFault::keep_provider_tool_content_as_text(content)?
+                {
+                    fault.warn_provider_tool_content_kept_as_text(kind, content_bytes);
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        if !refused.contains_key(id.as_str()) {
+            let Some(found) = crate::RefusedToolArguments::of_raw_json(id.as_str(), args) else {
+                continue;
+            };
+            found.log();
+            let (tool_use_id, refusal) = found.into_parts();
+            refused.insert(tool_use_id, refusal);
+        }
+        *args = serde_json::value::RawValue::from_string("{}".to_string())?;
+    }
+    Ok(())
+}
+
 /// Result of streaming from the LLM
 pub struct LlmStreamResult {
     blocks: Vec<AssistantBlock>,
@@ -702,6 +816,7 @@ pub struct LlmStreamResult {
     usage: Usage,
     cache_breakpoint_claims: Vec<crate::ProviderCacheBreakpointClaim>,
     stop_detail: Option<Box<crate::types::ProviderStopDetail>>,
+    refused_tool_arguments: Vec<crate::RefusedToolArguments>,
 }
 
 impl LlmStreamResult {
@@ -712,7 +827,53 @@ impl LlmStreamResult {
             usage,
             cache_breakpoint_claims: Vec::new(),
             stop_detail: None,
+            refused_tool_arguments: Vec::new(),
         }
+    }
+
+    /// Report the tool calls of this response whose arguments were refused
+    /// where they entered: the client could not carry them into the call's
+    /// block. The agent loop answers each with an invalid-arguments tool
+    /// error in place of dispatching it. A consumer that ignores the report
+    /// gets, for such a call, a block whose arguments are not an object and
+    /// cannot be dispatched.
+    pub fn with_refused_tool_arguments(
+        mut self,
+        refused_tool_arguments: Vec<crate::RefusedToolArguments>,
+    ) -> Self {
+        self.refused_tool_arguments = refused_tool_arguments;
+        self
+    }
+
+    /// The tool calls of this response reported as refused
+    /// ([`Self::with_refused_tool_arguments`]). A consumer that ignores them
+    /// gets, for each, a block whose arguments are not an object and cannot
+    /// be dispatched.
+    pub fn refused_tool_arguments(&self) -> &[crate::RefusedToolArguments] {
+        &self.refused_tool_arguments
+    }
+
+    /// Settle the tool calls of this response whose arguments are refused
+    /// where they enter the session: the calls reported with the response
+    /// ([`Self::with_refused_tool_arguments`]), and every call whose
+    /// arguments use a key the JSON layer reserves for itself.
+    ///
+    /// Each refused call stays in the response under its id and name with an
+    /// empty argument object, so nothing refused is stored, replayed or
+    /// dispatched, and one warning is logged for it: the fact and the size
+    /// of its arguments. The refusals are returned by call id.
+    pub(crate) fn settle_refused_tool_arguments(
+        &mut self,
+    ) -> Result<std::collections::BTreeMap<String, crate::ToolArgumentsRefusal>, serde_json::Error>
+    {
+        let mut refused = std::collections::BTreeMap::new();
+        for reported in std::mem::take(&mut self.refused_tool_arguments) {
+            reported.log();
+            let (tool_use_id, refusal) = reported.into_parts();
+            refused.insert(tool_use_id, refusal);
+        }
+        settle_refused_tool_use_blocks(&mut self.blocks, &mut refused)?;
+        Ok(refused)
     }
 
     /// The provider's own account of why it stopped, carried to the caller
@@ -1802,9 +1963,11 @@ impl ToolDispatchContext {
     /// When the dispatcher of this call started the timer its deadline
     /// counts from: the agent loop sets it for every call it dispatches,
     /// before the call's plan is resolved and before the call waits for a
-    /// dispatch slot. A tool that owns its wait reads it to end before that
-    /// deadline, whatever time the call spent before it reached the tool.
-    /// `None` when the dispatcher did not say.
+    /// dispatch slot. It is one instant for all the calls the loop
+    /// dispatches together (the tool calls of one answer of the model). A
+    /// tool that owns its wait reads it to end before that deadline,
+    /// whatever time the call spent before it reached the tool. `None` when
+    /// the dispatcher did not say.
     pub const fn dispatch_started(&self) -> Option<crate::time_compat::Instant> {
         self.dispatch_started
     }
@@ -3528,8 +3691,9 @@ fn validate_fenced_root_dispatch<T: AgentToolDispatcher + ?Sized + 'static>(
 }
 
 /// Under governed work, a comms or memory tool's plan must carry targets of
-/// its owner's kind only: a peer delivery or the peer directory for comms,
-/// a memory operation for memory. Those owners attach one to every plan
+/// its owner's kind only: a peer delivery, the peer directory, an arrival
+/// acknowledgement or a read of the session's own send for comms, a memory
+/// operation for memory. Those owners attach one to every plan
 /// they resolve and require it again at their leaf, which they can do only
 /// when every wrapper forwards the dispatch context to them. A plan without
 /// one was resolved by a wrapper that did not forward the owner's plan
@@ -3557,6 +3721,8 @@ fn require_owner_target_for_targeted_sources<T: AgentToolDispatcher + ?Sized>(
                 target,
                 crate::ToolOperationTarget::PeerSend { .. }
                     | crate::ToolOperationTarget::PeerDirectoryRead
+                    | crate::ToolOperationTarget::PeerArrivalAcknowledge
+                    | crate::ToolOperationTarget::PeerSendRead
             )
         },
         crate::types::ToolSourceKind::Memory => {
@@ -4715,10 +4881,28 @@ impl<T: AgentToolDispatcher + ?Sized + 'static> AgentToolDispatcher for Filtered
 
     fn tool_catalog(&self) -> Arc<[ToolCatalogEntry]> {
         if !self.inner.tool_catalog_capabilities().exact_catalog {
+            // The inner reports no exact catalog: the listing is the
+            // filtered tool list, as inline session entries. A tool's
+            // execution contract is the one the inner's own catalog states
+            // for that name, and the default where it states none.
+            let stated = self.inner.tool_catalog();
+            let mut contracts: std::collections::HashMap<&str, &crate::ToolExecutionContract> =
+                std::collections::HashMap::new();
+            for entry in stated.iter() {
+                contracts
+                    .entry(entry.tool.name.as_str())
+                    .or_insert(&entry.execution);
+            }
             return self
                 .tools()
                 .iter()
-                .map(|tool| ToolCatalogEntry::session_inline(Arc::clone(tool), true))
+                .map(|tool| {
+                    let entry = ToolCatalogEntry::session_inline(Arc::clone(tool), true);
+                    match contracts.get(tool.name.as_str()) {
+                        Some(contract) => entry.with_execution_contract((*contract).clone()),
+                        None => entry,
+                    }
+                })
                 .collect::<Vec<_>>()
                 .into();
         }
@@ -5084,6 +5268,21 @@ pub trait CommsRuntime: Send + Sync {
         None
     }
 
+    /// Let listeners that were bound with their accept held begin to accept.
+    ///
+    /// A host that restores a session's trust rows after the session is built
+    /// asks the build to hold the accept of the session's comms listeners
+    /// ([`crate::SessionRuntimeBindings::request_peer_listener_hold`]): the
+    /// listeners are bound, so the address is the session's, and a connection
+    /// made meanwhile waits in the listener's queue. The host calls this once
+    /// the rows are in, and the waiting connections are served. An envelope
+    /// served before that would be judged against an empty trust store and
+    /// dropped, though its sender is trusted a moment later.
+    ///
+    /// Calling it again does nothing, and so does calling it on a runtime
+    /// whose listeners were never held or that has none: the default.
+    fn release_held_listeners(&self) {}
+
     /// Register a peer for admission-only trust without listing it in the
     /// directory.
     ///
@@ -5139,6 +5338,27 @@ pub trait CommsRuntime: Send + Sync {
         ))
     }
 
+    /// Record where a send to the trusted peer `peer` asks once when nothing
+    /// listens at that peer's own address: the wake contact of a peer that
+    /// is a member of a mob in another process (see
+    /// [`PeerWakeAsk`](crate::comms::PeerWakeAsk)). `None` clears it.
+    ///
+    /// The contact is not trusted by this call and gains no admission: it is
+    /// sent that one ask and nothing else. The record is in-memory runtime
+    /// state: a rebuilt runtime starts without it, and its host records it
+    /// again.
+    ///
+    /// Fails typed for runtimes that carry no outbound socket comms.
+    fn set_peer_wake_contact(
+        &self,
+        _peer: crate::comms::PeerId,
+        _contact: Option<crate::comms::TrustedPeerDescriptor>,
+    ) -> Result<(), SendError> {
+        Err(SendError::Unsupported(
+            "peer wake contacts are not supported by this CommsRuntime".to_string(),
+        ))
+    }
+
     /// Dispatch a canonical comms command.
     async fn send(&self, _cmd: CommsCommand) -> Result<SendReceipt, SendError> {
         Err(SendError::Unsupported(
@@ -5163,6 +5383,33 @@ pub trait CommsRuntime: Send + Sync {
     ) -> Result<SendReceipt, SendError> {
         let _ = origin;
         self.send(cmd).await
+    }
+
+    /// Dispatch a peer message command together with its optional delivery
+    /// marks ([`crate::comms::PeerMessageMarks`]: a brief, its attachments)
+    /// and the origin of the governed work that sends it, if any. A runtime
+    /// that carries marks sends them signed in the message's envelope, and
+    /// its receipt says, for each mark, what the sender knows of its
+    /// delivery.
+    ///
+    /// With no mark this is [`Self::send_with_governed_origin`]. The default
+    /// refuses a marked send as unsupported, so a runtime that does not carry
+    /// marks never sends a marked message without them.
+    async fn send_marked(
+        &self,
+        cmd: CommsCommand,
+        marks: crate::comms::PeerMessageMarks,
+        origin: Option<crate::GovernedSendOrigin>,
+    ) -> Result<crate::comms::MarkedSendReceipt, SendError> {
+        if marks.is_empty() {
+            return self
+                .send_with_governed_origin(cmd, origin)
+                .await
+                .map(crate::comms::MarkedSendReceipt::unmarked);
+        }
+        Err(SendError::Unsupported(
+            "delivery marks not supported by this CommsRuntime".to_string(),
+        ))
     }
 
     #[doc(hidden)]
@@ -5229,6 +5476,32 @@ pub trait CommsRuntime: Send + Sync {
         None
     }
 
+    /// Give back a sender that [`Self::interaction_subscriber`] took, for a
+    /// delivery that was not admitted and is kept.
+    ///
+    /// The lookup removes the sender. A caller that takes it and then cannot
+    /// admit the delivery would leave the admission of the kept delivery
+    /// without one, and the stream would end without the terminal event of a
+    /// run that completed. A runtime that keeps interaction streams puts the
+    /// sender back while the stream still stands, so the lookup made for the
+    /// kept delivery finds it; a stream that ended meanwhile gets nothing
+    /// back. A runtime that hands out an event injector also puts back the
+    /// sender of a subscription that injector made without a stream, while
+    /// the subscription's receiver still listens. The default drops the
+    /// sender, which is right for a runtime that keeps no streams. A runtime
+    /// that hands out stream senders from the lookup implements this method:
+    /// with the default the sender is dropped, and nothing in the drain then
+    /// ends the stream of a kept delivery, since a completion that arrives
+    /// with no sender to carry it ends no stream; how that stream ends is the
+    /// runtime's own. A runtime that wraps another forwards this method as it
+    /// forwards the lookup.
+    fn return_interaction_subscriber(
+        &self,
+        _id: &crate::interaction::InteractionId,
+        _subscriber: tokio::sync::mpsc::Sender<crate::event::AgentEvent>,
+    ) {
+    }
+
     /// Take and clear the one-shot sender for an interaction-scoped stream.
     fn take_interaction_stream_sender(
         &self,
@@ -5253,6 +5526,30 @@ pub trait CommsRuntime: Send + Sync {
         _id: &crate::interaction::InteractionId,
         _reason: crate::InteractionStreamAbandonReason,
     ) {
+    }
+
+    /// Answer the peer that sent the accepted peer input `in_reply_to` (a
+    /// request or a plain message) which ended at this runtime before a run
+    /// finished with it: one terminal reply "failed", in reply to that
+    /// interaction, whose result says how the input ended
+    /// ([`crate::PeerInputEndOutcome::answer_result`]).
+    ///
+    /// The session's machine decides whether an answer is owed, to whom and
+    /// for which end ([`crate::handles::PeerInteractionHandle::end_answer_owed`]);
+    /// a caller names only the interaction. The owed entry is claimed before
+    /// any transport, so the answer is sent at most once: a send the
+    /// transport refuses (the peer is no longer trusted, for one) is not
+    /// repeated, and nothing is sent later. It is not a model's reply and
+    /// does not go through the reply path a model's tool uses.
+    ///
+    /// The default sends nothing.
+    async fn send_peer_input_end_answer(
+        &self,
+        _in_reply_to: crate::interaction::InteractionId,
+    ) -> Result<SendReceipt, SendError> {
+        Err(SendError::Unsupported(
+            "this CommsRuntime answers no peer input that ended unfinished".to_string(),
+        ))
     }
 
     /// Access the session's peer-interaction DSL handle (W1-A).
@@ -5340,6 +5637,59 @@ pub trait CommsRuntime: Send + Sync {
         Err(CommsCapabilityError::Unsupported(
             "peer_ingress_queue_snapshot".to_string(),
         ))
+    }
+
+    /// Snapshot the peer-ingress queue with when each queued item entered
+    /// it and what it handed off, in one reading, without draining it.
+    ///
+    /// This is the read to use for a member's inbox: its answer holds the
+    /// queued surface exactly as [`Self::peer_ingress_queue_snapshot`]
+    /// answers it, and beside it the clocks, the queue's bound and the
+    /// delivered record. It is a read-only projection: nothing in it can
+    /// authorize queue mutation.
+    async fn peer_ingress_inbox_snapshot(
+        &self,
+    ) -> Result<crate::interaction::PeerIngressInboxSnapshot, CommsCapabilityError> {
+        Err(CommsCapabilityError::Unsupported(
+            "peer_ingress_inbox_snapshot".to_string(),
+        ))
+    }
+
+    /// Read what became of a send this runtime's session made, by the id the
+    /// send returned (the envelope id; a request's interaction id is the
+    /// same id).
+    ///
+    /// The session's machine says whether it made such a send, to whom and
+    /// when ([`crate::handles::PeerInteractionHandle::peer_send_record`]).
+    /// For a recorded send the runtime asks the addressee one signed
+    /// question over the wire the send went over, and the addressee's
+    /// runtime answers from the row it keeps for the input, to the verified
+    /// signer only. The question is a read: it delivers nothing to the
+    /// receiving agent and queues nothing for it. When the addressee cannot
+    /// be asked, the answer carries the last state this session recorded
+    /// and says why. A send this session has no record of is
+    /// [`crate::PeerSendRead::NotRecorded`], and nothing is asked of anyone.
+    ///
+    /// The default knows no sends.
+    async fn peer_send_read(
+        &self,
+        _envelope_id: uuid::Uuid,
+    ) -> Result<crate::PeerSendRead, CommsCapabilityError> {
+        Err(CommsCapabilityError::Unsupported(
+            "peer_send_read".to_string(),
+        ))
+    }
+
+    /// Install the source this runtime answers peers' reads from: the
+    /// session runtime's own input rows
+    /// ([`crate::ReceivedPeerInputStatusSource`]). Until one is installed a
+    /// peer's question is answered "cannot answer".
+    ///
+    /// The default installs nothing.
+    fn install_received_peer_input_status_source(
+        &self,
+        _source: Arc<dyn crate::ReceivedPeerInputStatusSource>,
+    ) {
     }
 
     /// Snapshot the current peer runtime surface for read-only diagnostics.
@@ -5524,6 +5874,8 @@ pub(crate) struct SuspendedRunUsage {
     pub(crate) run_id: RunId,
     pub(crate) baseline: crate::types::Usage,
     pub(crate) rows: Vec<crate::types::TurnUsage>,
+    /// The dispatch account for a counted warm continuation. Never persisted.
+    pub(crate) model_request_counter: Option<crate::ModelRequestCounter>,
     /// The suspended run's `reasoning_effort` report so far.
     pub(crate) reasoning_effort: Option<crate::ReasoningEffortReport>,
     /// Set once this run's staged callback results are applied.
@@ -5538,11 +5890,16 @@ pub(crate) struct SuspendedRunUsage {
 /// A dropped run's terminal is published from these facts, per sink: to a
 /// sink that got no terminal yet, and only when that sink saw the run start
 /// (or the run announces no start). The tap and the stream therefore each see
-/// at most one terminal, and never a terminal without its start.
+/// at most one terminal, and never a terminal without its start. A run that
+/// will publish its start and is dropped while it waits before it (its level
+/// source is being brought up to date) has shown no sink a start, so it owes
+/// none a terminal.
 #[derive(Debug, Default)]
 pub(crate) struct RunLifecyclePublication {
     /// The run publishes `RunStarted`.
     start_announced: std::sync::atomic::AtomicBool,
+    /// The run will publish its start and is waiting before it.
+    start_pending: std::sync::atomic::AtomicBool,
     started_tapped: std::sync::atomic::AtomicBool,
     started_streamed: std::sync::atomic::AtomicBool,
     terminal_tapped: std::sync::atomic::AtomicBool,
@@ -5582,6 +5939,14 @@ impl RunLifecyclePublication {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// The run waits before the start it will publish (`true`), or that
+    /// wait is over (`false`): the run then publishes its start, or ends
+    /// refused with its terminal and no start.
+    pub(crate) fn set_start_pending(&self, pending: bool) {
+        self.start_pending
+            .store(pending, std::sync::atomic::Ordering::Release);
+    }
+
     pub(crate) fn mark_tapped(&self, event: RunLifecycleEvent) {
         self.flag(event, false)
             .store(true, std::sync::atomic::Ordering::Release);
@@ -5594,7 +5959,7 @@ impl RunLifecyclePublication {
 
     /// Where a terminal for a run whose future was dropped is still owed.
     pub(crate) fn owed_terminal(&self) -> OwedRunTerminal {
-        let announced = Self::load(&self.start_announced);
+        let announced = Self::load(&self.start_announced) || Self::load(&self.start_pending);
         OwedRunTerminal {
             tap: !Self::load(&self.terminal_tapped)
                 && (Self::load(&self.started_tapped) || !announced),
@@ -5714,6 +6079,8 @@ where
     pub(crate) run_usage_baseline: crate::types::Usage,
     /// Per-request usage recorded during the current run.
     pub(crate) run_request_usage: Vec<crate::types::TurnUsage>,
+    /// Present only while a counted run owns this agent. Not stored on a client.
+    pub(crate) run_model_request_counter: Option<crate::ModelRequestCounter>,
     /// What the current run sent for the session's provider-neutral
     /// `reasoning_effort` level: one row per distinct resolution with its
     /// request count. `None` until a request carries the level.
@@ -5762,6 +6129,14 @@ where
     /// Skill references to resolve and inject for the next turn.
     /// Set by surfaces before calling `run()`, consumed on run start.
     pub pending_skill_references: Option<Vec<crate::skills::SkillKey>>,
+    /// The product guidance this agent's build matched to its session
+    /// (`agent::guidance_run_start`): what a fresh run start gives the
+    /// session while the session's guidance state says it is due. Empty
+    /// for a build that matched none.
+    pub(crate) product_guidance: Vec<crate::ProductGuidance>,
+    /// What this agent's build says of the run-start road, stated to the
+    /// session's document authority at every run start.
+    pub(crate) product_guidance_road: crate::GuidanceBuildRoad,
     /// Per-interaction event tap for streaming events to subscribers.
     pub(crate) event_tap: crate::event_tap::EventTap,
     /// Per-instance measurement callback, absent from ordinary builds and
@@ -5806,6 +6181,11 @@ where
     /// The staged round a resumed run takes over at its first model
     /// boundary, set by [`Agent::resume_run`] and consumed there.
     pub(crate) pending_resumed_round: Option<state::ResumedToolRound>,
+    /// The declaration of no action a resumed run's cursor carried from the
+    /// commit after its last round's tools, set when the run's cursor is
+    /// restored and consumed before the run's first model boundary: the run
+    /// ends as declared there. Run-local.
+    pub(crate) pending_resumed_no_action: Option<crate::no_action::KnownNoActionReason>,
     pub(crate) tool_application_observations:
         crate::tool_application::ToolApplicationInvocationOwner,
     /// Rows `[0, floor)` are committed in the durable store exactly as they
@@ -5921,12 +6301,10 @@ where
     /// (`Agent::conclude_run_start_operator_instructions`).
     pub(crate) unconcluded_run_start_instructions:
         Option<Box<instruction_run_start::UnconcludedRunStartInstructions>>,
-    /// Machine-terminal failure observed for the exact runtime run above.
-    /// Kept separate from the public `AgentError` so direct session surfaces
-    /// preserve their original typed errors while the runtime can commit a
-    /// failed-but-applied turn atomically.
-    pub(crate) runtime_terminal_failure_witness:
-        Option<Result<crate::TurnErrorMetadata, crate::error::AgentError>>,
+    /// Machine-terminal failure observed for this call, kept separate from
+    /// its returned `AgentError`. Only runtime-dispatched evidence can be
+    /// taken by the session runtime to commit a failed-but-applied turn.
+    runtime_terminal_failure_witness: Option<runner::RunTerminalFailureWitness>,
     /// Stable transcript identity for the active runtime-owned turn.
     pub(crate) active_transcript_identity: Option<crate::types::TranscriptMessageIdentity>,
     /// Request-only host context for the active runtime-owned logical turn.
@@ -6020,6 +6398,16 @@ where
     /// the choice for the run's `k`-th provider call, `Auto` once exhausted.
     /// Set and cleared with the overlay, so it is run-local by construction.
     pub(crate) turn_tool_choice_plan: Vec<crate::lifecycle::run_primitive::ToolChoice>,
+    /// Whether the host that started the current turn said it owes an
+    /// answer in a required form
+    /// ([`crate::service::TURN_OUTPUT_FORM_REQUIRED_CONTEXT_KEY`]). Lives
+    /// with the turn's overlay: set with it, cleared with it.
+    pub(crate) turn_output_form_required: bool,
+    /// Whether the runtime that started the current turn said it answers a
+    /// prompt a person or a caller sent
+    /// ([`crate::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY`]). Lives
+    /// with the turn's overlay: set with it, cleared with it.
+    pub(crate) turn_answers_operator_prompt: bool,
     /// Typed tool-execution policy (per-call timeouts + concurrency bound)
     /// applied to the normal LLM-driven tool dispatch loop. Populated by the
     /// composition seam via `AgentBuilder::with_tools_config`; defaults to
@@ -6477,6 +6865,51 @@ mod tests {
         assert!(matches!(result, Err(SendError::Unsupported(_))));
     }
 
+    /// A runtime that does not carry delivery marks refuses a marked send:
+    /// it never sends the message without them. Without a mark the marked
+    /// send is the plain send.
+    #[tokio::test]
+    async fn test_comms_runtime_default_refuses_a_marked_send_and_never_sends_it_unmarked() {
+        let runtime = NoopCommsRuntime {
+            notify: Arc::new(Notify::new()),
+        };
+        let command = || crate::comms::CommsCommand::PeerMessage {
+            to: crate::comms::PeerRoute::new(PeerId::new()),
+            body: "status".to_string(),
+            blocks: None,
+            content_taint: None,
+            handling_mode: crate::types::HandlingMode::Queue,
+            objective_id: None,
+            in_reply_to: None,
+        };
+        let marks = crate::comms::PeerMessageMarks::default().with_brief(crate::comms::PeerBrief {
+            topic: crate::comms::PeerBriefTopic::parse("status").expect("a topic"),
+        });
+
+        let marked =
+            <NoopCommsRuntime as CommsRuntime>::send_marked(&runtime, command(), marks, None).await;
+        let Err(SendError::Unsupported(reason)) = marked else {
+            panic!("a marked send must be refused as unsupported: {marked:?}");
+        };
+        assert!(reason.contains("delivery marks"), "{reason}");
+
+        // Without a mark it answers exactly as the plain send does.
+        let plain = <NoopCommsRuntime as CommsRuntime>::send(&runtime, command()).await;
+        let unmarked = <NoopCommsRuntime as CommsRuntime>::send_marked(
+            &runtime,
+            command(),
+            crate::comms::PeerMessageMarks::default(),
+            None,
+        )
+        .await;
+        assert_eq!(
+            unmarked
+                .map(|marked| marked.receipt)
+                .map_err(|e| e.to_string()),
+            plain.map_err(|e| e.to_string())
+        );
+    }
+
     /// T-12: bridge-reply waiter + declared-reply-endpoint trait defaults.
     /// `take_bridge_reply_waiter` → None (no registry),
     /// `has_bridge_reply_waiter` → false, and
@@ -6917,6 +7350,105 @@ mod tests {
         let payload: serde_json::Value =
             serde_json::from_str(&outcome.result.text_content()).unwrap();
         assert_eq!(payload["owner"], "filtered-hybrid-owner");
+    }
+
+    /// A name filter over a composite that reports no exact catalog: the
+    /// owner under the composite resolves its Detached plan through the
+    /// filter, and the filter's own catalog entry, which the agent validates
+    /// that plan against, holds the contract the composite's catalog states.
+    /// A tool the composite lists with the default contract keeps it.
+    #[test]
+    fn a_name_filter_over_a_composite_without_an_exact_catalog_holds_its_owners_contract() {
+        use crate::{
+            DetachedToolExecutionPolicy, IdempotencyScope, RestartClass, RunnerIdentity,
+            ToolDeadlineChain, ToolDeadlineContributor, ToolDeadlineOwner, ToolExecutionContract,
+            ToolExecutionMode, ToolExecutionResolutionContext,
+        };
+        use std::collections::BTreeSet;
+        use std::time::Duration;
+
+        let detached = DetachedToolExecutionPolicy::new(
+            RunnerIdentity::new("filtered-nested-owner", "v1").unwrap(),
+            RestartClass::NonResumable,
+            IdempotencyScope::InteractionAndArguments,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let contract = ToolExecutionContract::new(
+            BTreeSet::from([ToolExecutionMode::Fast, ToolExecutionMode::Detached]),
+            ToolExecutionMode::Fast,
+            None,
+            Some(detached),
+        )
+        .unwrap();
+        let owner: Arc<dyn AgentToolDispatcher> = Arc::new(HybridExecutionDispatcher {
+            catalog: Arc::from([crate::ToolCatalogEntry::session_inline(
+                Arc::new(ToolDef::new(
+                    "hybrid_scan",
+                    "filtered-nested-owner catalog",
+                    json!({"type": "object"}),
+                )),
+                true,
+            )
+            .with_execution_contract(contract.clone())]),
+        });
+        let inexact: Arc<dyn AgentToolDispatcher> = Arc::new(ContextAwareToolDispatcher);
+        let composite: Arc<dyn AgentToolDispatcher> =
+            Arc::new(crate::DynamicToolComposite::new(vec![owner, inexact]));
+        assert!(
+            !composite.tool_catalog_capabilities().exact_catalog,
+            "a composite with one child that reports no exact catalog reports none"
+        );
+        let dispatcher = FilteredToolDispatcher::new(composite, ["hybrid_scan", "inspect_context"]);
+
+        let args = serde_json::value::RawValue::from_string(r#"{"run_detached":true}"#.to_string())
+            .unwrap();
+        let call = ToolCallView {
+            id: "call-nested-hybrid",
+            name: "hybrid_scan",
+            args: &args,
+        };
+        let resolution = ToolExecutionResolutionContext::new(
+            ToolDeadlineChain::new(vec![ToolDeadlineContributor::finite(
+                ToolDeadlineOwner::CoreToolDispatch,
+                Duration::from_mins(10),
+            )])
+            .unwrap(),
+        );
+
+        let plan = dispatcher
+            .resolve_execution_plan(call, &ToolDispatchContext::default(), &resolution)
+            .expect("the owner resolves its plan through the composite and the filter");
+        assert_eq!(
+            plan.mode(),
+            ToolExecutionMode::Detached,
+            "the owner selects its Detached mode"
+        );
+        let catalog = dispatcher.tool_catalog();
+        let entry = catalog
+            .iter()
+            .find(|entry| entry.tool.name == "hybrid_scan")
+            .expect("the filter lists the owner's tool");
+        let validated = dispatcher.validate_resolved_execution_plan(call, &resolution, &plan);
+        assert_eq!(
+            entry.execution, contract,
+            "the filter's entry holds the contract its owner states; its validation of the \
+             Detached plan: {validated:?}"
+        );
+        assert!(
+            validated.is_ok(),
+            "the filter accepts the plan its owner resolved: {validated:?}"
+        );
+        let plain = catalog
+            .iter()
+            .find(|entry| entry.tool.name == "inspect_context")
+            .expect("the filter lists the other child's tool");
+        assert_eq!(
+            plain.execution,
+            ToolExecutionContract::default(),
+            "a tool listed with the default contract keeps it"
+        );
+        assert!(plain.currently_callable());
     }
 
     #[test]

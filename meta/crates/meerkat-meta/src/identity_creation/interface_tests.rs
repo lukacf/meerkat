@@ -30,14 +30,13 @@ fn allow(changes: &[&str]) -> serde_json::Value {
 }
 
 fn entry(identity: &str) -> IdentityEntryFacts {
-    IdentityEntryFacts {
-        identity: identity.to_owned(),
-        spec_digest: digest(identity),
-        revision: Some(1),
-        profile: "worker".to_owned(),
-        authority_labels: BTreeMap::new(),
-        labels: BTreeMap::new(),
-    }
+    IdentityEntryFacts::new(
+        identity,
+        digest(identity),
+        Some(1),
+        "worker",
+        BTreeMap::new(),
+    )
 }
 
 fn spec(identity: &str) -> DurableAgentSpec {

@@ -52,6 +52,7 @@ from . import _rkat_rpc_digests
 from .errors import BinaryIntegrityError, CapabilityUnavailableError, MeerkatError
 from .event_envelope import parse_agent_event_envelope
 from .events import RealtimeMessageOrigin, Usage, _parse_usage
+from .guidance import SessionGuidanceStatus, parse_session_guidance_status
 from .instructions import (
     InstructionTarget,
     MobInstructionStatus,
@@ -63,6 +64,8 @@ from .instructions import (
     parse_session_instruction_status,
     parse_session_instruction_write_result,
 )
+from .member_inbox import parse_member_inbox
+from .no_action import parse_no_action_record
 from .reasoning_effort import ReasoningEffortLevel, parse_reasoning_effort_report
 from .generated.rpc_contracts import RpcRequest
 from .generated.types import (
@@ -84,6 +87,7 @@ from .generated.types import (
     ConfigWriteResult,
     CreateProfileParams,
     CreateScheduleRequest,
+    DecisionPresentationRequest,
     DeviceStartParams,
     EventsLatestCursorParams,
     EventsListSinceParams,
@@ -98,6 +102,7 @@ from .generated.types import (
     WireCompactionRequestOutcome,
     RecallInputResult,
     WireQueuedInputRecall,
+    WireNoActionRecord,
     ToolDispatchAdmissionSource,
     ToolDispatchSettlementFailure,
     ToolDispatchTerminalErrorKind,
@@ -152,6 +157,11 @@ from .generated.types import (
     MobStopMemberRunResult,
     MobCompactMemberParams,
     MobCompactMemberResult,
+    MobMemberInboxResult,
+    MobKeepNotRecorded,
+    MobReleaseMemberResult,
+    MobReportingMember,
+    MobRetireMemberResult,
     MobHostStatus,
     MobIdParams,
     MobIngressInteractionParams,
@@ -164,6 +174,8 @@ from .generated.types import (
     MetaJobProgressParams,
     MobMemberHistoryParams,
     MobMemberHistoryResult,
+    MobMemberJobParams,
+    MobMemberJobResult,
     MobMemberToolDeclarationParams,
     MobApplyMemberToolDeclarationParams,
     MobAdoptMemberIdentityDeclarationParams,
@@ -179,6 +191,7 @@ from .generated.types import (
     MobRevokeScopesParams,
     MobRestoreRetryResult,
     MobRotateSupervisorResult,
+    MobStandingResult,
     MobRouteInstallsResult,
     MobRunParams,
     MobRunResult,
@@ -238,6 +251,8 @@ from .generated.types import (
     WireMemberToolDeclaration,
     WorkEventsResult,
     WorkItemsResult,
+    WorkWaitStatusPage,
+    WorkWaitStatusRequest,
     WireLiveProviderInputLatency,
     WireLiveProviderInputLatencyReading,
 )
@@ -373,12 +388,21 @@ from .types import (
     TurnAuthBindingOverride,
     WorkGraphEvent,
     WorkGraphEventFilter,
+    WorkGraphFeedPage,
     WorkGraphIdParams,
     WorkGraphSnapshot,
     WorkGraphSnapshotFilter,
     WorkItem,
     WorkItemFilter,
+    WorkOrderFilter,
+    WorkOrderIdParams,
+    WorkOrderRead,
+    WorkOrdersResult,
+    WorkRegisterReadback,
+    WorkRegisterReadParams,
 )
+from .work_orders import parse_work_order, parse_work_orders_result
+from .work_register import parse_work_register_readback
 
 _logger = logging.getLogger(__name__)
 
@@ -731,6 +755,58 @@ def _mcp_auth_target(
 def _wire_params(value: Any) -> dict[str, Any]:
     converted = _wire_value(value)
     return converted if isinstance(converted, dict) else dict(converted)
+
+
+_SCHEDULE_OVERDUE_CHOICES = ("each", "latest_only")
+# The reference kinds a write may name, each with its one member.
+_SCHEDULE_WAKE_REFERENCE_MEMBERS = {"work_item": "id", "file": "path"}
+
+
+def _schedule_write_params(value: Any, method: str) -> dict[str, Any]:
+    """The params of a schedule write.
+
+    ``overdue`` and ``read_at_wake`` are closed on a write: an answer may
+    carry a choice or a reference kind a later release added and this SDK
+    reads it as it came, but it never sends one it does not know.
+    ``condition`` and ``successor`` are a string, or ``None`` on an update
+    to remove them.
+    """
+    params = _wire_params(value)
+    overdue = params.get("overdue")
+    if overdue is not None and overdue not in _SCHEDULE_OVERDUE_CHOICES:
+        raise MeerkatError(
+            "INVALID_ARGS",
+            f"{method}: overdue must be 'each' or 'latest_only'",
+        )
+    read_at_wake = params.get("read_at_wake")
+    if read_at_wake is not None:
+        if not isinstance(read_at_wake, list):
+            raise MeerkatError(
+                "INVALID_ARGS",
+                f"{method}: read_at_wake must be a list of references",
+            )
+        for reference in read_at_wake:
+            member = (
+                _SCHEDULE_WAKE_REFERENCE_MEMBERS.get(reference.get("kind"))
+                if isinstance(reference, dict)
+                else None
+            )
+            if (
+                member is None
+                or not isinstance(reference.get(member), str)
+                or set(reference) != {"kind", member}
+            ):
+                raise MeerkatError(
+                    "INVALID_ARGS",
+                    f"{method}: a read_at_wake reference is "
+                    "{'kind': 'work_item', 'id': ...} or "
+                    "{'kind': 'file', 'path': ...}",
+                )
+    for name in ("condition", "successor"):
+        member_value = params.get(name)
+        if member_value is not None and not isinstance(member_value, str):
+            raise MeerkatError("INVALID_ARGS", f"{method}: {name} must be a string")
+    return params
 
 
 def _normalize_mob_wire_members_batch_edge(
@@ -1672,7 +1748,7 @@ class MeerkatClient:
 
             session = await client.create_session(
                 "Summarise this project",
-                model="claude-sonnet-4-5",
+                model="claude-sonnet-5-5",
             )
             print(session.text)
         """
@@ -1869,7 +1945,7 @@ class MeerkatClient:
 
             deferred = await client.create_deferred_session(
                 "Summarise this project",
-                model="claude-sonnet-4-5",
+                model="claude-sonnet-5-5",
             )
             result = await deferred.start_turn("Begin")
         """
@@ -2125,6 +2201,43 @@ class MeerkatClient:
         result = await self._request("session/input_status", params)
         state = result.get("state")
         return state if isinstance(state, dict) else None
+
+    async def no_action_record(
+        self,
+        session_id: str,
+        *,
+        run_id: str | None = None,
+    ) -> WireNoActionRecord | None:
+        """Read the session's record of a run that ended by declaring no action.
+
+        The answer is the record, with the id of its run (``run_id``) beside
+        the declared ``reason``, or ``None``. With ``run_id`` given, the
+        record is answered only if it is that run's; another run's record is
+        never answered in its place. Without it, the answer is the one
+        record the session's stored document holds, and its ``run_id`` says
+        which run that is: compare it with the run you mean. A later run
+        that has stored nothing and that the answering server does not host
+        is not known to the read, so the record can name an earlier run
+        than the session's newest.
+
+        ``None`` means that nothing is on record for the question asked: the
+        run did not declare, or the session holds no record for that run.
+        The answer does not tell the two apart. A session whose first turn
+        has not run answers ``None``; an unknown session is refused as any
+        other read of it.
+
+        ``reason`` is the word the server sent, unchanged. The words this
+        SDK knows are :data:`~meerkat.NO_ACTION_REASONS`; a word outside
+        them is a reason a later server added, not an error. The record
+        shows the session's stored document; it does not say who wrote it.
+        """
+        params: dict[str, Any] = {"session_id": session_id}
+        if run_id is not None:
+            params["run_id"] = run_id
+        result = await self._request("session/no_action_record", params)
+        return parse_no_action_record(
+            result.get("record"), "Invalid session/no_action_record response"
+        )
 
     async def read_session_history(
         self,
@@ -2412,6 +2525,17 @@ class MeerkatClient:
             raw, "Invalid session/instruction_status response"
         )
 
+    async def session_guidance_status(self, session_id: str) -> SessionGuidanceStatus:
+        """Read where a session stands with each guidance the product gives
+        it (see :mod:`meerkat.guidance`), from its committed document, without
+        materializing the session."""
+        raw = await self._request(
+            "session/guidance_status", {"session_id": session_id}
+        )
+        return parse_session_guidance_status(
+            raw, "Invalid session/guidance_status response"
+        )
+
     async def set_mob_instruction(
         self,
         mob_id: str,
@@ -2618,6 +2742,21 @@ class MeerkatClient:
         result = MeerkatClient._require_dict(raw, "result", context)
         return JobsGetResult(
             job=MeerkatClient._parse_job_summary(result.get("job"), context)
+        )
+
+    @staticmethod
+    def _parse_mob_member_job_result(raw: Any, context: str) -> MobMemberJobResult:
+        result = MeerkatClient._require_dict(raw, "result", context)
+        cancel_cause = result.get("cancel_cause")
+        # The cause vocabulary may grow: any word is kept as it came.
+        if cancel_cause is not None and not isinstance(cancel_cause, str):
+            raise MeerkatError(
+                "INVALID_RESPONSE",
+                f"{context}: cancel_cause must be a string",
+            )
+        return MobMemberJobResult(
+            job=MeerkatClient._parse_job_summary(result.get("job"), context),
+            cancel_cause=cancel_cause,
         )
 
     async def jobs_get(self, params: JobsGetParams) -> JobsGetResult:
@@ -3162,7 +3301,9 @@ class MeerkatClient:
             return await self._request("decision/rendering", params)
 
     async def present_decision(
-        self, decision_id: str, presentation: dict[str, Any]
+        self,
+        decision_id: str,
+        presentation: DecisionPresentationRequest | dict[str, Any],
     ) -> dict[str, Any]:
         """Record what a host presenter showed of a durable decision.
 
@@ -3173,14 +3314,27 @@ class MeerkatClient:
         ``at_ms``; a summary a surface with a size limit showed adds the
         ``link`` it carried (``{"reference": ..., "served_digest": ...}``).
         It counts only when it shows every canonical part, or its link
-        served the held rendering, to the party that decides now. Returns
-        ``{"decision": {...}}``. Needs a Meerkat 0.9.11 or newer server: an
-        older one answers method not found (``-32601``), raised as a
-        :class:`MeerkatError` that names the method.
+        served the held rendering, to the party that decides now.
+
+        It is a mapping in that shape, or the generated
+        ``DecisionPresentationRequest`` of ``meerkat.generated.types``, whose
+        parts are ``WireCanonicalPart`` values and whose link is a
+        ``WirePresentationLink``; its audience is a mapping in both forms. A
+        mapping is sent as it is. The typed value is sent as the same
+        request, with ``link`` and ``max_part_bytes`` left out when they are
+        ``None``.
+
+        Returns ``{"decision": {...}}``. Needs a Meerkat 0.9.11 or newer
+        server: an older one answers method not found (``-32601``), raised
+        as a :class:`MeerkatError` that names the method.
         """
         params: dict[str, Any] = {
             "decision_id": decision_id,
-            "presentation": presentation,
+            "presentation": (
+                _wire_value(presentation)
+                if isinstance(presentation, DecisionPresentationRequest)
+                else presentation
+            ),
         }
         with _decision_method_served("decision/present"):
             return await self._request("decision/present", params)
@@ -3272,7 +3426,15 @@ class MeerkatClient:
         return self._parse_models_catalog(raw)
 
     async def create_schedule(self, request: CreateScheduleRequest) -> ScheduleRecord:
-        raw = await self._request("schedule/create", _wire_params(request))
+        """Create a schedule.
+
+        The request may name ``expires_at_utc`` and ``overdue``; one that
+        names neither is sent as before. An ``overdue`` value this SDK
+        does not know is refused and nothing is sent.
+        """
+        raw = await self._request(
+            "schedule/create", _schedule_write_params(request, "schedule/create")
+        )
         return self._parse_schedule_record(raw, "Invalid schedule/create response")
 
     async def get_schedule(self, schedule_id: str) -> ScheduleRecord:
@@ -3314,7 +3476,17 @@ class MeerkatClient:
         }
 
     async def update_schedule(self, request: UpdateScheduleParams) -> ScheduleRecord:
-        raw = await self._request("schedule/update", _wire_params(request))
+        """Update a schedule.
+
+        The update may name ``expires_at_utc`` and ``overdue``; a member
+        left out keeps what the schedule has. A dataclass member that is
+        ``None`` is left out, so to remove the expiry pass the update as
+        a mapping with ``"expires_at_utc": None``. An ``overdue`` value
+        this SDK does not know is refused and nothing is sent.
+        """
+        raw = await self._request(
+            "schedule/update", _schedule_write_params(request, "schedule/update")
+        )
         return self._parse_schedule_record(raw, "Invalid schedule/update response")
 
     async def pause_schedule(self, schedule_id: str) -> ScheduleRecord:
@@ -3445,6 +3617,23 @@ class MeerkatClient:
             ]
         )
 
+    async def list_workgraph_event_records(
+        self,
+        filter: WorkGraphEventFilter | None = None,
+    ) -> WorkGraphFeedPage:
+        """Read WorkGraph events with what the store recorded beside each.
+
+        The same ``workgraph/events`` method that
+        :meth:`list_workgraph_events` reads, answered as a page of
+        :class:`WorkGraphEventRecord`: an event's own members with its
+        ``actor`` (the host's key of the caller whose call wrote it) and,
+        for an update that changed the item's labels, its
+        ``previous_labels``. Both are ``None`` where nothing was recorded,
+        and on every event of a server that predates them.
+        """
+        raw = await self._request("workgraph/events", _wire_params(filter or {}))
+        return WorkGraphFeedPage.from_wire(raw)
+
     async def get_workgraph_goal_status(
         self, params: GoalStatusRequest
     ) -> GoalStatusResult:
@@ -3459,6 +3648,104 @@ class MeerkatClient:
             "workgraph/attention/list", _wire_params(params or {})
         )
         return AttentionListResult.from_wire(raw)
+
+    async def list_workgraph_waits(
+        self,
+        params: WorkWaitStatusRequest | None = None,
+    ) -> WorkWaitStatusPage:
+        """Read how WorkGraph waits and their wakes stand.
+
+        With no params the answer lists, newest first, the waits that are
+        still waiting and the waits that owe a wake. ``waiter`` keeps the
+        waits of one waiter, ``item_id`` the waits on one item and
+        ``owed_only`` the waits that owe a wake. A wait that ended and owes
+        nothing is read by its ``wait_id``. A row holds the wait's own
+        facts: what it waits for, its deadline, how it stands, and how each
+        of its two wakes stands.
+        """
+        raw = await self._request("workgraph/waits", _wire_params(params or {}))
+        return WorkWaitStatusPage.from_wire(raw)
+
+    async def get_workgraph_order(self, order_id: str) -> WorkOrderRead:
+        """Read one work order, as the party the host bound may have it.
+
+        The RPC serves order reads only, each made for the party the HOST
+        bound on the server's WorkGraph service; no request names the party.
+        It is served where a host binds one (a gateway's own authenticated
+        door, a mob host for its members): a plain ``rkat-rpc`` binds none
+        and refuses ``actor_required``. An order the party is no party of is
+        refused ``order_not_found``, exactly as one that does not exist
+        (an operator the host marked reads any one order by its id).
+        :func:`meerkat.work_order_refusal` reads the typed refusal from the
+        raised :class:`MeerkatError`.
+
+        The order's ``state`` and ``kind`` and each party's ``kind`` are
+        closed: a value this SDK does not know fails the read
+        (``INVALID_RESPONSE``). A decision carries the key and digest of its
+        input only where the reader made that input.
+        """
+        params = WorkOrderIdParams(order_id=order_id)
+        raw = await self._request("workgraph/orders/get", _wire_params(params))
+        return parse_work_order(raw)
+
+    async def list_workgraph_orders(
+        self,
+        filter: WorkOrderFilter | None = None,
+    ) -> WorkOrdersResult:
+        """List one page of the bound party's work orders that ``filter``
+        selects, newest first.
+
+        Only orders the party the host bound is a party of are ever listed,
+        whatever the filter names; ``mine`` narrows them to the part it plays
+        (``acceptor``, ``offerer`` or ``holder``). ``next_cursor`` is set
+        while orders remain after the page: pass it back as the filter's
+        ``cursor``. Served where a host binds a party, as
+        :meth:`get_workgraph_order`: a plain ``rkat-rpc`` refuses
+        ``actor_required``. Each order is read as that method reads it.
+        """
+        raw = await self._request("workgraph/orders/list", _wire_params(filter or {}))
+        return parse_work_orders_result(raw)
+
+    async def read_workgraph_register(
+        self,
+        *,
+        responsibility_id: str | None = None,
+        work_id: str | None = None,
+    ) -> WorkRegisterReadback:
+        """Read one responsibility of the responsibility register, as the
+        party the host bound takes part in it.
+
+        Name the responsibility by its id or by the work item it stands
+        for: exactly one of ``responsibility_id`` and ``work_id``
+        (``ValueError`` otherwise, and nothing is sent). The readback is the
+        whole of what stands: the responsibility with its parties, the role
+        the reader has (``reader_role``), what was delegated, every
+        operative ruling with its exceptions, every superseded ruling with
+        the one that replaced it, and the proposals.
+
+        The RPC serves this one register method, made for the party the
+        HOST bound on the server; no request names the party. It is served
+        where a host binds one: a plain ``rkat-rpc`` binds none and refuses
+        ``actor_required``. A responsibility the party takes no part in is
+        refused ``responsibility_not_found``, exactly as one that does not
+        exist. :func:`meerkat.work_register_refusal` reads the typed refusal
+        from the raised :class:`MeerkatError`. The register is unstable: its
+        names and shapes may change in any release.
+
+        The roles, the states, a ruling's verdict and each party's ``kind``
+        are closed: a value this SDK does not know fails the read
+        (``INVALID_RESPONSE``). The source of a decision grant is kept as
+        the server sent it.
+        """
+        if (responsibility_id is None) == (work_id is None):
+            raise ValueError(
+                "exactly one of responsibility_id or work_id must be provided"
+            )
+        params = WorkRegisterReadParams(
+            responsibility_id=responsibility_id, work_id=work_id
+        )
+        raw = await self._request("workgraph/register/read", _wire_params(params))
+        return parse_work_register_readback(raw)
 
     async def mcp_add(
         self,
@@ -3724,6 +4011,49 @@ class MeerkatClient:
         :meth:`list_quarantined_mobs` with its attempts counted.
         """
         return await self._request("mob/restore_retry", {"mob_id": mob_id})
+
+    async def mob_standing(self, mob_id: str) -> MobStandingResult:
+        """Where a mob stands.
+
+        Wraps the ``mob/standing`` RPC. Answers ``{mob_id, standing,
+        reason?, causes?, counts?, composed?}``. For a served mob ``standing`` is
+        ``"busy"``, ``"idle"``, ``"finished"`` (``reason`` ``"completed"``
+        or ``"destroyed"``), ``"closed"`` (``reason`` says why admission
+        closed; closed is not finished), ``"stopped"`` or ``"unknown"``.
+        ``"idle"`` is said only on evidence: nothing is in flight and
+        every piece of evidence the observation reads was read, found
+        nothing and held still. A quiet running mob whose evidence was not
+        all read answers ``"unknown"``, and ``causes`` names each piece
+        that could not be read, could not be validated or was lost.
+        ``counts`` are the idle close's four counts, as diagnostics: all
+        four at zero is not by itself idle. A mob that is not served
+        answers why (``"dormant"``, ``"loading"``, ``"unloading"``,
+        ``"held"``, ``"quarantined"``, ``"changed"``,
+        ``"set_incomplete"``, ``"absent"``) without counts;
+        the read loads nothing. A mob whose actor does not answer within
+        the server's bound answers ``"unknown"`` with the cause
+        ``"observation_timed_out"``. While a member of the mob owns a mob
+        with members of its own, the mob by itself answers ``"unknown"``
+        with the cause ``"owned_mob_members_unread"``; the host reads the
+        mob together with the mobs its members own or created and, when
+        it could read them all, answers ``"idle"`` when they are all
+        quiet and nothing moved while they were read, or ``"busy"`` when
+        one of them is working. Such an answer carries ``composed``,
+        with what the mob said by itself (``own_standing``,
+        ``own_causes``), and its ``counts`` are still the mob's own. An
+        answer without ``composed`` is the mob's own, with one
+        exception: ``"unknown"`` with ``"owned_mob_members_unread"`` is
+        also the host's word when the mob by itself reads idle and a
+        mob one of its members created could not be read with it (it is
+        not loaded, for one). Read the causes of
+        an answer from its own ``causes``: a composed answer has none,
+        and ``composed["own_causes"]`` are what the mob said by itself,
+        not a reason why the answer is unknown. The three vocabularies
+        may grow: a word this SDK does not know is returned as sent;
+        treat it as unknown, never as idle, with or without
+        ``composed``. Needs the console owner, as ``mob/list`` does.
+        """
+        return await self._request("mob/standing", {"mob_id": mob_id})
 
     async def mob_status(self, mob_id: str) -> dict[str, Any]:
         result = await self._request("mob/status", {"mob_id": mob_id})
@@ -4194,6 +4524,104 @@ class MeerkatClient:
             "mob/retire", {"mob_id": mob_id, "agent_identity": agent_identity}
         )
 
+    async def retire_mob_member_with_result(
+        self, mob_id: str, agent_identity: str
+    ) -> MobRetireMemberResult:
+        """Retire a mob member (`mob/retire`) and return the answer.
+
+        :meth:`retire_mob_member` makes the same call and returns nothing.
+
+        ``reporting_members`` of the answer names the members whose
+        dispatched work reported to the retired member's session (members it
+        seated with its member tools). Their dispatches are refused until the
+        host releases each (:meth:`release_mob_member`); the retire released
+        none of them. Only members of mobs the caller may list are named.
+        """
+        result = await self._request(
+            "mob/retire", {"mob_id": mob_id, "agent_identity": agent_identity}
+        )
+        context = "Invalid mob/retire response"
+        retired = result.get("retired")
+        if not isinstance(retired, bool):
+            raise MeerkatError("INVALID_RESPONSE", f"{context}: missing retired")
+        return MobRetireMemberResult(
+            retired=retired,
+            reporting_members=self._parse_mob_reporting_members(result, context),
+        )
+
+    async def release_mob_member(
+        self,
+        mob_id: str,
+        agent_identity: str,
+        expected_session_id: str | None = None,
+    ) -> MobReleaseMemberResult:
+        """Release an idle member's live session in the host process
+        (`mob/release_member`).
+
+        The member stays seated on its session, generation and fence, and
+        its next delivery wakes it on that session, as its own operation
+        owner. The member must be idle: one with work in flight is refused
+        with a retryable error and nothing is interrupted.
+
+        Without ``expected_session_id`` the call is the ordinary release of
+        the member that holds the seat. With it the member is released only
+        while it is on that session; otherwise the call releases nobody and
+        does nothing else (``release`` is ``"stale"``).
+
+        ``release`` of the answer says what the call did to the member:
+        ``"released"`` (its live session was closed, or the release set out
+        to close it and found it already gone or being closed by another
+        call), ``"nothing_to_release"`` (it held nothing live, or the host
+        closes no member) or ``"stale"``.
+        ``session_id`` is that member's session, absent for ``"stale"`` and
+        for a caller that may not list the mob.
+
+        ``reporting_members`` names the members whose dispatched work
+        reported to the released member's session. Their dispatches are
+        refused until the host releases each of them too, after this member;
+        this release released none of them. Only members of mobs the caller
+        may list are named.
+
+        ``mob_kept`` is true when this release recorded that the member's mob
+        stands although the session of the member that created it is
+        archived; such a mob is otherwise destroyed at the host's next start.
+        ``keep_not_recorded`` is present when the call went on to that record
+        and did not make it, with why (``reason``). It says what this call
+        did not record, nothing of what a later start does. On a mob that is
+        running the ordinary release made again records it.
+
+        The words are read as the host sent them: a word this SDK does not
+        know is passed on, never read as released or as kept.
+        """
+        params: dict[str, Any] = {"mob_id": mob_id, "agent_identity": agent_identity}
+        if expected_session_id is not None:
+            params["expected_session_id"] = expected_session_id
+        result = await self._request("mob/release_member", params)
+        context = "Invalid mob/release_member response"
+        mob_kept = result.get("mob_kept", False)
+        if not isinstance(mob_kept, bool):
+            raise MeerkatError("INVALID_RESPONSE", f"{context}: mob_kept is not a boolean")
+        session_id = result.get("session_id")
+        if session_id is not None and not isinstance(session_id, str):
+            raise MeerkatError("INVALID_RESPONSE", f"{context}: session_id is not a string")
+        keep_not_recorded = None
+        raw_keep = result.get("keep_not_recorded")
+        if raw_keep is not None:
+            if not isinstance(raw_keep, dict) or not isinstance(raw_keep.get("reason"), str):
+                raise MeerkatError(
+                    "INVALID_RESPONSE", f"{context}: keep_not_recorded carries no reason"
+                )
+            keep_not_recorded = MobKeepNotRecorded(reason=raw_keep["reason"])
+        return MobReleaseMemberResult(
+            mob_id=self._require_string_field(result, "mob_id", context),
+            agent_identity=self._require_string_field(result, "agent_identity", context),
+            release=self._require_string_field(result, "release", context),
+            session_id=session_id,
+            reporting_members=self._parse_mob_reporting_members(result, context),
+            mob_kept=mob_kept,
+            keep_not_recorded=keep_not_recorded,
+        )
+
     async def respawn_mob_member(
         self,
         mob_id: str,
@@ -4411,6 +4839,38 @@ class MeerkatClient:
         )
         result = await self._request("mob/member_history", _wire_params(params))
         return self._parse_mob_member_history_result(result)
+
+    async def mob_member_job(
+        self, member_ref: MobMemberRef, job_id: str
+    ) -> MobMemberJobResult:
+        """Read one durable job of a mob member by member.
+
+        ``member_ref`` is the opaque handle returned by spawn and member-list
+        responses. A mob member's background shell jobs are recorded under
+        its mob's realm tag, which :meth:`jobs_get` does not read; this call
+        reads one such job, also after the member is retired. It answers
+        only a job whose origin session the mob's own records hold for that
+        member. Every other case (an unknown job, a job of another member or
+        another mob, a member or a mob that does not exist, a caller the mob
+        does not let read the member's history) raises the same
+        ``MeerkatError`` that :meth:`jobs_get` raises for an unknown job id.
+        The caller's principal must hold the mob's ``ReadHistory`` and
+        ``SubscribeEvents`` scopes.
+        The answer holds ``job``, as :meth:`jobs_get` answers it, and
+        ``cancel_cause``: why the job's cancel was requested, where the
+        request named a cause (``"origin_session_archived"`` where the
+        archive of the session that started the job was the first to ask
+        it to end, from that request on, before the job has ended as well
+        as after), else ``None``. The
+        vocabulary may grow; a word this SDK does not know is kept as it
+        came.
+        A server of an earlier release answers it as an unknown method.
+        """
+        params = MobMemberJobParams(member_ref=member_ref, job_id=job_id)
+        return self._parse_mob_member_job_result(
+            await self._request("mob/member_job", _wire_params(params)),
+            "Invalid mob/member_job response",
+        )
 
     async def mob_hosts(self, mob_id: str) -> list[MobHostStatus]:
         """List tracked member hosts with committed authority facts."""
@@ -4743,6 +5203,23 @@ class MeerkatClient:
             wire["reasoning_effort"] = reasoning_effort
         self._opt_out_of_turn_session_events(wire)
         return await self._request("mob/turn_start", wire)
+
+    async def mob_member_inbox(
+        self,
+        mob_id: str,
+        agent_identity: str,
+        *,
+        ended_tail: int | None = None,
+    ) -> MobMemberInboxResult:
+        """Read what a mob member was sent (``mob/member_inbox``).
+
+        See :meth:`meerkat.Mob.member_inbox`.
+        """
+        params: dict[str, Any] = {"mob_id": mob_id, "agent_identity": agent_identity}
+        if ended_tail is not None:
+            params["ended_tail"] = ended_tail
+        result = await self._request("mob/member_inbox", params)
+        return parse_member_inbox(result, "Invalid mob/member_inbox response")
 
     async def mob_member_status(
         self, mob_id: str, agent_identity: str
@@ -6460,22 +6937,16 @@ class MeerkatClient:
         config-only by design — re-seeding the transcript on every refresh
         would compound the provider conversation by N+1 every call.
 
-        **Identity changes require close + reopen.** Refresh validates that
-        ``model_id`` and ``provider_id`` match the channel's currently-open
-        identity and rejects swaps with a typed adapter-level error — the
-        OpenAI Realtime API does not accept a mutable ``model`` on
-        ``session.update``.
+        Close and reopen to change model or provider identity or replay rewritten
+        history. Refresh does not make those changes in place.
 
-        R4-5 (P3): the result is a typed
-        :class:`meerkat.generated.types.LiveRefreshResult` carrying the
-        generated-authority ``status`` discriminator (today: ``"queued"``).
-        This SDK build accepts the generated status set it was built with and
-        rejects missing or unknown status values until regenerated for a newer
-        contract. Refresh completion is asynchronous (the adapter pump applies
-        the ``session.update`` after the host accepts the queued command); the
-        realtime stream is the source of truth for the actual outcome (failures
-        surface as
-        :class:`meerkat.types.WireLiveAdapterObservation` ``error``).
+        A ``status`` of ``"queued"`` means the host accepted the command. This SDK
+        rejects a missing or unknown status.
+        Queue acceptance does not confirm that the provider applied the update.
+        Neither the WebSocket nor the WebRTC data channel sends a refresh success
+        receipt. A scoped ``command_rejected`` can arrive without closing the channel.
+        A terminal adapter error closes the channel without forwarding that error
+        observation. A disconnect alone does not identify the cause.
         """
         raw = await self._request(
             "live/refresh",
@@ -7276,8 +7747,69 @@ class MeerkatClient:
                 "deleted_at_utc": MeerkatClient._optional_string_field(
                     raw, "deleted_at_utc", context
                 ),
+                "expires_at_utc": MeerkatClient._optional_string_field(
+                    raw, "expires_at_utc", context
+                ),
+                "ended": MeerkatClient._parse_schedule_ended(raw, context),
+                # Open on a read: a choice a later release added is kept
+                # as it came, and the rest of the schedule reads.
+                "overdue": MeerkatClient._optional_string_field(
+                    raw, "overdue", context
+                ),
+                "read_at_wake": MeerkatClient._parse_schedule_wake_references(
+                    raw, context
+                ),
+                "condition": MeerkatClient._optional_string_field(
+                    raw, "condition", context
+                ),
+                "successor": MeerkatClient._optional_string_field(
+                    raw, "successor", context
+                ),
             },
         )
+
+    @staticmethod
+    def _parse_schedule_wake_references(
+        raw: dict[str, Any], context: str
+    ) -> list[dict[str, Any]] | None:
+        """What a schedule's wakes read, where the answer carries a list.
+
+        Open on a read: each reference is an object with a string ``kind``,
+        and a kind a later release added is kept as it came.
+        """
+        references = raw.get("read_at_wake")
+        if references is None:
+            return None
+        if not isinstance(references, list):
+            raise MeerkatError(
+                "INVALID_RESPONSE", f"{context}: read_at_wake must be a list"
+            )
+        for reference in references:
+            if not isinstance(reference, dict) or not isinstance(
+                reference.get("kind"), str
+            ):
+                raise MeerkatError(
+                    "INVALID_RESPONSE",
+                    f"{context}: a read_at_wake reference must be an object "
+                    "with a string kind",
+                )
+        return references
+
+    @staticmethod
+    def _parse_schedule_ended(
+        raw: dict[str, Any], context: str
+    ) -> dict[str, Any] | None:
+        """The end of a schedule, where the answer carries one.
+
+        The reason is an open vocabulary (``spent``, ``expired``, and what
+        a later release adds), so it is read as a string and not narrowed.
+        """
+        if raw.get("ended") is None:
+            return None
+        ended = MeerkatClient._require_dict(raw["ended"], "ended", context)
+        MeerkatClient._require_string_field(ended, "reason", context)
+        MeerkatClient._require_string_field(ended, "at_utc", context)
+        return ended
 
     @staticmethod
     def _parse_schedule_occurrence(raw: Any, context: str) -> ScheduleOccurrenceRecord:
@@ -7314,6 +7846,17 @@ class MeerkatClient:
         if superseded_by_revision is not None:
             superseded_by_revision = MeerkatClient._require_non_negative_integer_field(
                 raw, "superseded_by_revision", context
+            )
+        missed_due_times = raw.get("missed_due_times")
+        if missed_due_times is not None:
+            missed_due_times = MeerkatClient._require_non_negative_integer_field(
+                raw, "missed_due_times", context
+            )
+        condition_not_met = raw.get("condition_not_met")
+        if condition_not_met is not None and not isinstance(condition_not_met, bool):
+            raise MeerkatError(
+                "INVALID_RESPONSE",
+                f"{context}: condition_not_met must be a boolean",
             )
         return cast(
             ScheduleOccurrenceRecord,
@@ -7390,8 +7933,35 @@ class MeerkatClient:
                     raw, "completed_at_utc", context
                 ),
                 "superseded_by_revision": superseded_by_revision,
+                "superseded_by_occurrence": MeerkatClient._optional_string_field(
+                    raw, "superseded_by_occurrence", context
+                ),
+                "missed_due_times": missed_due_times,
+                "condition_not_met": condition_not_met,
             },
         )
+
+    @staticmethod
+    def _parse_mob_reporting_members(
+        raw: dict[str, Any],
+        context: str,
+    ) -> list[MobReportingMember]:
+        """The ``reporting_members`` rows of a retire or a release answer.
+        A host that does not send the field answers no rows."""
+        rows = MeerkatClient._require_list_field(raw, "reporting_members", context)
+        members: list[MobReportingMember] = []
+        for index, row in enumerate(rows):
+            row_context = f"{context}: reporting_members[{index}]"
+            entry = MeerkatClient._require_dict(row, "row", row_context)
+            members.append(
+                MobReportingMember(
+                    mob_id=MeerkatClient._require_string_field(entry, "mob_id", row_context),
+                    agent_identity=MeerkatClient._require_string_field(
+                        entry, "agent_identity", row_context
+                    ),
+                )
+            )
+        return members
 
     @staticmethod
     def _parse_mob_grant_record(

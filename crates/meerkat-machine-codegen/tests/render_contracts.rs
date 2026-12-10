@@ -1298,6 +1298,309 @@ fn meerkat_reasoning_effort_refusal_arms_follow_every_published_variant() {
     );
 }
 
+/// MeerkatMachine's defer-sweep no-op for an input its staged rollback
+/// resolution ended is declared beside the other arms of
+/// `DeferInputBehindBacklog` in the catalog and emitted on the late tail:
+/// its five arms directly follow
+/// `RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning`, the last
+/// variant 0.9.19 published, which keeps index 2890, so no published
+/// `TransitionId` discriminant moves. The input is declared before the
+/// appended-input section, so rendering does not refuse an arm of its that
+/// the late tail leaves out: this row does.
+#[test]
+fn meerkat_defer_sweep_staged_rollback_arms_follow_every_published_variant() {
+    let rendered = render_machine_kernel_module(&meerkat_machine());
+    let variants = transition_id_variants(&rendered);
+    let index = |name: &str| {
+        variants
+            .iter()
+            .position(|variant| variant == name)
+            .expect("the named variant is a rendered TransitionId variant")
+    };
+    // The last TransitionId variant 0.9.19 published.
+    let published_last = index("RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning");
+    assert_eq!(published_last, 2890);
+    let arms = ["Idle", "Attached", "Running", "Retired", "Stopped"]
+        .map(|phase| format!("DeferInputBehindBacklogEndedByStagedRollback{phase}"));
+    assert_eq!(
+        variants[published_last + 1..published_last + 1 + arms.len()].to_vec(),
+        arms.to_vec(),
+        "the no-op's arms directly follow the last variant 0.9.19 published"
+    );
+}
+
+/// MeerkatMachine's replay of a live channel's close appends and moves
+/// nothing published. `AbandonQueuedInput` and `QueuedInputAbandonResolved`,
+/// the last input and effect 0.9.19 published, keep their indexes (427 and
+/// 266), and the replay's two inputs and two effects come after them, next
+/// to each other and in their declared order, in `Input`, `InputKind`,
+/// `Effect` and `EffectKind` alike. Its fifteen arms are on the late tail:
+/// `RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning`, the last
+/// `TransitionId` variant 0.9.19 published, keeps index 2890, the last of
+/// the defer sweep's five arms sits five places after it (the sweep's own
+/// row pins those arms), and the replay's arms come after that arm, next
+/// to each other and in their declared order. Which unpublished members sit
+/// before or after the replay's is not pinned here: a member that landed
+/// earlier sits before them and one that lands later is appended after
+/// them. An input or effect declared among the published members, or an arm
+/// left off the late tail, moves one of these pins.
+#[test]
+fn meerkat_live_close_replay_members_follow_every_published_variant() {
+    let rendered = render_machine_kernel_module(&meerkat_machine());
+    let input = (
+        "AbandonQueuedInput",
+        427,
+        ["BeginLiveCloseReplay", "EndLiveCloseReplay"],
+    );
+    let effect = (
+        "QueuedInputAbandonResolved",
+        266,
+        ["LiveCloseReplayBegun", "LiveCloseReplayEnded"],
+    );
+    for (name, (published_last, published_index, appended)) in [
+        ("Input", input),
+        ("InputKind", input),
+        ("Effect", effect),
+        ("EffectKind", effect),
+    ] {
+        let variants = enum_variant_names(&rendered, name);
+        assert_eq!(
+            variants
+                .iter()
+                .position(|variant| variant == published_last),
+            Some(published_index),
+            "`{name}::{published_last}`, the last variant 0.9.19 published, keeps its index"
+        );
+        let first = variants
+            .iter()
+            .position(|variant| variant == appended[0])
+            .expect("the replay's first member is a rendered variant");
+        assert!(
+            first > published_index,
+            "the replay's `{name}` members come after the last variant 0.9.19 published"
+        );
+        assert_eq!(
+            variants
+                .iter()
+                .skip(first)
+                .take(appended.len())
+                .cloned()
+                .collect::<Vec<_>>(),
+            appended.map(str::to_owned).to_vec(),
+            "the replay's `{name}` members sit next to each other in their declared order"
+        );
+    }
+
+    let variants = transition_id_variants(&rendered);
+    let published_last = variants
+        .iter()
+        .position(|variant| variant == "RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning")
+        .expect("the named variant is a rendered TransitionId variant");
+    assert_eq!(published_last, 2890);
+    // The last of the defer sweep's five arms sits five places after the
+    // last published one.
+    let sweep_last = variants
+        .iter()
+        .position(|variant| variant == "DeferInputBehindBacklogEndedByStagedRollbackStopped")
+        .expect("the named variant is a rendered TransitionId variant");
+    assert_eq!(sweep_last, published_last + 5);
+    let arms = [
+        "BeginLiveCloseReplayIdle",
+        "BeginLiveCloseReplayAttached",
+        "BeginLiveCloseReplayRunning",
+        "BeginLiveCloseReplayRetired",
+        "BeginLiveCloseReplayStopped",
+        "EndLiveCloseReplayChannelGoneIdle",
+        "EndLiveCloseReplayChannelGoneAttached",
+        "EndLiveCloseReplayChannelGoneRunning",
+        "EndLiveCloseReplayChannelGoneRetired",
+        "EndLiveCloseReplayChannelGoneStopped",
+        "EndLiveCloseReplayChannelStillBoundIdle",
+        "EndLiveCloseReplayChannelStillBoundAttached",
+        "EndLiveCloseReplayChannelStillBoundRunning",
+        "EndLiveCloseReplayChannelStillBoundRetired",
+        "EndLiveCloseReplayChannelStillBoundStopped",
+    ]
+    .map(str::to_owned);
+    let first = variants
+        .iter()
+        .position(|variant| *variant == arms[0])
+        .expect("the replay's first arm is a rendered TransitionId variant");
+    assert!(
+        first > sweep_last,
+        "the replay's arms come after the defer sweep's, on the late tail"
+    );
+    assert_eq!(
+        variants
+            .iter()
+            .skip(first)
+            .take(arms.len())
+            .cloned()
+            .collect::<Vec<_>>(),
+        arms.to_vec(),
+        "the replay's arms sit next to each other in their declared order"
+    );
+}
+
+/// `published_last` stands at `published_index` in `variants`, and the
+/// `appended` members stand behind it in this order. Other members may stand
+/// between them and after them.
+fn assert_behind_the_published_list_in_order<V: AsRef<str>>(
+    list: &str,
+    variants: &[V],
+    published_last: &str,
+    published_index: usize,
+    appended: &[&str],
+) {
+    assert_eq!(
+        variants.get(published_index).map(AsRef::as_ref),
+        Some(published_last),
+        "the last member 0.9.19 published in `{list}` does not stand at its published index"
+    );
+    let mut behind = published_index;
+    for member in appended {
+        let at = variants
+            .iter()
+            .position(|variant| variant.as_ref() == *member);
+        assert!(
+            at.is_some_and(|at| at > behind),
+            "`{member}` stands at {at:?} in `{list}` (None: it is no member): not behind index {behind}, where the published list or the member declared before it stands"
+        );
+        behind = at.unwrap_or(behind);
+    }
+}
+
+/// MeerkatMachine's carry of job ends (the told-through classification, the
+/// carry, the commit that takes, the outstanding classification and the
+/// empty resume's keep input for a carried end) is appended behind the lists
+/// 0.9.19 published. In `Input`, `InputKind`, `Effect`, `EffectKind` and
+/// `TransitionId` the last member that release published keeps its index,
+/// and this line's members stand behind it in the order they were
+/// declared: five inputs, three effects, and nine arms in five phases
+/// each. By itself the row holds the place of that one published member:
+/// that no published discriminant moved is true together with the check
+/// that compares the whole published lists as an exact prefix. The row
+/// does not hold which other appended member stands between or after
+/// this line's.
+#[test]
+fn meerkat_completion_carry_members_stand_behind_the_published_lists_in_their_order() {
+    let rendered = render_machine_kernel_module(&meerkat_machine());
+    let inputs = [
+        "ClassifyAgentCompletionToldThrough",
+        "CarryAgentCompletionCursor",
+        "CommitAgentCarriedCompletions",
+        "ClassifyAgentCompletionCarryOutstanding",
+        "KeepEmptyResumeForCarriedJobEnd",
+    ];
+    let effects = [
+        "AgentCompletionToldThrough",
+        "AgentCompletionCursorCarried",
+        "AgentCompletionCarryOutstandingClassified",
+    ];
+    for (list, appended, published_last, published_index) in [
+        ("Input", &inputs[..], "AbandonQueuedInput", 427),
+        ("InputKind", &inputs[..], "AbandonQueuedInput", 427),
+        ("Effect", &effects[..], "QueuedInputAbandonResolved", 266),
+        (
+            "EffectKind",
+            &effects[..],
+            "QueuedInputAbandonResolved",
+            266,
+        ),
+    ] {
+        let variants = enum_variant_names(&rendered, list);
+        assert_behind_the_published_list_in_order(
+            list,
+            &variants,
+            published_last,
+            published_index,
+            appended,
+        );
+    }
+
+    let variants = transition_id_variants(&rendered);
+    let arms: Vec<String> = [
+        "ClassifyAgentCompletionToldThroughCarriedByThisRun",
+        "ClassifyAgentCompletionToldThroughNotCarriedByThisRun",
+        "CarryAgentCompletionCursorSameRun",
+        "CarryAgentCompletionCursorNewRun",
+        "CommitAgentCarriedCompletionsCarried",
+        "CommitAgentCarriedCompletionsNothingCarried",
+        "ClassifyAgentCompletionCarryOutstandingOwed",
+        "ClassifyAgentCompletionCarryOutstandingSettled",
+        "KeepEmptyResumeForCarriedJobEnd",
+    ]
+    .iter()
+    .flat_map(|arm| {
+        ["Idle", "Attached", "Running", "Retired", "Stopped"].map(|phase| format!("{arm}{phase}"))
+    })
+    .collect();
+    let arms: Vec<&str> = arms.iter().map(String::as_str).collect();
+    assert_behind_the_published_list_in_order(
+        "TransitionId",
+        &variants,
+        "RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning",
+        2890,
+        &arms,
+    );
+}
+
+/// MeerkatMachine's record of a stored cursor input that a registration's
+/// recovery discarded is appended after every published member. Its input
+/// stands after `AbandonQueuedInput`, the last input 0.9.19 published, which
+/// keeps index 427 in `Input` and `InputKind`. Its three arms stand after
+/// `RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning`, the last
+/// `TransitionId` variant 0.9.19 published, which keeps index 2890, next to
+/// each other and in declared order. So no published discriminant moves.
+/// The row names no member that is not published: such members may stand
+/// between the published ones and these.
+#[test]
+fn meerkat_recovery_discarded_cursor_input_members_follow_every_published_variant() {
+    let rendered = render_machine_kernel_module(&meerkat_machine());
+    for list in ["Input", "InputKind"] {
+        let inputs = enum_variant_names(&rendered, list);
+        // The last input 0.9.19 published.
+        let published_last = inputs
+            .iter()
+            .position(|variant| variant == "AbandonQueuedInput")
+            .expect("the last published input is a rendered variant");
+        assert_eq!(
+            published_last, 427,
+            "the last input 0.9.19 published keeps its index in `{list}`"
+        );
+        let record = inputs
+            .iter()
+            .position(|variant| variant == "RecordRecoveryDiscardedCursorInput")
+            .expect("the record's input is a rendered variant");
+        assert!(
+            record > published_last,
+            "the record's input stands after the last input 0.9.19 published in `{list}`"
+        );
+    }
+    let variants = transition_id_variants(&rendered);
+    let index = |name: &str| {
+        variants
+            .iter()
+            .position(|variant| variant == name)
+            .expect("the named variant is a rendered TransitionId variant")
+    };
+    // The last TransitionId variant 0.9.19 published.
+    let published_last = index("RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning");
+    assert_eq!(published_last, 2890);
+    let arms = ["Initializing", "Idle", "Attached"]
+        .map(|phase| format!("RecordRecoveryDiscardedCursorInput{phase}"));
+    let first = index(&arms[0]);
+    assert!(
+        first > published_last,
+        "the record's arms stand after the last variant 0.9.19 published"
+    );
+    assert_eq!(
+        variants[first..first + arms.len()].to_vec(),
+        arms.to_vec(),
+        "the record's arms stand next to each other, in declared order"
+    );
+}
+
 /// The evidence a switch request carries about its target and the reasoning
 /// effort level the session holds has exactly these five values, in this
 /// order: `Refused` denies, the other four admit. The switch arms name the
@@ -1482,6 +1785,59 @@ fn mob_input_and_effect_enums_keep_the_published_order() {
             variants.get(published_index + 1).map(String::as_str),
             Some(appended),
             "`{name}::{appended}` directly follows the last variant 0.9.16 published"
+        );
+    }
+}
+
+/// The peer wake ask's verdict is appended to MobMachine: its input,
+/// its effect and its one arm directly follow the last members 0.9.19
+/// published (the reciprocal trust removal's), in `Input`, `InputKind`,
+/// `Effect`, `EffectKind` and `TransitionId`. A member declared before them
+/// moves one of these pins.
+#[test]
+fn mob_peer_wake_admission_members_follow_every_published_variant() {
+    let rendered = render_machine_kernel_module(&mob_machine());
+    for (name, published_last, appended) in [
+        (
+            "Input",
+            "AuthorizeExternalPeerReciprocalTrustRemoval",
+            "ResolvePeerWakeAdmission",
+        ),
+        (
+            "InputKind",
+            "AuthorizeExternalPeerReciprocalTrustRemoval",
+            "ResolvePeerWakeAdmission",
+        ),
+        (
+            "Effect",
+            "ExternalPeerReciprocalTrustRemovalRequested",
+            "PeerWakeAdmissionResolved",
+        ),
+        (
+            "EffectKind",
+            "ExternalPeerReciprocalTrustRemovalRequested",
+            "PeerWakeAdmissionResolved",
+        ),
+        (
+            "TransitionId",
+            "AuthorizeExternalPeerReciprocalTrustRemovalStopped",
+            "ResolvePeerWakeAdmissionRunning",
+        ),
+    ] {
+        let variants = enum_variant_names(&rendered, name);
+        let published = variants
+            .iter()
+            .position(|variant| variant == published_last);
+        assert!(
+            published.is_some(),
+            "`{name}::{published_last}` is rendered"
+        );
+        assert_eq!(
+            published
+                .and_then(|published| variants.get(published + 1))
+                .map(String::as_str),
+            Some(appended),
+            "`{name}::{appended}` directly follows `{published_last}`"
         );
     }
 }
@@ -2556,14 +2912,22 @@ fn occurrence_claim_release_arms_follow_every_published_variant() {
     // The last TransitionId variant 0.9.14 published.
     let published_last = index("UnprovenLateNotAdmittedFromDispatching");
     assert_eq!(published_last, 214);
-    assert_eq!(
-        variants[published_last + 1..].to_vec(),
-        vec![
-            "ReleaseClaimBeforeDispatchFromClaimed".to_string(),
-            "ReleaseClaimBeforeDispatchAfterSupersession".to_string(),
-        ],
-        "the claim release's arms directly follow the last variant 0.9.14 published"
-    );
+    // 0.9.19 published the two claim-release arms at 215 and 216. Later
+    // transitions may follow them, but may not displace them or each other.
+    for (offset, name) in [
+        "ReleaseClaimBeforeDispatchFromClaimed",
+        "ReleaseClaimBeforeDispatchAfterSupersession",
+        "SupersedeByLaterDueFromPending",
+        "PlanStandsForFromPending",
+        "RecordReplacedDueTimesFromClaimed",
+        "ConditionMetFromClaimed",
+        "ConditionNotMetSkipsFromClaimed",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(index(name), published_last + 1 + offset, "{name}");
+    }
 }
 
 /// MeerkatMachine's retired `TransitionId` variants: published names whose
@@ -2671,6 +3035,76 @@ fn a_retired_transition_variant_is_an_enum_name_and_nothing_else() {
                 "the machine's {document} does not name the retired variant {name}"
             );
         }
+    }
+}
+
+/// SessionDocumentMachine's retired `TransitionId` variant: the deferral of
+/// a run start on a model that carries System rows only inside the leading
+/// System prefix. Its transition no longer exists (such a run start applies
+/// its entry, and the model request places it); the variant keeps the index
+/// it was published at, so no published discriminant moves, and it is an
+/// enum name and nothing else.
+#[test]
+fn session_document_retired_transition_variant_keeps_its_published_index() {
+    const RETIRED: &str = "ResolveRunStartInstructionsDeferredLeadingPrefix";
+    let schema = session_document_machine();
+    let coverage = canonical_machine_coverage_manifests()
+        .into_iter()
+        .find(|coverage| coverage.machine == schema.machine)
+        .expect("session document coverage manifest");
+    let kernel = render_machine_kernel_module(&schema);
+    let variants = transition_id_variants(&kernel);
+    let index = |name: &str| variants.iter().position(|variant| variant == name);
+    assert_eq!(index("ResolveRunStartInstructionsNoChange"), Some(147));
+    assert_eq!(index(RETIRED), Some(148));
+    assert_eq!(
+        index("ResolveRunStartInstructionsDeferredUnavailable"),
+        Some(149)
+    );
+    assert_eq!(index("AuthorizeInstructionFoldAtRunStart"), Some(150));
+    let unique: BTreeSet<&String> = variants.iter().collect();
+    assert_eq!(
+        unique.len(),
+        variants.len(),
+        "every TransitionId variant is in the enum once"
+    );
+
+    assert!(
+        schema
+            .transitions
+            .iter()
+            .all(|transition| transition.name.as_ref() != RETIRED),
+        "{RETIRED} is no transition of the schema"
+    );
+    let mentions: Vec<&str> = kernel
+        .lines()
+        .filter(|line| mentions_identifier(line, RETIRED))
+        .collect();
+    assert_eq!(
+        mentions,
+        vec![format!("    {RETIRED},").as_str()],
+        "the kernel names {RETIRED} once, as an enum member"
+    );
+    assert!(
+        kernel.contains(&format!(
+            "    /// Retired: never fired. No transition has this id any more; the\n    \
+             /// variant keeps its place so that no published discriminant moves.\n    \
+             {RETIRED},"
+        )),
+        "the kernel documents {RETIRED} as retired"
+    );
+    let model = render_machine_semantic_model(&schema).expect("render machine semantic model");
+    let contract = render_machine_contract_markdown(&schema, &coverage);
+    let mapping = render_machine_mapping_coverage(&schema, &coverage);
+    for (document, text) in [
+        ("model", &model),
+        ("contract", &contract),
+        ("mapping", &mapping),
+    ] {
+        assert!(
+            !mentions_identifier(text, RETIRED),
+            "the machine's {document} does not name the retired variant {RETIRED}"
+        );
     }
 }
 

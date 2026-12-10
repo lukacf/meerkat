@@ -52,9 +52,16 @@ pub mod session_persistence_version_authority;
 pub mod session_turn_admission;
 pub mod temporary_council_lifecycle;
 pub mod tool_grant_lifecycle;
+pub mod work_attention_continuity_witness;
 pub mod work_attention_lifecycle;
+pub mod work_declared_rows_lifecycle;
+pub mod work_exchange_lifecycle;
 pub mod work_execution_lifecycle;
 pub mod work_item_admission;
+pub mod work_order_lifecycle;
+pub mod work_responsibility_lifecycle;
+pub mod work_ruling_lifecycle;
+pub mod work_wait_lifecycle;
 pub mod workgraph_lifecycle;
 
 use crate::identity::{EffectVariantId, InputVariantId, SignalVariantId, TransitionId};
@@ -222,11 +229,29 @@ pub const WORK_ITEM_ADMISSION_PRODUCTION_RUST_MODULE: &str = "machines::work_ite
 pub const WORK_ATTENTION_LIFECYCLE_PRODUCTION_RUST_CRATE: &str = "meerkat-workgraph";
 pub const WORK_ATTENTION_LIFECYCLE_PRODUCTION_RUST_MODULE: &str =
     "machines::work_attention_lifecycle";
+pub const WORK_WAIT_LIFECYCLE_PRODUCTION_RUST_CRATE: &str = "meerkat-workgraph";
+pub const WORK_WAIT_LIFECYCLE_PRODUCTION_RUST_MODULE: &str = "machines::work_wait_lifecycle";
 pub const WORK_EXECUTION_LIFECYCLE_PRODUCTION_RUST_CRATE: &str = "meerkat-workgraph";
 pub const WORK_EXECUTION_LIFECYCLE_PRODUCTION_RUST_MODULE: &str = "execution_machine";
 pub const MOB_HOST_BINDING_AUTHORITY_PRODUCTION_RUST_CRATE: &str = "meerkat-mob";
 pub const MOB_HOST_BINDING_AUTHORITY_PRODUCTION_RUST_MODULE: &str =
     "machines::mob_host_binding_authority";
+pub const WORK_ATTENTION_CONTINUITY_WITNESS_PRODUCTION_RUST_CRATE: &str = "meerkat-workgraph";
+pub const WORK_ATTENTION_CONTINUITY_WITNESS_PRODUCTION_RUST_MODULE: &str =
+    "machines::work_attention_continuity_witness";
+pub const WORK_ORDER_LIFECYCLE_PRODUCTION_RUST_CRATE: &str = "meerkat-workgraph";
+pub const WORK_ORDER_LIFECYCLE_PRODUCTION_RUST_MODULE: &str = "machines::work_order_lifecycle";
+pub const WORK_RULING_LIFECYCLE_PRODUCTION_RUST_CRATE: &str = "meerkat-workgraph";
+pub const WORK_RULING_LIFECYCLE_PRODUCTION_RUST_MODULE: &str = "machines::work_ruling_lifecycle";
+pub const WORK_RESPONSIBILITY_LIFECYCLE_PRODUCTION_RUST_CRATE: &str = "meerkat-workgraph";
+pub const WORK_RESPONSIBILITY_LIFECYCLE_PRODUCTION_RUST_MODULE: &str =
+    "machines::work_responsibility_lifecycle";
+pub const WORK_EXCHANGE_LIFECYCLE_PRODUCTION_RUST_CRATE: &str = "meerkat-workgraph";
+pub const WORK_EXCHANGE_LIFECYCLE_PRODUCTION_RUST_MODULE: &str =
+    "machines::work_exchange_lifecycle";
+pub const WORK_DECLARED_ROWS_LIFECYCLE_PRODUCTION_RUST_CRATE: &str = "meerkat-workgraph";
+pub const WORK_DECLARED_ROWS_LIFECYCLE_PRODUCTION_RUST_MODULE: &str =
+    "machines::work_declared_rows_lifecycle";
 
 fn with_production_rust_binding(
     mut schema: MachineSchema,
@@ -357,6 +382,11 @@ fn meerkat_queue_to_run_command_plans() -> Vec<CommandPlanSchema> {
         "ResolveAdmissionPlanWorkgraphAttentionContinuationIdle",
         "ResolveAdmissionPlanWorkgraphAttentionContinuationAttached",
         "ResolveAdmissionPlanWorkgraphAttentionContinuationRunning",
+        "ResolveAdmissionPlanStarterJobEndedContinuationIdle",
+        "ResolveAdmissionPlanStarterJobEndedContinuationAttached",
+        "ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle",
+        "ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached",
+        "ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning",
         "ResolveAdmissionPlanOperationIdle",
         "ResolveAdmissionPlanOperationAttached",
         "ResolveAdmissionPlanOperationRunning",
@@ -437,6 +467,7 @@ fn meerkat_queue_to_run_command_plans() -> Vec<CommandPlanSchema> {
             authority_type: "AuthorizedAcceptedInputMaterialization".to_owned(),
             source_inputs: vec![
                 input_variant_id("ResolveAdmissionPlan"),
+                input_variant_id("ResolveStarterJobEndAdmissionPlan"),
                 input_variant_id("QueueAccepted"),
                 input_variant_id("SteerAccepted"),
             ],
@@ -752,6 +783,15 @@ pub fn detached_job_schema_metadata() -> MachineSchemaMetadata {
                     "NeedsAttention",
                 ],
             ),
+            NamedTypeBinding::string_enum(
+                "DetachedJobCapacityWait",
+                &["NotWaiting", "Session", "Mob", "Realm"],
+            ),
+            NamedTypeBinding::string_enum("DetachedJobCancelCause", &["OriginSessionArchived"]),
+            NamedTypeBinding::string_enum(
+                "DetachedJobEndHostEvent",
+                &["Untracked", "NotEmitted", "Emitted"],
+            ),
         ],
         vec![],
     )
@@ -855,6 +895,10 @@ pub fn auth_machine_schema_metadata() -> MachineSchemaMetadata {
                 "SourceCredentialPublicationDisposition",
                 &["Publish", "AlreadyPublished"],
             ),
+            NamedTypeBinding::string_enum(
+                "StoredPublicationAdoptionDisposition",
+                &["Take", "Keep"],
+            ),
         ],
         vec![
             InputVariantId::from_trusted_catalog_literal("RestoreAuthoritySnapshot"),
@@ -866,6 +910,7 @@ pub fn auth_machine_schema_metadata() -> MachineSchemaMetadata {
             InputVariantId::from_trusted_catalog_literal("ResolveCredentialUseAdmission"),
             InputVariantId::from_trusted_catalog_literal("ResolveOAuthLoginCredentialDisposition"),
             InputVariantId::from_trusted_catalog_literal("ResolveSourceCredentialPublication"),
+            InputVariantId::from_trusted_catalog_literal("ResolveStoredPublicationAdoption"),
         ],
     )
     .with_ci_step_limit(3)
@@ -1154,14 +1199,32 @@ pub fn session_document_schema_metadata() -> MachineSchemaMetadata {
                     "ActiveSetBudgetExceeded",
                 ],
             ),
-            NamedTypeBinding::string_enum(
-                "InstructionDeferReason",
-                &["LeadingPrefixOnly", "LoweringUnavailable"],
-            ),
+            NamedTypeBinding::string_enum("InstructionDeferReason", &["LoweringUnavailable"]),
             NamedTypeBinding::string_enum("InstructionFoldSource", &["Effective", "Target"]),
             // Activation-body retirement region typed vocabulary: whether an
             // activation key's newest row is the session's own.
             NamedTypeBinding::string_enum("ActivationHeadOrigin", &["Own", "Copied"]),
+            // Product-guidance region typed vocabulary: where a session
+            // stands with one guidance, and what a build says of the
+            // run-start road.
+            NamedTypeBinding::string_enum(
+                "GuidanceStatus",
+                &[
+                    "GivenAtBirth",
+                    "GivenAtRunStart",
+                    "DeferredAwaitingRunStart",
+                    "DeferredFolded",
+                    "UnavailableGovernedHost",
+                    "UnavailableSkillsUnavailable",
+                    "UnavailableUnresolved",
+                    "NotApplicable",
+                    "DeferredAwaitingFirstRun",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "GuidanceBuildRoad",
+                &["Open", "GovernedHost", "SkillsUnavailable"],
+            ),
         ],
         Vec::new(),
     )
@@ -1199,7 +1262,31 @@ pub fn session_document_schema_metadata() -> MachineSchemaMetadata {
     //   - body_bytes {1}: an Active body's size counts only against the
     //     1 MiB active budget, which no CI body nears; an Absent write, which
     //     must carry 0, needs an empty digest, which the CI strings lack.
+    // - THE PRODUCT-GUIDANCE REGION IS NOT EXPLORED BY THIS SWEEP. The CI
+    //   profile samples a recovery of two guidance records (records {2}),
+    //   and a CI map holds at most one key, so no recovery fires here; every
+    //   other guidance arm needs a recovered session, so none of them fires
+    //   either, and the region's invariant holds here only vacuously.
+    //   Exploring it in this sweep costs a third to a half of the whole
+    //   sweep (measured on the generated model, 4 workers: 156,393,703
+    //   states generated without it; 207,550,466 with its shortest chain;
+    //   236,151,573 with every arm from an empty recovery; and at least
+    //   three times the sweep with recoveries of every status). What
+    //   explores the region is the hand-written audit
+    //   specs/machines/session_document/guidance_region_audit.sh, which
+    //   drives every arm over two guidance names, two digests and torn
+    //   recoveries with its own witnesses and seeded defects; the canonical
+    //   TLC lane runs it with `--mutants` as a shard of its own
+    //   (`machine_verify_all_tlc_test.sh --part audits-aq`). The
+    //   Deep profile's recovery samples records 0..2, but within the lane's
+    //   per-run cap its sweep expands no state past a recovery, so it
+    //   judges the recovery's guard and invariant and no other arm.
     .with_ci_step_limit(5)
+    .with_input_field_domain(
+        input_variant_id("RecoverSessionGuidance"),
+        crate::identity::FieldId::from_trusted_catalog_literal("records"),
+        crate::InputFieldDomainKind::CiValues([2].into_iter().collect()),
+    )
     .with_input_field_domain(
         input_variant_id("ClassifyDurableTail"),
         crate::identity::FieldId::from_trusted_catalog_literal("dangling_tool_use_count"),
@@ -1870,6 +1957,21 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
                 "AdmissionInputOriginKind",
                 &["Operator", "Peer", "Flow", "System", "External"],
             ),
+            NamedTypeBinding::string_enum("StarterWorkKind", &["Unbound", "Retained"]),
+            NamedTypeBinding::string_enum(
+                "StarterJobEndKind",
+                &[
+                    "Completed",
+                    "Failed",
+                    "Cancelled",
+                    "WorkerLost",
+                    "NeedsAttention",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "StarterJobEndApplier",
+                &["LiveAttempt", "RecoveryPass", "CancelEntry", "StartCall"],
+            ),
             NamedTypeBinding::string_enum(
                 "AdmissionPolicyApplyMode",
                 &["StageRunStart", "StageRunBoundary", "InjectNow", "Ignore"],
@@ -2068,6 +2170,7 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
                     "ToolProcessInterrupted",
                     "RequeueExpired",
                     "ResumeRefused",
+                    "ResumedRunFailed",
                 ],
             ),
             NamedTypeBinding::string_enum("InputLane", &["Queue", "Steer"]),
@@ -2096,6 +2199,17 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
             NamedTypeBinding::string_enum(
                 "QueuedInputAbandonDisposition",
                 &["Abandoned", "NotQueued", "AlreadyTerminal", "Untracked"],
+            ),
+            NamedTypeBinding::string_enum("OperatorNoticePhase", &["Pending", "Told"]),
+            NamedTypeBinding::string_enum(
+                "InputAcknowledgeDisposition",
+                &[
+                    "Acknowledged",
+                    "AlreadyAcknowledged",
+                    "NotTold",
+                    "Untracked",
+                    "Closed",
+                ],
             ),
             NamedTypeBinding::string_enum(
                 "InputPhase",
@@ -2183,6 +2297,10 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
             ),
             NamedTypeBinding::string_enum("LiveRefreshPublicStatus", &["Queued"]),
             NamedTypeBinding::string_enum("LiveClosePublicStatus", &["Closed"]),
+            NamedTypeBinding::string_enum(
+                "LiveCloseReplayOutcome",
+                &["Clean", "RowsUnrecorded", "Interrupted"],
+            ),
             NamedTypeBinding::string_enum(
                 "LiveCommandPublicKind",
                 &[
@@ -2440,8 +2558,30 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
                 &["UnknownRequest", "Requester", "NotRequester"],
             ),
             NamedTypeBinding::string_enum(
+                "PeerInputEndOutcome",
+                &["EndedWithoutRun", "EndedUnfinished"],
+            ),
+            NamedTypeBinding::string_enum(
+                "InboundPeerIdClaimVerdict",
+                &["Unclaimed", "ClaimedBySender", "ClaimedByAnother"],
+            ),
+            NamedTypeBinding::string_enum(
                 "PeerResponseSenderVerdict",
                 &["UnknownRequest", "Addressee", "NotAddressee"],
+            ),
+            NamedTypeBinding::string_enum(
+                "PeerSendState",
+                &[
+                    "Queued",
+                    "Running",
+                    "Finished",
+                    "RunFailed",
+                    "EndedWithoutRun",
+                    "EndedUnfinished",
+                    "Superseded",
+                    "Coalesced",
+                    "OutcomeUnknown",
+                ],
             ),
             NamedTypeBinding::string_enum("PeerTerminalDisposition", &["Completed", "Failed"]),
             NamedTypeBinding::string_enum(
@@ -3076,6 +3216,16 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
                 ],
             ),
             NamedTypeBinding::string_enum("TurnCancellationReason", &["Observed"]),
+            NamedTypeBinding::string_enum(
+                "NoActionReason",
+                &[
+                    "NothingToDo",
+                    "AlreadyDone",
+                    "NotAddressedToMe",
+                    "WaitingOnAnother",
+                    "Superseded",
+                ],
+            ),
             NamedTypeBinding::type_path_field_presence_set(
                 "ToolVisibilityWitness",
                 "crate::catalog::dsl::meerkat_machine::ToolVisibilityWitness",
@@ -3316,6 +3466,8 @@ runtime_internal_inputs!(
         RecordLiveCloseClosed,
         DeferLiveCloseSettlement,
         ResolveLiveCloseSettlement,
+        BeginLiveCloseReplay,
+        EndLiveCloseReplay,
         RecordLiveCommandAccepted,
         RecordLiveCommandRejected,
         RecordLiveRefreshQueued,
@@ -3418,6 +3570,24 @@ runtime_internal_inputs!(
         ClassifyLlmFailureRecovery,
         ClassifyOperationCompletionFeed,
         ClassifyOperationCompletionWake,
+        ClassifyOperationStarterContinuation,
+        DeclareOperationStarterJob,
+        SettleOperationStarterJob,
+        ResetStarterContinuationChain,
+        ClassifyOperationStarterOutstanding,
+        ClassifyOperationStarterResume,
+        ReserveStarterJobEndedTurn,
+        SettleStarterJobEndedTurnReservation,
+        ReleaseOperationStarterDelivery,
+        ResolveStarterJobEndAdmissionPlan,
+        KeepEmptyResumeForStarterJob,
+        ClassifyAgentCompletionToldThrough,
+        CarryAgentCompletionCursor,
+        CommitAgentCarriedCompletions,
+        ClassifyAgentCompletionCarryOutstanding,
+        KeepEmptyResumeForCarriedJobEnd,
+        ClassifyCompletionNoticeOwed,
+        ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd,
         ClassifyOperationDurability,
         ClassifyRecoveredInputDurability,
         ClassifyStopInputDisposition,
@@ -3624,6 +3794,47 @@ runtime_internal_inputs!(
         // (`abandon_queued_input`, and `MeerkatMachine::recall_queued_input`
         // through it), which reads the machine's answer.
         AbandonQueuedInput,
+        // The outcome of an accepted peer input that ended unfinished.
+        // The session's peer interaction handle applies the sender's record
+        // of a plain message, the answer's arrival, the receiver's record
+        // of a message's sender, the claim of an owed answer and a
+        // message's settlement; the session's driver reports the end where
+        // it abandons the input. No caller can ask for any.
+        PeerMessageSent,
+        PeerMessageEndAnswerArrived,
+        PeerMessageReceived,
+        PeerInputEnded,
+        PeerEndAnswerClaimed,
+        PeerMessageInputSettled,
+        PeerMarkedInputSessionEnded,
+        // A failed live-context bootstrap forgoes its reserved history
+        // prefix: the channel's context drain applies it before the rows
+        // queued during the call. No caller can ask for it.
+        ForgoLiveContextBootstrap,
+        // An agent's declaration that it takes no action, applied by the
+        // session's turn-state handle: the record for the running turn, and
+        // a resumed run that had declared going to its boundary without a
+        // model request. No caller can ask for either.
+        DeclareNoAction,
+        ResumeDeclaredNoAction,
+        // The urgent operator notice and the acknowledgement of an input,
+        // applied by the session's driver: the notice's admission beside
+        // the queue admission, the acknowledgement
+        // (`MeerkatMachine::acknowledge_input`), and the two recovery
+        // inputs when a stored row carries the facts.
+        AdmitUrgentOperatorNotice,
+        AcknowledgeInput,
+        RecoverOperatorNotice,
+        RecoverInputAcknowledgement,
+        // A sender's record of its own peer sends and of what their
+        // addressees reported, applied by the session's comms runtime
+        // through the peer-interaction handle. No caller can ask for either.
+        PeerSendRecorded,
+        PeerSendStateObserved,
+        // A registration's input recovery records an input of the stored
+        // run cursor that it discarded while the cursor's run was marked
+        // resumable. No caller can ask for it.
+        RecordRecoveryDiscardedCursorInput,
     ]
 );
 
@@ -4415,6 +4626,17 @@ pub fn mob_machine_schema_metadata() -> MachineSchemaMetadata {
             NamedTypeBinding::string_enum(
                 "MemberBootObligationCause",
                 &["Obligation", "EndpointPending", "PlacedPeerWired"],
+            ),
+            NamedTypeBinding::string_enum(
+                "PlacedRetirementQuiesce",
+                &[
+                    "Requested",
+                    "Settled",
+                    "SendsOutstanding",
+                    "NotLive",
+                    "HostDoesNotServe",
+                    "HostUnavailable",
+                ],
             ),
             NamedTypeBinding::string_enum(
                 "MemberReleaseVerdict",
@@ -5456,6 +5678,9 @@ runtime_internal_inputs!(
         // seats, rotates and classifies notices. None is a surface command.
         SeedMemberResidency,
         WakeMember,
+        // The verdict on a peer wake ask, resolved by the actor before the
+        // wake it may lead to. Not a surface command.
+        ResolvePeerWakeAdmission,
         PlanBootMaterialization,
         SealBootMaterializationPlan,
         ClassifyPeerNotice,
@@ -5465,6 +5690,18 @@ runtime_internal_inputs!(
         BeginMemberRotation,
         CommitMemberRotation,
         ClassifyMemberRelease,
+        // The close of a member's release: the actor marks it in the step
+        // that starts the close, and the close's commit reports its end.
+        // None is a surface command.
+        BeginMemberReleaseClose,
+        ResolveMemberReleaseClosed,
+        EndMemberReleaseClose,
+        // The quiesce a placed member's host runs for the member's
+        // retirement: the actor marks it in the step that starts the stage
+        // and records its outcome in the step that ends it. Neither is a
+        // surface command.
+        BeginPlacedMemberRetirementQuiesce,
+        ResolvePlacedMemberRetirementQuiesce,
         // Identity entries: the handle's legacy adoption and the actor's
         // agent-lane member admission. Neither is a surface command.
         AdoptLegacyIdentityEntry,
@@ -5538,6 +5775,22 @@ runtime_internal_inputs!(
         // instructions, applied by the fork's seat and by the replay of a
         // spawn row that carries the root. Not a surface command.
         RecordMemberInstructionLineage,
+        // The host's keep of a mob past the archive of its owner session,
+        // sent by the handle for the host's explicit release. Not a surface
+        // command of its own.
+        ClearOwnerArchiveCleanup,
+        // The record of the end of a member's operation owner, its removal
+        // when that end was not applied, and the host's release of a member
+        // from its operation owner: sent by the actor around the verbs that
+        // end an owner and by the host's release. Not surface commands of
+        // their own.
+        MarkMemberOperationOwnerEnded,
+        UnmarkMemberOperationOwnerEnded,
+        ReleaseMemberOperationOwner,
+        // The explicit resume's record of a member it found without a live
+        // session, marked as one whose operation owner ended: sent by the
+        // actor during an explicit resume. Not a surface command of its own.
+        RecordExplicitResumeMemberOperationOwnerEndedDormant,
     ]
 );
 
@@ -5575,6 +5828,7 @@ pub fn schedule_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                 "ScheduleLifecycleState",
                 &["Active", "Paused", "Deleted"],
             ),
+            NamedTypeBinding::string_enum("ScheduleEndReason", &["Spent", "Expired"]),
         ],
         vec![],
     )
@@ -5729,6 +5983,10 @@ pub fn occurrence_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                     "ResolveReclaimExhausted",
                     "ResolveUnprovenLateNotAdmitted",
                     "ReleaseClaimBeforeDispatch",
+                    "SupersedeByLaterDue",
+                    "PlanStandsFor",
+                    "RecordReplacedDueTimes",
+                    "ResolveCondition",
                 ],
             ),
             NamedTypeBinding::string_enum(
@@ -5785,6 +6043,17 @@ pub fn occurrence_lifecycle_schema_metadata() -> MachineSchemaMetadata {
         vec![],
     )
     .with_ci_step_limit(3)
+    // The CI profile gives the occurrence id one value, the occurrence's
+    // own, and a later due occurrence is another occurrence: without a
+    // second id for the input that names it, the latest-wins supersede of a
+    // pending occurrence cannot fire in the CI sweep.
+    .with_input_field_domain(
+        input_variant_id("SupersedeByLaterDue"),
+        crate::identity::FieldId::from_trusted_catalog_literal("later_occurrence_id"),
+        crate::InputFieldDomainKind::CiSamples(vec![crate::TlcValue::String(
+            "occurrence-1".into(),
+        )]),
+    )
 }
 
 pub fn dsl_workgraph_lifecycle_machine() -> MachineSchema {
@@ -6085,6 +6354,902 @@ pub fn mob_hosted_set_lifecycle_schema_metadata() -> MachineSchemaMetadata {
     )
 }
 
+/// Canonical WorkOrderLifecycleMachine: one work order's offer, decision,
+/// closure, hand-over, expiry, lapse and sever, and how a read classifies it.
+/// Record-scoped, clock-free and host-free.
+pub fn dsl_work_order_lifecycle_machine() -> MachineSchema {
+    work_order_lifecycle_schema_metadata()
+        .attach_to(work_order_lifecycle::WorkOrderLifecycleMachineState::schema())
+}
+
+pub fn dsl_work_order_lifecycle_machine_production_schema() -> MachineSchema {
+    with_production_rust_binding(
+        dsl_work_order_lifecycle_machine(),
+        WORK_ORDER_LIFECYCLE_PRODUCTION_RUST_CRATE,
+        WORK_ORDER_LIFECYCLE_PRODUCTION_RUST_MODULE,
+    )
+}
+
+/// Named-type bindings for the work order record machine: its phase, the
+/// raw-fact vocabularies its inputs carry and the typed vocabularies of its
+/// answers.
+pub fn work_order_lifecycle_schema_metadata() -> MachineSchemaMetadata {
+    let mut metadata = machine_schema_metadata(
+        vec![
+            NamedTypeBinding::string_enum(
+                "WorkOrderLifecyclePhase",
+                &[
+                    "Absent",
+                    "Offered",
+                    "Accepted",
+                    "Declined",
+                    "Withdrawn",
+                    "Superseded",
+                    "Expired",
+                    "Closed",
+                    "Lapsed",
+                    "Severed",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkOrderActorRelation",
+                &["Unbound", "Offerer", "Acceptor", "Neither"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkOrderPartyKind",
+                &["Principal", "Member", "Counterpart"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkOrderStandingAnswer",
+                &["NotAsked", "NoAnswer", "Pinned", "Other"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkOrderAcceptorAnswer",
+                &["NotAsked", "Absent", "Present"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkOrderApplyAnswer",
+                &[
+                    "NotAsked",
+                    "NotDeclared",
+                    "NotApplied",
+                    "AppliedToAnsweredSeat",
+                    "AppliedToAnotherSeat",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkOrderSeatEndAnswer",
+                &["NotAsked", "Stands", "Ended", "CannotTell"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkOrderSubjectItem",
+                &["NotRead", "Ended", "InProgress", "NotInProgress"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkOrderSubjectClaim",
+                &["NoClaim", "Holder", "Another"],
+            ),
+            NamedTypeBinding::string_enum("WorkOrderOfferedSubject", &["Proposed", "Existing"]),
+            NamedTypeBinding::string_enum(
+                "WorkOrderCloseKind",
+                &["Completed", "Failed", "Cancelled"],
+            ),
+            NamedTypeBinding::string_enum("WorkOrderItemPreconditions", &["NotAsked", "Hold"]),
+            NamedTypeBinding::string_enum(
+                "WorkOrderStepKind",
+                &["Offer", "Decision", "Closure", "TakeBack"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkOrderLapseKind",
+                &["HolderClaimEnded", "ItemEndedOutsideOrder"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkOrderStandingKind",
+                &[
+                    "Current",
+                    "OfferExpiredUnobserved",
+                    "HolderLapsedUnobserved",
+                    "ItemEndedUnobserved",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkOrderLifecycleRefusal",
+                &[
+                    "ActorRequired",
+                    "NotIntendedAcceptor",
+                    "NotOfferer",
+                    "StaleOrderVersion",
+                    "OrderStateMismatch",
+                    "OfferExpired",
+                    "AuthorityNotLive",
+                    "AuthorityFenceUnsupported",
+                    "CounterpartDecides",
+                    "OrderNotFound",
+                    "CustodyStaysLocal",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkOrderLifecycleInvalid",
+                &[
+                    "OffererIsAcceptor",
+                    "OfferTimeAlreadyOut",
+                    "OrderAlreadyOffered",
+                    "OfferStillStands",
+                    "HolderStillHolds",
+                    "SuccessorNotOfferedByHolder",
+                    "NoPartyOfThisGraph",
+                    "NotTheHostsWithdrawal",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkOrderFactsNeeded",
+                &[
+                    "OffererStanding",
+                    "AcceptorAnswers",
+                    "AcceptorStanding",
+                    "OffererStandingAtAccept",
+                    "SubjectHold",
+                    "HolderSeatEnd",
+                    "AskerStanding",
+                    "ItemPreconditions",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkOrderSeverCauseKind",
+                &[
+                    "ExchangeWithdrawn",
+                    "PartySeatEnded",
+                    "ExchangeProtocolClosed",
+                ],
+            ),
+        ],
+        vec![],
+    )
+    .with_tlc_model(work_order_lifecycle_tlc_model());
+    // An order's version runs from 1 (offered) to 3 (ended after its
+    // acceptance), or to 4 where the offerer first asked to take the offer
+    // back (that request is a version of its own), and an input of a party
+    // states the version it read. The default unsigned domain stops at 2,
+    // so the versions 3 and 4 are added: every input then meets its own
+    // version and another one in every phase.
+    for input in ["Accept", "Decline", "Withdraw", "Close", "Sever"] {
+        metadata = metadata.with_input_field_domain(
+            input_variant_id(input),
+            crate::identity::FieldId::from_trusted_catalog_literal("expected_version"),
+            crate::InputFieldDomainKind::AdditionalValues([3, 4].into_iter().collect()),
+        );
+    }
+    // The subject's revision is read by no guard and held in no state: it
+    // only passes into the item acts a move names. The CI sweep keeps one
+    // value of it; the Deep profile and every composition explore `0..2`
+    // with it.
+    for input in ["Accept", "Close", "Sever"] {
+        metadata = metadata.with_input_field_domain(
+            input_variant_id(input),
+            crate::identity::FieldId::from_trusted_catalog_literal("subject_revision"),
+            crate::InputFieldDomainKind::CiValues(std::iter::once(1).collect()),
+        );
+    }
+    // The generated CI model draws every value of every raw fact freely, so
+    // each value multiplies the transitions enumerated per state. The CI
+    // sweep therefore samples the facts below: for each, the value it
+    // leaves out reaches only what a kept value reaches, by guards that do
+    // not tell the two apart. The Deep profile and every composition keep
+    // the whole domains, the kernel's tests take every value of every fact
+    // in every admitted state, and the hand-written audit draws its own
+    // facts.
+    let named = |values: &[&str]| {
+        crate::InputFieldDomainKind::CiSamples(
+            values
+                .iter()
+                .map(|value| crate::TlcValue::String((*value).to_owned()))
+                .collect(),
+        )
+    };
+    // A claim is the holder's or it is not: no claim and another owner's
+    // claim are one case to every guard.
+    for input in ["Close", "Lapse", "Sever", "ClassifyStanding"] {
+        metadata = metadata.with_input_field_domain(
+            input_variant_id(input),
+            crate::identity::FieldId::from_trusted_catalog_literal("subject_claim"),
+            named(&["Holder", "Another"]),
+        );
+    }
+    // A standing is not asked, the pinned one, or not the pinned one: a
+    // host with no answer and a host with another answer are one case to
+    // every guard.
+    for (input, field) in [
+        ("Offer", "offerer_standing"),
+        ("Accept", "acceptor_standing"),
+        ("Accept", "offerer_standing"),
+        ("Close", "holder_standing"),
+        ("Sever", "asker_standing"),
+    ] {
+        metadata = metadata.with_input_field_domain(
+            input_variant_id(input),
+            crate::identity::FieldId::from_trusted_catalog_literal(field),
+            named(&["NotAsked", "Pinned", "Other"]),
+        );
+    }
+    // The asker of a sever is a principal or it stands on a host answer: a
+    // member and the other side of an exchange are one case to every guard.
+    metadata = metadata.with_input_field_domain(
+        input_variant_id("Sever"),
+        crate::identity::FieldId::from_trusted_catalog_literal("actor_kind"),
+        named(&["Principal", "Member"]),
+    );
+    metadata
+}
+
+/// The work order machine's explicit TLC model. Every clock reading and
+/// stated instant ranges over `0..2`, which puts an offer's stated time and
+/// a claim's lease before, at and after the reading they are compared with;
+/// an expected version ranges over `0..4` (see the metadata). The machine
+/// names no opaque key. The deepest arm takes four steps (offer, a request
+/// to take the offer back, accept, then a closure, lapse or sever) and a
+/// fifth meets the ended order, so the CI run requires every arm, each
+/// refusal of each ended phase included, to generate a state within five
+/// steps.
+fn work_order_lifecycle_tlc_model() -> crate::MachineTlcModel {
+    let no_named_values = || crate::MachineTlcProfile {
+        named_values: std::collections::BTreeMap::new(),
+    };
+    crate::MachineTlcModel {
+        ci: no_named_values(),
+        deep: no_named_values(),
+        ci_limits: crate::MachineTlcStateLimits {
+            step_limit: 5,
+            seq_limit: 1,
+            set_limit: 1,
+            map_limit: 1,
+        },
+        require_ci_transition_coverage: true,
+    }
+}
+
+/// Canonical WorkRulingLifecycleMachine: one proposal of the responsibility
+/// register and the ruling on it. Record-scoped, host-free and store-free.
+pub fn dsl_work_ruling_lifecycle_machine() -> MachineSchema {
+    work_ruling_lifecycle_schema_metadata()
+        .attach_to(work_ruling_lifecycle::WorkRulingLifecycleMachineState::schema())
+}
+
+pub fn dsl_work_ruling_lifecycle_machine_production_schema() -> MachineSchema {
+    with_production_rust_binding(
+        dsl_work_ruling_lifecycle_machine(),
+        WORK_RULING_LIFECYCLE_PRODUCTION_RUST_CRATE,
+        WORK_RULING_LIFECYCLE_PRODUCTION_RUST_MODULE,
+    )
+}
+
+/// Named-type bindings for the proposal and ruling record machine: its
+/// phase, the raw-fact vocabularies its inputs carry and the typed
+/// vocabularies of its answers.
+pub fn work_ruling_lifecycle_schema_metadata() -> MachineSchemaMetadata {
+    machine_schema_metadata(
+        vec![
+            NamedTypeBinding::string_enum(
+                "WorkRulingLifecyclePhase",
+                &["Absent", "Proposed", "Ruled", "Superseded"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkRulingActorRelation",
+                &[
+                    "Unbound",
+                    "Responsible",
+                    "Decider",
+                    "Consulted",
+                    "Informed",
+                    "Neither",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkRulingReplaced",
+                &["Nothing", "Operative", "NotOperative"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkRulingGrantAnswer",
+                &["NotAsked", "Granted", "NotGranted", "NotKnown"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkRulingLifecycleRefusal",
+                &[
+                    "ActorRequired",
+                    "ResponsibilityNotFound",
+                    "NotTheDecider",
+                    "StaleRegisterVersion",
+                    "ProposalNotFound",
+                    "ProposalNotOpen",
+                    "OutsideDeciderScope",
+                    "WorkNotUnderResponsibility",
+                    "RulingNotOperative",
+                    "AuthorityNotLive",
+                    "AuthorityNotKnown",
+                    "ReplacementTooNarrow",
+                ],
+            ),
+            NamedTypeBinding::string_enum("WorkRulingLifecycleInvalid", &["ProposalAlreadyMade"]),
+            NamedTypeBinding::string_enum("WorkRulingFactsNeeded", &["DecisionGrant"]),
+        ],
+        vec![],
+    )
+    .with_tlc_model(work_ruling_lifecycle_tlc_model())
+}
+
+/// The proposal and ruling machine's explicit TLC model. The two versions
+/// an input states (the one it was made on and the responsibility's) range
+/// over the default `0..2`, so every input meets its own version and
+/// another one in every phase. The machine names no opaque key. The deepest
+/// arm takes three steps (a proposal, its ruling, the ruling's replacement)
+/// and a fourth meets the superseded record, so the CI run requires every
+/// arm, each refusal of the superseded phase included, to generate a state
+/// within four steps.
+fn work_ruling_lifecycle_tlc_model() -> crate::MachineTlcModel {
+    let no_named_values = || crate::MachineTlcProfile {
+        named_values: std::collections::BTreeMap::new(),
+    };
+    crate::MachineTlcModel {
+        ci: no_named_values(),
+        deep: no_named_values(),
+        ci_limits: crate::MachineTlcStateLimits {
+            step_limit: 4,
+            seq_limit: 1,
+            set_limit: 1,
+            map_limit: 1,
+        },
+        require_ci_transition_coverage: true,
+    }
+}
+
+/// Canonical WorkResponsibilityLifecycleMachine: one responsibility of the
+/// responsibility register. Record-scoped, host-free and store-free.
+pub fn dsl_work_responsibility_lifecycle_machine() -> MachineSchema {
+    work_responsibility_lifecycle_schema_metadata()
+        .attach_to(work_responsibility_lifecycle::WorkResponsibilityLifecycleMachineState::schema())
+}
+
+pub fn dsl_work_responsibility_lifecycle_machine_production_schema() -> MachineSchema {
+    with_production_rust_binding(
+        dsl_work_responsibility_lifecycle_machine(),
+        WORK_RESPONSIBILITY_LIFECYCLE_PRODUCTION_RUST_CRATE,
+        WORK_RESPONSIBILITY_LIFECYCLE_PRODUCTION_RUST_MODULE,
+    )
+}
+
+/// Named-type bindings for the responsibility record machine: its phase,
+/// the raw-fact vocabularies its inputs carry and the typed vocabularies of
+/// its answers.
+pub fn work_responsibility_lifecycle_schema_metadata() -> MachineSchemaMetadata {
+    let asked = |name: &str, answers: [&str; 3]| {
+        NamedTypeBinding::string_enum(name, &["NotAsked", answers[0], answers[1], answers[2]])
+    };
+    machine_schema_metadata(
+        vec![
+            NamedTypeBinding::string_enum("WorkResponsibilityLifecyclePhase", &["Absent", "Held"]),
+            NamedTypeBinding::string_enum(
+                "WorkResponsibilityActorRelation",
+                &["Unbound", "Responsible", "Participant", "Neither"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkResponsibilityPartyKind",
+                &["Principal", "Member", "Counterpart"],
+            ),
+            asked(
+                "WorkResponsibilitySeatAnswer",
+                ["Seated", "NotSeated", "NotKnown"],
+            ),
+            asked(
+                "WorkResponsibilityStandingAnswer",
+                ["Current", "NotCurrent", "NotKnown"],
+            ),
+            asked(
+                "WorkResponsibilityGrantAnswer",
+                ["Granted", "NotGranted", "NotKnown"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkResponsibilitySuccessionAnswer",
+                &["NotAsked", "Succeeds", "DoesNotSucceed", "NotKnown", "Used"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkResponsibilitySuccessionUse",
+                &["NotAsked", "Written", "Refused", "NotServed", "NotKnown"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkResponsibilityLifecycleRefusal",
+                &[
+                    "ActorRequired",
+                    "ResponsibilityNotFound",
+                    "ResponsibilityExists",
+                    "WorkNotHeld",
+                    "NotAChild",
+                    "NotResponsible",
+                    "ParticipantNotSeated",
+                    "ParticipantExists",
+                    "StaleRegisterVersion",
+                    "NotTheSuccessor",
+                    "AuthorityNotLive",
+                    "AuthorityNotKnown",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkResponsibilityLifecycleInvalid",
+                &["PartyOfAnotherGraph", "NoResponsibilityToAdvance"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkResponsibilityFactsNeeded",
+                &[
+                    "PartySeat",
+                    "DecisionGrant",
+                    "Succession",
+                    "SuccessionUse",
+                    "ActorSeat",
+                ],
+            ),
+        ],
+        vec![],
+    )
+    .with_tlc_model(work_responsibility_lifecycle_tlc_model())
+}
+
+/// The responsibility machine's explicit TLC model. The version an input
+/// states ranges over the default `0..2` and the record's own version is 1
+/// after its opening and one more at every move, so within the bound an
+/// input meets its own version and another one. The machine names no opaque
+/// key. Every arm is one step behind the opening at most, so the CI run
+/// requires every arm to generate a state within three steps.
+fn work_responsibility_lifecycle_tlc_model() -> crate::MachineTlcModel {
+    let no_named_values = || crate::MachineTlcProfile {
+        named_values: std::collections::BTreeMap::new(),
+    };
+    crate::MachineTlcModel {
+        ci: no_named_values(),
+        deep: no_named_values(),
+        ci_limits: crate::MachineTlcStateLimits {
+            step_limit: 3,
+            seq_limit: 1,
+            set_limit: 1,
+            map_limit: 1,
+        },
+        require_ci_transition_coverage: true,
+    }
+}
+
+/// Canonical WorkExchangeLifecycleMachine: the applied work order exchange
+/// declaration of one host realm. Realm-scoped, host-free and store-free.
+pub fn dsl_work_exchange_lifecycle_machine() -> MachineSchema {
+    work_exchange_lifecycle_schema_metadata()
+        .attach_to(work_exchange_lifecycle::WorkExchangeLifecycleMachineState::schema())
+}
+
+pub fn dsl_work_exchange_lifecycle_machine_production_schema() -> MachineSchema {
+    with_production_rust_binding(
+        dsl_work_exchange_lifecycle_machine(),
+        WORK_EXCHANGE_LIFECYCLE_PRODUCTION_RUST_CRATE,
+        WORK_EXCHANGE_LIFECYCLE_PRODUCTION_RUST_MODULE,
+    )
+}
+
+/// Named-type bindings for the exchange declaration machine: its phase, the
+/// raw-fact vocabularies its inputs carry and the typed vocabularies of its
+/// answers. Rows, pairs, mobs, members and seats are references: plain
+/// text the machine compares and reads nothing out of.
+pub fn work_exchange_lifecycle_schema_metadata() -> MachineSchemaMetadata {
+    machine_schema_metadata(
+        vec![
+            NamedTypeBinding::string_enum(
+                "WorkExchangeLifecyclePhase",
+                &[
+                    "Closed",
+                    "Candidate",
+                    "Refused",
+                    "Idle",
+                    "Reading",
+                    "Declaring",
+                    "Marked",
+                    "Unresolved",
+                    "Settling",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkExchangeRecordReading",
+                &["NotRead", "Read", "Unreadable"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkExchangeLaunchStanding",
+                &[
+                    "Absent",
+                    "Applied",
+                    "SameAsApplied",
+                    "OlderThanApplied",
+                    "ConflictsWithApplied",
+                    "TooManyWithdrawn",
+                    "NotAppliedByACandidate",
+                    "NotApplied",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkExchangeLaunchRefusal",
+                &["RouteNotServed", "NotRecorded", "OutcomeNotKnown"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkExchangeOfferers",
+                &["Members", "EveryMember", "ThePair"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkExchangeRoute",
+                &["SameHost", "ToGateway", "FromGateway"],
+            ),
+            NamedTypeBinding::string_enum("WorkExchangeRowStanding", &["InForce", "Withdrawn"]),
+            NamedTypeBinding::string_enum(
+                "WorkExchangeGraphReading",
+                &["HoldsOpen", "Clear", "GoneWithItsMob"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkExchangeUsage",
+                &["Offers", "CarriedBack", "CarriedIn", "Holds"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkExchangeDeclarationVerdict",
+                &["Conflict", "Unchanged", "Step", "TooManyWithdrawn"],
+            ),
+            NamedTypeBinding::string_enum("WorkExchangeApplyOutcome", &["Unchanged", "Applied"]),
+            NamedTypeBinding::string_enum(
+                "WorkExchangeWriteEnd",
+                &["OutcomeNotKnown", "NotWritten"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkExchangeLifecycleRefusal",
+                &[
+                    "NotOpen",
+                    "CandidateLaunch",
+                    "RecordsKeepNothing",
+                    "Unreadable",
+                    "RouteNotServed",
+                    "Rollback",
+                    "Conflict",
+                    "TooManyWithdrawn",
+                    "NoSuchWithdrawnRow",
+                    "HoldsOpenHalf",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkExchangeLifecycleInvalid",
+                &[
+                    "OutOfOrder",
+                    "AlreadyOpened",
+                    "RecordNotRead",
+                    "NoRevision",
+                    "LaunchAlreadyTaken",
+                    "PairDeclaredTwice",
+                    "RowReference",
+                    "NotAStep",
+                    "NotUnchanged",
+                ],
+            ),
+        ],
+        vec![],
+    )
+    .with_tlc_model(work_exchange_lifecycle_tlc_model())
+}
+
+/// The exchange declaration machine's explicit TLC model.
+///
+/// Every reference of the machine (a row, a pair id, a mob, a member, a
+/// seat) is plain text it compares and reads nothing out of, and the CI
+/// profile draws ONE value for plain text. So the CI profile explores one
+/// row of one pair, between a mob and itself, with one member. A number
+/// an input states by itself (a generation, a withdrawal, the revision a
+/// read ends at or a declaration is of, the limit of withdrawn rows)
+/// ranges over 0, 1 and 2 in both profiles: that is the generator's
+/// domain for a plain unsigned field, and no field of this machine narrows
+/// it. The number 1 alone is drawn only inside a composite value (the
+/// numbers of the loads a pin or a written apply carries). Every flag and
+/// every named fact of an input ranges over its whole vocabulary. A set
+/// and a map hold one member.
+///
+/// THE STEP LIMIT is 7: the least at which every phase has taken an input.
+/// The latest phase to be entered is the one after a write with no known
+/// outcome, entered by the sixth input (open, begin a read, end it, begin
+/// an apply of a higher revision, mark, an end with no known outcome). A
+/// depth below is the number of inputs up to and including the arm's own.
+/// Nothing measured the size of this sweep; with every plain number over
+/// three values it is larger than the one value of each reference
+/// suggests, and the first generation run measures it.
+///
+/// THE ARM-BY-ARM READ (392 expanded arms). One value for every reference
+/// reaches 323 of them
+/// within the step limit: every arm of the open, the read, the settle, the
+/// loads of a mob and the ends of a write; every arm of a declaration but
+/// four; each refusal by the order of inputs in each phase; and 83 of the
+/// 148 arms of the seven questions that change nothing. A withdrawn row is
+/// adopted with a withdrawal at 2; a rollback and an older launch are of 1
+/// under a table at 2; a stale reference is a row declared with another
+/// authority under the one reference; a kept row is declared with the
+/// authority the table holds.
+///
+/// 69 arms are reached by no run of the CI profile. Each is named here, in
+/// three classes. The audit with a populated domain (its content is written
+/// out in the head of the machine's DSL file) keeps the set of the arms
+/// that fired, and for every arm of the first two classes one of its
+/// witnesses requires that the arm fired.
+///
+/// CLASS ONE, 18 arms that compare two DIFFERENT references:
+///
+/// - `DeclareRowAgainstAnotherRow`: the pair's row in force is another row
+///   than the one the declaration names. Two row references. Witness:
+///   `AuditWitnessDeclaredAgainstAnotherRow`.
+/// - `JudgeTooManyWithdrawn`, `MarkApplyOverTheLimit`,
+///   `LaunchTooManyWithdrawn`: a new row is staged beside a withdrawn row
+///   or a row the declaration does not keep. Two row references. Witness:
+///   `AuditWitnessOverTheLimit`.
+/// - `ClassifyUseAdmitted` in each of its five phases, and
+///   `ClassifyUseUndecided` in `Marked` and `Unresolved`: a row admits a
+///   use only between two different mobs. Two mobs (and in `Settling` a
+///   second row). Witnesses: `AuditWitnessUseAdmitted`,
+///   `AuditWitnessUseUndecided`.
+/// - `ClassifyOfferMayBeNamedMarked`: the member is newly named while its
+///   own mob is not among the mobs of the write under way. Two mobs.
+///   Witness: `AuditWitnessOfferMayBeNamedInAnotherMob`.
+/// - In `Settling`, `ClassifyRowInForce`, `ClassifyUseNotAdmitted`,
+///   `ClassifyOfferApplied`, `ClassifyOfferPinnedUnderAnotherTable`,
+///   `ClassifyOfferNotApplied` and `ClassifySeverMustNotBeAsked`: a settle
+///   is of a withdrawn row, and each of these answers is of another row
+///   than the one being settled. Two row references. Witness:
+///   `AuditWitnessSettlingBesideAnotherRow`.
+///
+/// CLASS TWO, 33 arms deeper than the step limit, all of them answers of
+/// the questions that change nothing (each line gives the depths):
+///
+/// - Over a table this run declared, during a later change:
+///   `ClassifyTableDeclared`, `ClassifyLaunchStands`,
+///   `ClassifyRowNotInForce` and `ClassifyUseOfNoRowInForce`, each in
+///   `Marked` (8), `Settling` (8) and `Unresolved` (9). Witness:
+///   `AuditWitnessDeclaredTableUnderAChange`.
+/// - Of a row in force of a table this run declared: `ClassifyRowInForce`
+///   in `Idle` (8), `Declaring` (9), `Marked` (11) and `Unresolved` (12),
+///   and `ClassifyUseNotAdmitted` in `Idle` (8), `Declaring` (9), `Marked`
+///   (10) and `Unresolved` (11). Witness:
+///   `AuditWitnessRowInForceOfADeclaredTable`.
+/// - `ClassifyRowPending` in `Marked` (10) and `Unresolved` (11). Witness:
+///   `AuditWitnessRowPending`.
+/// - `ClassifyOfferApplied` in `Idle` (8), `Declaring` (9), `Marked` (10)
+///   and `Unresolved` (11). Witness: `AuditWitnessOfferApplied`.
+/// - `ClassifyOfferPinnedUnderAnotherTable` in `Idle` (11), `Declaring`
+///   (12), `Marked` (13) and `Unresolved` (14): a seat pinned at one
+///   revision, then the record read again at another. Witness:
+///   `AuditWitnessPinnedUnderAnotherTable`.
+/// - In `Unresolved` (8): `ClassifyOfferMayBeNamed`,
+///   `ClassifyOfferNotApplied` and `ClassifySeverMayBeAsked`. Witness:
+///   `AuditWitnessAnswersAfterAnUnknownEnd`.
+///
+/// CLASS THREE, 18 arms that NO run reaches, with any values. They are the
+/// arms that keep a question's answers whole in every phase where the fact
+/// they read cannot stand in that phase. No witness can reach them; each is
+/// held by a generated invariant that says why, which the CI run checks,
+/// and the audit requires that none of them fired:
+///
+/// - `ClassifyOfferOverNoTable` in `Declaring`, `Marked`, `Unresolved` and
+///   `Settling`: a change is begun only over a record that was read.
+///   Generated invariant: `a_change_stands_on_a_read_record`.
+/// - `ClassifyChangeRecordsKeepNothingUnresolved`: an apply is begun only
+///   where the records keep the document. Generated invariant:
+///   `an_apply_is_of_records_that_keep_it`.
+/// - `ClassifyRowPending` and `ClassifyUseUndecided` in `Idle`, `Declaring`
+///   and `Settling`; `ClassifyOfferMayBeNamed` in the same three; and
+///   `ClassifyOfferNotKnown` in `Idle`, `Declaring`, `Unresolved` and
+///   `Settling`: a row is marked and a member newly named only from a mark
+///   until the record is read again, and a whole mob is "not known" only
+///   while that write is under way. Generated invariant:
+///   `rows_are_marked_only_by_an_apply`.
+///
+/// 323 and 69 sum to 392. So the CI run does not require every arm to
+/// generate a state: it would fail on those 69 by construction. The
+/// requirement they leave is the audit's, by name, and the audit's runner
+/// pins the count of the arms the CI run reached (323, as the first
+/// generation run measures it) and is red on a lower one, so that no
+/// reached arm falls silent behind the flag. If the first generation
+/// run shows that the sweep to 7 does not fit its lane, the step limit
+/// comes down and every arm deeper than it joins class two with a witness.
+/// The arms first reached by the seventh input are the arms of the phase
+/// `Unresolved` that are not named above, `ClassifyOfferNotKnownMarked`,
+/// `ClassifyOfferNotAppliedMarked`, `ClassifySeverMayBeAskedMarked`, and in
+/// `Declaring` `ClassifyRowNotInForce`, `ClassifyUseOfNoRowInForce`,
+/// `ClassifyTableDeclared` and `ClassifyLaunchStands`.
+///
+/// THE DEEP PROFILE. The lane requires every arm to generate a state in a
+/// machine's Deep profile whatever this model's flag says
+/// (`machine_requires_transition_coverage` in the lane's runner), and Deep
+/// is fixed at 8 inputs. The Deep profile draws two values for a reference
+/// (the generator samples one text value for CI and two for Deep), so the
+/// arms of class one are within a Deep run's reach as far as their depth
+/// goes. What Deep cannot reach is the 18 arms of class three, which never
+/// fire, and every arm deeper than 8 inputs: as modeled this machine
+/// cannot pass a Deep run. Nothing is red by it now:
+/// no lane runs a machine's own Deep profile. Where one comes to, the 18
+/// arms or the lane's rule must give way.
+fn work_exchange_lifecycle_tlc_model() -> crate::MachineTlcModel {
+    let no_named_values = || crate::MachineTlcProfile {
+        named_values: std::collections::BTreeMap::new(),
+    };
+    crate::MachineTlcModel {
+        ci: no_named_values(),
+        deep: no_named_values(),
+        ci_limits: crate::MachineTlcStateLimits {
+            step_limit: 7,
+            seq_limit: 1,
+            set_limit: 1,
+            map_limit: 1,
+        },
+        require_ci_transition_coverage: false,
+    }
+}
+
+/// Canonical WorkDeclaredRowsLifecycleMachine: a host's record of declared
+/// register rows (decision grants and successions) of one host realm.
+/// Realm-scoped, host-free and store-free.
+pub fn dsl_work_declared_rows_lifecycle_machine() -> MachineSchema {
+    work_declared_rows_lifecycle_schema_metadata()
+        .attach_to(work_declared_rows_lifecycle::WorkDeclaredRowsLifecycleMachineState::schema())
+}
+
+pub fn dsl_work_declared_rows_lifecycle_machine_production_schema() -> MachineSchema {
+    with_production_rust_binding(
+        dsl_work_declared_rows_lifecycle_machine(),
+        WORK_DECLARED_ROWS_LIFECYCLE_PRODUCTION_RUST_CRATE,
+        WORK_DECLARED_ROWS_LIFECYCLE_PRODUCTION_RUST_MODULE,
+    )
+}
+
+/// Named-type bindings for the declared rows machine: its phase, the
+/// raw-fact vocabularies its inputs carry and the vocabularies of its
+/// answers. Rows, slots, mobs, incarnations and authorities are references:
+/// plain text the machine compares and reads nothing out of.
+pub fn work_declared_rows_lifecycle_schema_metadata() -> MachineSchemaMetadata {
+    machine_schema_metadata(
+        vec![
+            NamedTypeBinding::string_enum(
+                "WorkDeclaredRowsLifecyclePhase",
+                &[
+                    "Closed",
+                    "NotRead",
+                    "Reading",
+                    "Read",
+                    "NotReadable",
+                    "Writing",
+                    "Unresolved",
+                ],
+            ),
+            NamedTypeBinding::string_enum("WorkDeclaredRowKind", &["Grant", "Succession"]),
+            NamedTypeBinding::string_enum(
+                "WorkDeclaredSpeaking",
+                &["NotRead", "Speaks", "DoesNotSpeak"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkDeclaredSeatNow",
+                &["NotKnown", "Seated", "NotSeated"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkDeclaredEarlierSeat",
+                &["NotKnown", "Ended", "NotEnded"],
+            ),
+            NamedTypeBinding::string_enum("WorkDeclaredMobEnded", &["NotKnown", "Known"]),
+            NamedTypeBinding::string_enum("WorkDeclaredMobNow", &["NotKnown", "NoMob", "Stands"]),
+            NamedTypeBinding::string_enum(
+                "WorkDeclaredRowsLifecycleRefusal",
+                &[
+                    "CandidateLaunch",
+                    "SpeakingNotRead",
+                    "RecordsKeepNothing",
+                    "RecordNotReadable",
+                    "MemberNotSeated",
+                    "SeatNotKnown",
+                    "EarlierSeatNotEnded",
+                    "NameInUse",
+                    "TooManyRows",
+                    "NoSuchRow",
+                    "AlreadyUsed",
+                    "ReleaseOwed",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkDeclaredRowsLifecycleInvalid",
+                &[
+                    "OutOfOrder",
+                    "AlreadyOpened",
+                    "RowReference",
+                    "NotASuccession",
+                ],
+            ),
+        ],
+        vec![],
+    )
+    .with_tlc_model(work_declared_rows_lifecycle_tlc_model())
+    // A plain number of an input ranges over 0, 1 and 2 in the model. The
+    // limit of rows is NARROWED to 0 and 1 (model checking only): a run
+    // opened with 0 refuses a declaration into an empty slot as over the
+    // limit, one opened with 1 admits it, and 2 reaches nothing that 1
+    // does not: with one slot no record holds a row of the kind beside an
+    // empty slot, so a limit above 0 is never met by the CI profile.
+    .with_input_field_domain(
+        input_variant_id("Open"),
+        crate::identity::FieldId::from_trusted_catalog_literal("row_limit"),
+        crate::InputFieldDomainKind::CiValues([0, 1].into_iter().collect()),
+    )
+}
+
+/// The declared rows machine's explicit TLC model.
+///
+/// Every reference of the machine (a row, a slot, a mob, a mob incarnation,
+/// an authority) is plain text it compares and reads nothing out of, and
+/// the CI profile draws ONE value for plain text. So the CI profile
+/// explores one row in one slot, of one mob and one incarnation, with one
+/// authority. A number an input states by itself (a generation, the
+/// revision a read ends at) ranges over 0, 1 and 2 in both profiles: that
+/// is the generator's domain for a plain unsigned field. One field narrows
+/// it: the limit of rows is 0 or 1, since 2 reaches nothing that 1 does not
+/// (see the metadata). The arm that ends a read as not readable is reached
+/// by a read that failed; its guard on the mark of the highest revision is
+/// reached by a read at 2 and then a read at 1 or at 0, five inputs. Every
+/// flag and every named fact of an input ranges over its whole vocabulary.
+/// The deepest arm takes six steps
+/// (open, begin a read, one row, end the read, a release that is owed, then
+/// a use or a declaration over the owed row; or open, read an empty record,
+/// declare, an end with no known outcome, then an input in that phase), so
+/// the step limit is 6; a set and a map hold one member. Nothing measured
+/// the size of this sweep; the first generation run does.
+///
+/// THE ARM-BY-ARM READ (110 expanded arms). One value for every reference
+/// reaches 108 of them:
+/// every arm of the open, the read, the withdrawal, the use, the release
+/// and the three ends of a write, each refusal by the order of inputs in
+/// each phase, and of the declaration every arm but two. A used row is
+/// adopted as used; an owed release is reached by a release that could not
+/// read the standing; "no such row" by a use over an empty slot; "not a
+/// succession" by a use of a grant row; a declaration under a reference
+/// that names a row already by the one reference over a used row.
+///
+/// Two arms compare two DIFFERENT references and are reached by no run of
+/// the CI profile. They are named here, each with the witness of the audit
+/// with a populated domain that must reach it (the audit's content is
+/// written out in the head of the machine's DSL file):
+///
+/// - `DeclareNameInUse`: the slot holds an unused row of ANOTHER authority
+///   whose seat is not known to have ended. Two authorities. Witness:
+///   `AuditWitnessNameInUse`.
+/// - `DeclareReplacing`: the write makes the declared row under a NEW
+///   reference and takes the slot's row out. Two row references. Witness:
+///   `AuditWitnessReplaced` (and, for a used row replaced by its own
+///   authority, `AuditWitnessUsedRowDeclaredAgain`).
+///
+/// So the CI run does not require every arm to generate a state: it would
+/// fail on those two by construction. The requirement they leave is the
+/// audit's, by name, and the audit's runner pins the count of the arms the
+/// CI run reached (108, as the first generation run measures it) and is
+/// red on a lower one, so that no reached arm falls silent behind the flag.
+///
+/// THE DEEP PROFILE. The lane requires every arm to generate a state in a
+/// machine's Deep profile whatever this model's flag says
+/// (`machine_requires_transition_coverage` in the lane's runner). The Deep
+/// profile draws two values for a reference (the generator samples one
+/// text value for CI and two for Deep), so the two named arms are within
+/// a Deep run's reach. No lane runs a machine's own Deep profile today.
+fn work_declared_rows_lifecycle_tlc_model() -> crate::MachineTlcModel {
+    let no_named_values = || crate::MachineTlcProfile {
+        named_values: std::collections::BTreeMap::new(),
+    };
+    crate::MachineTlcModel {
+        ci: no_named_values(),
+        deep: no_named_values(),
+        ci_limits: crate::MachineTlcStateLimits {
+            step_limit: 6,
+            seq_limit: 1,
+            set_limit: 1,
+            map_limit: 1,
+        },
+        require_ci_transition_coverage: false,
+    }
+}
+
 pub fn dsl_mob_store_restore_lifecycle_machine_production_schema() -> MachineSchema {
     with_production_rust_binding(
         dsl_mob_store_restore_lifecycle_machine(),
@@ -6158,10 +7323,59 @@ pub fn mob_store_restore_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                     "Stopped",
                     "StopUnread",
                     "StopKnown",
+                    "BeginNotAhead",
                 ],
             ),
         ],
         vec![],
+    )
+    // The numbers of the CI profile of the TLC sweep (model checking only:
+    // the generated machine and the Deep profile's `0..2` beside these
+    // values are unchanged). A record's number only rises, and every begin
+    // needs a number above it, so one value for every numbered input would
+    // let a record begin once and meet a refusing twin ever after. With
+    // these values a record is made at 1 (a listing, a declaration; 0 is
+    // their refusing twin's) and begins at 2 and at 3: a load and the
+    // re-attempt of its quarantine, a load and the release of its hold, a
+    // load and a host's handle in the place of its ended mob, a host's
+    // handle and the host's handle again, a declaration and the launch's
+    // create; each begin also meets a number that is not ahead. A create
+    // under an id no record stands for meets a record with no number, so
+    // its refusing twin needs 0 too.
+    .with_input_field_domain(
+        input_variant_id("Census"),
+        crate::identity::FieldId::from_trusted_catalog_literal("begin"),
+        crate::InputFieldDomainKind::CiValues([0, 1].into_iter().collect()),
+    )
+    .with_input_field_domain(
+        input_variant_id("Declare"),
+        crate::identity::FieldId::from_trusted_catalog_literal("begin"),
+        crate::InputFieldDomainKind::CiValues([0, 1].into_iter().collect()),
+    )
+    .with_input_field_domain(
+        input_variant_id("Register"),
+        crate::identity::FieldId::from_trusted_catalog_literal("begin"),
+        crate::InputFieldDomainKind::CiValues([1, 2, 3].into_iter().collect()),
+    )
+    .with_input_field_domain(
+        input_variant_id("RequestLoad"),
+        crate::identity::FieldId::from_trusted_catalog_literal("begin"),
+        crate::InputFieldDomainKind::CiValues([1, 2, 3].into_iter().collect()),
+    )
+    .with_input_field_domain(
+        input_variant_id("RequestRetry"),
+        crate::identity::FieldId::from_trusted_catalog_literal("begin"),
+        crate::InputFieldDomainKind::CiValues([1, 2, 3].into_iter().collect()),
+    )
+    .with_input_field_domain(
+        input_variant_id("ReleaseHeld"),
+        crate::identity::FieldId::from_trusted_catalog_literal("begin"),
+        crate::InputFieldDomainKind::CiValues([1, 2, 3].into_iter().collect()),
+    )
+    .with_input_field_domain(
+        input_variant_id("RequestCreate"),
+        crate::identity::FieldId::from_trusted_catalog_literal("begin"),
+        crate::InputFieldDomainKind::CiValues([0, 1, 2, 3].into_iter().collect()),
     )
 }
 
@@ -6357,8 +7571,169 @@ pub fn work_attention_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                     "CloseIfPolicyAllows",
                 ],
             ),
+            NamedTypeBinding::string_enum(
+                "AttentionWeighingRecord",
+                &[
+                    "NoRecord",
+                    "NeverWeighed",
+                    "Baselined",
+                    "Weighed",
+                    "Started",
+                    "Unresolved",
+                    "EndedIncomplete",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionWeighingVerdict",
+                &[
+                    "NoRecord",
+                    "Owed",
+                    "UpToDate",
+                    "NotActive",
+                    "Started",
+                    "ClaimLost",
+                    "ClaimChanged",
+                    "Untrusted",
+                    "Unresolved",
+                    "OptedOut",
+                    "ContinuityNotCarried",
+                    "EndedIncomplete",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionWeighingOrigin",
+                &["BindingCreated", "EarlierStartUnresolved"],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionReconciliationGrant",
+                &["NotGranted", "HostOperator"],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionAttemptVerdict",
+                &[
+                    "NotThisAttempt",
+                    "AnotherTarget",
+                    "DoNotResubmit",
+                    "HandOverAgain",
+                    "ClaimLost",
+                    "Closed",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionReconciliationScope",
+                &["NamedRecord", "RecordsBehindTheBoundary"],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionBindingCreator",
+                &["NotStated", "Target", "AnotherThanTheTarget"],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionHandoverDeduplication",
+                &["NotStated", "DurableForTheTarget"],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionRunTerminal",
+                &["NoneOnRecord", "Completed", "EndedWithoutCompleting"],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionWriteAttribution",
+                &["NotStated", "AnotherThanAPursuer"],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionContinuityCause",
+                &["NotCarriedByTheWitness", "Carried", "StoreWrittenPast"],
+            ),
         ],
         vec![],
+    )
+}
+
+pub fn dsl_work_wait_lifecycle_machine() -> MachineSchema {
+    work_wait_lifecycle_schema_metadata()
+        .attach_to(work_wait_lifecycle::WorkWaitLifecycleMachineState::schema())
+}
+
+pub fn dsl_work_wait_lifecycle_machine_production_schema() -> MachineSchema {
+    with_production_rust_binding(
+        dsl_work_wait_lifecycle_machine(),
+        WORK_WAIT_LIFECYCLE_PRODUCTION_RUST_CRATE,
+        WORK_WAIT_LIFECYCLE_PRODUCTION_RUST_MODULE,
+    )
+}
+
+/// Named-type bindings for one wait on a work item.
+pub fn work_wait_lifecycle_schema_metadata() -> MachineSchemaMetadata {
+    machine_schema_metadata(
+        vec![
+            NamedTypeBinding::string_enum(
+                "WorkWaitLifecycleState",
+                &["Waiting", "Satisfied", "TimedOut", "ItemClosed"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkWaitDeadlineVerdict",
+                &[
+                    "NotDue",
+                    "TimedOut",
+                    "TimedOutNoOwner",
+                    "AlreadySatisfied",
+                    "AlreadyTimedOut",
+                    "AlreadyItemClosed",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkWaitConditionVerdict",
+                &["Satisfied", "AlreadySatisfied", "AlreadyTimedOut"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkWaitWakeCause",
+                &["DeadlinePassed", "ConditionMet", "ItemClosedFirst"],
+            ),
+            NamedTypeBinding::string_enum("WorkWaitWakeRecipient", &["Waiter", "Owner"]),
+            NamedTypeBinding::string_enum(
+                "WorkWaitWakeDeliveryVerdict",
+                &[
+                    "Recorded",
+                    "AlreadyDelivered",
+                    "NotOwed",
+                    "EndedUndeliverable",
+                    "AlreadyUndeliverable",
+                    "EndedOwnerNotFound",
+                    "AlreadyOwnerNotFound",
+                    "OwnerNotFoundTooEarly",
+                    "NeverDeliveredHereTooEarly",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkWaitEvidenceVerdict",
+                &[
+                    "NoNewEvidence",
+                    "Satisfied",
+                    "ItemClosedFirst",
+                    "AlreadySatisfied",
+                    "AlreadyTimedOut",
+                    "AlreadyItemClosed",
+                ],
+            ),
+        ],
+        vec![],
+    )
+    // A wake whose owner is not found ends once an observation reaches the
+    // wait's deadline plus 604800000 ms. Deadlines and observation times are
+    // explored in 0..2, where no observation reaches that age, so the model
+    // check never took the arms that end such a wake nor the ones that meet
+    // a wake ended that way. One more observation time, the age above the
+    // largest explored deadline, reaches them.
+    .with_input_field_domain(
+        input_variant_id("RecordWakeOwnerNotFound"),
+        crate::identity::FieldId::from_trusted_catalog_literal("observed_at_utc_ms"),
+        crate::InputFieldDomainKind::AdditionalValues([604_800_002].into_iter().collect()),
+    )
+    // The second aged fact compares the same bound: the same observation
+    // time reaches its end and the verdicts after it.
+    .with_input_field_domain(
+        input_variant_id("RecordWakeNeverDeliveredHere"),
+        crate::identity::FieldId::from_trusted_catalog_literal("observed_at_utc_ms"),
+        crate::InputFieldDomainKind::AdditionalValues([604_800_002].into_iter().collect()),
     )
 }
 
@@ -6390,6 +7765,7 @@ pub fn workgraph_lifecycle_schema_metadata() -> MachineSchemaMetadata {
             NamedTypeBinding::string("WorkItemKey"),
             NamedTypeBinding::string("WorkAdmissionKeyRef"),
             NamedTypeBinding::string("WorkAdmissionDigestRef"),
+            NamedTypeBinding::string("WorkAudienceRef"),
             NamedTypeBinding::type_path_struct(
                 "WorkEdgeKey",
                 "crate::catalog::dsl::workgraph_lifecycle::WorkEdgeKey",
@@ -6470,6 +7846,8 @@ pub fn workgraph_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                     "BackingStoreUnavailable",
                     "UnpairedAdmissionIdentity",
                     "SchemaMismatch",
+                    "AttentionMarkNotMade",
+                    "CommitNotKnown",
                 ],
             ),
             NamedTypeBinding::string_enum(
@@ -6701,6 +8079,93 @@ fn durable_decision_tlc_model() -> crate::MachineTlcModel {
         deep: two_keys(),
         ci_limits: crate::MachineTlcStateLimits {
             step_limit: 6,
+            seq_limit: 1,
+            set_limit: 1,
+            map_limit: 1,
+        },
+        require_ci_transition_coverage: true,
+    }
+}
+
+pub fn dsl_work_attention_continuity_witness_machine() -> MachineSchema {
+    work_attention_continuity_witness_schema_metadata().attach_to(
+        work_attention_continuity_witness::WorkAttentionContinuityWitnessMachineState::schema(),
+    )
+}
+
+pub fn dsl_work_attention_continuity_witness_machine_production_schema() -> MachineSchema {
+    with_production_rust_binding(
+        dsl_work_attention_continuity_witness_machine(),
+        WORK_ATTENTION_CONTINUITY_WITNESS_PRODUCTION_RUST_CRATE,
+        WORK_ATTENTION_CONTINUITY_WITNESS_PRODUCTION_RUST_MODULE,
+    )
+}
+
+pub fn work_attention_continuity_witness_schema_metadata() -> MachineSchemaMetadata {
+    machine_schema_metadata(
+        vec![
+            NamedTypeBinding::string_enum(
+                "WorkAttentionContinuityWitnessPhase",
+                &["Absent", "Seated", "Unseated"],
+            ),
+            NamedTypeBinding::string("AttentionLedgerIdentity"),
+            NamedTypeBinding::string("AttentionAttemptBinding"),
+            NamedTypeBinding::string_enum(
+                "AttentionWitnessStartSettlement",
+                &[
+                    "NotRead",
+                    "NothingPending",
+                    "RolledForward",
+                    "RolledBack",
+                    "Left",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionWitnessCondition",
+                &[
+                    "Absent",
+                    "Unseated",
+                    "OtherLedger",
+                    "Names",
+                    "AnnouncementOutstanding",
+                ],
+            ),
+        ],
+        vec![],
+    )
+    .with_tlc_model(work_attention_continuity_witness_tlc_model())
+}
+
+/// The continuity witness's explicit TLC model. Every arm that tells one
+/// ledger from another, or the pending start from another attempt, needs two
+/// distinct keys, so both key types sample `alpha` and `beta`; every count
+/// the ledger hands in ranges over `0..2`, which puts the ledger below, at
+/// and above what the witness counts and announces. Every arm is reached
+/// within four steps (the deepest: enroll, announce a start, commit it, read
+/// a ledger that lacks it; seat, read a ledger behind, then describe or
+/// announce to the unseated witness), so the CI run requires each of them to
+/// generate a state.
+#[allow(clippy::expect_used)]
+fn work_attention_continuity_witness_tlc_model() -> crate::MachineTlcModel {
+    let two_keys = || crate::MachineTlcProfile {
+        named_values: ["AttentionLedgerIdentity", "AttentionAttemptBinding"]
+            .into_iter()
+            .map(|name| {
+                (
+                    crate::identity::NamedTypeId::parse(name).expect("valid named-type slug"),
+                    vec![
+                        crate::TlcValue::String("alpha".to_owned()),
+                        crate::TlcValue::String("beta".to_owned()),
+                    ],
+                )
+            })
+            .collect(),
+    };
+    crate::MachineTlcModel {
+        ci: two_keys(),
+        deep: two_keys(),
+        ci_limits: crate::MachineTlcStateLimits {
+            step_limit: 4,
             seq_limit: 1,
             set_limit: 1,
             map_limit: 1,

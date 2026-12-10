@@ -245,12 +245,117 @@ pub fn workgraph_admission_sidecar_path(state_dir: &Path) -> PathBuf {
 /// forwards without admission, exactly as before the guard existed.
 pub type WorkGraphAdmissionSlot = Arc<std::sync::RwLock<Option<Arc<WorkGraphAdmission>>>>;
 
+/// Whether the mob `mob` holds its member `member` as private to a person
+/// (its roster labels name a private owner): the one read of that fact for
+/// WorkGraph work, work orders included. `Ok(false)` for a name the mob
+/// holds no member under.
+///
+/// # Errors
+/// The mob could not answer for the member.
+pub(crate) async fn member_private_to_a_person(
+    mob: &meerkat_mob::MobHandle,
+    member: &str,
+) -> Result<bool, meerkat_mob::MobError> {
+    let read = mob
+        .get_member(&meerkat_mob::AgentIdentity::from(member))
+        .await?;
+    // Test only: a row's mark fails the read here, once the roster was
+    // read and before what it holds is looked at, so it fails for a name
+    // no member holds as for a member's.
+    #[cfg(test)]
+    {
+        let fails = READ_FAILS_IN_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&(format!("{:?}", mob.incarnation()), member.to_string()));
+        if fails {
+            return Err(meerkat_mob::MobError::ActorCommandChannelClosed);
+        }
+    }
+    let Some(entry) = read else {
+        return Ok(false);
+    };
+    #[cfg(test)]
+    {
+        let marked = READ_AS_PRIVATE_IN_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&(mob.mob_id().as_str().to_string(), member.to_string()));
+        if marked {
+            return Ok(true);
+        }
+    }
+    Ok(crate::access::private_owner(&entry.labels).is_some())
+}
+
+/// Test only: the members a row has [`member_private_to_a_person`] answer
+/// for as private to a person, each by its mob's id and its name there.
+#[cfg(test)]
+static READ_AS_PRIVATE_IN_TESTS: std::sync::Mutex<BTreeSet<(String, String)>> =
+    std::sync::Mutex::new(BTreeSet::new());
+
+/// Test only: from now on (`private`), or no longer, the one read answers
+/// that the mob `mob` holds its member `member` as private to a person,
+/// for as long as the mob holds a member under the name. For rows of a
+/// member that comes to be private to a person in the seat it holds: no
+/// row makes a seated member so by a real path. The mark is the process's
+/// and names the mob by its id, so a row marks members of its own mobs
+/// only.
+#[cfg(test)]
+pub(crate) fn read_a_member_as_private_in_tests(
+    mob: &meerkat_mob::MobId,
+    member: &str,
+    private: bool,
+) {
+    let mut marked = READ_AS_PRIVATE_IN_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = (mob.as_str().to_string(), member.to_string());
+    if private {
+        marked.insert(key);
+    } else {
+        marked.remove(&key);
+    }
+}
+
+/// Test only: the names a row has [`member_private_to_a_person`] fail
+/// for, each by its mob's incarnation and the name there.
+#[cfg(test)]
+static READ_FAILS_IN_TESTS: std::sync::Mutex<BTreeSet<(String, String)>> =
+    std::sync::Mutex::new(BTreeSet::new());
+
+/// Test only: from now on (`fails`), or no longer, the one read fails for
+/// the name `member` in the mob `mob`, with the error of a mob that could
+/// not run it, whether or not the mob holds a member under the name. The
+/// mob's roster is read all the same, and the mark is looked at before
+/// what was read is. For rows of a read that could not be made: no row
+/// makes a loaded mob fail it by a real path. The mark is the process's
+/// and names the mob by its incarnation, so a row marks names in the mobs
+/// it made itself only.
+#[cfg(test)]
+pub(crate) fn fail_the_read_of_a_member_in_tests(
+    mob: &meerkat_mob::MobHandle,
+    member: &str,
+    fails: bool,
+) {
+    let mut marked = READ_FAILS_IN_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = (format!("{:?}", mob.incarnation()), member.to_string());
+    if fails {
+        marked.insert(key);
+    } else {
+        marked.remove(&key);
+    }
+}
+
 /// Why an admission was refused (or could not be decided).
 #[derive(Debug)]
 pub(crate) enum WorkGraphAdmissionError {
     /// The target already carries an occupying binding; `detail` names the
-    /// occupying binding and the way out, and is safe to surface verbatim on
-    /// both the RPC (K2 full-disclosure posture) and tool planes.
+    /// way out, and the occupying binding to a caller that reads it, and is
+    /// safe to surface verbatim on both the RPC (K2 full-disclosure posture)
+    /// and tool planes.
     Occupied { detail: String },
     /// The occupancy check itself failed against the service.
     Service(WorkGraphError),
@@ -648,15 +753,13 @@ impl WorkGraphAdmission {
         else {
             return Ok(());
         };
-        let entry = self
-            .mob_handle
-            .get_member(&meerkat_mob::AgentIdentity::from(member.as_str()))
+        let private = member_private_to_a_person(&self.mob_handle, &member)
             .await
             .map_err(|error| WorkGraphAdmissionError::MemberUnreadable {
                 member: member.clone(),
                 detail: error.to_string(),
             })?;
-        if entry.is_some_and(|entry| crate::access::private_owner(&entry.labels).is_some()) {
+        if private {
             return Err(WorkGraphAdmissionError::PrivateMember { member });
         }
         Ok(())
@@ -744,7 +847,10 @@ impl WorkGraphAdmission {
             .attention_target_alias_keys(target)
             .await
             .map_err(WorkGraphAdmissionError::Service)?;
-        let bindings = list_occupying_attention(service, namespace)
+        // Whether the target is occupied is the host's decision: it is read
+        // as the host reads, so a binding of an item confidential to a
+        // named audience occupies its target like any other.
+        let bindings = list_occupying_attention(&as_the_host(service), namespace.clone())
             .await
             .map_err(WorkGraphAdmissionError::Service)?;
         let Some(existing) = bindings.iter().find(|binding| {
@@ -760,6 +866,19 @@ impl WorkGraphAdmission {
         let target_key = target
             .owner_key()
             .map_err(WorkGraphAdmissionError::Service)?;
+        // The caller named the target itself. What occupies it is named
+        // only to a caller that reads that binding: any other caller is
+        // told that the target is occupied, and not by what or in which
+        // state.
+        if !caller_reads_binding(service, namespace, &existing.binding_id).await {
+            return Err(WorkGraphAdmissionError::Occupied {
+                detail: format!(
+                    "target '{}' already has an occupying attention binding; it must be \
+                     reassigned or its goal closed before {action}",
+                    target_key.canonical(),
+                ),
+            });
+        }
         Err(WorkGraphAdmissionError::Occupied {
             detail: match existing.status {
                 WorkAttentionStatus::Paused { .. } => format!(
@@ -807,7 +926,11 @@ impl WorkGraphAdmission {
             .attention_target_alias_keys(&resumed.target)
             .await
             .map_err(WorkGraphAdmissionError::Service)?;
-        let siblings = list_occupying_attention(service, namespace)
+        // The binding being resumed is read under the caller's own word
+        // above: one the caller is not given fell through to the service's
+        // not-found. Its siblings are the host's decision and are read as
+        // the host reads.
+        let siblings = list_occupying_attention(&as_the_host(service), namespace.clone())
             .await
             .map_err(WorkGraphAdmissionError::Service)?;
         let Some(other) = siblings.iter().find(|binding| {
@@ -825,6 +948,15 @@ impl WorkGraphAdmission {
             .owner_key()
             .map(|key| key.canonical())
             .unwrap_or_default();
+        // The other binding is named only to a caller that reads it.
+        if !caller_reads_binding(service, namespace, &other.binding_id).await {
+            return Err(WorkGraphAdmissionError::Occupied {
+                detail: format!(
+                    "resuming attention binding {binding_id} would give target '{target_key}' a \
+                     second occupying binding; the target must be freed first",
+                ),
+            });
+        }
         Err(WorkGraphAdmissionError::Occupied {
             detail: match other.status {
                 WorkAttentionStatus::Paused { .. } => format!(
@@ -1009,6 +1141,11 @@ impl WorkGraphAdmission {
         service: &WorkGraphService,
         built: Option<&str>,
     ) -> Result<Vec<WorkAttentionBindingId>, WorkGraphAdmissionError> {
+        // The hold is the host's own act and returns binding ids to the
+        // host only: it reads, and pauses, as the host does. A binding of
+        // an item confidential to a named audience names its member all
+        // the same and is held like any other.
+        let service = &as_the_host(service);
         if built.is_none()
             && list_occupying_attention(service, None)
                 .await
@@ -1201,6 +1338,80 @@ async fn list_occupying_attention(
     Ok(bindings)
 }
 
+/// `service` as the host itself reads it: a copy that no audience hides
+/// anything from. For a decision the host makes for itself, taken inside
+/// the function that makes it; the value a caller's answer is read through
+/// is never this one.
+fn as_the_host(service: &WorkGraphService) -> WorkGraphService {
+    service
+        .clone()
+        .with_audience_grant(meerkat::WorkGraphAudienceGrant::host())
+}
+
+/// Whether the caller, reading through `service` as it was handed in, is
+/// given the binding `binding_id`: a refusal names an occupying binding
+/// only to a caller that reads it.
+async fn caller_reads_binding(
+    service: &WorkGraphService,
+    namespace: Option<WorkNamespace>,
+    binding_id: &WorkAttentionBindingId,
+) -> bool {
+    service
+        .attention_binding(AttentionBindingRequest {
+            binding_id: binding_id.clone(),
+            realm_id: None,
+            namespace,
+        })
+        .await
+        .is_ok()
+}
+
+/// What the storage health slot `workgraph_attention` says of the bindings
+/// a start holds
+/// ([`WorkGraphAdmission::hold_bindings_onto_private_members`]); `None`
+/// when it holds none.
+///
+/// The hold reads as the host, and the health summary is read by more
+/// people than the audience of a work item. So a held binding is named
+/// there only where a reader of no audience reads it through `service`;
+/// a binding of an item confidential to a named audience is counted and
+/// not named. A binding that cannot be read counts as one that is not.
+pub(crate) async fn held_bindings_health_detail(
+    service: &WorkGraphService,
+    held: &[WorkAttentionBindingId],
+) -> Option<String> {
+    if held.is_empty() {
+        return None;
+    }
+    let of_no_audience = service
+        .clone()
+        .with_audience_grant(meerkat::WorkGraphAudienceGrant::outside_every_audience());
+    let mut named = Vec::new();
+    for binding_id in held {
+        if caller_reads_binding(&of_no_audience, None, binding_id).await {
+            named.push(binding_id.to_string());
+        }
+    }
+    let total = held.len();
+    let not_named = total.saturating_sub(named.len());
+    let named = named.join(", ");
+    Some(match (named.is_empty(), not_named) {
+        (_, 0) => format!(
+            "{total} attention binding(s) name a member private to a person and are held \
+             paused: {named}; reassign each to another member or close its goal"
+        ),
+        (true, _) => format!(
+            "{total} attention binding(s) name a member private to a person and are held \
+             paused; none is named here; reassign each to another member or close its goal"
+        ),
+        (false, _) => format!(
+            "{total} attention binding(s) name a member private to a person and are held \
+             paused: {named}, and {not_named} more that are not named here; reassign each to \
+             another member or close its goal"
+        ),
+    })
+}
+
 /// Mirror of upstream `mob_agent_owner_key_parts` (meerkat 0.8.22,
 /// meerkat/src/surface.rs — private there): split a lowered
 /// `mob/<mob>/agent/<identity>` owner id into its parts.
@@ -1218,6 +1429,7 @@ fn mob_agent_owner_key_parts(owner_id: &str) -> Option<(&str, &str)> {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
@@ -1405,9 +1617,368 @@ mod tests {
         );
         runtime.shutdown().await;
     }
+
+    /// A runtime whose WorkGraph store keeps named audiences: the runtime,
+    /// its WorkGraph service as the runtime hands it out, a copy that reads
+    /// as the host and may assign the audience, and that audience.
+    async fn a_runtime_that_keeps_audiences(
+        state: &Path,
+    ) -> (
+        crate::unified_runtime::UnifiedRuntime,
+        WorkGraphService,
+        WorkGraphService,
+        meerkat::WorkAudience,
+    ) {
+        let runtime = crate::unified_runtime::UnifiedRuntime::builder()
+            .definition(super::committed_read_tests::definition())
+            .default_llm_client(Arc::new(meerkat_client::TestClient::default()))
+            .persistent_state(state)
+            .build()
+            .await
+            .expect("the runtime builds");
+        let handed = runtime
+            .workgraph_service()
+            .expect("the runtime has a WorkGraph");
+        handed
+            .store()
+            .opt_into_named_audiences()
+            .await
+            .expect("the host's opt-in");
+        let finance = meerkat::WorkAudience::new("finance").expect("an audience name");
+        let assigning = handed.clone().with_audience_grant(
+            meerkat::WorkGraphAudienceGrant::host().assigning([finance.clone()]),
+        );
+        (runtime, handed, assigning, finance)
+    }
+
+    /// A goal bound to the member `member` of the mob `mob_id`, by its name.
+    async fn a_goal_onto(
+        service: &WorkGraphService,
+        mob_id: &str,
+        member: &str,
+        title: &str,
+    ) -> WorkAttentionBinding {
+        let request: meerkat::GoalCreateRequest = serde_json::from_value(serde_json::json!({
+            "title": title,
+            "target": {
+                "kind": "owner",
+                "owner_key": {
+                    "kind": "agent",
+                    "id": format!("mob/{mob_id}/agent/{member}"),
+                },
+            },
+        }))
+        .expect("goal request");
+        service
+            .create_goal(request)
+            .await
+            .expect("the goal")
+            .attention
+    }
+
+    /// Move the item `binding` serves into `audience`.
+    async fn into_the_audience(
+        assigning: &WorkGraphService,
+        binding: &WorkAttentionBinding,
+        audience: &meerkat::WorkAudience,
+    ) {
+        let item = assigning
+            .get(None, None, binding.work_ref.item_id.clone())
+            .await
+            .expect("the item to hide");
+        assigning
+            .set_audience(
+                None,
+                None,
+                item.id.clone(),
+                item.revision,
+                Some(audience.clone()),
+            )
+            .await
+            .expect("the item, moved into the audience");
+    }
+
+    /// The text of the refusal of an occupied target.
+    fn occupied_detail(refused: Result<(), WorkGraphAdmissionError>) -> String {
+        let error = refused.expect_err("an occupied target is refused");
+        assert!(
+            matches!(error, WorkGraphAdmissionError::Occupied { .. }),
+            "the refusal says the target is occupied: {error:?}"
+        );
+        match error {
+            WorkGraphAdmissionError::Occupied { detail } => detail,
+            _ => String::new(),
+        }
+    }
+
+    /// A binding of an item confidential to a named audience onto a member
+    /// private to a person is held like any other. The service the runtime
+    /// hands out does not read that binding; the hold is the host's own act
+    /// and reads as the host does, so the start finds the binding, pauses
+    /// it with no deadline and names it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_holds_a_binding_of_an_item_with_an_audience_onto_a_private_member() {
+        const PRIVATE: &str = "private-helper";
+        let state = tempfile::tempdir().expect("state directory");
+        let (runtime, handed, assigning, finance) =
+            a_runtime_that_keeps_audiences(state.path()).await;
+        Box::pin(runtime.mob_handle().spawn_spec(
+            meerkat_mob::SpawnMemberSpec::new("worker", PRIVATE).with_labels(
+                std::collections::BTreeMap::from([(
+                    crate::access::PRIVATE_TO_LABEL.to_string(),
+                    "console-caller:v1:someone".to_string(),
+                )]),
+            ),
+        ))
+        .await
+        .expect("the member private to a person spawns");
+        let admission = WorkGraphAdmission::new(
+            runtime.mob_runtime().handle(),
+            runtime.mob_runtime().session_service().cloned(),
+            None,
+        );
+        let mob_id = admission.mob_handle().definition().id.as_str().to_string();
+
+        let written = a_goal_onto(&assigning, &mob_id, PRIVATE, "a confidential goal").await;
+        into_the_audience(&assigning, &written, &finance).await;
+        assert!(
+            list_occupying_attention(&handed, None)
+                .await
+                .expect("list the bindings as handed out")
+                .is_empty(),
+            "the service as the runtime hands it out does not read the binding of an item with \
+             an audience"
+        );
+
+        let held = admission
+            .hold_bindings_onto_private_members(&handed)
+            .await
+            .expect("the start's hold");
+        assert_eq!(
+            held,
+            vec![written.binding_id.clone()],
+            "the start names the binding it holds"
+        );
+        let occupying = list_occupying_attention(&assigning, None)
+            .await
+            .expect("list the bindings as the host");
+        let status = occupying
+            .iter()
+            .find(|binding| binding.binding_id == written.binding_id)
+            .map(|binding| &binding.status);
+        assert!(
+            matches!(status, Some(WorkAttentionStatus::Paused { until: None })),
+            "the binding of an item with an audience onto a member private to a person is held \
+             paused with no deadline: {status:?}"
+        );
+        runtime.shutdown().await;
+    }
+
+    /// The health summary of a start's hold names no binding of an item
+    /// confidential to a named audience. The hold reads as the host and
+    /// returns every binding it holds; the summary is read by more people
+    /// than the item's audience, so it names the binding every reader is
+    /// given and only counts the other, whatever grant the service it is
+    /// built from states.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_health_summary_of_a_hold_counts_a_binding_of_an_item_with_an_audience_unnamed() {
+        const PRIVATE: &str = "private-helper";
+        let state = tempfile::tempdir().expect("state directory");
+        let (runtime, handed, assigning, finance) =
+            a_runtime_that_keeps_audiences(state.path()).await;
+        Box::pin(runtime.mob_handle().spawn_spec(
+            meerkat_mob::SpawnMemberSpec::new("worker", PRIVATE).with_labels(
+                std::collections::BTreeMap::from([(
+                    crate::access::PRIVATE_TO_LABEL.to_string(),
+                    "console-caller:v1:someone".to_string(),
+                )]),
+            ),
+        ))
+        .await
+        .expect("the member private to a person spawns");
+        let admission = WorkGraphAdmission::new(
+            runtime.mob_runtime().handle(),
+            runtime.mob_runtime().session_service().cloned(),
+            None,
+        );
+        let mob_id = admission.mob_handle().definition().id.as_str().to_string();
+        // One target takes one active binding: the first is paused, with no
+        // deadline, before the second is written. The hold names both.
+        let open = a_goal_onto(&assigning, &mob_id, PRIVATE, "a goal every reader is given").await;
+        assigning
+            .pause_attention(AttentionPauseRequest {
+                binding_id: open.binding_id.clone(),
+                realm_id: None,
+                namespace: None,
+                expected_revision: open.machine_state.revision,
+                until: None,
+            })
+            .await
+            .expect("the pause");
+        let confidential = a_goal_onto(&assigning, &mob_id, PRIVATE, "a confidential goal").await;
+        into_the_audience(&assigning, &confidential, &finance).await;
+
+        let held = admission
+            .hold_bindings_onto_private_members(&handed)
+            .await
+            .expect("the start's hold");
+        assert_eq!(held.len(), 2, "the start holds both bindings: {held:?}");
+
+        for service in [&handed, &assigning] {
+            let detail = held_bindings_health_detail(service, &held)
+                .await
+                .expect("a summary of what is held");
+            assert!(
+                detail.starts_with("2 attention binding(s)")
+                    && detail.contains(&open.binding_id.to_string()),
+                "the summary counts both and names the binding every reader is given: {detail}"
+            );
+            assert!(
+                !detail.contains(&confidential.binding_id.to_string())
+                    && !detail.contains(&confidential.work_ref.item_id.to_string()),
+                "the summary names the binding of the item with an audience: {detail}"
+            );
+        }
+        let only_confidential =
+            held_bindings_health_detail(&handed, std::slice::from_ref(&confidential.binding_id))
+                .await
+                .expect("a summary of what is held");
+        assert!(
+            only_confidential.starts_with("1 attention binding(s)")
+                && !only_confidential.contains(&confidential.binding_id.to_string()),
+            "a hold of confidential bindings alone is counted and names none: {only_confidential}"
+        );
+        assert_eq!(held_bindings_health_detail(&handed, &[]).await, None);
+        runtime.shutdown().await;
+    }
+
+    /// Whether a target is occupied is decided as the host reads: a binding
+    /// of an item confidential to a named audience occupies its target for
+    /// every caller. What occupies it is named only to a caller that reads
+    /// that binding: a caller outside the audience is told that the target
+    /// is occupied, with neither the binding nor its item.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_target_occupied_by_an_item_with_an_audience_is_refused_and_named_only_to_its_readers()
+     {
+        let state = tempfile::tempdir().expect("state directory");
+        let (runtime, handed, assigning, finance) =
+            a_runtime_that_keeps_audiences(state.path()).await;
+        let admission = WorkGraphAdmission::new(
+            runtime.mob_runtime().handle(),
+            runtime.mob_runtime().session_service().cloned(),
+            None,
+        );
+        let mob_id = admission.mob_handle().definition().id.as_str().to_string();
+        let occupying = a_goal_onto(&assigning, &mob_id, "worker-a", "a confidential goal").await;
+        into_the_audience(&assigning, &occupying, &finance).await;
+        let in_the_audience =
+            handed
+                .clone()
+                .with_audience_grant(meerkat::WorkGraphAudienceGrant::member_of(
+                    [finance.clone()],
+                ));
+
+        let _permit = admission.acquire().await.expect("the admission");
+        let outside = occupied_detail(
+            admission
+                .check_target_free(&handed, None, &occupying.target, None, "creating a goal")
+                .await,
+        );
+        assert!(
+            !outside.contains(&occupying.binding_id.to_string())
+                && !outside.contains(&occupying.work_ref.item_id.to_string()),
+            "a caller outside the audience is told neither the binding nor its item: {outside}"
+        );
+        assert!(
+            outside.contains(&format!("mob/{mob_id}/agent/worker-a")),
+            "the refusal names the target the caller named: {outside}"
+        );
+        let inside = occupied_detail(
+            admission
+                .check_target_free(
+                    &in_the_audience,
+                    None,
+                    &occupying.target,
+                    None,
+                    "creating a goal",
+                )
+                .await,
+        );
+        assert!(
+            inside.contains(&occupying.binding_id.to_string()),
+            "a caller that reads the binding is told which one occupies the target: {inside}"
+        );
+        runtime.shutdown().await;
+    }
+
+    /// The resume side, each way. A paused binding the caller reads shares
+    /// its target with the binding of an item confidential to a named
+    /// audience. Its resume is refused for every caller, and the other
+    /// binding is named only to a caller that reads it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resume_onto_a_target_an_item_with_an_audience_occupies_is_refused_for_every_caller()
+    {
+        let state = tempfile::tempdir().expect("state directory");
+        let (runtime, handed, assigning, finance) =
+            a_runtime_that_keeps_audiences(state.path()).await;
+        let admission = WorkGraphAdmission::new(
+            runtime.mob_runtime().handle(),
+            runtime.mob_runtime().session_service().cloned(),
+            None,
+        );
+        let mob_id = admission.mob_handle().definition().id.as_str().to_string();
+        let paused =
+            a_goal_onto(&assigning, &mob_id, "worker-a", "a goal every caller reads").await;
+        assigning
+            .pause_attention(AttentionPauseRequest {
+                binding_id: paused.binding_id.clone(),
+                realm_id: None,
+                namespace: None,
+                expected_revision: paused.machine_state.revision,
+                until: None,
+            })
+            .await
+            .expect("the pause");
+        let other = a_goal_onto(&assigning, &mob_id, "worker-a", "a confidential goal").await;
+        into_the_audience(&assigning, &other, &finance).await;
+        let in_the_audience =
+            handed
+                .clone()
+                .with_audience_grant(meerkat::WorkGraphAudienceGrant::member_of(
+                    [finance.clone()],
+                ));
+
+        let _permit = admission.acquire().await.expect("the admission");
+        let outside = occupied_detail(
+            admission
+                .check_resume_target_free(&handed, None, &paused.binding_id)
+                .await,
+        );
+        assert!(
+            !outside.contains(&other.binding_id.to_string())
+                && !outside.contains(&other.work_ref.item_id.to_string()),
+            "a caller outside the audience is told neither the other binding nor its item: \
+             {outside}"
+        );
+        assert!(
+            outside.contains(&paused.binding_id.to_string()),
+            "the refusal names the binding the caller asked to resume: {outside}"
+        );
+        let inside = occupied_detail(
+            admission
+                .check_resume_target_free(&in_the_audience, None, &paused.binding_id)
+                .await,
+        );
+        assert!(
+            inside.contains(&other.binding_id.to_string()),
+            "a caller that reads the other binding is told which one it is: {inside}"
+        );
+        runtime.shutdown().await;
+    }
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod committed_read_tests {
     //! The roster-miss member resolution of a member whose run holds a round

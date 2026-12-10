@@ -28,6 +28,9 @@ Images and videos shown as bracketed placeholders have their content omitted fro
 Be concise and structured. Prioritize information the next context needs to act, not narrate.";
 
 const RETAINED_HISTORY_BUDGET_DENOMINATOR: u64 = 2;
+/// A compaction is near at this fraction of a trigger line.
+const COMPACTION_NEAR_NUMERATOR: u64 = 3;
+const COMPACTION_NEAR_DENOMINATOR: u64 = 4;
 const MIN_RETAINED_HISTORY_BUDGET_BYTES: u64 = 4 * 1024;
 /// The smallest a trimmed text is cut to while bounding a summarization
 /// source; below it, the next role is trimmed instead.
@@ -765,6 +768,43 @@ impl Compactor for DefaultCompactor {
             project_messages_for_summarization(&messages),
             self.summarization_source_budget_bytes(budget),
         )
+    }
+
+    /// A compaction is near when a measure the trigger reads has reached
+    /// three quarters of its line: the last answered request's input, the
+    /// history estimate or the projected input against the token threshold,
+    /// or the request's bytes against the byte threshold. The whole-request
+    /// forecast is left out: part of what it measures (tool definitions, the
+    /// output reserve) is in every request, so it says nothing about how
+    /// soon the turns in the context are folded. Never on the session's
+    /// first boundary, which has nothing to fold.
+    fn compaction_is_near(&self, ctx: &CompactionContext) -> bool {
+        if ctx.session_boundary_index == 0 {
+            return false;
+        }
+        let near = |measure: u64, line: u64| {
+            measure.saturating_mul(COMPACTION_NEAR_DENOMINATOR)
+                >= line.saturating_mul(COMPACTION_NEAR_NUMERATOR)
+        };
+        let tokens = ctx
+            .projected_input_tokens
+            .map(|projection| projection.projected_tokens())
+            .into_iter()
+            .chain([ctx.last_input_tokens, ctx.estimated_history_tokens])
+            .max()
+            .unwrap_or(0);
+        let (request_bytes, byte_threshold) = match ctx.provider_request_pressure {
+            Some(pressure) => (
+                pressure.encoded_bytes,
+                pressure.trigger_threshold(self.config.max_request_bytes),
+            ),
+            None => (
+                ctx.estimated_request_bytes,
+                self.config.request_byte_trigger_threshold(),
+            ),
+        };
+        near(tokens, self.config.auto_compact_threshold)
+            || byte_threshold.is_some_and(|threshold| near(request_bytes, threshold))
     }
 
     fn compaction_prompt(&self) -> &str {

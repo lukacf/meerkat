@@ -46,6 +46,8 @@ export default defineConfig({
     proxy: {
       "/console/events": GATEWAY,
       "/console/experience": GATEWAY,
+      // The stream of what waits for a person's decision.
+      "/console/gating": GATEWAY,
       "/console/identities": GATEWAY,
       "/console/identity": GATEWAY,
       "/console/mcp-apps": GATEWAY,

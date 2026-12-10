@@ -1,0 +1,308 @@
+# WorkResponsibilityLifecycleMachine Mapping Note
+
+<!-- GENERATED_COVERAGE_START -->
+## Generated Coverage
+This section is generated from the Rust machine catalog. Do not edit it by hand.
+
+### Machine
+- `WorkResponsibilityLifecycleMachine`
+
+### Code Anchors
+- `work_responsibility_lifecycle` (machine `WorkResponsibilityLifecycleMachine`): `crates/meerkat-workgraph/src/machines/work_responsibility_lifecycle.rs` — WorkResponsibilityLifecycleMachine owns one responsibility of the responsibility register: that it is opened only by a bound party that holds the work and only where none stands for it, or created as the child of a delegation; that delegating, naming a participant and recording the decider are the responsible party's alone, at the version it read; that a named party is pinned (an owner as it is named, a mob member on the seat the host answers) before it is recorded; that a decider is recorded only on the host's grant answer; that a take-over is admitted only on the host's answer about the succession, and made only after the host wrote the use of that succession in its record, once for a row; and the record's version. Every input carries what the shell read as raw facts, and a host answer that was not read is asked for by name
+
+### Scenarios
+- `work_responsibility_open` — work_responsibility_lifecycle_machine.rs::a_responsibility_is_opened_by_the_party_that_holds_the_work_or_as_a_delegated_child opens a responsibility at its first version for a bound owner of this graph that holds the work; refuses, in the order of the checks, an unbound service, a party of another graph (as no input), a mob member with no host that answers, asks for the member's own seat by name, refuses a seat of the same name that the host does not seat and a roster not read, then a party that does not hold the work and a second responsibility for the work; an owner that is no mob member asks the host nothing; creates the child of a delegation at its first version and marked as delegated, and refuses it where a responsibility stands
+- `work_responsibility_responsible_inputs` — work_responsibility_lifecycle_machine.rs::only_the_responsible_party_delegates_names_and_records_the_decider refuses an unbound service, a party that takes no part (as if there were no responsibility), a participant (not_responsible) and another version, in that order; refuses a delegation of work that is no part of this work; answers a party of another graph as no input; asks for a named member's seat by name only when a host answers, refuses on no host, on no seat and on a roster not read; refuses a delegate that does not hold the work and a child for which a responsibility stands; refuses a participant named already; asks for the decider's grant by name, refuses on no host, on a grant not given and on a grant not known; and moves the record by one version at each admitted input, recording the binding of a decider; every_input_in_every_phase_is_total_and_only_moves_where_intended checks the same for every input in every admitted state
+- `work_responsibility_take_over` — work_responsibility_lifecycle_machine.rs::only_the_member_the_host_seated_takes_over refuses an unbound service; answers the other side of an exchange as no input whether or not a responsibility stands; answers a take-over of no responsibility as it answers a party that does not succeed, whatever the host would say; refuses one by the responsible party itself; refuses on no host; asks for the succession by name; refuses on the host's answer that it did not seat the party and on an answer not known; looks at the version only after the host answered that the party succeeds, on a row in force or on a used one, and asks no use at another version; asks for the use of the succession by name where the party succeeds at the version that stands; refuses on a use the host's record refused and on a host that serves none, and on a use the host cannot answer for; moves the record by one version at the take-over only on a use that is written; refuses a used row on which the register holds a take-over as spent; and on a used row on which it holds none makes the take-over with no second use
+- `work_responsibility_proposal_step` — work_responsibility_lifecycle_machine.rs::a_committed_proposal_step_takes_the_next_version moves a standing responsibility by one version for a committed step of one of its proposals and answers the same report for no responsibility as no input
+
+### Transitions
+- `OpenUnboundAbsent`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_open`
+- `OpenUnboundHeld`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_open`
+- `OpenByAnotherGraphAbsent`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_open`
+- `OpenByAnotherGraphHeld`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_open`
+- `OpenMemberNoHostAbsent`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_open`
+- `OpenMemberNoHostHeld`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_open`
+- `OpenNeedsOwnSeatAbsent`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_open`
+- `OpenNeedsOwnSeatHeld`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_open`
+- `OpenNotTheSeatedSeatAbsent`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_open`
+- `OpenNotTheSeatedSeatHeld`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_open`
+- `OpenOwnSeatNotKnownAbsent`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_open`
+- `OpenOwnSeatNotKnownHeld`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_open`
+- `OpenWorkNotHeldAbsent`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_open`
+- `OpenWorkNotHeldHeld`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_open`
+- `OpenOnExisting`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_open`
+- `Open`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_open`
+- `OpenDelegatedOnExisting`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_open`
+- `OpenDelegated`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_open`
+- `DelegateUnboundAbsent`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `DelegateUnboundHeld`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `DelegateNoPartAbsent`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `DelegateNoPartHeld`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `DelegateNoResponsibility`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `DelegateNotResponsible`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `DelegateStale`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `DelegateNotAChild`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `DelegatePartyOfAnotherGraph`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `DelegateMemberNoHost`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `DelegateNeedsSeat`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `DelegateMemberNotSeated`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `DelegateSeatNotKnown`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `DelegateWorkNotHeld`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `DelegateChildTaken`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `Delegate`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `NameUnboundAbsent`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `NameUnboundHeld`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `NameNoPartAbsent`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `NameNoPartHeld`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `NameNoResponsibility`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `NameNotResponsible`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `NameStale`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `NamePartyOfAnotherGraph`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `NameMemberNoHost`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `NameNeedsSeat`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `NameMemberNotSeated`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `NameSeatNotKnown`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `NameExists`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `Name`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `BindDeciderUnboundAbsent`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `BindDeciderUnboundHeld`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `BindDeciderNoPartAbsent`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `BindDeciderNoPartHeld`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `BindDeciderNoResponsibility`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `BindDeciderNotResponsible`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `BindDeciderStale`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `BindDeciderPartyOfAnotherGraph`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `BindDeciderMemberNoHost`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `BindDeciderNeedsSeat`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `BindDeciderMemberNotSeated`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `BindDeciderSeatNotKnown`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `BindDeciderNoHost`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `BindDeciderNeedsGrant`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `BindDeciderNotGranted`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `BindDeciderGrantNotKnown`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `BindDecider`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `TakeOverUnboundAbsent`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_take_over`
+- `TakeOverUnboundHeld`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_take_over`
+- `TakeOverByAnotherGraphAbsent`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_take_over`
+- `TakeOverByAnotherGraphHeld`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_take_over`
+- `TakeOverOfNothing`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_take_over`
+- `TakeOverByResponsible`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_take_over`
+- `TakeOverNoHost`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_take_over`
+- `TakeOverNeedsSuccession`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_take_over`
+- `TakeOverNotSucceeding`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_take_over`
+- `TakeOverSuccessionNotKnown`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_take_over`
+- `TakeOverStale`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_take_over`
+- `TakeOverNeedsTheUse`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_take_over`
+- `TakeOverUseRefused`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_take_over`
+- `TakeOverUseNotKnown`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_take_over`
+- `TakeOverOnASpentSuccession`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_take_over`
+- `TakeOverOnAWrittenUse`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_take_over`
+- `TakeOver`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_take_over`
+- `RecordProposalStepNoResponsibility`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_proposal_step`
+- `RecordProposalStep`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_proposal_step`
+
+### Effects
+- `ResponsibilityMoved`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_open`
+- `DelegatedChildOpened`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `ParticipantNamed`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `DeciderBound`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `ResponsibilityTakenOver`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_take_over`
+- `InputRefused`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `InputInvalid`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+- `FactsRequired`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_responsible_inputs`
+
+### Invariants
+- `absent_holds_nothing`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_open`
+- `held_has_a_version`
+  - anchors: `work_responsibility_lifecycle`
+  - scenarios: `work_responsibility_open`
+
+
+<!-- GENERATED_COVERAGE_END -->

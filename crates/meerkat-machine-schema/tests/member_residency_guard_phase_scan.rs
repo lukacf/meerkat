@@ -38,6 +38,9 @@ const RESIDENCY_ARM_PREFIXES: &[&str] = &[
     "SettleExplicitResumeMember",
     "ResolveRecreatedMemberSessionSucceeded",
     "ClassifyMemberRelease",
+    "BeginMemberReleaseClose",
+    "ResolveMemberReleaseClosed",
+    "EndMemberReleaseClose",
     "RetireRunningReleasingArchiveOnly",
     "RetireRunningPreservingBindingArchiveOnly",
     "RetireStoppedReleasingArchiveOnly",
@@ -84,6 +87,13 @@ const REQUIRED_ARM_FAMILIES: &[&str] = &[
     "RecoverMemberRotationIntentSameSession",
     "RecoverMemberRotationIntentDestroying",
     "ClassifyMemberReleaseStale",
+    // The close of a member's release: its begin, the report of a closed
+    // registration with its no-op twin, and the end of a close that closed
+    // nothing.
+    "BeginMemberReleaseClose",
+    "ResolveMemberReleaseClosed",
+    "ResolveMemberReleaseClosedStale",
+    "EndMemberReleaseClose",
 ];
 
 /// Transition-name prefixes of the identity-entry arms: the admission probe,

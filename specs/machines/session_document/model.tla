@@ -3,7 +3,7 @@ EXTENDS TLC, Naturals, Sequences, FiniteSets
 
 \* Generated semantic machine model for SessionDocumentMachine.
 
-CONSTANTS ActivationHeadOriginValues, BooleanValues, DurableHeadRelationValues, DurableTailRecoveryClassValues, DurableTailRunCursorValues, DurableTailStopReasonValues, InstructionDeferReasonValues, InstructionEffectValues, InstructionFoldSourceValues, InstructionLoweringValues, InstructionRunStartValues, InstructionTargetOwnerValues, InstructionWriteOutcomeValues, InstructionWriteRefusalValues, LiveAssistantPlaybackTerminalDispositionValues, LiveAssistantPlaybackTerminalObservationValues, LiveContextCommittedRowDispositionValues, LiveContextCommittedRowKindValues, LiveContextCommittedTextProvenanceValues, LiveSessionAuthorityKindValues, LiveSessionAuthorityReasonValues, LiveTranscriptReconciliationValues, NatValues, ObservedSessionTailKindValues, PendingContinuationDispositionValues, PendingContinuationPublicTerminalValues, RealtimeTranscriptLaneKindValues, RealtimeTranscriptMaterializeDecisionValues, RealtimeTranscriptRoleKindValues, RealtimeTranscriptStopReasonKindValues, RealtimeUserContentBlobFinalizeDispositionValues, RealtimeUserContentBlobRecoveryDispositionValues, RealtimeUserContentBlobStageDispositionValues, RealtimeUserContentIdentityDispositionValues, RecoveryCandidateIdValues, ResumeOverrideRejectionValues, ResumeProviderSelectionValues, ResumeSelfHostedSelectionValues, RunIdCardinalityValues, RuntimeCheckpointProjectionDispositionValues, SessionArchiveDispositionValues, SessionArchiveRuntimeObservationValues, SessionDocumentLifecycleMergeValues, SessionDocumentLifecycleValues, SessionFirstTurnPhaseValues, SessionIdValues, SessionInitialPromptStageDecisionValues, StringValues, TranscriptEditKindValues, InputSamples_ClassifyDurableTail_dangling_tool_use_count, InputSamples_ClassifyDurableTail_orphan_tool_result_count, InputSamples_RecoverSessionInstructionState_target_generation, InputSamples_RecoverSessionInstructionState_entry_sequence, InputSamples_RecoverSessionInstructionEffective_generation, InputSamples_RecoverSessionInstructionEffective_last_entry_sequence, InputSamples_SetSessionInstruction_body_bytes
+CONSTANTS ActivationHeadOriginValues, BooleanValues, DurableHeadRelationValues, DurableTailRecoveryClassValues, DurableTailRunCursorValues, DurableTailStopReasonValues, GuidanceBuildRoadValues, GuidanceStatusValues, InstructionDeferReasonValues, InstructionEffectValues, InstructionFoldSourceValues, InstructionLoweringValues, InstructionRunStartValues, InstructionTargetOwnerValues, InstructionWriteOutcomeValues, InstructionWriteRefusalValues, LiveAssistantPlaybackTerminalDispositionValues, LiveAssistantPlaybackTerminalObservationValues, LiveContextCommittedRowDispositionValues, LiveContextCommittedRowKindValues, LiveContextCommittedTextProvenanceValues, LiveSessionAuthorityKindValues, LiveSessionAuthorityReasonValues, LiveTranscriptReconciliationValues, NatValues, ObservedSessionTailKindValues, PendingContinuationDispositionValues, PendingContinuationPublicTerminalValues, RealtimeTranscriptLaneKindValues, RealtimeTranscriptMaterializeDecisionValues, RealtimeTranscriptRoleKindValues, RealtimeTranscriptStopReasonKindValues, RealtimeUserContentBlobFinalizeDispositionValues, RealtimeUserContentBlobRecoveryDispositionValues, RealtimeUserContentBlobStageDispositionValues, RealtimeUserContentIdentityDispositionValues, RecoveryCandidateIdValues, ResumeOverrideRejectionValues, ResumeProviderSelectionValues, ResumeSelfHostedSelectionValues, RunIdCardinalityValues, RuntimeCheckpointProjectionDispositionValues, SessionArchiveDispositionValues, SessionArchiveRuntimeObservationValues, SessionDocumentLifecycleMergeValues, SessionDocumentLifecycleValues, SessionFirstTurnPhaseValues, SessionIdValues, SessionInitialPromptStageDecisionValues, StringValues, TranscriptEditKindValues, InputSamples_RecoverSessionGuidance_records, InputSamples_ClassifyDurableTail_dangling_tool_use_count, InputSamples_ClassifyDurableTail_orphan_tool_result_count, InputSamples_RecoverSessionInstructionState_target_generation, InputSamples_RecoverSessionInstructionState_entry_sequence, InputSamples_RecoverSessionInstructionEffective_generation, InputSamples_RecoverSessionInstructionEffective_last_entry_sequence, InputSamples_SetSessionInstruction_body_bytes
 
 None == [tag |-> "none", value |-> "none"]
 Some(v) == [tag |-> "some", value |-> v]
@@ -17,15 +17,19 @@ MapSessionIdSessionFirstTurnPhaseValues == {[x \in {} |-> None]} \cup { [x \in {
 MapSessionIdStringValues == {[x \in {} |-> None]} \cup { [x \in {k} |-> v] : k \in SessionIdValues, v \in StringValues }
 MapSessionIdU64Values == {[x \in {} |-> None]} \cup { [x \in {k} |-> v] : k \in SessionIdValues, v \in NatValues }
 MapStringActivationHeadOriginValues == {[x \in {} |-> None]} \cup { [x \in {k} |-> v] : k \in StringValues, v \in ActivationHeadOriginValues }
+MapStringGuidanceStatusValues == {[x \in {} |-> None]} \cup { [x \in {k} |-> v] : k \in StringValues, v \in GuidanceStatusValues }
 MapStringInstructionEffectValues == {[x \in {} |-> None]} \cup { [x \in {k} |-> v] : k \in StringValues, v \in InstructionEffectValues }
 MapStringStringValues == {[x \in {} |-> None]} \cup { [x \in {k} |-> v] : k \in StringValues, v \in StringValues }
 MapStringU64Values == {[x \in {} |-> None]} \cup { [x \in {k} |-> v] : k \in StringValues, v \in NatValues }
 OptionStringValues == {None} \cup {Some(x) : x \in StringValues}
 OptionU64Values == {None} \cup {Some(x) : x \in NatValues}
 MapSessionIdMapStringActivationHeadOriginValues == {[x \in {} |-> None]} \cup { [x \in {k} |-> v] : k \in SessionIdValues, v \in MapStringActivationHeadOriginValues }
+MapSessionIdMapStringGuidanceStatusValues == {[x \in {} |-> None]} \cup { [x \in {k} |-> v] : k \in SessionIdValues, v \in MapStringGuidanceStatusValues }
 MapSessionIdMapStringInstructionEffectValues == {[x \in {} |-> None]} \cup { [x \in {k} |-> v] : k \in SessionIdValues, v \in MapStringInstructionEffectValues }
 MapSessionIdMapStringStringValues == {[x \in {} |-> None]} \cup { [x \in {k} |-> v] : k \in SessionIdValues, v \in MapStringStringValues }
 MapSessionIdMapStringU64Values == {[x \in {} |-> None]} \cup { [x \in {k} |-> v] : k \in SessionIdValues, v \in MapStringU64Values }
+MapStringOptionStringValues == {[x \in {} |-> None]} \cup { [x \in {k} |-> v] : k \in StringValues, v \in OptionStringValues }
+MapSessionIdMapStringOptionStringValues == {[x \in {} |-> None]} \cup { [x \in {k} |-> v] : k \in SessionIdValues, v \in MapStringOptionStringValues }
 
 MapLookup(map, key) == IF key \in DOMAIN map THEN map[key] ELSE None
 MapSet(map, key, value) == [x \in DOMAIN map \cup {key} |-> IF x = key THEN value ELSE map[x]]
@@ -40,12 +44,16 @@ SeqRemove(seq, value) == IF Len(seq) = 0 THEN <<>> ELSE IF Head(seq) = value THE
 RECURSIVE SeqRemoveAll(_, _)
 SeqRemoveAll(seq, values) == IF Len(values) = 0 THEN seq ELSE SeqRemoveAll(SeqRemove(seq, Head(values)), Tail(values))
 
-VARIABLES phase, model_step_count, session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin
+VARIABLES phase, model_step_count, session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status
 
-vars == << phase, model_step_count, session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin >>
+vars == << phase, model_step_count, session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status >>
 
+guidance_due_on_road(status, road) == (IF (status = "DeferredAwaitingFirstRun") THEN TRUE ELSE ((road = "Open") /\ (IF (status = "DeferredAwaitingRunStart") THEN TRUE ELSE (status = "DeferredFolded"))))
+guidance_status_closable(status) == (IF (status = "DeferredAwaitingRunStart") THEN TRUE ELSE (status = "DeferredFolded"))
+guidance_status_given(status) == (IF (status = "GivenAtBirth") THEN TRUE ELSE (status = "GivenAtRunStart"))
+guidance_maps_consistent(version, digest, rendering, status) == ((DOMAIN version = DOMAIN digest) /\ (DOMAIN version = DOMAIN rendering) /\ (DOMAIN version = DOMAIN status) /\ (\A guidance \in DOMAIN version : (((IF "value" \in DOMAIN (IF (guidance \in DOMAIN version) THEN Some((IF guidance \in DOMAIN version THEN version[guidance] ELSE 0)) ELSE None) THEN (IF (guidance \in DOMAIN version) THEN Some((IF guidance \in DOMAIN version THEN version[guidance] ELSE 0)) ELSE None)["value"] ELSE None) >= 1) /\ ((IF "value" \in DOMAIN (IF (guidance \in DOMAIN digest) THEN Some((IF guidance \in DOMAIN digest THEN digest[guidance] ELSE "None")) ELSE None) THEN (IF (guidance \in DOMAIN digest) THEN Some((IF guidance \in DOMAIN digest THEN digest[guidance] ELSE "None")) ELSE None)["value"] ELSE None) # "") /\ (IF ((IF "value" \in DOMAIN (IF (guidance \in DOMAIN rendering) THEN Some((IF guidance \in DOMAIN rendering THEN rendering[guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN rendering) THEN Some((IF guidance \in DOMAIN rendering THEN rendering[guidance] ELSE None)) ELSE None)["value"] ELSE None) = None) THEN TRUE ELSE (((IF "value" \in DOMAIN (IF (guidance \in DOMAIN status) THEN Some((IF guidance \in DOMAIN status THEN status[guidance] ELSE "None")) ELSE None) THEN (IF (guidance \in DOMAIN status) THEN Some((IF guidance \in DOMAIN status THEN status[guidance] ELSE "None")) ELSE None)["value"] ELSE None) = "GivenAtRunStart") /\ ((IF "value" \in DOMAIN (IF (guidance \in DOMAIN rendering) THEN Some((IF guidance \in DOMAIN rendering THEN rendering[guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN rendering) THEN Some((IF guidance \in DOMAIN rendering THEN rendering[guidance] ELSE None)) ELSE None)["value"] ELSE None) # Some("")))))))
 activation_body_maps_consistent(rows, retired, head_origin) == ((DOMAIN rows = DOMAIN retired) /\ (DOMAIN rows = DOMAIN head_origin) /\ (\A activation_key \in DOMAIN rows : (((IF "value" \in DOMAIN (IF (activation_key \in DOMAIN rows) THEN Some((IF activation_key \in DOMAIN rows THEN rows[activation_key] ELSE 0)) ELSE None) THEN (IF (activation_key \in DOMAIN rows) THEN Some((IF activation_key \in DOMAIN rows THEN rows[activation_key] ELSE 0)) ELSE None)["value"] ELSE None) >= 1) /\ ((IF "value" \in DOMAIN (IF (activation_key \in DOMAIN retired) THEN Some((IF activation_key \in DOMAIN retired THEN retired[activation_key] ELSE 0)) ELSE None) THEN (IF (activation_key \in DOMAIN retired) THEN Some((IF activation_key \in DOMAIN retired THEN retired[activation_key] ELSE 0)) ELSE None)["value"] ELSE None) <= (IF "value" \in DOMAIN (IF (activation_key \in DOMAIN rows) THEN Some((IF activation_key \in DOMAIN rows THEN rows[activation_key] ELSE 0)) ELSE None) THEN (IF (activation_key \in DOMAIN rows) THEN Some((IF activation_key \in DOMAIN rows THEN rows[activation_key] ELSE 0)) ELSE None)["value"] ELSE None)) /\ (IF ((IF "value" \in DOMAIN (IF (activation_key \in DOMAIN head_origin) THEN Some((IF activation_key \in DOMAIN head_origin THEN head_origin[activation_key] ELSE "None")) ELSE None) THEN (IF (activation_key \in DOMAIN head_origin) THEN Some((IF activation_key \in DOMAIN head_origin THEN head_origin[activation_key] ELSE "None")) ELSE None)["value"] ELSE None) # "Own") THEN TRUE ELSE ((IF "value" \in DOMAIN (IF (activation_key \in DOMAIN retired) THEN Some((IF activation_key \in DOMAIN retired THEN retired[activation_key] ELSE 0)) ELSE None) THEN (IF (activation_key \in DOMAIN retired) THEN Some((IF activation_key \in DOMAIN retired THEN retired[activation_key] ELSE 0)) ELSE None)["value"] ELSE None) < (IF "value" \in DOMAIN (IF (activation_key \in DOMAIN rows) THEN Some((IF activation_key \in DOMAIN rows THEN rows[activation_key] ELSE 0)) ELSE None) THEN (IF (activation_key \in DOMAIN rows) THEN Some((IF activation_key \in DOMAIN rows THEN rows[activation_key] ELSE 0)) ELSE None)["value"] ELSE None))))))
-instruction_entry_lowers(lowering, transcript_is_system_prefix) == (IF (lowering = "MidConversation") THEN TRUE ELSE ((lowering = "LeadingPrefixOnly") /\ transcript_is_system_prefix))
+instruction_entry_lowers(lowering) == (lowering # "Unavailable")
 instruction_change_pending(target_revision, target_effect, target_digest, effective_revision, effective_effect, effective_digest) == (IF (\E slot \in DOMAIN target_revision : (IF (((IF "value" \in DOMAIN (IF (slot \in DOMAIN target_effect) THEN Some((IF slot \in DOMAIN target_effect THEN target_effect[slot] ELSE "None")) ELSE None) THEN (IF (slot \in DOMAIN target_effect) THEN Some((IF slot \in DOMAIN target_effect THEN target_effect[slot] ELSE "None")) ELSE None)["value"] ELSE None) = "Active") /\ (IF ((slot \in DOMAIN effective_effect) = FALSE) THEN TRUE ELSE (IF ((IF "value" \in DOMAIN (IF (slot \in DOMAIN effective_effect) THEN Some((IF slot \in DOMAIN effective_effect THEN effective_effect[slot] ELSE "None")) ELSE None) THEN (IF (slot \in DOMAIN effective_effect) THEN Some((IF slot \in DOMAIN effective_effect THEN effective_effect[slot] ELSE "None")) ELSE None)["value"] ELSE None) # "Active") THEN TRUE ELSE (IF ((IF "value" \in DOMAIN (IF (slot \in DOMAIN effective_revision) THEN Some((IF slot \in DOMAIN effective_revision THEN effective_revision[slot] ELSE 0)) ELSE None) THEN (IF (slot \in DOMAIN effective_revision) THEN Some((IF slot \in DOMAIN effective_revision THEN effective_revision[slot] ELSE 0)) ELSE None)["value"] ELSE None) # (IF "value" \in DOMAIN (IF (slot \in DOMAIN target_revision) THEN Some((IF slot \in DOMAIN target_revision THEN target_revision[slot] ELSE 0)) ELSE None) THEN (IF (slot \in DOMAIN target_revision) THEN Some((IF slot \in DOMAIN target_revision THEN target_revision[slot] ELSE 0)) ELSE None)["value"] ELSE None)) THEN TRUE ELSE ((IF "value" \in DOMAIN (IF (slot \in DOMAIN effective_digest) THEN Some((IF slot \in DOMAIN effective_digest THEN effective_digest[slot] ELSE "None")) ELSE None) THEN (IF (slot \in DOMAIN effective_digest) THEN Some((IF slot \in DOMAIN effective_digest THEN effective_digest[slot] ELSE "None")) ELSE None)["value"] ELSE None) # (IF "value" \in DOMAIN (IF (slot \in DOMAIN target_digest) THEN Some((IF slot \in DOMAIN target_digest THEN target_digest[slot] ELSE "None")) ELSE None) THEN (IF (slot \in DOMAIN target_digest) THEN Some((IF slot \in DOMAIN target_digest THEN target_digest[slot] ELSE "None")) ELSE None)["value"] ELSE None)))))) THEN TRUE ELSE (((IF "value" \in DOMAIN (IF (slot \in DOMAIN target_effect) THEN Some((IF slot \in DOMAIN target_effect THEN target_effect[slot] ELSE "None")) ELSE None) THEN (IF (slot \in DOMAIN target_effect) THEN Some((IF slot \in DOMAIN target_effect THEN target_effect[slot] ELSE "None")) ELSE None)["value"] ELSE None) = "Absent") /\ (slot \in DOMAIN effective_effect) /\ ((IF "value" \in DOMAIN (IF (slot \in DOMAIN effective_effect) THEN Some((IF slot \in DOMAIN effective_effect THEN effective_effect[slot] ELSE "None")) ELSE None) THEN (IF (slot \in DOMAIN effective_effect) THEN Some((IF slot \in DOMAIN effective_effect THEN effective_effect[slot] ELSE "None")) ELSE None)["value"] ELSE None) = "Active")))) THEN TRUE ELSE (\E slot \in DOMAIN effective_effect : (((IF "value" \in DOMAIN (IF (slot \in DOMAIN effective_effect) THEN Some((IF slot \in DOMAIN effective_effect THEN effective_effect[slot] ELSE "None")) ELSE None) THEN (IF (slot \in DOMAIN effective_effect) THEN Some((IF slot \in DOMAIN effective_effect THEN effective_effect[slot] ELSE "None")) ELSE None)["value"] ELSE None) = "Active") /\ ((slot \in DOMAIN target_revision) = FALSE))))
 instruction_slot_set_empty(revision) == (Cardinality(DOMAIN revision) = 0)
 instruction_slot_count_within_limit(revision) == (Cardinality(DOMAIN revision) <= 64)
@@ -122,35 +130,42 @@ Init ==
     /\ session_activation_rows = [x \in {} |-> None]
     /\ session_activation_retired = [x \in {} |-> None]
     /\ session_activation_head_origin = [x \in {} |-> None]
+    /\ session_guidance_version = [x \in {} |-> None]
+    /\ session_guidance_digest = [x \in {} |-> None]
+    /\ session_guidance_rendering = [x \in {} |-> None]
+    /\ session_guidance_status = [x \in {} |-> None]
 
 \* Named UNCHANGED frames. One definition per distinct frame; every action
 \* that leaves those variables unchanged references the definition by name.
-UnchangedFrame_119bdf7f4dab4fc6 == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_final_chars, session_live_assistant_final_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin >>
-UnchangedFrame_17aee84cd6d60a7d == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin >>
-UnchangedFrame_196a897a2d306e70 == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin >>
-UnchangedFrame_44bcbd08434cac9f == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence >>
-UnchangedFrame_53d646e937316eae == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin >>
-UnchangedFrame_5413dce9fac975b1 == UNCHANGED << session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin >>
-UnchangedFrame_55b95824a0914e0d == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin >>
-UnchangedFrame_600f2e306f5c47ff == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin >>
-UnchangedFrame_614f04e6d2a8b76b == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_activation_rows, session_activation_retired, session_activation_head_origin >>
-UnchangedFrame_63277eaeb681196c == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin >>
-UnchangedFrame_642685be5fffced6 == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin >>
-UnchangedFrame_6a9c96ef79a93fd9 == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin >>
-UnchangedFrame_70ebca5fcc9ceea7 == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin >>
-UnchangedFrame_747e8ddbf95a8180 == UNCHANGED << session_first_turn_phase, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin >>
-UnchangedFrame_8496f1a494f4dd2c == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner_mob, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin >>
-UnchangedFrame_8941b7cedeafec51 == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_head_origin >>
-UnchangedFrame_92d26318e93e2c8b == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin >>
-UnchangedFrame_9cfb267baa486f98 == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_activation_rows, session_activation_retired, session_activation_head_origin >>
+UnchangedFrame_05147e3b872e48df == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status >>
+UnchangedFrame_053ee3720052bd89 == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status >>
+UnchangedFrame_0b32c46ea7a49174 == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status >>
+UnchangedFrame_187a2fbedf3ba629 == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status >>
+UnchangedFrame_18fdc8ebd64b3e18 == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status >>
+UnchangedFrame_1dd9eeb891f85db5 == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status >>
+UnchangedFrame_2f99eb376e4cecc2 == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status >>
+UnchangedFrame_34d04ad17785fc5b == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status >>
+UnchangedFrame_396a895a9b7e124b == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status >>
+UnchangedFrame_57c9e7321be66a97 == UNCHANGED << session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status >>
+UnchangedFrame_6a5701cc8d0c55e0 == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status >>
+UnchangedFrame_6b25b7eb29229036 == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner_mob, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status >>
+UnchangedFrame_6f8339ac7e28d0b7 == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status >>
+UnchangedFrame_6fe5d508ae9e338d == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status >>
+UnchangedFrame_8599c9441ffe7ecf == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status >>
+UnchangedFrame_8b3c7d1e663fc8ac == UNCHANGED << session_first_turn_phase, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status >>
+UnchangedFrame_95e9d5a56fd07776 == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status >>
+UnchangedFrame_9841a4ab28ae0652 == UNCHANGED << session_first_turn_phase, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status >>
+UnchangedFrame_98f8b93260ec4bd5 == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status >>
+UnchangedFrame_9c6dc2a115207b7f == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status >>
+UnchangedFrame_a0418cb71f1fc46f == UNCHANGED << session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status >>
 UnchangedFrame_a191bdb127527008 == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin >>
-UnchangedFrame_a2d3fb4f11d5bff9 == UNCHANGED << session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin >>
-UnchangedFrame_b58404755dfafd89 == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin >>
-UnchangedFrame_b84cdca0230d8d69 == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_activation_rows, session_activation_retired, session_activation_head_origin >>
-UnchangedFrame_b8d01ff667a8deea == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin >>
-UnchangedFrame_b90cb080a784de84 == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin >>
-UnchangedFrame_f550e723d81d1492 == UNCHANGED << session_first_turn_phase, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin >>
-UnchangedFrame_f6d3b7c07badfaa9 == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin >>
+UnchangedFrame_be28398c5bdffd3c == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest >>
+UnchangedFrame_c161fbcaa0f6c6fe == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status >>
+UnchangedFrame_c4030c5d3f0d92c8 == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_final_chars, session_live_assistant_final_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status >>
+UnchangedFrame_c7bd4476f53ecf0a == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status >>
+UnchangedFrame_da87f93db4b8ca9a == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status >>
+UnchangedFrame_dba70cb91801255c == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_final_chars, session_live_assistant_final_digest, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering >>
+UnchangedFrame_e22cad174705411f == UNCHANGED << session_first_turn_phase, session_pending_initial_prompt_present, session_pending_tool_results_count, session_lifecycle_terminal, session_live_channel_id, session_live_interaction_id, session_live_transcript_reconciliation, session_live_provisional_transcript_present, session_live_assistant_playback_response_id, session_live_assistant_playback_item_id, session_live_assistant_playback_content_index, session_live_assistant_terminal_observation, session_live_assistant_terminal_prefix_chars, session_live_assistant_terminal_prefix_digest, session_instruction_owner, session_instruction_owner_mob, session_instruction_target_generation, session_instruction_target_revision, session_instruction_target_effect, session_instruction_target_digest, session_instruction_target_bytes, session_instruction_effective_revision, session_instruction_effective_effect, session_instruction_effective_digest, session_instruction_effective_bytes, session_instruction_effective_generation, session_instruction_entry_sequence, session_activation_rows, session_activation_retired, session_activation_head_origin, session_guidance_version, session_guidance_digest, session_guidance_rendering, session_guidance_status >>
 
 MarkSessionInitialTurnPendingInactiveOrPending(session_id) ==
     /\ phase = "Ready"
@@ -158,7 +173,7 @@ MarkSessionInitialTurnPendingInactiveOrPending(session_id) ==
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
     /\ session_first_turn_phase' = MapSet(session_first_turn_phase, session_id, "Pending")
-    /\ UnchangedFrame_a2d3fb4f11d5bff9
+    /\ UnchangedFrame_a0418cb71f1fc46f
 
 
 MarkSessionInitialTurnPendingConsumed(session_id) ==
@@ -166,7 +181,7 @@ MarkSessionInitialTurnPendingConsumed(session_id) ==
     /\ ((session_id \in DOMAIN session_first_turn_phase) /\ ((session_first_turn_phase)[session_id] = "Consumed"))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 StartSessionInitialTurnPending(session_id) ==
@@ -175,7 +190,7 @@ StartSessionInitialTurnPending(session_id) ==
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
     /\ session_first_turn_phase' = MapSet(session_first_turn_phase, session_id, "Consumed")
-    /\ UnchangedFrame_a2d3fb4f11d5bff9
+    /\ UnchangedFrame_a0418cb71f1fc46f
 
 
 StartSessionInitialTurnInactive(session_id) ==
@@ -183,7 +198,7 @@ StartSessionInitialTurnInactive(session_id) ==
     /\ ((session_id \in DOMAIN session_first_turn_phase) /\ ((session_first_turn_phase)[session_id] = "Inactive"))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 StartSessionInitialTurnConsumed(session_id) ==
@@ -191,7 +206,7 @@ StartSessionInitialTurnConsumed(session_id) ==
     /\ ((session_id \in DOMAIN session_first_turn_phase) /\ ((session_first_turn_phase)[session_id] = "Consumed"))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveSessionFirstTurnOverridesAllowed(session_id) ==
@@ -199,7 +214,7 @@ ResolveSessionFirstTurnOverridesAllowed(session_id) ==
     /\ ((session_id \in DOMAIN session_first_turn_phase) /\ phase_allows_initial_turn_overrides((session_first_turn_phase)[session_id]))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveSessionFirstTurnOverridesDenied(session_id) ==
@@ -207,7 +222,7 @@ ResolveSessionFirstTurnOverridesDenied(session_id) ==
     /\ ((session_id \in DOMAIN session_first_turn_phase) /\ (phase_allows_initial_turn_overrides((session_first_turn_phase)[session_id]) = FALSE))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 StageSessionInitialPromptStore(session_id, prompt_has_content) ==
@@ -216,7 +231,7 @@ StageSessionInitialPromptStore(session_id, prompt_has_content) ==
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
     /\ session_pending_initial_prompt_present' = MapSet(session_pending_initial_prompt_present, session_id, TRUE)
-    /\ UnchangedFrame_f550e723d81d1492
+    /\ UnchangedFrame_8b3c7d1e663fc8ac
 
 
 StageSessionInitialPromptClear(session_id, prompt_has_content) ==
@@ -225,7 +240,7 @@ StageSessionInitialPromptClear(session_id, prompt_has_content) ==
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
     /\ session_pending_initial_prompt_present' = MapSet(session_pending_initial_prompt_present, session_id, FALSE)
-    /\ UnchangedFrame_f550e723d81d1492
+    /\ UnchangedFrame_8b3c7d1e663fc8ac
 
 
 StageSessionToolResults(session_id, result_count) ==
@@ -234,7 +249,7 @@ StageSessionToolResults(session_id, result_count) ==
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
     /\ session_pending_tool_results_count' = MapSet(session_pending_tool_results_count, session_id, result_count)
-    /\ UnchangedFrame_642685be5fffced6
+    /\ UnchangedFrame_18fdc8ebd64b3e18
 
 
 ConsumeSessionDeferredInputsPending(session_id) ==
@@ -245,7 +260,7 @@ ConsumeSessionDeferredInputsPending(session_id) ==
     /\ session_first_turn_phase' = MapSet(session_first_turn_phase, session_id, "Consumed")
     /\ session_pending_initial_prompt_present' = MapSet(session_pending_initial_prompt_present, session_id, FALSE)
     /\ session_pending_tool_results_count' = MapSet(session_pending_tool_results_count, session_id, 0)
-    /\ UnchangedFrame_5413dce9fac975b1
+    /\ UnchangedFrame_57c9e7321be66a97
 
 
 ConsumeSessionDeferredInputsInactive(session_id) ==
@@ -255,7 +270,7 @@ ConsumeSessionDeferredInputsInactive(session_id) ==
     /\ model_step_count' = model_step_count + 1
     /\ session_pending_initial_prompt_present' = MapSet(session_pending_initial_prompt_present, session_id, FALSE)
     /\ session_pending_tool_results_count' = MapSet(session_pending_tool_results_count, session_id, 0)
-    /\ UnchangedFrame_747e8ddbf95a8180
+    /\ UnchangedFrame_9841a4ab28ae0652
 
 
 ConsumeSessionDeferredInputsConsumed(session_id) ==
@@ -265,7 +280,7 @@ ConsumeSessionDeferredInputsConsumed(session_id) ==
     /\ model_step_count' = model_step_count + 1
     /\ session_pending_initial_prompt_present' = MapSet(session_pending_initial_prompt_present, session_id, FALSE)
     /\ session_pending_tool_results_count' = MapSet(session_pending_tool_results_count, session_id, 0)
-    /\ UnchangedFrame_747e8ddbf95a8180
+    /\ UnchangedFrame_9841a4ab28ae0652
 
 
 RestoreSessionConsumedInputs(session_id, restore_first_turn_pending, pending_initial_prompt_present, pending_tool_result_message_count) ==
@@ -276,7 +291,7 @@ RestoreSessionConsumedInputs(session_id, restore_first_turn_pending, pending_ini
     /\ session_first_turn_phase' = MapSet(session_first_turn_phase, session_id, "Pending")
     /\ session_pending_initial_prompt_present' = MapSet(session_pending_initial_prompt_present, session_id, pending_initial_prompt_present)
     /\ session_pending_tool_results_count' = MapSet(session_pending_tool_results_count, session_id, pending_tool_result_message_count)
-    /\ UnchangedFrame_5413dce9fac975b1
+    /\ UnchangedFrame_57c9e7321be66a97
 
 
 RestoreSessionConsumedInputsNoPhaseRollback(session_id, restore_first_turn_pending, pending_initial_prompt_present, pending_tool_result_message_count) ==
@@ -286,7 +301,7 @@ RestoreSessionConsumedInputsNoPhaseRollback(session_id, restore_first_turn_pendi
     /\ model_step_count' = model_step_count + 1
     /\ session_pending_initial_prompt_present' = MapSet(session_pending_initial_prompt_present, session_id, pending_initial_prompt_present)
     /\ session_pending_tool_results_count' = MapSet(session_pending_tool_results_count, session_id, pending_tool_result_message_count)
-    /\ UnchangedFrame_747e8ddbf95a8180
+    /\ UnchangedFrame_9841a4ab28ae0652
 
 
 RecoverSessionFirstTurnPhase(session_id, arg_phase, pending_initial_prompt_present, pending_tool_result_message_count) ==
@@ -297,7 +312,7 @@ RecoverSessionFirstTurnPhase(session_id, arg_phase, pending_initial_prompt_prese
     /\ session_first_turn_phase' = MapSet(session_first_turn_phase, session_id, arg_phase)
     /\ session_pending_initial_prompt_present' = MapSet(session_pending_initial_prompt_present, session_id, pending_initial_prompt_present)
     /\ session_pending_tool_results_count' = MapSet(session_pending_tool_results_count, session_id, pending_tool_result_message_count)
-    /\ UnchangedFrame_5413dce9fac975b1
+    /\ UnchangedFrame_57c9e7321be66a97
 
 
 ResolveRealtimeItemObservedDiscardedAssistant(role, response_discarded) ==
@@ -305,7 +320,7 @@ ResolveRealtimeItemObservedDiscardedAssistant(role, response_discarded) ==
     /\ ((role = "Assistant") /\ response_discarded)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeItemObservedPresent(role, response_discarded) ==
@@ -313,14 +328,14 @@ ResolveRealtimeItemObservedPresent(role, response_discarded) ==
     /\ (IF (role # "Assistant") THEN TRUE ELSE (response_discarded = FALSE))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeItemSkipped ==
     /\ phase = "Ready"
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeUserTranscriptFinalEmpty(text_present, segment_empty, segment_matches) ==
@@ -328,7 +343,7 @@ ResolveRealtimeUserTranscriptFinalEmpty(text_present, segment_empty, segment_mat
     /\ (text_present = FALSE)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeUserTranscriptFinalStore(text_present, segment_empty, segment_matches) ==
@@ -336,7 +351,7 @@ ResolveRealtimeUserTranscriptFinalStore(text_present, segment_empty, segment_mat
     /\ (text_present /\ segment_empty)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeUserTranscriptFinalReplayOrConflict(text_present, segment_empty, segment_matches) ==
@@ -344,7 +359,7 @@ ResolveRealtimeUserTranscriptFinalReplayOrConflict(text_present, segment_empty, 
     /\ (text_present /\ (segment_empty = FALSE))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeUserContentIdentityInvalid(identity_fields_valid, key_tombstoned, predecessor_materialized, existing_identity_present, existing_payload_matches, target_item_id_available, reducer_commit_proof_required, reducer_commit_proof_present) ==
@@ -352,7 +367,7 @@ ResolveRealtimeUserContentIdentityInvalid(identity_fields_valid, key_tombstoned,
     /\ (IF (identity_fields_valid = FALSE) THEN TRUE ELSE ((key_tombstoned = FALSE) /\ predecessor_materialized /\ (existing_identity_present = FALSE) /\ target_item_id_available /\ reducer_commit_proof_required /\ (reducer_commit_proof_present = FALSE)))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeUserContentIdentityUnmaterializedPredecessor(identity_fields_valid, key_tombstoned, predecessor_materialized, existing_identity_present, existing_payload_matches, target_item_id_available, reducer_commit_proof_required, reducer_commit_proof_present) ==
@@ -360,7 +375,7 @@ ResolveRealtimeUserContentIdentityUnmaterializedPredecessor(identity_fields_vali
     /\ (identity_fields_valid /\ (key_tombstoned = FALSE) /\ (predecessor_materialized = FALSE))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeUserContentIdentityConflict(identity_fields_valid, key_tombstoned, predecessor_materialized, existing_identity_present, existing_payload_matches, target_item_id_available, reducer_commit_proof_required, reducer_commit_proof_present) ==
@@ -368,7 +383,7 @@ ResolveRealtimeUserContentIdentityConflict(identity_fields_valid, key_tombstoned
     /\ (identity_fields_valid /\ (IF key_tombstoned THEN TRUE ELSE (predecessor_materialized /\ (IF (existing_identity_present /\ (existing_payload_matches = FALSE)) THEN TRUE ELSE ((existing_identity_present = FALSE) /\ (target_item_id_available = FALSE))))))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeUserContentIdentityReplay(identity_fields_valid, key_tombstoned, predecessor_materialized, existing_identity_present, existing_payload_matches, target_item_id_available, reducer_commit_proof_required, reducer_commit_proof_present) ==
@@ -376,7 +391,7 @@ ResolveRealtimeUserContentIdentityReplay(identity_fields_valid, key_tombstoned, 
     /\ (identity_fields_valid /\ (key_tombstoned = FALSE) /\ predecessor_materialized /\ existing_identity_present /\ existing_payload_matches)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeUserContentIdentityCommitNew(identity_fields_valid, key_tombstoned, predecessor_materialized, existing_identity_present, existing_payload_matches, target_item_id_available, reducer_commit_proof_required, reducer_commit_proof_present) ==
@@ -384,7 +399,7 @@ ResolveRealtimeUserContentIdentityCommitNew(identity_fields_valid, key_tombstone
     /\ (identity_fields_valid /\ (key_tombstoned = FALSE) /\ predecessor_materialized /\ (existing_identity_present = FALSE) /\ target_item_id_available /\ (IF (reducer_commit_proof_required = FALSE) THEN TRUE ELSE reducer_commit_proof_present))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeUserContentBlobStageNew(pending_present, pending_matches_request) ==
@@ -392,7 +407,7 @@ ResolveRealtimeUserContentBlobStageNew(pending_present, pending_matches_request)
     /\ (pending_present = FALSE)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeUserContentBlobStageReuseExact(pending_present, pending_matches_request) ==
@@ -400,7 +415,7 @@ ResolveRealtimeUserContentBlobStageReuseExact(pending_present, pending_matches_r
     /\ (pending_present /\ pending_matches_request)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeUserContentBlobStageRejectOccupied(pending_present, pending_matches_request) ==
@@ -408,7 +423,7 @@ ResolveRealtimeUserContentBlobStageRejectOccupied(pending_present, pending_match
     /\ (pending_present /\ (pending_matches_request = FALSE))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeUserContentBlobRecoveryNone(pending_present, request_matches_pending, pending_blob_valid) ==
@@ -416,7 +431,7 @@ ResolveRealtimeUserContentBlobRecoveryNone(pending_present, request_matches_pend
     /\ (pending_present = FALSE)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeUserContentBlobRecoveryExact(pending_present, request_matches_pending, pending_blob_valid) ==
@@ -424,7 +439,7 @@ ResolveRealtimeUserContentBlobRecoveryExact(pending_present, request_matches_pen
     /\ (pending_present /\ request_matches_pending)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeUserContentBlobRecoveryCommitVerified(pending_present, request_matches_pending, pending_blob_valid) ==
@@ -432,7 +447,7 @@ ResolveRealtimeUserContentBlobRecoveryCommitVerified(pending_present, request_ma
     /\ (pending_present /\ (request_matches_pending = FALSE) /\ pending_blob_valid)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeUserContentBlobRecoveryClearInvalid(pending_present, request_matches_pending, pending_blob_valid) ==
@@ -440,7 +455,7 @@ ResolveRealtimeUserContentBlobRecoveryClearInvalid(pending_present, request_matc
     /\ (pending_present /\ (request_matches_pending = FALSE) /\ (pending_blob_valid = FALSE))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeUserContentBlobFinalizeNone(pending_present, pending_matches_committed) ==
@@ -448,7 +463,7 @@ ResolveRealtimeUserContentBlobFinalizeNone(pending_present, pending_matches_comm
     /\ (pending_present = FALSE)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeUserContentBlobFinalizeClearCommitted(pending_present, pending_matches_committed) ==
@@ -456,7 +471,7 @@ ResolveRealtimeUserContentBlobFinalizeClearCommitted(pending_present, pending_ma
     /\ (pending_present /\ pending_matches_committed)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeUserContentBlobFinalizeRejectMismatch(pending_present, pending_matches_committed) ==
@@ -464,7 +479,7 @@ ResolveRealtimeUserContentBlobFinalizeRejectMismatch(pending_present, pending_ma
     /\ (pending_present /\ (pending_matches_committed = FALSE))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeUserContentFinalEmpty(content_present, segment_empty, segment_matches) ==
@@ -472,7 +487,7 @@ ResolveRealtimeUserContentFinalEmpty(content_present, segment_empty, segment_mat
     /\ (content_present = FALSE)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeUserContentFinalStore(content_present, segment_empty, segment_matches) ==
@@ -480,7 +495,7 @@ ResolveRealtimeUserContentFinalStore(content_present, segment_empty, segment_mat
     /\ (content_present /\ segment_empty)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeUserContentFinalReplayOrConflict(content_present, segment_empty, segment_matches) ==
@@ -488,7 +503,7 @@ ResolveRealtimeUserContentFinalReplayOrConflict(content_present, segment_empty, 
     /\ (content_present /\ (segment_empty = FALSE))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeAssistantDeltaInvalidOrDuplicate(response_id_valid, response_discarded, delta_id_present, delta_id_seen, item_has_text, current_lane, requested_lane, response_completed, text_after_write_present) ==
@@ -496,15 +511,16 @@ ResolveRealtimeAssistantDeltaInvalidOrDuplicate(response_id_valid, response_disc
     /\ (IF (response_id_valid = FALSE) THEN TRUE ELSE realtime_delta_is_duplicate(delta_id_present, delta_id_seen))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeAssistantDeltaDiscarded(response_id_valid, response_discarded, delta_id_present, delta_id_seen, item_has_text, current_lane, requested_lane, response_completed, text_after_write_present) ==
     /\ phase = "Ready"
     /\ (response_id_valid /\ response_discarded)
+    /\ (realtime_delta_is_duplicate(delta_id_present, delta_id_seen) = FALSE)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeAssistantDeltaLaneConflict(response_id_valid, response_discarded, delta_id_present, delta_id_seen, item_has_text, current_lane, requested_lane, response_completed, text_after_write_present) ==
@@ -512,7 +528,7 @@ ResolveRealtimeAssistantDeltaLaneConflict(response_id_valid, response_discarded,
     /\ (response_id_valid /\ (response_discarded = FALSE) /\ (realtime_delta_is_duplicate(delta_id_present, delta_id_seen) = FALSE) /\ (realtime_lane_accepts(item_has_text, current_lane, requested_lane) = FALSE))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeAssistantDeltaAccepted(response_id_valid, response_discarded, delta_id_present, delta_id_seen, item_has_text, current_lane, requested_lane, response_completed, text_after_write_present) ==
@@ -520,7 +536,7 @@ ResolveRealtimeAssistantDeltaAccepted(response_id_valid, response_discarded, del
     /\ (response_id_valid /\ (response_discarded = FALSE) /\ (realtime_delta_is_duplicate(delta_id_present, delta_id_seen) = FALSE) /\ realtime_lane_accepts(item_has_text, current_lane, requested_lane))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeAssistantReplacementInvalid(response_id_valid, response_discarded, item_materialized, item_has_text, current_lane, requested_lane, response_completed, text_after_replace_present) ==
@@ -528,7 +544,7 @@ ResolveRealtimeAssistantReplacementInvalid(response_id_valid, response_discarded
     /\ (response_id_valid = FALSE)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeAssistantReplacementDiscarded(response_id_valid, response_discarded, item_materialized, item_has_text, current_lane, requested_lane, response_completed, text_after_replace_present) ==
@@ -536,7 +552,7 @@ ResolveRealtimeAssistantReplacementDiscarded(response_id_valid, response_discard
     /\ (response_id_valid /\ response_discarded)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeAssistantReplacementLocked(response_id_valid, response_discarded, item_materialized, item_has_text, current_lane, requested_lane, response_completed, text_after_replace_present) ==
@@ -544,7 +560,7 @@ ResolveRealtimeAssistantReplacementLocked(response_id_valid, response_discarded,
     /\ (response_id_valid /\ (response_discarded = FALSE) /\ item_materialized)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeAssistantReplacementLaneConflict(response_id_valid, response_discarded, item_materialized, item_has_text, current_lane, requested_lane, response_completed, text_after_replace_present) ==
@@ -552,7 +568,7 @@ ResolveRealtimeAssistantReplacementLaneConflict(response_id_valid, response_disc
     /\ (response_id_valid /\ (response_discarded = FALSE) /\ (item_materialized = FALSE) /\ (realtime_lane_accepts(item_has_text, current_lane, requested_lane) = FALSE))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeAssistantReplacementAccepted(response_id_valid, response_discarded, item_materialized, item_has_text, current_lane, requested_lane, response_completed, text_after_replace_present) ==
@@ -560,7 +576,7 @@ ResolveRealtimeAssistantReplacementAccepted(response_id_valid, response_discarde
     /\ (response_id_valid /\ (response_discarded = FALSE) /\ (item_materialized = FALSE) /\ realtime_lane_accepts(item_has_text, current_lane, requested_lane))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeAssistantTurnCompletedInvalid(response_id_valid, response_discarded, stop_reason) ==
@@ -568,7 +584,7 @@ ResolveRealtimeAssistantTurnCompletedInvalid(response_id_valid, response_discard
     /\ (response_id_valid = FALSE)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeAssistantTurnCompletedDiscard(response_id_valid, response_discarded, stop_reason) ==
@@ -576,7 +592,7 @@ ResolveRealtimeAssistantTurnCompletedDiscard(response_id_valid, response_discard
     /\ (response_id_valid /\ (IF response_discarded THEN TRUE ELSE realtime_stop_reason_discards(stop_reason)))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeAssistantTurnCompletedToolUse(response_id_valid, response_discarded, stop_reason) ==
@@ -584,7 +600,7 @@ ResolveRealtimeAssistantTurnCompletedToolUse(response_id_valid, response_discard
     /\ (response_id_valid /\ (response_discarded = FALSE) /\ realtime_stop_reason_removes_completion(stop_reason))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeAssistantTurnCompletedRecord(response_id_valid, response_discarded, stop_reason) ==
@@ -592,7 +608,7 @@ ResolveRealtimeAssistantTurnCompletedRecord(response_id_valid, response_discarde
     /\ (response_id_valid /\ (response_discarded = FALSE) /\ realtime_stop_reason_records_completion(stop_reason))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeAssistantPlaybackSnapshot(target_matches, snapshot_present, response_discarded, item_materialized, requested_lane) ==
@@ -600,7 +616,7 @@ ResolveRealtimeAssistantPlaybackSnapshot(target_matches, snapshot_present, respo
     /\ (target_matches /\ snapshot_present /\ (response_discarded = FALSE) /\ (item_materialized = FALSE) /\ (IF (requested_lane = "Spoken") THEN TRUE ELSE (requested_lane = "SpokenUnmeasured")))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeAssistantTurnInterruptedInvalid(response_id_valid) ==
@@ -608,7 +624,7 @@ ResolveRealtimeAssistantTurnInterruptedInvalid(response_id_valid) ==
     /\ (response_id_valid = FALSE)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeAssistantTurnInterruptedValid(response_id_valid) ==
@@ -616,7 +632,7 @@ ResolveRealtimeAssistantTurnInterruptedValid(response_id_valid) ==
     /\ response_id_valid
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeMaterializeAlreadyDone(item_materialized, predecessor_materialized, item_skipped, item_ready, item_text_present, role, response_id_present, completion_present, completion_usage_consumed) ==
@@ -624,7 +640,7 @@ ResolveRealtimeMaterializeAlreadyDone(item_materialized, predecessor_materialize
     /\ item_materialized
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeMaterializeWaitForPredecessor(item_materialized, predecessor_materialized, item_skipped, item_ready, item_text_present, role, response_id_present, completion_present, completion_usage_consumed) ==
@@ -632,7 +648,7 @@ ResolveRealtimeMaterializeWaitForPredecessor(item_materialized, predecessor_mate
     /\ ((item_materialized = FALSE) /\ (predecessor_materialized = FALSE))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeMaterializeSkipped(item_materialized, predecessor_materialized, item_skipped, item_ready, item_text_present, role, response_id_present, completion_present, completion_usage_consumed) ==
@@ -640,7 +656,7 @@ ResolveRealtimeMaterializeSkipped(item_materialized, predecessor_materialized, i
     /\ ((item_materialized = FALSE) /\ predecessor_materialized /\ item_skipped)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeMaterializeWaitForReadyText(item_materialized, predecessor_materialized, item_skipped, item_ready, item_text_present, role, response_id_present, completion_present, completion_usage_consumed) ==
@@ -648,7 +664,7 @@ ResolveRealtimeMaterializeWaitForReadyText(item_materialized, predecessor_materi
     /\ ((item_materialized = FALSE) /\ predecessor_materialized /\ (item_skipped = FALSE) /\ (IF (item_ready = FALSE) THEN TRUE ELSE (item_text_present = FALSE)))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeMaterializeUser(item_materialized, predecessor_materialized, item_skipped, item_ready, item_text_present, role, response_id_present, completion_present, completion_usage_consumed) ==
@@ -656,7 +672,7 @@ ResolveRealtimeMaterializeUser(item_materialized, predecessor_materialized, item
     /\ ((item_materialized = FALSE) /\ predecessor_materialized /\ (item_skipped = FALSE) /\ item_ready /\ item_text_present /\ (role = "User"))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeMaterializeAssistant(item_materialized, predecessor_materialized, item_skipped, item_ready, item_text_present, role, response_id_present, completion_present, completion_usage_consumed) ==
@@ -664,7 +680,7 @@ ResolveRealtimeMaterializeAssistant(item_materialized, predecessor_materialized,
     /\ ((item_materialized = FALSE) /\ predecessor_materialized /\ (item_skipped = FALSE) /\ item_ready /\ item_text_present /\ (role = "Assistant") /\ response_id_present /\ completion_present)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRealtimeMaterializeAssistantMissingCompletion(item_materialized, predecessor_materialized, item_skipped, item_ready, item_text_present, role, response_id_present, completion_present, completion_usage_consumed) ==
@@ -672,7 +688,7 @@ ResolveRealtimeMaterializeAssistantMissingCompletion(item_materialized, predeces
     /\ ((item_materialized = FALSE) /\ predecessor_materialized /\ (item_skipped = FALSE) /\ item_ready /\ item_text_present /\ (role = "Assistant") /\ (IF (response_id_present = FALSE) THEN TRUE ELSE (completion_present = FALSE)))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 AuthorizeRestoreRealtimeTranscriptState(item_count, first_seen_count, first_seen_unique_count, every_item_has_order_entry, every_order_entry_has_item, all_materialized_predecessor_references_exist, no_self_predecessor_references, causal_graph_acyclic, all_materialized_items_have_materialized_ancestry, all_identity_fields_valid, all_user_content_identity_keys_match, all_user_content_identity_fields_valid, all_user_content_identity_item_ids_unique, all_user_content_identities_reference_materialized_user_items, all_user_content_tombstones_valid, user_content_identities_and_tombstones_disjoint, pending_user_content_blob_fields_valid, pending_user_content_blob_uncommitted, all_delta_ids_valid, all_completion_response_ids_valid, all_discarded_response_ids_valid, all_materialized_items_were_ready_or_skipped, all_assistant_items_have_response_unless_skipped, all_ready_assistant_items_have_completion_or_are_skipped, all_materialized_assistant_completions_consumed, all_completed_assistant_text_items_are_ready_or_materialized_or_skipped, all_discarded_assistant_items_are_skipped_or_materialized) ==
@@ -680,7 +696,7 @@ AuthorizeRestoreRealtimeTranscriptState(item_count, first_seen_count, first_seen
     /\ ((item_count = first_seen_count) /\ (first_seen_count = first_seen_unique_count) /\ every_item_has_order_entry /\ every_order_entry_has_item /\ all_materialized_predecessor_references_exist /\ no_self_predecessor_references /\ causal_graph_acyclic /\ all_materialized_items_have_materialized_ancestry /\ all_identity_fields_valid /\ all_user_content_identity_keys_match /\ all_user_content_identity_fields_valid /\ all_user_content_identity_item_ids_unique /\ all_user_content_identities_reference_materialized_user_items /\ all_user_content_tombstones_valid /\ user_content_identities_and_tombstones_disjoint /\ pending_user_content_blob_fields_valid /\ pending_user_content_blob_uncommitted /\ all_delta_ids_valid /\ all_completion_response_ids_valid /\ all_discarded_response_ids_valid /\ all_materialized_items_were_ready_or_skipped /\ all_assistant_items_have_response_unless_skipped /\ all_ready_assistant_items_have_completion_or_are_skipped /\ all_materialized_assistant_completions_consumed /\ all_completed_assistant_text_items_are_ready_or_materialized_or_skipped /\ all_discarded_assistant_items_are_skipped_or_materialized)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 AdmitLiveInteractionTranscript(session_id, channel_id, interaction_id) ==
@@ -692,7 +708,7 @@ AdmitLiveInteractionTranscript(session_id, channel_id, interaction_id) ==
     /\ session_live_interaction_id' = MapSet(session_live_interaction_id, session_id, interaction_id)
     /\ session_live_transcript_reconciliation' = MapSet(session_live_transcript_reconciliation, session_id, "Provisional")
     /\ session_live_provisional_transcript_present' = MapSet(session_live_provisional_transcript_present, session_id, FALSE)
-    /\ UnchangedFrame_196a897a2d306e70
+    /\ UnchangedFrame_2f99eb376e4cecc2
 
 
 StageLiveProvisionalUserTranscript(session_id, channel_id, interaction_id, provisional_has_content) ==
@@ -701,7 +717,7 @@ StageLiveProvisionalUserTranscript(session_id, channel_id, interaction_id, provi
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
     /\ session_live_provisional_transcript_present' = MapSet(session_live_provisional_transcript_present, session_id, TRUE)
-    /\ UnchangedFrame_92d26318e93e2c8b
+    /\ UnchangedFrame_187a2fbedf3ba629
 
 
 ReconcileLiveFinalUserTranscript(session_id, channel_id, interaction_id, reconciliation) ==
@@ -710,7 +726,7 @@ ReconcileLiveFinalUserTranscript(session_id, channel_id, interaction_id, reconci
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
     /\ session_live_transcript_reconciliation' = MapSet(session_live_transcript_reconciliation, session_id, reconciliation)
-    /\ UnchangedFrame_53d646e937316eae
+    /\ UnchangedFrame_6a5701cc8d0c55e0
 
 
 CompleteLiveInteractionTranscript(session_id, channel_id, interaction_id) ==
@@ -722,7 +738,7 @@ CompleteLiveInteractionTranscript(session_id, channel_id, interaction_id) ==
     /\ session_live_interaction_id' = MapRemove(session_live_interaction_id, session_id)
     /\ session_live_transcript_reconciliation' = MapRemove(session_live_transcript_reconciliation, session_id)
     /\ session_live_provisional_transcript_present' = MapRemove(session_live_provisional_transcript_present, session_id)
-    /\ UnchangedFrame_196a897a2d306e70
+    /\ UnchangedFrame_2f99eb376e4cecc2
 
 
 AdmitLiveAssistantPlaybackTarget(session_id, channel_id, interaction_id, response_id, item_id, content_index) ==
@@ -733,7 +749,7 @@ AdmitLiveAssistantPlaybackTarget(session_id, channel_id, interaction_id, respons
     /\ session_live_assistant_playback_response_id' = MapSet(session_live_assistant_playback_response_id, session_id, response_id)
     /\ session_live_assistant_playback_item_id' = MapSet(session_live_assistant_playback_item_id, session_id, item_id)
     /\ session_live_assistant_playback_content_index' = MapSet(session_live_assistant_playback_content_index, session_id, content_index)
-    /\ UnchangedFrame_70ebca5fcc9ceea7
+    /\ UnchangedFrame_6fe5d508ae9e338d
 
 
 RecoverLiveAssistantPlaybackTarget(session_id, channel_id, interaction_id, response_id, item_id, content_index) ==
@@ -748,7 +764,7 @@ RecoverLiveAssistantPlaybackTarget(session_id, channel_id, interaction_id, respo
     /\ session_live_assistant_playback_response_id' = MapSet(session_live_assistant_playback_response_id, session_id, response_id)
     /\ session_live_assistant_playback_item_id' = MapSet(session_live_assistant_playback_item_id, session_id, item_id)
     /\ session_live_assistant_playback_content_index' = MapSet(session_live_assistant_playback_content_index, session_id, content_index)
-    /\ UnchangedFrame_600f2e306f5c47ff
+    /\ UnchangedFrame_1dd9eeb891f85db5
 
 
 ResolveLiveAssistantPlaybackOnChannelClose(session_id, channel_id, interaction_id, response_id, item_id, content_index) ==
@@ -768,7 +784,7 @@ ResolveLiveAssistantPlaybackOnChannelClose(session_id, channel_id, interaction_i
     /\ session_live_assistant_terminal_observation' = MapRemove(session_live_assistant_terminal_observation, session_id)
     /\ session_live_assistant_terminal_prefix_chars' = MapRemove(session_live_assistant_terminal_prefix_chars, session_id)
     /\ session_live_assistant_terminal_prefix_digest' = MapRemove(session_live_assistant_terminal_prefix_digest, session_id)
-    /\ UnchangedFrame_6a9c96ef79a93fd9
+    /\ UnchangedFrame_8599c9441ffe7ecf
 
 
 ObserveLiveAssistantPlaybackSnapshot(session_id, channel_id, interaction_id, response_id, item_id, content_index, snapshot_chars, snapshot_digest, canonical_chars, canonical_digest, prefix_matches_snapshot, observation_only) ==
@@ -781,7 +797,7 @@ ObserveLiveAssistantPlaybackSnapshot(session_id, channel_id, interaction_id, res
     /\ session_live_assistant_playback_content_index' = MapRemove(session_live_assistant_playback_content_index, session_id)
     /\ session_live_assistant_final_chars' = MapRemove(session_live_assistant_final_chars, session_id)
     /\ session_live_assistant_final_digest' = MapRemove(session_live_assistant_final_digest, session_id)
-    /\ UnchangedFrame_b90cb080a784de84
+    /\ UnchangedFrame_c161fbcaa0f6c6fe
 
 
 ObserveLiveAssistantPlaybackFinalPendingTerminal(session_id, channel_id, interaction_id, response_id, item_id, content_index, authoritative_assistant_chars, authoritative_text_digest, pending_terminal_observation, pending_reported_prefix_chars, pending_reported_prefix_digest, reported_prefix_matches_authoritative) ==
@@ -791,7 +807,7 @@ ObserveLiveAssistantPlaybackFinalPendingTerminal(session_id, channel_id, interac
     /\ model_step_count' = model_step_count + 1
     /\ session_live_assistant_final_chars' = MapSet(session_live_assistant_final_chars, session_id, authoritative_assistant_chars)
     /\ session_live_assistant_final_digest' = MapSet(session_live_assistant_final_digest, session_id, authoritative_text_digest)
-    /\ UnchangedFrame_f6d3b7c07badfaa9
+    /\ UnchangedFrame_e22cad174705411f
 
 
 RecoverLiveAssistantPlaybackFinal(session_id, channel_id, interaction_id, response_id, item_id, content_index, authoritative_assistant_chars, authoritative_text_digest) ==
@@ -801,7 +817,7 @@ RecoverLiveAssistantPlaybackFinal(session_id, channel_id, interaction_id, respon
     /\ model_step_count' = model_step_count + 1
     /\ session_live_assistant_final_chars' = MapSet(session_live_assistant_final_chars, session_id, authoritative_assistant_chars)
     /\ session_live_assistant_final_digest' = MapSet(session_live_assistant_final_digest, session_id, authoritative_text_digest)
-    /\ UnchangedFrame_f6d3b7c07badfaa9
+    /\ UnchangedFrame_e22cad174705411f
 
 
 ObserveLiveAssistantPlaybackTerminalPendingFinal(session_id, channel_id, interaction_id, response_id, item_id, content_index, observation, reported_prefix_chars, reported_prefix_digest, authoritative_assistant_chars, authoritative_text_digest, authoritative_assistant_final, reported_prefix_matches_authoritative) ==
@@ -812,7 +828,7 @@ ObserveLiveAssistantPlaybackTerminalPendingFinal(session_id, channel_id, interac
     /\ session_live_assistant_terminal_observation' = MapSet(session_live_assistant_terminal_observation, session_id, observation)
     /\ session_live_assistant_terminal_prefix_chars' = MapSet(session_live_assistant_terminal_prefix_chars, session_id, reported_prefix_chars)
     /\ session_live_assistant_terminal_prefix_digest' = MapSet(session_live_assistant_terminal_prefix_digest, session_id, reported_prefix_digest)
-    /\ UnchangedFrame_55b95824a0914e0d
+    /\ UnchangedFrame_34d04ad17785fc5b
 
 
 RecoverLiveAssistantPlaybackTerminal(session_id, channel_id, interaction_id, response_id, item_id, content_index, observation, reported_prefix_chars, reported_prefix_digest) ==
@@ -823,7 +839,7 @@ RecoverLiveAssistantPlaybackTerminal(session_id, channel_id, interaction_id, res
     /\ session_live_assistant_terminal_observation' = MapSet(session_live_assistant_terminal_observation, session_id, observation)
     /\ session_live_assistant_terminal_prefix_chars' = MapSet(session_live_assistant_terminal_prefix_chars, session_id, reported_prefix_chars)
     /\ session_live_assistant_terminal_prefix_digest' = MapSet(session_live_assistant_terminal_prefix_digest, session_id, reported_prefix_digest)
-    /\ UnchangedFrame_55b95824a0914e0d
+    /\ UnchangedFrame_34d04ad17785fc5b
 
 
 ObserveLiveAssistantPlaybackFinalJoinsComplete(session_id, channel_id, interaction_id, response_id, item_id, content_index, authoritative_assistant_chars, authoritative_text_digest, pending_terminal_observation, pending_reported_prefix_chars, pending_reported_prefix_digest, reported_prefix_matches_authoritative) ==
@@ -837,7 +853,7 @@ ObserveLiveAssistantPlaybackFinalJoinsComplete(session_id, channel_id, interacti
     /\ session_live_assistant_terminal_observation' = MapRemove(session_live_assistant_terminal_observation, session_id)
     /\ session_live_assistant_terminal_prefix_chars' = MapRemove(session_live_assistant_terminal_prefix_chars, session_id)
     /\ session_live_assistant_terminal_prefix_digest' = MapRemove(session_live_assistant_terminal_prefix_digest, session_id)
-    /\ UnchangedFrame_119bdf7f4dab4fc6
+    /\ UnchangedFrame_c4030c5d3f0d92c8
 
 
 ObserveLiveAssistantPlaybackFinalJoinsPrefix(session_id, channel_id, interaction_id, response_id, item_id, content_index, authoritative_assistant_chars, authoritative_text_digest, pending_terminal_observation, pending_reported_prefix_chars, pending_reported_prefix_digest, reported_prefix_matches_authoritative) ==
@@ -851,7 +867,7 @@ ObserveLiveAssistantPlaybackFinalJoinsPrefix(session_id, channel_id, interaction
     /\ session_live_assistant_terminal_observation' = MapRemove(session_live_assistant_terminal_observation, session_id)
     /\ session_live_assistant_terminal_prefix_chars' = MapRemove(session_live_assistant_terminal_prefix_chars, session_id)
     /\ session_live_assistant_terminal_prefix_digest' = MapRemove(session_live_assistant_terminal_prefix_digest, session_id)
-    /\ UnchangedFrame_119bdf7f4dab4fc6
+    /\ UnchangedFrame_c4030c5d3f0d92c8
 
 
 ObserveLiveAssistantPlaybackTerminalJoinsComplete(session_id, channel_id, interaction_id, response_id, item_id, content_index, observation, reported_prefix_chars, reported_prefix_digest, authoritative_assistant_chars, authoritative_text_digest, authoritative_assistant_final, reported_prefix_matches_authoritative) ==
@@ -864,7 +880,7 @@ ObserveLiveAssistantPlaybackTerminalJoinsComplete(session_id, channel_id, intera
     /\ session_live_assistant_playback_content_index' = MapRemove(session_live_assistant_playback_content_index, session_id)
     /\ session_live_assistant_final_chars' = MapRemove(session_live_assistant_final_chars, session_id)
     /\ session_live_assistant_final_digest' = MapRemove(session_live_assistant_final_digest, session_id)
-    /\ UnchangedFrame_b90cb080a784de84
+    /\ UnchangedFrame_c161fbcaa0f6c6fe
 
 
 ObserveLiveAssistantPlaybackTerminalJoinsPrefix(session_id, channel_id, interaction_id, response_id, item_id, content_index, observation, reported_prefix_chars, reported_prefix_digest, authoritative_assistant_chars, authoritative_text_digest, authoritative_assistant_final, reported_prefix_matches_authoritative) ==
@@ -877,7 +893,7 @@ ObserveLiveAssistantPlaybackTerminalJoinsPrefix(session_id, channel_id, interact
     /\ session_live_assistant_playback_content_index' = MapRemove(session_live_assistant_playback_content_index, session_id)
     /\ session_live_assistant_final_chars' = MapRemove(session_live_assistant_final_chars, session_id)
     /\ session_live_assistant_final_digest' = MapRemove(session_live_assistant_final_digest, session_id)
-    /\ UnchangedFrame_b90cb080a784de84
+    /\ UnchangedFrame_c161fbcaa0f6c6fe
 
 
 ObserveLiveAssistantPlaybackUnmeasured(session_id, channel_id, interaction_id, response_id, item_id, content_index, observation, reported_prefix_chars, reported_prefix_digest, authoritative_assistant_chars, authoritative_text_digest, authoritative_assistant_final, reported_prefix_matches_authoritative) ==
@@ -890,7 +906,7 @@ ObserveLiveAssistantPlaybackUnmeasured(session_id, channel_id, interaction_id, r
     /\ session_live_assistant_playback_content_index' = MapRemove(session_live_assistant_playback_content_index, session_id)
     /\ session_live_assistant_final_chars' = MapRemove(session_live_assistant_final_chars, session_id)
     /\ session_live_assistant_final_digest' = MapRemove(session_live_assistant_final_digest, session_id)
-    /\ UnchangedFrame_b90cb080a784de84
+    /\ UnchangedFrame_c161fbcaa0f6c6fe
 
 
 ClassifyLiveContextCommittedRow(session_id, canonical_row_sequence, row_kind, provenance, content_digest, store_commit_authority) ==
@@ -898,7 +914,7 @@ ClassifyLiveContextCommittedRow(session_id, canonical_row_sequence, row_kind, pr
     /\ ((canonical_row_sequence > 0) /\ (content_digest # "") /\ (store_commit_authority # ""))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 AuthorizeSessionMetadataPersist(schema_version, model_present) ==
@@ -906,7 +922,7 @@ AuthorizeSessionMetadataPersist(schema_version, model_present) ==
     /\ ((schema_version > 0) /\ (model_present = TRUE))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 AuthorizeSessionBuildStatePersist(mob_tool_authority_context_present, mob_tool_authority_context_generated) ==
@@ -914,14 +930,14 @@ AuthorizeSessionBuildStatePersist(mob_tool_authority_context_present, mob_tool_a
     /\ (IF (mob_tool_authority_context_present = FALSE) THEN TRUE ELSE (mob_tool_authority_context_generated = TRUE))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 RestoreSessionBuildState ==
     /\ phase = "Ready"
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolvePendingContinuationWithBoundary(session_tail, staged_tool_result_count) ==
@@ -929,7 +945,7 @@ ResolvePendingContinuationWithBoundary(session_tail, staged_tool_result_count) =
     /\ has_effective_pending_boundary(session_tail, staged_tool_result_count)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolvePendingContinuationWithoutBoundary(session_tail, staged_tool_result_count) ==
@@ -937,7 +953,7 @@ ResolvePendingContinuationWithoutBoundary(session_tail, staged_tool_result_count
     /\ (has_effective_pending_boundary(session_tail, staged_tool_result_count) = FALSE)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 AuthorizeSessionResumeOverridesRejectProviderRequiresModel(provider_override_present, model_override_present, self_hosted_server_override_present, has_build_only_overrides, first_turn_phase) ==
@@ -945,7 +961,7 @@ AuthorizeSessionResumeOverridesRejectProviderRequiresModel(provider_override_pre
     /\ resume_reject_provider_requires_model(provider_override_present, model_override_present)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 AuthorizeSessionResumeOverridesRejectBuildOnlyAfterFirstTurn(provider_override_present, model_override_present, self_hosted_server_override_present, has_build_only_overrides, first_turn_phase) ==
@@ -953,7 +969,7 @@ AuthorizeSessionResumeOverridesRejectBuildOnlyAfterFirstTurn(provider_override_p
     /\ ((resume_reject_provider_requires_model(provider_override_present, model_override_present) = FALSE) /\ resume_reject_build_only_after_first_turn(has_build_only_overrides, first_turn_phase))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 AuthorizeSessionResumeOverridesAcceptRecomputeProvider(provider_override_present, model_override_present, self_hosted_server_override_present, has_build_only_overrides, first_turn_phase) ==
@@ -961,7 +977,7 @@ AuthorizeSessionResumeOverridesAcceptRecomputeProvider(provider_override_present
     /\ (resume_overrides_admissible(provider_override_present, model_override_present, has_build_only_overrides, first_turn_phase) /\ resume_provider_recompute_from_model(model_override_present, provider_override_present) /\ (self_hosted_server_override_present = FALSE))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 AuthorizeSessionResumeOverridesAcceptRecomputeProviderWithSelfHostedOverride(provider_override_present, model_override_present, self_hosted_server_override_present, has_build_only_overrides, first_turn_phase) ==
@@ -969,7 +985,7 @@ AuthorizeSessionResumeOverridesAcceptRecomputeProviderWithSelfHostedOverride(pro
     /\ (resume_overrides_admissible(provider_override_present, model_override_present, has_build_only_overrides, first_turn_phase) /\ resume_provider_recompute_from_model(model_override_present, provider_override_present) /\ self_hosted_server_override_present)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 AuthorizeSessionResumeOverridesAcceptUseOverride(provider_override_present, model_override_present, self_hosted_server_override_present, has_build_only_overrides, first_turn_phase) ==
@@ -977,7 +993,7 @@ AuthorizeSessionResumeOverridesAcceptUseOverride(provider_override_present, mode
     /\ (resume_overrides_admissible(provider_override_present, model_override_present, has_build_only_overrides, first_turn_phase) /\ (resume_provider_recompute_from_model(model_override_present, provider_override_present) = FALSE) /\ provider_override_present /\ (self_hosted_server_override_present = FALSE))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 AuthorizeSessionResumeOverridesAcceptUseOverrideWithSelfHostedOverride(provider_override_present, model_override_present, self_hosted_server_override_present, has_build_only_overrides, first_turn_phase) ==
@@ -985,7 +1001,7 @@ AuthorizeSessionResumeOverridesAcceptUseOverrideWithSelfHostedOverride(provider_
     /\ (resume_overrides_admissible(provider_override_present, model_override_present, has_build_only_overrides, first_turn_phase) /\ (resume_provider_recompute_from_model(model_override_present, provider_override_present) = FALSE) /\ provider_override_present /\ self_hosted_server_override_present)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 AuthorizeSessionResumeOverridesAcceptRetainStored(provider_override_present, model_override_present, self_hosted_server_override_present, has_build_only_overrides, first_turn_phase) ==
@@ -993,7 +1009,7 @@ AuthorizeSessionResumeOverridesAcceptRetainStored(provider_override_present, mod
     /\ (resume_overrides_admissible(provider_override_present, model_override_present, has_build_only_overrides, first_turn_phase) /\ (resume_provider_recompute_from_model(model_override_present, provider_override_present) = FALSE) /\ (provider_override_present = FALSE) /\ (self_hosted_server_override_present = FALSE))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 AuthorizeSessionResumeOverridesAcceptRetainStoredWithSelfHostedOverride(provider_override_present, model_override_present, self_hosted_server_override_present, has_build_only_overrides, first_turn_phase) ==
@@ -1001,7 +1017,7 @@ AuthorizeSessionResumeOverridesAcceptRetainStoredWithSelfHostedOverride(provider
     /\ (resume_overrides_admissible(provider_override_present, model_override_present, has_build_only_overrides, first_turn_phase) /\ (resume_provider_recompute_from_model(model_override_present, provider_override_present) = FALSE) /\ (provider_override_present = FALSE) /\ self_hosted_server_override_present)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ClassifyLiveSessionAuthorityLive(stored_transcript_diverged, live_has_uncommitted_transcript, stored_is_archived) ==
@@ -1009,7 +1025,7 @@ ClassifyLiveSessionAuthorityLive(stored_transcript_diverged, live_has_uncommitte
     /\ ((stored_transcript_diverged = FALSE) /\ (live_has_uncommitted_transcript = FALSE) /\ (stored_is_archived = FALSE))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ClassifyLiveSessionAuthorityDurableArchived(stored_transcript_diverged, live_has_uncommitted_transcript, stored_is_archived) ==
@@ -1017,7 +1033,7 @@ ClassifyLiveSessionAuthorityDurableArchived(stored_transcript_diverged, live_has
     /\ (stored_is_archived = TRUE)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ClassifyLiveSessionAuthorityDurableUncommitted(stored_transcript_diverged, live_has_uncommitted_transcript, stored_is_archived) ==
@@ -1025,7 +1041,7 @@ ClassifyLiveSessionAuthorityDurableUncommitted(stored_transcript_diverged, live_
     /\ ((stored_is_archived = FALSE) /\ (live_has_uncommitted_transcript = TRUE))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ClassifyLiveSessionAuthorityDurableRevision(stored_transcript_diverged, live_has_uncommitted_transcript, stored_is_archived) ==
@@ -1033,7 +1049,7 @@ ClassifyLiveSessionAuthorityDurableRevision(stored_transcript_diverged, live_has
     /\ ((stored_is_archived = FALSE) /\ (live_has_uncommitted_transcript = FALSE) /\ (stored_transcript_diverged = TRUE))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 RecoverSessionFromStoreAuthorized(session_id, has_metadata, has_build_state, runtime_projection_quarantined) ==
@@ -1041,7 +1057,7 @@ RecoverSessionFromStoreAuthorized(session_id, has_metadata, has_build_state, run
     /\ store_projection_can_recover_authority(has_metadata, has_build_state, runtime_projection_quarantined)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 RecoverSessionFromStoreUnrecoverable(session_id, has_metadata, has_build_state, runtime_projection_quarantined) ==
@@ -1049,7 +1065,7 @@ RecoverSessionFromStoreUnrecoverable(session_id, has_metadata, has_build_state, 
     /\ (store_projection_can_recover_authority(has_metadata, has_build_state, runtime_projection_quarantined) = FALSE)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ClassifyDurableTailCompleted(session_id, candidate_id, relation, run_id_cardinality, terminal_stop_reason, dangling_tool_use_count, orphan_tool_result_count, messages_after_terminal, run_cursor, cursor_inputs_open) ==
@@ -1057,7 +1073,7 @@ ClassifyDurableTailCompleted(session_id, candidate_id, relation, run_id_cardinal
     /\ ((IF (relation = "VerifiedStrictDescendant") THEN TRUE ELSE (relation = "VerifiedRewriteDescendant")) /\ (run_id_cardinality = "SingleRunId") /\ (terminal_stop_reason = "EndTurn") /\ (dangling_tool_use_count = 0) /\ (orphan_tool_result_count = 0) /\ (messages_after_terminal = FALSE) /\ (run_cursor = "Absent"))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ClassifyDurableTailRepairable(session_id, candidate_id, relation, run_id_cardinality, terminal_stop_reason, dangling_tool_use_count, orphan_tool_result_count, messages_after_terminal, run_cursor, cursor_inputs_open) ==
@@ -1065,7 +1081,7 @@ ClassifyDurableTailRepairable(session_id, candidate_id, relation, run_id_cardina
     /\ ((IF (relation = "VerifiedStrictDescendant") THEN TRUE ELSE (relation = "VerifiedRewriteDescendant")) /\ (IF (run_id_cardinality = "SingleRunId") THEN TRUE ELSE ((run_id_cardinality = "NoRunRows") /\ (terminal_stop_reason = "Absent") /\ (IF (relation = "VerifiedStrictDescendant") THEN TRUE ELSE (run_cursor = "Agrees")))) /\ (dangling_tool_use_count = 0) /\ (orphan_tool_result_count = 0) /\ (messages_after_terminal = FALSE) /\ (IF (terminal_stop_reason = "ToolUse") THEN TRUE ELSE (terminal_stop_reason = "Absent")) /\ (IF (run_cursor = "Absent") THEN TRUE ELSE ((run_cursor = "Agrees") /\ (cursor_inputs_open = FALSE))))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ClassifyDurableTailContinuable(session_id, candidate_id, relation, run_id_cardinality, terminal_stop_reason, dangling_tool_use_count, orphan_tool_result_count, messages_after_terminal, run_cursor, cursor_inputs_open) ==
@@ -1073,7 +1089,7 @@ ClassifyDurableTailContinuable(session_id, candidate_id, relation, run_id_cardin
     /\ ((IF (relation = "VerifiedStrictDescendant") THEN TRUE ELSE (relation = "VerifiedRewriteDescendant")) /\ (IF (run_id_cardinality = "SingleRunId") THEN TRUE ELSE ((run_id_cardinality = "NoRunRows") /\ (terminal_stop_reason = "Absent") /\ (IF (relation = "VerifiedStrictDescendant") THEN TRUE ELSE (run_cursor = "Agrees")))) /\ (dangling_tool_use_count = 0) /\ (orphan_tool_result_count = 0) /\ (messages_after_terminal = FALSE) /\ (IF (terminal_stop_reason = "ToolUse") THEN TRUE ELSE (terminal_stop_reason = "Absent")) /\ (run_cursor = "Agrees") /\ (cursor_inputs_open = TRUE))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ClassifyDurableTailAmbiguous(session_id, candidate_id, relation, run_id_cardinality, terminal_stop_reason, dangling_tool_use_count, orphan_tool_result_count, messages_after_terminal, run_cursor, cursor_inputs_open) ==
@@ -1081,7 +1097,7 @@ ClassifyDurableTailAmbiguous(session_id, candidate_id, relation, run_id_cardinal
     /\ (IF ((relation # "VerifiedStrictDescendant") /\ (relation # "VerifiedRewriteDescendant")) THEN TRUE ELSE (IF ~((IF (run_id_cardinality = "SingleRunId") THEN TRUE ELSE ((run_id_cardinality = "NoRunRows") /\ (terminal_stop_reason = "Absent") /\ (IF (relation = "VerifiedStrictDescendant") THEN TRUE ELSE (run_cursor = "Agrees"))))) THEN TRUE ELSE (IF (orphan_tool_result_count # 0) THEN TRUE ELSE (IF (messages_after_terminal = TRUE) THEN TRUE ELSE (IF (terminal_stop_reason = "Other") THEN TRUE ELSE (IF (dangling_tool_use_count # 0) THEN TRUE ELSE (IF (run_cursor = "Disagrees") THEN TRUE ELSE ((terminal_stop_reason = "EndTurn") /\ (run_cursor # "Absent")))))))))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRuntimeCheckpointProjectionActive(session_id) ==
@@ -1089,7 +1105,7 @@ ResolveRuntimeCheckpointProjectionActive(session_id) ==
     /\ ((session_id \in DOMAIN session_lifecycle_terminal) /\ ((session_lifecycle_terminal)[session_id] = "Active"))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveRuntimeCheckpointProjectionArchived(session_id) ==
@@ -1097,7 +1113,7 @@ ResolveRuntimeCheckpointProjectionArchived(session_id) ==
     /\ ((session_id \in DOMAIN session_lifecycle_terminal) /\ ((session_lifecycle_terminal)[session_id] = "Archived"))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveSessionDocumentLifecycleMergeArchivedAbsorbing(session_id, authority_archived, candidate_archived) ==
@@ -1105,7 +1121,7 @@ ResolveSessionDocumentLifecycleMergeArchivedAbsorbing(session_id, authority_arch
     /\ (IF (authority_archived = TRUE) THEN TRUE ELSE (candidate_archived = TRUE))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ResolveSessionDocumentLifecycleMergeAuthority(session_id, authority_archived, candidate_archived) ==
@@ -1113,14 +1129,14 @@ ResolveSessionDocumentLifecycleMergeAuthority(session_id, authority_archived, ca
     /\ ((authority_archived = FALSE) /\ (candidate_archived = FALSE))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ApplyPendingToolResults(session_id, result_count) ==
     /\ phase = "Ready"
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 TranscriptEditFork(session_id, fork_or_rewrite_directive) ==
@@ -1128,7 +1144,7 @@ TranscriptEditFork(session_id, fork_or_rewrite_directive) ==
     /\ (fork_or_rewrite_directive = "Fork")
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 TranscriptEditRewrite(session_id, fork_or_rewrite_directive) ==
@@ -1136,7 +1152,7 @@ TranscriptEditRewrite(session_id, fork_or_rewrite_directive) ==
     /\ (fork_or_rewrite_directive = "Rewrite")
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 RecoverSessionLifecycleTerminal(session_id, terminal) ==
@@ -1145,7 +1161,7 @@ RecoverSessionLifecycleTerminal(session_id, terminal) ==
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
     /\ session_lifecycle_terminal' = MapSet(session_lifecycle_terminal, session_id, terminal)
-    /\ UnchangedFrame_63277eaeb681196c
+    /\ UnchangedFrame_95e9d5a56fd07776
 
 
 ReviveArchivedSessionDocument(session_id) ==
@@ -1154,7 +1170,7 @@ ReviveArchivedSessionDocument(session_id) ==
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
     /\ session_lifecycle_terminal' = MapSet(session_lifecycle_terminal, session_id, "Active")
-    /\ UnchangedFrame_63277eaeb681196c
+    /\ UnchangedFrame_95e9d5a56fd07776
 
 
 ArchiveSessionDocumentActive(session_id, runtime_backed, durable_document_present, runtime_observation) ==
@@ -1163,7 +1179,7 @@ ArchiveSessionDocumentActive(session_id, runtime_backed, durable_document_presen
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
     /\ session_lifecycle_terminal' = MapSet(session_lifecycle_terminal, session_id, "Archived")
-    /\ UnchangedFrame_63277eaeb681196c
+    /\ UnchangedFrame_95e9d5a56fd07776
 
 
 ArchiveSessionDocumentAlreadyArchived(session_id, runtime_backed, durable_document_present, runtime_observation) ==
@@ -1172,7 +1188,7 @@ ArchiveSessionDocumentAlreadyArchived(session_id, runtime_backed, durable_docume
     /\ (runtime_observation # "RetirementRequired")
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ArchiveSessionDocumentCompleteRetire(session_id, runtime_backed, durable_document_present, runtime_observation) ==
@@ -1181,7 +1197,7 @@ ArchiveSessionDocumentCompleteRetire(session_id, runtime_backed, durable_documen
     /\ (runtime_observation = "RetirementRequired")
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 RecoverSessionInstructionState(session_id, owner, owner_mob, target_generation, entry_sequence) ==
@@ -1202,7 +1218,7 @@ RecoverSessionInstructionState(session_id, owner, owner_mob, target_generation, 
     /\ session_instruction_effective_bytes' = MapSet(session_instruction_effective_bytes, session_id, [x \in {} |-> None])
     /\ session_instruction_effective_generation' = MapSet(session_instruction_effective_generation, session_id, 0)
     /\ session_instruction_entry_sequence' = MapSet(session_instruction_entry_sequence, session_id, entry_sequence)
-    /\ UnchangedFrame_b84cdca0230d8d69
+    /\ UnchangedFrame_05147e3b872e48df
 
 
 RecoverSessionInstructionTarget(session_id, revision, effect, digest, bytes) ==
@@ -1214,7 +1230,7 @@ RecoverSessionInstructionTarget(session_id, revision, effect, digest, bytes) ==
     /\ session_instruction_target_effect' = MapSet(session_instruction_target_effect, session_id, effect)
     /\ session_instruction_target_digest' = MapSet(session_instruction_target_digest, session_id, digest)
     /\ session_instruction_target_bytes' = MapSet(session_instruction_target_bytes, session_id, bytes)
-    /\ UnchangedFrame_17aee84cd6d60a7d
+    /\ UnchangedFrame_396a895a9b7e124b
 
 
 RecoverSessionInstructionEffective(session_id, revision, effect, digest, bytes, generation, last_entry_sequence) ==
@@ -1228,7 +1244,7 @@ RecoverSessionInstructionEffective(session_id, revision, effect, digest, bytes, 
     /\ session_instruction_effective_bytes' = MapSet(session_instruction_effective_bytes, session_id, bytes)
     /\ session_instruction_effective_generation' = MapSet(session_instruction_effective_generation, session_id, generation)
     /\ session_instruction_entry_sequence' = MapSet(session_instruction_entry_sequence, session_id, (IF (last_entry_sequence > (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_instruction_entry_sequence) THEN Some((IF session_id \in DOMAIN session_instruction_entry_sequence THEN session_instruction_entry_sequence[session_id] ELSE 0)) ELSE None) THEN (IF (session_id \in DOMAIN session_instruction_entry_sequence) THEN Some((IF session_id \in DOMAIN session_instruction_entry_sequence THEN session_instruction_entry_sequence[session_id] ELSE 0)) ELSE None)["value"] ELSE None)) THEN last_entry_sequence ELSE (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_instruction_entry_sequence) THEN Some((IF session_id \in DOMAIN session_instruction_entry_sequence THEN session_instruction_entry_sequence[session_id] ELSE 0)) ELSE None) THEN (IF (session_id \in DOMAIN session_instruction_entry_sequence) THEN Some((IF session_id \in DOMAIN session_instruction_entry_sequence THEN session_instruction_entry_sequence[session_id] ELSE 0)) ELSE None)["value"] ELSE None)))
-    /\ UnchangedFrame_614f04e6d2a8b76b
+    /\ UnchangedFrame_053ee3720052bd89
 
 
 RecordInstructionTargetAdvance(session_id, mob_id, generation, revision, effect, digest, bytes, member_bound) ==
@@ -1245,7 +1261,7 @@ RecordInstructionTargetAdvance(session_id, mob_id, generation, revision, effect,
     /\ session_instruction_target_effect' = MapSet(session_instruction_target_effect, session_id, effect)
     /\ session_instruction_target_digest' = MapSet(session_instruction_target_digest, session_id, digest)
     /\ session_instruction_target_bytes' = MapSet(session_instruction_target_bytes, session_id, bytes)
-    /\ UnchangedFrame_b8d01ff667a8deea
+    /\ UnchangedFrame_0b32c46ea7a49174
 
 
 RecordInstructionTargetActiveBudgetExceeded(session_id, mob_id, generation, revision, effect, digest, bytes, member_bound) ==
@@ -1253,7 +1269,7 @@ RecordInstructionTargetActiveBudgetExceeded(session_id, mob_id, generation, revi
     /\ ((IF ~((mob_id # "")) THEN TRUE ELSE ((session_id \in DOMAIN session_instruction_target_generation) /\ (IF ~((generation > (session_instruction_target_generation)[session_id])) THEN TRUE ELSE (IF ~(instruction_slot_maps_consistent(revision, effect, digest, bytes)) THEN TRUE ELSE (IF ~(instruction_slot_count_within_limit(revision)) THEN TRUE ELSE (IF ~((session_document_instruction_active_bytes(effect, bytes) > 1048576)) THEN TRUE ELSE ((session_id \in DOMAIN session_instruction_owner) /\ (IF ((session_instruction_owner)[session_id] = "Unowned") THEN TRUE ELSE ((session_id \in DOMAIN session_instruction_owner) /\ (IF ~(((session_instruction_owner)[session_id] = "Mob")) THEN TRUE ELSE (session_id \in DOMAIN session_instruction_owner_mob))))))))))) /\ ((mob_id # "") /\ (generation > (session_instruction_target_generation)[session_id]) /\ instruction_slot_maps_consistent(revision, effect, digest, bytes) /\ instruction_slot_count_within_limit(revision) /\ (session_document_instruction_active_bytes(effect, bytes) > 1048576) /\ (IF ((session_instruction_owner)[session_id] = "Unowned") THEN TRUE ELSE (((session_instruction_owner)[session_id] = "Mob") /\ ((session_instruction_owner_mob)[session_id] = mob_id)))))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 RecordInstructionTargetSlotLimitExceeded(session_id, mob_id, generation, revision, effect, digest, bytes, member_bound) ==
@@ -1261,7 +1277,7 @@ RecordInstructionTargetSlotLimitExceeded(session_id, mob_id, generation, revisio
     /\ ((IF ~((mob_id # "")) THEN TRUE ELSE ((session_id \in DOMAIN session_instruction_target_generation) /\ (IF ~((generation > (session_instruction_target_generation)[session_id])) THEN TRUE ELSE (IF ~(instruction_slot_maps_consistent(revision, effect, digest, bytes)) THEN TRUE ELSE (IF ~((instruction_slot_count_within_limit(revision) = FALSE)) THEN TRUE ELSE ((session_id \in DOMAIN session_instruction_owner) /\ (IF ((session_instruction_owner)[session_id] = "Unowned") THEN TRUE ELSE ((session_id \in DOMAIN session_instruction_owner) /\ (IF ~(((session_instruction_owner)[session_id] = "Mob")) THEN TRUE ELSE (session_id \in DOMAIN session_instruction_owner_mob)))))))))) /\ ((mob_id # "") /\ (generation > (session_instruction_target_generation)[session_id]) /\ instruction_slot_maps_consistent(revision, effect, digest, bytes) /\ (instruction_slot_count_within_limit(revision) = FALSE) /\ (IF ((session_instruction_owner)[session_id] = "Unowned") THEN TRUE ELSE (((session_instruction_owner)[session_id] = "Mob") /\ ((session_instruction_owner_mob)[session_id] = mob_id)))))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 RecordInstructionTargetAlreadyRecorded(session_id, mob_id, generation, revision, effect, digest, bytes, member_bound) ==
@@ -1269,7 +1285,7 @@ RecordInstructionTargetAlreadyRecorded(session_id, mob_id, generation, revision,
     /\ (((session_id \in DOMAIN session_instruction_owner) /\ (IF ~(((session_instruction_owner)[session_id] = "Mob")) THEN TRUE ELSE ((session_id \in DOMAIN session_instruction_owner_mob) /\ (IF ~(((session_instruction_owner_mob)[session_id] = mob_id)) THEN TRUE ELSE (session_id \in DOMAIN session_instruction_target_generation))))) /\ (((session_instruction_owner)[session_id] = "Mob") /\ ((session_instruction_owner_mob)[session_id] = mob_id) /\ (generation <= (session_instruction_target_generation)[session_id])))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 RecordInstructionTargetOwnedBySession(session_id, mob_id, generation, revision, effect, digest, bytes, member_bound) ==
@@ -1278,7 +1294,7 @@ RecordInstructionTargetOwnedBySession(session_id, mob_id, generation, revision, 
     /\ (member_bound = FALSE)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 RecordInstructionTargetAdopt(session_id, mob_id, generation, revision, effect, digest, bytes, member_bound) ==
@@ -1295,7 +1311,7 @@ RecordInstructionTargetAdopt(session_id, mob_id, generation, revision, effect, d
     /\ session_instruction_target_effect' = MapSet(session_instruction_target_effect, session_id, effect)
     /\ session_instruction_target_digest' = MapSet(session_instruction_target_digest, session_id, digest)
     /\ session_instruction_target_bytes' = MapSet(session_instruction_target_bytes, session_id, bytes)
-    /\ UnchangedFrame_b8d01ff667a8deea
+    /\ UnchangedFrame_0b32c46ea7a49174
 
 
 RecordInstructionTargetAdoptActiveBudgetExceeded(session_id, mob_id, generation, revision, effect, digest, bytes, member_bound) ==
@@ -1304,7 +1320,7 @@ RecordInstructionTargetAdoptActiveBudgetExceeded(session_id, mob_id, generation,
     /\ (member_bound = TRUE)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 RecordInstructionTargetAdoptSlotLimitExceeded(session_id, mob_id, generation, revision, effect, digest, bytes, member_bound) ==
@@ -1313,7 +1329,7 @@ RecordInstructionTargetAdoptSlotLimitExceeded(session_id, mob_id, generation, re
     /\ (member_bound = TRUE)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 RecordInstructionTargetOwnedByOtherMob(session_id, mob_id, generation, revision, effect, digest, bytes, member_bound) ==
@@ -1321,7 +1337,7 @@ RecordInstructionTargetOwnedByOtherMob(session_id, mob_id, generation, revision,
     /\ (((session_id \in DOMAIN session_instruction_owner) /\ (IF ~(((session_instruction_owner)[session_id] = "Mob")) THEN TRUE ELSE (session_id \in DOMAIN session_instruction_owner_mob))) /\ (((session_instruction_owner)[session_id] = "Mob") /\ ((session_instruction_owner_mob)[session_id] # mob_id)))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 SetSessionInstructionNew(session_id, slot, revision, effect, digest, body_bytes, member_bound) ==
@@ -1337,7 +1353,7 @@ SetSessionInstructionNew(session_id, slot, revision, effect, digest, body_bytes,
     /\ session_instruction_target_effect' = MapSet(session_instruction_target_effect, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_instruction_target_effect) THEN Some((IF session_id \in DOMAIN session_instruction_target_effect THEN session_instruction_target_effect[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_instruction_target_effect) THEN Some((IF session_id \in DOMAIN session_instruction_target_effect THEN session_instruction_target_effect[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), slot, effect))
     /\ session_instruction_target_digest' = MapSet(session_instruction_target_digest, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_instruction_target_digest) THEN Some((IF session_id \in DOMAIN session_instruction_target_digest THEN session_instruction_target_digest[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_instruction_target_digest) THEN Some((IF session_id \in DOMAIN session_instruction_target_digest THEN session_instruction_target_digest[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), slot, digest))
     /\ session_instruction_target_bytes' = MapSet(session_instruction_target_bytes, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_instruction_target_bytes) THEN Some((IF session_id \in DOMAIN session_instruction_target_bytes THEN session_instruction_target_bytes[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_instruction_target_bytes) THEN Some((IF session_id \in DOMAIN session_instruction_target_bytes THEN session_instruction_target_bytes[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), slot, body_bytes))
-    /\ UnchangedFrame_8496f1a494f4dd2c
+    /\ UnchangedFrame_6b25b7eb29229036
 
 
 SetSessionInstructionAdvance(session_id, slot, revision, effect, digest, body_bytes, member_bound) ==
@@ -1354,7 +1370,7 @@ SetSessionInstructionAdvance(session_id, slot, revision, effect, digest, body_by
     /\ session_instruction_target_effect' = MapSet(session_instruction_target_effect, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_instruction_target_effect) THEN Some((IF session_id \in DOMAIN session_instruction_target_effect THEN session_instruction_target_effect[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_instruction_target_effect) THEN Some((IF session_id \in DOMAIN session_instruction_target_effect THEN session_instruction_target_effect[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), slot, effect))
     /\ session_instruction_target_digest' = MapSet(session_instruction_target_digest, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_instruction_target_digest) THEN Some((IF session_id \in DOMAIN session_instruction_target_digest THEN session_instruction_target_digest[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_instruction_target_digest) THEN Some((IF session_id \in DOMAIN session_instruction_target_digest THEN session_instruction_target_digest[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), slot, digest))
     /\ session_instruction_target_bytes' = MapSet(session_instruction_target_bytes, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_instruction_target_bytes) THEN Some((IF session_id \in DOMAIN session_instruction_target_bytes THEN session_instruction_target_bytes[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_instruction_target_bytes) THEN Some((IF session_id \in DOMAIN session_instruction_target_bytes THEN session_instruction_target_bytes[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), slot, body_bytes))
-    /\ UnchangedFrame_8496f1a494f4dd2c
+    /\ UnchangedFrame_6b25b7eb29229036
 
 
 SetSessionInstructionActiveBudgetExceeded(session_id, slot, revision, effect, digest, body_bytes, member_bound) ==
@@ -1363,7 +1379,7 @@ SetSessionInstructionActiveBudgetExceeded(session_id, slot, revision, effect, di
     /\ (member_bound = FALSE)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 SetSessionInstructionDuplicate(session_id, slot, revision, effect, digest, body_bytes, member_bound) ==
@@ -1372,7 +1388,7 @@ SetSessionInstructionDuplicate(session_id, slot, revision, effect, digest, body_
     /\ (member_bound = FALSE)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 SetSessionInstructionConflict(session_id, slot, revision, effect, digest, body_bytes, member_bound) ==
@@ -1381,7 +1397,7 @@ SetSessionInstructionConflict(session_id, slot, revision, effect, digest, body_b
     /\ (member_bound = FALSE)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 SetSessionInstructionStale(session_id, slot, revision, effect, digest, body_bytes, member_bound) ==
@@ -1390,7 +1406,7 @@ SetSessionInstructionStale(session_id, slot, revision, effect, digest, body_byte
     /\ (member_bound = FALSE)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 SetSessionInstructionOwnedByMob(session_id, slot, revision, effect, digest, body_bytes, member_bound) ==
@@ -1398,7 +1414,7 @@ SetSessionInstructionOwnedByMob(session_id, slot, revision, effect, digest, body
     /\ ((session_id \in DOMAIN session_instruction_owner) /\ ((session_instruction_owner)[session_id] = "Mob"))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 SetSessionInstructionMemberSession(session_id, slot, revision, effect, digest, body_bytes, member_bound) ==
@@ -1407,7 +1423,7 @@ SetSessionInstructionMemberSession(session_id, slot, revision, effect, digest, b
     /\ (member_bound = TRUE)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 SetSessionInstructionSlotLimitExceeded(session_id, slot, revision, effect, digest, body_bytes, member_bound) ==
@@ -1416,7 +1432,7 @@ SetSessionInstructionSlotLimitExceeded(session_id, slot, revision, effect, diges
     /\ (member_bound = FALSE)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 SetSessionInstructionUnknownSlot(session_id, slot, revision, effect, digest, body_bytes, member_bound) ==
@@ -1425,7 +1441,7 @@ SetSessionInstructionUnknownSlot(session_id, slot, revision, effect, digest, bod
     /\ (member_bound = FALSE)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 RebindInstructionOwner(session_id, owner, mob_id, member_bound) ==
@@ -1441,7 +1457,7 @@ RebindInstructionOwner(session_id, owner, mob_id, member_bound) ==
     /\ session_instruction_target_effect' = MapSet(session_instruction_target_effect, session_id, (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_instruction_effective_effect) THEN Some((IF session_id \in DOMAIN session_instruction_effective_effect THEN session_instruction_effective_effect[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_instruction_effective_effect) THEN Some((IF session_id \in DOMAIN session_instruction_effective_effect THEN session_instruction_effective_effect[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None))
     /\ session_instruction_target_digest' = MapSet(session_instruction_target_digest, session_id, (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_instruction_effective_digest) THEN Some((IF session_id \in DOMAIN session_instruction_effective_digest THEN session_instruction_effective_digest[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_instruction_effective_digest) THEN Some((IF session_id \in DOMAIN session_instruction_effective_digest THEN session_instruction_effective_digest[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None))
     /\ session_instruction_target_bytes' = MapSet(session_instruction_target_bytes, session_id, (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_instruction_effective_bytes) THEN Some((IF session_id \in DOMAIN session_instruction_effective_bytes THEN session_instruction_effective_bytes[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_instruction_effective_bytes) THEN Some((IF session_id \in DOMAIN session_instruction_effective_bytes THEN session_instruction_effective_bytes[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None))
-    /\ UnchangedFrame_b8d01ff667a8deea
+    /\ UnchangedFrame_0b32c46ea7a49174
 
 
 RebindInstructionOwnerUnowned(session_id, owner, mob_id, member_bound) ==
@@ -1453,7 +1469,7 @@ RebindInstructionOwnerUnowned(session_id, owner, mob_id, member_bound) ==
     /\ session_instruction_owner' = MapSet(session_instruction_owner, session_id, owner)
     /\ session_instruction_owner_mob' = MapSet(session_instruction_owner_mob, session_id, mob_id)
     /\ session_instruction_target_generation' = MapSet(session_instruction_target_generation, session_id, 0)
-    /\ UnchangedFrame_b58404755dfafd89
+    /\ UnchangedFrame_9c6dc2a115207b7f
 
 
 RebindInstructionOwnerMemberSession(session_id, owner, mob_id, member_bound) ==
@@ -1463,7 +1479,7 @@ RebindInstructionOwnerMemberSession(session_id, owner, mob_id, member_bound) ==
     /\ ((session_id \in DOMAIN session_instruction_owner) /\ ((session_instruction_owner)[session_id] = "Unowned"))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ReleaseInstructionTarget(session_id, mob_id) ==
@@ -1478,7 +1494,7 @@ ReleaseInstructionTarget(session_id, mob_id) ==
     /\ session_instruction_target_effect' = MapSet(session_instruction_target_effect, session_id, [x \in {} |-> None])
     /\ session_instruction_target_digest' = MapSet(session_instruction_target_digest, session_id, [x \in {} |-> None])
     /\ session_instruction_target_bytes' = MapSet(session_instruction_target_bytes, session_id, [x \in {} |-> None])
-    /\ UnchangedFrame_b8d01ff667a8deea
+    /\ UnchangedFrame_0b32c46ea7a49174
 
 
 ReleaseInstructionTargetAlreadyUnowned(session_id, mob_id) ==
@@ -1486,7 +1502,7 @@ ReleaseInstructionTargetAlreadyUnowned(session_id, mob_id) ==
     /\ ((session_id \in DOMAIN session_instruction_owner) /\ ((session_instruction_owner)[session_id] = "Unowned"))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ReleaseInstructionTargetOwnedByOtherMob(session_id, mob_id) ==
@@ -1494,7 +1510,7 @@ ReleaseInstructionTargetOwnedByOtherMob(session_id, mob_id) ==
     /\ (((session_id \in DOMAIN session_instruction_owner) /\ (IF ~(((session_instruction_owner)[session_id] = "Mob")) THEN TRUE ELSE (session_id \in DOMAIN session_instruction_owner_mob))) /\ (((session_instruction_owner)[session_id] = "Mob") /\ ((session_instruction_owner_mob)[session_id] # mob_id)))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 ReleaseInstructionTargetOwnedBySession(session_id, mob_id) ==
@@ -1502,14 +1518,14 @@ ReleaseInstructionTargetOwnedBySession(session_id, mob_id) ==
     /\ ((session_id \in DOMAIN session_instruction_owner) /\ ((session_instruction_owner)[session_id] = "Session"))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
-ResolveRunStartInstructionsApply(session_id, run_start, lowering, transcript_is_system_prefix) ==
+ResolveRunStartInstructionsApply(session_id, run_start, lowering) ==
     /\ phase = "Ready"
     /\ (((((((session_id \in DOMAIN session_instruction_target_revision) /\ (session_id \in DOMAIN session_instruction_target_effect)) /\ (session_id \in DOMAIN session_instruction_target_digest)) /\ (session_id \in DOMAIN session_instruction_effective_revision)) /\ (session_id \in DOMAIN session_instruction_effective_effect)) /\ (session_id \in DOMAIN session_instruction_effective_digest)) /\ instruction_change_pending((session_instruction_target_revision)[session_id], (session_instruction_target_effect)[session_id], (session_instruction_target_digest)[session_id], (session_instruction_effective_revision)[session_id], (session_instruction_effective_effect)[session_id], (session_instruction_effective_digest)[session_id]))
     /\ (run_start = "FreshRun")
-    /\ instruction_entry_lowers(lowering, transcript_is_system_prefix)
+    /\ instruction_entry_lowers(lowering)
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
     /\ session_instruction_effective_revision' = MapSet(session_instruction_effective_revision, session_id, session_document_instruction_active_slots((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_instruction_target_effect) THEN Some((IF session_id \in DOMAIN session_instruction_target_effect THEN session_instruction_target_effect[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_instruction_target_effect) THEN Some((IF session_id \in DOMAIN session_instruction_target_effect THEN session_instruction_target_effect[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_instruction_target_revision) THEN Some((IF session_id \in DOMAIN session_instruction_target_revision THEN session_instruction_target_revision[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_instruction_target_revision) THEN Some((IF session_id \in DOMAIN session_instruction_target_revision THEN session_instruction_target_revision[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)))
@@ -1518,31 +1534,23 @@ ResolveRunStartInstructionsApply(session_id, run_start, lowering, transcript_is_
     /\ session_instruction_effective_bytes' = MapSet(session_instruction_effective_bytes, session_id, session_document_instruction_active_slots((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_instruction_target_effect) THEN Some((IF session_id \in DOMAIN session_instruction_target_effect THEN session_instruction_target_effect[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_instruction_target_effect) THEN Some((IF session_id \in DOMAIN session_instruction_target_effect THEN session_instruction_target_effect[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_instruction_target_bytes) THEN Some((IF session_id \in DOMAIN session_instruction_target_bytes THEN session_instruction_target_bytes[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_instruction_target_bytes) THEN Some((IF session_id \in DOMAIN session_instruction_target_bytes THEN session_instruction_target_bytes[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)))
     /\ session_instruction_effective_generation' = MapSet(session_instruction_effective_generation, session_id, (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_instruction_target_generation) THEN Some((IF session_id \in DOMAIN session_instruction_target_generation THEN session_instruction_target_generation[session_id] ELSE 0)) ELSE None) THEN (IF (session_id \in DOMAIN session_instruction_target_generation) THEN Some((IF session_id \in DOMAIN session_instruction_target_generation THEN session_instruction_target_generation[session_id] ELSE 0)) ELSE None)["value"] ELSE None))
     /\ session_instruction_entry_sequence' = MapSet(session_instruction_entry_sequence, session_id, ((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_instruction_entry_sequence) THEN Some((IF session_id \in DOMAIN session_instruction_entry_sequence THEN session_instruction_entry_sequence[session_id] ELSE 0)) ELSE None) THEN (IF (session_id \in DOMAIN session_instruction_entry_sequence) THEN Some((IF session_id \in DOMAIN session_instruction_entry_sequence THEN session_instruction_entry_sequence[session_id] ELSE 0)) ELSE None)["value"] ELSE None) + 1))
-    /\ UnchangedFrame_614f04e6d2a8b76b
+    /\ UnchangedFrame_053ee3720052bd89
 
 
-ResolveRunStartInstructionsNoChange(session_id, run_start, lowering, transcript_is_system_prefix) ==
+ResolveRunStartInstructionsNoChange(session_id, run_start, lowering) ==
     /\ phase = "Ready"
     /\ ((IF ~((session_id \in DOMAIN session_instruction_entry_sequence)) THEN TRUE ELSE (IF (run_start # "FreshRun") THEN TRUE ELSE ((((((session_id \in DOMAIN session_instruction_target_revision) /\ (session_id \in DOMAIN session_instruction_target_effect)) /\ (session_id \in DOMAIN session_instruction_target_digest)) /\ (session_id \in DOMAIN session_instruction_effective_revision)) /\ (session_id \in DOMAIN session_instruction_effective_effect)) /\ (session_id \in DOMAIN session_instruction_effective_digest)))) /\ ((session_id \in DOMAIN session_instruction_entry_sequence) /\ (IF (run_start # "FreshRun") THEN TRUE ELSE (instruction_change_pending((session_instruction_target_revision)[session_id], (session_instruction_target_effect)[session_id], (session_instruction_target_digest)[session_id], (session_instruction_effective_revision)[session_id], (session_instruction_effective_effect)[session_id], (session_instruction_effective_digest)[session_id]) = FALSE))))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
-ResolveRunStartInstructionsDeferredLeadingPrefix(session_id, run_start, lowering, transcript_is_system_prefix) ==
-    /\ phase = "Ready"
-    /\ ((IF ~((run_start = "FreshRun")) THEN TRUE ELSE ((((((session_id \in DOMAIN session_instruction_target_revision) /\ (session_id \in DOMAIN session_instruction_target_effect)) /\ (session_id \in DOMAIN session_instruction_target_digest)) /\ (session_id \in DOMAIN session_instruction_effective_revision)) /\ (session_id \in DOMAIN session_instruction_effective_effect)) /\ (session_id \in DOMAIN session_instruction_effective_digest))) /\ ((run_start = "FreshRun") /\ instruction_change_pending((session_instruction_target_revision)[session_id], (session_instruction_target_effect)[session_id], (session_instruction_target_digest)[session_id], (session_instruction_effective_revision)[session_id], (session_instruction_effective_effect)[session_id], (session_instruction_effective_digest)[session_id]) /\ (lowering = "LeadingPrefixOnly") /\ (transcript_is_system_prefix = FALSE)))
-    /\ phase' = "Ready"
-    /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
-
-
-ResolveRunStartInstructionsDeferredUnavailable(session_id, run_start, lowering, transcript_is_system_prefix) ==
+ResolveRunStartInstructionsDeferredUnavailable(session_id, run_start, lowering) ==
     /\ phase = "Ready"
     /\ ((IF ~((run_start = "FreshRun")) THEN TRUE ELSE ((((((session_id \in DOMAIN session_instruction_target_revision) /\ (session_id \in DOMAIN session_instruction_target_effect)) /\ (session_id \in DOMAIN session_instruction_target_digest)) /\ (session_id \in DOMAIN session_instruction_effective_revision)) /\ (session_id \in DOMAIN session_instruction_effective_effect)) /\ (session_id \in DOMAIN session_instruction_effective_digest))) /\ ((run_start = "FreshRun") /\ instruction_change_pending((session_instruction_target_revision)[session_id], (session_instruction_target_effect)[session_id], (session_instruction_target_digest)[session_id], (session_instruction_effective_revision)[session_id], (session_instruction_effective_effect)[session_id], (session_instruction_effective_digest)[session_id]) /\ (lowering = "Unavailable")))
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a191bdb127527008
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 AuthorizeInstructionFoldAtRunStart(session_id, at_run_start, lowering) ==
@@ -1558,7 +1566,7 @@ AuthorizeInstructionFoldAtRunStart(session_id, at_run_start, lowering) ==
     /\ session_instruction_effective_bytes' = MapSet(session_instruction_effective_bytes, session_id, session_document_instruction_active_slots((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_instruction_target_effect) THEN Some((IF session_id \in DOMAIN session_instruction_target_effect THEN session_instruction_target_effect[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_instruction_target_effect) THEN Some((IF session_id \in DOMAIN session_instruction_target_effect THEN session_instruction_target_effect[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_instruction_target_bytes) THEN Some((IF session_id \in DOMAIN session_instruction_target_bytes THEN session_instruction_target_bytes[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_instruction_target_bytes) THEN Some((IF session_id \in DOMAIN session_instruction_target_bytes THEN session_instruction_target_bytes[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)))
     /\ session_instruction_effective_generation' = MapSet(session_instruction_effective_generation, session_id, (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_instruction_target_generation) THEN Some((IF session_id \in DOMAIN session_instruction_target_generation THEN session_instruction_target_generation[session_id] ELSE 0)) ELSE None) THEN (IF (session_id \in DOMAIN session_instruction_target_generation) THEN Some((IF session_id \in DOMAIN session_instruction_target_generation THEN session_instruction_target_generation[session_id] ELSE 0)) ELSE None)["value"] ELSE None))
     /\ session_instruction_entry_sequence' = MapSet(session_instruction_entry_sequence, session_id, ((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_instruction_entry_sequence) THEN Some((IF session_id \in DOMAIN session_instruction_entry_sequence THEN session_instruction_entry_sequence[session_id] ELSE 0)) ELSE None) THEN (IF (session_id \in DOMAIN session_instruction_entry_sequence) THEN Some((IF session_id \in DOMAIN session_instruction_entry_sequence THEN session_instruction_entry_sequence[session_id] ELSE 0)) ELSE None)["value"] ELSE None) + 1))
-    /\ UnchangedFrame_614f04e6d2a8b76b
+    /\ UnchangedFrame_053ee3720052bd89
 
 
 AuthorizeInstructionFoldEffective(session_id, at_run_start, lowering) ==
@@ -1567,7 +1575,7 @@ AuthorizeInstructionFoldEffective(session_id, at_run_start, lowering) ==
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
     /\ session_instruction_entry_sequence' = MapSet(session_instruction_entry_sequence, session_id, ((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_instruction_entry_sequence) THEN Some((IF session_id \in DOMAIN session_instruction_entry_sequence THEN session_instruction_entry_sequence[session_id] ELSE 0)) ELSE None) THEN (IF (session_id \in DOMAIN session_instruction_entry_sequence) THEN Some((IF session_id \in DOMAIN session_instruction_entry_sequence THEN session_instruction_entry_sequence[session_id] ELSE 0)) ELSE None)["value"] ELSE None) + 1))
-    /\ UnchangedFrame_9cfb267baa486f98
+    /\ UnchangedFrame_da87f93db4b8ca9a
 
 
 RecoverSessionActivationBodies(session_id, rows, retired, head_origin) ==
@@ -1578,7 +1586,7 @@ RecoverSessionActivationBodies(session_id, rows, retired, head_origin) ==
     /\ session_activation_rows' = MapSet(session_activation_rows, session_id, rows)
     /\ session_activation_retired' = MapSet(session_activation_retired, session_id, retired)
     /\ session_activation_head_origin' = MapSet(session_activation_head_origin, session_id, head_origin)
-    /\ UnchangedFrame_44bcbd08434cac9f
+    /\ UnchangedFrame_98f8b93260ec4bd5
 
 
 AuthorizeActivationBodyRetirement(session_id) ==
@@ -1587,7 +1595,220 @@ AuthorizeActivationBodyRetirement(session_id) ==
     /\ phase' = "Ready"
     /\ model_step_count' = model_step_count + 1
     /\ session_activation_retired' = MapSet(session_activation_retired, session_id, session_document_activation_retired_after((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)))
-    /\ UnchangedFrame_8941b7cedeafec51
+    /\ UnchangedFrame_6f8339ac7e28d0b7
+
+
+RecoverSessionGuidance(session_id, records, version, digest, rendering, status) ==
+    /\ phase = "Ready"
+    /\ ((Cardinality(DOMAIN version) = records) /\ guidance_maps_consistent(version, digest, rendering, status))
+    /\ phase' = "Ready"
+    /\ model_step_count' = model_step_count + 1
+    /\ session_guidance_version' = MapSet(session_guidance_version, session_id, version)
+    /\ session_guidance_digest' = MapSet(session_guidance_digest, session_id, digest)
+    /\ session_guidance_rendering' = MapSet(session_guidance_rendering, session_id, rendering)
+    /\ session_guidance_status' = MapSet(session_guidance_status, session_id, status)
+    /\ UnchangedFrame_a191bdb127527008
+
+
+ObserveGuidanceAtBuildBorn(session_id, guidance, version, digest, applicable, born_with, road, creates) ==
+    /\ phase = "Ready"
+    /\ ((session_id \in DOMAIN session_guidance_status) /\ applicable /\ born_with /\ (version >= 1) /\ (digest # ""))
+    /\ phase' = "Ready"
+    /\ model_step_count' = model_step_count + 1
+    /\ session_guidance_version' = MapSet(session_guidance_version, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, version))
+    /\ session_guidance_digest' = MapSet(session_guidance_digest, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_digest) THEN Some((IF session_id \in DOMAIN session_guidance_digest THEN session_guidance_digest[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_digest) THEN Some((IF session_id \in DOMAIN session_guidance_digest THEN session_guidance_digest[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, digest))
+    /\ session_guidance_rendering' = MapSet(session_guidance_rendering, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, None))
+    /\ session_guidance_status' = MapSet(session_guidance_status, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, "GivenAtBirth"))
+    /\ UnchangedFrame_a191bdb127527008
+
+
+ObserveGuidanceAtBuildHeld(session_id, guidance, version, digest, applicable, born_with, road, creates) ==
+    /\ phase = "Ready"
+    /\ ((IF ~((session_id \in DOMAIN session_guidance_status)) THEN TRUE ELSE (IF ~(applicable) THEN TRUE ELSE (IF ~((born_with = FALSE)) THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_status) /\ (IF ~((guidance \in DOMAIN (session_guidance_status)[session_id])) THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_digest) /\ (IF ~(((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_digest)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_digest)[session_id] THEN (session_guidance_digest)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_digest)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_digest)[session_id] THEN (session_guidance_digest)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None) = digest)) THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_status) /\ (IF ~(guidance_status_given((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None))) THEN TRUE ELSE (IF ~((creates = FALSE)) THEN TRUE ELSE (session_id \in DOMAIN session_guidance_status))))))))))) /\ ((session_id \in DOMAIN session_guidance_status) /\ applicable /\ (born_with = FALSE) /\ (guidance \in DOMAIN (session_guidance_status)[session_id]) /\ ((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_digest)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_digest)[session_id] THEN (session_guidance_digest)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_digest)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_digest)[session_id] THEN (session_guidance_digest)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None) = digest) /\ guidance_status_given((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None)) /\ (IF ((creates = FALSE) /\ guidance_status_given((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None))) THEN TRUE ELSE (road = "SkillsUnavailable"))))
+    /\ phase' = "Ready"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_c7bd4476f53ecf0a
+
+
+ObserveGuidanceAtBuildOwedAfterFold(session_id, guidance, version, digest, applicable, born_with, road, creates) ==
+    /\ phase = "Ready"
+    /\ ((IF ~((session_id \in DOMAIN session_guidance_status)) THEN TRUE ELSE (IF ~(applicable) THEN TRUE ELSE (IF ~((born_with = FALSE)) THEN TRUE ELSE (IF ~((creates = FALSE)) THEN TRUE ELSE (IF ~((road = "Open")) THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_status) /\ (IF ~((guidance \in DOMAIN (session_guidance_status)[session_id])) THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_digest) /\ (IF ~(((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_digest)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_digest)[session_id] THEN (session_guidance_digest)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_digest)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_digest)[session_id] THEN (session_guidance_digest)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None) = digest)) THEN TRUE ELSE (session_id \in DOMAIN session_guidance_status)))))))))) /\ ((session_id \in DOMAIN session_guidance_status) /\ applicable /\ (born_with = FALSE) /\ (creates = FALSE) /\ (road = "Open") /\ (guidance \in DOMAIN (session_guidance_status)[session_id]) /\ ((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_digest)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_digest)[session_id] THEN (session_guidance_digest)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_digest)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_digest)[session_id] THEN (session_guidance_digest)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None) = digest) /\ ((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None) = "DeferredFolded")))
+    /\ phase' = "Ready"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_c7bd4476f53ecf0a
+
+
+ObserveGuidanceAtBuildOwed(session_id, guidance, version, digest, applicable, born_with, road, creates) ==
+    /\ phase = "Ready"
+    /\ ((IF ~((session_id \in DOMAIN session_guidance_status)) THEN TRUE ELSE (IF ~(applicable) THEN TRUE ELSE (IF ~((born_with = FALSE)) THEN TRUE ELSE (IF ~((creates = FALSE)) THEN TRUE ELSE (IF ~((road = "Open")) THEN TRUE ELSE (IF ~((version >= 1)) THEN TRUE ELSE (IF ~((digest # "")) THEN TRUE ELSE (((session_id \in DOMAIN session_guidance_status) /\ (IF ((guidance \in DOMAIN (session_guidance_status)[session_id]) = FALSE) THEN TRUE ELSE (session_id \in DOMAIN session_guidance_status))) /\ (IF ~((IF ((guidance \in DOMAIN (session_guidance_status)[session_id]) = FALSE) THEN TRUE ELSE ((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None) # "DeferredAwaitingFirstRun"))) THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_status) /\ (IF ((guidance \in DOMAIN (session_guidance_status)[session_id]) = FALSE) THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_digest) /\ (IF ((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_digest)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_digest)[session_id] THEN (session_guidance_digest)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_digest)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_digest)[session_id] THEN (session_guidance_digest)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None) # digest) THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_status) /\ (IF ~((guidance_status_given((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None)) = FALSE)) THEN TRUE ELSE (session_id \in DOMAIN session_guidance_status)))))))))))))))) /\ ((session_id \in DOMAIN session_guidance_status) /\ applicable /\ (born_with = FALSE) /\ (creates = FALSE) /\ (road = "Open") /\ (version >= 1) /\ (digest # "") /\ (IF ((guidance \in DOMAIN (session_guidance_status)[session_id]) = FALSE) THEN TRUE ELSE ((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None) # "DeferredAwaitingFirstRun")) /\ (IF ((guidance \in DOMAIN (session_guidance_status)[session_id]) = FALSE) THEN TRUE ELSE (IF ((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_digest)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_digest)[session_id] THEN (session_guidance_digest)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_digest)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_digest)[session_id] THEN (session_guidance_digest)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None) # digest) THEN TRUE ELSE ((guidance_status_given((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None)) = FALSE) /\ ((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None) # "DeferredFolded"))))))
+    /\ phase' = "Ready"
+    /\ model_step_count' = model_step_count + 1
+    /\ session_guidance_version' = MapSet(session_guidance_version, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, version))
+    /\ session_guidance_digest' = MapSet(session_guidance_digest, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_digest) THEN Some((IF session_id \in DOMAIN session_guidance_digest THEN session_guidance_digest[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_digest) THEN Some((IF session_id \in DOMAIN session_guidance_digest THEN session_guidance_digest[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, digest))
+    /\ session_guidance_rendering' = MapSet(session_guidance_rendering, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, None))
+    /\ session_guidance_status' = MapSet(session_guidance_status, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, "DeferredAwaitingRunStart"))
+    /\ UnchangedFrame_a191bdb127527008
+
+
+ObserveGuidanceAtBuildGovernedHost(session_id, guidance, version, digest, applicable, born_with, road, creates) ==
+    /\ phase = "Ready"
+    /\ ((IF ~((session_id \in DOMAIN session_guidance_status)) THEN TRUE ELSE (IF ~(applicable) THEN TRUE ELSE (IF ~((born_with = FALSE)) THEN TRUE ELSE (IF ~((creates = FALSE)) THEN TRUE ELSE (IF ~((road = "GovernedHost")) THEN TRUE ELSE (IF ~((version >= 1)) THEN TRUE ELSE (IF ~((digest # "")) THEN TRUE ELSE (((session_id \in DOMAIN session_guidance_status) /\ (IF ((guidance \in DOMAIN (session_guidance_status)[session_id]) = FALSE) THEN TRUE ELSE (session_id \in DOMAIN session_guidance_status))) /\ (IF ~((IF ((guidance \in DOMAIN (session_guidance_status)[session_id]) = FALSE) THEN TRUE ELSE ((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None) # "DeferredAwaitingFirstRun"))) THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_status) /\ (IF ((guidance \in DOMAIN (session_guidance_status)[session_id]) = FALSE) THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_digest) /\ (IF ((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_digest)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_digest)[session_id] THEN (session_guidance_digest)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_digest)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_digest)[session_id] THEN (session_guidance_digest)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None) # digest) THEN TRUE ELSE (session_id \in DOMAIN session_guidance_status)))))))))))))) /\ ((session_id \in DOMAIN session_guidance_status) /\ applicable /\ (born_with = FALSE) /\ (creates = FALSE) /\ (road = "GovernedHost") /\ (version >= 1) /\ (digest # "") /\ (IF ((guidance \in DOMAIN (session_guidance_status)[session_id]) = FALSE) THEN TRUE ELSE ((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None) # "DeferredAwaitingFirstRun")) /\ (IF ((guidance \in DOMAIN (session_guidance_status)[session_id]) = FALSE) THEN TRUE ELSE (IF ((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_digest)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_digest)[session_id] THEN (session_guidance_digest)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_digest)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_digest)[session_id] THEN (session_guidance_digest)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None) # digest) THEN TRUE ELSE (guidance_status_given((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None)) = FALSE)))))
+    /\ phase' = "Ready"
+    /\ model_step_count' = model_step_count + 1
+    /\ session_guidance_version' = MapSet(session_guidance_version, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, version))
+    /\ session_guidance_digest' = MapSet(session_guidance_digest, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_digest) THEN Some((IF session_id \in DOMAIN session_guidance_digest THEN session_guidance_digest[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_digest) THEN Some((IF session_id \in DOMAIN session_guidance_digest THEN session_guidance_digest[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, digest))
+    /\ session_guidance_rendering' = MapSet(session_guidance_rendering, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, None))
+    /\ session_guidance_status' = MapSet(session_guidance_status, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, "UnavailableGovernedHost"))
+    /\ UnchangedFrame_a191bdb127527008
+
+
+ObserveGuidanceAtBuildSkillsUnavailable(session_id, guidance, version, digest, applicable, born_with, road, creates) ==
+    /\ phase = "Ready"
+    /\ ((IF ~((session_id \in DOMAIN session_guidance_status)) THEN TRUE ELSE (IF ~(applicable) THEN TRUE ELSE (IF ~((born_with = FALSE)) THEN TRUE ELSE (IF ~((road = "SkillsUnavailable")) THEN TRUE ELSE (IF ~((version >= 1)) THEN TRUE ELSE (IF ~((digest # "")) THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_status) /\ (IF ((guidance \in DOMAIN (session_guidance_status)[session_id]) = FALSE) THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_digest) /\ (IF ((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_digest)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_digest)[session_id] THEN (session_guidance_digest)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_digest)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_digest)[session_id] THEN (session_guidance_digest)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None) # digest) THEN TRUE ELSE (session_id \in DOMAIN session_guidance_status))))))))))) /\ ((session_id \in DOMAIN session_guidance_status) /\ applicable /\ (born_with = FALSE) /\ (road = "SkillsUnavailable") /\ (version >= 1) /\ (digest # "") /\ (IF ((guidance \in DOMAIN (session_guidance_status)[session_id]) = FALSE) THEN TRUE ELSE (IF ((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_digest)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_digest)[session_id] THEN (session_guidance_digest)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_digest)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_digest)[session_id] THEN (session_guidance_digest)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None) # digest) THEN TRUE ELSE (guidance_status_given((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None)) = FALSE)))))
+    /\ phase' = "Ready"
+    /\ model_step_count' = model_step_count + 1
+    /\ session_guidance_version' = MapSet(session_guidance_version, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, version))
+    /\ session_guidance_digest' = MapSet(session_guidance_digest, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_digest) THEN Some((IF session_id \in DOMAIN session_guidance_digest THEN session_guidance_digest[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_digest) THEN Some((IF session_id \in DOMAIN session_guidance_digest THEN session_guidance_digest[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, digest))
+    /\ session_guidance_rendering' = MapSet(session_guidance_rendering, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, None))
+    /\ session_guidance_status' = MapSet(session_guidance_status, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, "UnavailableSkillsUnavailable"))
+    /\ UnchangedFrame_a191bdb127527008
+
+
+ObserveGuidanceAtBuildNotApplicable(session_id, guidance, version, digest, applicable, born_with, road, creates) ==
+    /\ phase = "Ready"
+    /\ ((IF ~((session_id \in DOMAIN session_guidance_status)) THEN TRUE ELSE (IF ~((applicable = FALSE)) THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_status) /\ (IF ~((guidance \in DOMAIN (session_guidance_status)[session_id])) THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_status) /\ (IF ~((guidance_status_given((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None)) = FALSE)) THEN TRUE ELSE (session_id \in DOMAIN session_guidance_status))))))) /\ ((session_id \in DOMAIN session_guidance_status) /\ (applicable = FALSE) /\ (guidance \in DOMAIN (session_guidance_status)[session_id]) /\ (guidance_status_given((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None)) = FALSE) /\ ((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None) # "NotApplicable")))
+    /\ phase' = "Ready"
+    /\ model_step_count' = model_step_count + 1
+    /\ session_guidance_status' = MapSet(session_guidance_status, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, "NotApplicable"))
+    /\ UnchangedFrame_dba70cb91801255c
+
+
+ObserveGuidanceAtBuildNothingDue(session_id, guidance, version, digest, applicable, born_with, road, creates) ==
+    /\ phase = "Ready"
+    /\ ((IF ~((session_id \in DOMAIN session_guidance_status)) THEN TRUE ELSE (IF ~((applicable = FALSE)) THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_status) /\ (IF ((guidance \in DOMAIN (session_guidance_status)[session_id]) = FALSE) THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_status) /\ (IF guidance_status_given((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None)) THEN TRUE ELSE (session_id \in DOMAIN session_guidance_status))))))) /\ ((session_id \in DOMAIN session_guidance_status) /\ (applicable = FALSE) /\ (IF ((guidance \in DOMAIN (session_guidance_status)[session_id]) = FALSE) THEN TRUE ELSE (IF guidance_status_given((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None)) THEN TRUE ELSE ((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None) = "NotApplicable")))))
+    /\ phase' = "Ready"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_c7bd4476f53ecf0a
+
+
+GiveGuidanceAtRunStart(session_id, guidance, run_start, rendering, road) ==
+    /\ phase = "Ready"
+    /\ ((IF ~((session_id \in DOMAIN session_guidance_status)) THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_status) /\ (IF ~((guidance \in DOMAIN (session_guidance_status)[session_id])) THEN TRUE ELSE (session_id \in DOMAIN session_guidance_status)))) /\ ((session_id \in DOMAIN session_guidance_status) /\ (guidance \in DOMAIN (session_guidance_status)[session_id]) /\ guidance_due_on_road((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None), road)))
+    /\ (run_start = "FreshRun")
+    /\ ((rendering # None) /\ (rendering # Some("")))
+    /\ phase' = "Ready"
+    /\ model_step_count' = model_step_count + 1
+    /\ session_guidance_rendering' = MapSet(session_guidance_rendering, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, rendering))
+    /\ session_guidance_status' = MapSet(session_guidance_status, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, "GivenAtRunStart"))
+    /\ UnchangedFrame_be28398c5bdffd3c
+
+
+GiveGuidanceAtRunStartUnresolved(session_id, guidance, run_start, rendering, road) ==
+    /\ phase = "Ready"
+    /\ ((IF ~((session_id \in DOMAIN session_guidance_status)) THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_status) /\ (IF ~((guidance \in DOMAIN (session_guidance_status)[session_id])) THEN TRUE ELSE (session_id \in DOMAIN session_guidance_status)))) /\ ((session_id \in DOMAIN session_guidance_status) /\ (guidance \in DOMAIN (session_guidance_status)[session_id]) /\ guidance_due_on_road((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None), road) /\ (run_start = "FreshRun") /\ (rendering = None)))
+    /\ phase' = "Ready"
+    /\ model_step_count' = model_step_count + 1
+    /\ session_guidance_status' = MapSet(session_guidance_status, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, "UnavailableUnresolved"))
+    /\ UnchangedFrame_dba70cb91801255c
+
+
+GiveGuidanceAtRunStartNothingDue(session_id, guidance, run_start, rendering, road) ==
+    /\ phase = "Ready"
+    /\ ((IF ~((session_id \in DOMAIN session_guidance_status)) THEN TRUE ELSE (IF (run_start # "FreshRun") THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_status) /\ (IF ((guidance \in DOMAIN (session_guidance_status)[session_id]) = FALSE) THEN TRUE ELSE (session_id \in DOMAIN session_guidance_status))))) /\ ((session_id \in DOMAIN session_guidance_status) /\ (IF (run_start # "FreshRun") THEN TRUE ELSE (IF ((guidance \in DOMAIN (session_guidance_status)[session_id]) = FALSE) THEN TRUE ELSE (guidance_due_on_road((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None), road) = FALSE)))))
+    /\ phase' = "Ready"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_c7bd4476f53ecf0a
+
+
+FoldGuidance(session_id, guidance) ==
+    /\ phase = "Ready"
+    /\ ((IF ~((session_id \in DOMAIN session_guidance_status)) THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_status) /\ (IF ~((guidance \in DOMAIN (session_guidance_status)[session_id])) THEN TRUE ELSE (session_id \in DOMAIN session_guidance_status)))) /\ ((session_id \in DOMAIN session_guidance_status) /\ (guidance \in DOMAIN (session_guidance_status)[session_id]) /\ ((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None) = "GivenAtRunStart")))
+    /\ phase' = "Ready"
+    /\ model_step_count' = model_step_count + 1
+    /\ session_guidance_rendering' = MapSet(session_guidance_rendering, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, None))
+    /\ session_guidance_status' = MapSet(session_guidance_status, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, "DeferredFolded"))
+    /\ UnchangedFrame_be28398c5bdffd3c
+
+
+FoldGuidanceNothingFolded(session_id, guidance) ==
+    /\ phase = "Ready"
+    /\ ((IF ~((session_id \in DOMAIN session_guidance_status)) THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_status) /\ (IF ((guidance \in DOMAIN (session_guidance_status)[session_id]) = FALSE) THEN TRUE ELSE (session_id \in DOMAIN session_guidance_status)))) /\ ((session_id \in DOMAIN session_guidance_status) /\ (IF ((guidance \in DOMAIN (session_guidance_status)[session_id]) = FALSE) THEN TRUE ELSE ((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None) # "GivenAtRunStart"))))
+    /\ phase' = "Ready"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_c7bd4476f53ecf0a
+
+
+CarryGuidanceAtForkOwed(session_id, guidance, carried) ==
+    /\ phase = "Ready"
+    /\ ((IF ~((session_id \in DOMAIN session_guidance_status)) THEN TRUE ELSE (IF ~((carried = FALSE)) THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_status) /\ (IF ~((guidance \in DOMAIN (session_guidance_status)[session_id])) THEN TRUE ELSE (session_id \in DOMAIN session_guidance_status))))) /\ ((session_id \in DOMAIN session_guidance_status) /\ (carried = FALSE) /\ (guidance \in DOMAIN (session_guidance_status)[session_id]) /\ guidance_status_given((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None))))
+    /\ phase' = "Ready"
+    /\ model_step_count' = model_step_count + 1
+    /\ session_guidance_rendering' = MapSet(session_guidance_rendering, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, None))
+    /\ session_guidance_status' = MapSet(session_guidance_status, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, "DeferredAwaitingFirstRun"))
+    /\ UnchangedFrame_be28398c5bdffd3c
+
+
+CarryGuidanceAtForkKept(session_id, guidance, carried) ==
+    /\ phase = "Ready"
+    /\ ((IF ~((session_id \in DOMAIN session_guidance_status)) THEN TRUE ELSE (IF carried THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_status) /\ (IF ((guidance \in DOMAIN (session_guidance_status)[session_id]) = FALSE) THEN TRUE ELSE (session_id \in DOMAIN session_guidance_status))))) /\ ((session_id \in DOMAIN session_guidance_status) /\ (IF carried THEN TRUE ELSE (IF ((guidance \in DOMAIN (session_guidance_status)[session_id]) = FALSE) THEN TRUE ELSE (guidance_status_given((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None)) = FALSE)))))
+    /\ phase' = "Ready"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_c7bd4476f53ecf0a
+
+
+ReplaceGuidancePromptOwed(session_id, guidance, birth_prompt) ==
+    /\ phase = "Ready"
+    /\ ((IF ~((session_id \in DOMAIN session_guidance_status)) THEN TRUE ELSE (IF ~(birth_prompt) THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_status) /\ (IF ~((guidance \in DOMAIN (session_guidance_status)[session_id])) THEN TRUE ELSE (session_id \in DOMAIN session_guidance_status))))) /\ ((session_id \in DOMAIN session_guidance_status) /\ birth_prompt /\ (guidance \in DOMAIN (session_guidance_status)[session_id]) /\ ((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None) = "GivenAtBirth")))
+    /\ phase' = "Ready"
+    /\ model_step_count' = model_step_count + 1
+    /\ session_guidance_status' = MapSet(session_guidance_status, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, "DeferredAwaitingRunStart"))
+    /\ UnchangedFrame_dba70cb91801255c
+
+
+ReplaceGuidancePromptKept(session_id, guidance, birth_prompt) ==
+    /\ phase = "Ready"
+    /\ ((IF ~((session_id \in DOMAIN session_guidance_status)) THEN TRUE ELSE (IF (birth_prompt = FALSE) THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_status) /\ (IF ((guidance \in DOMAIN (session_guidance_status)[session_id]) = FALSE) THEN TRUE ELSE (session_id \in DOMAIN session_guidance_status))))) /\ ((session_id \in DOMAIN session_guidance_status) /\ (IF (birth_prompt = FALSE) THEN TRUE ELSE (IF ((guidance \in DOMAIN (session_guidance_status)[session_id]) = FALSE) THEN TRUE ELSE ((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None) # "GivenAtBirth")))))
+    /\ phase' = "Ready"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_c7bd4476f53ecf0a
+
+
+ObserveGuidanceAtBuildOwedAtFirstRun(session_id, guidance, version, digest, applicable, born_with, road, creates) ==
+    /\ phase = "Ready"
+    /\ ((IF ~((session_id \in DOMAIN session_guidance_status)) THEN TRUE ELSE (IF ~(applicable) THEN TRUE ELSE (IF ~((born_with = FALSE)) THEN TRUE ELSE (IF ~((road # "SkillsUnavailable")) THEN TRUE ELSE (IF ~((version >= 1)) THEN TRUE ELSE (IF ~((digest # "")) THEN TRUE ELSE (IF creates THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_status) /\ (IF ~((guidance \in DOMAIN (session_guidance_status)[session_id])) THEN TRUE ELSE (session_id \in DOMAIN session_guidance_status)))))))))) /\ ((session_id \in DOMAIN session_guidance_status) /\ applicable /\ (born_with = FALSE) /\ (road # "SkillsUnavailable") /\ (version >= 1) /\ (digest # "") /\ (IF creates THEN TRUE ELSE ((guidance \in DOMAIN (session_guidance_status)[session_id]) /\ ((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None) = "DeferredAwaitingFirstRun")))))
+    /\ phase' = "Ready"
+    /\ model_step_count' = model_step_count + 1
+    /\ session_guidance_version' = MapSet(session_guidance_version, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, version))
+    /\ session_guidance_digest' = MapSet(session_guidance_digest, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_digest) THEN Some((IF session_id \in DOMAIN session_guidance_digest THEN session_guidance_digest[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_digest) THEN Some((IF session_id \in DOMAIN session_guidance_digest THEN session_guidance_digest[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, digest))
+    /\ session_guidance_rendering' = MapSet(session_guidance_rendering, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, None))
+    /\ session_guidance_status' = MapSet(session_guidance_status, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, "DeferredAwaitingFirstRun"))
+    /\ UnchangedFrame_a191bdb127527008
+
+
+CloseGuidanceAtRunStartGovernedHost(session_id, guidance, run_start, road) ==
+    /\ phase = "Ready"
+    /\ ((IF ~((session_id \in DOMAIN session_guidance_status)) THEN TRUE ELSE (IF ~((run_start = "FreshRun")) THEN TRUE ELSE (IF ~((road = "GovernedHost")) THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_status) /\ (IF ~((guidance \in DOMAIN (session_guidance_status)[session_id])) THEN TRUE ELSE (session_id \in DOMAIN session_guidance_status)))))) /\ ((session_id \in DOMAIN session_guidance_status) /\ (run_start = "FreshRun") /\ (road = "GovernedHost") /\ (guidance \in DOMAIN (session_guidance_status)[session_id]) /\ guidance_status_closable((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None))))
+    /\ phase' = "Ready"
+    /\ model_step_count' = model_step_count + 1
+    /\ session_guidance_status' = MapSet(session_guidance_status, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, "UnavailableGovernedHost"))
+    /\ UnchangedFrame_dba70cb91801255c
+
+
+CloseGuidanceAtRunStartSkillsUnavailable(session_id, guidance, run_start, road) ==
+    /\ phase = "Ready"
+    /\ ((IF ~((session_id \in DOMAIN session_guidance_status)) THEN TRUE ELSE (IF ~((run_start = "FreshRun")) THEN TRUE ELSE (IF ~((road = "SkillsUnavailable")) THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_status) /\ (IF ~((guidance \in DOMAIN (session_guidance_status)[session_id])) THEN TRUE ELSE (session_id \in DOMAIN session_guidance_status)))))) /\ ((session_id \in DOMAIN session_guidance_status) /\ (run_start = "FreshRun") /\ (road = "SkillsUnavailable") /\ (guidance \in DOMAIN (session_guidance_status)[session_id]) /\ guidance_status_closable((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None))))
+    /\ phase' = "Ready"
+    /\ model_step_count' = model_step_count + 1
+    /\ session_guidance_status' = MapSet(session_guidance_status, session_id, session_document_instruction_slot_after_set((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None), guidance, "UnavailableSkillsUnavailable"))
+    /\ UnchangedFrame_dba70cb91801255c
+
+
+CloseGuidanceAtRunStartNothingClosed(session_id, guidance, run_start, road) ==
+    /\ phase = "Ready"
+    /\ ((IF ~((session_id \in DOMAIN session_guidance_status)) THEN TRUE ELSE (IF (run_start # "FreshRun") THEN TRUE ELSE (IF (road = "Open") THEN TRUE ELSE ((session_id \in DOMAIN session_guidance_status) /\ (IF ((guidance \in DOMAIN (session_guidance_status)[session_id]) = FALSE) THEN TRUE ELSE (session_id \in DOMAIN session_guidance_status)))))) /\ ((session_id \in DOMAIN session_guidance_status) /\ (IF (run_start # "FreshRun") THEN TRUE ELSE (IF (road = "Open") THEN TRUE ELSE (IF ((guidance \in DOMAIN (session_guidance_status)[session_id]) = FALSE) THEN TRUE ELSE (guidance_status_closable((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (session_guidance_status)[session_id]) THEN Some((IF guidance \in DOMAIN (session_guidance_status)[session_id] THEN (session_guidance_status)[session_id][guidance] ELSE None)) ELSE None)["value"] ELSE None)) = FALSE))))))
+    /\ phase' = "Ready"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_c7bd4476f53ecf0a
 
 
 Next ==
@@ -1737,14 +1958,35 @@ Next ==
     \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E mob_id \in StringValues : ReleaseInstructionTargetAlreadyUnowned(session_id, mob_id)
     \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E mob_id \in StringValues : ReleaseInstructionTargetOwnedByOtherMob(session_id, mob_id)
     \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E mob_id \in StringValues : ReleaseInstructionTargetOwnedBySession(session_id, mob_id)
-    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E run_start \in InstructionRunStartValues : \E lowering \in InstructionLoweringValues : \E transcript_is_system_prefix \in BOOLEAN : ResolveRunStartInstructionsApply(session_id, run_start, lowering, transcript_is_system_prefix)
-    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E run_start \in InstructionRunStartValues : \E lowering \in InstructionLoweringValues : \E transcript_is_system_prefix \in BOOLEAN : ResolveRunStartInstructionsNoChange(session_id, run_start, lowering, transcript_is_system_prefix)
-    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E run_start \in InstructionRunStartValues : \E lowering \in InstructionLoweringValues : ResolveRunStartInstructionsDeferredLeadingPrefix(session_id, run_start, lowering, FALSE)
-    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E run_start \in InstructionRunStartValues : \E lowering \in InstructionLoweringValues : \E transcript_is_system_prefix \in BOOLEAN : ResolveRunStartInstructionsDeferredUnavailable(session_id, run_start, lowering, transcript_is_system_prefix)
+    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E run_start \in InstructionRunStartValues : \E lowering \in InstructionLoweringValues : ResolveRunStartInstructionsApply(session_id, run_start, lowering)
+    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E run_start \in InstructionRunStartValues : \E lowering \in InstructionLoweringValues : ResolveRunStartInstructionsNoChange(session_id, run_start, lowering)
+    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E run_start \in InstructionRunStartValues : \E lowering \in InstructionLoweringValues : ResolveRunStartInstructionsDeferredUnavailable(session_id, run_start, lowering)
     \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E lowering \in InstructionLoweringValues : AuthorizeInstructionFoldAtRunStart(session_id, TRUE, lowering)
     \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E at_run_start \in BOOLEAN : \E lowering \in InstructionLoweringValues : AuthorizeInstructionFoldEffective(session_id, at_run_start, lowering)
     \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E rows \in MapStringU64Values : \E retired \in MapStringU64Values : \E head_origin \in MapStringActivationHeadOriginValues : RecoverSessionActivationBodies(session_id, rows, retired, head_origin)
     \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : AuthorizeActivationBodyRetirement(session_id)
+    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E records \in InputSamples_RecoverSessionGuidance_records : \E version \in MapStringU64Values : \E digest \in MapStringStringValues : \E rendering \in MapStringOptionStringValues : \E status \in MapStringGuidanceStatusValues : RecoverSessionGuidance(session_id, records, version, digest, rendering, status)
+    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E guidance \in StringValues : \E version \in 0..2 : \E digest \in StringValues : \E road \in GuidanceBuildRoadValues : \E creates \in BOOLEAN : ObserveGuidanceAtBuildBorn(session_id, guidance, version, digest, TRUE, TRUE, road, creates)
+    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E guidance \in StringValues : \E version \in 0..2 : \E digest \in StringValues : \E road \in GuidanceBuildRoadValues : \E creates \in BOOLEAN : ObserveGuidanceAtBuildHeld(session_id, guidance, version, digest, TRUE, FALSE, road, creates)
+    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E guidance \in StringValues : \E version \in 0..2 : \E digest \in StringValues : \E road \in GuidanceBuildRoadValues : ObserveGuidanceAtBuildOwedAfterFold(session_id, guidance, version, digest, TRUE, FALSE, road, FALSE)
+    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E guidance \in StringValues : \E version \in 0..2 : \E digest \in StringValues : \E road \in GuidanceBuildRoadValues : ObserveGuidanceAtBuildOwed(session_id, guidance, version, digest, TRUE, FALSE, road, FALSE)
+    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E guidance \in StringValues : \E version \in 0..2 : \E digest \in StringValues : \E road \in GuidanceBuildRoadValues : ObserveGuidanceAtBuildGovernedHost(session_id, guidance, version, digest, TRUE, FALSE, road, FALSE)
+    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E guidance \in StringValues : \E version \in 0..2 : \E digest \in StringValues : \E road \in GuidanceBuildRoadValues : \E creates \in BOOLEAN : ObserveGuidanceAtBuildSkillsUnavailable(session_id, guidance, version, digest, TRUE, FALSE, road, creates)
+    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E guidance \in StringValues : \E version \in 0..2 : \E digest \in StringValues : \E born_with \in BOOLEAN : \E road \in GuidanceBuildRoadValues : \E creates \in BOOLEAN : ObserveGuidanceAtBuildNotApplicable(session_id, guidance, version, digest, FALSE, born_with, road, creates)
+    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E guidance \in StringValues : \E version \in 0..2 : \E digest \in StringValues : \E born_with \in BOOLEAN : \E road \in GuidanceBuildRoadValues : \E creates \in BOOLEAN : ObserveGuidanceAtBuildNothingDue(session_id, guidance, version, digest, FALSE, born_with, road, creates)
+    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E guidance \in StringValues : \E run_start \in InstructionRunStartValues : \E rendering \in OptionStringValues : \E road \in GuidanceBuildRoadValues : GiveGuidanceAtRunStart(session_id, guidance, run_start, rendering, road)
+    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E guidance \in StringValues : \E run_start \in InstructionRunStartValues : \E rendering \in OptionStringValues : \E road \in GuidanceBuildRoadValues : GiveGuidanceAtRunStartUnresolved(session_id, guidance, run_start, rendering, road)
+    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E guidance \in StringValues : \E run_start \in InstructionRunStartValues : \E rendering \in OptionStringValues : \E road \in GuidanceBuildRoadValues : GiveGuidanceAtRunStartNothingDue(session_id, guidance, run_start, rendering, road)
+    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E guidance \in StringValues : FoldGuidance(session_id, guidance)
+    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E guidance \in StringValues : FoldGuidanceNothingFolded(session_id, guidance)
+    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E guidance \in StringValues : CarryGuidanceAtForkOwed(session_id, guidance, FALSE)
+    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E guidance \in StringValues : \E carried \in BOOLEAN : CarryGuidanceAtForkKept(session_id, guidance, carried)
+    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E guidance \in StringValues : ReplaceGuidancePromptOwed(session_id, guidance, TRUE)
+    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E guidance \in StringValues : \E birth_prompt \in BOOLEAN : ReplaceGuidancePromptKept(session_id, guidance, birth_prompt)
+    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E guidance \in StringValues : \E version \in 0..2 : \E digest \in StringValues : \E road \in GuidanceBuildRoadValues : \E creates \in BOOLEAN : ObserveGuidanceAtBuildOwedAtFirstRun(session_id, guidance, version, digest, TRUE, FALSE, road, creates)
+    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E guidance \in StringValues : \E run_start \in InstructionRunStartValues : \E road \in GuidanceBuildRoadValues : CloseGuidanceAtRunStartGovernedHost(session_id, guidance, run_start, road)
+    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E guidance \in StringValues : \E run_start \in InstructionRunStartValues : \E road \in GuidanceBuildRoadValues : CloseGuidanceAtRunStartSkillsUnavailable(session_id, guidance, run_start, road)
+    \/ (phase = "Ready") /\ \E session_id \in SessionIdValues : \E guidance \in StringValues : \E run_start \in InstructionRunStartValues : \E road \in GuidanceBuildRoadValues : CloseGuidanceAtRunStartNothingClosed(session_id, guidance, run_start, road)
 
 live_interaction_transcript_binding_is_complete == ((DOMAIN session_live_channel_id = DOMAIN session_live_interaction_id) /\ (DOMAIN session_live_channel_id = DOMAIN session_live_transcript_reconciliation) /\ (DOMAIN session_live_channel_id = DOMAIN session_live_provisional_transcript_present))
 committed_live_transcript_had_provisional_admission == (\A session_id \in DOMAIN session_live_transcript_reconciliation : (IF ((IF (session_id \in DOMAIN session_live_transcript_reconciliation) THEN Some((IF session_id \in DOMAIN session_live_transcript_reconciliation THEN session_live_transcript_reconciliation[session_id] ELSE "None")) ELSE None) # Some("Committed")) THEN TRUE ELSE ((IF (session_id \in DOMAIN session_live_provisional_transcript_present) THEN Some((IF session_id \in DOMAIN session_live_provisional_transcript_present THEN session_live_provisional_transcript_present[session_id] ELSE FALSE)) ELSE None) = Some(TRUE))))
@@ -1757,9 +1999,10 @@ instruction_entry_sequence_covers_effective == (\A session_id \in DOMAIN session
 instruction_mob_owner_names_its_mob == (\A session_id \in DOMAIN session_instruction_owner : (IF (((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_instruction_owner) THEN Some((IF session_id \in DOMAIN session_instruction_owner THEN session_instruction_owner[session_id] ELSE "None")) ELSE None) THEN (IF (session_id \in DOMAIN session_instruction_owner) THEN Some((IF session_id \in DOMAIN session_instruction_owner THEN session_instruction_owner[session_id] ELSE "None")) ELSE None)["value"] ELSE None) = "Mob") /\ ((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_instruction_owner_mob) THEN Some((IF session_id \in DOMAIN session_instruction_owner_mob THEN session_instruction_owner_mob[session_id] ELSE "None")) ELSE None) THEN (IF (session_id \in DOMAIN session_instruction_owner_mob) THEN Some((IF session_id \in DOMAIN session_instruction_owner_mob THEN session_instruction_owner_mob[session_id] ELSE "None")) ELSE None)["value"] ELSE None) # "")) THEN TRUE ELSE (((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_instruction_owner) THEN Some((IF session_id \in DOMAIN session_instruction_owner THEN session_instruction_owner[session_id] ELSE "None")) ELSE None) THEN (IF (session_id \in DOMAIN session_instruction_owner) THEN Some((IF session_id \in DOMAIN session_instruction_owner THEN session_instruction_owner[session_id] ELSE "None")) ELSE None)["value"] ELSE None) # "Mob") /\ ((IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_instruction_owner_mob) THEN Some((IF session_id \in DOMAIN session_instruction_owner_mob THEN session_instruction_owner_mob[session_id] ELSE "None")) ELSE None) THEN (IF (session_id \in DOMAIN session_instruction_owner_mob) THEN Some((IF session_id \in DOMAIN session_instruction_owner_mob THEN session_instruction_owner_mob[session_id] ELSE "None")) ELSE None)["value"] ELSE None) = ""))))
 activation_body_maps_lockstep == ((DOMAIN session_activation_rows = DOMAIN session_activation_retired) /\ (DOMAIN session_activation_rows = DOMAIN session_activation_head_origin) /\ (\A session_id \in DOMAIN session_activation_rows : ((DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) = DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) /\ (DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) = DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_head_origin) THEN Some((IF session_id \in DOMAIN session_activation_head_origin THEN session_activation_head_origin[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_head_origin) THEN Some((IF session_id \in DOMAIN session_activation_head_origin THEN session_activation_head_origin[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) /\ (\A activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) : ((IF "value" \in DOMAIN (IF (activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) THEN Some((IF activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) THEN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)[activation_key] ELSE None)) ELSE None) THEN (IF (activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) THEN Some((IF activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) THEN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)[activation_key] ELSE None)) ELSE None)["value"] ELSE None) >= 1)))))
 activation_effective_body_live == (\A session_id \in DOMAIN session_activation_rows : ((session_id \in DOMAIN session_activation_retired) /\ (session_id \in DOMAIN session_activation_head_origin) /\ (\A activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) : ((activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) /\ (activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_head_origin) THEN Some((IF session_id \in DOMAIN session_activation_head_origin THEN session_activation_head_origin[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_head_origin) THEN Some((IF session_id \in DOMAIN session_activation_head_origin THEN session_activation_head_origin[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) /\ ((IF "value" \in DOMAIN (IF (activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) THEN Some((IF activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) THEN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)[activation_key] ELSE None)) ELSE None) THEN (IF (activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) THEN Some((IF activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) THEN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)[activation_key] ELSE None)) ELSE None)["value"] ELSE None) <= (IF "value" \in DOMAIN (IF (activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) THEN Some((IF activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) THEN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)[activation_key] ELSE None)) ELSE None) THEN (IF (activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) THEN Some((IF activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) THEN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)[activation_key] ELSE None)) ELSE None)["value"] ELSE None)) /\ (IF ((IF "value" \in DOMAIN (IF (activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_head_origin) THEN Some((IF session_id \in DOMAIN session_activation_head_origin THEN session_activation_head_origin[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_head_origin) THEN Some((IF session_id \in DOMAIN session_activation_head_origin THEN session_activation_head_origin[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) THEN Some((IF activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_head_origin) THEN Some((IF session_id \in DOMAIN session_activation_head_origin THEN session_activation_head_origin[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_head_origin) THEN Some((IF session_id \in DOMAIN session_activation_head_origin THEN session_activation_head_origin[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) THEN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_head_origin) THEN Some((IF session_id \in DOMAIN session_activation_head_origin THEN session_activation_head_origin[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_head_origin) THEN Some((IF session_id \in DOMAIN session_activation_head_origin THEN session_activation_head_origin[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)[activation_key] ELSE None)) ELSE None) THEN (IF (activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_head_origin) THEN Some((IF session_id \in DOMAIN session_activation_head_origin THEN session_activation_head_origin[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_head_origin) THEN Some((IF session_id \in DOMAIN session_activation_head_origin THEN session_activation_head_origin[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) THEN Some((IF activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_head_origin) THEN Some((IF session_id \in DOMAIN session_activation_head_origin THEN session_activation_head_origin[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_head_origin) THEN Some((IF session_id \in DOMAIN session_activation_head_origin THEN session_activation_head_origin[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) THEN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_head_origin) THEN Some((IF session_id \in DOMAIN session_activation_head_origin THEN session_activation_head_origin[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_head_origin) THEN Some((IF session_id \in DOMAIN session_activation_head_origin THEN session_activation_head_origin[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)[activation_key] ELSE None)) ELSE None)["value"] ELSE None) # "Own") THEN TRUE ELSE ((IF "value" \in DOMAIN (IF (activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) THEN Some((IF activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) THEN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)[activation_key] ELSE None)) ELSE None) THEN (IF (activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) THEN Some((IF activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) THEN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_retired) THEN Some((IF session_id \in DOMAIN session_activation_retired THEN session_activation_retired[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)[activation_key] ELSE None)) ELSE None)["value"] ELSE None) < (IF "value" \in DOMAIN (IF (activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) THEN Some((IF activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) THEN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)[activation_key] ELSE None)) ELSE None) THEN (IF (activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) THEN Some((IF activation_key \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) THEN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_activation_rows) THEN Some((IF session_id \in DOMAIN session_activation_rows THEN session_activation_rows[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)[activation_key] ELSE None)) ELSE None)["value"] ELSE None)))))))
+guidance_state_maps_lockstep == ((DOMAIN session_guidance_version = DOMAIN session_guidance_digest) /\ (DOMAIN session_guidance_version = DOMAIN session_guidance_rendering) /\ (DOMAIN session_guidance_version = DOMAIN session_guidance_status) /\ (\A session_id \in DOMAIN session_guidance_version : ((DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) = DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_digest) THEN Some((IF session_id \in DOMAIN session_guidance_digest THEN session_guidance_digest[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_digest) THEN Some((IF session_id \in DOMAIN session_guidance_digest THEN session_guidance_digest[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) /\ (DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) = DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) /\ (DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) = DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) /\ (\A guidance \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) : (((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) THEN Some((IF guidance \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) THEN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)[guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) THEN Some((IF guidance \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) THEN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_version) THEN Some((IF session_id \in DOMAIN session_guidance_version THEN session_guidance_version[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)[guidance] ELSE None)) ELSE None)["value"] ELSE None) >= 1) /\ ((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_digest) THEN Some((IF session_id \in DOMAIN session_guidance_digest THEN session_guidance_digest[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_digest) THEN Some((IF session_id \in DOMAIN session_guidance_digest THEN session_guidance_digest[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) THEN Some((IF guidance \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_digest) THEN Some((IF session_id \in DOMAIN session_guidance_digest THEN session_guidance_digest[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_digest) THEN Some((IF session_id \in DOMAIN session_guidance_digest THEN session_guidance_digest[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) THEN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_digest) THEN Some((IF session_id \in DOMAIN session_guidance_digest THEN session_guidance_digest[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_digest) THEN Some((IF session_id \in DOMAIN session_guidance_digest THEN session_guidance_digest[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)[guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_digest) THEN Some((IF session_id \in DOMAIN session_guidance_digest THEN session_guidance_digest[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_digest) THEN Some((IF session_id \in DOMAIN session_guidance_digest THEN session_guidance_digest[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) THEN Some((IF guidance \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_digest) THEN Some((IF session_id \in DOMAIN session_guidance_digest THEN session_guidance_digest[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_digest) THEN Some((IF session_id \in DOMAIN session_guidance_digest THEN session_guidance_digest[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) THEN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_digest) THEN Some((IF session_id \in DOMAIN session_guidance_digest THEN session_guidance_digest[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_digest) THEN Some((IF session_id \in DOMAIN session_guidance_digest THEN session_guidance_digest[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)[guidance] ELSE None)) ELSE None)["value"] ELSE None) # "") /\ (IF ((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) THEN Some((IF guidance \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) THEN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)[guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) THEN Some((IF guidance \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) THEN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)[guidance] ELSE None)) ELSE None)["value"] ELSE None) = None) THEN TRUE ELSE (((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) THEN Some((IF guidance \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) THEN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)[guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) THEN Some((IF guidance \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) THEN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_status) THEN Some((IF session_id \in DOMAIN session_guidance_status THEN session_guidance_status[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)[guidance] ELSE None)) ELSE None)["value"] ELSE None) = "GivenAtRunStart") /\ ((IF "value" \in DOMAIN (IF (guidance \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) THEN Some((IF guidance \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) THEN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)[guidance] ELSE None)) ELSE None) THEN (IF (guidance \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)) THEN Some((IF guidance \in DOMAIN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None) THEN (IF "value" \in DOMAIN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None) THEN (IF (session_id \in DOMAIN session_guidance_rendering) THEN Some((IF session_id \in DOMAIN session_guidance_rendering THEN session_guidance_rendering[session_id] ELSE [x \in {} |-> None])) ELSE None)["value"] ELSE None)[guidance] ELSE None)) ELSE None)["value"] ELSE None) # Some("")))))))))
 
-CiStateConstraint == /\ model_step_count <= 5 /\ Cardinality(DOMAIN session_first_turn_phase) <= 1 /\ Cardinality(DOMAIN session_pending_initial_prompt_present) <= 1 /\ Cardinality(DOMAIN session_pending_tool_results_count) <= 1 /\ Cardinality(DOMAIN session_lifecycle_terminal) <= 1 /\ Cardinality(DOMAIN session_live_channel_id) <= 1 /\ Cardinality(DOMAIN session_live_interaction_id) <= 1 /\ Cardinality(DOMAIN session_live_transcript_reconciliation) <= 1 /\ Cardinality(DOMAIN session_live_provisional_transcript_present) <= 1 /\ Cardinality(DOMAIN session_live_assistant_playback_response_id) <= 1 /\ Cardinality(DOMAIN session_live_assistant_playback_item_id) <= 1 /\ Cardinality(DOMAIN session_live_assistant_playback_content_index) <= 1 /\ Cardinality(DOMAIN session_live_assistant_final_chars) <= 1 /\ Cardinality(DOMAIN session_live_assistant_final_digest) <= 1 /\ Cardinality(DOMAIN session_live_assistant_terminal_observation) <= 1 /\ Cardinality(DOMAIN session_live_assistant_terminal_prefix_chars) <= 1 /\ Cardinality(DOMAIN session_live_assistant_terminal_prefix_digest) <= 1 /\ Cardinality(DOMAIN session_instruction_owner) <= 1 /\ Cardinality(DOMAIN session_instruction_owner_mob) <= 1 /\ Cardinality(DOMAIN session_instruction_target_generation) <= 1 /\ Cardinality(DOMAIN session_instruction_target_revision) <= 1 /\ Cardinality(DOMAIN session_instruction_target_effect) <= 1 /\ Cardinality(DOMAIN session_instruction_target_digest) <= 1 /\ Cardinality(DOMAIN session_instruction_target_bytes) <= 1 /\ Cardinality(DOMAIN session_instruction_effective_revision) <= 1 /\ Cardinality(DOMAIN session_instruction_effective_effect) <= 1 /\ Cardinality(DOMAIN session_instruction_effective_digest) <= 1 /\ Cardinality(DOMAIN session_instruction_effective_bytes) <= 1 /\ Cardinality(DOMAIN session_instruction_effective_generation) <= 1 /\ Cardinality(DOMAIN session_instruction_entry_sequence) <= 1 /\ Cardinality(DOMAIN session_activation_rows) <= 1 /\ Cardinality(DOMAIN session_activation_retired) <= 1 /\ Cardinality(DOMAIN session_activation_head_origin) <= 1
-DeepStateConstraint == /\ model_step_count <= 8 /\ Cardinality(DOMAIN session_first_turn_phase) <= 2 /\ Cardinality(DOMAIN session_pending_initial_prompt_present) <= 2 /\ Cardinality(DOMAIN session_pending_tool_results_count) <= 2 /\ Cardinality(DOMAIN session_lifecycle_terminal) <= 2 /\ Cardinality(DOMAIN session_live_channel_id) <= 2 /\ Cardinality(DOMAIN session_live_interaction_id) <= 2 /\ Cardinality(DOMAIN session_live_transcript_reconciliation) <= 2 /\ Cardinality(DOMAIN session_live_provisional_transcript_present) <= 2 /\ Cardinality(DOMAIN session_live_assistant_playback_response_id) <= 2 /\ Cardinality(DOMAIN session_live_assistant_playback_item_id) <= 2 /\ Cardinality(DOMAIN session_live_assistant_playback_content_index) <= 2 /\ Cardinality(DOMAIN session_live_assistant_final_chars) <= 2 /\ Cardinality(DOMAIN session_live_assistant_final_digest) <= 2 /\ Cardinality(DOMAIN session_live_assistant_terminal_observation) <= 2 /\ Cardinality(DOMAIN session_live_assistant_terminal_prefix_chars) <= 2 /\ Cardinality(DOMAIN session_live_assistant_terminal_prefix_digest) <= 2 /\ Cardinality(DOMAIN session_instruction_owner) <= 2 /\ Cardinality(DOMAIN session_instruction_owner_mob) <= 2 /\ Cardinality(DOMAIN session_instruction_target_generation) <= 2 /\ Cardinality(DOMAIN session_instruction_target_revision) <= 2 /\ Cardinality(DOMAIN session_instruction_target_effect) <= 2 /\ Cardinality(DOMAIN session_instruction_target_digest) <= 2 /\ Cardinality(DOMAIN session_instruction_target_bytes) <= 2 /\ Cardinality(DOMAIN session_instruction_effective_revision) <= 2 /\ Cardinality(DOMAIN session_instruction_effective_effect) <= 2 /\ Cardinality(DOMAIN session_instruction_effective_digest) <= 2 /\ Cardinality(DOMAIN session_instruction_effective_bytes) <= 2 /\ Cardinality(DOMAIN session_instruction_effective_generation) <= 2 /\ Cardinality(DOMAIN session_instruction_entry_sequence) <= 2 /\ Cardinality(DOMAIN session_activation_rows) <= 2 /\ Cardinality(DOMAIN session_activation_retired) <= 2 /\ Cardinality(DOMAIN session_activation_head_origin) <= 2
+CiStateConstraint == /\ model_step_count <= 5 /\ Cardinality(DOMAIN session_first_turn_phase) <= 1 /\ Cardinality(DOMAIN session_pending_initial_prompt_present) <= 1 /\ Cardinality(DOMAIN session_pending_tool_results_count) <= 1 /\ Cardinality(DOMAIN session_lifecycle_terminal) <= 1 /\ Cardinality(DOMAIN session_live_channel_id) <= 1 /\ Cardinality(DOMAIN session_live_interaction_id) <= 1 /\ Cardinality(DOMAIN session_live_transcript_reconciliation) <= 1 /\ Cardinality(DOMAIN session_live_provisional_transcript_present) <= 1 /\ Cardinality(DOMAIN session_live_assistant_playback_response_id) <= 1 /\ Cardinality(DOMAIN session_live_assistant_playback_item_id) <= 1 /\ Cardinality(DOMAIN session_live_assistant_playback_content_index) <= 1 /\ Cardinality(DOMAIN session_live_assistant_final_chars) <= 1 /\ Cardinality(DOMAIN session_live_assistant_final_digest) <= 1 /\ Cardinality(DOMAIN session_live_assistant_terminal_observation) <= 1 /\ Cardinality(DOMAIN session_live_assistant_terminal_prefix_chars) <= 1 /\ Cardinality(DOMAIN session_live_assistant_terminal_prefix_digest) <= 1 /\ Cardinality(DOMAIN session_instruction_owner) <= 1 /\ Cardinality(DOMAIN session_instruction_owner_mob) <= 1 /\ Cardinality(DOMAIN session_instruction_target_generation) <= 1 /\ Cardinality(DOMAIN session_instruction_target_revision) <= 1 /\ Cardinality(DOMAIN session_instruction_target_effect) <= 1 /\ Cardinality(DOMAIN session_instruction_target_digest) <= 1 /\ Cardinality(DOMAIN session_instruction_target_bytes) <= 1 /\ Cardinality(DOMAIN session_instruction_effective_revision) <= 1 /\ Cardinality(DOMAIN session_instruction_effective_effect) <= 1 /\ Cardinality(DOMAIN session_instruction_effective_digest) <= 1 /\ Cardinality(DOMAIN session_instruction_effective_bytes) <= 1 /\ Cardinality(DOMAIN session_instruction_effective_generation) <= 1 /\ Cardinality(DOMAIN session_instruction_entry_sequence) <= 1 /\ Cardinality(DOMAIN session_activation_rows) <= 1 /\ Cardinality(DOMAIN session_activation_retired) <= 1 /\ Cardinality(DOMAIN session_activation_head_origin) <= 1 /\ Cardinality(DOMAIN session_guidance_version) <= 1 /\ Cardinality(DOMAIN session_guidance_digest) <= 1 /\ Cardinality(DOMAIN session_guidance_rendering) <= 1 /\ Cardinality(DOMAIN session_guidance_status) <= 1
+DeepStateConstraint == /\ model_step_count <= 8 /\ Cardinality(DOMAIN session_first_turn_phase) <= 2 /\ Cardinality(DOMAIN session_pending_initial_prompt_present) <= 2 /\ Cardinality(DOMAIN session_pending_tool_results_count) <= 2 /\ Cardinality(DOMAIN session_lifecycle_terminal) <= 2 /\ Cardinality(DOMAIN session_live_channel_id) <= 2 /\ Cardinality(DOMAIN session_live_interaction_id) <= 2 /\ Cardinality(DOMAIN session_live_transcript_reconciliation) <= 2 /\ Cardinality(DOMAIN session_live_provisional_transcript_present) <= 2 /\ Cardinality(DOMAIN session_live_assistant_playback_response_id) <= 2 /\ Cardinality(DOMAIN session_live_assistant_playback_item_id) <= 2 /\ Cardinality(DOMAIN session_live_assistant_playback_content_index) <= 2 /\ Cardinality(DOMAIN session_live_assistant_final_chars) <= 2 /\ Cardinality(DOMAIN session_live_assistant_final_digest) <= 2 /\ Cardinality(DOMAIN session_live_assistant_terminal_observation) <= 2 /\ Cardinality(DOMAIN session_live_assistant_terminal_prefix_chars) <= 2 /\ Cardinality(DOMAIN session_live_assistant_terminal_prefix_digest) <= 2 /\ Cardinality(DOMAIN session_instruction_owner) <= 2 /\ Cardinality(DOMAIN session_instruction_owner_mob) <= 2 /\ Cardinality(DOMAIN session_instruction_target_generation) <= 2 /\ Cardinality(DOMAIN session_instruction_target_revision) <= 2 /\ Cardinality(DOMAIN session_instruction_target_effect) <= 2 /\ Cardinality(DOMAIN session_instruction_target_digest) <= 2 /\ Cardinality(DOMAIN session_instruction_target_bytes) <= 2 /\ Cardinality(DOMAIN session_instruction_effective_revision) <= 2 /\ Cardinality(DOMAIN session_instruction_effective_effect) <= 2 /\ Cardinality(DOMAIN session_instruction_effective_digest) <= 2 /\ Cardinality(DOMAIN session_instruction_effective_bytes) <= 2 /\ Cardinality(DOMAIN session_instruction_effective_generation) <= 2 /\ Cardinality(DOMAIN session_instruction_entry_sequence) <= 2 /\ Cardinality(DOMAIN session_activation_rows) <= 2 /\ Cardinality(DOMAIN session_activation_retired) <= 2 /\ Cardinality(DOMAIN session_activation_head_origin) <= 2 /\ Cardinality(DOMAIN session_guidance_version) <= 2 /\ Cardinality(DOMAIN session_guidance_digest) <= 2 /\ Cardinality(DOMAIN session_guidance_rendering) <= 2 /\ Cardinality(DOMAIN session_guidance_status) <= 2
 
 Spec == Init /\ [][Next]_vars
 
@@ -1774,5 +2017,6 @@ THEOREM Spec => []instruction_entry_sequence_covers_effective
 THEOREM Spec => []instruction_mob_owner_names_its_mob
 THEOREM Spec => []activation_body_maps_lockstep
 THEOREM Spec => []activation_effective_body_live
+THEOREM Spec => []guidance_state_maps_lockstep
 
 =============================================================================

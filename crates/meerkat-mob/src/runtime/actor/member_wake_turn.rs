@@ -45,11 +45,12 @@ use super::member_wake::{
 use super::*;
 use crate::runtime::builder::{
     MemberRestoreCommit, MemberRestorePlan, MemberRestoreProvisionOutcome, MemberSuccessorSearch,
-    PersistedMemberSessionIndex, RecordedContinuity, ResumeMemberRestoreContext,
-    ResumeRestoreCandidate, RetryableRestoreCause, SeatedMemberRestoreOutcome,
-    append_recovered_session_binding, apply_member_restore_plan, member_endpoint_broken_reason,
-    member_endpoint_mismatch_detail, member_restore_failure, provision_durable_member_restore,
-    restore_error_is_retryable, restore_resumed_member,
+    PersistedMemberSessionIndex, RecordedContinuity, RestoreOverlays, RestoreRoster,
+    ResumeMemberRestoreContext, ResumeRestoreCandidate, RetryableRestoreCause,
+    SeatedMemberRestoreOutcome, append_recovered_session_binding, apply_member_restore_plan,
+    member_endpoint_broken_reason, member_endpoint_mismatch_detail, member_restore_failure,
+    provision_durable_member_restore, restore_error_is_retryable, restore_resumed_member,
+    retryable_restore_cause_name, session_limit_refused,
 };
 
 /// The wake one turn runs.
@@ -58,6 +59,64 @@ struct WakeRun {
     identity: AgentIdentity,
     attempt: MemberWakeAttempt,
     cause: mob_dsl::MemberWakeCause,
+    /// Whether a session the service refuses for its limit on sessions with
+    /// live work ends this wake retryable
+    /// ([`wake_retries_at_the_session_limit`]). Decided once, when the
+    /// wake's restore is dispatched; the restore and the plan's error end
+    /// read this one decision.
+    session_limit_is_retryable: bool,
+}
+
+/// Whether a wake opened for `cause` ends retryable when the session service
+/// refuses the member's session for its limit on sessions with live work
+/// ([`session_limit_refused`]). It does when the wake answers a caller (a
+/// host's or a peer's delivery, an operator's request) and the mob owes the
+/// member no boot work (`boot_work_owed`): the caller is told to ask again,
+/// and the member stays Dormant.
+///
+/// Every other wake records the member Broken with the limit as its reason,
+/// as a start's restore pass does, so that the mob itself never opens a wake
+/// again because of the limit. A wake for boot work, or for the wiring of a
+/// placed peer, answers no caller: left for a retry, the mob's own retry of
+/// owed boot work would repeat it for as long as the limit held, and a
+/// member a start built keeps its place until its first run. A member that
+/// owes boot work is the same case one step later, whoever wakes it: every
+/// retryable end arms that retry for it.
+///
+/// An operator's wake is opened for whoever asked for the member by name: a
+/// host (`MobHandle::ensure_member_live`), the revival of a member found not
+/// live (a host's probe, a reload's re-attachment), a peer message that is
+/// to leave from the member's own comms runtime, and, once, the mob itself:
+/// the recovery, right after a start, of a member the start left out. A
+/// member left out because its registration needed a reload owes no boot
+/// work, so at the limit that recovery leaves it Dormant for its next
+/// delivery, where it was recorded Broken; nothing opens that wake again.
+pub(in crate::runtime) fn wake_retries_at_the_session_limit(
+    cause: mob_dsl::MemberWakeCause,
+    boot_work_owed: bool,
+) -> bool {
+    let answers_a_caller = match cause {
+        mob_dsl::MemberWakeCause::HostDelivery
+        | mob_dsl::MemberWakeCause::PeerDelivery
+        | mob_dsl::MemberWakeCause::Operator => true,
+        mob_dsl::MemberWakeCause::Boot | mob_dsl::MemberWakeCause::PlacedPeerWired => false,
+    };
+    answers_a_caller && !boot_work_owed
+}
+
+/// Whether a wake whose plan failed with `error` ends retryable, with its
+/// member Dormant and not Broken: the error clears on its own
+/// ([`restore_error_is_retryable`]), or it is the session service's refusal
+/// for its limit ([`session_limit_refused`]) and the limit ends this wake
+/// retryable (`session_limit_is_retryable`, the wake's own decision,
+/// [`wake_retries_at_the_session_limit`]). Any other failure of the plan
+/// breaks the member.
+pub(in crate::runtime) fn wake_plan_error_is_retryable(
+    session_limit_is_retryable: bool,
+    error: &MobError,
+) -> bool {
+    restore_error_is_retryable(error)
+        || (session_limit_is_retryable && session_limit_refused(error))
 }
 
 /// What rolls back the provision a wake made, captured from its receipt
@@ -245,6 +304,9 @@ struct WakeRestoreInput {
     default_llm_client: Option<Arc<dyn LlmClient>>,
     tool_consequence_policy_registry: Option<Arc<meerkat_core::ToolConsequencePolicyRegistry>>,
     member_build_preparer: Option<Arc<dyn super::super::MemberBuildPreparer>>,
+    /// How long one call of the host's build preparer is awaited: the mob's
+    /// wake bound.
+    host_build_preparation_bound: std::time::Duration,
     /// The read-only view the host's build preparer receives: the launch's
     /// own (the owner's authority), never `tool_handle`'s agent lane.
     host_read_handle: super::super::MobReadHandle,
@@ -270,6 +332,9 @@ struct WakeRestoreInput {
     /// mints the member's session, in its restore step.
     operator_instruction_member_rows: Vec<(String, String, u64)>,
     events: Arc<dyn MobEventStore>,
+    /// The wake's decision for the session limit
+    /// (`WakeRun::session_limit_is_retryable`), for its restore context.
+    session_limit_is_retryable: bool,
 }
 
 /// Test probe of one mob's member wake restores (step B): the members whose
@@ -526,6 +591,13 @@ impl MobActor {
             identity: identity.clone(),
             attempt,
             cause,
+            session_limit_is_retryable: wake_retries_at_the_session_limit(
+                cause,
+                self.dsl_authority
+                    .state()
+                    .member_boot_obligation_owed
+                    .contains_key(&mob_dsl::AgentIdentity::from_domain(&identity)),
+            ),
         };
         self.begin_running_member_wake(&identity, cause, attempt);
 
@@ -635,6 +707,7 @@ impl MobActor {
             default_llm_client: self.default_llm_client.clone(),
             tool_consequence_policy_registry: self.tool_consequence_policy_registry.clone(),
             member_build_preparer: self.member_residency.build_preparer.clone(),
+            host_build_preparation_bound: self.member_residency.wake_timeout,
             host_read_handle: self.member_wakes.host_read_handle.clone(),
             candidate: ResumeRestoreCandidate {
                 entry: entry.clone(),
@@ -653,6 +726,7 @@ impl MobActor {
             operator_instruction_bodies,
             operator_instruction_member_rows,
             events: Arc::clone(&self.events),
+            session_limit_is_retryable: run.session_limit_is_retryable,
         };
         #[cfg(test)]
         let (probe_mob, probe_member) = (self.definition.id.clone(), identity.clone());
@@ -670,7 +744,10 @@ impl MobActor {
                         "the test probe ended this member wake restore at its start".to_string(),
                     ))));
                 }
-                WakeStep::Planned(Box::new(plan_member_wake(input).await))
+                WakeStep::Planned(Box::new(
+                    meerkat_runtime::stack_relief::box_in_own_frame(|| plan_member_wake(input))
+                        .await,
+                ))
             },
         );
     }
@@ -722,6 +799,21 @@ impl MobActor {
             // explicitly so no caller waits on it.
             self.abandon_member_wake(&run, mob_dsl::MemberWakeAbandonKind::Unsettled, None)
                 .await;
+            // A session the provision built stays with the fail-stopped
+            // mob: its listeners are not left bound with their accept held.
+            // The session is found by the roster's member ref, or by the
+            // step's own rollback when it carried one; a session the restore
+            // step was still building when it ended is not found here.
+            meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                self.release_restored_member_listeners(&run.identity)
+            })
+            .await;
+            if let Some(rollback) = &rollback {
+                meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                    release_listeners_of(self.provisioner.as_ref(), &rollback.member_ref)
+                })
+                .await;
+            }
             let _ = self
                 .durable_uncertainty_fail_stop
                 .record(MobError::Internal(
@@ -732,14 +824,25 @@ impl MobActor {
         match step {
             WakeStep::Planned(planned) => match *planned {
                 Ok(plan) => {
-                    self.commit_member_wake_plan(run, plan, settlement.fence.is_current())
-                        .await;
+                    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                        self.commit_member_wake_plan(run, plan, settlement.fence.is_current())
+                    })
+                    .await;
                 }
                 // Work still in flight on the member's session (its
                 // attachment's takeover) or a store that cannot serve it now
-                // never breaks the member: the wake ends retryable.
-                Err(error) if restore_error_is_retryable(&error) => {
-                    self.end_member_wake_retryable(&run, error).await;
+                // never breaks the member: the wake ends retryable. So does
+                // a session the service refused for its limit on sessions
+                // with live work, when this wake answers a caller and its
+                // member owes no boot work: the limit clears when such work
+                // ends, and the caller asks again.
+                Err(error)
+                    if wake_plan_error_is_retryable(run.session_limit_is_retryable, &error) =>
+                {
+                    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                        self.end_member_wake_retryable(&run, error)
+                    })
+                    .await;
                 }
                 Err(error) => self.fail_member_wake(&run, None, &error).await,
             },
@@ -750,8 +853,10 @@ impl MobActor {
                     self.roll_back_member_wake(run, rollback);
                     return;
                 }
-                self.prepare_member_wake_instructions(run, rollback, epoch, own_bodies)
-                    .await;
+                meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                    self.prepare_member_wake_instructions(run, rollback, epoch, own_bodies)
+                })
+                .await;
             }
             WakeStep::InstructionRecord(record) => {
                 if !settlement.fence.is_current()
@@ -762,13 +867,20 @@ impl MobActor {
                     self.roll_back_member_wake(run, rollback);
                     return;
                 }
-                self.settle_member_instructions_recorded_at_wake(&run.identity, record)
-                    .await;
-                self.dispatch_member_wake_readiness(run, rollback).await;
+                meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                    self.settle_member_instructions_recorded_at_wake(&run.identity, record)
+                })
+                .await;
+                meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                    self.dispatch_member_wake_readiness(run, rollback)
+                })
+                .await;
             }
             WakeStep::Ready(result) => {
-                self.member_wake_ready(run, rollback, settlement.fence.is_current(), result)
-                    .await;
+                meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                    self.member_wake_ready(run, rollback, settlement.fence.is_current(), result)
+                })
+                .await;
             }
             WakeStep::Topology {
                 mut topology,
@@ -825,8 +937,10 @@ impl MobActor {
                     )
                     .await;
                 } else {
-                    self.finish_closed_member_wake(&run.identity, run.attempt)
-                        .await;
+                    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                        self.finish_closed_member_wake(&run.identity, run.attempt)
+                    })
+                    .await;
                 }
             }
             WakeStep::Unsettled => {}
@@ -893,6 +1007,14 @@ impl MobActor {
                 return;
             }
             MemberRestorePlan::Seated {
+                outcome: SeatedMemberRestoreOutcome::Retryable { reason, cause },
+                ..
+            } => {
+                self.end_member_wake_for_restore_retry(&run, reason, *cause)
+                    .await;
+                return;
+            }
+            MemberRestorePlan::Seated {
                 outcome: SeatedMemberRestoreOutcome::Provision(provision),
                 ..
             } => match &provision.outcome {
@@ -901,22 +1023,8 @@ impl MobActor {
                     return;
                 }
                 MemberRestoreProvisionOutcome::Retryable { reason, cause } => {
-                    tracing::info!(
-                        mob_id = %self.definition.id,
-                        agent_identity = %run.identity,
-                        ?cause,
-                        %reason,
-                        "the member's wake is to be retried"
-                    );
-                    self.member_wakes.running.remove(&run.attempt);
-                    self.resolve_member_wake_retryable(
-                        &run.identity,
-                        run.attempt,
-                        cause.wake_kind(),
-                        cause.wake_refusal(),
-                        "member_wake_restore_retryable",
-                    )
-                    .await;
+                    self.end_member_wake_for_restore_retry(&run, reason, *cause)
+                        .await;
                     return;
                 }
                 // A session another materialization made live is kept: the
@@ -950,15 +1058,17 @@ impl MobActor {
         if let Some(successor) = successor.as_ref() {
             // The successor repoint is durable history before it is
             // authority (journal first), exactly as a boot repoints.
-            match append_recovered_session_binding(
-                &mut self.dsl_authority,
-                &self.events,
-                &self.definition.id,
-                &entry,
-                successor,
-                None,
-                "member_wake_repoint_missing_member_session_binding",
-            )
+            match meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                append_recovered_session_binding(
+                    &mut self.dsl_authority,
+                    &self.events,
+                    &self.definition.id,
+                    &entry,
+                    successor,
+                    None,
+                    "member_wake_repoint_missing_member_session_binding",
+                )
+            })
             .await
             {
                 Ok(event) => self.roster.write().await.apply_event(&event),
@@ -968,7 +1078,10 @@ impl MobActor {
                 }
             }
         }
-        let applied = self.apply_member_wake_plan(&entry, plan).await;
+        let applied = meerkat_runtime::stack_relief::box_in_own_frame(|| {
+            self.apply_member_wake_plan(&entry, plan)
+        })
+        .await;
         self.publish_machine_state_projection();
         // The plan's seeded inputs ran on the authority directly; realize
         // the member's wake route from the state they left (a successor
@@ -985,7 +1098,11 @@ impl MobActor {
             Ok(()) => {
                 // The turn recorded a per-member failure (its binding or its
                 // runtime binding was refused): Broken, through the machine.
-                match self.restore_failure_for(&run.identity).await {
+                match meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                    self.restore_failure_for(&run.identity)
+                })
+                .await
+                {
                     Some(diagnostic) => {
                         self.roll_back_member_wake_provision(&run, plan_rollback.clone());
                         self.fail_member_wake_with(&run, diagnostic).await;
@@ -1025,13 +1142,18 @@ impl MobActor {
         // before its Ready verdict: a member owed EndpointPending is never
         // Live without one. A registration MobMachine refuses fails the wake.
         if let WakeEndpoint::Record(spec) = endpoint
-            && let Err(error) = self.record_woken_member_endpoint(&run.identity, spec).await
+            && let Err(error) = meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                self.record_woken_member_endpoint(&run.identity, spec)
+            })
+            .await
         {
             self.fail_member_wake(&run, plan_rollback, &error).await;
             return;
         }
-        self.dispatch_member_wake_instructions(run, plan_rollback)
-            .await;
+        meerkat_runtime::stack_relief::box_in_own_frame(|| {
+            self.dispatch_member_wake_instructions(run, plan_rollback)
+        })
+        .await;
     }
 
     /// Apply a plan through `apply_member_restore_plan` over the
@@ -1050,8 +1172,6 @@ impl MobActor {
             .member_wakes
             .continuity
             .slice_for(&entry.agent_identity);
-        let mut roster = self.roster.write().await;
-        let mut retained_overlays = self.per_spawn_external_tools.write().await;
         let mut restored_overlays = BTreeMap::new();
         let mut successor_index = None;
         let mut recovered_without_endpoint = HashSet::new();
@@ -1061,6 +1181,7 @@ impl MobActor {
             definition: &self.definition,
             session_service: &self.session_service,
             provisioner: &self.member_wakes.provisioner,
+            restored_listeners: None,
             active_ids: &no_active_ids,
             recorded_continuity: &continuity,
             spawn_member_customizer: &self.spawn_member_customizer,
@@ -1071,16 +1192,25 @@ impl MobActor {
             default_llm_client: self.default_llm_client.as_ref(),
             tool_consequence_policy_registry: self.tool_consequence_policy_registry.as_ref(),
             member_build_preparer: None,
+            host_build_preparation_bound: self.member_residency.wake_timeout,
             host_read_handle: &self.member_wakes.host_read_handle,
             unreadable_view_is_retryable: false,
+            // Applying a planned restore creates no session.
+            session_limit_is_retryable: false,
             operator_instruction_bodies: &operator_instruction_bodies,
             operator_instruction_journal: None,
             operator_instruction_member_rows: None,
         };
+        // The published forms: each write of the plan takes the roster's or
+        // the overlays' guard for that write alone, so neither stands while
+        // the plan's routed runtime binding request is with the runtime, and
+        // the mob's handles keep reading both.
         let mut commit = MemberRestoreCommit {
             authority: &mut self.dsl_authority,
-            roster: roster.restore_projection_mut(),
-            per_spawn_external_tools_seed: &mut retained_overlays,
+            roster: RestoreRoster::Published(&self.roster),
+            per_spawn_external_tools_seed: RestoreOverlays::Published(
+                &self.per_spawn_external_tools,
+            ),
             restored_overlays: &mut restored_overlays,
             tool_handle: &tool_handle,
             composition_binding: &self.composition_binding,
@@ -1567,6 +1697,21 @@ impl MobActor {
         &mut self,
         run: WakeRun,
         rollback: Option<WakeRollback>,
+        topology: WakeTopology,
+    ) {
+        // The body is built in a frame of its own: a caller holds this
+        // function's arguments and a pointer, not the body's whole future.
+        meerkat_runtime::stack_relief::box_in_own_frame(|| {
+            self.advance_member_wake_topology_body(run, rollback, topology)
+        })
+        .await;
+    }
+
+    /// [`Self::advance_member_wake_topology`]'s body, built in a frame of its own.
+    async fn advance_member_wake_topology_body(
+        &mut self,
+        run: WakeRun,
+        rollback: Option<WakeRollback>,
         mut topology: WakeTopology,
     ) {
         loop {
@@ -1673,7 +1818,22 @@ impl MobActor {
             .await;
             return;
         }
+        self.release_restored_member_listeners(&run.identity).await;
         self.resolve_member_wake_ready(run, rollback).await;
+    }
+
+    /// The topology step restored the woken member's trust rows: the
+    /// listeners its session was built with, bound and with their accept
+    /// held, begin to accept. An envelope a wired peer in another process
+    /// sent since the build waited in the listener's queue and is judged now,
+    /// against the restored rows. A member with no held listener (an
+    /// in-process comms runtime, or none) is left as it is, and so is one
+    /// released before.
+    async fn release_restored_member_listeners(&self, identity: &AgentIdentity) {
+        let Some(entry) = self.roster.read().await.get(identity).cloned() else {
+            return;
+        };
+        release_listeners_of(self.provisioner.as_ref(), &entry.member_ref).await;
     }
 
     /// Waking -> Live, after readiness and topology settled (Live means
@@ -1693,6 +1853,11 @@ impl MobActor {
                 self.member_wakes.running.remove(&run.attempt);
                 self.clear_member_restore_failure(&run.identity).await;
                 self.reset_member_build_preparation_retry(&run.identity);
+                // A wake that bound a session a retryable end had left live
+                // with its inproc route closed opens the route again, before
+                // any caller hears Ready: a peer's send held for this wake
+                // resolves the member's live route next.
+                self.reopen_member_peer_route(&run.identity).await;
                 self.member_wakes
                     .answer(run.attempt, Ok(MemberWakeOutcome::Ready));
                 self.report_member_built_after_wake(&run.identity).await;
@@ -1739,18 +1904,39 @@ impl MobActor {
             return;
         };
         let session_service = Arc::clone(&self.session_service);
-        self.actor_io_tasks
-            .spawn(super::super::member_build_preparer::report_member_built(
+        // How long the host's answer to the report is awaited: the mob's
+        // wake bound.
+        let bound = self.member_residency.wake_timeout;
+        self.spawn_work(
+            "report_member_built_to_host",
+            super::super::member_build_preparer::report_member_built(
                 Some(preparer),
                 session_service,
                 identity.clone(),
                 session_id,
-            ));
+                bound,
+            ),
+        );
     }
 
     /// Resolve `run`'s attempt Broken for `error` (the recorded reason keeps a
     /// host refusal typed), roll back its provision, answer its callers.
     async fn fail_member_wake(
+        &mut self,
+        run: &WakeRun,
+        rollback: Option<WakeRollback>,
+        error: &MobError,
+    ) {
+        // The body is built in a frame of its own: a caller holds this
+        // function's arguments and a pointer, not the body's whole future.
+        meerkat_runtime::stack_relief::box_in_own_frame(|| {
+            self.fail_member_wake_body(run, rollback, error)
+        })
+        .await;
+    }
+
+    /// [`Self::fail_member_wake`]'s body, built in a frame of its own.
+    async fn fail_member_wake_body(
         &mut self,
         run: &WakeRun,
         rollback: Option<WakeRollback>,
@@ -1776,19 +1962,30 @@ impl MobActor {
         self.fail_member_wake_with(run, diagnostic).await;
     }
 
-    /// End `run`'s attempt retryable for a restore error that clears on its
-    /// own ([`restore_error_is_retryable`]): nothing was provisioned, the
-    /// member is Dormant again with its boot obligation owed (its retry joins
-    /// the work still in flight), and its callers get the typed retryable
-    /// refusal. An explicit resume that waits on the member takes that as
-    /// the member's own outcome.
+    /// End `run`'s attempt retryable for a plan error that ends it so
+    /// ([`wake_plan_error_is_retryable`]): a restore error that clears on
+    /// its own ([`restore_error_is_retryable`]), or the session limit's
+    /// refusal at a wake the limit ends retryable. Nothing was provisioned,
+    /// the member is Dormant again, and its callers get the typed retryable
+    /// refusal. A member that owes boot work keeps that obligation, and its
+    /// retry joins the work still in flight; a member refused for the limit
+    /// owes none, so nothing wakes it but its next caller. An explicit
+    /// resume that waits on the member takes that as the member's own
+    /// outcome.
+    ///
+    /// The member is not recorded broken for such an error, so the line
+    /// written here is where its host reads it: a warning each time, with
+    /// the member, the cause and the error's text.
     async fn end_member_wake_retryable(&mut self, run: &WakeRun, error: MobError) {
-        tracing::info!(
+        tracing::warn!(
             mob_id = %self.definition.id,
             agent_identity = %run.identity,
             attempt = run.attempt,
+            cause = retryable_restore_cause_name(&error),
             %error,
-            "the member's restore waits on work in flight or an unavailable store; its wake is retried"
+            "the member's restore could not finish now (work in flight on its session, or a \
+             session service that cannot serve it): its wake is refused for a retry and the \
+             member stays dormant, not broken"
         );
         let cause = RetryableRestoreCause::RestoreUnavailable;
         self.member_wakes.running.remove(&run.attempt);
@@ -1808,9 +2005,69 @@ impl MobActor {
         }
     }
 
+    /// End `run`'s attempt retryable for a restore whose plan says it is to
+    /// be retried (`cause`): nothing was provisioned, the member is Dormant
+    /// again, and its callers get the cause's typed retryable refusal.
+    ///
+    /// The member is not recorded broken for such a cause, and the refusal
+    /// its callers get names no cause, so the line written here is where the
+    /// member's host reads it: a warning each time, with the member, the
+    /// cause and the error's text. The host's own request to prepare the
+    /// build later is its decision, not a fault, and stays at INFO.
+    async fn end_member_wake_for_restore_retry(
+        &mut self,
+        run: &WakeRun,
+        reason: &str,
+        cause: RetryableRestoreCause,
+    ) {
+        if cause == RetryableRestoreCause::BuildPreparation {
+            tracing::info!(
+                mob_id = %self.definition.id,
+                agent_identity = %run.identity,
+                ?cause,
+                %reason,
+                "the member's wake is to be retried"
+            );
+        } else {
+            tracing::warn!(
+                mob_id = %self.definition.id,
+                agent_identity = %run.identity,
+                ?cause,
+                %reason,
+                "the member's restore could not finish now: its wake is refused for a retry \
+                 and the member stays dormant, not broken"
+            );
+        }
+        self.member_wakes.running.remove(&run.attempt);
+        meerkat_runtime::stack_relief::box_in_own_frame(|| {
+            self.resolve_member_wake_retryable(
+                &run.identity,
+                run.attempt,
+                cause.wake_kind(),
+                cause.wake_refusal(),
+                "member_wake_restore_retryable",
+            )
+        })
+        .await;
+    }
+
     /// Resolve `run`'s attempt Broken with `diagnostic` and answer its
     /// callers with the Broken answer.
     async fn fail_member_wake_with(
+        &mut self,
+        run: &WakeRun,
+        diagnostic: super::super::handle::RestoreFailureDiagnostic,
+    ) {
+        // The body is built in a frame of its own: a caller holds this
+        // function's arguments and a pointer, not the body's whole future.
+        meerkat_runtime::stack_relief::box_in_own_frame(|| {
+            self.fail_member_wake_with_body(run, diagnostic)
+        })
+        .await;
+    }
+
+    /// [`Self::fail_member_wake_with`]'s body, built in a frame of its own.
+    async fn fail_member_wake_with_body(
         &mut self,
         run: &WakeRun,
         diagnostic: super::super::handle::RestoreFailureDiagnostic,
@@ -1860,6 +2117,21 @@ impl MobActor {
         kind: mob_dsl::MemberWakeAbandonKind,
         reason: Option<String>,
     ) {
+        // The body is built in a frame of its own: a caller holds this
+        // function's arguments and a pointer, not the body's whole future.
+        meerkat_runtime::stack_relief::box_in_own_frame(|| {
+            self.abandon_member_wake_body(run, kind, reason)
+        })
+        .await;
+    }
+
+    /// [`Self::abandon_member_wake`]'s body, built in a frame of its own.
+    async fn abandon_member_wake_body(
+        &mut self,
+        run: &WakeRun,
+        kind: mob_dsl::MemberWakeAbandonKind,
+        reason: Option<String>,
+    ) {
         let reason_text = reason.clone().unwrap_or_default();
         let verdict = self.apply_member_wake_feedback(
             &run.identity,
@@ -1904,17 +2176,25 @@ impl MobActor {
             let failure = self.member_wake_broken(&run.identity).await;
             self.member_wakes.answer(run.attempt, Err(failure));
         } else {
-            let refusal = match kind {
+            let failure = match kind {
                 mob_dsl::MemberWakeAbandonKind::ReloadRefused => {
-                    crate::MemberWakeRefusal::ResumeGateUnavailable
+                    MemberWakeFailure::Refused(crate::MemberWakeRefusal::ResumeGateUnavailable)
                 }
                 mob_dsl::MemberWakeAbandonKind::Unsettled => {
-                    crate::MemberWakeRefusal::MobUnavailable
+                    MemberWakeFailure::Refused(crate::MemberWakeRefusal::MobUnavailable)
                 }
-                _ => crate::MemberWakeRefusal::WakeTimedOut,
+                // The member's operation owner ended while the wake ran:
+                // what the wake built was refused on the mob's authority
+                // and rolled back. Its callers are told that, as a wake
+                // asked now would be, and not a timeout that did not run
+                // out. MobMachine's own condition for refusing the
+                // member's wake is asked.
+                _ if self.member_held_since_its_operation_owner_ended(&run.identity) => {
+                    MemberWakeFailure::OperationOwnerEnded
+                }
+                _ => MemberWakeFailure::Refused(crate::MemberWakeRefusal::WakeTimedOut),
             };
-            self.member_wakes
-                .answer(run.attempt, Err(MemberWakeFailure::Refused(refusal)));
+            self.member_wakes.answer(run.attempt, Err(failure));
             self.schedule_owed_member_wake_retry(&run.identity);
         }
     }
@@ -1955,6 +2235,9 @@ impl MobActor {
                                 %error,
                                 "a kept seat session's live materialization could not be released"
                             );
+                            // The session stays: its listeners are not left
+                            // bound with their accept held.
+                            release_listeners_of(provisioner.as_ref(), &rollback.member_ref).await;
                             WakeStep::RolledBack { settled: false }
                         }
                     }
@@ -1969,11 +2252,14 @@ impl MobActor {
         let identity = run.identity.clone();
         let provisioner = Arc::clone(&self.provisioner);
         self.dispatch_member_wake_step(run, fence, None, "member_wake_rollback", async move {
-            let provision = rollback.pending(&identity, provisioner);
+            let member_ref = rollback.member_ref.clone();
+            let provision = rollback.pending(&identity, Arc::clone(&provisioner));
             match provision.rollback_retaining_custody().await {
                 Ok(()) => WakeStep::RolledBack { settled: true },
                 Err(retained) => {
                     let _ = retained.abandon("member wake rollback could not settle");
+                    // The provision stays: see the kept seat session above.
+                    release_listeners_of(provisioner.as_ref(), &member_ref).await;
                     WakeStep::RolledBack { settled: false }
                 }
             }
@@ -1990,8 +2276,9 @@ impl MobActor {
         let identity = run.identity.clone();
         let mob_id = self.definition.id.clone();
         // Built in the task, for the reason `roll_back_member_wake` gives.
-        self.actor_io_tasks.spawn(async move {
-            let provision = rollback.pending(&identity, provisioner);
+        self.spawn_work("member_wake_provision_rollback", async move {
+            let member_ref = rollback.member_ref.clone();
+            let provision = rollback.pending(&identity, Arc::clone(&provisioner));
             if let Err(retained) = provision.rollback_retaining_custody().await {
                 let _ = retained.abandon("member wake rollback could not settle");
                 tracing::error!(
@@ -1999,6 +2286,9 @@ impl MobActor {
                     agent_identity = %identity,
                     "a failed member wake could not roll back its provision"
                 );
+                // The provision stays: its listeners are not left bound
+                // with their accept held.
+                release_listeners_of(provisioner.as_ref(), &member_ref).await;
             }
         });
     }
@@ -2038,6 +2328,24 @@ impl MobActor {
             .ok()
             .and_then(|roster| roster.get(identity).cloned())
             .map(|entry| MemberFence::exact(&entry))
+    }
+}
+
+/// Release the listeners of the comms runtime `member_ref` names, if one is
+/// live (`CommsRuntime::release_held_listeners`; a runtime with no held
+/// listener is left as it is). A wake releases its member's listeners when
+/// its topology step has restored the member's trust rows. A wake that ends
+/// otherwise ends the session it built, and the listeners with it; where it
+/// cannot (a rollback that does not settle, a step that ended without its
+/// own result), it releases them here for the session it can name, so they
+/// accept as a session built without the hold does. A session a restore
+/// step was still building when the step ended without its result has no
+/// name here and keeps its listeners held until it ends. The actor's other
+/// rebuilds (an explicit Resume, a registration reload) release through it
+/// where a rollback of theirs does not settle.
+pub(super) async fn release_listeners_of(provisioner: &dyn MobProvisioner, member_ref: &MemberRef) {
+    if let Some(comms) = provisioner.comms_runtime(member_ref).await {
+        comms.release_held_listeners();
     }
 }
 
@@ -2101,6 +2409,7 @@ async fn plan_member_wake(input: WakeRestoreInput) -> Result<WakePlan, MobError>
         default_llm_client,
         tool_consequence_policy_registry,
         member_build_preparer,
+        host_build_preparation_bound,
         host_read_handle,
         candidate,
         base,
@@ -2112,6 +2421,7 @@ async fn plan_member_wake(input: WakeRestoreInput) -> Result<WakePlan, MobError>
         operator_instruction_bodies,
         operator_instruction_member_rows,
         events,
+        session_limit_is_retryable,
     } = input;
     let bridge_session_id = SessionId::parse(&candidate.machine_session_id.0).map_err(|error| {
         MobError::Internal(format!(
@@ -2133,6 +2443,7 @@ async fn plan_member_wake(input: WakeRestoreInput) -> Result<WakePlan, MobError>
         definition: &definition,
         session_service: &session_service,
         provisioner: &provisioner,
+        restored_listeners: None,
         active_ids: &active_ids,
         recorded_continuity: &continuity,
         spawn_member_customizer: &spawn_member_customizer,
@@ -2143,9 +2454,13 @@ async fn plan_member_wake(input: WakeRestoreInput) -> Result<WakePlan, MobError>
         default_llm_client: default_llm_client.as_ref(),
         tool_consequence_policy_registry: tool_consequence_policy_registry.as_ref(),
         member_build_preparer: member_build_preparer.as_ref(),
+        host_build_preparation_bound,
         host_read_handle: &host_read_handle,
         // A view the store cannot serve now ends this wake retryable.
         unreadable_view_is_retryable: true,
+        // So does a session the service refuses for its session limit, when
+        // this wake answers a caller and its member owes no boot work.
+        session_limit_is_retryable,
         operator_instruction_bodies: &operator_instruction_bodies,
         operator_instruction_journal: None,
         operator_instruction_member_rows: Some((
@@ -2217,15 +2532,21 @@ async fn plan_member_wake(input: WakeRestoreInput) -> Result<WakePlan, MobError>
                 entry,
                 &plan,
                 durable_endpoint.as_ref(),
+                base.state(),
             )
             .await
             {
                 Ok(endpoint) => Ok(WakePlan::Restore { plan, endpoint }),
                 Err(reason) => {
                     if let Some(rollback) = WakeRollback::from_plan(&plan) {
-                        let provision = rollback.pending(&entry.agent_identity, provisioner_dyn);
+                        let member_ref = rollback.member_ref.clone();
+                        let provision =
+                            rollback.pending(&entry.agent_identity, Arc::clone(&provisioner_dyn));
                         if let Err(retained) = provision.rollback_retaining_custody().await {
                             let _ = retained.abandon("member wake endpoint mismatch rollback");
+                            // The provision stays: its listeners are not
+                            // left bound with their accept held.
+                            release_listeners_of(provisioner_dyn.as_ref(), &member_ref).await;
                         }
                     }
                     Ok(WakePlan::EndpointMismatch {
@@ -2392,13 +2713,22 @@ fn plan_member_ref(plan: &MemberRestorePlan) -> Option<MemberRef> {
 
 /// Check the woken comms runtime's endpoint against the durable one: a
 /// changed endpoint is refused (the member's peers trust its durable key); a
-/// missing durable one is recorded after the plan applied.
+/// missing durable one is recorded after the plan applied, unless its
+/// transport key is one another member holds in `base_state`, the state the
+/// plan was made on. MobMachine admits a key for one identity, so it would
+/// refuse that endpoint only after the plan applied, with the member's
+/// session bound and, for a seat that built nothing, its born row journaled.
+/// It is refused here instead, as a changed endpoint is, with the reason
+/// that case has: its caller rolls the provision back and nothing of the
+/// plan is applied. The record after the plan still asks MobMachine, for a
+/// holder that appeared since `base_state`.
 async fn check_woken_member_endpoint(
     provisioner: &super::super::provisioner::MultiBackendProvisioner,
     definition: &MobDefinition,
     entry: &RosterEntry,
     plan: &MemberRestorePlan,
     durable: Option<&mob_dsl::MemberPeerEndpoint>,
+    base_state: &mob_dsl::MobMachineState,
 ) -> Result<WakeEndpoint, String> {
     let Some(member_ref) = plan_member_ref(plan) else {
         return Ok(WakeEndpoint::Matches);
@@ -2417,7 +2747,27 @@ async fn check_woken_member_endpoint(
             &member_endpoint_mismatch_detail(&candidate, durable),
         )),
         Some(_) => Ok(WakeEndpoint::Matches),
-        None => Ok(WakeEndpoint::Record(spec)),
+        None => match super::super::builder::member_endpoint_key_holder(
+            base_state,
+            &mob_dsl::AgentIdentity::from_domain(&entry.agent_identity),
+            &candidate,
+        ) {
+            // The reason names the refused member alone; the key's holder is
+            // named in the log.
+            Some(holder) => {
+                super::super::builder::warn_member_endpoint_key_held(
+                    &definition.id,
+                    &entry.agent_identity,
+                    &holder,
+                    &candidate.peer_id.0,
+                    "its wake is refused before its plan is applied",
+                );
+                Err(super::super::builder::member_endpoint_key_held_reason(
+                    &entry.agent_identity,
+                ))
+            }
+            None => Ok(WakeEndpoint::Record(spec)),
+        },
     }
 }
 

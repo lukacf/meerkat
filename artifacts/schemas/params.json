@@ -5628,6 +5628,61 @@
               "member_session_id"
             ],
             "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "V7 host-addressed quiesce of a placed member that is being retired:\nthe host ends the work the member has admitted, detaches its peer\ningress and sends what its session still owes its peers, while those\npeers still trust it. It releases nothing: `ReleaseMember` follows.",
+            "properties": {
+              "agent_identity": {
+                "type": "string"
+              },
+              "binding_generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "command": {
+                "const": "quiesce_member",
+                "type": "string"
+              },
+              "epoch": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "fence_token": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "mob_id": {
+                "description": "Mob scope of the member (host authority facts are mob-keyed).",
+                "type": "string"
+              },
+              "protocol_version": {
+                "$ref": "#/$defs/BridgeProtocolVersion"
+              },
+              "supervisor": {
+                "$ref": "#/$defs/BridgePeerSpec"
+              }
+            },
+            "required": [
+              "command",
+              "supervisor",
+              "epoch",
+              "binding_generation",
+              "protocol_version",
+              "mob_id",
+              "agent_identity",
+              "generation",
+              "fence_token"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -6601,6 +6656,50 @@
           "fence_token"
         ],
         "type": "object"
+      },
+      "BridgeMemberQuiesceOutcome": {
+        "description": "What a `QuiesceMember` left on the member's host.",
+        "oneOf": [
+          {
+            "description": "The member's admitted work is ended, its peer ingress is detached,\nand no answer its session owes a peer is unsent or in flight.",
+            "properties": {
+              "outcome": {
+                "const": "settled",
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcome"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The same, except that a send of an owed answer was still in flight\nwhen the host's bound for those sends passed.",
+            "properties": {
+              "outcome": {
+                "const": "sends_outstanding",
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcome"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The host holds no live session for that residency: there was nothing\nto end and nothing to send.",
+            "properties": {
+              "outcome": {
+                "const": "not_live",
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "BridgeMemberRuntimeState": {
         "description": "Wire projection of a member's runtime state.",
@@ -8242,6 +8341,34 @@
             },
             "required": [
               "result"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Reply to [`BridgeCommand::QuiesceMember`].",
+            "properties": {
+              "agent_identity": {
+                "type": "string"
+              },
+              "generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "outcome": {
+                "$ref": "#/$defs/BridgeMemberQuiesceOutcome"
+              },
+              "result": {
+                "const": "member_quiesced",
+                "type": "string"
+              }
+            },
+            "required": [
+              "result",
+              "agent_identity",
+              "generation",
+              "outcome"
             ],
             "type": "object"
           }
@@ -14456,8 +14583,15 @@
         ]
       },
       "ReasoningEffortRefusal": {
-        "description": "A refused `reasoning_effort` level: what was requested, for which model\nand route, and why. Raised before any provider request is sent.\n\n`route`, `supported` and `facts` are always serialized, as `null` when\nabsent (`facts` is absent exactly when `supported` is). The two\n`conflicting_*` fields are serialized only when present. The `Display`\ntext is for people and is not a contract; read the fields.\n\nNon-exhaustive: a later release can add a field, so code outside this\ncrate reads the fields and does not build the value with a struct\nliteral (a value is read from its wire form).",
+        "description": "A refused `reasoning_effort` level: what was requested, for which model\nand route, and why. Raised before any inference request is sent. (Before a\nrun is refused for a level source that cannot be read, the session's\nclient may bring that source up to date, which can ask the account's own\nendpoints: [`crate::AgentLlmClient::refresh_reasoning_effort_source`].)\n\n`route`, `supported` and `facts` are always serialized, as `null` when\nabsent (`facts` is absent exactly when `supported` is). The two\n`conflicting_*` fields and the optional `cause` and `not_before` diagnostics\nare serialized only when present. The `Display` text is for people and is\nnot a contract; read the fields.\n\nNon-exhaustive: a later release can add a field, so code outside this\ncrate reads the fields and does not build the value with a struct\nliteral (a value is read from its wire form).",
         "properties": {
+          "cause": {
+            "description": "An optional typed account-state cause for unavailable levels.\n`token_exchange_unavailable` describes a held transient exchange outage;\n`token_exchange_refused` a token exchange that was refused while naming\nneither a rate limit nor an action on the account, so nothing says\nwhether a retry passes;\n`new_sign_in_required` means a device sign-in lease requires a new sign-in,\nwithout claiming that a token was refused. Absent cause means cause unknown;\nunknown strings are retained. The built-in Copilot backend reports all\nthree for a device sign-in.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "conflicting_level": {
             "anyOf": [
               {
@@ -14490,6 +14624,14 @@
           "model": {
             "description": "The model the request would use.",
             "type": "string"
+          },
+          "not_before": {
+            "description": "Absolute RFC3339 eligibility time from a stored account deadline,\nwritten in UTC. This is neither a countdown nor a promise that\nretrying then will recover the model list. Presence is tolerant:\nabsent when no time was reported, and absence does not say that no\ndeadline applies. The form is closed: a value that is not an RFC3339\ntimestamp is outside the documented shape, and neither this type nor\nan SDK parser reads a refusal that carries one.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "provider": {
             "$ref": "#/$defs/Provider",
@@ -21983,6 +22125,21 @@
         ],
         "type": "object"
       },
+      "OverdueCatchUp": {
+        "description": "Which overdue occurrences of a schedule fire when several are due at once\ninside the catch-up window, as after an outage. It is a member of the\nschedule's definition beside its misfire policy ([`Schedule::overdue`]),\nwritten through [`ScheduleDefinitionOptions`]; the newest only is a choice\nof a schedule whose policy is [`MisfirePolicy::CatchUpWithin`].\n\nNon-exhaustive: a later release may add a choice. A write refuses a value\nit does not know; an answer of the wire keeps one as it came\n(`meerkat_contracts::wire::OverdueAnswer`).",
+        "oneOf": [
+          {
+            "const": "each",
+            "description": "Each overdue occurrence fires.",
+            "type": "string"
+          },
+          {
+            "const": "latest_only",
+            "description": "Only the newest due occurrence fires. Each older one that is still\npending and was never claimed ends superseded and names the occurrence\nthat replaced it.",
+            "type": "string"
+          }
+        ]
+      },
       "OverlapPolicy": {
         "enum": [
           "allow_concurrent",
@@ -22616,6 +22773,41 @@
           "urgent"
         ],
         "type": "string"
+      },
+      "ScheduleConditionName": {
+        "description": "The name of a condition a schedule's host registered\n([`ScheduleConditionHost`]).\n\nA schedule holds at most one, with its definition\n([`crate::Schedule::condition`]). The name selects among the conditions\nthe host itself registered; it carries no condition text, nothing of it\nis evaluated, and it grants nothing: a name the host did not register is\nrefused when the schedule is written.",
+        "type": "string"
+      },
+      "ScheduleId": {
+        "description": "Opaque identifier for a persisted schedule.",
+        "type": "string"
+      },
+      "ScheduleWakeReference": {
+        "description": "One thing a schedule's wakes name for the turn they wake: a work\nitem (`{\"kind\":\"work_item\",\"id\":...}`), read when the wake is\ndelivered, or a file (`{\"kind\":\"file\",\"path\":...}`), named and not\ncarried. An answer may hold a kind a later release wrote, kept as it\ncame; a write that names another kind is refused.",
+        "properties": {
+          "id": {
+            "description": "The work item's id, for the kind `work_item`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "description": "`work_item` or `file`.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The file's path, for the kind `file`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
       },
       "ScheduledMobAction": {
         "oneOf": [
@@ -23275,8 +23467,28 @@
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "Request payload for schedule/create: a schedule's definition.",
     "properties": {
+      "condition": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ScheduleConditionName"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "The name of a condition the host registered: the host checks it\nbefore each occurrence fires, and an occurrence whose condition is\nnot met ends skipped and never fires."
+      },
       "description": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "expires_at_utc": {
+        "description": "The schedule's expiry: no due time after it fires, and once it has\npassed the schedule reads ended as expired.",
+        "format": "date-time",
         "type": [
           "string",
           "null"
@@ -23304,6 +23516,17 @@
           "null"
         ]
       },
+      "overdue": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/OverdueCatchUp"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Which overdue occurrences fire when several are due at once, beside\na `catch_up_within` misfire policy: each (the default) or the newest\nonly."
+      },
       "overlap_policy": {
         "$ref": "#/$defs/OverlapPolicy",
         "default": "skip_if_running"
@@ -23323,6 +23546,27 @@
           "integer",
           "null"
         ]
+      },
+      "read_at_wake": {
+        "description": "What each wake of the schedule reads for the turn it wakes: work\nitems, read when the wake is delivered as the woken target would\nread them, and files, named and not carried. The prompt is not\nchanged.",
+        "items": {
+          "$ref": "#/$defs/ScheduleWakeReference"
+        },
+        "type": [
+          "array",
+          "null"
+        ]
+      },
+      "successor": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ScheduleId"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "The schedule that takes this one's place once it has expired; the\nexpired schedule's `ended` then names it."
       },
       "target": {
         "$ref": "#/$defs/TargetBinding"
@@ -35396,6 +35640,59 @@
     "title": "MobMemberHistoryParams",
     "type": "object"
   },
+  "MobMemberInboxParams": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Request payload for `mob/member_inbox`.",
+    "properties": {
+      "agent_identity": {
+        "type": "string"
+      },
+      "ended_tail": {
+        "description": "How many of the most recently ended inputs to read. Absent reads 16;\nthe read never gives more than the runtime's maximum of 512.",
+        "format": "uint32",
+        "minimum": 0,
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "mob_id": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "mob_id",
+      "agent_identity"
+    ],
+    "title": "MobMemberInboxParams",
+    "type": "object"
+  },
+  "MobMemberJobParams": {
+    "$defs": {
+      "WireMemberRef": {
+        "description": "Server-resolved opaque handle for a mob member.\n\nEncodes `{mob_id, agent_identity}` as a single base64url-encoded token\nthat callers treat as opaque. The server resolves the current\n`AgentRuntimeId` and fence token against the live mob roster on every\ndispatch — clients never reason about `generation` or `fence_token`\ndirectly.\n\nUse [`WireMemberRef::encode`] to produce a token and\n[`WireMemberRef::decode`] inside an RPC handler to recover the\n`(mob_id, agent_identity)` pair before resolving against the runtime.",
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Request payload for `mob/member_job`: one durable job of one mob member,\nread by member.\n\n`member_ref` is the opaque [`WireMemberRef`] of the member (its mob and\nits identity) and `job_id` the job's id, as a retirement names it or a\njob read returned it. The answer is [`MobMemberJobResult`]: the job as\n`jobs/get` answers it, and why its cancel was requested. A job is\nanswered only when the mob's own records hold its origin session as a\nsession of that member; every other case (an unknown job, a job of\nanother member or another mob, a member or a mob that does not exist, a\ncaller the mob does not let read the member's history) is answered\nexactly as `jobs/get` answers an unknown job id.",
+    "properties": {
+      "job_id": {
+        "type": "string"
+      },
+      "member_ref": {
+        "$ref": "#/$defs/WireMemberRef"
+      }
+    },
+    "required": [
+      "member_ref",
+      "job_id"
+    ],
+    "title": "MobMemberJobParams",
+    "type": "object"
+  },
   "MobMemberLiveChannelParams": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "additionalProperties": false,
@@ -38979,6 +39276,48 @@
       "mob_id"
     ],
     "title": "MobReconcileParams",
+    "type": "object"
+  },
+  "MobReleaseMemberParams": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Request payload for `mob/release_member`: the member to release, and\noptionally the session the caller expects that member to be on.\n\nWithout `expected_session_id` the call is the ordinary release of the\nmember that holds the seat when the call is handled. With it the call\nreleases that member only while the seat's occupant is on exactly that\nsession; when it is not (another member holds the identity now, or the\nseat is empty) the call releases nobody and does nothing else\n(`release: \"stale\"` in the answer). A match is no evidence of an earlier\nrelease: a matching call is a release in its own right, of the member\nthat holds the seat now. A caller that sends the `session_id` of an\nearlier answer here cannot act on a member seated since.",
+    "properties": {
+      "agent_identity": {
+        "type": "string"
+      },
+      "expected_session_id": {
+        "description": "The session the caller expects the member to be on.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "mob_id": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "mob_id",
+      "agent_identity"
+    ],
+    "title": "MobReleaseMemberParams",
+    "type": "object"
+  },
+  "MobReleaseMemberRequest": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Optional request body of the REST release route\n(`POST /mob/{id}/members/{agent_identity}/release`): the expectation of\n[`MobReleaseMemberParams`], for a member the path names.",
+    "properties": {
+      "expected_session_id": {
+        "description": "The session the caller expects the member to be on.",
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "title": "MobReleaseMemberRequest",
     "type": "object"
   },
   "MobRespawnParams": {
@@ -47465,6 +47804,21 @@
     "title": "ScheduleToolCallParams",
     "type": "object"
   },
+  "SessionGuidanceStatusParams": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Request payload for `session/guidance_status`.",
+    "properties": {
+      "session_id": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "session_id"
+    ],
+    "title": "SessionGuidanceStatusParams",
+    "type": "object"
+  },
   "SessionInputStateParams": {
     "$defs": {
       "SessionInputStateSelector": {
@@ -47879,6 +48233,28 @@
       "session_id"
     ],
     "title": "SessionInstructionStatusParams",
+    "type": "object"
+  },
+  "SessionNoActionRecordParams": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Request payload for `session/no_action_record`.",
+    "properties": {
+      "run_id": {
+        "description": "The run the caller asks about. When given, the record is answered\nonly if it is that run's: a record of another run, an earlier one\nincluded, is answered as `record: null`.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "session_id": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "session_id"
+    ],
+    "title": "SessionNoActionRecordParams",
     "type": "object"
   },
   "SessionPeerResponseTerminalParams": {
@@ -49806,6 +50182,21 @@
         ],
         "type": "object"
       },
+      "OverdueCatchUp": {
+        "description": "Which overdue occurrences of a schedule fire when several are due at once\ninside the catch-up window, as after an outage. It is a member of the\nschedule's definition beside its misfire policy ([`Schedule::overdue`]),\nwritten through [`ScheduleDefinitionOptions`]; the newest only is a choice\nof a schedule whose policy is [`MisfirePolicy::CatchUpWithin`].\n\nNon-exhaustive: a later release may add a choice. A write refuses a value\nit does not know; an answer of the wire keeps one as it came\n(`meerkat_contracts::wire::OverdueAnswer`).",
+        "oneOf": [
+          {
+            "const": "each",
+            "description": "Each overdue occurrence fires.",
+            "type": "string"
+          },
+          {
+            "const": "latest_only",
+            "description": "Only the newest due occurrence fires. Each older one that is still\npending and was never claimed ends superseded and names the occurrence\nthat replaced it.",
+            "type": "string"
+          }
+        ]
+      },
       "OverlapPolicy": {
         "enum": [
           "allow_concurrent",
@@ -50439,6 +50830,41 @@
           "urgent"
         ],
         "type": "string"
+      },
+      "ScheduleConditionName": {
+        "description": "The name of a condition a schedule's host registered\n([`ScheduleConditionHost`]).\n\nA schedule holds at most one, with its definition\n([`crate::Schedule::condition`]). The name selects among the conditions\nthe host itself registered; it carries no condition text, nothing of it\nis evaluated, and it grants nothing: a name the host did not register is\nrefused when the schedule is written.",
+        "type": "string"
+      },
+      "ScheduleId": {
+        "description": "Opaque identifier for a persisted schedule.",
+        "type": "string"
+      },
+      "ScheduleWakeReference": {
+        "description": "One thing a schedule's wakes name for the turn they wake: a work\nitem (`{\"kind\":\"work_item\",\"id\":...}`), read when the wake is\ndelivered, or a file (`{\"kind\":\"file\",\"path\":...}`), named and not\ncarried. An answer may hold a kind a later release wrote, kept as it\ncame; a write that names another kind is refused.",
+        "properties": {
+          "id": {
+            "description": "The work item's id, for the kind `work_item`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "description": "`work_item` or `file`.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The file's path, for the kind `file`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
       },
       "ScheduledMobAction": {
         "oneOf": [
@@ -51098,7 +51524,19 @@
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "Request payload for schedule/update.",
     "properties": {
+      "condition": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ScheduleConditionName"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "The schedule's condition: a name sets it, `null` removes it, and\nleaving the member out keeps it. Changing it is no new revision."
+      },
       "description": {
         "type": [
           "string",
@@ -51110,6 +51548,14 @@
         "minimum": 0,
         "type": [
           "integer",
+          "null"
+        ]
+      },
+      "expires_at_utc": {
+        "description": "The schedule's expiry: a time sets or moves it, `null` removes it,\nand leaving the member out keeps it.",
+        "format": "date-time",
+        "type": [
+          "string",
           "null"
         ]
       },
@@ -51148,6 +51594,17 @@
           "null"
         ]
       },
+      "overdue": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/OverdueCatchUp"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Which overdue occurrences fire; leaving the member out keeps the\nchoice."
+      },
       "overlap_policy": {
         "anyOf": [
           {
@@ -51174,8 +51631,29 @@
           "null"
         ]
       },
+      "read_at_wake": {
+        "description": "What each wake of the schedule reads: a list replaces what the\nschedule holds, `null` or an empty list removes it, and leaving the\nmember out keeps it. Changing it is no new revision.",
+        "items": {
+          "$ref": "#/$defs/ScheduleWakeReference"
+        },
+        "type": [
+          "array",
+          "null"
+        ]
+      },
       "schedule_id": {
         "type": "string"
+      },
+      "successor": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ScheduleId"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "The schedule's successor: a schedule id sets it, `null` removes it,\nand leaving the member out keeps it. Changing it is no new revision."
       },
       "target": {
         "anyOf": [
@@ -52228,6 +52706,21 @@
         ],
         "type": "object"
       },
+      "OverdueCatchUp": {
+        "description": "Which overdue occurrences of a schedule fire when several are due at once\ninside the catch-up window, as after an outage. It is a member of the\nschedule's definition beside its misfire policy ([`Schedule::overdue`]),\nwritten through [`ScheduleDefinitionOptions`]; the newest only is a choice\nof a schedule whose policy is [`MisfirePolicy::CatchUpWithin`].\n\nNon-exhaustive: a later release may add a choice. A write refuses a value\nit does not know; an answer of the wire keeps one as it came\n(`meerkat_contracts::wire::OverdueAnswer`).",
+        "oneOf": [
+          {
+            "const": "each",
+            "description": "Each overdue occurrence fires.",
+            "type": "string"
+          },
+          {
+            "const": "latest_only",
+            "description": "Only the newest due occurrence fires. Each older one that is still\npending and was never claimed ends superseded and names the occurrence\nthat replaced it.",
+            "type": "string"
+          }
+        ]
+      },
       "OverlapPolicy": {
         "enum": [
           "allow_concurrent",
@@ -52861,6 +53354,41 @@
           "urgent"
         ],
         "type": "string"
+      },
+      "ScheduleConditionName": {
+        "description": "The name of a condition a schedule's host registered\n([`ScheduleConditionHost`]).\n\nA schedule holds at most one, with its definition\n([`crate::Schedule::condition`]). The name selects among the conditions\nthe host itself registered; it carries no condition text, nothing of it\nis evaluated, and it grants nothing: a name the host did not register is\nrefused when the schedule is written.",
+        "type": "string"
+      },
+      "ScheduleId": {
+        "description": "Opaque identifier for a persisted schedule.",
+        "type": "string"
+      },
+      "ScheduleWakeReference": {
+        "description": "One thing a schedule's wakes name for the turn they wake: a work\nitem (`{\"kind\":\"work_item\",\"id\":...}`), read when the wake is\ndelivered, or a file (`{\"kind\":\"file\",\"path\":...}`), named and not\ncarried. An answer may hold a kind a later release wrote, kept as it\ncame; a write that names another kind is refused.",
+        "properties": {
+          "id": {
+            "description": "The work item's id, for the kind `work_item`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "description": "`work_item` or `file`.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The file's path, for the kind `file`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
       },
       "ScheduledMobAction": {
         "oneOf": [
@@ -53520,7 +54048,19 @@
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "What an update of a schedule states. A member left out keeps what the schedule has.",
     "properties": {
+      "condition": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ScheduleConditionName"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "The schedule's condition: a name sets it, `null` removes it, and\nleaving the member out keeps it. Changing it is no new revision."
+      },
       "description": {
         "type": [
           "string",
@@ -53532,6 +54072,14 @@
         "minimum": 0,
         "type": [
           "integer",
+          "null"
+        ]
+      },
+      "expires_at_utc": {
+        "description": "The schedule's expiry: a time sets or moves it, `null` removes it,\nand leaving the member out keeps it.",
+        "format": "date-time",
+        "type": [
+          "string",
           "null"
         ]
       },
@@ -53570,6 +54118,17 @@
           "null"
         ]
       },
+      "overdue": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/OverdueCatchUp"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Which overdue occurrences fire; leaving the member out keeps the\nchoice."
+      },
       "overlap_policy": {
         "anyOf": [
           {
@@ -53595,6 +54154,27 @@
           "integer",
           "null"
         ]
+      },
+      "read_at_wake": {
+        "description": "What each wake of the schedule reads: a list replaces what the\nschedule holds, `null` or an empty list removes it, and leaving the\nmember out keeps it. Changing it is no new revision.",
+        "items": {
+          "$ref": "#/$defs/ScheduleWakeReference"
+        },
+        "type": [
+          "array",
+          "null"
+        ]
+      },
+      "successor": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ScheduleId"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "The schedule's successor: a schedule id sets it, `null` removes it,\nand leaving the member out keeps it. Changing it is no new revision."
       },
       "target": {
         "anyOf": [
@@ -53881,6 +54461,334 @@
       }
     },
     "title": "WorkItemFilter",
+    "type": "object"
+  },
+  "WorkOrderFilter": {
+    "$defs": {
+      "WorkCounterpartOrderRef": {
+        "description": "The other side's order in a declared exchange, as an opaque reference.\n\nIt names a record in another mob's graph. Core stores it for lookup\nand never reads that graph.",
+        "type": "string"
+      },
+      "WorkCounterpartPartyRef": {
+        "description": "The other side's party in a declared exchange, as an opaque reference.\n\nCore never resolves it, never treats it as a local owner and never\nderives a permission from it. The host supplies it from its\ndeclaration.",
+        "type": "string"
+      },
+      "WorkExchangeId": {
+        "description": "Name of one host-declared exchange between two mobs.\n\nThe host declares exchanges; this id only selects a declared row and\ngrants nothing by itself. An agent may name one; whether the bound\nactor may use it is the host's check. Limited to ASCII letters,\ndigits, `.`, `_` and `-`, so a party's canonical key stays\nunambiguous.",
+        "type": "string"
+      },
+      "WorkOrderDesignation": {
+        "description": "How a request names a party: by what the caller knows, with nothing the\nhost binds.\n\nA designation selects a target and grants nothing. It has no seat and no\ndeclaration generation: the commit pins those from host facts when it\nmakes the [`WorkOrderParty`] of the record, so neither appears in any\nrequest shape and a caller cannot supply one.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "An owner in the order's own realm and namespace, by its owner key.",
+            "properties": {
+              "key": {
+                "$ref": "#/$defs/WorkOwnerKey",
+                "description": "The owner key."
+              },
+              "kind": {
+                "const": "local",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "key"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "The declared other side of a host-declared exchange.",
+            "properties": {
+              "exchange": {
+                "$ref": "#/$defs/WorkExchangeId",
+                "description": "The exchange. The host checks that the bound actor may use it."
+              },
+              "kind": {
+                "const": "counterpart",
+                "type": "string"
+              },
+              "party_ref": {
+                "$ref": "#/$defs/WorkCounterpartPartyRef",
+                "description": "The other side's party, opaque to Core."
+              }
+            },
+            "required": [
+              "kind",
+              "exchange",
+              "party_ref"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkOrderRole": {
+        "description": "The part the bound actor plays in an order, for a read of its own\norders.",
+        "oneOf": [
+          {
+            "const": "acceptor",
+            "description": "The actor is the order's intended acceptor.",
+            "type": "string"
+          },
+          {
+            "const": "offerer",
+            "description": "The actor offered the order.",
+            "type": "string"
+          },
+          {
+            "const": "holder",
+            "description": "The actor holds the order: it accepted it and the order is accepted.",
+            "type": "string"
+          }
+        ]
+      },
+      "WorkOrderState": {
+        "description": "Lifecycle state of an order.\n\nThe transitions are owned by the order's lifecycle machine; this is the\nprojected vocabulary.",
+        "oneOf": [
+          {
+            "const": "offered",
+            "description": "Offered; the intended acceptor has not decided.",
+            "type": "string"
+          },
+          {
+            "const": "accepted",
+            "description": "Accepted; the acceptor holds the subject until closure.",
+            "type": "string"
+          },
+          {
+            "const": "declined",
+            "description": "The intended acceptor declined. Terminal.",
+            "type": "string"
+          },
+          {
+            "const": "withdrawn",
+            "description": "The offer was withdrawn before a decision: by its offerer, or,\nwhere its acceptor is on the other side of an exchange, by that\nside, honouring the offerer's request to take the offer back.\nTerminal.",
+            "type": "string"
+          },
+          {
+            "const": "superseded",
+            "description": "The offerer replaced it with a newer order before a decision.\nTerminal.",
+            "type": "string"
+          },
+          {
+            "const": "expired",
+            "description": "The offer ran out before a decision. Terminal.",
+            "type": "string"
+          },
+          {
+            "const": "closed",
+            "description": "Closed by the acceptor, or handed on. Terminal.",
+            "type": "string"
+          },
+          {
+            "const": "lapsed",
+            "description": "The holder's hold on the subject ended without closure. Terminal.",
+            "type": "string"
+          },
+          {
+            "const": "severed",
+            "description": "The host cut this half of the order: the exchange that carried it\nwas withdrawn, a party's seat ended, or the exchange's protocol was\nclosed. No party decided it. Terminal.",
+            "type": "string"
+          }
+        ]
+      },
+      "WorkOwnerKey": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/WorkOwnerKind"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "WorkOwnerKind": {
+        "enum": [
+          "principal",
+          "agent",
+          "session",
+          "mob",
+          "label"
+        ],
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Selects orders for a read.\n\nA read grants nothing and writes nothing. Like every request shape it\nholds no seat and no declaration generation: `mine` selects by the BOUND\nACTOR'S own party, which the service takes from the actor and compares\nseat included, so `mine` = acceptor with `states` = offered is \"what is\npending for me\" and never lists an order of an earlier seat of the same\nname. `acceptor` and `offerer` select by designation, whatever seat the\nrecord pinned.\n\nStart from [`WorkOrderFilter::default`].",
+    "properties": {
+      "acceptor": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkOrderDesignation"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Orders whose intended acceptor has this designation, in any seat."
+      },
+      "counterpart_order": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkCounterpartOrderRef"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "The order that is the receiving half of this order of the other side."
+      },
+      "cursor": {
+        "description": "Continue after this cursor of an earlier page.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "exchange": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkExchangeId"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Orders that are a half of this exchange."
+      },
+      "item_id": {
+        "description": "Orders about this item.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "limit": {
+        "description": "At most this many orders.",
+        "format": "uint",
+        "minimum": 0,
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "mine": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkOrderRole"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Orders in which the bound actor itself plays this part."
+      },
+      "namespace": {
+        "description": "Namespace; the service's own when absent.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "offerer": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkOrderDesignation"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Orders offered under this designation, in any seat."
+      },
+      "parent_item_id": {
+        "description": "Orders delegated under this parent item.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "realm_id": {
+        "description": "Realm; the service's own when absent.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "states": {
+        "description": "Orders in one of these states; every state when empty.",
+        "items": {
+          "$ref": "#/$defs/WorkOrderState"
+        },
+        "type": "array",
+        "uniqueItems": true
+      }
+    },
+    "title": "WorkOrderFilter",
+    "type": "object"
+  },
+  "WorkOrderIdParams": {
+    "$defs": {
+      "WorkOrderId": {
+        "description": "Identity of one work order within its realm and namespace.\n\nMinted by the service with [`WorkOrderId::generated`] when an offer\ncommits. A caller never chooses it: an offer request has no id field,\nand a later input names the id the offer's receipt returned.",
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Parameters of `workgraph/orders/get`: the order to read.\n\nThe request names no party: the read is made for the party the host\nbound on the server's WorkGraph service, in that service's own scope.",
+    "properties": {
+      "order_id": {
+        "$ref": "#/$defs/WorkOrderId",
+        "description": "The order's id, as an offer's receipt or a page of\n`workgraph/orders/list` returned it."
+      }
+    },
+    "required": [
+      "order_id"
+    ],
+    "title": "WorkOrderIdParams",
+    "type": "object"
+  },
+  "WorkRegisterReadParams": {
+    "$defs": {
+      "WorkResponsibilityId": {
+        "description": "Identity of one responsibility within its realm and namespace.\nMinted by the service when the responsibility is opened or\ndelegated; a caller never chooses it.",
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Parameters of `workgraph/register/read`: the responsibility to read, by\nits id or by the work item it stands for. Exactly one of the two is\ngiven.\n\nThe request names no party: the read is made for the party the host\nbound on the server's register service, in that service's own scope.",
+    "properties": {
+      "responsibility_id": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkResponsibilityId"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "The responsibility, by its id."
+      },
+      "work_id": {
+        "description": "The responsibility, by the work item it stands for.",
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "title": "WorkRegisterReadParams",
     "type": "object"
   }
 }

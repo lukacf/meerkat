@@ -69,6 +69,7 @@ fn parse_identity_restore_concurrency(raw: Option<&str>) -> usize {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod restore_concurrency_tests {
     use super::{
         IDENTITY_RESTORE_CONCURRENCY, IDENTITY_RESTORE_CONCURRENCY_MAX,
@@ -658,27 +659,8 @@ async fn register_roster_metadata(
 ) -> Result<RegisteredRoster, IdentityRuntimeError> {
     IdentityRuntime::validate_roster_uniqueness(roster)?;
 
-    // The topology provider is asked about every identity the runtime
-    // serves: the roster's, and the ones whose record is their row.
-    let served = roster
-        .iter()
-        .chain(also_served.iter())
-        .cloned()
-        .collect::<Vec<_>>();
-    let identities: Vec<AgentIdentity> = served.iter().map(|s| s.identity.clone()).collect();
-
-    let topology_context = TopologyContext { roster: served };
-    let managed_edges = if let Some(tp) = topology_provider {
-        tp.compute_edges(&identities, &topology_context)
-            .await
-            .map_err(|e| IdentityRuntimeError::Internal(format!("topology: {e}")))?
-    } else {
-        Vec::new()
-    };
-    runtime.set_identity_edge_ownership(
-        super::runtime::IdentityEdgeOwnership::for_topology_provider(topology_provider.is_some()),
-    );
-    runtime.set_desired_peer_edges(managed_edges.clone()).await;
+    let managed_edges =
+        roster_managed_edges(runtime, roster, also_served, topology_provider).await?;
 
     let hosted = match pass {
         RosterPass::Default => HostedIdentities::CreateNow,
@@ -706,6 +688,93 @@ async fn register_roster_metadata(
         outcomes: declared.outcomes,
         unlisted: declared.unlisted,
         managed_edges,
+    })
+}
+
+/// The managed peer edges of `roster`, as its topology provider computes
+/// them, kept as the runtime's desired edges, with the edge ownership the
+/// provider's presence decides. The provider is asked about every identity
+/// the runtime serves: the roster's, and the ones whose record is their row
+/// (`also_served`). Core is asked nothing.
+async fn roster_managed_edges(
+    runtime: &IdentityRuntime,
+    roster: &[DurableAgentSpec],
+    also_served: &[DurableAgentSpec],
+    topology_provider: Option<&dyn TopologyProvider>,
+) -> Result<Vec<ManagedPeerEdge>, IdentityRuntimeError> {
+    let served = roster
+        .iter()
+        .chain(also_served.iter())
+        .cloned()
+        .collect::<Vec<_>>();
+    let identities: Vec<AgentIdentity> = served.iter().map(|s| s.identity.clone()).collect();
+
+    let topology_context = TopologyContext { roster: served };
+    let managed_edges = if let Some(tp) = topology_provider {
+        tp.compute_edges(&identities, &topology_context)
+            .await
+            .map_err(|e| IdentityRuntimeError::Internal(format!("topology: {e}")))?
+    } else {
+        Vec::new()
+    };
+    runtime.set_identity_edge_ownership(
+        super::runtime::IdentityEdgeOwnership::for_topology_provider(topology_provider.is_some()),
+    );
+    runtime.set_desired_peer_edges(managed_edges.clone()).await;
+    Ok(managed_edges)
+}
+
+/// A candidate launch's roster pass over a mob that reads stopped
+/// (`IdentityRuntime::candidate_over_stopped_mob`): Core is asked for
+/// nothing. A candidate lifts no stopped mob, and a stopped mob refuses a
+/// declared apply at its opening, so the roster cannot be weighed against
+/// the store: no identity is declared, seated, created, moved, unlisted or
+/// retired, no first-boot row is carried out and no peer edge is
+/// reconciled. Each identity the roster lists is registered for the views,
+/// as a pass registers a listed identity whatever Core answered, and the
+/// desired peer edges are kept in memory. Every identity the pass tracks,
+/// the roster's and the ones served from their rows (`also_served`), is
+/// answered `Refused` with the candidate's deferral
+/// (`DeferredIdentityReason::MobStopped`), so none reads broken: the
+/// authoritative launch lifts the mob and applies the roster.
+pub(crate) async fn defer_roster_over_stopped_mob(
+    runtime: &IdentityRuntime,
+    roster: &[DurableAgentSpec],
+    also_served: &[DurableAgentSpec],
+    topology_provider: Option<&dyn TopologyProvider>,
+) -> Result<RestoreFlowResult, IdentityRuntimeError> {
+    IdentityRuntime::validate_roster_uniqueness(roster)?;
+    let managed_edges =
+        roster_managed_edges(runtime, roster, also_served, topology_provider).await?;
+    for spec in roster {
+        let lifecycle_lock = runtime.lifecycle_lock_for(&spec.identity).await;
+        let _lifecycle_guard = lifecycle_lock.lock().await;
+        runtime.register_locked(spec.clone()).await;
+    }
+    // The roster is registered: the runtime is composed, as after any pass.
+    // Its first composition asks Core to seat nothing here (the same
+    // predicate at that door).
+    runtime.compose_member_builds().await;
+    let mut outcomes = BTreeMap::new();
+    for spec in roster.iter().chain(also_served.iter()) {
+        let error = super::runtime::candidate_mob_stopped(&spec.identity);
+        runtime.defer_bootstrap_identity_on_candidate_refusal(&spec.identity, &error);
+        outcomes.insert(
+            spec.identity.clone(),
+            RestoreOutcome::Refused(Arc::new(error)),
+        );
+    }
+    tracing::info!(
+        deferred = outcomes.len(),
+        "candidate launch: the stored mob reads stopped, so the roster was not weighed against \
+         it; every identity is deferred to the authoritative launch, which lifts the mob and \
+         applies the roster"
+    );
+    Ok(RestoreFlowResult {
+        outcomes,
+        managed_edges,
+        unlisted: BTreeMap::new(),
+        roster_listings_superseded: BTreeSet::new(),
     })
 }
 

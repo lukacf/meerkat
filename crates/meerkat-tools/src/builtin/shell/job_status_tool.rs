@@ -85,9 +85,25 @@ impl BuiltinTool for ShellJobStatusTool {
                 )
             })?;
 
-        let text = job.render_for_model();
-        let value = serde_json::to_value(job)
+        // A job that a limit on running processes holds back also says why
+        // it waits and where it stands. The facts are read beside the job's
+        // value and only for a job that reads queued.
+        let waits = if matches!(job.status, super::types::JobStatus::Queued) {
+            self.job_manager
+                .job_queue(&job_id)
+                .await
+                .map_err(BuiltinToolError::from)?
+        } else {
+            None
+        };
+        let mut text = job.render_for_model();
+        let mut value = serde_json::to_value(job)
             .map_err(|e| BuiltinToolError::execution_failed(e.to_string()))?;
+        if let Some(waits) = waits {
+            text = format!("{text}: {}", waits.render_for_model());
+            value["queue"] = serde_json::to_value(&waits)
+                .map_err(|e| BuiltinToolError::execution_failed(e.to_string()))?;
+        }
         Ok(ToolOutput::JsonRenderedAsText { value, text })
     }
 }
@@ -97,9 +113,9 @@ impl BuiltinTool for ShellJobStatusTool {
 mod tests {
     use super::*;
     use crate::builtin::shell::config::ShellConfig;
-    use serde_json::json;
     #[cfg(feature = "integration-real-tests")]
-    use tempfile::TempDir;
+    use crate::builtin::shell::real_shell_job_fixture::RealShellJobs;
+    use serde_json::json;
 
     // ==================== ShellJobStatusTool Struct Tests ====================
 
@@ -162,15 +178,11 @@ mod tests {
     #[cfg(feature = "integration-real-tests")]
     #[ignore = "integration-real: spawns shell processes"]
     async fn integration_real_shell_job_status_tool_output() {
-        let temp_dir = TempDir::new().unwrap();
-        let mut config = ShellConfig::with_project_root(temp_dir.path().to_path_buf());
-        config.shell = "sh".to_string();
-
-        let manager = Arc::new(JobManager::new(config));
-        let tool = ShellJobStatusTool::new(Arc::clone(&manager));
+        let jobs = RealShellJobs::on_sh();
+        let tool = ShellJobStatusTool::new(Arc::clone(&jobs.manager));
 
         // Spawn a job
-        let job_id = manager.spawn_job("echo test", None, 30).await.unwrap();
+        let job_id = jobs.manager.spawn_job("echo test", None, 30).await.unwrap();
 
         // Get status
         let result = tool
@@ -190,6 +202,25 @@ mod tests {
         // Verify values
         assert_eq!(result["id"], job_id.0);
         assert_eq!(result["command"], "echo test");
+
+        // Once the job has ended, the tool answers with its end: the
+        // command ran on a real shell.
+        jobs.terminal_status(&job_id).await;
+        let ended = tool
+            .call(json!({
+                "job_id": job_id.0
+            }))
+            .await
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(ended["status"]["status"], "completed", "{ended}");
+        assert_eq!(ended["status"]["exit_code"], 0, "{ended}");
+        assert_eq!(
+            ended["status"]["stdout"].as_str().map(str::trim),
+            Some("test"),
+            "{ended}"
+        );
     }
 
     #[tokio::test]

@@ -55,6 +55,8 @@ pub(crate) const FLOW_SYSTEM_MEMBER_ID_PREFIX: &str = "__flow_system_";
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use actor::IdentityStatusProjectionOrder;
+#[cfg(feature = "runtime-adapter")]
+pub(crate) use builder::placed_seat_rows_a_start_would_repair;
 pub(crate) use builder::recover_definition_epoch_authority;
 pub(crate) use builder::recovered_public_phase_from_events;
 
@@ -205,6 +207,7 @@ mod reconcile_cadence_tests {
 }
 
 pub(crate) mod actor;
+mod actor_task_sets;
 mod actor_turn_executor;
 mod admission_close;
 mod approval_branch;
@@ -219,8 +222,9 @@ pub use boot_plan::{
 mod declared_apply;
 pub use declared_apply::{
     DECLARED_APPLY_CHUNK, DeclaredBuild, DeclaredEntry, DeclaredEntryNote, DeclaredEntryOutcome,
-    DeclaredEntryRefusal, DeclaredEntryVerdict, DeclaredRoster, DeclaredRosterOutcome,
-    FirstBootRequest, NotAdoptedReason, UnlistedEntryOutcome,
+    DeclaredEntryPreview, DeclaredEntryRefusal, DeclaredEntryVerdict, DeclaredResume,
+    DeclaredRoster, DeclaredRosterOutcome, DeclaredRosterPreview, FirstBootRequest,
+    NotAdoptedReason, UnlistedEntryOutcome,
 };
 mod dormant_seat;
 pub use dormant_seat::DormantSeatOutcome;
@@ -235,6 +239,7 @@ mod delivery_wait;
 mod disposal;
 #[cfg(feature = "runtime-adapter")]
 mod durable_resume;
+mod member_inbox;
 #[cfg(feature = "runtime-adapter")]
 pub use durable_resume::{DurableResumeGate, DurableResumeRequest, DurableResumeVerdict};
 mod edge_locks;
@@ -273,6 +278,7 @@ mod identity_incarnation_custody;
 mod identity_local_services;
 #[cfg(any(test, feature = "test-support"))]
 mod identity_recovery_test_support;
+mod idle_marks;
 mod lifecycle_observation;
 mod live_actor_binding;
 #[cfg(feature = "openai-live")]
@@ -427,6 +433,9 @@ pub mod turn_executor;
 mod uncertain_durability;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 pub(crate) mod upcall_responder;
+mod work_guard;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+pub mod workgraph_pursuit;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -469,11 +478,33 @@ pub fn mob_scoped_workgraph_service(
         Arc::clone(host_service.store()),
         realm.as_str(),
         host_service.default_namespace().clone(),
-    );
+    )
+    // The host's opt-in to the attention weighing ledger (and the durable
+    // store the host opened) is a fact of the host, not of a realm: the
+    // rescoped copy carries it as the host put it on its service.
+    .with_attention_ledger_host(host_service.attention_ledger_host().clone())
+    // The members' tools run on this value. It takes the host's membership
+    // source, bound to no caller, and never a grant the host set for its
+    // own reads: a host's standing is not a member's. Bound to no caller it
+    // belongs to no audience; a copy bound to a member asks the source.
+    .with_audience_membership_of(host_service);
     // The host's session-to-member resolver (if any) keeps `Session` attention
     // targets under the same realm rule as `Owner` targets on the rescoped copy.
-    Ok(Some(match host_service.attention_realm_resolver() {
+    let scoped = match host_service.attention_realm_resolver() {
         Some(resolver) => scoped.with_attention_realm_resolver(resolver),
+        None => scoped,
+    };
+    // The host's commit observer (if any) is told of the writes made through
+    // the rescoped copy too: a mob's members and its host write there.
+    let scoped = match host_service.commit_observer() {
+        Some(observer) => scoped.with_commit_observer(observer),
+        None => scoped,
+    };
+    // The host's source of start-time passes (if any) answers the goal
+    // status read of the rescoped copy too: the read of a mob's goal is
+    // made there, and the pass was made for that mob's realm.
+    Ok(Some(match host_service.attention_start_pass_source() {
+        Some(source) => scoped.with_attention_start_pass_source(source),
         None => scoped,
     }))
 }
@@ -483,14 +514,15 @@ use tools::compose_external_tools_for_profile;
 
 pub use crate::roster::{MobMemberKickoffPhase, MobMemberKickoffSnapshot};
 pub use admission_close::{
-    CloseIfIdleOutcome, MobAdmissionCloseReason, MobBusy, MobIdleObservation,
+    CloseIfIdleOutcome, MobAccountedWork, MobAdmissionCloseReason, MobBusy, MobFinished,
+    MobIdleObservation, MobMachineHeld, MobStanding, MobUnknownCause, MobUnread,
 };
-pub(crate) use builder::owner_bridge_binding_from_history;
+pub(crate) use builder::owner_bridge_lifecycle_from_history;
 pub(crate) use builder::recovered_lifecycle_quiesce_intent;
 pub use builder::{
     ControllingAcceptorConfig, LocalMemberAcceptorMaterialSource, MemberAcceptorRegistration,
 };
-pub use builder::{MobBeforeActivation, MobBuilder};
+pub use builder::{MobBeforeActivation, MobBuilder, MobCreateFailure};
 pub use builder::{
     StartAdmittedDestroyCustody, StartAdmittedDestroyCustodyWatch, start_admitted_destroy_custody,
 };
@@ -498,21 +530,23 @@ pub use delegation::{
     BOUNDED_DELEGATION_REPORT_INSTRUCTION_V1, DelegationCancellationHandle,
     DelegationExecutionError, DelegationExecutionHandle, DelegationExecutionOutcome,
     DelegationExecutionRequest, DelegationExecutionService, DelegationExecutionSource,
-    DelegationHelperEnd, DelegationHelperEnded, DelegationMemberOptions, DelegationParentContext,
-    DelegationRunBounds, DelegationRunFailure, DelegationTerminalizedExecution,
-    DelegationTurnTerminal, LiveDelegationTerminalEvidence, render_bounded_delegation_task,
+    DelegationHelperEnd, DelegationHelperEnded, DelegationHelperRetirement,
+    DelegationMemberOptions, DelegationParentContext, DelegationRunBounds, DelegationRunFailure,
+    DelegationTerminalizedExecution, DelegationTurnTerminal, LiveDelegationTerminalEvidence,
+    render_bounded_delegation_task,
 };
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use delegation::{
     helper_tool_bound_slot_for_test, hold_delegation_limit_for_test,
-    hold_delegation_start_for_test, lose_delegation_run_for_test,
+    hold_delegation_retirement_for_test, hold_delegation_start_for_test,
+    hold_delegation_terminal_for_test, lose_delegation_run_for_test,
 };
 pub use delivery_scope::{
     DeliveryScopeDecodeError, LineageSteps, MEMBER_DELIVERY_SCOPE_VERSION, MemberBinding,
     MemberBindingHistory, MemberBindingHistoryReadError, MemberBindingState, MemberDeliveryScope,
-    MemberIdentityManagement, ScopeIncarnation, ScopedRecoveryUnresolved, ScopedWorkRecovery,
-    ScopedWorkState,
+    MemberIdentityManagement, MemberSessionObservation, ScopeIncarnation, ScopedRecoveryUnresolved,
+    ScopedWorkRecovery, ScopedWorkState,
 };
 #[cfg(all(feature = "runtime-adapter", any(test, feature = "test-support")))]
 #[doc(hidden)]
@@ -528,7 +562,12 @@ pub use fork_build::{ForkBuildInheritance, ForkOverlayOrigin};
 pub use forked_participant_routing::{
     AttachedForkedParticipantLease, AttachedForkedParticipantSpawn, ForkedParticipantCreateRequest,
 };
+pub use handle::MemberGenerationEnd;
+pub use handle::MemberReleaseDetail;
+pub use handle::OwnerArchiveCleanupClear;
+pub use handle::OwnerBridgeSessionLifecycle;
 pub use handle::OwnerBridgeSessionLifecycleAuthority;
+pub use handle::RosterGuard;
 pub use handle::{
     AdaptiveDriverCapability, AdaptiveLayerAdmission, AdaptiveLayerAdmissionRequest,
     AdaptiveLayerAttempt, AdaptiveLayerDisposition, AdaptiveLayerPhaseView,
@@ -548,9 +587,10 @@ pub use handle::{
     GovernedInputCustody, HELPER_RESULT_TRUNCATION_MARKER, HelperOptions, HelperResult,
     HostBindReport, HostBindRequest, HostCapabilityReport, HostRevokeReport,
     InitializeAdaptiveRunRequest, MEMBER_ADMISSION_LANE_CAPACITY, MEMBER_RELOAD_TOTAL_TIMEOUT,
-    MemberAdmissionBacklogGauge, MemberAdmissionBacklogSnapshot, MemberBoundedTurnResult,
-    MemberDeliveryReceipt, MemberHandle, MemberInputAdmission, MemberLifecycleSettlement,
-    MemberPreviewUnavailable, MemberReloadDisposition, MemberReloadOutcome, MemberReloadRefusal,
+    MemberAdmissionBacklogGauge, MemberAdmissionBacklogSnapshot, MemberAdmissionLimits,
+    MemberBoundedTurnResult, MemberDeliveryReceipt, MemberHandle, MemberHealthClass,
+    MemberInputAdmission, MemberLifecycleSettlement, MemberPreviewUnavailable, MemberProgressEvent,
+    MemberProgressSnapshot, MemberReloadDisposition, MemberReloadOutcome, MemberReloadRefusal,
     MemberRespawnReceipt, MemberRunState, MemberTargetAbsence, MemberTurnEventSender,
     MemberTurnHandle, MemberTurnOptions, MobActorTaskWait, MobActorTaskWatch, MobDestroyError,
     MobDestroyMemberRefusal, MobDestroyReport, MobEventsSubscription, MobEventsSubscriptionConfig,
@@ -558,12 +598,13 @@ pub use handle::{
     MobMemberEndpointStatus, MobMemberListEntry, MobMemberPeerEndpoint, MobMemberSnapshot,
     MobMemberStatus, MobPeerConnectivitySnapshot, MobRespawnError, MobSpawnManyFailure,
     MobUnreachablePeer, MobWireMembersBatchReport, OwnedMemberTargetAdmission, PeerMessageReceipt,
-    PeerTarget, PreviousMemberCleanupReport, ResumedMemberView, SpawnContinuityIntent,
-    SpawnCustomizationContext, SpawnMemberAdmission, SpawnMemberAdmissionObservations,
-    SpawnMemberCustomizer, SpawnMemberCustomizerChain, SpawnMemberSpec, SpawnResult, SpawnSource,
-    SpawnSystemPromptOverride, SpawnToolAdmission, SupervisorRotationReport, WithheldToolBundle,
-    WorkAdmissionStage, WorkBoundedTurnResult, WorkDeliveryReceipt, WorkTurnHandle,
-    mob_error_wire_code, profile_to_wire, stored_realm_profile_to_wire,
+    PeerTarget, PreviousMemberCleanupReport, ResumedMemberView, ScheduledWakeContext,
+    SpawnContinuityIntent, SpawnCustomizationContext, SpawnMemberAdmission,
+    SpawnMemberAdmissionObservations, SpawnMemberCustomizer, SpawnMemberCustomizerChain,
+    SpawnMemberSpec, SpawnResult, SpawnSource, SpawnSystemPromptOverride, SpawnToolAdmission,
+    SupervisorRotationReport, WithheldToolBundle, WorkAdmissionStage, WorkBoundedTurnResult,
+    WorkDeliveryReceipt, WorkTurnHandle, mob_error_wire_code, profile_to_wire,
+    stored_realm_profile_to_wire,
 };
 pub(crate) use handle::{
     CanonicalOpsOwnerContext, ExactTurnCompletionSender, FlowOperationCustody, MemberSpawnReceipt,
@@ -577,10 +618,10 @@ pub use identity_entry::{
     EntryStanding, HistoryUnavailable, HostPreparationCause, IDENTITY_ENTRY_PAGE_MAX,
     IdentityCensus, IdentityEntryOrigin, IdentityEntryPage, IdentityEntryRead, IdentityEntryView,
     IdentityLife, IdentityRecordCensus, IdentityRecordRows, IdentityRecordRowsReadError,
-    IdentityTombstonePage, LegacyIdentityEntryAdoption, MemberBrokenFact, MemberLifecycleEvent,
-    MemberLifecyclePage, MemberLifecycleRecord, MemberRetirementCause, MobJournalCursor,
-    RetiredRotation, SeatRotation, SeatedMember, UnseatedEntryCause, UnseatedEntryCounts,
-    WorkerMember,
+    IdentityStoreRowCensus, IdentityTombstonePage, LegacyIdentityEntryAdoption, MemberBrokenFact,
+    MemberLifecycleEvent, MemberLifecyclePage, MemberLifecycleRecord, MemberRetirementCause,
+    MobJournalCursor, RetiredRotation, SeatRotation, SeatedMember, UnseatedEntryCause,
+    UnseatedEntryCounts, WorkerMember,
 };
 pub use identity_local_services::{
     IdentityLocalExternalToolsError, IdentityLocalExternalToolsProvider,
@@ -601,6 +642,11 @@ pub use member_build_preparer::{
     MemberBuildPreparer, MemberBuildReport,
 };
 pub use member_history_proxy::MemberHistoryPageDomain;
+pub use member_inbox::{
+    MemberInboxArriving, MemberInboxCompleteness, MemberInboxDelivered, MemberInboxInput,
+    MemberInboxRead, MemberInboxSender, MemberInboxSenderCounts, MemberInboxSight,
+    MemberInboxUnread, MemberInputCause, MemberInputCauseShown, MemberInputReplaced,
+};
 pub use member_live_proxy::MemberLiveStatusDomain;
 pub use member_wake_config::MemberWakeRetryBackoff;
 #[cfg(feature = "runtime-adapter")]

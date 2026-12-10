@@ -18,6 +18,10 @@ trait FindDispatchProbe: Send + Sync {
 
 const CALL: &str = "controller-only-find-and-install";
 
+/// A control around the provider's handling of the first request: it runs
+/// the handling it is given, once.
+type AroundFirstRequest = Box<dyn FnOnce(&mut dyn FnMut()) + Send>;
+
 pub(super) struct Script {
     tools: InstalledAcquisitionTools,
     dispatch: Arc<ObservedLeaf>,
@@ -28,6 +32,15 @@ pub(super) struct Script {
     hold_first_response: bool,
     first_response_entered: tokio::sync::Notify,
     first_response_release: tokio::sync::Semaphore,
+    // Whether the first response's hold was entered. A request prepared
+    // again for the first model operation is the same model call and is
+    // not held a second time.
+    first_response_held: AtomicBool,
+    // The requests prepared so far for the first model operation.
+    first_requests: AtomicUsize,
+    // A control's action around the provider's handling of the first
+    // request, taken by that request.
+    around_first_request: Mutex<Option<AroundFirstRequest>>,
     // Fresh Finds the original's model makes after its first, one per later
     // model call of the same turn, in order, each once released.
     fresh_finds: Mutex<std::collections::VecDeque<String>>,
@@ -114,6 +127,9 @@ impl Script {
             hold_first_response,
             first_response_entered: tokio::sync::Notify::new(),
             first_response_release: tokio::sync::Semaphore::new(0),
+            first_response_held: AtomicBool::new(false),
+            first_requests: AtomicUsize::new(0),
+            around_first_request: Mutex::new(None),
             fresh_finds: Mutex::new(std::collections::VecDeque::new()),
             fresh_release: tokio::sync::Semaphore::new(0),
             fresh_served: Mutex::new(std::collections::HashMap::new()),
@@ -151,6 +167,28 @@ impl Script {
         }
         Some(fresh)
     }
+    /// Run `around` once, around the provider's handling of the original's
+    /// first model request: it is given that handling and runs it. A
+    /// control uses it to have the first request refused before any
+    /// response (an owner change in progress while the provider prepares
+    /// it), so that Core prepares the same model operation again.
+    pub(super) fn around_first_request(
+        &self,
+        around: impl FnOnce(&mut dyn FnMut()) + Send + 'static,
+    ) {
+        assert!(
+            self.around_first_request
+                .lock()
+                .unwrap()
+                .replace(Box::new(around))
+                .is_none()
+        );
+    }
+    /// The requests prepared so far for the first model operation: one,
+    /// and one more for each time Core prepared it again.
+    pub(super) fn first_requests(&self) -> usize {
+        self.first_requests.load(Ordering::SeqCst)
+    }
     /// Let the next armed fresh Find be made.
     pub(super) fn release_fresh_find(&self) {
         self.fresh_release.add_permits(1);
@@ -179,7 +217,7 @@ impl Script {
         Arc::new(AcquisitionResponse {
             inner,
             script: self.clone(),
-            first: AtomicBool::new(true),
+            first: Mutex::new(None),
         })
     }
 }
@@ -395,7 +433,11 @@ fn observe_dispatch<'a, T>(
 struct AcquisitionResponse {
     inner: Arc<dyn LlmClient>,
     script: Arc<Script>,
-    first: AtomicBool,
+    // The model operation of the first request prepared through this
+    // provider, the original's first model call, once that request came.
+    // The inner `None` is a first request that carried no authorization:
+    // no later request can be told to be the same model call.
+    first: Mutex<Option<Option<String>>>,
 }
 #[async_trait]
 impl LlmClient for AcquisitionResponse {
@@ -418,7 +460,33 @@ impl LlmClient for AcquisitionResponse {
         self.inner.stream(request)
     }
     fn stream_prepared<'a>(&'a self, request: &'a PreparedLlmRequest) -> LlmStream<'a> {
-        let first = self.first.swap(false, Ordering::SeqCst);
+        let operation = request
+            .authorization()
+            .map(|authorization| authorization.operation_id().to_string());
+        // The first Find is the response to the original's first model call,
+        // served by model operation like the fresh ones. Core prepares a
+        // request again for the same model operation when its attempt was
+        // refused before any response: an owner change of the work's own
+        // publication (the first input's custody settling, another
+        // original's binding) met while the provider prepared it is a
+        // refusal to rebuild, which Core waits out and rebuilds. That
+        // attempt is the same model call and makes the same first Find; a
+        // script that served the Find to the first physical request only
+        // answered the rebuilt one with the plain answer, and the turn
+        // completed with no Find.
+        let first = {
+            let mut first = self.first.lock().unwrap();
+            match first.as_ref() {
+                None => {
+                    *first = Some(operation.clone());
+                    true
+                }
+                Some(served) => operation.is_some() && *served == operation,
+            }
+        };
+        if first {
+            self.script.first_requests.fetch_add(1, Ordering::SeqCst);
+        }
         // A fresh Find armed for a later model call of the original's turn,
         // served by model operation; a helper's request (it offers the setup
         // report) never makes one.
@@ -430,11 +498,7 @@ impl LlmClient for AcquisitionResponse {
         let fresh = if first || !original {
             None
         } else {
-            self.script.fresh_for(
-                request
-                    .authorization()
-                    .map(|authorization| authorization.operation_id().to_string()),
-            )
+            self.script.fresh_for(operation)
         };
         if !first {
             // Each of the turn's Find results, its first and its fresh ones,
@@ -456,7 +520,19 @@ impl LlmClient for AcquisitionResponse {
         }
         // The underlying provider still consumes native authorization, checks
         // currentness, and records physical model entry/outcome for every call.
-        let stream = self.inner.stream_prepared(request);
+        let around = if first {
+            self.script.around_first_request.lock().unwrap().take()
+        } else {
+            None
+        };
+        let stream = match around {
+            Some(around) => {
+                let mut stream = None;
+                around(&mut || stream = Some(self.inner.stream_prepared(request)));
+                stream.expect("the control ran the first request's handling")
+            }
+            None => self.inner.stream_prepared(request),
+        };
         let (call, released) = match (first, fresh) {
             (true, _) => (CALL.to_owned(), None),
             (false, Some((fresh, released))) => (fresh, Some(released)),
@@ -465,7 +541,10 @@ impl LlmClient for AcquisitionResponse {
         let script = self.script.clone();
         Box::pin(
             futures::stream::once(async move {
-                if first && script.hold_first_response {
+                if first
+                    && script.hold_first_response
+                    && !script.first_response_held.swap(true, Ordering::SeqCst)
+                {
                     // Hold only physical scripted output. Native authorization and
                     // input admission remain on their ordinary owner paths.
                     script.first_response_entered.notify_one();

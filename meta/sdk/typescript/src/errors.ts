@@ -315,6 +315,47 @@ export const TOOL_GRANT_REQUEST_REFUSAL_KINDS: ReadonlySet<string> = new Set([
   "invalid_page_limit",
 ]);
 /**
+ * `meta/gating/decide` refused a request for an open question set or alert
+ * that is at fault in one field (JSON-RPC invalid params, `-32602`); nothing
+ * was decided or recorded, and the same `pending_id` takes the corrected
+ * request. The error data is
+ * `{kind: DECISION_FIELD_INVALID_KIND, field: {name, ...}, reason}`.
+ */
+export const DECISION_FIELD_INVALID_KIND = "decision_field_invalid" as const;
+const DECISION_FIELD_NAME_TOKENS = [
+  "decision",
+  "presented_digest",
+  "answers",
+  "answer",
+  "approver_id",
+  "reason",
+] as const;
+/** One field such a refusal names. */
+export type DecisionFieldName = (typeof DECISION_FIELD_NAME_TOKENS)[number];
+/**
+ * The fields such a refusal names, a closed vocabulary: a new field is a
+ * breaking change. `answer` is one entry of `answers` and carries the
+ * `question_id` it answers.
+ */
+export const DECISION_FIELD_NAMES: ReadonlySet<string> = new Set(DECISION_FIELD_NAME_TOKENS);
+const DECISION_FIELD_REASON_TOKENS = [
+  "required",
+  "malformed",
+  "not_accepted",
+  "no_answers",
+  "unknown_question",
+  "repeated_question",
+  "unanswered_given",
+  "unknown_choice",
+  "free_text_not_allowed",
+  "empty_free_text",
+  "free_text_too_long",
+] as const;
+/** One rule a named field breaks. */
+export type DecisionFieldReason = (typeof DECISION_FIELD_REASON_TOKENS)[number];
+/** The rules a named field breaks, a closed vocabulary: a new rule is a breaking change. */
+export const DECISION_FIELD_REASONS: ReadonlySet<string> = new Set(DECISION_FIELD_REASON_TOKENS);
+/**
  * `meta/realm_mcp/*` refused a request (JSON-RPC invalid params, `-32602`);
  * nothing was written. The error data is
  * `{kind: REALM_MCP_REFUSED_KIND, realm_mcp_refusal: {kind, ...}}`.
@@ -338,6 +379,11 @@ export const REALM_MCP_REFUSAL_KINDS: ReadonlySet<string> = new Set([
 export const REALM_MCP_UNAVAILABLE_KIND = "realm_mcp_unavailable" as const;
 /** A realm MCP write began and its result is not known (`-32603`). */
 export const REALM_MCP_OUTCOME_UNKNOWN_KIND = "realm_mcp_outcome_unknown" as const;
+/**
+ * A command for a member host was sent and what the host did with it is not
+ * known; the mob's actor has stopped (`-32602`).
+ */
+export const MOB_HOST_OUTCOME_UNCERTAIN_KIND = "mob_host_command_outcome_uncertain" as const;
 /** The refusal kinds, a closed vocabulary: a new kind is a breaking change. */
 export const FLOW_ROLE_TARGET_REFUSAL_KINDS: ReadonlySet<string> = new Set([
   "role_not_in_flow",
@@ -963,6 +1009,84 @@ export class ToolGrantRequestRefusedError extends RpcError {
 }
 
 /**
+ * What a `decision_field_invalid` refusal names: the field at fault, one of
+ * {@link DECISION_FIELD_NAMES}; for `answer`, one entry of `answers`, the
+ * question that entry answers (`null` for every other field); and the rule
+ * the field breaks, one of {@link DECISION_FIELD_REASONS}.
+ */
+export interface DecisionFieldRefusal {
+  readonly field: DecisionFieldName;
+  readonly questionId: string | null;
+  readonly reason: DecisionFieldReason;
+}
+
+/**
+ * What `data` names; `null` unless it is of kind `decision_field_invalid`
+ * and names a field and a rule of this SDK's vocabularies (an `answer` with
+ * the question it answers).
+ */
+export function parseDecisionFieldRefusal(data: unknown): DecisionFieldRefusal | null {
+  if (typeof data !== "object" || data === null || Array.isArray(data)) return null;
+  const payload = data as Record<string, unknown>;
+  if (payload.kind !== DECISION_FIELD_INVALID_KIND) return null;
+  const named = payload.field;
+  if (typeof named !== "object" || named === null || Array.isArray(named)) return null;
+  const { name, question_id: answered } = named as Record<string, unknown>;
+  const reason = payload.reason;
+  if (typeof name !== "string" || !DECISION_FIELD_NAMES.has(name)) return null;
+  if (typeof reason !== "string" || !DECISION_FIELD_REASONS.has(reason)) return null;
+  if (name === "answer" && typeof answered !== "string") return null;
+  return {
+    field: name as DecisionFieldName,
+    questionId: name === "answer" ? (answered as string) : null,
+    reason: reason as DecisionFieldReason,
+  };
+}
+
+/**
+ * `meta/gating/decide` refused a request for an open question set or alert
+ * that is at fault in one field. Nothing was decided or recorded: the
+ * decision is as it was held, and the same `pending_id` takes the corrected
+ * request.
+ *
+ * The gateway answers invalid params (`-32602`) with data `kind`
+ * `"decision_field_invalid"`, the field (`field`, an object tagged by `name`)
+ * and the rule the field breaks (`reason`). `field` is the name of the field
+ * at fault, one of {@link DECISION_FIELD_NAMES}; for `answer`, one entry of
+ * `answers`, `questionId` is the question that entry answers, and it is
+ * `null` for every other field. `reason` is the rule, one of
+ * {@link DECISION_FIELD_REASONS}. `refusal` holds the three.
+ *
+ * Both vocabularies are closed, and this error is raised only for a field
+ * and a rule of them. An answer that names a field or a rule this SDK does
+ * not list, as a later gateway may, stays a plain {@link RpcError} with the
+ * gateway's `data` kept, as does any other `-32602` answer.
+ *
+ * A decision that is no longer open, and a caller who may not decide, are
+ * refused in their own ways and name no field: this error says the decision
+ * was open when the gateway read the request.
+ */
+export class DecisionFieldInvalidError extends RpcError {
+  readonly field: DecisionFieldName;
+  readonly questionId: string | null;
+  readonly reason: DecisionFieldReason;
+
+  constructor(
+    message: string,
+    readonly refusal: DecisionFieldRefusal,
+    requestId = "",
+    method = "",
+    data?: unknown,
+  ) {
+    super(-32602, message, requestId, method, data);
+    this.name = "DecisionFieldInvalidError";
+    this.field = refusal.field;
+    this.questionId = refusal.questionId;
+    this.reason = refusal.reason;
+  }
+}
+
+/**
  * Why a request of the long-term agent family was refused.
  *
  * `kind` is one of {@link IDENTITY_REFUSAL_KINDS}
@@ -1205,6 +1329,413 @@ export class MobHostingRefusedError extends RpcError {
 }
 
 /**
+ * An order call (`meta/workgraph/orders/*`) was refused by Core's order
+ * service; nothing of it was written. One number for every refusal: the
+ * error data is `{kind, ...the refusal's own fields}` and `kind` is Core's
+ * refusal code.
+ */
+export const WORK_ORDER_REFUSED_CODE = -32061 as const;
+/**
+ * Core's refusal codes, as this SDK knows them. The list is Core's and may
+ * gain codes: a code this SDK does not list is still the refusal, with its
+ * token in `kind` and `knownKind` false.
+ */
+export const WORK_ORDER_REFUSAL_KIND_TOKENS = [
+  "actor_required",
+  "not_intended_acceptor",
+  "not_offerer",
+  "not_holder",
+  "stale_order_version",
+  "order_state_mismatch",
+  "offer_expired",
+  "item_revision_moved",
+  "old_owner_mismatch",
+  "old_owner_lease_expired",
+  "item_not_transferable",
+  "acceptor_not_seated",
+  "parent_not_held",
+  "order_pending",
+  "order_held",
+  "order_close_required",
+  "evidence_required",
+  "evidence_unknown",
+  "attention_target_occupied",
+  "authority_not_live",
+  "authority_fence_unsupported",
+  "protocol_unsupported",
+  "custody_stays_local",
+  "counterpart_decides",
+  "order_not_found",
+  "operation_not_served",
+  "authority_not_installed",
+  "authority_not_known",
+] as const;
+/** One refusal code this SDK knows. */
+export type WorkOrderRefusalKind = (typeof WORK_ORDER_REFUSAL_KIND_TOKENS)[number];
+/** The refusal codes this SDK knows, as a set. */
+export const WORK_ORDER_REFUSAL_KINDS: ReadonlySet<string> = new Set(
+  WORK_ORDER_REFUSAL_KIND_TOKENS,
+);
+/** Whether `kind` is one of {@link WORK_ORDER_REFUSAL_KINDS}. */
+export function isWorkOrderRefusalKind(kind: string): kind is WorkOrderRefusalKind {
+  return WORK_ORDER_REFUSAL_KINDS.has(kind);
+}
+
+/**
+ * Why Core's order service refused an order call
+ * (`meta/workgraph/orders/*`).
+ *
+ * `kind` is Core's refusal code, one of {@link WORK_ORDER_REFUSAL_KINDS}.
+ * `details` holds the refusal's own fields under the wire's names: for
+ * example `order_id`, `expected` and `current` for `stale_order_version`;
+ * `order_id`, `state`, `version` and `holder` for `order_state_mismatch`;
+ * `order_id` for `order_not_found`; none for `authority_not_live`.
+ *
+ * The list of codes is Core's and may gain codes. A code this SDK does not
+ * list reaches you as the same type with its token in `kind` and
+ * `knownKind` false: it is never an error of another type and never read as
+ * a code this SDK knows. Decide by `kind` and `details`; the error's
+ * message is for display only.
+ */
+export interface WorkOrderRefusal {
+  readonly kind: WorkOrderRefusalKind | (string & {});
+  /** Whether `kind` is one of {@link WORK_ORDER_REFUSAL_KINDS}. */
+  readonly knownKind: boolean;
+  readonly details: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * The order refusal `data` carries; `null` unless it is an object whose
+ * `kind` is text.
+ */
+export function parseWorkOrderRefusal(data: unknown): WorkOrderRefusal | null {
+  if (typeof data !== "object" || data === null || Array.isArray(data)) return null;
+  const payload = data as Record<string, unknown>;
+  const kind = payload.kind;
+  if (typeof kind !== "string") return null;
+  const details: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(payload)) {
+    if (key !== "kind") details[key] = value;
+  }
+  return { kind, knownKind: WORK_ORDER_REFUSAL_KINDS.has(kind), details };
+}
+
+/**
+ * Core's order service refused an order call (`meta/workgraph/orders/*`);
+ * nothing of it was written.
+ *
+ * This is the one refusal error of those calls. The gateway answers
+ * {@link WORK_ORDER_REFUSED_CODE} with the refusal as the error data; both
+ * must match, and any other answer stays a plain {@link RpcError}.
+ * `refusal` is the {@link WorkOrderRefusal}; `kind`, `knownKind` and
+ * `details` read it. A kind this SDK does not list is still this error.
+ *
+ * Every failure on the acceptor's side of a new offer is one answer,
+ * `authority_not_live`, whatever its cause: a name no member holds, a
+ * member no apply of the exchange declaration has reached, a member the
+ * caller may not see. Why a declared member takes no offer is read on the
+ * host's side, with `workgraphExchangesGet`.
+ *
+ * `authority_not_known` is another answer and says nothing about either
+ * party: the host could not read, at that moment, what the call stands on
+ * (a mob it has not loaded and cannot read, a load in flight). Nothing was
+ * written and no key was recorded: the same call with the same
+ * `operationKey` may be made again. A call made while the mob's roster is
+ * being changed (for example, a member is being placed or retired) can be
+ * answered so: an offer, for one, is admitted under the same key once the
+ * change is over. So can an offer or an accept where the host could not
+ * read a member's seat or how the member stands under the exchange
+ * declaration, and an offer to a member of a mob while an apply that names
+ * a new acceptor in that mob is being recorded.
+ *
+ * A key that was already recorded with other content is not a refusal: it
+ * is the outcome `conflict`. Params the gateway cannot read are JSON-RPC
+ * invalid params (`-32602`), and a WorkGraph failure that is no refusal
+ * keeps its own code with data `kind` `workgraph_error`: both stay plain
+ * {@link RpcError}.
+ */
+export class WorkOrderRefusedError extends RpcError {
+  readonly kind: WorkOrderRefusalKind | (string & {});
+  readonly knownKind: boolean;
+  readonly details: Readonly<Record<string, unknown>>;
+
+  constructor(
+    message: string,
+    readonly refusal: WorkOrderRefusal,
+    requestId = "",
+    method = "",
+    data?: unknown,
+  ) {
+    super(WORK_ORDER_REFUSED_CODE, message, requestId, method, data);
+    this.name = "WorkOrderRefusedError";
+    this.kind = refusal.kind;
+    this.knownKind = refusal.knownKind;
+    this.details = refusal.details;
+  }
+}
+
+/**
+ * An exchange call (`meta/workgraph/exchanges/*`) was refused or failed. The
+ * error data is `{kind, detail, ...the kind's own members}`.
+ */
+export const WORK_ORDER_EXCHANGE_REFUSED_CODE = -32060 as const;
+/**
+ * The kinds of an exchange error this SDK knows. Every kind but
+ * `exchange_outcome_not_known` says that nothing changed.
+ * `exchange_apply_refused`: the apply was refused (`refusal` says why).
+ * `exchange_declaration_invalid`: the declaration's text does not read.
+ * `exchange_declaration_unreadable`: the stored declaration cannot be read
+ * by this release, and nothing is applied over it.
+ * `exchange_candidate_launch`: a candidate launch applies nothing.
+ * `exchange_records_keep_nothing`: the host's records would not keep a
+ * declaration applied at run time; declare it at launch.
+ * `exchange_not_recorded`: the declaration could not be recorded; nothing
+ * changed, and the gateway makes no apply of it by itself. An apply the
+ * gateway still owes for an earlier declaration stays owed.
+ * `exchange_outcome_not_known`: the record was written with an outcome that
+ * is not known; the rows in `pending` answer unknown until a declaration is
+ * applied again. Where an apply's record write, or the swap after it, ended
+ * so, the gateway makes that apply again by itself, one attempt
+ * each pass; it stays owed until an attempt answers or is refused for what
+ * the declaration is, or until an operator's apply answers or ends with no
+ * known outcome itself (which takes its place). An operator's apply that
+ * is refused, or that answers that nothing was recorded, leaves it owed.
+ * The kind is also answered where the apply ended by a fault before
+ * anything was marked: nothing is owed then, and the declaration is applied
+ * again by the caller.
+ * `exchange_seats_not_known`: the apply could not read the seat of a member
+ * the declaration names, or of a member of a mob whose every member a row
+ * lets offer (`mob` and `member` say which), or the gateway could not read
+ * a mob's set at that moment (`mob` alone); nobody was marked, and the
+ * same declaration can be applied again.
+ */
+export const WORK_ORDER_EXCHANGE_ERROR_KIND_TOKENS = [
+  "exchange_apply_refused",
+  "exchange_declaration_invalid",
+  "exchange_declaration_unreadable",
+  "exchange_candidate_launch",
+  "exchange_records_keep_nothing",
+  "exchange_not_recorded",
+  "exchange_outcome_not_known",
+  "exchange_seats_not_known",
+] as const;
+/** One kind of an exchange error this SDK knows. */
+export type WorkOrderExchangeErrorKind = (typeof WORK_ORDER_EXCHANGE_ERROR_KIND_TOKENS)[number];
+/** The exchange error kinds this SDK knows, as a set. */
+export const WORK_ORDER_EXCHANGE_ERROR_KINDS: ReadonlySet<string> = new Set(
+  WORK_ORDER_EXCHANGE_ERROR_KIND_TOKENS,
+);
+/**
+ * Why an apply was refused (`refusal` of `exchange_apply_refused`): the
+ * declaration's revision is lower than the applied one, it has the applied
+ * revision and other content, it puts a new row in force while too many
+ * withdrawn rows would stand after it, or it holds a row whose other mob
+ * is another gateway's, which the gateway does not serve
+ * (`route_not_served`).
+ */
+export const WORK_ORDER_EXCHANGE_APPLY_REFUSAL_TOKENS = [
+  "older_revision",
+  "other_content",
+  "too_many_withdrawn",
+  "route_not_served",
+] as const;
+/** One refusal of an apply this SDK knows. */
+export type WorkOrderExchangeApplyRefusal =
+  (typeof WORK_ORDER_EXCHANGE_APPLY_REFUSAL_TOKENS)[number];
+/** The refusals of an apply this SDK knows, as a set. */
+export const WORK_ORDER_EXCHANGE_APPLY_REFUSALS: ReadonlySet<string> = new Set(
+  WORK_ORDER_EXCHANGE_APPLY_REFUSAL_TOKENS,
+);
+
+/** The members of an exchange error's data that are not the kind's own. */
+const WORK_ORDER_EXCHANGE_ERROR_MEMBERS: ReadonlySet<string> = new Set(["kind", "detail"]);
+
+function exchangeErrorData(data: unknown): Record<string, unknown> {
+  return typeof data === "object" && data !== null && !Array.isArray(data)
+    ? (data as Record<string, unknown>)
+    : {};
+}
+
+function exchangeWholeNumber(data: unknown, member: string): number | null {
+  const value = exchangeErrorData(data)[member];
+  return typeof value === "number" && Number.isInteger(value) ? value : null;
+}
+
+/**
+ * An exchange call (`meta/workgraph/exchanges/*`) was refused or failed.
+ *
+ * The gateway answers {@link WORK_ORDER_EXCHANGE_REFUSED_CODE} with data
+ * whose `kind` says which; both must match, and any other answer stays a
+ * plain {@link RpcError}. `kind` is one of
+ * {@link WORK_ORDER_EXCHANGE_ERROR_KINDS}; a kind this SDK does not list is
+ * still this error, with its token in `kind` and `knownKind` false.
+ * `detail` is the gateway's sentence (the error's message when it sent
+ * none), for display only. `details` holds the kind's own members under the
+ * wire's names.
+ *
+ * Three kinds have a class of their own:
+ * {@link WorkOrderExchangeApplyRefusedError} (`exchange_apply_refused`),
+ * {@link WorkOrderExchangeOutcomeNotKnownError}
+ * (`exchange_outcome_not_known`) and
+ * {@link WorkOrderExchangeSeatsNotKnownError} (`exchange_seats_not_known`).
+ * Every known kind but the second says that nothing changed.
+ */
+export class WorkOrderExchangeError extends RpcError {
+  readonly knownKind: boolean;
+  readonly detail: string;
+  readonly details: Readonly<Record<string, unknown>>;
+
+  constructor(
+    message: string,
+    readonly kind: WorkOrderExchangeErrorKind | (string & {}),
+    requestId = "",
+    method = "",
+    data?: unknown,
+  ) {
+    super(WORK_ORDER_EXCHANGE_REFUSED_CODE, message, requestId, method, data);
+    this.name = "WorkOrderExchangeError";
+    this.knownKind = WORK_ORDER_EXCHANGE_ERROR_KINDS.has(kind);
+    const payload = exchangeErrorData(data);
+    this.detail = typeof payload.detail === "string" ? payload.detail : message;
+    const details: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(payload)) {
+      if (!WORK_ORDER_EXCHANGE_ERROR_MEMBERS.has(key)) details[key] = value;
+    }
+    this.details = details;
+  }
+}
+
+/**
+ * An apply of an exchange declaration was refused (`kind`
+ * `exchange_apply_refused`); nothing changed.
+ *
+ * `refusal` says why, one of {@link WORK_ORDER_EXCHANGE_APPLY_REFUSALS}:
+ * `older_revision` (the declaration's revision is lower than the applied
+ * one) and `other_content` (it has the applied revision and other content),
+ * both with `appliedRevision`; `too_many_withdrawn` (it puts a new row in
+ * force while too many withdrawn rows would stand), with `withdrawn`;
+ * `route_not_served` (it holds a row whose other mob is another gateway's,
+ * which the gateway does not serve), with `pair`, the id of the first such
+ * row. A refusal this SDK does not list is kept as the gateway sent it,
+ * with `knownRefusal` false; `null` when the gateway sent none.
+ */
+export class WorkOrderExchangeApplyRefusedError extends WorkOrderExchangeError {
+  readonly refusal: WorkOrderExchangeApplyRefusal | (string & {}) | null;
+  readonly knownRefusal: boolean;
+  readonly appliedRevision: number | null;
+  readonly withdrawn: number | null;
+  /** The id of the row a `route_not_served` refusal names; `null` otherwise. */
+  readonly pair: string | null;
+
+  constructor(
+    message: string,
+    kind: WorkOrderExchangeErrorKind | (string & {}),
+    requestId = "",
+    method = "",
+    data?: unknown,
+  ) {
+    super(message, kind, requestId, method, data);
+    this.name = "WorkOrderExchangeApplyRefusedError";
+    const refusal = exchangeErrorData(data).refusal;
+    this.refusal = typeof refusal === "string" ? refusal : null;
+    this.knownRefusal =
+      this.refusal !== null && WORK_ORDER_EXCHANGE_APPLY_REFUSALS.has(this.refusal);
+    this.appliedRevision = exchangeWholeNumber(data, "applied_revision");
+    this.withdrawn = exchangeWholeNumber(data, "withdrawn");
+    const pair = exchangeErrorData(data).pair;
+    this.pair = typeof pair === "string" ? pair : null;
+  }
+}
+
+/**
+ * An apply's record was written with an outcome that is not known (`kind`
+ * `exchange_outcome_not_known`): the record may hold what was written.
+ *
+ * `pending` lists the rows the apply changes or removes, each `{pair,
+ * generation}`: they answer unknown until a declaration is applied again,
+ * which reads the record first. Apply the declaration again; do not read
+ * this as "nothing changed".
+ */
+export class WorkOrderExchangeOutcomeNotKnownError extends WorkOrderExchangeError {
+  readonly pending: readonly Readonly<Record<string, unknown>>[];
+
+  constructor(
+    message: string,
+    kind: WorkOrderExchangeErrorKind | (string & {}),
+    requestId = "",
+    method = "",
+    data?: unknown,
+  ) {
+    super(message, kind, requestId, method, data);
+    this.name = "WorkOrderExchangeOutcomeNotKnownError";
+    const pending = exchangeErrorData(data).pending;
+    this.pending = (Array.isArray(pending) ? pending : [])
+      .filter(
+        (row): row is Record<string, unknown> =>
+          typeof row === "object" && row !== null && !Array.isArray(row),
+      )
+      .map((row) => ({ ...row }));
+  }
+}
+
+/**
+ * An apply could not read the seat of a member its declaration names, or of
+ * a member of a mob whose every member a row lets offer (`kind`
+ * `exchange_seats_not_known`); nothing changed and nobody was marked.
+ *
+ * `mob` and `member` name the member whose seat could not be read; `member`
+ * can be a name the declaration does not hold. Each is `null` when the
+ * gateway sent none. `member` is `null` beside a `mob` where the gateway
+ * could not read that mob's set at that moment: that is a fact of the mob,
+ * and no member's seat was read. The same declaration can be applied again.
+ */
+export class WorkOrderExchangeSeatsNotKnownError extends WorkOrderExchangeError {
+  readonly mob: string | null;
+  readonly member: string | null;
+
+  constructor(
+    message: string,
+    kind: WorkOrderExchangeErrorKind | (string & {}),
+    requestId = "",
+    method = "",
+    data?: unknown,
+  ) {
+    super(message, kind, requestId, method, data);
+    this.name = "WorkOrderExchangeSeatsNotKnownError";
+    const payload = exchangeErrorData(data);
+    this.mob = typeof payload.mob === "string" ? payload.mob : null;
+    this.member = typeof payload.member === "string" ? payload.member : null;
+  }
+}
+
+/**
+ * The typed exchange error for the data of a
+ * {@link WORK_ORDER_EXCHANGE_REFUSED_CODE} answer; `null` unless the data is
+ * an object whose `kind` is text. The class is chosen by `kind` alone; the
+ * message is never read.
+ */
+export function parseWorkOrderExchangeError(
+  message: string,
+  requestId: string,
+  method: string,
+  data: unknown,
+): WorkOrderExchangeError | null {
+  if (typeof data !== "object" || data === null || Array.isArray(data)) return null;
+  const kind = (data as Record<string, unknown>).kind;
+  if (typeof kind !== "string") return null;
+  if (kind === "exchange_apply_refused") {
+    return new WorkOrderExchangeApplyRefusedError(message, kind, requestId, method, data);
+  }
+  if (kind === "exchange_outcome_not_known") {
+    return new WorkOrderExchangeOutcomeNotKnownError(message, kind, requestId, method, data);
+  }
+  if (kind === "exchange_seats_not_known") {
+    return new WorkOrderExchangeSeatsNotKnownError(message, kind, requestId, method, data);
+  }
+  return new WorkOrderExchangeError(message, kind, requestId, method, data);
+}
+
+/**
  * A `meta/realm_mcp/*` request was refused; nothing was written.
  *
  * The stdio gateway answers invalid params (`-32602`) with data `kind`
@@ -1273,6 +1804,47 @@ export class RealmMcpOutcomeUnknownError extends RpcError {
   ) {
     super(-32603, message, requestId, method, data);
     this.name = "RealmMcpOutcomeUnknownError";
+  }
+}
+
+/**
+ * A bind or a revoke of a member host was sent and what the host did with it
+ * is not known.
+ *
+ * The host took the request and no answer the mob can settle on came back:
+ * none within the wait, or one that does not settle it. It is not a refusal:
+ * the host may have carried the command out. Meerkat does not guess, so the
+ * mob's actor has stopped and the mob takes no further change until the
+ * gateway is started again. `-32602` with data `kind`
+ * `"mob_host_command_outcome_uncertain"`; both must match, and any other
+ * `-32602` answer stays a plain `RpcError`.
+ *
+ * `command` is the command whose outcome is not known (`"bind_host"`,
+ * `"revoke_host"` or `"rebind_host"`; a word this SDK does not know is kept
+ * as it came) and `hostId` the host it was for, each `null` when the gateway
+ * sent none. `actorStopped` is true when the gateway said that the mob's
+ * actor stopped.
+ */
+export class MobHostOutcomeUncertainError extends RpcError {
+  readonly command: string | null;
+  readonly hostId: string | null;
+  readonly actorStopped: boolean;
+
+  constructor(
+    message: string,
+    requestId = "",
+    method = "",
+    data?: unknown,
+  ) {
+    super(-32602, message, requestId, method, data);
+    this.name = "MobHostOutcomeUncertainError";
+    const payload =
+      typeof data === "object" && data !== null && !Array.isArray(data)
+        ? (data as Record<string, unknown>)
+        : {};
+    this.command = typeof payload.command === "string" ? payload.command : null;
+    this.hostId = typeof payload.host_id === "string" ? payload.host_id : null;
+    this.actorStopped = payload.actor_stopped === true;
   }
 }
 
@@ -1682,9 +2254,18 @@ export function parseAnnouncementRpcError(
 }
 
 export class ContractMismatchError extends MetaError {
-  constructor(message: string) {
+  /** Read this item with workgraphGet before repeating a possibly committed create. */
+  readonly returnedItemId?: string;
+  readonly returnedItemRevision?: number;
+
+  constructor(message: string, context?: {
+    readonly returnedItemId?: string;
+    readonly returnedItemRevision?: number;
+  }) {
     super(message);
     this.name = "ContractMismatchError";
+    this.returnedItemId = context?.returnedItemId;
+    this.returnedItemRevision = context?.returnedItemRevision;
   }
 }
 

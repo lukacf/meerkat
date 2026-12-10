@@ -163,7 +163,11 @@ impl super::MobHandle {
             return;
         }
         let handle = self.non_owning();
-        crate::tokio::spawn(async move {
+        // From this spawn to the command's arrival in the actor's queue
+        // nothing of the actor holds the realization: it holds a work guard
+        // to its end.
+        let work_guard = self.work_guards.take("owned_edges_realization");
+        crate::tokio::spawn(work_guard.settled_after(async move {
             let realized = handle
                 .send_actor_command(|reply_tx| {
                     super::MobCommand::IdentityChange(Box::new(
@@ -178,6 +182,6 @@ impl super::MobHandle {
                     "the owned edges a start left unrealized were not realized"
                 );
             }
-        });
+        }));
     }
 }

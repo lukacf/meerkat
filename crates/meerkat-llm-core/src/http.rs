@@ -33,6 +33,21 @@ pub async fn execute_with_authorization(
     diagnostics: &mut Vec<crate::LlmEvent>,
     map_error: impl FnOnce(reqwest::Error) -> LlmError,
 ) -> Result<reqwest::Response, LlmError> {
+    execute_with_authorization_counted(client, request, check, diagnostics, None, map_error).await
+}
+
+/// As [`execute_with_authorization`], with an optional run-local count of
+/// actual inference dispatch attempts. Neither entry observation nor the HTTP
+/// response is the counting boundary: a refused final check sends nothing,
+/// and a dropped transport future can already have sent the request.
+pub async fn execute_with_authorization_counted(
+    client: &reqwest::Client,
+    request: reqwest::Request,
+    check: Option<&meerkat_core::authorization::PreparedOperationCheck>,
+    diagnostics: &mut Vec<crate::LlmEvent>,
+    counter: Option<&meerkat_core::ModelRequestCounter>,
+    map_error: impl FnOnce(reqwest::Error) -> LlmError,
+) -> Result<reqwest::Response, LlmError> {
     use meerkat_core::authorization::{OperationObservationPhase, OperationObservedOutcome};
     let current = check
         .map(|check| check.current())
@@ -61,6 +76,18 @@ pub async fn execute_with_authorization(
     if let Some(check) = &current {
         unreviewed(check)?;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let dispatch = counter.map(|counter| {
+        counter.begin_dispatch(
+            current
+                .as_ref()
+                .map(|check| check.binding().facts().operation_id.clone()),
+        )
+    });
+    #[cfg(target_arch = "wasm32")]
+    if let Some(counter) = counter {
+        counter.mark_unobserved();
+    }
     let result = client.execute(request).await;
     if let Some(check) = current {
         let outcome = match &result {
@@ -76,7 +103,36 @@ pub async fn execute_with_authorization(
             });
         }
     }
-    result.map_err(map_error)
+    let response = result.map_err(map_error)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let response = {
+        let mut response = response;
+        if let Some(dispatch) = dispatch {
+            response.extensions_mut().insert(dispatch);
+        }
+        response
+    };
+    Ok(response)
+}
+
+/// The handle attached to this exact native HTTP response at dispatch. A
+/// provider must obtain it from the response whose body it actually parses,
+/// after any refresh or replay. There is no corresponding browser witness.
+pub fn response_model_request_dispatch(
+    response: &reqwest::Response,
+) -> Option<meerkat_core::ModelRequestDispatch> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        response
+            .extensions()
+            .get::<meerkat_core::ModelRequestDispatch>()
+            .cloned()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = response;
+        None
+    }
 }
 
 /// Validate configured text-route syntax before projecting nonsecret target
@@ -100,35 +156,31 @@ pub fn validate_authorization_base_url(base_url: &str) -> Result<(), LlmError> {
     Ok(())
 }
 
-/// Existing provider transport with redirect and opaque application retry
-/// disabled. Explicit provider retries must re-enter their checked send helper.
-/// Proxy selection and the provider's timeout/pool settings remain unchanged.
+/// Build the transport used for checked provider requests. It shares the
+/// ordinary client's no-resend policy; explicit retries re-enter the check.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn build_checked_http_client_for_base_url(
     builder: reqwest::ClientBuilder,
     base_url: &str,
 ) -> Result<reqwest::Client, LlmError> {
-    build_http_client_for_base_url(
-        builder
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never()),
-        base_url,
-    )
+    build_http_client_for_base_url(builder, base_url)
 }
 
 /// Build a provider HTTP client for `base_url`.
 ///
-/// Native clients never follow redirects, same-origin included: a request
-/// goes only to the endpoint it was built for, and a 3xx answer comes back
-/// to the provider as the configured endpoint's response. On wasm32 the
-/// browser owns redirect handling.
+/// Native clients neither follow redirects (same-origin included) nor let
+/// reqwest retry a request. A 3xx or a retryable failure is returned to the
+/// caller, so an explicit retry must pass through the provider send path
+/// again. On wasm32 the browser owns the transport.
 #[allow(dead_code)]
 pub fn build_http_client_for_base_url(
     builder: reqwest::ClientBuilder,
     base_url: &str,
 ) -> Result<reqwest::Client, LlmError> {
     #[cfg(not(target_arch = "wasm32"))]
-    let builder = builder.redirect(reqwest::redirect::Policy::none());
+    let builder = builder
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never());
     // no_proxy is not available on wasm32 (browser handles proxies)
     #[cfg(not(target_arch = "wasm32"))]
     let builder = {
@@ -206,24 +258,71 @@ mod tests {
         assert!(!is_loopback_base_url("https://api.openai.com"));
     }
 
-    /// Accept one connection on `listener`, read the request head, and answer
-    /// with `response`.
+    /// Return the connection only after a complete request head has arrived.
     #[cfg(not(target_arch = "wasm32"))]
-    async fn answer_once(listener: tokio::net::TcpListener, response: String) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let Ok((mut socket, _)) = listener.accept().await else {
-            return;
-        };
+    async fn accept_request(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+        use tokio::io::AsyncReadExt;
+        let (mut socket, _) = listener.accept().await.expect("accept request");
         let mut head = Vec::new();
         let mut buf = [0u8; 1024];
         while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-            match socket.read(&mut buf).await {
-                Ok(0) | Err(_) => return,
-                Ok(n) => head.extend_from_slice(&buf[..n]),
-            }
+            let n = socket.read(&mut buf).await.expect("read request head");
+            assert_ne!(n, 0, "peer closed before the request head arrived");
+            head.extend_from_slice(&buf[..n]);
         }
-        let _ = socket.write_all(response.as_bytes()).await;
-        let _ = socket.shutdown().await;
+        socket
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn ordinary_provider_client_leaves_resends_to_the_caller() {
+        use reqwest::StatusCode;
+        use std::cell::Cell;
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!(
+            "http://{}/v1/messages",
+            listener.local_addr().expect("addr")
+        );
+        // Make a transport retry deterministic, without depending on a particular
+        // HTTP version or manufacturing a protocol-level failure.
+        let retry = reqwest::retry::for_host("127.0.0.1")
+            .no_budget()
+            .max_retries_per_request(1)
+            .classify_fn(|exchange| match exchange.status() {
+                Some(StatusCode::SERVICE_UNAVAILABLE) => exchange.retryable(),
+                _ => exchange.success(),
+            });
+        let builder = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .retry(retry);
+        let client = super::build_http_client_for_base_url(builder, &url).expect("client");
+        let received = Cell::new(0);
+        let serve = async {
+            for status in ["503 Service Unavailable", "200 OK"] {
+                let mut socket = accept_request(&listener).await;
+                received.set(received.get() + 1);
+                let response =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                socket
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("respond");
+            }
+        };
+        let call = async {
+            let post = || client.post(&url).body("{}").send();
+            let first = post().await.expect("first response");
+            assert_eq!(received.get(), 1, "one model call was transparently resent");
+            assert_eq!(first.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let second = post().await.expect("explicit retry");
+            assert_eq!(received.get(), 2);
+            assert_eq!(second.status(), StatusCode::OK);
+        };
+        tokio::join!(serve, call);
     }
 
     /// Every provider client builds its HTTP client here, so a redirect from
@@ -240,13 +339,18 @@ mod tests {
             .await
             .expect("bind origin");
         let origin_addr = origin.local_addr().expect("origin addr");
-        let origin_server = tokio::spawn(answer_once(
-            origin,
-            format!(
+        let origin_server = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let mut socket = accept_request(&origin).await;
+            let response = format!(
                 "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/v1/messages\r\n\
                  Content-Length: 0\r\nConnection: close\r\n\r\n"
-            ),
-        ));
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("redirect");
+        });
         let reached_target = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reached = std::sync::Arc::clone(&reached_target);
         let target_server = tokio::spawn(async move {
@@ -410,18 +514,34 @@ mod review_entry_tests {
             let (endpoint, accepted) = counting_provider().await;
             let request = client.get(endpoint).build().unwrap();
             let sent = Arc::new(AtomicUsize::new(0));
+            let counter = meerkat_core::ModelRequestCounter::default();
             let mut diagnostics = Vec::new();
-            let result = super::execute_with_authorization(
+            let result = super::execute_with_authorization_counted(
                 &client,
                 request,
                 Some(&check),
                 &mut diagnostics,
+                Some(&counter),
                 |_| {
                     sent.fetch_add(1, Ordering::AcqRel);
                     LlmError::ConnectionReset
                 },
             )
             .await;
+            assert_eq!(counter.count(), Some(u64::from(expected.is_none())));
+            let rows = counter.observed_requests();
+            if expected.is_none() {
+                assert_eq!(
+                    rows[0].authorization_operation_id.as_ref(),
+                    Some(&check.binding().facts().operation_id)
+                );
+                assert_eq!(rows[0].reported_usage, None);
+            } else {
+                assert!(
+                    rows.is_empty(),
+                    "a checked but refused operation is not a dispatch"
+                );
+            }
             match expected {
                 // Positive control: R1 enters and reaches the transport.
                 None => {
@@ -449,6 +569,48 @@ mod review_entry_tests {
             }
             assert!(diagnostics.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn counted_transport_dropped_http_request_stays_counted_without_a_response() {
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/inference", listener.local_addr().unwrap());
+        let client = super::build_http_client_for_base_url(reqwest::Client::builder(), &endpoint)
+            .expect("loopback client");
+        let request = client.post(endpoint).body("{}").build().unwrap();
+        let counter = meerkat_core::ModelRequestCounter::default();
+        let mut diagnostics = Vec::new();
+        {
+            let send = super::execute_with_authorization_counted(
+                &client,
+                request,
+                None,
+                &mut diagnostics,
+                Some(&counter),
+                |_| LlmError::ConnectionReset,
+            );
+            tokio::pin!(send);
+            assert_eq!(
+                counter.count(),
+                Some(0),
+                "an unpolled request sends nothing"
+            );
+            let receive = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut byte = [0];
+                socket.read_exact(&mut byte).await.unwrap();
+                socket
+            };
+            let _socket = tokio::select! {
+                result = &mut send => panic!("request finished without a response: {result:?}"),
+                arrived = tokio::time::timeout(Duration::from_secs(5), receive) => arrived.expect("request arrived"),
+            };
+            assert_eq!(counter.count(), Some(1), "the pending send already entered");
+        }
+        assert_eq!(counter.count(), Some(1), "dropping the send cannot undo it");
     }
 
     /// The model-request review refusal keeps its type through the agent

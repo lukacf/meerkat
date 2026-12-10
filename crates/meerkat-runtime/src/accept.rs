@@ -68,6 +68,24 @@ pub enum ExistingQueuedAdmissionAction {
     Supersede { existing_id: InputId },
 }
 
+/// The queued input an admission's plan displaces when it commits, and how.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DisplacedQueuedInput {
+    /// Coalesced into the admitted input.
+    Coalesced(InputId),
+    /// Superseded by the admitted input.
+    Superseded(InputId),
+}
+
+impl DisplacedQueuedInput {
+    /// The displaced input.
+    pub(crate) fn input_id(&self) -> &InputId {
+        match self {
+            Self::Coalesced(input_id) | Self::Superseded(input_id) => input_id,
+        }
+    }
+}
+
 /// Machine-owned admission plan for an accepted input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdmissionPlan {
@@ -103,6 +121,10 @@ pub(crate) struct MachineAdmissionAuthority {
     runtime_running: bool,
     active_turn_boundary_available: bool,
     without_wake: bool,
+    /// The input is the continuation a job's end gives the agent that
+    /// started the job (`Input::is_starter_job_end`): its plan is asked as
+    /// `ResolveStarterJobEndAdmissionPlan`, not as `ResolveAdmissionPlan`.
+    starter_job_end: bool,
 }
 
 impl MachineAdmissionAuthority {
@@ -132,7 +154,15 @@ impl MachineAdmissionAuthority {
             runtime_running,
             active_turn_boundary_available,
             without_wake,
+            starter_job_end: false,
         }
+    }
+
+    /// Say whether the input is a job-end continuation, as the caller read
+    /// it from the input's typed turn append.
+    pub(crate) fn for_starter_job_end(mut self, starter_job_end: bool) -> Self {
+        self.starter_job_end = starter_job_end;
+        self
     }
 
     pub(crate) fn with_authority_binding(
@@ -157,6 +187,17 @@ impl MachineAdmissionAuthority {
     }
 
     pub(crate) fn to_dsl_input(&self) -> mm_dsl::MeerkatMachineInput {
+        if self.starter_job_end {
+            return mm_dsl::MeerkatMachineInput::ResolveStarterJobEndAdmissionPlan {
+                input_id: self.input_id.clone(),
+                authority_binding: self.authority_binding.clone(),
+                authority_batch_key: self.authority_batch_key.clone(),
+                existing_superseded_input_id: self.existing_superseded_input_id.clone(),
+                runtime_running: self.runtime_running,
+                active_turn_boundary_available: self.active_turn_boundary_available,
+                without_wake: self.without_wake,
+            };
+        }
         mm_dsl::MeerkatMachineInput::ResolveAdmissionPlan {
             input_id: self.input_id.clone(),
             authority_binding: self.authority_binding.clone(),
@@ -240,6 +281,9 @@ impl RuntimeIngressExecutionCapability {
 pub struct ResolvedAdmission {
     replay_policy: InputReplayPolicy,
     admission_requirement: AdmissionRequirement,
+    /// The delivery marks the claim of a peer message held. They ride with
+    /// the admission to the row the accept writes and decide nothing of it.
+    peer_message_marks: meerkat_core::comms::PeerMessageMarks,
     policy: PolicyDecision,
     handling_mode: HandlingMode,
     runtime_semantics: crate::ingress_types::RuntimeInputSemantics,
@@ -249,6 +293,14 @@ pub struct ResolvedAdmission {
     requires_active_pre_admission: bool,
     authority: MachineAdmissionAuthority,
     execution_capability: Option<RuntimeIngressExecutionCapability>,
+    /// The host operator's mark, when the input came in through an urgent
+    /// operator notice entry. It rides the resolution to the driver, which
+    /// admits the notice; no input carries it.
+    operator_notice: Option<crate::input::OperatorNoticeMark>,
+    /// Request-only context the admission handed the runtime beside the
+    /// input, for the row the admission writes. No part of the resolution:
+    /// [`Self::semantically_equivalent_to`] does not read it.
+    admitted_turn_context: Option<meerkat_core::lifecycle::run_primitive::TurnRequestContext>,
 }
 
 impl ResolvedAdmission {
@@ -267,6 +319,7 @@ impl ResolvedAdmission {
         Self {
             replay_policy: InputReplayPolicy::KeyOnly,
             admission_requirement: AdmissionRequirement::Any,
+            peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
             policy,
             handling_mode,
             runtime_semantics,
@@ -280,7 +333,44 @@ impl ResolvedAdmission {
                     input_id, lane, plan,
                 )
             }),
+            operator_notice: None,
+            admitted_turn_context: None,
         }
+    }
+
+    /// Admit `input` as an urgent operator notice carrying `mark`. Only the
+    /// host's notice entries call this, so it is where the notice is refused
+    /// on an input that cannot be one
+    /// ([`crate::operator_notice::validate_notice_input`]).
+    pub(crate) fn with_operator_notice(
+        mut self,
+        input: &crate::input::Input,
+        mark: crate::input::OperatorNoticeMark,
+    ) -> Result<Self, crate::RuntimeDriverError> {
+        crate::operator_notice::validate_notice_input(input)
+            .map_err(|reason| crate::RuntimeDriverError::ValidationFailed { reason })?;
+        self.operator_notice = Some(mark);
+        Ok(self)
+    }
+
+    pub(crate) fn operator_notice(&self) -> Option<crate::input::OperatorNoticeMark> {
+        self.operator_notice
+    }
+
+    /// Carry the request-only context an admission handed the runtime
+    /// beside its input to the row the admission writes.
+    pub(crate) fn with_admitted_turn_context(
+        mut self,
+        turn_context: Option<meerkat_core::lifecycle::run_primitive::TurnRequestContext>,
+    ) -> Self {
+        self.admitted_turn_context = turn_context;
+        self
+    }
+
+    pub(crate) fn admitted_turn_context(
+        &self,
+    ) -> Option<&meerkat_core::lifecycle::run_primitive::TurnRequestContext> {
+        self.admitted_turn_context.as_ref()
     }
 
     pub(crate) fn with_replay_policy(mut self, replay_policy: InputReplayPolicy) -> Self {
@@ -302,6 +392,20 @@ impl ResolvedAdmission {
 
     pub(crate) fn admission_requirement(&self) -> AdmissionRequirement {
         self.admission_requirement
+    }
+
+    /// The same admission with the delivery marks the claim of the peer
+    /// message held. The accept keeps them on the input's row.
+    pub(crate) fn with_peer_message_marks(
+        mut self,
+        peer_message_marks: meerkat_core::comms::PeerMessageMarks,
+    ) -> Self {
+        self.peer_message_marks = peer_message_marks;
+        self
+    }
+
+    pub(crate) fn peer_message_marks(&self) -> &meerkat_core::comms::PeerMessageMarks {
+        &self.peer_message_marks
     }
 
     pub(crate) fn coarse_flags(&self) -> CoarseAdmissionFlags {
@@ -331,7 +435,9 @@ impl ResolvedAdmission {
 
     /// The queued input the generated plan terminalizes by coalescing or
     /// superseding it when this admission commits. Neither transition stages
-    /// a terminal-completion receipt or resolves a completion waiter.
+    /// a terminal-completion receipt; a superseded input's completion
+    /// waiters are answered with the typed supersession, a coalesced
+    /// input's are not resolved.
     pub(crate) fn displaced_queued_input_id(&self) -> Option<&InputId> {
         match &self.admission_plan {
             AdmissionPlan::Queued {
@@ -342,6 +448,22 @@ impl ResolvedAdmission {
                     ),
                 ..
             } => Some(existing_id),
+            AdmissionPlan::ConsumedOnAccept | AdmissionPlan::Queued { .. } => None,
+        }
+    }
+
+    /// The queued input this admission's plan displaces when it commits,
+    /// and how.
+    pub(crate) fn displaced_queued_input(&self) -> Option<DisplacedQueuedInput> {
+        match &self.admission_plan {
+            AdmissionPlan::Queued {
+                existing_action: Some(ExistingQueuedAdmissionAction::Coalesce { existing_id }),
+                ..
+            } => Some(DisplacedQueuedInput::Coalesced(existing_id.clone())),
+            AdmissionPlan::Queued {
+                existing_action: Some(ExistingQueuedAdmissionAction::Supersede { existing_id }),
+                ..
+            } => Some(DisplacedQueuedInput::Superseded(existing_id.clone())),
             AdmissionPlan::ConsumedOnAccept | AdmissionPlan::Queued { .. } => None,
         }
     }

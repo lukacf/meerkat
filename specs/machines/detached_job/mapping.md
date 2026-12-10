@@ -213,6 +213,114 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ObserveNeedsAttentionNotificationDeliveryAlreadyApplied`
   - anchors: `detached_job_authority`
   - scenarios: (unclaimed)
+- `HoldQueuedForCapacity`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RequestCancelForArchivedOriginRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RequestCancelForArchivedOriginWaitingExternal`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RequestCancelForArchivedOriginAlreadyRequestedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RequestCancelForArchivedOriginAlreadyRequestedWaitingExternal`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RequestCancelForArchivedOriginAlreadyCancelled`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RequestCancelForArchivedOriginQueued`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RequestCancelForArchivedOriginRetryScheduled`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RequestCancelForArchivedOriginLossObserved`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RequestCancelForArchivedOriginAlreadyRequestedRetryScheduled`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RequestCancelForArchivedOriginAlreadyRequestedLossObserved`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecordSucceededEndHostEventEmitted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ObserveSucceededEndHostEventRecordedBefore`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ObserveSucceededEndHostEventUntracked`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecordFailedEndHostEventEmitted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ObserveFailedEndHostEventRecordedBefore`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ObserveFailedEndHostEventUntracked`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecordCancelledEndHostEventEmitted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ObserveCancelledEndHostEventRecordedBefore`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ObserveCancelledEndHostEventUntracked`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecordWorkerLostEndHostEventEmitted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ObserveWorkerLostEndHostEventRecordedBefore`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ObserveWorkerLostEndHostEventUntracked`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecordNeedsAttentionEndHostEventEmitted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ObserveNeedsAttentionEndHostEventRecordedBefore`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ObserveNeedsAttentionEndHostEventUntracked`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecordSucceededEndTakenByCompletedRun`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ObserveSucceededEndTakenByCompletedRunBefore`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecordFailedEndTakenByCompletedRun`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ObserveFailedEndTakenByCompletedRunBefore`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecordCancelledEndTakenByCompletedRun`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ObserveCancelledEndTakenByCompletedRunBefore`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecordWorkerLostEndTakenByCompletedRun`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ObserveWorkerLostEndTakenByCompletedRunBefore`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecordNeedsAttentionEndTakenByCompletedRun`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ObserveNeedsAttentionEndTakenByCompletedRunBefore`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 
 ### Effects
 - `JobSubmitted`
@@ -257,6 +365,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `DeliveryApplied`
   - anchors: `detached_job_authority`
   - scenarios: `detached_job_terminal_outbox_is_atomic`
+- `CapacityHoldRecorded`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndHostEventRecorded`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndHostEventRecordedBefore`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndHostEventUntracked`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndTakenByCompletedRunRecorded`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 
 ### Invariants
 - `fence_tracks_claim_count`
@@ -285,6 +408,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: (unclaimed)
 - `terminal_delivery_follows_every_notification`
   - anchors: `detached_job_authority`
+  - scenarios: (unclaimed)
+- `capacity_wait_only_while_queued`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `cancel_cause_requires_a_cancel_request`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `end_delivery_facts_require_a_terminal_phase`
+  - anchors: (unclaimed)
   - scenarios: (unclaimed)
 
 

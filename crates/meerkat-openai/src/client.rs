@@ -732,15 +732,35 @@ impl OpenAiReplayDecision {
     /// admitted, so those steps are recorded, as received from `issuer`, in
     /// a ledger that belongs to this request and never forgets.
     pub(crate) fn freeze(
-        issuer: &meerkat_core::OpenAiContinuityIssuer,
+        receiver: &meerkat_core::OpenAiContinuityTarget,
         source: &[Message],
         projected: &[Message],
     ) -> Self {
+        let issuer = receiver.issuer();
         let ledger = meerkat_core::OpenAiContinuityLedger::with_generation(usize::MAX);
         for message in projected {
             if let Message::BlockAssistant(assistant) = message {
                 ledger.record_step(issuer, &assistant.blocks);
             }
+        }
+        // Only the last assistant can be continued. Freeze its actual
+        // response/history binding, not one inferred from the transcript.
+        if let Some((index, assistant)) =
+            projected
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(i, row)| match row {
+                    Message::BlockAssistant(step) => Some((i, step)),
+                    _ => None,
+                })
+            && let Some(id) = assistant
+                .blocks
+                .iter()
+                .rev()
+                .find_map(openai_response_id_from_block)
+        {
+            receiver.retain_response_prefix_in(&ledger, id, &projected[..index]);
         }
         // The one trace of a decision that otherwise shows only as missing
         // reasoning: how many steps carried provider material, and how many
@@ -799,9 +819,16 @@ pub(crate) fn record_received_for_test(
     issuer: &meerkat_core::OpenAiContinuityIssuer,
     messages: &[Message],
 ) {
-    for message in messages {
+    for (index, message) in messages.iter().enumerate() {
         if let Message::BlockAssistant(assistant) = message {
-            ledger.record_step(issuer, &assistant.blocks);
+            ledger.record_response_for_request(
+                issuer,
+                &messages[..index],
+                assistant
+                    .blocks
+                    .iter()
+                    .flat_map(meerkat_core::OpenAiContinuityMaterial::of_block),
+            );
         }
     }
 }
@@ -926,6 +953,40 @@ fn openai_continuation_plan(
             replay_from_message_index: index + 1,
         })
         .filter(|plan| plan.replay_from_message_index < request.messages.len())
+}
+
+/// Whether a continuation from the assistant step before
+/// `replay_from_message_index` would leave out a System row that step never
+/// saw. A continuation sends only the rows after the step, so every row
+/// before it must have been in the request the step answered.
+///
+/// A System row among the conversation rows stands where it was appended,
+/// so the transcript's own order says it was. A row inside the leading
+/// System prefix has no order against the conversation: an
+/// operator-instruction entry the request places there, a compaction
+/// fold's snapshot and a prompt update's new version all enter it after
+/// steps that stand behind them. Rows carry no sequence that orders a
+/// System row against a step, so their times decide: the step saw a leading
+/// System row only when that row is strictly older. A tie is not proof, and
+/// neither is a row stored without its time, which reads as written when it
+/// was loaded. A step that cannot be read proves nothing either.
+fn openai_leading_system_row_follows_step(
+    messages: &[Message],
+    replay_from_message_index: usize,
+) -> bool {
+    let step = replay_from_message_index
+        .checked_sub(1)
+        .and_then(|index| messages.get(index));
+    let Some(Message::BlockAssistant(step)) = step else {
+        return true;
+    };
+    messages
+        .iter()
+        .map_while(|message| match message {
+            Message::System(system) => Some(system),
+            _ => None,
+        })
+        .any(|system| system.created_at >= step.created_at)
 }
 
 /// Project one assistant step for an OpenAI-wire target. `admission` says
@@ -1395,7 +1456,11 @@ impl OpenAiClient {
     /// response itself delivered from this service, so it can make nothing
     /// known that the process did not receive from that issuer. A response
     /// that fails records nothing.
-    fn record_received_continuity<'a>(&'a self, inner: LlmStream<'a>) -> LlmStream<'a> {
+    fn record_received_continuity<'a>(
+        &'a self,
+        inner: LlmStream<'a>,
+        messages: &'a [Message],
+    ) -> LlmStream<'a> {
         let issuer = self.continuity_issuer();
         let ledger = std::sync::Arc::clone(&self.continuity_ledger);
         let mut metadata: Vec<ProviderMeta> = Vec::new();
@@ -1434,8 +1499,9 @@ impl OpenAiClient {
                 Ok(LlmEvent::Done {
                     outcome: LlmDoneOutcome::Success { .. },
                 }) => {
-                    ledger.record_response(
+                    ledger.record_response_for_request(
                         &issuer,
+                        messages,
                         metadata
                             .iter()
                             .map(meerkat_core::OpenAiContinuityMaterial::Metadata)
@@ -2115,12 +2181,42 @@ impl OpenAiClient {
         self.build_request_body_with_continuation_for(request, &self.continuity_target())
     }
 
+    /// The continuation this client asks for `request`, if any: the plan of
+    /// [`openai_continuation_plan`], unless the System history omitted by
+    /// that plan differs from the step's request or a leading row is newer
+    /// ([`openai_leading_system_row_follows_step`]). Such a request is
+    /// replayed in full; the step it produces has seen the row, and the
+    /// next request continues from that step. The ChatGPT backend's wire
+    /// sends its one leading System row with every request, a continuation
+    /// included, so nothing is left out there.
+    fn continuation_plan(
+        &self,
+        request: &LlmRequest,
+        continuity: &meerkat_core::OpenAiContinuityTarget,
+    ) -> Option<OpenAiContinuationPlan> {
+        let plan = openai_continuation_plan(request, Some(continuity))?;
+        if !self.is_chatgpt_backend_wire()
+            && (openai_leading_system_row_follows_step(
+                &request.messages,
+                plan.replay_from_message_index,
+            ) || !continuity.received_response_with_prefix(
+                &plan.previous_response_id,
+                request
+                    .messages
+                    .get(..plan.replay_from_message_index.checked_sub(1)?)?,
+            ))
+        {
+            return None;
+        }
+        Some(plan)
+    }
+
     fn build_request_body_with_continuation_for(
         &self,
         request: &LlmRequest,
         continuity: &meerkat_core::OpenAiContinuityTarget,
     ) -> Result<(Value, Option<OpenAiContinuationPlan>), LlmError> {
-        let Some(plan) = openai_continuation_plan(request, Some(continuity)) else {
+        let Some(plan) = self.continuation_plan(request, continuity) else {
             return self
                 .lower_request_body(request, Some(continuity))
                 .map(|body| (body, None));
@@ -2209,8 +2305,13 @@ impl OpenAiClient {
                 message: error.to_string(),
             })?;
         // All credential awaits and request construction precede the warm check.
-        let response =
-            http::execute_with_authorization(http, request, check.as_ref(), diagnostics, |e| {
+        let response = http::execute_with_authorization_counted(
+            http,
+            request,
+            check.as_ref(),
+            diagnostics,
+            prepared.and_then(PreparedLlmRequest::model_request_counter),
+            |e| {
                 if e.is_timeout() {
                     LlmError::NetworkTimeout { duration_ms: 30000 }
                 } else {
@@ -2223,8 +2324,9 @@ impl OpenAiClient {
                         message: e.to_string(),
                     }
                 }
-            })
-            .await?;
+            },
+        )
+        .await?;
         Ok((response, receipt))
     }
 
@@ -3419,30 +3521,17 @@ impl OpenAiClient {
 /// OpenAI strict JSON schema mode requires `additionalProperties: false` on
 /// object schemas. We preserve explicit caller values and only inject when
 /// missing.
-fn ensure_additional_properties_false(value: &mut Value) {
-    match value {
-        Value::Object(obj) => {
-            let is_object_type = match obj.get("type") {
-                Some(Value::String(t)) => t == "object",
-                Some(Value::Array(types)) => types.iter().any(|t| t.as_str() == Some("object")),
-                _ => obj.contains_key("properties") || obj.contains_key("required"),
-            };
-
-            if is_object_type && !obj.contains_key("additionalProperties") {
-                obj.insert("additionalProperties".to_string(), Value::Bool(false));
-            }
-
-            for child in obj.values_mut() {
-                ensure_additional_properties_false(child);
-            }
+pub(crate) fn ensure_additional_properties_false(value: &mut Value) {
+    meerkat_core::schema::visit_schema_objects_mut(value, |obj| {
+        let is_object_type = match obj.get("type") {
+            Some(Value::String(t)) => t == "object",
+            Some(Value::Array(types)) => types.iter().any(|t| t.as_str() == Some("object")),
+            _ => obj.contains_key("properties") || obj.contains_key("required"),
+        };
+        if is_object_type && !obj.contains_key("additionalProperties") {
+            obj.insert("additionalProperties".to_string(), Value::Bool(false));
         }
-        Value::Array(items) => {
-            for item in items.iter_mut() {
-                ensure_additional_properties_false(item);
-            }
-        }
-        _ => {}
-    }
+    });
 }
 
 impl OpenAiClient {
@@ -3453,14 +3542,30 @@ impl OpenAiClient {
     ) -> LlmStream<'a> {
         let inner: LlmStream<'a> = Box::pin(async_stream::try_stream! {
             let continuity = self.decided_continuity(prepared);
-            let mut projected_request = request.clone();
-            projected_request.messages =
-                self.project_replay_messages_for(&request.messages, &continuity)?;
-            let request = &projected_request;
+            let mut projected = request.clone();
+            projected.messages = self.project_replay_messages_for(&request.messages, &continuity)?;
+            let events = self.stream_projected_request(&projected, prepared, &continuity);
+            let mut received = self.record_received_continuity(events, &projected.messages);
+            while let Some(event) = received.next().await {
+                yield event?;
+            }
+        });
+        streaming::redact_stream_errors(streaming::ensure_terminal_done(inner), move |diagnostic| {
+            self.redact_diagnostic(diagnostic);
+        })
+    }
+
+    fn stream_projected_request<'a>(
+        &'a self,
+        request: &'a LlmRequest,
+        prepared: Option<&'a PreparedLlmRequest>,
+        continuity: &'a meerkat_core::OpenAiContinuityTarget,
+    ) -> LlmStream<'a> {
+        Box::pin(async_stream::try_stream! {
             let (body, continuation_plan) =
-                self.build_request_body_with_continuation_for(request, &continuity)?;
+                self.build_request_body_with_continuation_for(request, continuity)?;
             let fallback_body = if continuation_plan.is_some() {
-                Some(self.lower_request_body(request, Some(&continuity))?)
+                Some(self.lower_request_body(request, Some(continuity))?)
             } else {
                 None
             };
@@ -3479,6 +3584,7 @@ impl OpenAiClient {
                 .await;
             for diagnostic in diagnostics { yield diagnostic; }
             let response = response?;
+            let dispatch = http::response_model_request_dispatch(&response);
             let mut stream = response.bytes_stream();
             // The body read as the SSE format defines its events: an event
             // ends at its blank line and its `data:` lines join; at the end of
@@ -3668,6 +3774,15 @@ impl OpenAiClient {
                         let terminal_event = event.event_type == "response.completed"
                             || event.event_type == "response.incomplete"
                             || event.event_type == "response.done";
+                        // A failed terminal can report tokens too. Record what
+                        // this response says before its status or output is
+                        // validated, without publishing a usage event on error.
+                        let reported_usage = if !done_emitted && (terminal_event || (dispatch.is_some() && event.event_type == "response.failed")) {
+                            event.response.as_ref().and_then(|response| response.get("usage")).map(responses_token_usage)
+                        } else { None };
+                        if let (Some(dispatch), Some(report)) = (&dispatch, reported_usage) {
+                            dispatch.record_reported_usage(report);
+                        }
                         // Copilot re-identifies an output item on most
                         // events of its lifecycle while its wire output_index
                         // stays: every event of a slot carries the slot's id.
@@ -3903,8 +4018,8 @@ impl OpenAiClient {
                                     yield LlmEvent::AssistantOutput { blocks };
                                 }
                                 // Extract usage
-                                if let Some(usage_obj) = response_obj.get("usage") {
-                                    apply_responses_usage(&mut usage, usage_obj, &request.model);
+                                if let Some(report) = reported_usage {
+                                    apply_responses_usage(&mut usage, report, &request.model);
                                     chunk_yielded.set(true);
                                     yield LlmEvent::UsageUpdate {
                                         usage: meerkat_core::TurnUsage::try_from_usage(usage.clone())
@@ -4248,20 +4363,17 @@ impl OpenAiClient {
                     yield LlmEvent::WireLiveness;
                 }
             }
-        });
-
-        // Every error the stream ends with is redacted here, whichever path
-        // built it (a rejection body, an error event, a parse failure).
-        streaming::redact_stream_errors(
-            streaming::ensure_terminal_done(self.record_received_continuity(inner)),
-            move |diagnostic: &mut String| self.redact_diagnostic(diagnostic),
-        )
+        })
     }
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl LlmClient for OpenAiClient {
+    fn counts_model_requests(&self, _request: &PreparedLlmRequest) -> bool {
+        cfg!(not(target_arch = "wasm32"))
+    }
+
     async fn prepare_controller_credential(&self) -> Result<(), meerkat_core::auth::AuthError> {
         let authorizer = self
             .authorizer
@@ -4303,7 +4415,7 @@ impl LlmClient for OpenAiClient {
     ) -> Result<meerkat_llm_core::LlmReplayProjection, LlmError> {
         let continuity = self.continuity_target();
         let projected = self.project_replay_messages_for(messages, &continuity)?;
-        let decision = OpenAiReplayDecision::freeze(continuity.issuer(), messages, &projected);
+        let decision = OpenAiReplayDecision::freeze(&continuity, messages, &projected);
         Ok(meerkat_llm_core::LlmReplayProjection::new(projected)
             .with_replay_witness(decision.witness()))
     }
@@ -4459,7 +4571,7 @@ impl OpenAiClient {
         // A previous_response_id request lowers only a replay suffix and may
         // fall back to full replay after provider rejection. It has no single
         // authored rendered prefix, so cache inheritance is unavailable.
-        if openai_continuation_plan(request, Some(continuity)).is_some() {
+        if self.continuation_plan(request, continuity).is_some() {
             return Ok(Vec::new());
         }
 
@@ -4928,40 +5040,41 @@ fn missing_terminal_response_outcome(event_type: &str) -> LlmDoneOutcome {
     }
 }
 
-fn apply_responses_usage(target: &mut Usage, usage: &Value, model: &str) {
-    target.input_tokens = usage
-        .get("input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    target.output_tokens = usage
-        .get("output_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-
-    let cached_tokens = usage
+fn responses_token_usage(usage: &Value) -> meerkat_core::ModelRequestTokenUsage {
+    let mut report = meerkat_core::ModelRequestTokenUsage::new(
+        usage.get("input_tokens").and_then(Value::as_u64),
+        usage.get("output_tokens").and_then(Value::as_u64),
+    );
+    report.total_tokens = usage.get("total_tokens").and_then(Value::as_u64);
+    let input_details = usage
         .get("input_tokens_details")
-        .or_else(|| usage.get("prompt_tokens_details"))
-        .and_then(|details| details.get("cached_tokens"))
+        .or_else(|| usage.get("prompt_tokens_details"));
+    report.cache_read_tokens = input_details
+        .and_then(|d| d.get("cached_tokens"))
         .and_then(Value::as_u64);
-    if let Some(cached_tokens) = cached_tokens {
-        target.cache_read_tokens = Some(cached_tokens);
-    }
-    let cache_write_tokens = usage
-        .get("input_tokens_details")
-        .or_else(|| usage.get("prompt_tokens_details"))
-        .and_then(|details| details.get("cache_write_tokens"))
+    report.cache_creation_tokens = input_details
+        .and_then(|d| d.get("cache_write_tokens"))
         .and_then(Value::as_u64);
-    if let Some(cache_write_tokens) = cache_write_tokens {
-        target.cache_creation_tokens = Some(cache_write_tokens);
-    }
-    let reasoning_tokens = usage
+    report.reasoning_tokens = usage
         .get("output_tokens_details")
         .or_else(|| usage.get("completion_tokens_details"))
-        .and_then(|details| details.get("reasoning_tokens"))
+        .and_then(|d| d.get("reasoning_tokens"))
         .and_then(Value::as_u64);
-    if let Some(reasoning_tokens) = reasoning_tokens {
-        target.reasoning_tokens = Some(reasoning_tokens);
-    }
+    report
+}
+
+fn apply_responses_usage(
+    target: &mut Usage,
+    report: meerkat_core::ModelRequestTokenUsage,
+    model: &str,
+) {
+    target.input_tokens = report.input_tokens.unwrap_or(0);
+    target.output_tokens = report.output_tokens.unwrap_or(0);
+    target.cache_read_tokens = report.cache_read_tokens.or(target.cache_read_tokens);
+    target.cache_creation_tokens = report
+        .cache_creation_tokens
+        .or(target.cache_creation_tokens);
+    target.reasoning_tokens = report.reasoning_tokens.or(target.reasoning_tokens);
     target.provider_accounting = Some(meerkat_core::ProviderTokenAccounting::openai(
         model,
         target.input_tokens,
@@ -4973,6 +5086,16 @@ fn empty_tool_args_raw_value() -> Box<RawValue> {
     RawValue::from_string("{}".to_string()).expect("static JSON is valid")
 }
 
+/// The arguments of a function call in the two forms they are handed on:
+/// the text a final block carries, and the JSON value of a streamed call.
+///
+/// Arguments in which an object uses a key the JSON layer reserves for
+/// itself are refused where each form enters
+/// (`meerkat_core::ToolArgumentsRefusal`): the value by the stream adapter,
+/// the text of a final block by the agent loop. The call is then answered
+/// with a tool error and not run. The layer's own token as the first key of
+/// an object reaches neither form: the layer refuses to carry such text, so
+/// those arguments fail the response here, as arguments that are not JSON.
 pub(crate) fn parse_tool_call_arguments(
     arguments: &str,
     call_id: &str,
@@ -5563,6 +5686,87 @@ mod tests {
             )])])
             .expect_err("orphan tool results must be rejected");
         assert!(matches!(err, LlmError::InvalidRequest { .. }));
+    }
+
+    /// A hosted-tool item whose content was kept as text (a string) is not
+    /// sent again, and nothing is left half by it: a step that held only its
+    /// reasoning item and that item sends neither, and a step that also has
+    /// a message sends its reasoning item and the message.
+    #[test]
+    fn replay_leaves_out_a_hosted_tool_item_kept_as_text_and_nothing_half()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let kept_as_text = Value::String(
+            r#"{"$serde_json::private::RawValue":"{}","id":"ws_1","note":"private-notes","type":"web_search_call"}"#
+                .to_string(),
+        );
+        let reasoning = || AssistantBlock::Reasoning {
+            text: "encrypted reasoning".to_string(),
+            meta: Some(Box::new(ProviderMeta::OpenAi {
+                id: "rs_1".to_string(),
+                encrypted_content: Some("ciphertext".to_string()),
+                phase: Some("reasoning".to_string()),
+                response_id: None,
+            })),
+        };
+        let kept = || AssistantBlock::ServerToolContent {
+            id: Some("ws_1".to_string()),
+            kind: ServerToolKind::WebSearch,
+            content: kept_as_text.clone(),
+            meta: None,
+        };
+
+        for (case, blocks, reasoning_sent) in [
+            (
+                "a step of a reasoning item and the item kept as text",
+                vec![reasoning(), kept()],
+                false,
+            ),
+            (
+                "the same step with a message after them",
+                vec![
+                    reasoning(),
+                    kept(),
+                    AssistantBlock::Text {
+                        text: "answer".to_string(),
+                        meta: None,
+                    },
+                ],
+                true,
+            ),
+        ] {
+            let messages = vec![
+                Message::User(UserMessage::text("search")),
+                Message::BlockAssistant(BlockAssistantMessage::new(blocks, StopReason::EndTurn)),
+                Message::User(UserMessage::text("and then?")),
+            ];
+            let client = OpenAiClient::new("test-key".to_string()).having_received(&messages);
+            let projected = client.project_replay_messages(&messages)?;
+            let body = client.build_request_body(&LlmRequest::new("gpt-5.4", projected))?;
+            let input = body["input"].as_array().expect("input array");
+
+            assert!(
+                !body.to_string().contains("private-notes"),
+                "{case}: nothing of the item kept as text is sent"
+            );
+            assert!(
+                input.iter().all(Value::is_object),
+                "{case}: every input item is an object: {input:?}"
+            );
+            assert!(
+                !input
+                    .iter()
+                    .any(|item| item.get("type").and_then(Value::as_str) == Some("web_search_call")),
+                "{case}: no web search item is sent"
+            );
+            assert_eq!(
+                input
+                    .iter()
+                    .any(|item| item.get("type").and_then(Value::as_str) == Some("reasoning")),
+                reasoning_sent,
+                "{case}: the reasoning item is sent only with an item of the step after it"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -8913,6 +9117,555 @@ mod tests {
         assert_eq!(body["input"].as_array().expect("input array").len(), 3);
     }
 
+    // -----------------------------------------------------------------------
+    // A `store: true` continuation sends only the rows after the transcript's
+    // last assistant step. A System row that entered the leading System
+    // prefix after that step (an operator-instruction entry the request
+    // places there, a fold's snapshot, a prompt update's new version) stands
+    // before the step, so a continuation would never send it. Such a request
+    // is replayed in full; the step it produces has seen the row, and the
+    // chain resumes from there.
+    // -----------------------------------------------------------------------
+
+    fn continuation_time(seconds: u64) -> meerkat_core::types::MessageTimestamp {
+        chrono::DateTime::<chrono::Utc>::UNIX_EPOCH
+            + std::time::Duration::from_secs(1_700_000_000 + seconds)
+    }
+
+    fn system_row_at(text: &str, seconds: u64) -> Message {
+        let mut row = meerkat_core::SystemMessage::new(text.to_string());
+        row.created_at = continuation_time(seconds);
+        Message::System(row)
+    }
+
+    fn stored_step_at(text: &str, response_id: &str, seconds: u64) -> Message {
+        let mut step = BlockAssistantMessage::new(
+            vec![AssistantBlock::Text {
+                text: text.to_string(),
+                meta: Some(Box::new(ProviderMeta::OpenAiResponse {
+                    response_id: response_id.to_string(),
+                })),
+            }],
+            StopReason::EndTurn,
+        );
+        step.created_at = continuation_time(seconds);
+        Message::BlockAssistant(step)
+    }
+
+    /// The body and the plan of a `store: true` request over `messages`, on
+    /// a client that received every step of them from its service.
+    fn stored_continuation(
+        client: OpenAiClient,
+        messages: Vec<Message>,
+    ) -> (Value, Option<OpenAiContinuationPlan>) {
+        let request =
+            LlmRequest::new("gpt-5.5", messages).with_openai_tag_merge(|t| t.store = Some(true));
+        client
+            .having_received(&request.messages)
+            .build_request_body_with_continuation(&request)
+            .expect("build request")
+    }
+
+    fn assert_replayed_in_full(
+        what: &str,
+        body: &Value,
+        plan: Option<&OpenAiContinuationPlan>,
+        texts: &[&str],
+    ) {
+        assert!(plan.is_none(), "{what}: a continuation was asked");
+        assert!(body.get("previous_response_id").is_none(), "{what}: {body}");
+        let rendered = body.to_string();
+        for text in texts {
+            assert!(
+                rendered.contains(text),
+                "{what}: the request does not carry {text:?}: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fork_without_its_parents_instruction_replays_its_own_prefix() {
+        let prompt = system_row_at("Original prompt", 2);
+        let question = Message::User(UserMessage::text("First question"));
+        let step = stored_step_at("Answer", "resp_parent", 10);
+        let client = OpenAiClient::new("test-key".into()).having_received(&[
+            prompt.clone(),
+            system_row_at("Parent-only instruction", 3),
+            question.clone(),
+            step.clone(),
+        ]);
+        let child = LlmRequest::new(
+            "gpt-5.5",
+            vec![
+                prompt,
+                question,
+                step,
+                Message::User(UserMessage::text("Fork question")),
+            ],
+        )
+        .with_openai_tag_merge(|tag| tag.store = Some(true));
+        let (body, plan) = client.build_request_body_with_continuation(&child).unwrap();
+        assert_replayed_in_full(
+            "fork",
+            &body,
+            plan.as_ref(),
+            &["Original prompt", "First question", "Fork question"],
+        );
+        assert!(!body.to_string().contains("Parent-only instruction"));
+    }
+
+    #[test]
+    fn a_changed_mid_conversation_instruction_is_replayed_but_a_new_suffix_row_is_sent_once() {
+        let parent = vec![
+            system_row_at("Original prompt", 1),
+            Message::User(UserMessage::text("First question")),
+            system_row_at("Parent's active instruction", 3),
+            stored_step_at("Answer", "resp_mid", 10),
+        ];
+        let client = OpenAiClient::new("test-key".into()).having_received(&parent);
+        let mut messages = parent;
+        messages.push(system_row_at("Next instruction", 15));
+        let mut request = LlmRequest::new("gpt-5.5", messages)
+            .with_openai_tag_merge(|tag| tag.store = Some(true));
+        let (body, plan) = client
+            .build_request_body_with_continuation(&request)
+            .unwrap();
+        assert_eq!(plan.expect("continuation").replay_from_message_index, 4);
+        assert_eq!(body["previous_response_id"], "resp_mid");
+        assert!(body.get("instructions").is_none());
+        assert_eq!(
+            body["input"],
+            serde_json::json!([
+                {"type": "message", "role": "system", "content": "Next instruction"}
+            ])
+        );
+
+        request.messages[2] = system_row_at("Inactive instruction in the fork", 3);
+        let (body, plan) = client
+            .build_request_body_with_continuation(&request)
+            .unwrap();
+        assert!(plan.is_none());
+        assert!(body.get("previous_response_id").is_none());
+        assert!(body.get("instructions").is_none());
+        assert_eq!(
+            body["input"],
+            serde_json::json!([
+                {"type": "message", "role": "system", "content": "Original prompt"},
+                {"type": "message", "role": "user", "content": "First question"},
+                {"type": "message", "role": "system", "content": "Inactive instruction in the fork"},
+                {"type": "message", "role": "assistant", "content": "Answer"},
+                {"type": "message", "role": "system", "content": "Next instruction"}
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn successful_stream_records_system_history_at_its_projected_positions() {
+        let payload = [
+            r#"data: {"type":"response.created","response":{"id":"resp_projected"}}"#,
+            r#"data: {"type":"response.output_text.delta","delta":"Answer"}"#,
+            r#"data: {"type":"response.completed","response":{"id":"resp_projected","status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":1}}}"#,
+            "data: [DONE]",
+            "",
+        ].join("\n\n");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (base_url, server) =
+            spawn_openai_stub_server_with_body(payload, Arc::clone(&seen)).await;
+        let client = OpenAiClient::new_with_base_url("test-key".into(), base_url);
+        let mut request = LlmRequest::new(
+            "gpt-5.5",
+            vec![
+                Message::User(UserMessage::text("First question")),
+                Message::BlockAssistant(BlockAssistantMessage::new(
+                    vec![AssistantBlock::Reasoning {
+                        text: "Foreign reasoning".into(),
+                        meta: Some(Box::new(ProviderMeta::Gemini {
+                            thought_signature: "foreign".into(),
+                        })),
+                    }],
+                    StopReason::EndTurn,
+                )),
+                system_row_at("Use short answers", 1),
+                Message::User(UserMessage::text("Second question")),
+            ],
+        )
+        .with_openai_tag_merge(|tag| tag.store = Some(true));
+
+        let events = client.stream(&request).collect::<Vec<_>>().await;
+        let mut answer = Vec::new();
+        let mut completed = false;
+        for event in events {
+            match event.expect("read first response") {
+                LlmEvent::TextDelta { delta, meta } => {
+                    answer.push(AssistantBlock::Text { text: delta, meta });
+                }
+                LlmEvent::Done {
+                    outcome: LlmDoneOutcome::Success { .. },
+                } => completed = true,
+                _ => {}
+            }
+        }
+        assert!(completed);
+        assert!(
+            matches!(answer.as_slice(), [AssistantBlock::Text { text, meta }]
+            if text == "Answer" && matches!(meta.as_deref(), Some(ProviderMeta::OpenAiResponse { response_id }) if response_id == "resp_projected"))
+        );
+        request
+            .messages
+            .push(Message::BlockAssistant(BlockAssistantMessage::new(
+                answer,
+                StopReason::EndTurn,
+            )));
+        request
+            .messages
+            .push(Message::User(UserMessage::text("Next question")));
+        let projection = client
+            .project_replay_request(&request.messages)
+            .expect("project next request");
+        let prepared = PreparedLlmRequest::from_projection(request, projection);
+        let events = client.stream_prepared(&prepared).collect::<Vec<_>>().await;
+        server.abort();
+        assert!(events.iter().all(Result::is_ok));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Ok(LlmEvent::Done {
+                outcome: LlmDoneOutcome::Success { .. }
+            })
+        )));
+        let bodies = seen.lock().expect("captured requests");
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].get("previous_response_id").is_none());
+        assert_eq!(
+            bodies[0]["input"],
+            serde_json::json!([
+                {"type": "message", "role": "user", "content": "First question"},
+                {"type": "message", "role": "system", "content": "Use short answers"},
+                {"type": "message", "role": "user", "content": "Second question"}
+            ])
+        );
+        assert_eq!(bodies[1]["previous_response_id"], "resp_projected");
+        assert_eq!(
+            bodies[1]["input"],
+            serde_json::json!([
+                {"type": "message", "role": "user", "content": "Next question"}
+            ])
+        );
+    }
+
+    #[test]
+    fn prepared_continuation_keeps_both_positive_and_missing_history_evidence() {
+        let ledger = Arc::new(meerkat_core::OpenAiContinuityLedger::with_generation(1));
+        let client = OpenAiClient::new("test-key".into()).with_continuity_ledger(ledger.clone());
+        let history = vec![
+            system_row_at("Original prompt", 1),
+            stored_step_at("Answer", "resp_frozen", 10),
+            Message::User(UserMessage::text("Next question")),
+        ];
+        let request = LlmRequest::new("gpt-5.5", history.clone())
+            .with_openai_tag_merge(|tag| tag.store = Some(true));
+        let issuer = client.continuity_issuer();
+        let Message::BlockAssistant(step) = &history[1] else {
+            panic!("expected a step")
+        };
+        ledger.record_step(&issuer, &step.blocks);
+        let prepare = || {
+            PreparedLlmRequest::from_projection(
+                request.clone(),
+                client.project_replay_request(&history).unwrap(),
+            )
+        };
+        let planned = |prepared: &PreparedLlmRequest| {
+            client
+                .continuation_plan(
+                    prepared.request(),
+                    &client.decided_continuity(Some(prepared)),
+                )
+                .is_some()
+        };
+        let without_history = prepare();
+        record_received_for_test(&ledger, &issuer, &history);
+        let with_history = prepare();
+        assert!(!planned(&without_history));
+        assert!(planned(&with_history));
+        record_received_for_test(
+            &ledger,
+            &issuer,
+            &[stored_step_at("Another answer", "resp_other", 20)],
+        );
+        assert!(
+            client
+                .continuation_plan(&request, &client.continuity_target())
+                .is_none()
+        );
+        assert!(planned(&with_history));
+        assert!(!planned(&without_history));
+    }
+
+    #[test]
+    fn openai_continuation_is_not_asked_when_a_placed_entry_is_newer_than_the_last_step() {
+        // An entry applied at this run's start stands in the leading System
+        // prefix of the request, after the prompt.
+        let (body, plan) = stored_continuation(
+            OpenAiClient::new("test-key".to_string()),
+            vec![
+                system_row_at("You are a careful assistant.", 0),
+                system_row_at("operator instructions: answer formally", 20),
+                Message::User(UserMessage::text("old question".to_string())),
+                stored_step_at("old answer", "resp_previous", 10),
+                Message::User(UserMessage::text("new question".to_string())),
+            ],
+        );
+        assert_replayed_in_full(
+            "a placed entry",
+            &body,
+            plan.as_ref(),
+            &[
+                "You are a careful assistant.",
+                "operator instructions: answer formally",
+                "old question",
+                "new question",
+            ],
+        );
+    }
+
+    #[test]
+    fn openai_continuation_is_not_asked_when_a_folds_snapshot_is_newer_than_the_last_step() {
+        // A compaction keeps the most recent turns as they were, puts its
+        // summary before them and the snapshot of the instructions in effect
+        // after the leading System rows.
+        let (body, plan) = stored_continuation(
+            OpenAiClient::new("test-key".to_string()),
+            vec![
+                system_row_at("You are a careful assistant.", 0),
+                system_row_at("operator instructions snapshot: answer formally", 20),
+                Message::User(UserMessage::compaction_summary(
+                    "summary of the earlier conversation".to_string(),
+                )),
+                Message::User(UserMessage::text("kept question".to_string())),
+                stored_step_at("kept answer", "resp_previous", 10),
+                Message::User(UserMessage::text("new question".to_string())),
+            ],
+        );
+        assert_replayed_in_full(
+            "a fold's snapshot",
+            &body,
+            plan.as_ref(),
+            &[
+                "operator instructions snapshot: answer formally",
+                "summary of the earlier conversation",
+                "kept question",
+                "new question",
+            ],
+        );
+    }
+
+    #[test]
+    fn openai_continuation_is_not_asked_when_a_prompt_updates_version_is_newer_than_the_last_step()
+    {
+        // The real prompt update: the new version is a new row inside the
+        // leading System prefix, and the request carries the latest version.
+        let mut session = meerkat_core::Session::new();
+        session.push(system_row_at("version one", 0));
+        session.push(Message::User(UserMessage::text("old question".to_string())));
+        session.push(stored_step_at("old answer", "resp_previous", 10));
+        session
+            .update_system_prompt(meerkat_core::SystemPromptUpdateRequest {
+                key: meerkat_core::SystemPromptKey::new("primary").expect("key"),
+                expected_version: None,
+                target_message_index: Some(0),
+                content: "version two".to_string(),
+                actor: None,
+                expected_parent_revision: None,
+            })
+            .expect("the prompt update commits");
+        let mut messages = session
+            .messages_for_model_boundary()
+            .expect("the model boundary projection");
+        messages.push(Message::User(UserMessage::text("new question".to_string())));
+        assert!(
+            matches!(&messages[0], Message::System(system) if system.content == "version two"),
+            "{messages:?}"
+        );
+
+        let (body, plan) = stored_continuation(OpenAiClient::new("test-key".to_string()), messages);
+        assert_replayed_in_full(
+            "a prompt update's new version",
+            &body,
+            plan.as_ref(),
+            &["version two", "old question", "new question"],
+        );
+    }
+
+    #[test]
+    fn openai_continuation_is_not_asked_on_a_tie_or_an_unread_row_time() {
+        // A leading System row as old as the step: not proven older.
+        let (body, plan) = stored_continuation(
+            OpenAiClient::new("test-key".to_string()),
+            vec![
+                system_row_at("a prompt as old as the step", 10),
+                Message::User(UserMessage::text("old question".to_string())),
+                stored_step_at("old answer", "resp_previous", 10),
+                Message::User(UserMessage::text("new question".to_string())),
+            ],
+        );
+        assert_replayed_in_full(
+            "a tie",
+            &body,
+            plan.as_ref(),
+            &["a prompt as old as the step"],
+        );
+
+        // A row stored without its time reads as written now.
+        let undated: Message = serde_json::from_value(serde_json::json!({
+            "role": "system",
+            "content": "a prompt stored without its time"
+        }))
+        .expect("a System row without a created_at");
+        let (body, plan) = stored_continuation(
+            OpenAiClient::new("test-key".to_string()),
+            vec![
+                undated,
+                Message::User(UserMessage::text("old question".to_string())),
+                stored_step_at("old answer", "resp_previous", 10),
+                Message::User(UserMessage::text("new question".to_string())),
+            ],
+        );
+        assert_replayed_in_full(
+            "a row without its time",
+            &body,
+            plan.as_ref(),
+            &["a prompt stored without its time"],
+        );
+    }
+
+    #[test]
+    fn openai_continuation_resumes_from_the_step_that_saw_the_newer_system_row() {
+        // The request that was replayed in full produced a step; that step
+        // is newer than every leading System row.
+        let (body, plan) = stored_continuation(
+            OpenAiClient::new("test-key".to_string()),
+            vec![
+                system_row_at("You are a careful assistant.", 0),
+                system_row_at("operator instructions: answer formally", 20),
+                Message::User(UserMessage::text("old question".to_string())),
+                stored_step_at("old answer", "resp_previous", 10),
+                Message::User(UserMessage::text("new question".to_string())),
+                stored_step_at("new answer", "resp_after_the_replay", 30),
+                Message::User(UserMessage::text("next question".to_string())),
+            ],
+        );
+        assert_eq!(
+            plan.expect("the chain resumes").previous_response_id,
+            "resp_after_the_replay"
+        );
+        assert_eq!(body["previous_response_id"], "resp_after_the_replay");
+        let input = body["input"].as_array().expect("input array");
+        assert_eq!(input.len(), 1);
+        assert_eq!(input[0]["content"], "next question");
+    }
+
+    #[test]
+    fn openai_continuation_is_asked_when_every_leading_system_row_is_older_than_the_last_step() {
+        let (body, plan) = stored_continuation(
+            OpenAiClient::new("test-key".to_string()),
+            vec![
+                system_row_at("You are a careful assistant.", 0),
+                system_row_at("operator instructions: answer formally", 5),
+                Message::User(UserMessage::text("old question".to_string())),
+                stored_step_at("old answer", "resp_previous", 10),
+                Message::User(UserMessage::text("new question".to_string())),
+            ],
+        );
+        assert_eq!(
+            plan.expect("continuation plan").previous_response_id,
+            "resp_previous"
+        );
+        let input = body["input"].as_array().expect("input array");
+        assert_eq!(input.len(), 1, "only what followed the step: {body}");
+        assert_eq!(input[0]["content"], "new question");
+    }
+
+    /// The rule's cost for a leading System row the request itself authors.
+    /// A session without a system prompt whose request carries a projected
+    /// output-schema section gets that section as a new leading System row
+    /// when the request is built (`project_output_schema_instructions`), so
+    /// the row is never older than the last step and every such request is
+    /// replayed in full. A continuation would leave the section out.
+    #[test]
+    fn openai_continuation_is_not_asked_for_a_leading_system_row_the_request_authors() {
+        let mut messages = vec![
+            Message::User(UserMessage::text("old question".to_string())),
+            stored_step_at("old answer", "resp_previous", 10),
+            Message::User(UserMessage::text("new question".to_string())),
+        ];
+        meerkat_core::structured_output::project_output_schema_instructions(
+            &mut messages,
+            "answer as the output schema says",
+        );
+        assert!(
+            matches!(messages.first(), Some(Message::System(_))),
+            "the projection authors a leading System row for a session without a prompt"
+        );
+        let (body, plan) = stored_continuation(OpenAiClient::new("test-key".to_string()), messages);
+        assert_replayed_in_full(
+            "a leading System row the request authors",
+            &body,
+            plan.as_ref(),
+            &[
+                "answer as the output schema says",
+                "old question",
+                "new question",
+            ],
+        );
+    }
+
+    #[test]
+    fn openai_continuation_orders_a_system_row_among_the_conversation_by_the_transcript() {
+        // A System row among the conversation rows stands where it was
+        // appended: one before the step was sent with it, whatever its time
+        // reads, and one after it follows in the continuation.
+        let (body, plan) = stored_continuation(
+            OpenAiClient::new("test-key".to_string()),
+            vec![
+                system_row_at("You are a careful assistant.", 0),
+                Message::User(UserMessage::text("old question".to_string())),
+                system_row_at("an instruction among the conversation rows", 40),
+                stored_step_at("old answer", "resp_previous", 10),
+                system_row_at("an instruction after the step", 50),
+                Message::User(UserMessage::text("new question".to_string())),
+            ],
+        );
+        assert_eq!(
+            plan.expect("continuation plan").previous_response_id,
+            "resp_previous"
+        );
+        let rendered = body.to_string();
+        assert!(rendered.contains("an instruction after the step"));
+        assert!(!rendered.contains("an instruction among the conversation rows"));
+        assert_eq!(body["input"].as_array().expect("input array").len(), 2);
+    }
+
+    #[test]
+    fn chatgpt_backend_continuation_sends_a_newer_prompt_in_its_instructions() {
+        // The ChatGPT backend's one leading System row is sent with every
+        // request, a continuation included: a newer one needs no replay.
+        let (body, plan) = stored_continuation(
+            OpenAiClient::new("test-key".to_string()).with_chatgpt_backend_wire(),
+            vec![
+                system_row_at("the prompt, updated after the step", 20),
+                Message::User(UserMessage::text("old question".to_string())),
+                stored_step_at("old answer", "resp_previous", 10),
+                Message::User(UserMessage::text("new question".to_string())),
+            ],
+        );
+        assert_eq!(
+            plan.expect("continuation plan").previous_response_id,
+            "resp_previous"
+        );
+        assert_eq!(body["instructions"], "the prompt, updated after the step");
+        assert_eq!(body["input"].as_array().expect("input array").len(), 1);
+    }
+
     #[tokio::test]
     async fn chatgpt_backend_wire_uses_codex_responses_path()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -8970,6 +9723,18 @@ mod tests {
     #[tokio::test]
     async fn openai_previous_response_id_rejection_falls_back_to_full_replay()
     -> Result<(), Box<dyn std::error::Error>> {
+        previous_response_replay(None).await
+    }
+
+    #[tokio::test]
+    async fn counted_transport_openai_previous_response_id_rejection_falls_back_to_full_replay()
+    -> Result<(), Box<dyn std::error::Error>> {
+        previous_response_replay(Some(meerkat_core::ModelRequestCounter::default())).await
+    }
+
+    async fn previous_response_replay(
+        counter: Option<meerkat_core::ModelRequestCounter>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let payload = [
             r#"data: {"type":"response.created","response":{"id":"resp_retry"}}"#,
             r#"data: {"type":"response.output_text.delta","delta":"Recovered"}"#,
@@ -9001,7 +9766,16 @@ mod tests {
         .with_openai_tag_merge(|t| t.store = Some(true));
 
         let client = client.having_received(&request.messages);
-        let mut stream = client.stream(&request);
+        let prepared;
+        let mut stream = if let Some(counter) = &counter {
+            let projection = client.project_replay_request(&request.messages)?;
+            prepared = PreparedLlmRequest::from_projection(request.clone(), projection)
+                .with_model_request_counter(counter.clone());
+            assert!(client.counts_model_requests(&prepared));
+            client.stream_prepared(&prepared)
+        } else {
+            client.stream(&request)
+        };
         let mut deltas = Vec::new();
         while let Some(event) = stream.next().await {
             match event? {
@@ -9022,6 +9796,28 @@ mod tests {
         assert_eq!(deltas, vec!["Recovered"]);
         let bodies = seen.lock().expect("seen mutex");
         assert_eq!(bodies.len(), 2);
+        if let Some(counter) = counter {
+            assert_eq!(
+                counter.count(),
+                Some(2),
+                "one dispatch for each captured POST"
+            );
+            let rows = counter.observed_requests();
+            assert_ne!(rows[0].id, rows[1].id);
+            assert_eq!(
+                rows[0].reported_usage, None,
+                "no usage was reported by the rejected POST"
+            );
+            assert_eq!(
+                rows[1].reported_usage,
+                Some(meerkat_core::ModelRequestTokenUsage::new(Some(3), Some(1))),
+                "only the replay returned these counters"
+            );
+            assert!(
+                rows.iter()
+                    .all(|row| row.authorization_operation_id.is_none())
+            );
+        }
         assert_eq!(bodies[0]["previous_response_id"], "resp_missing");
         assert_eq!(bodies[0]["input"].as_array().expect("input array").len(), 1);
         assert!(bodies[1].get("previous_response_id").is_none());
@@ -10556,7 +11352,7 @@ mod tests {
         });
         let mut usage = Usage::default();
 
-        apply_responses_usage(&mut usage, &usage_value, "gpt-5.5");
+        apply_responses_usage(&mut usage, responses_token_usage(&usage_value), "gpt-5.5");
 
         assert_eq!(usage.input_tokens, 100);
         assert_eq!(usage.output_tokens, 7);
@@ -10572,7 +11368,11 @@ mod tests {
             }
         });
         let mut fallback_usage = Usage::default();
-        apply_responses_usage(&mut fallback_usage, &fallback, "gpt-5.5");
+        apply_responses_usage(
+            &mut fallback_usage,
+            responses_token_usage(&fallback),
+            "gpt-5.5",
+        );
         assert_eq!(fallback_usage.cache_read_tokens, Some(8));
         assert_eq!(fallback_usage.cache_creation_tokens, Some(4));
     }
@@ -10588,7 +11388,11 @@ mod tests {
             "total_tokens": 40401
         });
         let mut usage = Usage::default();
-        apply_responses_usage(&mut usage, &usage_value, "gpt-5.6-luna");
+        apply_responses_usage(
+            &mut usage,
+            responses_token_usage(&usage_value),
+            "gpt-5.6-luna",
+        );
         assert_eq!(usage.input_tokens, 37679);
         assert_eq!(usage.cache_read_tokens, Some(26966));
         assert_eq!(usage.cache_creation_tokens, Some(10710));
@@ -10601,12 +11405,20 @@ mod tests {
             "completion_tokens_details": {"reasoning_tokens": 4}
         });
         let mut chat_usage = Usage::default();
-        apply_responses_usage(&mut chat_usage, &chat_shape, "gpt-5.6-luna");
+        apply_responses_usage(
+            &mut chat_usage,
+            responses_token_usage(&chat_shape),
+            "gpt-5.6-luna",
+        );
         assert_eq!(chat_usage.reasoning_tokens, Some(4));
 
         let without = serde_json::json!({"input_tokens": 3, "output_tokens": 1});
         let mut without_usage = Usage::default();
-        apply_responses_usage(&mut without_usage, &without, "gpt-5.6-luna");
+        apply_responses_usage(
+            &mut without_usage,
+            responses_token_usage(&without),
+            "gpt-5.6-luna",
+        );
         assert_eq!(without_usage.reasoning_tokens, None);
     }
 
@@ -11943,6 +12755,130 @@ mod tests {
         assert_eq!(tool_completes[0].2, serde_json::json!({}));
     }
 
+    /// Where a function call's arguments go: the value of the streamed call
+    /// keeps a key the JSON layer reserves for itself, for the stream
+    /// adapter's check, and the final block carries the arguments as the
+    /// provider wrote them, for the agent loop's check. Both refuse them.
+    ///
+    /// Arguments in which the layer's own token is the first key of an
+    /// object reach neither: the response fails as one whose tool call
+    /// arguments are not JSON.
+    #[tokio::test]
+    async fn a_function_call_with_a_reserved_key_in_its_arguments_reaches_both_checks() {
+        fn payload(arguments: &str) -> String {
+            let done = serde_json::json!({
+                "type": "response.function_call_arguments.done",
+                "call_id": "call_1",
+                "name": "get_weather",
+                "arguments": arguments,
+            });
+            let completed = serde_json::json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [{
+                        "type": "function_call",
+                        "call_id": "call_1",
+                        "name": "get_weather",
+                        "arguments": arguments,
+                    }],
+                    "usage": { "input_tokens": 10, "output_tokens": 5 },
+                },
+            });
+            [
+                format!("data: {done}"),
+                format!("data: {completed}"),
+                "data: [DONE]".to_string(),
+                String::new(),
+            ]
+            .join("\n\n")
+        }
+        async fn events(arguments: &str) -> Vec<LlmEvent> {
+            let (base_url, server) = spawn_openai_stub_server(payload(arguments)).await;
+            let client = OpenAiClient::new_with_base_url("test-key".to_string(), base_url);
+            let request = LlmRequest::new(
+                "gpt-5-mini",
+                vec![Message::User(UserMessage::text("weather".to_string()))],
+            );
+            let mut stream = client.stream(&request);
+            let mut events = Vec::new();
+            while let Some(event) = stream.next().await {
+                let event = event.expect("stream event");
+                let done = matches!(event, LlmEvent::Done { .. });
+                events.push(event);
+                if done {
+                    break;
+                }
+            }
+            server.abort();
+            events
+        }
+
+        let refused = r#"{"location":"Tokyo","$serde_json::private::RawValue":"{}"}"#;
+        let seen = events(refused).await;
+        let streamed: Vec<&Value> = seen
+            .iter()
+            .filter_map(|event| match event {
+                LlmEvent::ToolCallComplete { args, .. } => Some(args),
+                _ => None,
+            })
+            .collect();
+        let [args] = streamed.as_slice() else {
+            panic!("one streamed call: {seen:?}");
+        };
+        assert_eq!(
+            meerkat_core::ToolArgumentsRefusal::of_value(args),
+            Some(meerkat_core::ToolArgumentsRefusal::ReservedKey),
+            "the value handed to the stream adapter keeps the key"
+        );
+        let final_calls: Vec<&serde_json::value::RawValue> = seen
+            .iter()
+            .filter_map(|event| match event {
+                LlmEvent::AssistantOutput { blocks } => Some(blocks),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|block| match block {
+                meerkat_core::AssistantBlock::ToolUse { args, .. } => Some(args.as_ref()),
+                _ => None,
+            })
+            .collect();
+        let [args] = final_calls.as_slice() else {
+            panic!("one call in the final blocks: {seen:?}");
+        };
+        assert_eq!(
+            args.get(),
+            refused,
+            "the final block carries the arguments as the provider wrote them"
+        );
+        assert_eq!(
+            meerkat_core::ToolArgumentsRefusal::of_raw_json(args),
+            Some(meerkat_core::ToolArgumentsRefusal::ReservedKey),
+            "which the agent loop's check refuses"
+        );
+
+        let own_token = r#"{"$serde_json::private::RawValue":"{\"location\":\"Tokyo\"}"}"#;
+        let seen = events(own_token).await;
+        assert!(
+            !seen
+                .iter()
+                .any(|event| matches!(event, LlmEvent::ToolCallComplete { .. })),
+            "no call is handed on: {seen:?}"
+        );
+        assert!(
+            matches!(
+                seen.last(),
+                Some(LlmEvent::Done {
+                    outcome: LlmDoneOutcome::Error {
+                        error: LlmError::StreamParseError { message },
+                    },
+                }) if message.contains("invalid OpenAI tool call arguments JSON")
+            ),
+            "the response fails as arguments that are not JSON: {:?}",
+            seen.last()
+        );
+    }
+
     #[tokio::test]
     async fn test_stream_malformed_function_call_arguments_done_fails_closed() {
         let payload = [
@@ -12194,7 +13130,7 @@ mod tests {
     #[tokio::test]
     async fn response_failed_server_is_overloaded_is_typed_retryable() {
         let payload = [
-            r#"data: {"type":"response.failed","response":{"id":"resp_overloaded","status":"failed","error":{"code":"server_is_overloaded","message":"The server is overloaded. Please retry later."}}}"#,
+            r#"data: {"type":"response.failed","response":{"id":"resp_overloaded","status":"failed","error":{"code":"server_is_overloaded","message":"The server is overloaded. Please retry later."},"usage":{"input_tokens":0}}}"#,
             "",
         ]
         .join("\n\n");
@@ -12205,7 +13141,13 @@ mod tests {
             vec![Message::User(UserMessage::text("hello".to_string()))],
         );
 
-        let mut stream = client.stream(&request);
+        let counter = meerkat_core::ModelRequestCounter::default();
+        let projection = client
+            .project_replay_request(&request.messages)
+            .expect("replay");
+        let prepared = PreparedLlmRequest::from_projection(request, projection)
+            .with_model_request_counter(counter.clone());
+        let mut stream = client.stream_prepared(&prepared);
         let mut observed = None;
         while let Some(event) = stream.next().await {
             if let LlmEvent::Done {
@@ -12220,6 +13162,12 @@ mod tests {
 
         let error = observed.expect("response.failed must yield a terminal error event");
         assert!(matches!(&error, LlmError::ServerOverloaded));
+        assert_eq!(counter.count(), Some(1));
+        assert_eq!(
+            counter.observed_requests()[0].reported_usage,
+            Some(meerkat_core::ModelRequestTokenUsage::new(Some(0), None)),
+            "the failed response reported zero input, not zero output"
+        );
         let meerkat_core::error::LlmFailureReason::ProviderError(provider_error) =
             error.failure_reason()
         else {

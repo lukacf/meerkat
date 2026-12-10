@@ -1,7 +1,7 @@
 //! Composite dispatcher that combines multiple dispatchers into one.
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::builtin::shell::{DurableShellJobRuntime, JobManager, ShellConfig};
+use crate::builtin::shell::{DurableShellJobRuntime, JobManager, ShellConfig, ShellSecretSlots};
 #[cfg(feature = "skills")]
 use crate::builtin::skills::SkillToolSet;
 use crate::builtin::store::TaskStore;
@@ -148,9 +148,68 @@ pub struct CompositeDispatcher {
     /// the exact registration that resolved it. Invariant: any change to
     /// which owner wins a tool name must advance this generation.
     builtin_registration_epoch: u64,
+    /// The definitions built for the tools this composite lists, kept for
+    /// one registration generation ([`KeptDefinitions`]).
+    kept_definitions: std::sync::Mutex<KeptDefinitions>,
+}
+
+/// The definitions a composite has built for the tools it lists.
+///
+/// A local tool's definition is read from the tool as it was registered:
+/// its name, its documentation and its argument schema, and for the model
+/// switch the model list and for the shell the job manager's bindings it
+/// was built with. None of that changes while the tool stays registered,
+/// so the definition is built at the first listing after a registration
+/// and listed from then on.
+///
+/// A tool is registered, replaced or removed only through a method that
+/// advances the composite's registration generation. The first listing
+/// after one finds another generation here and drops everything kept, so
+/// no definition built for an earlier registration is listed after it. The
+/// definitions go with the composite.
+#[derive(Default)]
+struct KeptDefinitions {
+    /// The registration generation the kept definitions were built in.
+    generation: u64,
+    /// By tool name: the definition of the local tool that owns the name.
+    by_name: std::collections::HashMap<&'static str, Arc<ToolDef>>,
 }
 
 impl CompositeDispatcher {
+    /// The definition a listing shows for the local tool `tool`, where
+    /// `owner` is the local tool that owns its name
+    /// ([`Self::local_tool_owner`]).
+    ///
+    /// The owner's definition is built once in a registration generation.
+    /// Two definitions are built at every listing, as before: the image
+    /// tool's, whose description states what the host's planner documents
+    /// at the moment it is listed, and that of a tool that is listed under
+    /// a name another tool owns, which no constructor or registration
+    /// produces.
+    fn listed_definition(&self, tool: &dyn BuiltinTool, owner: &dyn BuiltinTool) -> Arc<ToolDef> {
+        let name = tool.name();
+        #[cfg(not(target_arch = "wasm32"))]
+        if IMAGE_GENERATION_TOOL_NAMES.contains(&name) {
+            return Arc::new(tool.def());
+        }
+        if !std::ptr::addr_eq(tool, owner) {
+            return Arc::new(tool.def());
+        }
+        let mut kept = self
+            .kept_definitions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if kept.generation != self.builtin_registration_epoch {
+            kept.by_name.clear();
+            kept.generation = self.builtin_registration_epoch;
+        }
+        Arc::clone(
+            kept.by_name
+                .entry(name)
+                .or_insert_with(|| Arc::new(tool.def())),
+        )
+    }
+
     fn next_execution_authority_id() -> u64 {
         NEXT_BUILTIN_EXECUTION_AUTHORITY_ID.fetch_add(1, Ordering::Relaxed)
     }
@@ -282,6 +341,12 @@ impl CompositeDispatcher {
     }
 
     /// Create a composite with session-canonical operation and detached-job authority.
+    ///
+    /// `project_root` roots the file tools; the shell runs in
+    /// `shell_config.project_root`. Pass one root for both (or leave
+    /// `project_root` unset, which takes the shell's): an explicit root that
+    /// differs from the shell's is not refused, and a relative path then names
+    /// one file for the file tools and another for a shell command.
     #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_ops_lifecycle_and_durable_shell(
@@ -294,6 +359,36 @@ impl CompositeDispatcher {
         ops_lifecycle: Option<Arc<dyn OpsLifecycleRegistry>>,
         durable_shell_runtime: Option<DurableShellJobRuntime>,
     ) -> Result<Self, CompositeDispatcherError> {
+        Self::new_with_ops_lifecycle_durable_shell_and_secret_slots(
+            task_store,
+            config,
+            project_root,
+            shell_config,
+            external,
+            session_id,
+            ops_lifecycle,
+            durable_shell_runtime,
+            ShellSecretSlots::default(),
+        )
+    }
+
+    /// [`Self::new_with_ops_lifecycle_and_durable_shell`] for a session whose
+    /// shell commands receive named secret slots: the shell tools' one job
+    /// manager carries `shell_secret_slots`, so the foreground tool and the
+    /// detached jobs resolve the same slots at each launch.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_ops_lifecycle_durable_shell_and_secret_slots(
+        task_store: Arc<dyn TaskStore>,
+        config: &BuiltinToolConfig,
+        project_root: Option<PathBuf>,
+        shell_config: Option<ShellConfig>,
+        external: Option<Arc<dyn AgentToolDispatcher>>,
+        session_id: Option<String>,
+        ops_lifecycle: Option<Arc<dyn OpsLifecycleRegistry>>,
+        durable_shell_runtime: Option<DurableShellJobRuntime>,
+        shell_secret_slots: ShellSecretSlots,
+    ) -> Result<Self, CompositeDispatcherError> {
         let mut builtin_tools: Vec<Arc<dyn BuiltinTool>> = Vec::new();
         let shell_session_id = session_id.clone();
         // The project root is a concrete authority threaded by the caller (the
@@ -303,6 +398,13 @@ impl CompositeDispatcher {
         // whichever directory the host process happens to be in into
         // apply_patch / view_image. Fail closed when no concrete root is supplied
         // (dogma row #299).
+        //
+        // An explicit root wins over the shell config's. The two are not
+        // compared: a caller that passes an explicit root different from
+        // `shell_config.project_root` roots the file tools (apply_patch,
+        // view_image, the blob file tools) on the explicit one and runs the
+        // shell in the other, so a relative path then names different files
+        // for them. The factory passes one root for both.
         let project_root = project_root
             .or_else(|| shell_config.as_ref().map(|cfg| cfg.project_root.clone()))
             .ok_or_else(|| CompositeDispatcherError::ToolInitFailed {
@@ -325,15 +427,17 @@ impl CompositeDispatcher {
         )));
 
         // Add utility tools
-        use crate::builtin::utility::{ApplyPatchTool, DateTimeTool, ViewImageTool};
+        use crate::builtin::utility::{ApplyPatchTool, DateTimeTool, NoActionTool, ViewImageTool};
         builtin_tools.push(Arc::new(DateTimeTool::new()));
+        builtin_tools.push(Arc::new(NoActionTool::new()));
         builtin_tools.push(Arc::new(ApplyPatchTool::new(project_root.clone())));
         builtin_tools.push(Arc::new(ViewImageTool::new(project_root.clone())));
 
         // Add shell tools if enabled
         let job_manager = if let Some(ref cfg) = shell_config {
             if cfg.enabled {
-                let mut manager = JobManager::new(cfg.clone());
+                let mut manager =
+                    JobManager::new(cfg.clone()).with_secret_slots(shell_secret_slots);
                 if let Some(session_id) = shell_session_id
                     .as_deref()
                     .and_then(|id| meerkat_core::types::SessionId::parse(id).ok())
@@ -408,6 +512,7 @@ impl CompositeDispatcher {
             allowed_tools,
             execution_authority_id: Self::next_execution_authority_id(),
             builtin_registration_epoch: 0,
+            kept_definitions: std::sync::Mutex::default(),
         })
     }
 
@@ -435,8 +540,9 @@ impl CompositeDispatcher {
         )));
 
         // Add utility tools
-        use crate::builtin::utility::DateTimeTool;
+        use crate::builtin::utility::{DateTimeTool, NoActionTool};
         builtin_tools.push(Arc::new(DateTimeTool::new()));
+        builtin_tools.push(Arc::new(NoActionTool::new()));
 
         let mut allowed_tools = HashSet::new();
         let resolved_policy = config.resolve();
@@ -468,6 +574,7 @@ impl CompositeDispatcher {
             allowed_tools,
             execution_authority_id: Self::next_execution_authority_id(),
             builtin_registration_epoch: 0,
+            kept_definitions: std::sync::Mutex::default(),
         })
     }
 
@@ -525,6 +632,7 @@ impl CompositeDispatcher {
             allowed_tools: HashSet::new(),
             execution_authority_id: Self::next_execution_authority_id(),
             builtin_registration_epoch: 0,
+            kept_definitions: std::sync::Mutex::default(),
         };
         dispatcher.register_skill_tools(SkillToolSet::new(engine));
         dispatcher
@@ -716,24 +824,26 @@ impl CompositeDispatcher {
         let mut out = String::from("# Available Tools\n\n");
         for tool in &self.builtin_tools {
             if matches!(
-                self.resolve_tool_owner(tool.name()),
-                ResolvedToolOwner::Builtin(_)
+                self.local_tool_owner(tool.name()),
+                Some(ResolvedToolOwner::Builtin(_))
             ) {
                 use std::fmt::Write;
                 let _ = write!(out, "## {}\n{}\n\n", tool.name(), tool.def().description);
             }
         }
         if let Some(ref ext) = self.external {
+            let advertised = Self::external_advertised_names(ext.as_ref());
             let mut wrote_external_header = false;
             for tool in ext
                 .tools()
                 .iter()
                 .filter(|tool| tool.audience.allows_model())
             {
-                if !matches!(
-                    self.resolve_tool_owner(&tool.name),
-                    ResolvedToolOwner::External
-                ) {
+                if self.local_tool_owner(&tool.name).is_some()
+                    || advertised
+                        .as_ref()
+                        .is_some_and(|names| !names.contains(tool.name.as_str()))
+                {
                     continue;
                 }
                 if !wrote_external_header {
@@ -767,26 +877,8 @@ impl CompositeDispatcher {
     /// disabled local tool resolve to [`ResolvedToolOwner::PolicyDenied`]
     /// (a 403-shaped fault, distinct from 404).
     fn resolve_tool_owner(&self, name: &str) -> ResolvedToolOwner<'_> {
-        let builtin = self
-            .builtin_tools
-            .iter()
-            .find(|tool| tool.name() == name)
-            .map(Arc::as_ref);
-        if let Some(tool) = builtin
-            && self.allowed_tools.contains(name)
-        {
-            return ResolvedToolOwner::Builtin(tool);
-        }
-        #[cfg(feature = "skills")]
-        let skill = self
-            .skill_tools
-            .as_ref()
-            .and_then(|set| set.tools().into_iter().find(|tool| tool.name() == name));
-        #[cfg(feature = "skills")]
-        if let Some(tool) = skill
-            && self.allowed_tools.contains(name)
-        {
-            return ResolvedToolOwner::Skill(tool);
+        if let Some(owner) = self.local_tool_owner(name) {
+            return owner;
         }
         if let Some(ref ext) = self.external {
             let advertised = if ext.tool_catalog_capabilities().exact_catalog {
@@ -800,14 +892,53 @@ impl CompositeDispatcher {
                 return ResolvedToolOwner::External;
             }
         }
-        let local_exists = builtin.is_some();
+        let local_exists = self.builtin_tools.iter().any(|tool| tool.name() == name);
         #[cfg(feature = "skills")]
-        let local_exists = local_exists || skill.is_some();
+        let local_exists = local_exists
+            || self
+                .skill_tools
+                .as_ref()
+                .is_some_and(|set| set.tools().into_iter().any(|tool| tool.name() == name));
         if local_exists {
             ResolvedToolOwner::PolicyDenied
         } else {
             ResolvedToolOwner::NotFound
         }
+    }
+
+    /// The policy-allowed builtin or skill tool that wins `name` ahead of
+    /// the external side: the first two steps of [`Self::resolve_tool_owner`],
+    /// which asks nothing of the external side. A listing that already holds
+    /// the external side's names decides each of them with this, so it lists
+    /// the external side once, not once per name.
+    fn local_tool_owner(&self, name: &str) -> Option<ResolvedToolOwner<'_>> {
+        if !self.allowed_tools.contains(name) {
+            return None;
+        }
+        if let Some(tool) = self.builtin_tools.iter().find(|tool| tool.name() == name) {
+            return Some(ResolvedToolOwner::Builtin(tool.as_ref()));
+        }
+        #[cfg(feature = "skills")]
+        if let Some(tool) = self
+            .skill_tools
+            .as_ref()
+            .and_then(|set| set.tools().into_iter().find(|tool| tool.name() == name))
+        {
+            return Some(ResolvedToolOwner::Skill(tool));
+        }
+        None
+    }
+
+    /// The names the external side advertises, read the way
+    /// [`Self::resolve_tool_owner`] reads them: its catalog when it states an
+    /// exact one, its list otherwise. `None` when the list is that reading.
+    fn external_advertised_names(ext: &dyn AgentToolDispatcher) -> Option<HashSet<String>> {
+        ext.tool_catalog_capabilities().exact_catalog.then(|| {
+            ext.tool_catalog()
+                .iter()
+                .map(|entry| entry.tool.name.to_string())
+                .collect()
+        })
     }
 
     /// Execute a locally-owned (builtin or skill) tool and convert its output
@@ -847,37 +978,44 @@ impl CompositeDispatcher {
                 BuiltinToolError::EntryRefused(error) => *error,
             })?;
         let async_ops = tool.async_ops_for_output(&output);
-        match output {
+        let no_action = tool.no_action_declaration_for_output(&output);
+        let outcome = match output {
             ToolOutput::Json(value) => {
                 let content = json_output_blocks(call.name, &value)?;
-                Ok(ToolDispatchOutcome::new(
+                ToolDispatchOutcome::new(
                     ToolResult::with_blocks(call.id.to_string(), content, false),
                     async_ops,
                     vec![],
-                ))
+                )
             }
             ToolOutput::JsonWithEffects {
                 value,
                 session_effects,
             } => {
                 let content = json_output_blocks(call.name, &value)?;
-                Ok(ToolDispatchOutcome::new(
+                ToolDispatchOutcome::new(
                     ToolResult::with_blocks(call.id.to_string(), content, false),
                     async_ops,
                     session_effects,
-                ))
+                )
             }
-            ToolOutput::Blocks(blocks) => Ok(ToolDispatchOutcome::new(
+            ToolOutput::Blocks(blocks) => ToolDispatchOutcome::new(
                 ToolResult::with_blocks(call.id.to_string(), blocks, false),
                 async_ops,
                 vec![],
-            )),
-            ToolOutput::JsonRenderedAsText { text, .. } => Ok(ToolDispatchOutcome::new(
+            ),
+            ToolOutput::JsonRenderedAsText { text, .. } => ToolDispatchOutcome::new(
                 ToolResult::with_blocks(call.id.to_string(), ContentBlock::text_vec(text), false),
                 async_ops,
                 vec![],
-            )),
-        }
+            ),
+        };
+        // A declaration of no action rides typed on the outcome, beside the
+        // tool's answer: the turn's owner records it or refuses it.
+        Ok(match no_action {
+            Some(reason) => outcome.with_no_action_declaration(reason),
+            None => outcome,
+        })
     }
 
     /// Return the shared shell job manager when shell tools are enabled.
@@ -956,39 +1094,37 @@ impl AgentToolDispatcher for CompositeDispatcher {
         let mut tools = Vec::new();
 
         // Each source advertises exactly the names it wins per the single
-        // precedence owner (`resolve_tool_owner`), so advertisement can never
-        // disagree with dispatch about who handles a colliding name.
+        // precedence owner (`resolve_tool_owner`, whose local steps are
+        // `local_tool_owner`), so advertisement can never disagree with
+        // dispatch about who handles a colliding name.
         for tool in &self.builtin_tools {
-            if matches!(
-                self.resolve_tool_owner(tool.name()),
-                ResolvedToolOwner::Builtin(_)
-            ) {
-                tools.push(Arc::new(tool.def()));
+            if let Some(ResolvedToolOwner::Builtin(owner)) = self.local_tool_owner(tool.name()) {
+                tools.push(self.listed_definition(tool.as_ref(), owner));
             }
         }
 
         #[cfg(feature = "skills")]
         if let Some(ref skill) = self.skill_tools {
             for tool in skill.tools() {
-                if matches!(
-                    self.resolve_tool_owner(tool.name()),
-                    ResolvedToolOwner::Skill(_)
-                ) {
-                    tools.push(Arc::new(tool.def()));
+                if let Some(ResolvedToolOwner::Skill(owner)) = self.local_tool_owner(tool.name()) {
+                    tools.push(self.listed_definition(tool, owner));
                 }
             }
         }
 
         if let Some(ref ext) = self.external {
             // Intra-source dedup only; precedence against local tools is
-            // owned by `resolve_tool_owner`.
+            // owned by `resolve_tool_owner`. The external side is listed
+            // once here, and each of its names is decided against that one
+            // listing: it wins unless a local tool does.
+            let advertised = Self::external_advertised_names(ext.as_ref());
             let mut seen_external = HashSet::new();
             for tool in ext.tools().iter() {
                 if seen_external.insert(tool.name.to_string())
-                    && matches!(
-                        self.resolve_tool_owner(&tool.name),
-                        ResolvedToolOwner::External
-                    )
+                    && self.local_tool_owner(&tool.name).is_none()
+                    && advertised
+                        .as_ref()
+                        .is_none_or(|names| names.contains(tool.name.as_str()))
                 {
                     tools.push(Arc::clone(tool));
                 }
@@ -1073,15 +1209,16 @@ impl AgentToolDispatcher for CompositeDispatcher {
         let mut catalog = Vec::new();
 
         // Each source contributes exactly the names it wins per the single
-        // precedence owner (`resolve_tool_owner`).
+        // precedence owner (`resolve_tool_owner`, whose local steps are
+        // `local_tool_owner`).
         for tool in &self.builtin_tools {
-            if matches!(
-                self.resolve_tool_owner(tool.name()),
-                ResolvedToolOwner::Builtin(_)
-            ) {
+            if let Some(ResolvedToolOwner::Builtin(owner)) = self.local_tool_owner(tool.name()) {
                 catalog.push(
-                    ToolCatalogEntry::session_inline(Arc::new(tool.def()), true)
-                        .with_execution_contract(tool.execution_contract()),
+                    ToolCatalogEntry::session_inline(
+                        self.listed_definition(tool.as_ref(), owner),
+                        true,
+                    )
+                    .with_execution_contract(tool.execution_contract()),
                 );
             }
         }
@@ -1089,12 +1226,9 @@ impl AgentToolDispatcher for CompositeDispatcher {
         #[cfg(feature = "skills")]
         if let Some(ref skill) = self.skill_tools {
             for tool in skill.tools() {
-                if matches!(
-                    self.resolve_tool_owner(tool.name()),
-                    ResolvedToolOwner::Skill(_)
-                ) {
+                if let Some(ResolvedToolOwner::Skill(owner)) = self.local_tool_owner(tool.name()) {
                     catalog.push(
-                        ToolCatalogEntry::session_inline(Arc::new(tool.def()), true)
+                        ToolCatalogEntry::session_inline(self.listed_definition(tool, owner), true)
                             .with_execution_contract(tool.execution_contract()),
                     );
                 }
@@ -1103,28 +1237,44 @@ impl AgentToolDispatcher for CompositeDispatcher {
 
         if let Some(ref ext) = self.external {
             // Intra-source dedup only; precedence against local tools is
-            // owned by `resolve_tool_owner`.
+            // owned by `resolve_tool_owner`. The external side is listed
+            // once, the way `resolve_tool_owner` reads it, so every name of
+            // that listing is one it advertises: it wins unless a local tool
+            // does.
             let mut seen_external = HashSet::new();
             if ext.tool_catalog_capabilities().exact_catalog {
                 for entry in ext.tool_catalog().iter() {
                     if seen_external.insert(entry.tool.name.to_string())
-                        && matches!(
-                            self.resolve_tool_owner(&entry.tool.name),
-                            ResolvedToolOwner::External
-                        )
+                        && self.local_tool_owner(&entry.tool.name).is_none()
                     {
                         catalog.push(entry.clone());
                     }
                 }
             } else {
+                // An external side that is not exact is listed from its
+                // `tools()`; each tool keeps the execution contract its own
+                // catalog entry of that name states (the default where it
+                // states none), and nothing else of that entry: the rule the
+                // composing gateways apply to such a child.
+                let stated = ext.tool_catalog();
+                let mut contracts: std::collections::HashMap<
+                    &str,
+                    &meerkat_core::ToolExecutionContract,
+                > = std::collections::HashMap::new();
+                for entry in stated.iter() {
+                    contracts
+                        .entry(entry.tool.name.as_str())
+                        .or_insert(&entry.execution);
+                }
                 for tool in ext.tools().iter() {
                     if seen_external.insert(tool.name.to_string())
-                        && matches!(
-                            self.resolve_tool_owner(&tool.name),
-                            ResolvedToolOwner::External
-                        )
+                        && self.local_tool_owner(&tool.name).is_none()
                     {
-                        catalog.push(ToolCatalogEntry::session_inline(Arc::clone(tool), true));
+                        let entry = ToolCatalogEntry::session_inline(Arc::clone(tool), true);
+                        catalog.push(match contracts.get(tool.name.as_str()) {
+                            Some(contract) => entry.with_execution_contract((*contract).clone()),
+                            None => entry,
+                        });
                     }
                 }
             }
@@ -1372,6 +1522,10 @@ impl AgentToolDispatcher for CompositeDispatcher {
 
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref mgr) = self.job_manager {
+            // A job this session's host lost is found here, so that a run
+            // that calls no shell job tool is told of it: its end goes on
+            // the completion feed, which this boundary reads next.
+            mgr.recover_at_model_call_boundary().await;
             // Cleanup marker only. Agent-visible completion publication comes
             // from the canonical completion feed, not external update polling.
             let _ = mgr.drain_completed().await;
@@ -1444,18 +1598,28 @@ impl AgentToolDispatcher for CompositeDispatcher {
                 return Err(OpsLifecycleBindError::Unsupported);
             }
 
+            // The rebuilt shell job manager resolves the same named secret
+            // slots: they live on the manager, the one carrier, so the
+            // rebuild reads them there.
+            let shell_secret_slots = owned
+                .job_manager
+                .as_ref()
+                .map(|manager| manager.secret_slots().clone())
+                .unwrap_or_default();
             #[cfg_attr(not(feature = "skills"), allow(unused_mut))]
-            let mut rebound = CompositeDispatcher::new_with_ops_lifecycle_and_durable_shell(
-                Arc::clone(&owned.task_store),
-                &owned.builtin_config,
-                owned.project_root.clone(),
-                owned.shell_config.clone(),
-                rebound_external,
-                Some(owner_bridge_session_id.to_string()),
-                Some(registry),
-                owned.durable_shell_runtime.clone(),
-            )
-            .map_err(|_| OpsLifecycleBindError::Unsupported)?;
+            let mut rebound =
+                CompositeDispatcher::new_with_ops_lifecycle_durable_shell_and_secret_slots(
+                    Arc::clone(&owned.task_store),
+                    &owned.builtin_config,
+                    owned.project_root.clone(),
+                    owned.shell_config.clone(),
+                    rebound_external,
+                    Some(owner_bridge_session_id.to_string()),
+                    Some(registry),
+                    owned.durable_shell_runtime.clone(),
+                    shell_secret_slots,
+                )
+                .map_err(|_| OpsLifecycleBindError::Unsupported)?;
 
             // The rebuilt shell job manager must keep the durable process
             // custody the host bound to the original one; otherwise shell
@@ -1511,6 +1675,10 @@ impl AgentToolDispatcher for CompositeDispatcher {
     ) -> Option<Arc<dyn meerkat_core::completion_feed::CompletionEnrichmentProvider>> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref mgr) = self.job_manager {
+            // The agent that is given this manager as its completion
+            // enrichment reads the completion feed at its model-call
+            // boundaries: from here on its polls may find a lost job.
+            mgr.serve_an_agents_boundaries();
             return Some(Arc::clone(mgr)
                 as Arc<
                     dyn meerkat_core::completion_feed::CompletionEnrichmentProvider,
@@ -1546,6 +1714,15 @@ impl AgentToolDispatcher for CompositeDispatcher {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod builtin_owner_tests;
+#[cfg(all(test, feature = "skills", not(target_arch = "wasm32")))]
+mod kept_definition_rows;
+
+#[cfg(all(test, unix))]
+mod shell_beside_file_tools_tests;
+#[cfg(all(test, unix))]
+mod shell_job_limits_tests;
+#[cfg(all(test, unix))]
+mod shell_waiting_job_slot_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -1831,6 +2008,89 @@ mod tests {
             blob_store: Arc::new(TestBlobStore::default()),
             executor: Arc::new(NeverImageExecutor),
         }
+    }
+
+    /// A planner whose provider documentation the row changes.
+    struct DocumentingImagePlanner(std::sync::Mutex<Vec<String>>);
+
+    impl meerkat_core::image_generation::ImageGenerationPlanner for DocumentingImagePlanner {
+        fn resolve_image_generation_plan(
+            &self,
+            _status: &meerkat_core::image_generation::SessionModelRoutingStatus,
+            _operation_id: meerkat_core::ImageOperationId,
+            _request: &meerkat_core::image_generation::GenerateImageRequest,
+        ) -> Result<
+            meerkat_core::image_generation::ImageGenerationResolvedPlan,
+            meerkat_core::image_generation::ImageOperationDenialReason,
+        > {
+            unreachable!("the row plans no image")
+        }
+
+        fn infer_provider_for_model(
+            &self,
+            _model: &str,
+        ) -> Option<meerkat_core::image_generation::ProviderId> {
+            None
+        }
+
+        fn provider_documentation(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    /// The image tool's description names what the host's planner documents
+    /// at the moment the tools are listed, so its definition is built at
+    /// every listing: a planner that documents something else is shown at
+    /// the next listing.
+    #[test]
+    fn the_image_tool_definition_follows_its_planner_at_every_listing() {
+        let planner = Arc::new(DocumentingImagePlanner(std::sync::Mutex::new(vec![
+            "first provider parameters".to_string(),
+        ])));
+        let mut dispatcher = CompositeDispatcher::new(
+            Arc::new(MemoryTaskStore::new()),
+            &BuiltinToolConfig::default(),
+            Some(test_project_root()),
+            None,
+            None,
+            None,
+        )
+        .expect("composite dispatcher");
+        dispatcher.register_image_generation_tool(
+            crate::builtin::image_generation::ImageGenerationToolRuntime {
+                planner: Arc::clone(&planner)
+                    as Arc<dyn meerkat_core::image_generation::ImageGenerationPlanner>,
+                ..rejecting_image_runtime("unused by the row")
+            },
+            ToolCategoryOverride::Enable,
+        );
+        let described = |dispatcher: &CompositeDispatcher| {
+            let in_catalog = dispatcher
+                .tool_catalog()
+                .iter()
+                .find(|entry| entry.tool.name == "generate_image")
+                .map(|entry| entry.tool.description.clone())
+                .expect("generate_image is in the catalogue");
+            let in_tools = dispatcher
+                .tools()
+                .iter()
+                .find(|tool| tool.name == "generate_image")
+                .map(|tool| tool.description.clone())
+                .expect("generate_image is in the tool list");
+            assert_eq!(in_catalog, in_tools);
+            in_catalog
+        };
+
+        for _ in 0..3 {
+            assert!(described(&dispatcher).contains("first provider parameters"));
+        }
+        *planner.0.lock().unwrap() = vec!["second provider parameters".to_string()];
+        let later = described(&dispatcher);
+        assert!(
+            later.contains("second provider parameters")
+                && !later.contains("first provider parameters"),
+            "the listing after the planner changed shows what it documents now: {later}"
+        );
     }
 
     struct MarkerWebSearchExecutor {

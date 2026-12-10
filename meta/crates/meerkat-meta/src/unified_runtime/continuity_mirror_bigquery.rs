@@ -447,6 +447,7 @@ impl ContinuityMirrorSink for BigQueryMirrorSink {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;

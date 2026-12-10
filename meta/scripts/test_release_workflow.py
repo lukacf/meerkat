@@ -12,11 +12,14 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
+import time
 import unittest
 import uuid
 import zipfile
 from contextlib import contextmanager
 from pathlib import Path
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -2144,8 +2147,9 @@ class MetaReleaseJobGraphTests(unittest.TestCase):
         "Re-resolve the packaged Meta crates against crates.io without building",
         "Package the Meta crates without a patch",
         "Reuse the candidate's floor record only if everything it binds still holds",
-        "Wait until every Core crate is on crates.io at the declared version",
+        "Wait until the Core crates Meta depends on are on crates.io at the declared version",
         "Build the packaged Meta crates against published Core",
+        "Compare the wait's crates with the crates the floor check resolved",
         "Bind the floor record",
     )
 
@@ -2175,14 +2179,17 @@ class MetaReleaseJobGraphTests(unittest.TestCase):
     def test_a_candidate_builds_and_binds_only_when_cores_crates_are_published(self):
         published = self.floor_steps("candidate", published="true")
         self.assertEqual(published, ["Check once whether every Core crate is on crates.io",
-                                     "Build the packaged Meta crates against published Core", "Bind the floor record"])
+                                     "Build the packaged Meta crates against published Core",
+                                     "Compare the wait's crates with the crates the floor check resolved",
+                                     "Bind the floor record"])
         self.assertEqual(self.floor_steps("candidate", published="false"),
                          ["Check once whether every Core crate is on crates.io"])
 
     def test_a_promotion_builds_unless_the_record_holds(self):
         full = ["Read the accepted candidate's floor record",
-                "Wait until every Core crate is on crates.io at the declared version",
-                "Build the packaged Meta crates against published Core"]
+                "Wait until the Core crates Meta depends on are on crates.io at the declared version",
+                "Build the packaged Meta crates against published Core",
+                "Compare the wait's crates with the crates the floor check resolved"]
         checks = ["Re-resolve the packaged Meta crates against crates.io without building",
                   "Package the Meta crates without a patch",
                   "Reuse the candidate's floor record only if everything it binds still holds"]
@@ -2845,14 +2852,112 @@ class MetaCiGateTests(unittest.TestCase):
                 self.assertIsNotNone(self.gate([[]], bypass=bypass)["failed"])
 
     @staticmethod
-    def scoped(failed):
+    def scoped(failed, conclusion="failure", extra=()):
         """A failed run's attestation whose product evidence shows only the
-        `failed` jobs (name: product) red."""
+        `failed` jobs (name: product) unsuccessful, each with `conclusion`
+        ("cancelled" for a row that reached its time cap); `extra` are
+        further job records as the gate writes them."""
         jobs = [{"name": "Main unit tests (core)", "conclusion": "success", "product": "core", "downstream": False},
-                *({"name": name, "conclusion": "failure", "product": product, "downstream": False}
-                  for name, product in failed.items())]
+                *({"name": name, "conclusion": conclusion, "product": product, "downstream": False}
+                  for name, product in failed.items()),
+                *extra]
         return {"schema_version": 4, "validation_result": "failure", "plan": {"mode": "workspace"},
                 "product_evidence": {"version": 1, "plan_errors": 0, "failed_lanes": ["Main unit tests"], "jobs": jobs}}
+
+    def test_a_run_that_concluded_cancelled_counts_through_its_attestation(self):
+        """A row that reaches its time cap is cancelled, and GitHub concludes
+        the run cancelled although the run was not: its gate ran and attested
+        every job. Such a run is judged by its attestation, as a red one is.
+        An attempt cancelled before its gate (superseded, or cancelled by
+        hand) left no attestation and keeps the gate waiting for a re-run."""
+        capped = {**self.CI, "conclusion": "cancelled"}
+        connect = {"Main unit tests (connect[console])": "connect"}
+        result = self.gate([[capped]], attestations=((42, 1, self.scoped(connect, "cancelled")),), reader=True)
+        self.accepted(result)
+        self.assertEqual(result["sleeps"], 0)
+        self.assertEqual(len(result["warnings"]), 1)
+        # The warning of a red run, and why a cancelled run was taken: its
+        # gate attested it, and the rows the attestation records as
+        # cancelled.
+        self.assertIn("Exact-main CI at deadbeef concluded cancelled (https://example.invalid/runs/42), "
+                      "only in rows Meta does not depend on", result["warnings"][0])
+        self.assertIn("Its gate ran and attested it; cancelled in the attestation, as a row at its time limit is: "
+                      "Main unit tests (connect[console])", result["warnings"][0])
+        self.assertNotIn("gh run rerun", result["warnings"][0])
+        # The run-level word changes nothing the reader decides: a row that
+        # failed, in a run that concluded cancelled, is judged the same way.
+        result = self.gate([[capped]], attestations=((42, 1, self.scoped(connect)),), reader=True)
+        self.accepted(result)
+        self.assertIn("concluded cancelled", result["warnings"][0])
+        self.assertIn("connect[console]", result["warnings"][0])
+        self.assertIn("Its gate ran and attested it; the attestation records no cancelled row", result["warnings"][0])
+        for case, failed in (("a Meta row at its cap", {"Main unit tests (meta)": "meta"}),
+                             ("a Core row at its cap", {"Clippy (core)": "core"})):
+            with self.subTest(case=case):
+                result = self.gate([[capped]], attestations=((42, 1, self.scoped(failed, "cancelled")),), reader=True)
+                self.assertIn("has no green exact-main CI after 120 minutes", result["failed"])
+                self.assertEqual(result["outputs"], {})
+                self.assertEqual(len(result["warnings"]), 1)
+                self.assertIn("gh run rerun 42 --repo lukacf/meerkat", result["warnings"][0])
+        # No attestation: the run itself was cancelled.
+        result = self.gate([[capped]], reader=True)
+        self.assertIn("has no green exact-main CI after 120 minutes", result["failed"])
+        self.assertEqual(result["outputs"], {})
+        self.assertEqual(len(result["warnings"]), 1)
+        self.assertIn("gh run rerun 42 --repo lukacf/meerkat", result["warnings"][0])
+
+    def test_a_run_that_concluded_cancelled_is_refused_wherever_a_red_one_is(self):
+        """One path: the gate hands a run that concluded cancelled to the
+        reader that judges a red one, so whatever refuses a red run refuses
+        that run, and the verdict on the attempt is said in the same words.
+        A red run that does not count stays silent; a cancelled one is also
+        told how to re-run."""
+        connect = {"Main unit tests (connect[console])": "connect"}
+        good = ((42, 1, self.scoped(connect)),)
+        # A job Meta depends on that had not concluded when the gate listed
+        # the jobs, and a wave that never ran because the row it needs did
+        # not succeed: GitHub lists it once, skipped, under its unexpanded
+        # matrix name, which names no row and no product.
+        pending = {"name": "Clippy (core)", "conclusion": "pending", "product": "core", "downstream": False}
+        wave = {"name": "Main unit tests (${{ matrix.name }})", "conclusion": "skipped", "product": None,
+                "downstream": False}
+        bare = {key: value for key, value in self.scoped(connect).items() if key != "product_evidence"}
+        for case, options, reason in (
+                ("the parent's copy refuses", {"attestations": good, "parent_reader": "refusing"}, "this copy refuses"),
+                ("the parent has no reader", {"attestations": good, "parent_reader": None},
+                 "no product-scoped evidence reader"),
+                ("the commit changes ci.yml", {"attestations": good, "changed": (".github/workflows/ci.yml",)},
+                 "changes .github/workflows/ci.yml"),
+                ("the commit's changes are unknown", {"attestations": good, "changed": None}, "are unknown"),
+                ("the attestation says every lane succeeded",
+                 {"attestations": ((42, 1, {**self.scoped(connect), "validation_result": "success"}),)},
+                 "its attestation says every lane succeeded"),
+                ("no product evidence", {"attestations": ((42, 1, bare),)}, "no product evidence"),
+                ("a Meta row", {"attestations": ((42, 1, self.scoped({"Main unit tests (meta)": "meta"})),)},
+                 "meta depends on job Main unit tests (meta)"),
+                ("a Core row that had not concluded",
+                 {"attestations": ((42, 1, self.scoped(connect, extra=(pending,))),)},
+                 "meta depends on job Clippy (core) (pending)"),
+                ("a wave skipped behind the row that did not succeed",
+                 {"attestations": ((42, 1, self.scoped(connect, extra=(wave,))),)},
+                 "meta depends on job Main unit tests (${{ matrix.name }}) (skipped)"),
+                ("an attestation of another attempt only", {"attestations": ((42, 2, self.scoped(connect)),)},
+                 "the attempt has no exact-tree attestation"),
+                ("no attestation", {}, "the attempt has no exact-tree attestation")):
+            with self.subTest(case=case):
+                answers = {}
+                for conclusion in ("failure", "cancelled"):
+                    result = self.gate([[{**self.CI, "conclusion": conclusion}]], reader=True, **options)
+                    self.assertIn("has no green exact-main CI after 120 minutes", result["failed"])
+                    self.assertEqual(result["outputs"], {})
+                    answers[conclusion] = (result["failed"], self.said(result))
+                    hints = [warning for warning in result["warnings"]
+                             if "gh run rerun 42 --repo lukacf/meerkat" in warning]
+                    self.assertEqual(len(hints), 1 if conclusion == "cancelled" else 0)
+                    self.assertEqual(len(result["warnings"]), len(hints))
+                self.assertEqual(answers["cancelled"], answers["failure"])
+                self.assertEqual(len(answers["failure"][1]), 1)
+                self.assertIn(reason, answers["failure"][1][0])
 
     def test_a_red_run_counts_only_when_its_failures_are_rows_meta_does_not_depend_on(self):
         red = {**self.CI, "conclusion": "failure"}
@@ -2898,10 +3003,25 @@ class MetaCiGateTests(unittest.TestCase):
 
     def test_the_floor_check_outlasts_its_wait_and_build(self):
         """floor_check waits up to 60 minutes for Core's crates, then binds a
-        record and builds the floor (28 to 45 minutes measured): its runner
-        timeout leaves room for both, so a late Core publication ends in the
-        wait's own message."""
-        self.assertRegex(job_block("floor_check", META_RELEASE_WORKFLOW), r"\n    timeout-minutes: 120\n")
+        record and builds the floor (31 to 55 minutes from 0.9.13 to 0.9.20,
+        81 minutes at 0.9.21, and now inside a memory limit, where a build
+        that pages is slow): its runner timeout leaves room for both, so a
+        late Core publication ends in the wait's own message."""
+        self.assertRegex(job_block("floor_check", META_RELEASE_WORKFLOW), r"\n    timeout-minutes: 240\n")
+
+    def test_the_floor_build_runs_inside_the_memory_limit(self):
+        """The floor build once took its runner's memory and the runner with
+        it. It runs through the workflow's own copy of
+        scripts/run-memory-limited, which wraps the whole build command."""
+        block = step_block("Build the packaged Meta crates against published Core", "floor_check",
+                           META_RELEASE_WORKFLOW)
+        self.assertIn('          bash .release-tools/scripts/run-memory-limited "Meta floor check"\n'
+                      "          python3 scripts/published_crates_standalone.py floor --product meta --mode release ",
+                      block)
+        # No other step of the job builds the floor.
+        builds = [line for line in job_block("floor_check", META_RELEASE_WORKFLOW).splitlines()
+                  if "published_crates_standalone.py floor " in line and "--no-build" not in line]
+        self.assertEqual(len(builds), 1, builds)
 
     def test_a_red_run_is_judged_by_the_release_commits_parent_never_by_the_commit_itself(self):
         """The release commit's first parent's copy of the reader judges a
@@ -3516,23 +3636,35 @@ class MetaCiGateTests(unittest.TestCase):
                         self.assertLessEqual(changed, set(listed or []), f"the changes of {name}: {listed}")
 
 
-def run_floor_wait(crates, index, *, version="0.8.31", appear_after=None):
-    """Run floor_check's wait step, verbatim, with stub curl, date and sleep
-    and the real jq. `index` maps a crate name to the versions its sparse
-    index file lists (absent: the file does not exist); `appear_after` maps
-    a crate to the fake second from which `version` joins them. Returns the
-    process result, the index paths read, and the sleeps."""
-    script = step_script("Wait until every Core crate is on crates.io at the declared version", "floor_check",
-                         META_RELEASE_WORKFLOW)
+def run_floor_wait(crates, index, *, version="0.8.31", appear_after=None, needs=None):
+    """Run floor_check's wait step, verbatim, with stub curl, date and sleep,
+    a stand-in for the workflow's copy of the floor script and the real jq.
+    `index` maps a crate name to the versions its sparse index file lists
+    (absent: the file does not exist); `appear_after` maps a crate to the
+    fake second from which `version` joins them; `needs` is what the
+    dependency tree names (None: it cannot be read). Returns the process
+    result, the index paths read, and the sleeps."""
+    script = step_script("Wait until the Core crates Meta depends on are on crates.io at the declared version",
+                         "floor_check", META_RELEASE_WORKFLOW)
     with fixture_directory() as root:
-        bin_dir, scripts = root / "bin", root / "scripts"
+        bin_dir, scripts, tools = root / "bin", root / "scripts", root / ".release-tools" / "scripts"
         bin_dir.mkdir()
         scripts.mkdir()
+        tools.mkdir(parents=True)
         state = root / "state.json"
         state.write_text(json.dumps({"now": 1000, "reads": [], "sleeps": []}))
         listing = scripts / "release-rust-crates.sh"
         listing.write_text("#!/usr/bin/env bash\n" + "".join(f"echo {name}\n" for name in crates))
         listing.chmod(0o755)
+        (tools / "published_crates_standalone.py").write_text(
+            "import json, os, sys\n"
+            "assert sys.argv[1:] == ['floor-needs', '--product', 'meta', '--root', os.getcwd()], sys.argv\n"
+            "needs = json.loads(os.environ['FLOOR_NEEDS'])\n"
+            "if needs is None:\n"
+            "    print('published_crates_standalone: `tree --locked` fails: no lock', file=sys.stderr)\n"
+            "    sys.exit(2)\n"
+            "print('\\n'.join(needs))\n"
+        )
         stub = (
             f"#!{sys.executable}\n"
             "import json, os, sys\n"
@@ -3571,26 +3703,77 @@ def run_floor_wait(crates, index, *, version="0.8.31", appear_after=None):
             ["bash", "-c", script], cwd=root, capture_output=True, text=True,
             env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FLOOR_STATE": str(state),
                  "FLOOR_INDEX": json.dumps(index), "FLOOR_AFTER": json.dumps(appear_after or {}),
-                 "CORE_VERSION": version},
+                 "FLOOR_NEEDS": json.dumps(needs), "CORE_VERSION": version},
         )
         recorded = json.loads(state.read_text())
         return result, recorded["reads"], recorded["sleeps"]
 
 
 class MetaFloorWaitTests(unittest.TestCase):
-    """floor_check waits for every crate scripts/release-rust-crates.sh lists,
-    at the declared version, before it resolves against crates.io: Core
-    publishes by dependency level, meerkat-core early."""
+    """floor_check waits, before it resolves against crates.io, for the Core
+    crates Meta's own crates depend on, at the declared version: the crates
+    the dependency tree of the checkout names, in the order of
+    scripts/release-rust-crates.sh. Core publishes by dependency level,
+    meerkat-core early and its servers and CLI last. A tree that cannot be
+    read, or names no listed crate, waits for every listed crate."""
 
     CRATES = ["meerkat-sqlite", "meerkat-core", "meerkat-mob", "rkat"]
+    # What the tree names, sorted as the floor script prints it: not rkat.
+    NEEDS = ["meerkat-core", "meerkat-mob", "meerkat-sqlite"]
 
     def published(self, *, but=()):
         return {name: (["0.8.30"] if name in but else ["0.8.30", "0.8.31"]) for name in self.CRATES}
 
+    def test_only_the_crates_meta_depends_on_are_awaited(self):
+        """rkat, the last crate Core publishes, is not yet in the index."""
+        result, reads, sleeps = run_floor_wait(self.CRATES, self.published(but={"rkat"}), needs=self.NEEDS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(reads, ["me/er/meerkat-sqlite", "me/er/meerkat-core", "me/er/meerkat-mob"])
+        self.assertEqual(sleeps, [])
+        self.assertIn("Meta's crates depend on 3 of the 4 crates Core publishes: "
+                      "meerkat-sqlite meerkat-core meerkat-mob", result.stdout)
+        self.assertIn("every awaited Core crate (3 of 4) is on crates.io at 0.8.31", result.stdout)
+        self.assertNotIn("::warning", result.stdout)
+
+    def test_a_crate_meta_depends_on_is_awaited_until_it_is_published(self):
+        result, reads, sleeps = run_floor_wait(self.CRATES, self.published(but={"meerkat-mob", "rkat"}),
+                                               appear_after={"meerkat-mob": 1060}, needs=self.NEEDS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sleeps, [30, 30])
+        self.assertEqual(reads[3:], ["me/er/meerkat-mob", "me/er/meerkat-mob"])
+        self.assertIn("waiting for 1 of 3 Core crates at 0.8.31 in the crates.io index: meerkat-mob", result.stdout)
+
+    def test_a_crate_meta_depends_on_that_never_appears_fails_the_wait(self):
+        result, _, sleeps = run_floor_wait(self.CRATES, self.published(but={"meerkat-mob"}), needs=self.NEEDS)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual((len(sleeps), sum(sleeps)), (120, 3600))
+        self.assertIn("1 of 3 Core crates are not on crates.io at 0.8.31 after 60 minutes (meerkat-mob)",
+                      result.stderr)
+
+    def test_a_named_crate_core_does_not_publish_is_not_awaited(self):
+        """The tree may name an in-repo crate outside Core's publish list (a
+        development dependency by path alone): it is in no index."""
+        result, reads, _ = run_floor_wait(self.CRATES, self.published(), needs=["meerkat-core", "meerkat-test-rows"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(reads, ["me/er/meerkat-core"])
+        self.assertIn("every awaited Core crate (1 of 4) is on crates.io at 0.8.31", result.stdout)
+
+    def test_a_tree_that_cannot_be_read_waits_for_every_crate(self):
+        for needs in (None, [], ["meerkat-test-rows"]):
+            with self.subTest(needs=needs):
+                result, reads, sleeps = run_floor_wait(self.CRATES, self.published(), needs=needs)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("::warning title=Floor wait::the Core crates Meta depends on could not be read",
+                              result.stdout)
+                self.assertEqual(reads,
+                                 ["me/er/meerkat-sqlite", "me/er/meerkat-core", "me/er/meerkat-mob", "rk/at/rkat"])
+                self.assertEqual(sleeps, [])
+                self.assertIn("every awaited Core crate (4 of 4) is on crates.io at 0.8.31", result.stdout)
+
     def test_every_crate_at_the_version_ends_the_wait_at_once(self):
         result, reads, sleeps = run_floor_wait(self.CRATES, self.published())
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("every Core crate (4) is on crates.io at 0.8.31", result.stdout)
+        self.assertIn("every awaited Core crate (4 of 4) is on crates.io at 0.8.31", result.stdout)
         self.assertEqual(reads, ["me/er/meerkat-sqlite", "me/er/meerkat-core", "me/er/meerkat-mob", "rk/at/rkat"])
         self.assertEqual(sleeps, [])
 
@@ -3628,6 +3811,332 @@ class MetaFloorWaitTests(unittest.TestCase):
         result, reads, _ = run_floor_wait(names, {name.lower(): ["0.8.31"] for name in names})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(reads, ["1/a", "2/ab", "3/a/abc", "ab/cd/abcd"])
+
+
+def run_floor_compare(status, verdict):
+    """Run floor_check's comparison step, verbatim, with a stand-in for the
+    workflow's copy of the floor script that prints `verdict` and exits with
+    `status`. Returns the process result and the step summary's text."""
+    script = step_script("Compare the wait's crates with the crates the floor check resolved", "floor_check",
+                         META_RELEASE_WORKFLOW)
+    with fixture_directory() as root:
+        tools, temp = root / ".release-tools" / "scripts", root / "temp"
+        tools.mkdir(parents=True)
+        temp.mkdir()
+        summary = root / "summary.md"
+        summary.write_text("")
+        (tools / "published_crates_standalone.py").write_text(
+            "import os, sys\n"
+            "report = os.path.join(os.environ['RUNNER_TEMP'], 'meta-floor', 'floor.json')\n"
+            "assert sys.argv[1:] == ['floor-needs', '--product', 'meta', '--root', os.getcwd(),\n"
+            "                        '--equals-report', report], sys.argv\n"
+            "print(os.environ['FLOOR_VERDICT'], file=sys.stderr if os.environ['FLOOR_STATUS'] == '2' else sys.stdout)\n"
+            "sys.exit(int(os.environ['FLOOR_STATUS']))\n"
+        )
+        result = subprocess.run(
+            ["bash", "-c", script], cwd=root, capture_output=True, text=True,
+            env={**os.environ, "RUNNER_TEMP": str(temp), "GITHUB_STEP_SUMMARY": str(summary),
+                 "FLOOR_STATUS": str(status), "FLOOR_VERDICT": verdict},
+        )
+        return result, summary.read_text()
+
+
+class MetaFloorCompareTests(unittest.TestCase):
+    """After the floor build, floor_check compares the crates the wait read
+    from the dependency tree with the crates the build's resolution lists.
+    Equal is one line. A difference, or a tree that cannot be read, is a
+    warning and a step summary, never a failure: the build has resolved and
+    compiled by then."""
+
+    def test_the_same_crates_are_one_line(self):
+        verdict = "meta: the dependency tree names the 38 crates the floor resolution lists"
+        result, summary = run_floor_compare(0, verdict)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, verdict + "\n")
+        self.assertEqual(summary, "")
+
+    def test_a_difference_warns_and_fails_nothing(self):
+        verdict = ("meta: the dependency tree and the floor resolution list different crates\n"
+                   "  only the floor resolution lists: meerkat-atif")
+        result, summary = run_floor_compare(1, verdict)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("only the floor resolution lists: meerkat-atif", result.stdout)
+        self.assertIn("::warning title=Floor wait::", result.stdout)
+        self.assertIn("only the floor resolution lists: meerkat-atif", summary)
+
+    def test_a_tree_that_cannot_be_read_warns_and_fails_nothing(self):
+        verdict = "published_crates_standalone: `tree --locked` fails: no lock"
+        result, summary = run_floor_compare(2, verdict)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("::warning title=Floor wait::", result.stdout)
+        self.assertIn(verdict, summary)
+
+    def test_the_step_runs_where_the_build_ran_and_holds_no_secret(self):
+        block = step_block("Compare the wait's crates with the crates the floor check resolved", "floor_check",
+                           META_RELEASE_WORKFLOW)
+        build = step_block("Build the packaged Meta crates against published Core", "floor_check",
+                           META_RELEASE_WORKFLOW)
+        condition = "(needs.resolve_release.outputs.mode == 'candidate' &&"
+        self.assertIn(condition, block)
+        self.assertIn(condition, build)
+        self.assertNotIn("exit 1", block)
+        self.assertNotIn("secrets.", block)
+        self.assertNotIn("GH_TOKEN", block)
+
+
+# The packer of one release binary: the archive depends on the binary's bytes,
+# the member name and the release commit's time, and on nothing of the file,
+# the clock or the account that packs it.
+ARCHIVE_PACKER = ROOT / "scripts/package-release-archive.py"
+# A commit time on an even second: a zip entry keeps two-second steps.
+COMMIT_TIME = 1765180800
+
+
+def pack_archive(source, member, output, *, epoch=COMMIT_TIME):
+    """Run the packer as the Package step does: the time comes from
+    SOURCE_DATE_EPOCH (None leaves it out)."""
+    environment = {key: value for key, value in os.environ.items() if key != "SOURCE_DATE_EPOCH"}
+    if epoch is not None:
+        environment["SOURCE_DATE_EPOCH"] = str(epoch)
+    return subprocess.run([sys.executable, str(ARCHIVE_PACKER), "--source", str(source), "--member", member,
+                           "--output", str(output)], env=environment, capture_output=True, text=True, check=False)
+
+
+def binary_bytes(size=300_000):
+    """Bytes that do not compress to nothing and are the same every time."""
+    block, out = b"release binary", bytearray()
+    while len(out) < size:
+        block = hashlib.sha256(block).digest()
+        out += block
+    return bytes(out[:size])
+
+
+class ReproducibleArchiveTests(unittest.TestCase):
+    """A rebuilt candidate whose binaries are the same bytes gets the same
+    archives. `tar -czf` and `7z a` wrote the binary's own modification time
+    into each archive (bsdtar the packing time into the gzip header as well,
+    7z an access and a creation time), so two attempts of one candidate
+    differed in every archive although their binaries were identical."""
+
+    WINDOWS = "x86_64-pc-windows-msvc"
+    LINUX = "x86_64-unknown-linux-gnu"
+
+    def two_copies(self, tmp, name):
+        """The same bytes twice, as two builds leave them: other directories,
+        other times, other permissions."""
+        copies = []
+        for index, (mode, when) in enumerate(((0o755, 1700000000), (0o700, 1800000001))):
+            path = tmp / f"build-{index}" / name
+            path.parent.mkdir()
+            path.write_bytes(binary_bytes())
+            path.chmod(mode)
+            os.utime(path, (when + 7, when))
+            copies.append(path)
+        return copies
+
+    def test_the_same_binary_packs_to_the_same_archive_whatever_its_file_says(self):
+        for target, name, archive in ((self.LINUX, "meta_repair", "meta-repair.tar.gz"),
+                                      (self.WINDOWS, "meta_repair.exe", "meta-repair.zip")):
+            with self.subTest(target=target), fixture_directory() as tmp:
+                member = release_candidate.binary_member_name("meta_repair", target)
+                packed = []
+                for index, source in enumerate(self.two_copies(tmp, name)):
+                    output = tmp / f"out-{index}" / archive
+                    output.parent.mkdir()
+                    result = pack_archive(source, member, output)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    packed.append(output.read_bytes())
+                self.assertEqual(hashlib.sha256(packed[0]).hexdigest(), hashlib.sha256(packed[1]).hexdigest())
+                # The one time in it is the release commit's: another commit
+                # time is another archive.
+                later = tmp / "later" / archive
+                later.parent.mkdir()
+                self.assertEqual(pack_archive(tmp / "build-0" / name, member, later, epoch=COMMIT_TIME + 2).returncode, 0)
+                self.assertNotEqual(later.read_bytes(), packed[0])
+
+    def test_a_tar_archive_holds_the_commit_time_and_nothing_of_the_host(self):
+        with fixture_directory() as tmp:
+            source = self.two_copies(tmp, "meta_repair")[1]
+            output = tmp / "meta-repair.tar.gz"
+            self.assertEqual(pack_archive(source, "meta_repair", output).returncode, 0)
+            raw = output.read_bytes()
+            # gzip: no flags (no file name), no time.
+            self.assertEqual((raw[:4], raw[4:8]), (b"\x1f\x8b\x08\x00", b"\x00\x00\x00\x00"))
+            with tarfile.open(output, "r:gz") as archive:
+                members = archive.getmembers()
+                self.assertEqual(len(members), 1)
+                member = members[0]
+                self.assertEqual((member.name, member.isfile(), member.mode, member.mtime),
+                                 ("meta_repair", True, 0o755, COMMIT_TIME))
+                self.assertEqual((member.uid, member.gid, member.uname, member.gname), (0, 0, "", ""))
+                self.assertEqual(archive.extractfile(member).read(), binary_bytes())
+
+    def test_a_zip_archive_holds_the_commit_time_and_nothing_of_the_host(self):
+        with fixture_directory() as tmp:
+            source = self.two_copies(tmp, "meta_repair.exe")[1]
+            member = release_candidate.binary_member_name("meta_repair", self.WINDOWS)
+            output = tmp / "meta-repair.zip"
+            self.assertEqual(pack_archive(source, member, output).returncode, 0)
+            with zipfile.ZipFile(output) as archive:
+                entries = archive.infolist()
+                self.assertEqual(len(entries), 1)
+                entry = entries[0]
+                self.assertEqual((entry.filename, entry.date_time), (member, time.gmtime(COMMIT_TIME)[:6]))
+                # No extra field (7z wrote NTFS times there), no data
+                # descriptor, no host attributes.
+                self.assertEqual((entry.extra, entry.flag_bits & 0x08, entry.create_system, entry.external_attr >> 16),
+                                 (b"", 0, 0, 0))
+                self.assertEqual(entry.compress_type, zipfile.ZIP_DEFLATED)
+                self.assertEqual(archive.read(entry), binary_bytes())
+
+    def test_the_candidate_verifier_reads_both_forms(self):
+        """The members are the ones collection and promotion expect: the
+        bare name in a tar archive, the build-tree path in the Windows zip."""
+        version = "9.9.9"
+        for target in (self.LINUX, self.WINDOWS):
+            extension = dict(release_candidate.assets.TARGET_ARCHIVES)[target]
+            with self.subTest(target=target), fixture_directory() as tmp:
+                source = tmp / "meta_repair"
+                source.write_bytes(binary_bytes())
+                output = tmp / f"meta-repair-{version}-{target}.{extension}"
+                member = release_candidate.binary_member_name("meta_repair", target)
+                self.assertEqual(pack_archive(source, member, output).returncode, 0)
+                record = release_candidate.describe_archive(output, version, target)
+                self.assertEqual(record["inner"], {"name": member, "size": len(binary_bytes()),
+                                                   "sha256": hashlib.sha256(binary_bytes()).hexdigest()})
+
+    def test_the_packer_refuses_what_it_cannot_pack_the_same_way_twice(self):
+        with fixture_directory() as tmp:
+            source = tmp / "meta_repair"
+            source.write_bytes(binary_bytes(1000))
+            for case, arguments, options, words in (
+                    ("no commit time", (source, "meta_repair", tmp / "a.tar.gz"), {"epoch": None}, "SOURCE_DATE_EPOCH"),
+                    ("a commit time that is no number", (source, "meta_repair", tmp / "b.tar.gz"), {"epoch": "today"},
+                     "SOURCE_DATE_EPOCH"),
+                    ("a time a zip entry cannot hold", (source, "meta_repair.exe", tmp / "c.zip"), {"epoch": 1000},
+                     "1980"),
+                    ("no binary", (tmp / "absent", "meta_repair", tmp / "d.tar.gz"), {}, "absent"),
+                    ("an empty binary", (tmp / "empty", "meta_repair", tmp / "e.tar.gz"), {}, "empty"),
+                    ("a member that leaves the archive's root", (source, "../meta_repair", tmp / "f.tar.gz"), {},
+                     "member"),
+                    ("an absolute member", (source, "/meta_repair", tmp / "g.tar.gz"), {}, "member"),
+                    ("an archive of another kind", (source, "meta_repair", tmp / "h.tar.xz"), {}, ".tar.gz or .zip")):
+                with self.subTest(case=case):
+                    (tmp / "empty").write_bytes(b"")
+                    result = pack_archive(*arguments, **options)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(words, result.stderr)
+                    self.assertFalse(arguments[2].exists(), "a refused call left an archive behind")
+            # An archive that is there already is never replaced.
+            kept = tmp / "kept.tar.gz"
+            self.assertEqual(pack_archive(source, "meta_repair", kept).returncode, 0)
+            before = kept.read_bytes()
+            result = pack_archive(source, "meta_repair", kept)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("exists", result.stderr)
+            self.assertEqual(kept.read_bytes(), before)
+
+    def test_an_archive_that_appears_while_the_packer_works_is_not_replaced(self):
+        """The packer looks for the archive before it packs, and packing and
+        reading back take time. An archive that was given that name in
+        between is found whole afterwards: the packer gives its own the name
+        only by a call that fails when the name is taken."""
+        for ending in (".tar.gz", ".zip"):
+            with self.subTest(ending=ending), fixture_directory() as tmp:
+                spec = importlib.util.spec_from_file_location("package_release_archive", ARCHIVE_PACKER)
+                packer = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(packer)
+                source = tmp / "meta_repair"
+                source.write_bytes(binary_bytes(1000))
+                output = tmp / f"meta-repair{ending}"
+
+                def while_another_packing_ends(read):
+                    def reading(partial, member):
+                        answer = read(partial, member)
+                        output.write_bytes(b"the archive of another packing")
+                        return answer
+                    return reading
+
+                packer.KINDS = tuple((kind, write, while_another_packing_ends(read)) for kind, write, read in packer.KINDS)
+                with mock.patch.dict(os.environ, {"SOURCE_DATE_EPOCH": str(COMMIT_TIME)}):
+                    with self.assertRaises(packer.Refused) as refusal:
+                        packer.pack(str(source), "meta_repair", str(output))
+                self.assertIn("exists", str(refusal.exception))
+                self.assertEqual(output.read_bytes(), b"the archive of another packing")
+                self.assertEqual(sorted(path.name for path in tmp.iterdir()), ["meta-repair" + ending, "meta_repair"])
+
+    def test_a_file_at_the_partial_name_is_refused_and_left_as_it_was(self):
+        """The packer writes ARCHIVE.partial first. A file that is there
+        already is not its own: it refuses, and it removes only what it
+        created."""
+        for ending in (".tar.gz", ".zip"):
+            with self.subTest(ending=ending), fixture_directory() as tmp:
+                source = tmp / "meta_repair"
+                source.write_bytes(binary_bytes(1000))
+                output = tmp / f"meta-repair{ending}"
+                partial = tmp / f"meta-repair{ending}.partial"
+                partial.write_bytes(b"another packing, under way")
+                result = pack_archive(source, "meta_repair", output)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(".partial", result.stderr)
+                self.assertFalse(output.exists())
+                self.assertTrue(partial.exists(), "the packer removed a file it did not create")
+                self.assertEqual(partial.read_bytes(), b"another packing, under way")
+                # Once that file is gone the packer packs, and leaves none of its own.
+                partial.unlink()
+                self.assertEqual(pack_archive(source, "meta_repair", output).returncode, 0)
+                self.assertEqual(sorted(path.name for path in tmp.iterdir()), ["meta-repair" + ending, "meta_repair"])
+
+    def package_step(self, tmp, target, extension, runner_os, when):
+        """Run the Package step's own shell on scratch binaries that carry
+        the file time `when`, as build_binaries runs it; its archives."""
+        release = tmp / "target" / target / "release-meta"
+        release.mkdir(parents=True)
+        suffix = ".exe" if runner_os == "Windows" else ""
+        for name in ("meta_gateway", "rpc_gateway", "meta_repair"):
+            path = release / f"{name}{suffix}"
+            path.write_bytes(binary_bytes(50_000) + name.encode())
+            os.utime(path, (when, when))
+        (tmp / "meta/scripts").mkdir(parents=True)
+        shutil.copy(ARCHIVE_PACKER, tmp / "meta/scripts" / ARCHIVE_PACKER.name)
+        # The step names the interpreter `python` on Windows; this host may
+        # only have `python3`.
+        (tmp / "bin").mkdir()
+        for name in ("python", "python3"):
+            shim = tmp / "bin" / name
+            shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+            shim.chmod(0o755)
+        script = step_script("Package artifacts", "build_binaries", META_RELEASE_WORKFLOW)
+        self.assertNotIn("${{", script)
+        environment = {**os.environ, "TARGET": target, "VERSION": "9.9.9", "ARCHIVE_EXT": extension,
+                       "RUNNER_OS": runner_os, "SOURCE_DATE_EPOCH": str(COMMIT_TIME),
+                       "PATH": f"{tmp / 'bin'}{os.pathsep}{os.environ['PATH']}"}
+        result = subprocess.run(["bash", "-c", script], cwd=tmp, env=environment, capture_output=True, text=True,
+                                check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return {path.name: path.read_bytes() for path in sorted((tmp / "dist").iterdir())}
+
+    def test_the_package_step_gives_two_builds_of_the_same_binaries_the_same_archives(self):
+        for target, extension, runner_os in ((self.LINUX, "tar.gz", "Linux"), ("aarch64-apple-darwin", "tar.gz", "macOS"),
+                                             (self.WINDOWS, "zip", "Windows")):
+            with self.subTest(target=target):
+                builds = []
+                for when in (1700000000, 1800000001):
+                    with fixture_directory() as tmp:
+                        builds.append(self.package_step(tmp, target, extension, runner_os, when))
+                self.assertEqual(sorted(builds[0]), [f"{prefix}-9.9.9-{target}.{extension}"
+                                                     for prefix in ("meta-gateway", "meta-repair", "meta-rpc-gateway")])
+                self.assertEqual(builds[0], builds[1])
+
+    def test_the_package_step_takes_the_release_commits_time_from_the_resolver(self):
+        block = step_block("Package artifacts", "build_binaries", META_RELEASE_WORKFLOW)
+        self.assertIn("          SOURCE_DATE_EPOCH: ${{ needs.resolve_release.outputs.source_date_epoch }}\n", block + "\n")
+        self.assertIn("meta/scripts/package-release-archive.py", block)
+        # The tools that wrote the build's clock into each archive.
+        for tool in ("tar -c", "7z a", "zip -"):
+            self.assertNotIn(tool, step_script("Package artifacts", "build_binaries", META_RELEASE_WORKFLOW))
+        self.assertIn("      source_date_epoch: ${{ steps.resolve.outputs.source_date_epoch }}\n",
+                      job_block("resolve_release", META_RELEASE_WORKFLOW) + "\n")
 
 
 if __name__ == "__main__":

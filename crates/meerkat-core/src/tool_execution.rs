@@ -281,6 +281,32 @@ impl ToolDeadlineChain {
     }
 }
 
+/// The least time a tool call must have left of a deadline of ten seconds
+/// or more when it would start.
+const TOOL_CALL_START_FLOOR: Duration = Duration::from_secs(1);
+
+/// The share of a shorter deadline that stands in for
+/// [`TOOL_CALL_START_FLOOR`]: a tenth.
+const TOOL_CALL_START_FLOOR_SHARE: u32 = 10;
+
+/// How much of `deadline` a tool call must still have when it would start:
+/// one second, or a tenth of a deadline shorter than ten seconds, so that
+/// the floor stays under a short deadline an operator set.
+///
+/// A call that starts with less cannot be expected to do its work, and what
+/// it starts is cut a moment later: a command is spawned and killed, a host
+/// is asked for a call whose timeout its agent is given in the same moment.
+/// Not starting it gives the agent the same timeout without the side
+/// effect.
+///
+/// The agent loop asks this when a call gets its dispatch slot: a call that
+/// waited for the slot until less than the floor was left is answered with
+/// its timeout and is not started.
+#[must_use]
+pub(crate) fn tool_call_start_floor(deadline: Duration) -> Duration {
+    TOOL_CALL_START_FLOOR.min(deadline / TOOL_CALL_START_FLOOR_SHARE)
+}
+
 /// A bound on a session's tool calls that comes from outside its own tool
 /// deadlines: the session runs for a caller that stops waiting at `ends_at`,
 /// and needs room after its last tool call to report to that caller.
@@ -1018,6 +1044,19 @@ pub enum ToolOperationTarget {
     /// the owner of `reply_to_requester` states for the call. Its authority
     /// is Core's rule for that work, never a grant lineage.
     RequesterReply,
+    /// One acknowledgement of an arrival the session itself was shown (the
+    /// comms `acknowledge_arrival` tool): a fact recorded in the receiving
+    /// session only. It delivers nothing to any peer, reads nothing of the
+    /// arrival and stands for no later delivery, so it is neither a
+    /// [`Self::PeerSend`] nor a [`Self::PeerDirectoryRead`]. Only the comms
+    /// tools' owner produces it.
+    PeerArrivalAcknowledge,
+    /// A read of what became of one of the session's own peer sends (the
+    /// comms `send_status` tool): the session's record of the send and what
+    /// its addressee reports for the input. It delivers nothing to an agent
+    /// and stands for no later delivery. No grant lineage names it, so
+    /// governed work that selects a lineage for it is refused.
+    PeerSendRead,
 }
 
 /// A builtin tool operation that its registration owner states as a typed
@@ -1100,9 +1139,9 @@ impl ToolOperationTarget {
 
     /// The account the owner states this exact operation acts with: `None`
     /// for the session's own catalog control, comms deliveries, peer
-    /// directory and memory operations, which act with the session's own
-    /// identity and no account of their own, and for a builtin operation,
-    /// which acts with no account of its own.
+    /// directory, arrival acknowledgements and memory operations, which act
+    /// with the session's own identity and no account of their own, and for
+    /// a builtin operation, which acts with no account of its own.
     #[must_use]
     pub fn account(&self) -> Option<&crate::OperationAccount> {
         match self {
@@ -1115,7 +1154,9 @@ impl ToolOperationTarget {
             | Self::MemoryOperation { .. }
             | Self::BuiltinOperation { .. }
             | Self::DecisionHold { .. }
-            | Self::RequesterReply => None,
+            | Self::RequesterReply
+            | Self::PeerArrivalAcknowledge
+            | Self::PeerSendRead => None,
         }
     }
 }

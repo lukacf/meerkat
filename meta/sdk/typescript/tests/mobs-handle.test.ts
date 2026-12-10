@@ -43,6 +43,7 @@ import {
   parsePendingLiveChannelHandle,
 } from "../src/live.js";
 import { IdentitiesHandle, MetaRuntime, MobHandle, SseBridge } from "../src/runtime.js";
+import { workOrderTransfer } from "../src/work-orders.js";
 import { runtimeConfig } from "./runtime-config.js";
 
 // Every wire method `MobHandle` sends. A method that sends a new one adds it
@@ -51,8 +52,12 @@ const WIRE_METHODS: ReadonlySet<string> = new Set(
   `
   live/webrtc/answer
   meta/agent_definitions/list
-  meta/agent_memory/forget meta/agent_memory/manifest meta/agent_memory/recall
+  meta/agent_memory/forget meta/agent_memory/forget_in_scope
+  meta/agent_memory/keep
+  meta/agent_memory/manifest meta/agent_memory/pending_promotions
+  meta/agent_memory/purge meta/agent_memory/recall
   meta/agent_memory/remember meta/agent_memory/update
+  meta/agent_memory/verdicts
   meta/attach_existing_session
   meta/blob/get meta/blob/upload
   meta/call_tool meta/cancel_flow meta/capabilities meta/collect_completed
@@ -63,7 +68,7 @@ const WIRE_METHODS: ReadonlySet<string> = new Set(
   meta/delivery/history meta/delivery/send
   meta/ensure_member meta/events/subscribe meta/find_members meta/flow_status
   meta/force_cancel_member meta/fork_helper
-  meta/gating/audit meta/gating/decide meta/gating/evaluate
+  meta/gating/alerts meta/gating/audit meta/gating/decide meta/gating/evaluate
   meta/gating/pending meta/gating/questions meta/gating/withdraw
   meta/get_member
   meta/identity/resolved_tools meta/identity/routing_status meta/identity/warm
@@ -98,6 +103,7 @@ const WIRE_METHODS: ReadonlySet<string> = new Set(
   meta/mob_announcements/subscriptions/put
   meta/mob_announcements/subscriptions/resume
   meta/mob_events/query meta/mob_events/subscribe
+  meta/mob_hosts/bind meta/mob_hosts/list meta/mob_hosts/revoke
   meta/mob_labels/delete meta/mob_labels/get meta/mob_labels/set
   meta/mobpacks/apply_operation meta/mobpacks/catalogs meta/mobpacks/create
   meta/mobpacks/delete meta/mobpacks/deploy meta/mobpacks/deploy_command
@@ -107,7 +113,8 @@ const WIRE_METHODS: ReadonlySet<string> = new Set(
   meta/mobpacks/validate
   meta/models/catalog meta/peer_pubkey meta/query_events
   meta/reconcile meta/reconcile_edges meta/rediscover
-  meta/reload_member meta/respawn_member meta/retire_member
+  meta/release_member meta/reload_member meta/respawn_member
+  meta/retire_member
   meta/routing/resolve meta/routing/routes/add meta/routing/routes/delete
   meta/routing/routes/list
   meta/run_flow
@@ -120,10 +127,18 @@ const WIRE_METHODS: ReadonlySet<string> = new Set(
   meta/workgraph/attention/resume
   meta/workgraph/block meta/workgraph/claim meta/workgraph/close
   meta/workgraph/create meta/workgraph/events meta/workgraph/evidence/add
+  meta/workgraph/exchanges/apply meta/workgraph/exchanges/get
   meta/workgraph/get
   meta/workgraph/goal/confirm meta/workgraph/goal/create
   meta/workgraph/goal/request_close meta/workgraph/goal/status
-  meta/workgraph/link meta/workgraph/list meta/workgraph/policy/escalate
+  meta/workgraph/link meta/workgraph/list
+  meta/workgraph/orders/accept meta/workgraph/orders/close
+  meta/workgraph/orders/decline meta/workgraph/orders/get
+  meta/workgraph/orders/list meta/workgraph/orders/offer
+  meta/workgraph/orders/pairs
+  meta/workgraph/orders/pending meta/workgraph/orders/sever
+  meta/workgraph/orders/withdraw
+  meta/workgraph/policy/escalate
   meta/workgraph/ready meta/workgraph/release meta/workgraph/snapshot
   meta/workgraph/update
   `
@@ -136,7 +151,7 @@ const WIRE_METHODS: ReadonlySet<string> = new Set(
 const IDENTITY_FIRST_WIRE_METHODS: ReadonlySet<string> = new Set(
   `
   meta/compact_member meta/completion_cursor meta/delete_identity meta/dispatch
-  meta/inspect_identity meta/instruction_status
+  meta/input_facts meta/inspect_identity meta/instruction_status
   meta/member_activate_instruction meta/member_instruction_activations
   meta/prune_member_system_rows meta/reconcile_identity meta/recover_delivery
   meta/registered_spec meta/reset meta/respawn meta/retire
@@ -155,6 +170,7 @@ const IDENTITY_FIRST_WIRE_METHODS: ReadonlySet<string> = new Set(
 const FORWARDED = [
   "agent",
   "sendStatus",
+  "inputFacts",
   "dispatch",
   "recoverDelivery",
   "turnResult",
@@ -292,6 +308,9 @@ const ARGS: Readonly<Record<string, Args>> = {
   announcementMemberGet: () => [member],
   announcementRoleTemplatePut: () => ["x", "x", { mobId: "mob-a", role: "worker" }, ["topic"]],
   announcementSubscriptionPut: () => ["x", "x", member, ["topic"]],
+  // A binding descriptor is an object: its text is refused before anything
+  // is sent.
+  bindHost: () => [{}],
   liveCommitInputActive: () => [active()],
   liveConnect: () => ["x", { profileId: "profile-1" }, playbackOwner],
   liveExperimentalStatus: () => [pending()],
@@ -322,6 +341,16 @@ const ARGS: Readonly<Record<string, Args>> = {
     { approverId: "x", presentedDigest: "x", answers: [{ questionId: "q-1", answer: "yes" }] },
   ],
   waitUntilReady: () => [["worker-1"]],
+  // An offer is an object, a version a number, and options are objects.
+  workgraphExchangesApply: () => ["x"],
+  workgraphOrdersAccept: () => ["x", "x", 1],
+  workgraphOrdersClose: () => ["x", "x", 1, "x"],
+  workgraphOrdersDecline: () => ["x", "x", 1, "x"],
+  workgraphOrdersList: () => [],
+  workgraphOrdersOffer: () => ["x", workOrderTransfer("worker-1", "item-1", 1)],
+  workgraphOrdersPending: () => [],
+  workgraphOrdersSever: () => ["x", "x", 1],
+  workgraphOrdersWithdraw: () => ["x", "x", 1],
   recoverDelivery: () => ["x", deliveryScope, { idempotencyKey: "x", correlationId: "x" }],
 };
 
@@ -651,8 +680,8 @@ describe("the handle of a launch's own mob names no mob on the wire", () => {
         .filter((method) => !MULTIPART_ALWAYS.has(method))
         .sort(),
     );
-    assert.equal(WIRE_METHODS.size, 161);
-    assert.equal(IDENTITY_FIRST_WIRE_METHODS.size, 30);
+    assert.equal(WIRE_METHODS.size, 183);
+    assert.equal(IDENTITY_FIRST_WIRE_METHODS.size, 31);
     for (const method of IDENTITY_FIRST_WIRE_METHODS) assert.equal(WIRE_METHODS.has(method), false);
   });
 });
@@ -1043,6 +1072,9 @@ const IDENTITIES_ARGS: Readonly<Record<string, unknown[]>> = {
     "archive",
     { name: "worker-1", expectedSpecDigest: "digest-1", requestId: "request-1" },
   ],
+  tools: [{ name: "worker-1" }],
+  // The preview of the mob's next start takes no argument.
+  launchPreview: [],
 };
 // A member of the class that is not a call of its own.
 const IDENTITIES_HELPERS: ReadonlySet<string> = new Set(["change"]);
@@ -1839,7 +1871,7 @@ describe("stop, resume, redefine and destroy a mob of the host", () => {
 // of them takes a `mobId` of its own. The same agent name under two handles
 // is two agents, each with its own memory.
 
-// The five memory calls: what each is given here, its wire method, and the
+// The ten memory calls: what each is given here, its wire method, and the
 // params that leave besides the mob.
 const MEMORY_CALLS: Readonly<Record<string, readonly [unknown[], string, Record<string, unknown>]>> = {
   rememberAgentMemory: [
@@ -1862,10 +1894,32 @@ const MEMORY_CALLS: Readonly<Record<string, readonly [unknown[], string, Record<
     "meta/agent_memory/forget",
     { identity: "scribe", memory_id: "m-1" },
   ],
+  forgetAgentMemoryInScope: [
+    [{ kind: "mob", key: "shared" }, "m-1"],
+    "meta/agent_memory/forget_in_scope",
+    { scope: { kind: "mob", key: "shared" }, memory_id: "m-1" },
+  ],
+  purgeAgentMemory: [
+    [{ kind: "identity", key: "scribe" }, "m-1"],
+    "meta/agent_memory/purge",
+    { identity: "scribe", memory_id: "m-1" },
+  ],
   manifestAgentMemory: [
     ["scribe", { tier: "full" }],
     "meta/agent_memory/manifest",
     { identity: "scribe", tier: "full" },
+  ],
+  // The promotions that wait name no agent: the mob is all that leaves.
+  pendingAgentMemoryPromotions: [[], "meta/agent_memory/pending_promotions", {}],
+  listAgentMemoryVerdicts: [
+    ["scribe", { cursor: "7:m-1", limit: 8 }],
+    "meta/agent_memory/verdicts",
+    { identity: "scribe", cursor: "7:m-1", limit: 8 },
+  ],
+  keepAgentMemory: [
+    ["scribe", "m-1", { reason: "still true", resolver: "member" }],
+    "meta/agent_memory/keep",
+    { identity: "scribe", record_id: "m-1", reason: "still true", resolver: "member" },
   ],
 };
 const MEMORY_RECORD = {
@@ -1886,9 +1940,9 @@ const NO_IDENTITY_CONTEXT = {
 };
 
 describe("an agent's memory and the long-term agents, mob by mob", () => {
-  it("the memory calls are the handle's five", () => {
+  it("the memory calls are the handle's ten", () => {
     assert.deepEqual(
-      NAMES.filter((name) => name.endsWith("AgentMemory")),
+      NAMES.filter((name) => name.includes("AgentMemory")),
       Object.keys(MEMORY_CALLS).sort(),
     );
   });
@@ -2183,5 +2237,343 @@ describe("the mob of an event query", () => {
     assert.deepEqual(run.transport, [
       { method: "meta/query_events", params: { member_id: "worker-1" } },
     ]);
+  });
+});
+
+// -- Where a mob of the host stands ---------------------------------------------
+//
+// `meta/mobs/standing` takes `{mob_id}` and answers Meerkat's own standing of
+// the mob: its word, and beside it only what applies.
+
+const MOB_STANDING = "mob_standing";
+const ZERO_COUNTS = { roster_transitions: 0, runs: 0, parked_admission: 0, foreground_owners: 0 };
+const IDLE_ANSWER = { mob_id: "mob-b", standing: "idle", counts: ZERO_COUNTS };
+const standingAnswers = (answer: unknown) => ({ "meta/mobs/standing": { result: answer } });
+
+describe("where a mob of the host stands", () => {
+  it("standing asks the gateway each time and types the answer", async () => {
+    const run = newRun();
+    const rt = newRuntime(run, {
+      features: [HOSTED_MOBS, MOB_STANDING],
+      answers: standingAnswers(IDLE_ANSWER),
+    });
+
+    const stood = await rt.mobs.standing("mob-b");
+    await rt.mobs.standing("mob-b");
+
+    // One capability read, then every call is a request: nothing is remembered.
+    assert.deepEqual(run.transport, [
+      CAPABILITY_READ,
+      { method: "meta/mobs/standing", params: { mob_id: "mob-b" } },
+      { method: "meta/mobs/standing", params: { mob_id: "mob-b" } },
+    ]);
+    assert.deepEqual(stood, {
+      mobId: "mob-b",
+      standing: "idle",
+      isIdle: true,
+      knownStanding: true,
+      reason: null,
+      causes: [],
+      counts: { rosterTransitions: 0, runs: 0, parkedAdmission: 0, foregroundOwners: 0 },
+      composed: null,
+      membersStanding: null,
+    });
+  });
+
+  it("a standing reads idle for the word idle and no other", () => {
+    const read = sdk.parseMobStanding;
+
+    const busy = read({ mob_id: "mob-b", standing: "busy", counts: { ...ZERO_COUNTS, runs: 2 } });
+    assert.deepEqual([busy.isIdle, busy.standing, busy.counts?.runs], [false, "busy", 2]);
+
+    const unknown = read({
+      mob_id: "mob-b",
+      standing: "unknown",
+      causes: ["owned_mob_members_unread", "a_later_cause"],
+      counts: ZERO_COUNTS,
+    });
+    // Nothing counted in flight is not idle: the word says, and the causes
+    // are kept as they came, one this SDK does not list too.
+    assert.equal(unknown.isIdle, false);
+    assert.deepEqual(unknown.causes, ["owned_mob_members_unread", "a_later_cause"]);
+    assert.equal(sdk.MOB_UNKNOWN_CAUSES.has(unknown.causes[0]), true);
+    assert.equal(sdk.MOB_UNKNOWN_CAUSES.has(unknown.causes[1]), false);
+
+    const finished = read({ mob_id: "mob-b", standing: "finished", reason: "completed" });
+    assert.deepEqual([finished.isIdle, finished.reason, finished.counts], [false, "completed", null]);
+    assert.equal(sdk.MOB_STANDING_REASONS.has("completed"), true);
+
+    // A mob with no actor to ask: its word, and no counts.
+    const dormant = read({ mob_id: "mob-b", standing: "dormant" });
+    assert.deepEqual([dormant.isIdle, dormant.counts, dormant.causes], [false, null, []]);
+
+    // The answer to a caller the gateway does not show every member: the
+    // word, the one cause, no reason and no counts. It is never idle.
+    const withheld = read({
+      mob_id: "mob-b",
+      standing: "unknown",
+      causes: ["members_not_visible"],
+    });
+    assert.deepEqual(withheld, {
+      mobId: "mob-b",
+      standing: "unknown",
+      isIdle: false,
+      knownStanding: true,
+      reason: null,
+      causes: ["members_not_visible"],
+      counts: null,
+      composed: null,
+      // Shown no member, that caller reads nothing beside the word.
+      membersStanding: null,
+    });
+    assert.equal(sdk.MOB_UNKNOWN_CAUSES.has("members_not_visible"), true);
+
+    // Shown members, it reads beside the word the standing of those members:
+    // the word, the causes of an unknown, and how many were read. The mob's
+    // own word stays unknown and is never idle, whatever the members' is.
+    const shown = read({
+      mob_id: "mob-b",
+      standing: "unknown",
+      causes: ["members_not_visible"],
+      members_standing: { standing: "idle", members_read: 2 },
+    });
+    assert.deepEqual(
+      [shown.standing, shown.isIdle, shown.causes],
+      ["unknown", false, ["members_not_visible"]],
+    );
+    assert.deepEqual(shown.membersStanding, {
+      standing: "idle",
+      isIdle: true,
+      causes: [],
+      membersRead: 2,
+    });
+    const members = (answer: unknown) =>
+      read({ mob_id: "mob-b", standing: "unknown", members_standing: answer }).membersStanding;
+    assert.deepEqual(members({ standing: "busy", members_read: 2 }), {
+      standing: "busy",
+      isIdle: false,
+      causes: [],
+      membersRead: 2,
+    });
+    assert.deepEqual(
+      members({
+        standing: "unknown",
+        causes: ["member_work_unvalidated", "a_later_cause"],
+        members_read: 1,
+      }),
+      {
+        standing: "unknown",
+        isIdle: false,
+        causes: ["member_work_unvalidated", "a_later_cause"],
+        membersRead: 1,
+      },
+    );
+    assert.deepEqual(members({ standing: "unknown", members_read: 0 }), {
+      standing: "unknown",
+      isIdle: false,
+      causes: [],
+      membersRead: 0,
+    });
+    // A word newer than this SDK is kept as its text and is never idle.
+    assert.equal(members({ standing: "resting", members_read: 1, later: 1 })?.isIdle, false);
+    // The host's answer and an administrator's carry no such member.
+    assert.deepEqual([busy.membersStanding, dormant.membersStanding], [null, null]);
+
+    // An answer the host composed over the mobs the mob's members own: the
+    // word, no causes, the mob's own counts, and the mark with what the mob
+    // said by itself. The mark's causes are not causes of the answer.
+    const mark = { own_standing: "unknown", own_causes: ["owned_mob_members_unread"] };
+    const composed = read({
+      mob_id: "mob-b",
+      standing: "idle",
+      counts: ZERO_COUNTS,
+      composed: mark,
+    });
+    assert.deepEqual([composed.isIdle, composed.causes], [true, []]);
+    assert.deepEqual(composed.composed, {
+      ownStanding: "unknown",
+      ownCauses: ["owned_mob_members_unread"],
+    });
+    const working = read({
+      mob_id: "mob-b",
+      standing: "busy",
+      counts: ZERO_COUNTS,
+      composed: mark,
+    });
+    assert.deepEqual([working.isIdle, working.causes], [false, []]);
+    assert.deepEqual(working.composed, composed.composed);
+    // An answer that is the mob's own carries no mark.
+    assert.deepEqual([busy.composed, unknown.composed, dormant.composed], [null, null, null]);
+    // A word newer than this SDK is never idle beside the mark either, and
+    // the mark keeps words this SDK does not list.
+    const newer = read({
+      mob_id: "mob-b",
+      standing: "resting",
+      composed: { own_standing: "dozing", own_causes: ["a_later_cause"] },
+    });
+    assert.deepEqual([newer.isIdle, newer.knownStanding], [false, false]);
+    assert.deepEqual(newer.composed, { ownStanding: "dozing", ownCauses: ["a_later_cause"] });
+    assert.deepEqual(
+      read({ mob_id: "mob-b", standing: "idle", composed: { own_standing: "unknown" } }).composed,
+      { ownStanding: "unknown", ownCauses: [] },
+    );
+
+    // A word newer than this SDK is kept as its text and is never idle.
+    const later = read({ mob_id: "mob-b", standing: "resting", counts: ZERO_COUNTS, later: 1 });
+    assert.deepEqual(
+      [later.standing, later.knownStanding, later.isIdle],
+      ["resting", false, false],
+    );
+
+    for (const word of sdk.MOB_STANDING_TOKENS) {
+      assert.equal(read({ mob_id: "mob-b", standing: word }).isIdle, word === "idle", word);
+    }
+  });
+
+  it("standing takes text, or sends nothing", async () => {
+    const run = newRun();
+    const rt = newRuntime(run, {
+      features: [HOSTED_MOBS, MOB_STANDING],
+      answers: standingAnswers(IDLE_ANSWER),
+    });
+    const mobs = rt.mobs as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+
+    for (const notText of [undefined, null, 7, { id: "mob-b" }]) {
+      await assert.rejects(mobs.standing(notText), TypeError);
+    }
+
+    assert.deepEqual(run.transport, []);
+  });
+
+  for (const [title, features, missing] of [
+    // A gateway that hosts no other mob.
+    ["hosted_mobs", [MOB_ADDRESSING], HOSTED_MOBS],
+    // A gateway that serves the hosting calls and not yet this one.
+    ["mob_standing", [MOB_ADDRESSING, HOSTED_MOBS], MOB_STANDING],
+  ] as const) {
+    it(`without its capability the standing call refuses locally: ${title}`, async () => {
+      const run = newRun();
+      const rt = newRuntime(run, { features, answers: standingAnswers(IDLE_ANSWER) });
+
+      await assert.rejects(rt.mobs.standing("mob-b"), (error: unknown) => {
+        assert.ok(error instanceof CapabilityUnavailableError);
+        assert.deepEqual(error.data, { capability: missing });
+        assert.equal(error.method, "meta/mobs/standing");
+        return true;
+      });
+      assert.deepEqual(run.transport, [CAPABILITY_READ]);
+    });
+  }
+
+  for (const [title, answer] of [
+    ["null", null],
+    ["a word alone", "idle"],
+    ["an empty object", {}],
+    ["no mob", { standing: "idle" }],
+    ["no word", { mob_id: "mob-b" }],
+    ["a word that is no text", { mob_id: "mob-b", standing: 7 }],
+    ["a reason that is no text", { mob_id: "mob-b", standing: "closed", reason: 7 }],
+    ["causes that are no list", { mob_id: "mob-b", standing: "unknown", causes: "unstable" }],
+    ["a cause that is no text", { mob_id: "mob-b", standing: "unknown", causes: ["unstable", 7] }],
+    ["counts that are no object", { mob_id: "mob-b", standing: "idle", counts: "none" }],
+    ["counts without a member", { mob_id: "mob-b", standing: "idle", counts: { runs: 0 } }],
+    [
+      "a count that is text",
+      { mob_id: "mob-b", standing: "idle", counts: { ...ZERO_COUNTS, runs: "0" } },
+    ],
+    [
+      "a count below zero",
+      { mob_id: "mob-b", standing: "idle", counts: { ...ZERO_COUNTS, runs: -1 } },
+    ],
+    [
+      "a count that is no whole number",
+      { mob_id: "mob-b", standing: "idle", counts: { ...ZERO_COUNTS, runs: 0.5 } },
+    ],
+    ["a mark that is no object", { mob_id: "mob-b", standing: "idle", composed: "unknown" }],
+    ["a mark without its word", { mob_id: "mob-b", standing: "idle", composed: {} }],
+    [
+      "a mark whose word is no text",
+      { mob_id: "mob-b", standing: "idle", composed: { own_standing: 7 } },
+    ],
+    [
+      "a mark whose causes are no list",
+      {
+        mob_id: "mob-b",
+        standing: "idle",
+        composed: { own_standing: "unknown", own_causes: "unstable" },
+      },
+    ],
+    [
+      "a mark with a cause that is no text",
+      {
+        mob_id: "mob-b",
+        standing: "idle",
+        composed: { own_standing: "unknown", own_causes: ["unstable", 7] },
+      },
+    ],
+    [
+      "a standing of members that is no object",
+      { mob_id: "mob-b", standing: "unknown", members_standing: "idle" },
+    ],
+    [
+      "a standing of members without its word",
+      { mob_id: "mob-b", standing: "unknown", members_standing: { members_read: 1 } },
+    ],
+    [
+      "a standing of members whose word is no text",
+      { mob_id: "mob-b", standing: "unknown", members_standing: { standing: 7, members_read: 1 } },
+    ],
+    [
+      "a standing of members without its count",
+      { mob_id: "mob-b", standing: "unknown", members_standing: { standing: "idle" } },
+    ],
+    [
+      "a standing of members whose count is text",
+      {
+        mob_id: "mob-b",
+        standing: "unknown",
+        members_standing: { standing: "idle", members_read: "1" },
+      },
+    ],
+    [
+      "a standing of members whose count is below zero",
+      {
+        mob_id: "mob-b",
+        standing: "unknown",
+        members_standing: { standing: "idle", members_read: -1 },
+      },
+    ],
+    [
+      "a standing of members whose causes are no list",
+      {
+        mob_id: "mob-b",
+        standing: "unknown",
+        members_standing: { standing: "unknown", causes: "unstable", members_read: 0 },
+      },
+    ],
+  ] as const) {
+    it(`a standing the SDK cannot read is not the caller's mistake: ${title}`, async () => {
+      const run = newRun();
+      const rt = newRuntime(run, {
+        features: [HOSTED_MOBS, MOB_STANDING],
+        answers: standingAnswers(answer),
+      });
+
+      await assert.rejects(rt.mobs.standing("mob-b"), (error: unknown) => {
+        assert.ok(error instanceof ContractMismatchError, String(error));
+        assert.ok(!(error instanceof TypeError));
+        return true;
+      });
+      assert.deepEqual(
+        run.transport.map((sent) => sent.method),
+        ["meta/capabilities", "meta/mobs/standing"],
+      );
+    });
+  }
+
+  it("the capability predicate reads a result or a list", () => {
+    assert.equal(sdk.MOB_STANDING, MOB_STANDING);
+    assert.equal(sdk.supportsMobStanding([HOSTED_MOBS]), false);
+    assert.equal(sdk.supportsMobStanding([HOSTED_MOBS, MOB_STANDING]), true);
   });
 });

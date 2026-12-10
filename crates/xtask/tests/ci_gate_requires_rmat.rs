@@ -54,6 +54,87 @@ fn read_workflow(path: &Path) -> serde_json::Value {
         .unwrap_or_else(|e| panic!("cannot parse {} as YAML: {e}", path.display()))
 }
 
+fn check_exclusivity_step_environments(job: &serde_json::Value) -> Result<(), String> {
+    let steps = job["steps"].as_array().ok_or("missing exclusivity steps")?;
+    let expected = serde_json::json!({
+        "JAVA_TOOL_OPTIONS": "${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}"
+    });
+    let mut checked = 0;
+    for step in steps {
+        let Some(run) = step["run"].as_str() else {
+            continue;
+        };
+        // The Make sweep and standalone nextest controls inherit the same
+        // matrix group and TLC opt-in. Only the main sweep additionally names
+        // its per-run/per-attempt/per-group failed-input directory.
+        if run != "make machine-verify-exclusivity"
+            && !run.starts_with("./scripts/repo-cargo nextest run ")
+        {
+            continue;
+        }
+        checked += 1;
+        let mut expected = expected.clone();
+        if run == "make machine-verify-exclusivity" {
+            expected["MEERKAT_GUARD_PREFIX_ARTIFACT_DIR"] =
+                "${{ runner.temp }}/guard-prefix-failures-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}".into();
+        }
+        if step["env"] != expected {
+            return Err(format!(
+                "exclusivity step {:?} must inherit the job environment with only the exact Java tmpdir and failed-input destination",
+                step["name"]
+            ));
+        }
+    }
+    if checked == 0 {
+        return Err("no exclusivity verification steps were checked".to_owned());
+    }
+    Ok(())
+}
+
+#[test]
+fn nightly_exclusivity_steps_preserve_the_job_environment() {
+    let workflow = read_workflow(&workflow_yml_path("nightly.yml"));
+    check_exclusivity_step_environments(&workflow["jobs"]["machine-verify-exclusivity"])
+        .expect("verification steps must inherit group selection and the TLC opt-in");
+}
+
+#[test]
+fn exclusivity_environment_contract_rejects_group_and_tlc_overrides() {
+    let fixture = serde_json::json!({
+        "steps": [
+            {
+                "name": "Companion sweep",
+                "run": "make machine-verify-exclusivity",
+                "env": {
+                    "JAVA_TOOL_OPTIONS": "${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}",
+                    "MEERKAT_GUARD_PREFIX_ARTIFACT_DIR": "${{ runner.temp }}/guard-prefix-failures-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}"
+                }
+            },
+            {
+                "name": "Standalone witness controls",
+                "run": "./scripts/repo-cargo nextest run -p xtask --features machine-authority --lib witness_controls --no-tests=fail --test-threads=1",
+                "env": {"JAVA_TOOL_OPTIONS": "${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}"}
+            }
+        ]
+    });
+    check_exclusivity_step_environments(&fixture).expect("ordinary verification steps");
+    for step in 0..2 {
+        for (variable, value) in [
+            ("MACHINE_EXCLUSIVITY_GROUP", "mob"),
+            ("MEERKAT_EXCLUSIVITY_TLC", "0"),
+            ("MEERKAT_GUARD_PREFIX_ARTIFACT_DIR", "/tmp/shared-unscoped"),
+        ] {
+            let mut mutated = fixture.clone();
+            mutated["steps"][step]["env"][variable] = value.into();
+            assert!(
+                check_exclusivity_step_environments(&mutated).is_err(),
+                "step {step} must not override {variable}"
+            );
+        }
+    }
+    assert!(check_exclusivity_step_environments(&serde_json::json!({"steps": []})).is_err());
+}
+
 /// Every step's `run` body and `uses:` reference, for content checks that do
 /// not depend on how a YAML emitter would render the job.
 fn job_step_text(job: &serde_json::Map<String, serde_json::Value>) -> String {
@@ -126,6 +207,7 @@ fn ci_runs_fail_closed_cargo_lanes_on_hosted_runners() {
             "sdk-host",
             "stagger",
             "tlc-audits",
+            "tlc-lane-selftest",
             "unit",
             "wasm-check",
             "wasm-timers",
@@ -264,6 +346,7 @@ fn ci_runs_fail_closed_cargo_lanes_on_hosted_runners() {
         "fmt-governance",
         "ci-lanes-selftest",
         "path-classifier-selftest",
+        "tlc-lane-selftest",
         "ratchets",
         "governance-gates",
         "tlc-audits",
@@ -332,6 +415,7 @@ fn ci_runs_fail_closed_cargo_lanes_on_hosted_runners() {
         "make verify-lock-consistency",
         "make ci-lanes-selftest",
         "make path-classifier-selftest",
+        "make tlc-lane-selftest",
         "make verify-schema-freshness",
         "make verify-sdk-codegen-freshness",
         "make machine-check-drift",
@@ -508,6 +592,229 @@ fn main_pushes_diff_against_the_last_green_attested_main_commit() {
     );
 }
 
+/// Only a release candidate runs the lanes of ci.yml and starts meta-ci.yml.
+/// A change is a candidate when it changes one of two files: the version
+/// stamp the release hook moves, or the one-line file a change edits to
+/// declare its head a candidate. A push starts either workflow only when it
+/// changes one of them (one paths filter), and so does a pull request for
+/// meta-ci.yml. ci.yml starts on every pull request, so that the required
+/// `CI gate` check reports by a job of its own, and its change
+/// classification plans no lane for a pull request that changes neither file
+/// (the planner's --candidate-only, which knows the same two files). What
+/// the release workflows need of the candidate stays: the push still runs on
+/// main and on release/**, and the gate still writes the exact-tree
+/// attestation there. Dropping a path, the main branch, the planner's flag
+/// or an attestation condition fails here; so does a paths filter on
+/// ci.yml's pull request, which would leave the `CI gate` check without a
+/// report (it is not the required check: that is `Builder check`).
+#[test]
+fn only_a_release_candidate_starts_ci_and_meta_ci() {
+    let candidate_paths = ["artifacts/schemas/version.json", "ci/release-candidate"];
+    for path in candidate_paths {
+        assert!(
+            repository_path(path).is_file(),
+            "the trigger filter names {path}, which is no file of the repository"
+        );
+    }
+    let declaration = std::fs::read_to_string(repository_path("ci/release-candidate"))
+        .expect("read ci/release-candidate");
+    assert!(
+        declaration.ends_with('\n')
+            && declaration.lines().count() == 1
+            && !declaration.trim().is_empty(),
+        "ci/release-candidate is one line: {declaration:?}"
+    );
+
+    for name in ["ci.yml", "meta-ci.yml"] {
+        let path = workflow_yml_path(name);
+        let doc = read_workflow(&path);
+        // (Read as YAML 1.2, the bare `on` key is the string "on".)
+        let triggers = doc
+            .get("on")
+            .and_then(serde_json::Value::as_object)
+            .unwrap_or_else(|| panic!("{name} must have a triggers mapping"));
+        let mut events: Vec<&str> = triggers.keys().map(String::as_str).collect();
+        events.sort_unstable();
+        assert_eq!(
+            events,
+            ["pull_request", "push", "workflow_dispatch"],
+            "{name} starts on a candidate's pull request and push, and on a dispatch"
+        );
+        assert_eq!(
+            triggers.get("push"),
+            Some(&serde_json::json!({
+                "branches": ["main", "release/**"],
+                "paths": candidate_paths,
+            })),
+            "{name}: a push starts a run only on main or a release branch, and only \
+             when it changes the version stamp or the candidate declaration"
+        );
+        let pull_request = if name == "ci.yml" {
+            serde_json::json!({
+                "types": ["opened", "synchronize", "reopened", "ready_for_review"],
+            })
+        } else {
+            serde_json::json!({
+                "types": ["opened", "synchronize", "reopened", "ready_for_review"],
+                "paths": candidate_paths,
+            })
+        };
+        assert_eq!(
+            triggers.get("pull_request"),
+            Some(&pull_request),
+            "{name}: every pull request starts ci.yml (its `CI gate` must report), \
+             and only one that changes the version stamp or the candidate declaration \
+             starts meta-ci.yml"
+        );
+        assert_eq!(
+            triggers.get("workflow_dispatch"),
+            Some(&serde_json::json!({})),
+            "{name}: a dispatch takes no input and no filter"
+        );
+    }
+
+    // ci.yml plans no lane for a pull request that is no candidate: its
+    // change classification passes the planner's flag, and the planner
+    // judges by the same two files as the filters.
+    let ci_yml = workflow_yml_path("ci.yml");
+    let ci = std::fs::read_to_string(&ci_yml)
+        .unwrap_or_else(|e| panic!("read {}: {e}", ci_yml.display()));
+    assert!(
+        ci.contains(
+            "node scripts/ci-cargo-lanes.mjs --format github --event \"${EVENT_NAME}\" --candidate-only \\"
+        ),
+        "the change classification must pass --candidate-only to the planner"
+    );
+    let planner = std::fs::read_to_string(repository_path("scripts/ci-cargo-lanes.mjs"))
+        .expect("read scripts/ci-cargo-lanes.mjs");
+    assert!(
+        planner.contains(
+            "export const RELEASE_CANDIDATE_PATHS = [\"artifacts/schemas/version.json\", \"ci/release-candidate\"];"
+        ),
+        "the planner must judge a candidate by the two files of the trigger filters"
+    );
+
+    // The candidate's push on main (or its release branch) still writes the
+    // exact-tree attestation a release tag requires.
+    let doc = read_workflow(&ci_yml);
+    let steps = doc
+        .get("jobs")
+        .and_then(|jobs| jobs.get("gate"))
+        .and_then(|gate| gate.get("steps"))
+        .and_then(serde_json::Value::as_array)
+        .expect("the gate job's steps");
+    let attested_push = "github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))";
+    for (step_name, condition) in [
+        (
+            "Checkout attested source tree",
+            format!("${{{{ !cancelled() && {attested_push} }}}}"),
+        ),
+        (
+            "Record each job's product",
+            format!("${{{{ !cancelled() && {attested_push} }}}}"),
+        ),
+        (
+            "Build exact-tree CI attestation",
+            format!("${{{{ !cancelled() && {attested_push} }}}}"),
+        ),
+        (
+            "Upload exact-tree CI attestation",
+            format!(
+                "${{{{ !cancelled() && steps.attestation.outcome == 'success' && {attested_push} }}}}"
+            ),
+        ),
+    ] {
+        let mut matching = steps
+            .iter()
+            .filter(|step| step.get("name").and_then(serde_json::Value::as_str) == Some(step_name));
+        let step = matching
+            .next()
+            .unwrap_or_else(|| panic!("the gate has no step named `{step_name}`"));
+        assert!(
+            matching.next().is_none(),
+            "the gate has one step named `{step_name}`"
+        );
+        assert_eq!(
+            step.get("if").and_then(serde_json::Value::as_str),
+            Some(condition.as_str()),
+            "`{step_name}` runs on every push to main or a release branch that is not cancelled"
+        );
+    }
+}
+
+/// The workflow lint binds every run of ci.yml: the always-run Format +
+/// governance job installs the pinned linter with the job's own token and
+/// then runs `make workflow-lint`, neither step can be skipped or fail
+/// without failing the job, and the gate requires the job. No pull request
+/// runs nightly.yml, release.yml or another scheduled or dispatch-only
+/// workflow, so this lint is what reads them before a merge: an expression
+/// GitHub refuses (the `runner` context in a job-level `env`, say) otherwise
+/// shows first as a run that does not start.
+#[test]
+fn ci_lints_the_workflow_files_on_every_run() {
+    let ci_yml = workflow_yml_path("ci.yml");
+    let ci = std::fs::read_to_string(&ci_yml)
+        .unwrap_or_else(|e| panic!("read {}: {e}", ci_yml.display()));
+    let doc = read_workflow(&ci_yml);
+    let job = doc
+        .pointer("/jobs/fmt-governance")
+        .and_then(serde_json::Value::as_object)
+        .expect("fmt-governance job");
+    for key in ["if", "continue-on-error"] {
+        assert!(
+            job.get(key).is_none(),
+            "the job that lints the workflow files runs, and counts, on every event; it has a job-level `{key}`"
+        );
+    }
+    let steps = job
+        .get("steps")
+        .and_then(serde_json::Value::as_array)
+        .expect("fmt-governance steps");
+    fn step_running<'a>(
+        steps: &'a [serde_json::Value],
+        command: &str,
+    ) -> (usize, &'a serde_json::Value) {
+        let mut matching = steps.iter().enumerate().filter(|(_, step)| {
+            step.get("run")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|run| run.trim() == command)
+        });
+        let found = matching
+            .next()
+            .unwrap_or_else(|| panic!("fmt-governance has no step that runs `{command}`"));
+        assert!(
+            matching.next().is_none(),
+            "fmt-governance has one step that runs `{command}`"
+        );
+        found
+    }
+    let (install_at, install) = step_running(steps, "scripts/install-actionlint.sh");
+    let (lint_at, lint) = step_running(steps, "make workflow-lint");
+    assert!(
+        install_at < lint_at,
+        "the pinned linter is installed before `make workflow-lint` runs"
+    );
+    assert_eq!(
+        install
+            .pointer("/env/GH_TOKEN")
+            .and_then(serde_json::Value::as_str),
+        Some("${{ github.token }}"),
+        "the installer gets the job's own token, for the download through the API"
+    );
+    for step in [install, lint] {
+        for key in ["if", "continue-on-error"] {
+            assert!(
+                step.get(key).is_none(),
+                "a workflow lint step carries no `{key}`: a lint that did not run or failed fails the job; step: {step}"
+            );
+        }
+    }
+    assert!(
+        ci.contains("require_success \"Format + governance\" \"${FMT_GOVERNANCE_RESULT}\""),
+        "the CI gate requires the job that lints the workflow files on every run"
+    );
+}
+
 #[test]
 fn machine_authority_classifier_protects_required_gate_owners() {
     let classifier_path = repository_path("scripts/machine-authority-changed");
@@ -525,6 +832,35 @@ fn machine_authority_classifier_protects_required_gate_owners() {
         assert!(
             output.status.success(),
             "machine-authority classifier must protect required gate owner `{owner}`: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+}
+
+#[test]
+fn machine_authority_classifier_protects_private_renderer_paths_without_existing_files() {
+    let classifier_path = repository_path("scripts/machine-authority-changed");
+    let fixture = tempfile::tempdir().expect("empty classifier fixture");
+
+    // Classification depends on changed names, including deleted files. Each
+    // positive is the only supplied path, so another owner cannot mask a miss.
+    for (path, expected_code) in [
+        ("crates/xtask/src/private_machine_codegen.rs", 0),
+        ("crates/xtask/src/private_machine_render_tests.rs", 0),
+        ("crates/xtask/src/private_machine_codegen_notes.rs", 1),
+        ("crates/xtask/src/private_machine_render_tests_notes.rs", 1),
+    ] {
+        assert!(!fixture.path().join(path).exists());
+        let output = std::process::Command::new(&classifier_path)
+            .current_dir(fixture.path())
+            .args(["--", path])
+            .output()
+            .unwrap_or_else(|e| panic!("run {}: {e}", classifier_path.display()));
+        assert_eq!(
+            output.status.code(),
+            Some(expected_code),
+            "machine-authority classification for absent `{path}`: stdout={} stderr={}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -557,6 +893,7 @@ fn cargo_diagnostic_workflow_preserves_the_full_gate_set() {
             "ratchets",
             "sdk-host",
             "sdk-web",
+            "tlc-audits",
             "unit",
             "unit-archive",
             "wasm-check",
@@ -571,6 +908,7 @@ fn cargo_diagnostic_workflow_preserves_the_full_gate_set() {
         "make seam-inventory",
         "make runtime-authority-bypass",
         "make storage-ambient-gate",
+        "make wrapper-forwarding-gate",
         "make sync-meerkat-dogma-skill-docs",
         "make machine-authority-docs-gate",
         "make audit-generated-headers",
@@ -633,6 +971,177 @@ fn cargo_diagnostic_workflow_preserves_the_full_gate_set() {
             .iter()
             .any(|need| need.as_str() == Some("machine-verify")),
         "the required aggregate gate must bind bounded TLC verification"
+    );
+
+    // The job runs the lane's machine-verify part only, under nightly.yml's
+    // limit and per-run cap for the same step. The whole lane in one job
+    // (`make machine-verify` without a part) takes several hours, ran under
+    // no limit of its own and gave no shard a limit or a result of its own.
+    assert!(
+        machine_steps.iter().any(|step| {
+            step.get("run")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|run| {
+                    run.trim() == "make machine-verify MACHINE_VERIFY_PART=machine-verify"
+                })
+        }),
+        "cargo.yml's machine-verify job runs the lane's machine-verify part, not the whole lane"
+    );
+    assert_eq!(
+        machine_verify
+            .get("timeout-minutes")
+            .and_then(serde_json::Value::as_u64),
+        Some(90),
+        "cargo.yml's machine-verify job has nightly.yml's limit for the same step"
+    );
+    assert_eq!(
+        machine_verify
+            .get("env")
+            .and_then(|env| env.get("TLC_RUN_CAP_SECS"))
+            .and_then(serde_json::Value::as_str),
+        Some("1800"),
+        "cargo.yml's machine-verify job has nightly.yml's per-run TLC cap for the same sweep"
+    );
+
+    // The lane's audit shards run one per job, as ci.yml's tlc-audits job
+    // runs them, from a matrix the changes job reads out of the lane script.
+    let tlc_audits = jobs
+        .get("tlc-audits")
+        .and_then(serde_json::Value::as_object)
+        .expect("cargo.yml runs the TLC audit shards in a tlc-audits job");
+    assert_eq!(
+        tlc_audits.get("if").and_then(serde_json::Value::as_str),
+        Some("${{ needs.changes.outputs.machine_authority_changed == 'true' }}"),
+        "the TLC audit shards run exactly on machine-authority changes"
+    );
+    assert_eq!(
+        tlc_audits
+            .get("strategy")
+            .and_then(|strategy| strategy.get("matrix"))
+            .and_then(|matrix| matrix.get("part"))
+            .and_then(serde_json::Value::as_str),
+        Some("${{ fromJSON(needs.changes.outputs.tlc_audit_shards) }}"),
+        "the tlc-audits matrix is the shard list the changes job reads from the lane"
+    );
+    assert_eq!(
+        tlc_audits
+            .get("timeout-minutes")
+            .and_then(serde_json::Value::as_u64),
+        Some(60),
+        "a TLC shard times out at 60 minutes, as in ci.yml"
+    );
+    assert_eq!(
+        tlc_audits
+            .get("env")
+            .and_then(|env| env.get("TLC_RUN_CAP_SECS"))
+            .and_then(serde_json::Value::as_str),
+        Some("1800"),
+        "cargo.yml's tlc-audits job has ci.yml's per-run TLC cap for the same shards"
+    );
+    let tlc_audits_text = job_step_text(tlc_audits);
+    for required in [
+        "crates/xtask/tests/machine_verify_all_tlc_test.sh --part",
+        "uses: ./.github/actions/setup-tlc-ci",
+    ] {
+        assert!(
+            tlc_audits_text.contains(required),
+            "cargo.yml's tlc-audits job must contain `{required}`; job:\n{tlc_audits_text}"
+        );
+    }
+    assert!(
+        gate_needs
+            .iter()
+            .any(|need| need.as_str() == Some("tlc-audits"))
+            && cargo.contains("${{ needs.tlc-audits.result }}"),
+        "the required aggregate gate must bind the TLC audit shards"
+    );
+
+    // The workflow names no audit shard, so its matrix cannot become a list
+    // kept by hand beside the lane's.
+    let named_shard = cargo.lines().enumerate().find(|(_, line)| {
+        line.match_indices("audits-").any(|(at, name)| {
+            line[at + name.len()..]
+                .chars()
+                .next()
+                .is_some_and(|next| next.is_ascii_lowercase())
+        })
+    });
+    assert!(
+        named_shard.is_none(),
+        "cargo.yml must name no audit shard (the lane script lists them); found one at {named_shard:?}"
+    );
+
+    // The changes job's listing step, run here on this tree's lane, prints
+    // exactly the shards ci.yml's matrix runs.
+    let changes = jobs
+        .get("changes")
+        .and_then(serde_json::Value::as_object)
+        .expect("changes job");
+    assert_eq!(
+        changes
+            .get("outputs")
+            .and_then(|outputs| outputs.get("tlc_audit_shards"))
+            .and_then(serde_json::Value::as_str),
+        Some("${{ steps.tlc-shards.outputs.shards }}"),
+        "the changes job publishes the lane's shard list"
+    );
+    let listing = changes
+        .get("steps")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|step| step.get("id").and_then(serde_json::Value::as_str) == Some("tlc-shards"))
+        .and_then(|step| step.get("run"))
+        .and_then(serde_json::Value::as_str)
+        .expect("the changes job's tlc-shards step has a run script");
+    let scratch = std::env::temp_dir().join(format!(
+        "cargo-yml-tlc-shards-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos())
+    ));
+    std::fs::create_dir_all(&scratch).expect("create a scratch directory");
+    let script = scratch.join("list-shards.sh");
+    let output_file = scratch.join("github-output");
+    std::fs::write(&script, listing).expect("write the listing step's script");
+    std::fs::write(&output_file, "").expect("create the step's output file");
+    let listed = std::process::Command::new("bash")
+        .arg(&script)
+        .current_dir(repository_root())
+        .env("GITHUB_OUTPUT", &output_file)
+        .output()
+        .expect("run the listing step's script");
+    let published = std::fs::read_to_string(&output_file).expect("read the step's output file");
+    let _ = std::fs::remove_dir_all(&scratch);
+    assert!(
+        listed.status.success(),
+        "the tlc-shards step must succeed on this tree's lane: stdout={} stderr={}",
+        String::from_utf8_lossy(&listed.stdout),
+        String::from_utf8_lossy(&listed.stderr),
+    );
+    let published_shards: Vec<String> = published
+        .lines()
+        .find_map(|line| line.strip_prefix("shards="))
+        .map(|json| serde_json::from_str(json).expect("the shards output is a JSON list"))
+        .expect("the tlc-shards step writes a shards output");
+    let ci_yml = workflow_yml_path("ci.yml");
+    let ci_doc = read_workflow(&ci_yml);
+    let ci_shards: Vec<String> = ci_doc
+        .get("jobs")
+        .and_then(|jobs| jobs.get("tlc-audits"))
+        .and_then(|job| job.get("strategy"))
+        .and_then(|strategy| strategy.get("matrix"))
+        .and_then(|matrix| matrix.get("part"))
+        .and_then(serde_json::Value::as_array)
+        .expect("ci.yml's tlc-audits matrix parts")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        published_shards, ci_shards,
+        "cargo.yml's derived matrix is the shard list ci.yml runs"
     );
 
     // Full-workspace verification (the changed-crates-only gate missed
@@ -721,7 +1230,11 @@ fn nightly_covers_the_deferred_heavy_lanes() {
         "make check-rust-release-packaging",
         // Moved off the PR hot path by the Cargo-only PR CI.
         "make test-unit",
-        "make test-int",
+        // `make test-int` as rows: its one build of every test harness no
+        // longer fits a hosted runner's disk, so the rows job runs the
+        // same selection a few harnesses at a time, each row as this whole
+        // step command (the matrix: scripts/ci-nightly-int-split.mjs).
+        "bash scripts/ci-nightly-int-row.sh",
         "make e2e-fast",
         // The TLC lane's machine-verify part, exactly: the bounded adaptive
         // witness and the `machine-verify --all` sweep, which no per-change
@@ -730,6 +1243,10 @@ fn nightly_covers_the_deferred_heavy_lanes() {
         // (ci_runs_the_bounded_tlc_audits_on_machine_authority_changes).
         "make machine-verify MACHINE_VERIFY_PART=machine-verify",
         "make -j2 test-sdk-python test-sdk-typescript",
+        // The shell tool's ignored real-shell rows, which no push or
+        // pull-request lane runs. The script fetches the one pinned Nushell
+        // release and makes a row that needs Nushell and finds no `nu` fail.
+        "bash scripts/ci-nightly-nushell-rows.sh \"${RUNNER_TEMP}/pinned-nushell\"",
     ] {
         assert!(
             commands.iter().any(|command| command == lane),
@@ -819,6 +1336,616 @@ fn nightly_holds_a_bounded_number_of_hosted_slots() {
         (1..=MAX_CHAINS).contains(&chain_heads),
         "nightly must run at most {MAX_CHAINS} chains after {ROOT} (found {chain_heads})"
     );
+}
+
+#[test]
+fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
+    let doc = read_workflow(&workflow_yml_path("nightly.yml"));
+    let job = doc["jobs"]["machine-verify-exclusivity"]
+        .as_object()
+        .expect("dedicated transition-exclusivity job");
+    assert_eq!(
+        job["timeout-minutes"].as_str(),
+        Some("${{ matrix.timeout_minutes }}")
+    );
+    let strategy = &job["strategy"];
+    assert_eq!(strategy["fail-fast"].as_bool(), Some(false));
+    assert_eq!(strategy["max-parallel"].as_u64(), Some(2));
+    let groups = strategy["matrix"]["include"].as_array().expect("groups");
+    let expected = [
+        (
+            "meerkat",
+            110,
+            1,
+            // Include the existing playback reserve as well as close custody;
+            // this sum matches the workflow's accumulated 1,494.85 seconds.
+            19.85
+                + 100.0
+                + 400.0
+                + 100.0
+                + 175.0
+                + 75.0
+                + 100.0
+                + 75.0
+                + 75.0
+                + 100.0
+                + 100.0
+                + 75.0
+                + 100.0,
+        ),
+        (
+            "mob",
+            70,
+            1,
+            19.25 + 100.0 + 100.0 + 75.0 + 75.0 + 75.0 + 100.0 + 50.0 + 50.0 + 25.0,
+        ),
+        ("workgraph", 100, 1, 889.06 + 300.0 + 90.0),
+        ("session_document", 80, 1, 709.41 + 145.0 + 10.0),
+        ("remaining", 135, 25, 2012.59 + 10.0 + 15.0),
+    ];
+    assert_eq!(groups.len(), expected.len());
+    for (row, (name, minutes, machines, local_seconds)) in groups.iter().zip(expected) {
+        assert_eq!(row["group"].as_str(), Some(name));
+        assert_eq!(row["timeout_minutes"].as_u64(), Some(minutes));
+        assert_eq!(
+            row["machines"].as_array().expect("machines").len(),
+            machines
+        );
+        let slow_projection = local_seconds * 2.13 / 60.0 + 30.0;
+        assert!(
+            (minutes as f64) >= 1.3 * slow_projection,
+            "{name} needs at least 1.3x slow projection"
+        );
+    }
+    let gate = &doc["jobs"]["machine-verify-exclusivity-aggregate"];
+    assert_eq!(gate["needs"].as_str(), Some("machine-verify-exclusivity"));
+    assert_eq!(
+        gate["steps"][0]["env"]["GROUPS_RESULT"].as_str(),
+        Some("${{ needs.machine-verify-exclusivity.result }}")
+    );
+    assert_eq!(
+        gate["steps"][0]["run"].as_str(),
+        Some(r#"test "$GROUPS_RESULT" = success"#)
+    );
+    assert!(gate.get("continue-on-error").is_none());
+    assert!(job.get("continue-on-error").is_none());
+    assert!(
+        gate["steps"][0].get("if").is_none(),
+        "the aggregate gate step must always evaluate group results"
+    );
+    assert!(
+        gate["steps"][0].get("continue-on-error").is_none(),
+        "a failed aggregate gate step must fail its job"
+    );
+    let env = job["env"].as_object().expect("companion environment");
+    for (name, value) in [
+        ("TLC_RUN_CAP_SECS", "3300"),
+        ("TLC_WORKERS", "4"),
+        ("MEERKAT_EXCLUSIVITY_TLC", "1"),
+        ("MACHINE_EXCLUSIVITY_GROUP", "${{ matrix.group }}"),
+        (
+            "JAVA_TOOL_OPTIONS",
+            "-Xmx10g -Xmn512m -XX:ParallelGCThreads=4",
+        ),
+    ] {
+        assert_eq!(env[name].as_str(), Some(value), "companion setting {name}");
+    }
+    assert!(
+        job["steps"]
+            .as_array()
+            .expect("steps")
+            .iter()
+            .any(|step| { step["run"].as_str() == Some("make machine-verify-exclusivity") }),
+        "the nightly invokes the Make target that executes the real TLC controls"
+    );
+    let run_step = job["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|step| step["run"].as_str() == Some("make machine-verify-exclusivity"))
+        .expect("the real TLC step");
+    assert!(
+        run_step.get("if").is_none(),
+        "the group TLC step must run for every matrix row"
+    );
+    assert!(
+        run_step.get("continue-on-error").is_none(),
+        "a failed group TLC step must fail its job"
+    );
+    assert_eq!(
+        run_step["env"]["JAVA_TOOL_OPTIONS"].as_str(),
+        Some("${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}"),
+        "runner context is only available to step env; retain the job's heap and GC options"
+    );
+    assert!(
+        job["steps"].as_array().expect("steps").iter().any(|step| {
+            step["uses"].as_str() == Some("./.github/actions/setup-cargo-tool-ci")
+                && step["with"]["tool"].as_str() == Some("nextest")
+        }),
+        "the real controls use nextest to reject an empty test selection"
+    );
+    let failure_upload = job["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|step| step["name"].as_str() == Some("Retain failed optimized companion inputs"))
+        .expect("failure artifact upload");
+    assert_eq!(failure_upload["if"].as_str(), Some("${{ failure() }}"));
+    assert_eq!(
+        failure_upload["with"]["path"].as_str(),
+        Some(
+            "${{ runner.temp }}/guard-prefix-failures-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}/"
+        )
+    );
+    assert_eq!(failure_upload["with"]["retention-days"].as_u64(), Some(7));
+    assert_eq!(
+        failure_upload["with"]["if-no-files-found"].as_str(),
+        Some("ignore")
+    );
+    assert!(failure_upload.get("continue-on-error").is_none());
+    let delivery_controls = job["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|step| step["name"].as_str() == Some("Detached delivery witness controls"))
+        .expect("delivery witness mutation controls");
+    assert_eq!(
+        delivery_controls["if"].as_str(),
+        Some("${{ matrix.group == 'remaining' }}")
+    );
+    assert_eq!(
+        delivery_controls["run"].as_str(),
+        Some(
+            "./scripts/repo-cargo nextest run -p xtask --features machine-authority --lib detached_delivery_ --no-tests=fail --test-threads=1"
+        )
+    );
+    assert!(delivery_controls.get("continue-on-error").is_none());
+}
+
+#[test]
+fn guard_prefix_parser_is_in_the_regular_pr_tlc_selftest_lane() {
+    let ci = read_workflow(&workflow_yml_path("ci.yml"));
+    let lane = &ci["jobs"]["tlc-lane-selftest"];
+    assert!(
+        lane.get("if").is_none(),
+        "the PR selftest lane must not be nightly-only"
+    );
+    assert!(
+        lane["steps"]
+            .as_array()
+            .expect("steps")
+            .iter()
+            .any(|step| step["run"].as_str() == Some("make tlc-lane-selftest"))
+    );
+    let makefile = std::fs::read_to_string(repository_path("Makefile")).expect("Makefile");
+    let recipe = makefile
+        .split("tlc-lane-selftest:\n")
+        .nth(1)
+        .expect("selftest target")
+        .split("\n\n")
+        .next()
+        .expect("recipe");
+    assert_eq!(
+        recipe
+            .matches("@python3 scripts/tests/test_exclusivity_guard_prefix.py")
+            .count(),
+        1
+    );
+    assert!(recipe.contains("@bash scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows parts"));
+}
+
+#[test]
+#[cfg(unix)]
+fn exclusivity_make_executes_controls_once_and_preserves_failures() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let makefile = std::fs::read_to_string(repository_path("Makefile")).expect("Makefile");
+    let recipe = makefile
+        .split("machine-verify-exclusivity: xtask-build\n")
+        .nth(1)
+        .expect("companion recipe")
+        .split("\n# Deep-profile TLC")
+        .next()
+        .expect("recipe end");
+    let fixture = tempfile::tempdir().expect("fixture");
+    let root = fixture.path();
+    std::fs::create_dir(root.join("scripts")).expect("scripts");
+    std::fs::create_dir(root.join("scripts/tests")).expect("script tests");
+    std::fs::write(root.join("Makefile"), format!(
+        "XTASK_BIN := ./xtask\n.PHONY: xtask-build\nxtask-build:;\nmachine-verify-exclusivity: xtask-build\n{recipe}"
+    )).expect("recipe fixture");
+    for (path, script) in [
+        (
+            "scripts/repo-cargo",
+            r#"#!/bin/sh
+printf 'cargo %s\n' "$*" >> "$CALLS"
+if [ -n "${MEERKAT_GUARD_PREFIX_CONTROLS:-}" ]; then
+    mkdir -p "$MEERKAT_GUARD_PREFIX_CONTROLS"
+    printf 'exported fixture bytes\n' > "$MEERKAT_GUARD_PREFIX_CONTROLS/fixture.txt"
+fi
+if [ -n "${MEERKAT_GUARD_PERMUTATION_CONTROLS:-}" ]; then
+    mkdir -p "$MEERKAT_GUARD_PERMUTATION_CONTROLS"
+    printf 'exported fixture bytes\n' > "$MEERKAT_GUARD_PERMUTATION_CONTROLS/fixture.txt"
+fi
+if [ -n "$FAIL_CONTROL" ]; then
+    case "$*" in *"$FAIL_CONTROL"*) exit 42 ;; esac
+fi
+"#,
+        ),
+        (
+            "xtask",
+            r#"#!/bin/sh
+printf 'xtask %s\n' "$*" >> "$CALLS"
+if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
+"#,
+        ),
+    ] {
+        let path = root.join(path);
+        std::fs::write(&path, script).expect("fake command");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+    }
+    std::fs::write(
+        root.join("scripts/core-workspace-args.mjs"),
+        "process.stdout.write('-p ' + process.argv.at(-1));\n",
+    )
+    .expect("argument fixture");
+    for path in [
+        "scripts/verify-exclusivity-guard-prefix.py",
+        "scripts/tests/test_exclusivity_guard_prefix.py",
+    ] {
+        std::fs::write(
+            root.join(path),
+            r#"import os
+import pathlib
+import sys
+line = "python " + pathlib.Path(__file__).name + " " + " ".join(sys.argv[1:])
+with open(os.environ["CALLS"], "a") as stream:
+    stream.write(line + "\n")
+failure = os.environ.get("FAIL_CONTROL", "")
+if failure and failure in line:
+    sys.exit(44)
+"#,
+        )
+        .expect("Python fixture");
+    }
+    let calls_path = root.join("calls");
+    let roots = || {
+        std::fs::read_dir(root)
+            .expect("fixture roots")
+            .map(|entry| entry.expect("entry").path())
+            .filter(|path| {
+                path.file_name()
+                    .expect("name")
+                    .to_string_lossy()
+                    .starts_with("meerkat-guard-prefix-controls.")
+                    || path
+                        .file_name()
+                        .expect("name")
+                        .to_string_lossy()
+                        .starts_with("meerkat-guard-permutation-controls.")
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let run = |group: &str, fail_control: &str, fail_tlc: bool| {
+        let before = roots();
+        std::fs::write(&calls_path, "").expect("reset calls");
+        let output = Command::new("make")
+            .current_dir(root)
+            .args([
+                "machine-verify-exclusivity",
+                &format!("MACHINE_EXCLUSIVITY_GROUP={group}"),
+            ])
+            .env("TMPDIR", root)
+            .env_remove("MEERKAT_GUARD_PREFIX_CONTROLS")
+            .env_remove("MEERKAT_GUARD_PERMUTATION_CONTROLS")
+            .env("CALLS", &calls_path)
+            .env("FAIL_CONTROL", fail_control)
+            .env("FAIL_TLC", if fail_tlc { "1" } else { "0" })
+            .output()
+            .expect("run recipe");
+        assert_eq!(
+            output.status.success(),
+            fail_control.is_empty() && !fail_tlc,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let after = roots();
+        let retained = after.difference(&before).collect::<Vec<_>>();
+        let expected_status = match fail_control {
+            "--lib guard_prefix_controls::" | "--lib guard_permutation_controls::" => Some(42),
+            "--suite guard-prefix" | "--suite guard-permutation" => Some(44),
+            _ => None,
+        };
+        if let Some(status) = expected_status {
+            assert_eq!(
+                retained.len(),
+                1,
+                "failed exporter/verifier must retain its own root"
+            );
+            assert_eq!(
+                std::fs::read_to_string(retained[0].join("exports/fixture.txt"))
+                    .expect("retained fixture"),
+                "exported fixture bytes\n"
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains(&format!("failed (status {status})")),
+                "{stderr}"
+            );
+            assert!(
+                stderr.contains(retained[0].to_str().expect("retained path")),
+                "{stderr}"
+            );
+        } else {
+            assert!(
+                retained.is_empty(),
+                "successful controls or pre-allocation failure must leave no new root"
+            );
+        }
+        std::fs::read_to_string(&calls_path).expect("calls")
+    };
+    let workflow = read_workflow(&workflow_yml_path("nightly.yml"));
+    let groups = workflow["jobs"]["machine-verify-exclusivity"]["strategy"]["matrix"]["include"]
+        .as_array()
+        .expect("groups");
+    let mut semantic_calls = 0;
+    let mut structural_enum_calls = 0;
+    let mut guard_permutation_exports = 0;
+    let mut guard_permutation_drivers = 0;
+    let mut guard_prefix_exports = 0;
+    let mut guard_prefix_drivers = 0;
+    let mut guard_prefix_parsers = 0;
+    let mut oom_calls = 0;
+    let mut claim_calls = 0;
+    let mut kickoff_calls = 0;
+    let mut removal_calls = 0;
+    let mut submit_rejection_calls = 0;
+    let mut rotation_calls = 0;
+    let mut recovery_calls = 0;
+    let mut image_calls = 0;
+    let mut admission_calls = 0;
+    let mut live_token_calls = 0;
+    let mut run_start_calls = 0;
+    let mut handoff_calls = 0;
+    let mut finite_approval_calls = 0;
+    let mut declared_calls = 0;
+    for group in groups {
+        let name = group["group"].as_str().expect("group name");
+        let calls = run(name, "", false);
+        assert!(calls.contains(&format!("--exclusivity-group {name}")));
+        assert!(!calls.contains("--all"));
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|line| line.starts_with("xtask "))
+                .count(),
+            1
+        );
+        let semantic = calls
+            .matches("--test artifacts_semantic_model exclusivity_")
+            .count();
+        let structural_enums = calls
+            .matches("--test structural_enum_domains structural_enum_domains_preserve_values_and_reject_marker_erasure")
+            .count();
+        assert_eq!(structural_enums, usize::from(name == "session_document"));
+        structural_enum_calls += structural_enums;
+        let guard_exports = calls.matches("--lib guard_prefix_controls::").count();
+        let guard_drivers = calls
+            .matches("python verify-exclusivity-guard-prefix.py --suite guard-prefix ")
+            .count();
+        let guard_parsers = calls
+            .matches("python test_exclusivity_guard_prefix.py ")
+            .count();
+        let expected = usize::from(name == "workgraph");
+        assert_eq!(
+            (guard_exports, guard_drivers, guard_parsers),
+            (expected, expected, expected)
+        );
+        guard_prefix_exports += guard_exports;
+        guard_prefix_drivers += guard_drivers;
+        guard_prefix_parsers += guard_parsers;
+        let permutation_exports = calls.matches("--lib guard_permutation_controls::").count();
+        let permutation_drivers = calls
+            .matches("python verify-exclusivity-guard-prefix.py --suite guard-permutation ")
+            .count();
+        assert_eq!(
+            (permutation_exports, permutation_drivers),
+            (expected, expected)
+        );
+        guard_permutation_exports += permutation_exports;
+        guard_permutation_drivers += permutation_drivers;
+        if name == "workgraph" {
+            let chain = [
+                "--lib workgraph_claim_witness_tlc_controls",
+                "python test_exclusivity_guard_prefix.py ",
+                "--lib guard_prefix_controls::",
+                "python verify-exclusivity-guard-prefix.py --suite guard-prefix ",
+                "--lib guard_permutation_controls::",
+                "python verify-exclusivity-guard-prefix.py --suite guard-permutation ",
+            ];
+            let offsets = chain.map(|marker| calls.find(marker).expect("control in chain"));
+            assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]));
+        }
+        let oom = calls
+            .matches("--lib exclusivity_tlc_oom_is_a_visible_failure")
+            .count();
+        assert_eq!(
+            (semantic, oom),
+            if name == "session_document" {
+                (1, 1)
+            } else {
+                (0, 0)
+            }
+        );
+        let claims = calls
+            .matches("--lib workgraph_claim_witness_tlc_controls")
+            .count();
+        assert_eq!(claims, usize::from(name == "workgraph"));
+        claim_calls += claims;
+        let kickoffs = calls
+            .matches("--lib mob_kickoff_exclusivity_tlc_controls")
+            .count();
+        assert_eq!(kickoffs, usize::from(name == "mob"));
+        kickoff_calls += kickoffs;
+        let removals = calls
+            .matches("--lib mob_member_removal_tlc_controls")
+            .count();
+        assert_eq!(removals, usize::from(name == "mob"));
+        removal_calls += removals;
+        let submissions = calls.matches("--lib submit_rejection_tlc_controls").count();
+        assert_eq!(submissions, usize::from(name == "mob"));
+        submit_rejection_calls += submissions;
+        let rotations = calls
+            .matches("--lib meerkat_rotation_witness_tlc_controls")
+            .count();
+        assert_eq!(rotations, usize::from(name == "meerkat"));
+        rotation_calls += rotations;
+        let recoveries = calls
+            .matches("--lib recovery_cancellation_tlc_controls")
+            .count();
+        assert_eq!(recoveries, usize::from(name == "meerkat"));
+        recovery_calls += recoveries;
+        let images = calls.matches("--lib image_terminal_tlc_controls").count();
+        assert_eq!(images, usize::from(name == "meerkat"));
+        image_calls += images;
+        let admissions = calls.matches("--lib image_admission_tlc_controls").count();
+        assert_eq!(admissions, usize::from(name == "meerkat"));
+        admission_calls += admissions;
+        let live_tokens = calls.matches("--lib live_token_tlc_controls").count();
+        assert_eq!(live_tokens, usize::from(name == "meerkat"));
+        live_token_calls += live_tokens;
+        let run_starts = calls
+            .matches("--lib run_start_release_tlc_controls")
+            .count();
+        assert_eq!(run_starts, usize::from(name == "meerkat"));
+        run_start_calls += run_starts;
+        let handoffs = calls.matches("--lib routing_handoff_tlc_controls").count();
+        assert_eq!(handoffs, usize::from(name == "meerkat"));
+        handoff_calls += handoffs;
+        let finite_approvals = calls
+            .matches("--lib finite_switch_approval_tlc_controls")
+            .count();
+        assert_eq!(finite_approvals, usize::from(name == "meerkat"));
+        finite_approval_calls += finite_approvals;
+        let declared = calls
+            .matches("--lib work_declared_release_tlc_controls")
+            .count();
+        assert_eq!(declared, usize::from(name == "remaining"));
+        declared_calls += declared;
+        semantic_calls += semantic;
+        oom_calls += oom;
+        for line in calls.lines().filter(|line| line.contains("nextest run")) {
+            assert!(line.contains("--no-tests=fail --test-threads=1"));
+        }
+    }
+    assert_eq!(
+        (
+            semantic_calls,
+            oom_calls,
+            claim_calls,
+            kickoff_calls,
+            removal_calls,
+            rotation_calls,
+            recovery_calls,
+            image_calls,
+            admission_calls,
+            run_start_calls,
+            handoff_calls,
+            declared_calls
+        ),
+        (1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+    );
+    assert_eq!(live_token_calls, 1);
+    assert_eq!(submit_rejection_calls, 1);
+    assert_eq!(finite_approval_calls, 1);
+    assert_eq!(structural_enum_calls, 1);
+    assert_eq!(
+        (
+            guard_prefix_exports,
+            guard_prefix_drivers,
+            guard_prefix_parsers
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!(
+        (guard_permutation_exports, guard_permutation_drivers),
+        (1, 1)
+    );
+    let all = run("", "", false);
+    assert!(all.contains("--all"));
+    assert_eq!(all.matches("nextest run").count(), 18);
+    for marker in [
+        "--lib guard_prefix_controls::",
+        "--lib guard_permutation_controls::",
+        "python verify-exclusivity-guard-prefix.py --suite guard-prefix ",
+        "python verify-exclusivity-guard-prefix.py --suite guard-permutation ",
+    ] {
+        assert_eq!(all.matches(marker).count(), 1, "no-group control {marker}");
+    }
+    assert_eq!(
+        all.matches("python verify-exclusivity-guard-prefix.py ")
+            .count(),
+        2
+    );
+    assert_eq!(
+        all.matches("python test_exclusivity_guard_prefix.py ")
+            .count(),
+        1
+    );
+    run("meerkat", "meerkat_rotation_witness_tlc_controls", false);
+    run("meerkat", "recovery_cancellation_tlc_controls", false);
+    run("meerkat", "image_terminal_tlc_controls", false);
+    run("meerkat", "image_admission_tlc_controls", false);
+    run("meerkat", "finite_switch_approval_tlc_controls", false);
+    run("meerkat", "live_token_tlc_controls", false);
+    run("meerkat", "run_start_release_tlc_controls", false);
+    run("meerkat", "routing_handoff_tlc_controls", false);
+    assert!(!run("meerkat", "", true).contains("nextest run"));
+    run("mob", "mob_kickoff_exclusivity_tlc_controls", false);
+    run("mob", "mob_member_removal_tlc_controls", false);
+    run("mob", "submit_rejection_tlc_controls", false);
+    assert!(!run("mob", "", true).contains("nextest run"));
+    let failed = run("workgraph", "workgraph_claim_witness_tlc_controls", false);
+    assert!(!failed.contains("test_exclusivity_guard_prefix.py"));
+    assert!(!failed.contains("--lib guard_prefix_controls::"));
+    assert!(!failed.contains("verify-exclusivity-guard-prefix.py"));
+    assert!(!failed.contains("--lib guard_permutation_controls::"));
+    assert!(!failed.contains("--suite guard-permutation"));
+    let failed = run("workgraph", "test_exclusivity_guard_prefix.py", false);
+    assert!(!failed.contains("--lib guard_prefix_controls::"));
+    assert!(!failed.contains("verify-exclusivity-guard-prefix.py"));
+    assert!(!failed.contains("--lib guard_permutation_controls::"));
+    assert!(!failed.contains("--suite guard-permutation"));
+    let failed = run("workgraph", "--lib guard_prefix_controls::", false);
+    assert!(!failed.contains("verify-exclusivity-guard-prefix.py"));
+    assert!(!failed.contains("--lib guard_permutation_controls::"));
+    assert!(!failed.contains("--suite guard-permutation"));
+    let failed = run("workgraph", "--suite guard-prefix", false);
+    assert!(!failed.contains("--lib guard_permutation_controls::"));
+    assert!(!failed.contains("--suite guard-permutation"));
+    let failed = run("workgraph", "--lib guard_permutation_controls::", false);
+    assert!(failed.contains("--suite guard-prefix"));
+    assert!(!failed.contains("--suite guard-permutation"));
+    let failed = run("workgraph", "--suite guard-permutation", false);
+    assert!(failed.contains("--lib guard_permutation_controls::"));
+    assert!(failed.contains("--suite guard-prefix"));
+    assert!(!run("workgraph", "", true).contains("nextest run"));
+    let failed = run("session_document", "artifacts_semantic_model", false);
+    assert!(!failed.contains("structural_enum_domains"));
+    assert!(!failed.contains("exclusivity_tlc_oom_is_a_visible_failure"));
+    let failed = run("session_document", "structural_enum_domains", false);
+    assert!(!failed.contains("exclusivity_tlc_oom_is_a_visible_failure"));
+    assert!(!failed.contains("--lib guard_prefix_controls::"));
+    run(
+        "session_document",
+        "exclusivity_tlc_oom_is_a_visible_failure",
+        false,
+    );
+    assert!(!run("session_document", "", true).contains("nextest run"));
+    run("remaining", "work_declared_release_tlc_controls", false);
+    assert!(!run("remaining", "", true).contains("nextest run"));
 }
 
 #[test]
@@ -981,15 +2108,48 @@ fn ci_runs_the_bounded_tlc_audits_on_machine_authority_changes() {
             "audits-y",
             "audits-z",
             "audits-aa",
-            "audits-ab"
+            "audits-ab",
+            "audits-ac",
+            "audits-ad",
+            "audits-ae",
+            "audits-af",
+            "audits-ag",
+            "audits-ah",
+            "audits-ai",
+            "audits-aj",
+            "audits-ak",
+            "audits-al",
+            "audits-am",
+            "audits-an",
+            "audits-ao",
+            "audits-ap",
+            "audits-aq",
+            "audits-as",
+            "audits-at",
+            "audits-au",
+            "audits-av",
+            "audits-ax",
+            "audits-ay",
+            "audits-az",
+            "audits-ba",
+            "audits-bb",
+            "audits-bc",
+            "audits-bd"
         ],
         "every audit shard runs"
     );
     assert_eq!(
         job.get("timeout-minutes")
             .and_then(serde_json::Value::as_u64),
-        Some(30),
-        "a TLC shard times out at 30 minutes: a shard (audits-r) has run past 20 hosted"
+        Some(60),
+        "a TLC shard times out at 60 minutes: a shard (audits-az) needs about 35 hosted"
+    );
+    assert_eq!(
+        job.get("env")
+            .and_then(|env| env.get("TLC_RUN_CAP_SECS"))
+            .and_then(serde_json::Value::as_str),
+        Some("1800"),
+        "one TLC run of an audit shard is capped at 1800 s: the largest control of audits-az needs 12 to 15 minutes hosted"
     );
     let job_text = job_step_text(job);
     for required in [
@@ -1055,6 +2215,42 @@ fn ci_runs_the_runtime_authority_bypass_audit_on_every_rust_change() {
     );
 }
 
+/// The wrapper forwarding gate reads every production impl of the traits
+/// declared in `ci/trait-wrapper-forwarding.toml`, and any crate can add
+/// one. It runs beside the runtime authority bypass audit, in the same job
+/// and on the same condition.
+#[test]
+fn ci_runs_the_wrapper_forwarding_gate_on_every_rust_change() {
+    let ci_yml = workflow_yml_path("ci.yml");
+    let doc = read_workflow(&ci_yml);
+    let steps = doc
+        .get("jobs")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|jobs| jobs.get("ratchets"))
+        .and_then(|ratchets| ratchets.get("steps"))
+        .and_then(serde_json::Value::as_array)
+        .expect("ratchets steps");
+    let condition_of = |command: &str| {
+        steps
+            .iter()
+            .find(|step| step.get("run").and_then(serde_json::Value::as_str) == Some(command))
+            .unwrap_or_else(|| panic!("the ratchets job runs `{command}`"))
+            .get("if")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let gate = condition_of("make wrapper-forwarding-gate");
+    assert!(
+        gate.is_some(),
+        "the gate has a condition of its own: it is not left to a job-level default"
+    );
+    assert_eq!(
+        gate,
+        condition_of("make runtime-authority-bypass"),
+        "the gate runs whenever the runtime authority bypass audit runs"
+    );
+}
+
 /// The typed governance gates run in CI on the agent gate's governance paths
 /// (machine authority or a dogma document), where the pre-push hook's
 /// changed-path ratchets ran them, in a job of their own, and the CI gate
@@ -1106,4 +2302,157 @@ fn ci_runs_the_typed_governance_gates_on_governance_changes() {
     ] {
         assert!(ci.contains(contract), "CI must carry `{contract}`");
     }
+}
+
+#[test]
+fn nightly_live_context_deferral_controls_run_only_in_meerkat_group() {
+    let doc = read_workflow(&workflow_yml_path("nightly.yml"));
+    let job = &doc["jobs"]["machine-verify-exclusivity"];
+    let steps = job["steps"].as_array().expect("steps");
+    let controls: Vec<_> = steps
+        .iter()
+        .filter(|step| step["name"].as_str() == Some("Live context deferral witness controls"))
+        .collect();
+    assert_eq!(controls.len(), 1);
+    let control = controls[0];
+    assert_eq!(
+        control["if"].as_str(),
+        Some("${{ matrix.group == 'meerkat' }}")
+    );
+    assert!(control.get("continue-on-error").is_none());
+    assert_eq!(
+        control["run"].as_str(),
+        Some(
+            "./scripts/repo-cargo nextest run -p xtask --features machine-authority --lib live_context_deferral_ --no-tests=fail --test-threads=1"
+        )
+    );
+    assert_eq!(
+        control["env"]["JAVA_TOOL_OPTIONS"].as_str(),
+        Some("${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}")
+    );
+}
+
+#[test]
+fn nightly_remote_turn_custody_controls_run_only_in_mob_group() {
+    let doc = read_workflow(&workflow_yml_path("nightly.yml"));
+    let job = &doc["jobs"]["machine-verify-exclusivity"];
+    let steps = job["steps"].as_array().expect("steps");
+    let controls: Vec<_> = steps
+        .iter()
+        .filter(|step| step["name"].as_str() == Some("Remote-turn custody witness controls"))
+        .collect();
+    assert_eq!(controls.len(), 1);
+    let control = controls[0];
+    assert_eq!(control["if"].as_str(), Some("${{ matrix.group == 'mob' }}"));
+    assert!(control.get("continue-on-error").is_none());
+    assert_eq!(
+        control["run"].as_str(),
+        Some(
+            "./scripts/repo-cargo nextest run -p xtask --features machine-authority --lib mob_remote_turn_custody_ --no-tests=fail --test-threads=1"
+        )
+    );
+    assert_eq!(
+        control["env"]["JAVA_TOOL_OPTIONS"].as_str(),
+        Some("${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}")
+    );
+}
+
+#[test]
+fn nightly_placed_completion_custody_controls_run_only_in_mob_group() {
+    let doc = read_workflow(&workflow_yml_path("nightly.yml"));
+    let job = &doc["jobs"]["machine-verify-exclusivity"];
+    let steps = job["steps"].as_array().expect("steps");
+    let controls: Vec<_> = steps
+        .iter()
+        .filter(|step| step["name"].as_str() == Some("Placed-completion custody witness controls"))
+        .collect();
+    assert_eq!(controls.len(), 1);
+    let control = controls[0];
+    assert_eq!(control["if"].as_str(), Some("${{ matrix.group == 'mob' }}"));
+    assert!(control.get("continue-on-error").is_none());
+    assert_eq!(
+        control["run"].as_str(),
+        Some(
+            "./scripts/repo-cargo nextest run -p xtask --features machine-authority --lib mob_placed_completion_custody_ --no-tests=fail --test-threads=1"
+        )
+    );
+    assert_eq!(
+        control["env"]["JAVA_TOOL_OPTIONS"].as_str(),
+        Some("${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}")
+    );
+}
+
+#[test]
+fn nightly_placed_kickoff_custody_controls_run_only_in_mob_group() {
+    let doc = read_workflow(&workflow_yml_path("nightly.yml"));
+    let job = &doc["jobs"]["machine-verify-exclusivity"];
+    let steps = job["steps"].as_array().expect("steps");
+    let controls: Vec<_> = steps
+        .iter()
+        .filter(|step| step["name"].as_str() == Some("Placed-kickoff custody witness controls"))
+        .collect();
+    assert_eq!(controls.len(), 1);
+    let control = controls[0];
+    assert_eq!(control["if"].as_str(), Some("${{ matrix.group == 'mob' }}"));
+    assert!(control.get("continue-on-error").is_none());
+    assert_eq!(
+        control["run"].as_str(),
+        Some(
+            "./scripts/repo-cargo nextest run -p xtask --features machine-authority --lib mob_placed_kickoff_custody_ --no-tests=fail --test-threads=1"
+        )
+    );
+    assert_eq!(
+        control["env"]["JAVA_TOOL_OPTIONS"].as_str(),
+        Some("${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}")
+    );
+}
+
+#[test]
+fn nightly_mob_binding_helper_controls_run_only_in_mob_group() {
+    let doc = read_workflow(&workflow_yml_path("nightly.yml"));
+    let job = &doc["jobs"]["machine-verify-exclusivity"];
+    let steps = job["steps"].as_array().expect("steps");
+    let controls: Vec<_> = steps
+        .iter()
+        .filter(|step| step["name"].as_str() == Some("Mob binding helper conformance controls"))
+        .collect();
+    assert_eq!(controls.len(), 1);
+    let control = controls[0];
+    assert_eq!(control["if"].as_str(), Some("${{ matrix.group == 'mob' }}"));
+    assert!(control.get("continue-on-error").is_none());
+    assert_eq!(
+        control["run"].as_str(),
+        Some(
+            "./scripts/repo-cargo nextest run -p xtask --features machine-authority --lib mob_binding_helpers_tlc_controls --no-tests=fail --test-threads=1"
+        )
+    );
+    assert_eq!(
+        control["env"]["JAVA_TOOL_OPTIONS"].as_str(),
+        Some("${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}")
+    );
+}
+
+#[test]
+fn nightly_host_generation_recovery_controls_run_only_in_mob_group() {
+    let doc = read_workflow(&workflow_yml_path("nightly.yml"));
+    let job = &doc["jobs"]["machine-verify-exclusivity"];
+    let steps = job["steps"].as_array().expect("steps");
+    let controls: Vec<_> = steps
+        .iter()
+        .filter(|step| step["name"].as_str() == Some("Host-generation recovery controls"))
+        .collect();
+    assert_eq!(controls.len(), 1);
+    let control = controls[0];
+    assert_eq!(control["if"].as_str(), Some("${{ matrix.group == 'mob' }}"));
+    assert!(control.get("continue-on-error").is_none());
+    assert_eq!(
+        control["run"].as_str(),
+        Some(
+            "./scripts/repo-cargo nextest run -p xtask --features machine-authority --lib mob_generation_recovery_ --no-tests=fail --test-threads=1"
+        )
+    );
+    assert_eq!(
+        control["env"]["JAVA_TOOL_OPTIONS"].as_str(),
+        Some("${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}")
+    );
 }

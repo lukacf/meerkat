@@ -13,6 +13,12 @@
     not(feature = "session-store"),
     allow(dead_code, unused_imports, unused_variables)
 )]
+// Without `mob` rkat is a reduced build that the feature matrix compiles and
+// tests (`--no-default-features --features session-store,mcp`, with or
+// without `comms`): the mob commands compile out, and the items and imports
+// that only they, or the other subsystems such a build leaves out, reach stay
+// compiled and are unused there. An unused binding is still reported.
+#![cfg_attr(not(feature = "mob"), allow(dead_code, unused_imports))]
 // The clap-derive doc comments below are rkat's --help text, so their
 // placeholders (`<state-root>`, `<id>`, ...) stay literal: rustdoc would
 // read them as unclosed HTML tags.
@@ -38,6 +44,7 @@ mod stdin_blob;
 mod stdin_events;
 mod storage_migrate;
 mod stream_renderer;
+mod workgraph_attention_operator;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -3023,6 +3030,12 @@ enum ConfigCommands {
         with_generation: bool,
     },
     /// Replace the config with the provided content
+    ///
+    /// The write is refused, and nothing is written, while the config it
+    /// would store holds a skill resource declaration (`skills.resources`)
+    /// that is wrong without a look at the file system, whether or not this
+    /// write states it. The refusal prints the declaration's key and a
+    /// reason code; take the declaration out, with a write or by hand.
     Set {
         /// Path to a TOML or JSON config file
         #[arg(
@@ -3042,6 +3055,12 @@ enum ConfigCommands {
         expected_generation: Option<u64>,
     },
     /// Apply a JSON merge patch to the config
+    ///
+    /// The write is refused, and nothing is written, while the config it
+    /// would store holds a skill resource declaration (`skills.resources`)
+    /// that is wrong without a look at the file system, whether or not the
+    /// patch states it. The refusal prints the declaration's key and a
+    /// reason code; take the declaration out, with a patch or by hand.
     Patch {
         /// Path to a JSON patch file
         #[arg(value_name = "FILE", required_unless_present = "json")]
@@ -3109,6 +3128,18 @@ enum SessionCommands {
     Show {
         /// Session ID
         id: String,
+    },
+    /// Print a session's no-action record as JSON, or `none`
+    ///
+    /// Prints the record of a run that ended by declaring no action: the
+    /// run's id and the declared reason, as JSON. Prints `none` when nothing
+    /// is on record. With --run-id, only that run's record is printed.
+    NoActionRecord {
+        /// Session ID
+        id: String,
+        /// Print the record only if it is this run's
+        #[arg(long, value_name = "RUN_ID")]
+        run_id: Option<String>,
     },
     /// Diagnose, and with --apply repair, a WholeBlob session stuck on reload_required
     ///
@@ -3557,6 +3588,9 @@ enum WorkGraphCommands {
         /// Goal description
         #[arg(long, allow_hyphen_values = true)]
         description: Option<String>,
+        /// Nonoperative finish-by target (RFC3339); does not delay readiness
+        #[arg(long)]
+        finish_by: Option<chrono::DateTime<chrono::Utc>>,
         /// Attention mode of the session binding
         #[arg(long, value_enum, default_value = "pursue")]
         mode: WorkAttentionModeArg,
@@ -3668,6 +3702,92 @@ enum WorkGraphCommands {
         /// attention-list --json); the resume is refused if it changed
         #[arg(long)]
         expected_revision: u64,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Declare that the realm's WorkGraph store was put back from an older
+    /// copy, or open an attention ledger that has no witness enrolled.
+    /// Offline: stop the realm's host first
+    AttentionDeclareRestore {
+        /// The host's continuity witness directory (the value of
+        /// `workgraph_attention_continuity_witness_dir`)
+        #[arg(long)]
+        witness_dir: PathBuf,
+        /// Declare. Without it the run writes nothing
+        #[arg(long)]
+        apply: bool,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reconcile attention weighing records of the realm's WorkGraph store.
+    /// Offline: stop the realm's host first
+    AttentionReconcile {
+        /// The host's continuity witness directory (the value of
+        /// `workgraph_attention_continuity_witness_dir`)
+        #[arg(long)]
+        witness_dir: PathBuf,
+        /// One record, by its attention binding ID
+        #[arg(long, conflicts_with = "all_awaiting")]
+        binding: Option<String>,
+        /// Every record that awaits a reconciliation behind a boundary (an
+        /// opt-in over goals the store already held, a declared restore)
+        #[arg(long)]
+        all_awaiting: bool,
+        /// The mob whose members' records these are. Without it the
+        /// records of the realm's own sessions
+        #[arg(long)]
+        mob: Option<String>,
+        /// WorkGraph namespace. Defaults to `default`
+        #[arg(long)]
+        namespace: Option<String>,
+        /// The record's start count as you read it (with --binding and
+        /// --apply)
+        #[arg(long)]
+        starts: Option<u64>,
+        /// The binding's revision as you read it (with --binding and
+        /// --apply)
+        #[arg(long)]
+        binding_revision: Option<u64>,
+        /// The item's revision as you read it (with --binding and --apply)
+        #[arg(long)]
+        item_revision: Option<u64>,
+        /// Who reconciles; kept in the receipt (with --apply)
+        #[arg(long)]
+        principal: Option<String>,
+        /// Why; kept in the receipt (with --apply)
+        #[arg(long)]
+        reason: Option<String>,
+        /// Reconcile. Without it the run writes nothing
+        #[arg(long)]
+        apply: bool,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show how waits and their wakes stand
+    Waits {
+        /// WorkGraph namespace. Defaults to `default`, the only namespace the
+        /// CLI is granted
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Only the waits of this session
+        #[arg(long = "session")]
+        session_id: Option<String>,
+        /// Only this wait. A wait that ended and owes no wake is not listed;
+        /// it is read by its ID
+        #[arg(long = "wait")]
+        wait_id: Option<String>,
+        /// Only the waits on this item
+        #[arg(long = "item")]
+        item_id: Option<String>,
+        /// Only the waits that owe a wake
+        #[arg(long)]
+        owed: bool,
+        /// Maximum number of waits (default 50, at most 200)
+        #[arg(long)]
+        limit: Option<usize>,
         /// Output as JSON
         #[arg(long)]
         json: bool,
@@ -4105,6 +4225,20 @@ enum MobCommands {
         mob_id: String,
         /// Agent identity of the member to cancel
         agent_identity: String,
+    },
+    /// Release an idle member's live session in this process. The member
+    /// stays seated on its session and its next delivery wakes it. A
+    /// one-shot command holds no member live, so it has nothing to release;
+    /// a long-running host carries the same verb as `mob/release_member`.
+    Release {
+        /// Mob ID
+        mob_id: String,
+        /// Agent identity of the member to release
+        agent_identity: String,
+        /// Release the member only while it is on this session; otherwise
+        /// release nobody and do nothing else
+        #[arg(long = "expected-session", value_name = "SESSION_ID")]
+        expected_session: Option<String>,
     },
     /// Record (full-replace) a principal's control-scope grant.
     Grant {
@@ -4810,6 +4944,9 @@ async fn cli_main() -> anyhow::Result<ExitCode> {
                 labels,
             } => list_sessions(limit, offset, labels, &cli_scope).await,
             SessionCommands::Show { id } => show_session(&id, &cli_scope).await,
+            SessionCommands::NoActionRecord { id, run_id } => {
+                print_session_no_action_record(&id, run_id.as_deref(), &cli_scope).await
+            }
             SessionCommands::RepairWholeblob {
                 id,
                 apply,
@@ -5312,7 +5449,9 @@ fn parse_cli_control_scope(
     let wire: meerkat_contracts::WireControlScope =
         serde_json::from_value(serde_json::Value::String(raw.to_string())).map_err(|_| {
             anyhow::anyhow!(
-                "invalid scope '{raw}' (expected one of: list, read_history,                  subscribe_events, send_command, cancel, retire, wire_topology,                  live, admin_host, admin_grants)"
+                "invalid scope '{raw}' (expected one of: list, read_history, \
+                 subscribe_events, send_command, cancel, retire, wire_topology, \
+                 live, admin_host, admin_grants)"
             )
         })?;
     Ok(meerkat_mob::machines::mob_machine::ControlScope::from(wire))
@@ -6013,11 +6152,40 @@ struct RuntimeScope {
         feature = "mcp"
     ))]
     provider_auth_authority: meerkat_runtime::ProviderAuthRuntimeAuthority,
+    /// What the realm's documents state about the WorkGraph attention
+    /// ledger, read at most once for this process
+    /// ([`cli_workgraph_attention_keys`]). A clone shares it, so every
+    /// WorkGraph service a run or a resume builds takes the one value.
+    workgraph_attention: Arc<tokio::sync::OnceCell<meerkat_core::WorkGraphAttentionHostKeys>>,
 }
 
 impl RuntimeScope {
     fn backend_hint(&self) -> Option<RealmBackend> {
         self.backend_hint
+    }
+
+    /// This scope for a process that states nothing about the attention
+    /// ledger, whatever the realm's documents state: a mobpack deploy. Its
+    /// one read is made here, and it is the default, so every WorkGraph
+    /// service the process builds states nothing.
+    #[cfg(feature = "mob")]
+    fn stating_nothing_about_the_attention_ledger(&self) -> Self {
+        Self {
+            workgraph_attention: Arc::new(tokio::sync::OnceCell::new_with(Some(
+                meerkat_core::WorkGraphAttentionHostKeys::default(),
+            ))),
+            ..self.clone()
+        }
+    }
+
+    /// This scope as the next process of the same realm holds it: nothing
+    /// of the attention ledger's keys is read yet.
+    #[cfg(test)]
+    fn as_another_process(&self) -> Self {
+        Self {
+            workgraph_attention: Arc::default(),
+            ..self.clone()
+        }
     }
 }
 
@@ -6132,6 +6300,7 @@ fn resolve_runtime_scope_with_realm(
     let auth_lease = new_cli_auth_lease();
     Ok(RuntimeScope {
         locator,
+        workgraph_attention: Arc::default(),
         layout: resolved.layout,
         root_choice: resolved.root_choice,
         instance_id: cli.instance.clone(),
@@ -6295,9 +6464,31 @@ pub(crate) fn with_cli_confinement(
     if let Some(served) = factory.runtime_root.as_deref() {
         realm_documents.extend(meerkat::HostConfinement::realm_documents(served));
     }
-    Ok(factory
+    // The host's limits on its sessions' shell processes, read from the
+    // four operational variables. A variable that is set to something the
+    // host cannot take refuses the command.
+    let shell_limits = meerkat::ShellHostLimits::from_host_environment()?;
+    let factory = factory
         .with_host_confinement(&confinement)
-        .with_protected_host_inputs(&inputs, &realm_documents, &convention_sources))
+        .with_shell_limits(shell_limits)
+        .with_protected_host_inputs(&inputs, &realm_documents, &convention_sources);
+    report_cli_shell_limits(factory.shell_limits());
+    Ok(factory)
+}
+
+/// Report the shell limits this host process runs with, as its factory holds
+/// them, once per process. Where a variable changed one, on stderr, the
+/// CLI's channel for its startup report; with the defaults only in the log,
+/// at `info`.
+fn report_cli_shell_limits(limits: &meerkat::ShellHostLimits) {
+    static REPORTED: std::sync::Once = std::sync::Once::new();
+    REPORTED.call_once(|| {
+        if *limits == meerkat::ShellHostLimits::default() {
+            tracing::info!("{limits}");
+        } else {
+            eprintln!("{limits}");
+        }
+    });
 }
 
 /// The project root a CLI factory in `scope` works in: the context root,
@@ -6735,6 +6926,21 @@ fn parse_config_set_json(content: &str) -> anyhow::Result<Config> {
     if value.get("config").is_some() {
         return Err(anyhow::anyhow!(WRAPPED_CONFIG_REFUSAL));
     }
+    // A full replace writes the typed configuration, which cannot state the
+    // two keys of the WorkGraph attention ledger and would drop them
+    // without a word: an input that names either, on or off, is refused.
+    if let Some(key) = meerkat_core::WorkGraphAttentionHostKeys::named_in_json(&value) {
+        return Err(anyhow::anyhow!(
+            meerkat_core::WorkGraphAttentionHostKeys::full_replace_refusal(key)
+        ));
+    }
+    // A config is a JSON object (an array would be read by position, an
+    // empty one as a config of defaults), and a top-level member the config
+    // does not hold is refused, not skipped.
+    let members = meerkat_contracts::wire::require_config_object(&value)
+        .map_err(|e| anyhow::anyhow!("Failed to parse JSON config: {e}"))?;
+    meerkat_contracts::wire::check_config_member_names(members.keys().map(String::as_str))
+        .map_err(|e| anyhow::anyhow!("Failed to parse JSON config: {e}"))?;
     serde_json::from_str(content).map_err(|e| anyhow::anyhow!("Failed to parse JSON config: {e}"))
 }
 
@@ -6743,6 +6949,18 @@ fn parse_config_set_toml(content: &str) -> anyhow::Result<Config> {
         toml::from_str(content).map_err(|e| anyhow::anyhow!("Failed to parse TOML config: {e}"))?;
     if table.contains_key("config") {
         return Err(anyhow::anyhow!(WRAPPED_CONFIG_REFUSAL));
+    }
+    // A top-level table or key the config does not hold is refused, not
+    // skipped.
+    meerkat_contracts::wire::check_config_member_names(table.keys().map(String::as_str))
+        .map_err(|e| anyhow::anyhow!("Failed to parse TOML config: {e}"))?;
+    // As for a JSON input: see `parse_config_set_json`.
+    if let Some(key) =
+        meerkat_core::WorkGraphAttentionHostKeys::named_in_document(&toml::Value::Table(table))
+    {
+        return Err(anyhow::anyhow!(
+            meerkat_core::WorkGraphAttentionHostKeys::full_replace_refusal(key)
+        ));
     }
     toml::from_str(content).map_err(|e| anyhow::anyhow!("Failed to parse TOML config: {e}"))
 }
@@ -6777,6 +6995,12 @@ async fn handle_config_set(
             ));
         }
     };
+
+    // A skill resource declaration that is wrong without a look at the file
+    // system is refused here; the failure names its configuration key and
+    // the reason code, and nothing is written.
+    meerkat::validate_skill_resource_declarations(&config)
+        .map_err(|e| exit_status::typed_failure(e, |e| format!("Failed to persist config: {e}")))?;
 
     let (store, base_dir) = resolve_config_store(scope).await?;
     let runtime =
@@ -6869,16 +7093,45 @@ async fn handle_config_patch(
     } else {
         return Err(anyhow::anyhow!("Provide FILE or --json to patch config"));
     };
+    // A config document is a JSON object, and so is a patch of one: any
+    // other patch would replace the whole document, and a top-level member
+    // the config does not hold would be written as a key nothing reads (a
+    // `null` for one removes it).
+    meerkat_contracts::wire::check_config_patch(&patch_value)
+        .map_err(|e| anyhow::anyhow!("Failed to parse JSON patch: {e}"))?;
 
+    let note = config_patch_note(&patch_value);
     let (store, base_dir) = resolve_config_store(scope).await?;
     let runtime =
         meerkat_core::ConfigRuntime::new(Arc::clone(&store), base_dir.join("config_state.json"));
+    // The document the patch would commit. A skill resource declaration in
+    // it that is wrong without a look at the file system is refused here;
+    // the failure names its configuration key and the reason code, and
+    // nothing is written.
+    let preview = runtime
+        .patch_preview(&ConfigDelta(patch_value.clone()))
+        .await
+        .map_err(|e| exit_status::typed_failure(e, |e| format!("Failed to patch config: {e}")))?;
+    meerkat::validate_skill_resource_declarations(&preview)
+        .map_err(|e| exit_status::typed_failure(e, |e| format!("Failed to patch config: {e}")))?;
     let snapshot = runtime
         .patch(ConfigDelta(patch_value), expected_generation)
         .await
         .map_err(|e| exit_status::typed_failure(e, |e| format!("Failed to patch config: {e}")))?;
     println!("generation={}", snapshot.generation);
+    if let Some(note) = note {
+        eprintln!("{note}");
+    }
     Ok(())
+}
+
+/// What `rkat config patch` says beside its answer for a patch that names a
+/// key of the WorkGraph attention ledger, set or removed: when a host obeys
+/// the change. The answer itself does not show the keys. A patch that names
+/// neither key says nothing.
+fn config_patch_note(patch: &serde_json::Value) -> Option<String> {
+    meerkat_core::WorkGraphAttentionHostKeys::named_in_json(patch)
+        .map(meerkat_core::WorkGraphAttentionHostKeys::next_start_note)
 }
 
 async fn handle_capabilities(scope: &RuntimeScope) -> anyhow::Result<()> {
@@ -9234,7 +9487,7 @@ async fn prepare_credential_reads_with_persistence(
         ensure_migrated_global_oauth_sections_provisioned(store.as_ref(), &config_store).await;
     }
     #[cfg(not(all(feature = "anthropic", feature = "openai", feature = "gemini")))]
-    let _ = scope;
+    let _ = (scope, store);
 }
 
 #[cfg(test)]
@@ -10952,18 +11205,32 @@ async fn with_identity_store_rows(
         })
         .collect();
     for (realm, path) in mob_databases {
-        let message = match meerkat_mob::MobStorage::read_identity_record_rows(&path).await {
+        let message = match meerkat_mob::MobStorage::read_identity_store_row_census(&path).await {
             Ok(mobs) => {
+                let census: meerkat_mob::IdentityStoreRowCensus = mobs.into_values().sum();
                 let meerkat_mob::IdentityRecordRows {
                     created_rows,
                     archived,
                     tombstones,
                     unreadable,
                     ..
-                } = mobs.into_values().sum();
+                } = census.rows;
                 if created_rows == 0 {
                     continue;
                 }
+                diagnosis.findings.push(
+                    meerkat_core::StorageFinding::new(
+                        meerkat_core::FindingSeverity::Info,
+                        meerkat_store::doctor::FINDING_IDENTITY_TOOL_CHOICES,
+                        format!(
+                            "{} identity-store row(s) hold a tool choice of their own ({unreadable} \
+                             unreadable, for which that is not known)",
+                            census.tool_choices
+                        ),
+                    )
+                    .with_path(path.clone())
+                    .with_realm(realm.clone()),
+                );
                 format!(
                     "{created_rows} identity-store row(s) of schema version 2 or later \
                      ({archived} archived, {tombstones} tombstone(s), {unreadable} unreadable): \
@@ -11355,12 +11622,141 @@ async fn handle_realm_command(command: RealmCommands, scope: &RuntimeScope) -> a
     }
 }
 
+/// The operator's two offline commands on the attention ledger
+/// ([`workgraph_attention_operator`]). They open the realm's store file
+/// themselves, as it is, so they are answered before the realm's
+/// persistence is opened. Any other command is handed back.
+async fn handle_workgraph_attention_operator_command(
+    command: WorkGraphCommands,
+    scope: &RuntimeScope,
+) -> anyhow::Result<Option<WorkGraphCommands>> {
+    use workgraph_attention_operator::{OperatorRealm, ReconcileSelection, ReconcileStatement};
+
+    let realm = || OperatorRealm {
+        realm_id: scope.locator.realm.to_string(),
+        state_root: scope.locator.state_root.clone(),
+        realm_root: meerkat_store::realm_paths_in(
+            &scope.locator.state_root,
+            scope.locator.realm.as_str(),
+        )
+        .root,
+    };
+    match command {
+        WorkGraphCommands::AttentionDeclareRestore {
+            witness_dir,
+            apply,
+            json,
+        } => {
+            let report =
+                workgraph_attention_operator::declare_restore(&realm(), &witness_dir, apply)
+                    .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", report.text());
+            }
+            if report.failed() {
+                anyhow::bail!("the restore was not declared");
+            }
+            Ok(None)
+        }
+        WorkGraphCommands::AttentionReconcile {
+            witness_dir,
+            binding,
+            all_awaiting,
+            mob,
+            namespace,
+            starts,
+            binding_revision,
+            item_revision,
+            principal,
+            reason,
+            apply,
+            json,
+        } => {
+            let realm = realm();
+            let read = match (starts, binding_revision, item_revision) {
+                (Some(starts), Some(binding_revision), Some(item_revision)) => {
+                    Some((starts, binding_revision, item_revision))
+                }
+                (None, None, None) => None,
+                _ => anyhow::bail!(
+                    "--starts, --binding-revision and --item-revision are given together"
+                ),
+            };
+            let selection = match (binding, all_awaiting) {
+                (Some(binding), false) => {
+                    ReconcileSelection::Binding(meerkat::WorkAttentionBindingId::new(binding)?)
+                }
+                (None, true) if read.is_some() => anyhow::bail!(
+                    "--all-awaiting takes each record's values from the ledger's own list: \
+                     --starts, --binding-revision and --item-revision name one record \
+                     (--binding)"
+                ),
+                (None, true) => ReconcileSelection::AllAwaiting,
+                _ => anyhow::bail!(
+                    "name one record with --binding, or every awaiting record with \
+                     --all-awaiting"
+                ),
+            };
+            let work_realm = match mob {
+                Some(mob) => meerkat_core::mob_realm_id(&mob)
+                    .map_err(|error| anyhow::anyhow!("invalid --mob '{mob}': {error}"))?
+                    .to_string(),
+                None => realm.realm_id.clone(),
+            };
+            let namespace = parse_work_namespace(namespace)?.unwrap_or_default();
+            let statement = if apply {
+                let (Some(principal), Some(reason)) = (principal, reason) else {
+                    anyhow::bail!("--apply needs who reconciles and why: --principal and --reason");
+                };
+                Some(ReconcileStatement {
+                    read,
+                    principal,
+                    reason,
+                })
+            } else {
+                None
+            };
+            let report = workgraph_attention_operator::reconcile(
+                &realm,
+                &work_realm,
+                &namespace,
+                &witness_dir,
+                selection,
+                statement,
+            )
+            .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", report.text());
+            }
+            if report.failed() {
+                anyhow::bail!("not every record named was reconciled");
+            }
+            Ok(None)
+        }
+        other => Ok(Some(other)),
+    }
+}
+
 async fn handle_workgraph_command(
     command: WorkGraphCommands,
     scope: &RuntimeScope,
 ) -> anyhow::Result<()> {
+    let Some(command) = handle_workgraph_attention_operator_command(command, scope).await? else {
+        return Ok(());
+    };
     let service = open_workgraph_service(scope).await?;
     match command {
+        WorkGraphCommands::AttentionDeclareRestore { .. }
+        | WorkGraphCommands::AttentionReconcile { .. } => {
+            anyhow::bail!(
+                "the attention ledger's operator commands are answered before the realm is \
+                 opened"
+            )
+        }
         WorkGraphCommands::List {
             namespace,
             all_namespaces,
@@ -11372,7 +11768,7 @@ async fn handle_workgraph_command(
             json,
         } => {
             let page = service
-                .list_page(meerkat::WorkItemFilter {
+                .list_page_views(meerkat::WorkItemFilter {
                     realm_id: None,
                     namespace: parse_work_namespace(namespace)?,
                     all_namespaces,
@@ -11391,7 +11787,7 @@ async fn handle_workgraph_command(
             json,
         } => {
             let item = service
-                .get(
+                .get_view(
                     None,
                     parse_work_namespace(namespace)?,
                     meerkat::WorkItemId::new(id)?,
@@ -11412,7 +11808,7 @@ async fn handle_workgraph_command(
             json,
         } => {
             let page = service
-                .ready_page(meerkat::ReadyWorkFilter {
+                .ready_page_views(meerkat::ReadyWorkFilter {
                     realm_id: None,
                     namespace: parse_work_namespace(namespace)?,
                     labels,
@@ -11433,7 +11829,7 @@ async fn handle_workgraph_command(
             json,
         } => {
             let snapshot = service
-                .snapshot(meerkat::WorkGraphSnapshotFilter {
+                .snapshot_views(meerkat::WorkGraphSnapshotFilter {
                     realm_id: None,
                     namespace: parse_work_namespace(namespace)?,
                     all_namespaces,
@@ -11492,19 +11888,29 @@ async fn handle_workgraph_command(
             limit,
             json,
         } => {
+            // The event page answer with what the store recorded beside each
+            // event (who wrote it, the labels before it); no feed filter.
             let page = service
-                .events_page(meerkat::WorkGraphEventFilter {
-                    realm_id: None,
-                    namespace: parse_work_namespace(namespace)?,
-                    all_namespaces,
-                    after_seq,
-                    limit,
-                })
+                .events_page_in_feed(
+                    meerkat::WorkGraphEventFilter {
+                        realm_id: None,
+                        namespace: parse_work_namespace(namespace)?,
+                        all_namespaces,
+                        after_seq,
+                        limit,
+                    },
+                    &meerkat::WorkGraphFeedFilter::default(),
+                )
                 .await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&page)?);
             } else {
-                print_workgraph_events(&page.events);
+                let events: Vec<meerkat::WorkGraphEvent> = page
+                    .events
+                    .iter()
+                    .map(|record| record.event.clone())
+                    .collect();
+                print_workgraph_events(&events);
                 if let Some(next_after_seq) = page.next_after_seq {
                     println!(
                         "{} events, more with --after-seq {next_after_seq}",
@@ -11519,6 +11925,7 @@ async fn handle_workgraph_command(
             title,
             namespace,
             description,
+            finish_by,
             mode,
             completion_policy,
             json,
@@ -11527,27 +11934,17 @@ async fn handle_workgraph_command(
             let completion_policy = work_completion_policy_from_args(completion_policy);
             let target = workgraph_goal_attention_target_for_session(scope, session_id).await?;
             let result = service
-                .create_goal(meerkat::GoalCreateRequest {
-                    failed_child_join_policy: Default::default(),
-                    cancelled_child_join_policy: Default::default(),
-                    priority: Default::default(),
-                    labels: Default::default(),
-                    due_at: None,
-                    not_before: None,
-                    snoozed_until: None,
-                    external_refs: Vec::new(),
-                    evidence_refs: Vec::new(),
-                    status: None,
-                    realm_id: None,
-                    namespace: parse_work_namespace(namespace)?,
-                    title,
-                    description,
-                    target,
-                    mode: mode.into(),
-                    completion_policy,
-                    delegated_authority: Default::default(),
-                    projection_policy: Default::default(),
-                })
+                .create_goal_with_targets(
+                    workgraph_goal_create_request(
+                        title,
+                        parse_work_namespace(namespace)?,
+                        description,
+                        target,
+                        mode.into(),
+                        completion_policy,
+                    ),
+                    workgraph_goal_targets(finish_by),
+                )
                 .await?;
             print_workgraph_goal_result(&result.item, &result.attention, json)
         }
@@ -11557,7 +11954,7 @@ async fn handle_workgraph_command(
             json,
         } => {
             let result = service
-                .goal_status(meerkat::GoalStatusRequest {
+                .goal_status_view(meerkat::GoalStatusRequest {
                     binding_id: meerkat::WorkAttentionBindingId::new(binding_id)?,
                     realm_id: None,
                     namespace: parse_work_namespace(namespace)?,
@@ -11591,7 +11988,10 @@ async fn handle_workgraph_command(
                     trusted_principal: None,
                 })
                 .await?;
-            print_workgraph_goal_result(&result.item, &result.attention, json)
+            // The confirmation is committed: its answer never fails for the
+            // read of the targets made after it.
+            let answer = service.written_item_answer(result.item.clone()).await;
+            print_workgraph_written_goal(result.item, &answer, &result.attention, json)
         }
         WorkGraphCommands::GoalClose {
             binding_id,
@@ -11609,7 +12009,10 @@ async fn handle_workgraph_command(
                     status: status.into(),
                 })
                 .await?;
-            print_workgraph_goal_result(&result.item, &result.attention, json)
+            // The close request is committed: its answer never fails for the
+            // read of the targets made after it.
+            let answer = service.written_item_answer(result.item.clone()).await;
+            print_workgraph_written_goal(result.item, &answer, &result.attention, json)
         }
         WorkGraphCommands::AttentionList {
             namespace,
@@ -11659,12 +12062,63 @@ async fn handle_workgraph_command(
                 .await?;
             print_workgraph_attention(vec![result.attention], json)
         }
+        WorkGraphCommands::Waits {
+            namespace,
+            session_id,
+            wait_id,
+            item_id,
+            owed,
+            limit,
+            json,
+        } => {
+            let mut request = meerkat::WorkWaitStatusRequest::default();
+            request.namespace = parse_work_namespace(namespace)?;
+            request.waiter = session_id
+                .map(|session_id| {
+                    resolve_scoped_session_id(&session_id, scope)
+                        .map(|session_id| meerkat::GoalAttentionTarget::Session { session_id })
+                })
+                .transpose()?;
+            request.wait_id = wait_id.map(meerkat::WorkWaitId::new).transpose()?;
+            request.item_id = item_id.map(meerkat::WorkItemId::new).transpose()?;
+            request.owed_only = owed;
+            request.limit = limit;
+            let page = service.wait_status(request).await?;
+            print_workgraph_waits(&page, json)
+        }
     }
 }
 
 async fn open_workgraph_service(scope: &RuntimeScope) -> anyhow::Result<meerkat::WorkGraphService> {
     let (_manifest, persistence) = create_persistence_bundle(scope).await?;
-    Ok(scoped_workgraph_service(scope, &persistence))
+    let attention = cli_workgraph_attention_keys(scope).await?;
+    Ok(scoped_workgraph_service(scope, &persistence, &attention))
+}
+
+/// What the scope realm's configuration documents state about the
+/// WorkGraph attention ledger: the two keys, layered over the same chain a
+/// command's configuration is composed from. They are read from the
+/// documents; the typed configuration does not carry them.
+///
+/// They are read once for a process: the first call reads the documents,
+/// and every later call with the same scope, or with a clone of it,
+/// answers that value. A run or a resume builds several WorkGraph services
+/// (the session tools', the runtime executor's, the mob surface's), and a
+/// document written between two of them must not make them disagree. A
+/// running process obeys what it read until its next start.
+async fn cli_workgraph_attention_keys(
+    scope: &RuntimeScope,
+) -> anyhow::Result<meerkat_core::WorkGraphAttentionHostKeys> {
+    scope
+        .workgraph_attention
+        .get_or_try_init(|| async {
+            meerkat_core::EffectiveConfigReader::new(cli_realm_config_source(scope))
+                .workgraph_attention_host_keys(&scope.locator.realm)
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to read the WorkGraph attention keys: {e}"))
+        })
+        .await
+        .cloned()
 }
 
 async fn workgraph_goal_attention_target_for_session(
@@ -11685,18 +12139,71 @@ async fn workgraph_goal_attention_target_for_session(
             )?);
         }
     }
+    // Only a mob member's binding is looked up through the scope.
+    #[cfg(not(all(feature = "mob", feature = "session-store")))]
+    let _ = scope;
     Ok(meerkat::GoalAttentionTarget::Session { session_id })
 }
 
+/// The CLI's WorkGraph service over the scope's realm: the realm's store,
+/// carrying what `attention`, the two keys of the realm's configuration
+/// documents ([`cli_workgraph_attention_keys`]), states about the
+/// attention ledger (`meerkat::surface::host_workgraph_service`).
 fn scoped_workgraph_service(
     scope: &RuntimeScope,
     persistence: &PersistenceBundle,
+    attention: &meerkat_core::WorkGraphAttentionHostKeys,
 ) -> meerkat::WorkGraphService {
-    meerkat::WorkGraphService::with_scope(
+    let realm_root =
+        meerkat_store::realm_paths_in(&scope.locator.state_root, scope.locator.realm.as_str()).root;
+    meerkat::surface::host_workgraph_service(
         persistence.workgraph_store(),
-        scope.locator.realm.to_string(),
-        meerkat::WorkNamespace::default(),
+        scope.locator.realm.as_str(),
+        attention,
+        Some(&realm_root),
     )
+}
+
+/// The request of `rkat workgraph goal-create`: the command's own values, and
+/// every other member as the service defaults it.
+fn workgraph_goal_create_request(
+    title: String,
+    namespace: Option<meerkat::WorkNamespace>,
+    description: Option<String>,
+    target: meerkat::GoalAttentionTarget,
+    mode: meerkat::WorkAttentionMode,
+    completion_policy: meerkat::WorkCompletionPolicy,
+) -> meerkat::GoalCreateRequest {
+    meerkat::GoalCreateRequest {
+        failed_child_join_policy: Default::default(),
+        cancelled_child_join_policy: Default::default(),
+        priority: Default::default(),
+        labels: Default::default(),
+        due_at: None,
+        not_before: None,
+        snoozed_until: None,
+        external_refs: Vec::new(),
+        evidence_refs: Vec::new(),
+        status: None,
+        realm_id: None,
+        namespace,
+        title,
+        description,
+        target,
+        mode,
+        completion_policy,
+        delegated_authority: Default::default(),
+        projection_policy: Default::default(),
+    }
+}
+
+/// The targets of `rkat workgraph goal-create`: `--finish-by` when given.
+fn workgraph_goal_targets(
+    finish_by: Option<chrono::DateTime<chrono::Utc>>,
+) -> meerkat::WorkItemTargets {
+    finish_by
+        .map(meerkat::WorkItemTargets::with_finish_by)
+        .unwrap_or_default()
 }
 
 fn parse_work_namespace(
@@ -11711,7 +12218,10 @@ fn parse_work_namespace(
 /// `--json` prints the page as the service returns it: the rows, then
 /// `total_items`, `truncated`, `next_cursor` and the walk's anchor. The text
 /// ends with the continuation when the page ended early.
-fn print_workgraph_items(page: meerkat::WorkGraphItemsResponse, json: bool) -> anyhow::Result<()> {
+fn print_workgraph_items(
+    page: meerkat::WorkGraphItemViewsResponse,
+    json: bool,
+) -> anyhow::Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&page)?);
         return Ok(());
@@ -11725,7 +12235,7 @@ fn print_workgraph_items(page: meerkat::WorkGraphItemsResponse, json: bool) -> a
         "ID", "STATUS", "PRIORITY", "UPDATED"
     );
     println!("{}", "-".repeat(110));
-    for item in &page.items {
+    for item in page.items.iter().map(|view| &view.item) {
         println!(
             "{:<42} {:<12} {:<8} {:<18} {}",
             item.id,
@@ -11770,53 +12280,68 @@ fn print_workgraph_page_footer(
     }
 }
 
-fn print_workgraph_item(item: &meerkat::WorkItem) {
-    println!("id: {}", item.id);
-    println!("realm_id: {}", item.realm_id);
-    println!("namespace: {}", item.namespace);
-    println!("title: {}", item.title);
+/// The lines `rkat workgraph` prints for one item, in order: its released
+/// members and, among the dates, each target it has.
+fn workgraph_item_lines(view: &meerkat::WorkItemView) -> Vec<String> {
+    let item = &view.item;
+    let mut lines = vec![
+        format!("id: {}", item.id),
+        format!("realm_id: {}", item.realm_id),
+        format!("namespace: {}", item.namespace),
+        format!("title: {}", item.title),
+    ];
     if let Some(description) = &item.description {
-        println!("description: {description}");
+        lines.push(format!("description: {description}"));
     }
-    println!("status: {}", work_status_label(item.status));
-    println!("priority: {}", work_priority_label(item.priority));
-    println!("revision: {}", item.revision);
-    println!("created_at: {}", item.created_at);
-    println!("updated_at: {}", item.updated_at);
+    lines.push(format!("status: {}", work_status_label(item.status)));
+    lines.push(format!("priority: {}", work_priority_label(item.priority)));
+    lines.push(format!("revision: {}", item.revision));
+    lines.push(format!("created_at: {}", item.created_at));
+    lines.push(format!("updated_at: {}", item.updated_at));
     if let Some(due_at) = item.due_at {
-        println!("due_at: {due_at}");
+        lines.push(format!("due_at: {due_at}"));
+    }
+    if let Some(finish_by) = view.targets.finish_by {
+        lines.push(format!("finish_by: {finish_by}"));
     }
     if let Some(not_before) = item.not_before {
-        println!("not_before: {not_before}");
+        lines.push(format!("not_before: {not_before}"));
     }
     if let Some(snoozed_until) = item.snoozed_until {
-        println!("snoozed_until: {snoozed_until}");
+        lines.push(format!("snoozed_until: {snoozed_until}"));
     }
     if let Some(terminal_at) = item.terminal_at {
-        println!("terminal_at: {terminal_at}");
+        lines.push(format!("terminal_at: {terminal_at}"));
     }
     if !item.labels.is_empty() {
-        println!(
+        lines.push(format!(
             "labels: {}",
             item.labels.iter().cloned().collect::<Vec<_>>().join(", ")
-        );
+        ));
     }
     if let Some(claim) = &item.claim {
-        println!("claimed_at: {}", claim.claimed_at);
+        lines.push(format!("claimed_at: {}", claim.claimed_at));
         if let Some(lease_expires_at) = claim.lease_expires_at {
-            println!("lease_expires_at: {lease_expires_at}");
+            lines.push(format!("lease_expires_at: {lease_expires_at}"));
         }
     }
     if !item.external_refs.is_empty() {
-        println!("external_refs: {}", item.external_refs.len());
+        lines.push(format!("external_refs: {}", item.external_refs.len()));
     }
     if !item.evidence_refs.is_empty() {
-        println!("evidence_refs: {}", item.evidence_refs.len());
+        lines.push(format!("evidence_refs: {}", item.evidence_refs.len()));
+    }
+    lines
+}
+
+fn print_workgraph_item(item: &meerkat::WorkItemView) {
+    for line in workgraph_item_lines(item) {
+        println!("{line}");
     }
 }
 
 fn print_workgraph_goal_result(
-    item: &meerkat::WorkItem,
+    item: &meerkat::WorkItemView,
     attention: &meerkat::WorkAttentionBinding,
     json: bool,
 ) -> anyhow::Result<()> {
@@ -11830,19 +12355,84 @@ fn print_workgraph_goal_result(
         return Ok(());
     }
     print_workgraph_item(item);
-    println!("attention_binding_id: {}", attention.binding_id);
-    println!(
-        "attention_status: {}",
-        work_attention_status_label(&attention.status)
-    );
-    println!(
-        "attention_mode: {}",
-        work_attention_mode_label(attention.mode)
-    );
-    println!(
-        "attention_target: {}",
-        work_attention_target_label(&attention.target)
-    );
+    for line in workgraph_goal_attention_lines(attention) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// The lines `rkat workgraph` prints for a goal's attention binding.
+fn workgraph_goal_attention_lines(attention: &meerkat::WorkAttentionBinding) -> Vec<String> {
+    vec![
+        format!("attention_binding_id: {}", attention.binding_id),
+        format!(
+            "attention_status: {}",
+            work_attention_status_label(&attention.status)
+        ),
+        format!(
+            "attention_mode: {}",
+            work_attention_mode_label(attention.mode)
+        ),
+        format!(
+            "attention_target: {}",
+            work_attention_target_label(&attention.target)
+        ),
+    ]
+}
+
+/// What `rkat workgraph` prints for a goal that a write left: `item` is the
+/// goal's item as the write left it and `answer` the service's whole answer
+/// of that write (`WorkGraphService::written_item_answer`), which reads the
+/// item's targets after the write and never fails.
+///
+/// As JSON it is that answer with the attention binding beside the item, so
+/// `targets_not_read` stands there when the targets could not be read. As
+/// text it is the item, the binding, and then one line that says the targets
+/// were not read: the write happened, and the goal is read again for them.
+fn workgraph_written_goal_output(
+    item: meerkat::WorkItem,
+    answer: &serde_json::Value,
+    attention: &meerkat::WorkAttentionBinding,
+    json: bool,
+) -> anyhow::Result<Vec<String>> {
+    let targets_not_read = answer.get("targets_not_read").is_some();
+    if json {
+        let mut answer = answer.clone();
+        if let serde_json::Value::Object(members) = &mut answer {
+            members.insert("attention".to_string(), serde_json::to_value(attention)?);
+        }
+        return Ok(vec![serde_json::to_string_pretty(&answer)?]);
+    }
+    // The answered item carries each target the read found; an answer whose
+    // read failed carries none, and the item is then printed without one.
+    let view = match answer
+        .get("item")
+        .cloned()
+        .map(serde_json::from_value::<meerkat::WorkItemView>)
+    {
+        Some(Ok(view)) if !targets_not_read => view,
+        _ => meerkat::WorkItemView::without_targets(item),
+    };
+    let mut lines = workgraph_item_lines(&view);
+    lines.extend(workgraph_goal_attention_lines(attention));
+    if targets_not_read {
+        lines.push(
+            "targets: not read after the write (the write happened; read the goal again with goal-status)"
+                .to_string(),
+        );
+    }
+    Ok(lines)
+}
+
+fn print_workgraph_written_goal(
+    item: meerkat::WorkItem,
+    answer: &serde_json::Value,
+    attention: &meerkat::WorkAttentionBinding,
+    json: bool,
+) -> anyhow::Result<()> {
+    for line in workgraph_written_goal_output(item, answer, attention, json)? {
+        println!("{line}");
+    }
     Ok(())
 }
 
@@ -11877,6 +12467,85 @@ fn print_workgraph_attention(
         );
     }
     Ok(())
+}
+
+/// `--json` prints the page as the service returns it: the rows and
+/// `truncated`. The text is one line per wait, with the wait's own facts
+/// and nothing else: its id, how it stands, its deadline, how its waiter's
+/// wake and its owner's wake stand, and its item. After the item the line
+/// says what the wait is for when that is not the close of the item itself
+/// ([`workgraph_wait_subject_note`]).
+fn print_workgraph_waits(page: &meerkat::WorkWaitStatusPage, json: bool) -> anyhow::Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(page)?);
+        return Ok(());
+    }
+    if page.waits.is_empty() {
+        println!("No WorkGraph waits that still wait or owe a wake.");
+        return Ok(());
+    }
+    println!(
+        "{:<44} {:<10} {:<17} {:<16} {:<16} ITEM",
+        "WAIT", "STATE", "DEADLINE", "WAITER_WAKE", "OWNER_WAKE"
+    );
+    println!("{}", "-".repeat(130));
+    for row in &page.waits {
+        println!(
+            "{:<44} {:<10} {:<17} {:<16} {:<16} {}{}",
+            row.wait_id,
+            wire_word(&row.state)?,
+            row.deadline_at.format("%Y-%m-%d %H:%M"),
+            wire_word(&row.waiter_wake)?,
+            wire_word(&row.owner_wake)?,
+            row.item_id,
+            workgraph_wait_subject_note(row)?
+        );
+    }
+    if page.truncated {
+        println!(
+            "{} waits; there are more: narrow the read (--owed, --session, --item) or raise --limit",
+            page.waits.len()
+        );
+    }
+    Ok(())
+}
+
+/// What a wait is for, written after its item in the text of
+/// `rkat workgraph waits`, from the row's typed members. A wait for the
+/// close of the item itself adds nothing, so its line is what it was. Any
+/// other wait names its subject and condition by their wire words, a wait
+/// for evidence the evidence count it was opened at, and an ended one what
+/// ended it: ` (on checklist)`, ` (until evidence, above 2)`,
+/// ` (on checklist, until evidence, above 1, ended by condition_met)`.
+fn workgraph_wait_subject_note(row: &meerkat::WorkWaitStatusRow) -> anyhow::Result<String> {
+    let on = wire_word(&row.on)?;
+    let until = wire_word(&row.until)?;
+    let mut parts = Vec::new();
+    if on != "item" {
+        parts.push(format!("on {on}"));
+    }
+    if until != "closed" {
+        parts.push(format!("until {until}"));
+    }
+    if let Some(count) = row.evidence_count_at_open {
+        parts.push(format!("above {count}"));
+    }
+    if let Some(ended_by) = &row.ended_by {
+        parts.push(format!("ended by {}", wire_word(ended_by)?));
+    }
+    if parts.is_empty() {
+        Ok(String::new())
+    } else {
+        Ok(format!(" ({})", parts.join(", ")))
+    }
+}
+
+/// The word a closed wire value serializes as.
+fn wire_word<T: serde::Serialize>(value: &T) -> anyhow::Result<String> {
+    match serde_json::to_value(value)? {
+        serde_json::Value::String(word) => Ok(word),
+        other => Ok(other.to_string()),
+    }
 }
 
 fn print_workgraph_events(events: &[meerkat::WorkGraphEvent]) {
@@ -12704,6 +13373,8 @@ fn workspace_fresh_run_storage_fallback_scope(
     )
     .map_err(|error| anyhow::anyhow!("failed to generate fallback realm identity: {error}"))?;
     fallback.locator.realm = generated_realm;
+    // Another realm: what its documents state is read for it.
+    fallback.workgraph_attention = Arc::default();
     fallback.backend_hint = Some(RealmBackend::Sqlite);
     fallback.origin_hint = RealmOrigin::Generated;
     Ok(Some(fallback))
@@ -13691,32 +14362,24 @@ struct CliRuntimeExecutor {
     runtime_adapter: Arc<meerkat_runtime::MeerkatMachine>,
     workgraph_service: Option<meerkat::WorkGraphService>,
     event_tx: Option<mpsc::Sender<EventEnvelope<AgentEvent>>>,
+    /// What the runtime's loop stated of the dispatch it makes next.
+    stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch,
 }
 
 async fn validate_cli_workgraph_attention_overlay(
     workgraph_service: Option<&meerkat::WorkGraphService>,
     overlay: Option<&meerkat_core::service::TurnToolOverlay>,
-) -> Result<(), meerkat_core::lifecycle::core_executor::CoreExecutorError> {
-    let Some(workgraph_service) = workgraph_service else {
-        return Ok(());
-    };
-    let projection = meerkat::workgraph_attention_projection_from_overlay(overlay).map_err(
-        |error| {
-            meerkat_core::lifecycle::core_executor::CoreExecutorError::apply_failed_primitive_rejected(
-                error.to_string(),
-            )
-        },
-    )?;
-    let Some(projection) = projection else {
-        return Ok(());
-    };
-    meerkat::validate_workgraph_attention_projection_current(workgraph_service, &projection)
-        .await
-        .map_err(|error| {
-            meerkat_core::lifecycle::core_executor::CoreExecutorError::apply_failed_primitive_rejected(
-                error.to_string(),
-            )
-        })
+    dispatch: meerkat::surface::WorkGraphAttentionTurnDispatch,
+) -> Result<
+    meerkat::surface::WorkGraphAttentionTurnChecked,
+    meerkat_core::lifecycle::core_executor::CoreExecutorError,
+> {
+    meerkat::surface::validate_workgraph_attention_turn_overlay(
+        workgraph_service,
+        overlay,
+        dispatch,
+    )
+    .await
 }
 
 struct CliRuntimeBoundaryHandle {
@@ -13921,6 +14584,14 @@ fn cli_executor_wide_boundary_cancel_result(
 
 #[async_trait::async_trait]
 impl meerkat_core::lifecycle::CoreExecutor for CliRuntimeExecutor {
+    fn state_first_dispatch(
+        &mut self,
+        run_id: &meerkat_core::lifecycle::RunId,
+        first_dispatch: meerkat_core::lifecycle::RunFirstDispatch,
+    ) {
+        self.stated_first_dispatch.state(run_id, first_dispatch);
+    }
+
     /// Every turn forwards the primitive's native work context into the
     /// session turn (see `apply`), as the shared runtime-backed executor does.
     fn supports_work_authorization(&self) -> bool {
@@ -14068,6 +14739,21 @@ impl meerkat_core::lifecycle::CoreExecutor for CliRuntimeExecutor {
         meerkat_core::lifecycle::core_executor::CoreApplyOutput,
         meerkat_core::lifecycle::core_executor::CoreExecutorError,
     > {
+        // The pre-dispatch check, on the overlay the input was stored
+        // with, before the turn is prepared: its answer is the proof the
+        // preparation asks for. The overlay the preparation composes
+        // further down is read from the store at this apply and needs no
+        // such check.
+        let first_dispatch = self.stated_first_dispatch.take_for(&run_id);
+        let attention_checked = validate_cli_workgraph_attention_overlay(
+            self.workgraph_service.as_ref(),
+            primitive
+                .turn_metadata()
+                .and_then(|meta| meta.turn_tool_overlay.as_ref()),
+            meerkat::surface::WorkGraphAttentionTurnDispatch::of(first_dispatch, &primitive),
+        )
+        .await?;
+
         // Forward the primitive metadata carrier as the single runtime-authored
         // source for per-turn policy.
         let mut turn_req = StartTurnRequest {
@@ -14089,26 +14775,14 @@ impl meerkat_core::lifecycle::CoreExecutor for CliRuntimeExecutor {
             )
             .with_typed_turn_appends(primitive.typed_turn_appends()),
         };
-        meerkat::surface::inject_workgraph_attention_turn_overlay(
+        let attention_turn = meerkat::surface::inject_checked_workgraph_attention_turn_overlay(
+            attention_checked,
             self.service.as_ref(),
             self.workgraph_service.as_ref(),
             &self.session_id,
             &mut turn_req,
         )
-        .await
-        .map_err(|error| {
-            meerkat_core::lifecycle::core_executor::CoreExecutorError::apply_failed_primitive_rejected(
-                error.to_string(),
-            )
-        })?;
-        let overlay = turn_req
-            .runtime
-            .turn_metadata
-            .as_ref()
-            .and_then(|metadata| metadata.turn_tool_overlay.as_ref())
-            .or(turn_req.runtime.turn_tool_overlay.as_ref());
-        validate_cli_workgraph_attention_overlay(self.workgraph_service.as_ref(), overlay).await?;
-
+        .await?;
         // Persistent path: use apply_runtime_turn for real receipt + snapshot.
         #[cfg(feature = "session-store")]
         if let Some(ref persistent) = self.persistent_service {
@@ -14118,7 +14792,7 @@ impl meerkat_core::lifecycle::CoreExecutor for CliRuntimeExecutor {
                 }
                 _ => meerkat_core::lifecycle::run_primitive::RunApplyBoundary::Immediate,
             };
-            let output = persistent
+            let applied = persistent
                 .apply_runtime_turn(
                     &self.session_id,
                     run_id,
@@ -14126,21 +14800,28 @@ impl meerkat_core::lifecycle::CoreExecutor for CliRuntimeExecutor {
                     boundary,
                     primitive.contributing_input_ids().to_vec(),
                 )
-                .await
-                .map_err(
-                    meerkat_core::lifecycle::core_executor::CoreExecutorError::apply_failed_from_session_error,
-                )?;
+                .await;
+            attention_turn
+                .ended(meerkat::surface::WorkGraphAttentionTurnOutcome::of(
+                    &applied,
+                ))
+                .await;
+            let output = applied.map_err(
+                meerkat_core::lifecycle::core_executor::CoreExecutorError::apply_failed_from_session_error,
+            )?;
             return Ok(output);
         }
 
         // Ephemeral path: start_turn + placeholder receipt.
-        let result = self
-            .service
-            .start_turn(&self.session_id, turn_req)
-            .await
-            .map_err(
-                meerkat_core::lifecycle::core_executor::CoreExecutorError::apply_failed_from_session_error,
-            )?;
+        let started = self.service.start_turn(&self.session_id, turn_req).await;
+        attention_turn
+            .ended(meerkat::surface::WorkGraphAttentionTurnOutcome::of(
+                &started,
+            ))
+            .await;
+        let result = started.map_err(
+            meerkat_core::lifecycle::core_executor::CoreExecutorError::apply_failed_from_session_error,
+        )?;
 
         Ok(
             meerkat_core::lifecycle::core_executor::CoreApplyOutput::with_run_result(
@@ -14356,7 +15037,11 @@ impl meerkat_core::lifecycle::CoreExecutor for CliRuntimeExecutor {
     }
 }
 
-/// Mob-facing session service wrapper used by CLI `run`/`resume` tool calls.
+/// Mob-facing session service wrapper over the in-memory session service.
+///
+/// No shipped path constructs it: the CLI's mob paths install
+/// `MobCliSessionService`. Only this crate's own tests build it, which is
+/// why the struct and its constructor allow dead code.
 ///
 /// Mob-managed meerkats are created through the same in-process session service as
 /// the parent CLI agent. Host-mode behavior is backend-driven by mob runtime
@@ -14378,6 +15063,13 @@ impl RunMobSessionService {
 #[async_trait::async_trait]
 #[cfg(feature = "mob")]
 impl SessionService for RunMobSessionService {
+    async fn read_no_action_record(
+        &self,
+        id: &meerkat_core::SessionId,
+    ) -> Result<Option<meerkat_core::NoActionRecord>, meerkat_core::service::SessionError> {
+        self.inner.read_no_action_record(id).await
+    }
+
     async fn read_tool_application_observations(
         &self,
         id: &meerkat_core::SessionId,
@@ -14890,6 +15582,13 @@ impl meerkat_mob::MobSessionService for RunMobSessionService {
             .await;
     }
 
+    /// Forwarded for the same reason: the wrapped service retains the
+    /// removed actors, so only it can say which have not finished. The
+    /// trait default answers "cannot say".
+    fn removed_actor_exits_read(&self) -> Option<meerkat_mob::RemovedActorExitsRead> {
+        meerkat_mob::MobSessionService::removed_actor_exits_read(self.inner.as_ref())
+    }
+
     async fn subscribe_session_events(
         &self,
         session_id: &SessionId,
@@ -15046,6 +15745,29 @@ impl meerkat_mob::MobSessionService for RunMobSessionService {
     > {
         <EphemeralSessionService<FactoryAgentBuilder> as meerkat_mob::MobSessionService>::load_retained_session_metadata(
             &self.inner,
+            session_id,
+        )
+        .await
+    }
+
+    async fn standalone_tool_caller_actor(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<meerkat::LiveSessionActorWitness> {
+        meerkat_mob::MobSessionService::standalone_tool_caller_actor(
+            self.inner.as_ref(),
+            session_id,
+        )
+        .await
+    }
+
+    async fn inherited_visibility_for_rebuild(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<meerkat_core::InheritedVisibilityEvidence, meerkat_core::service::SessionError>
+    {
+        meerkat_mob::MobSessionService::inherited_visibility_for_rebuild(
+            self.inner.as_ref(),
             session_id,
         )
         .await
@@ -16029,6 +16751,108 @@ async fn run_agent(
     )>,
     scope: &RuntimeScope,
 ) -> anyhow::Result<()> {
+    run_agent_with_llm_override(
+        prompt,
+        system_prompt,
+        model,
+        provider,
+        model_was_explicit,
+        provider_was_explicit,
+        max_tokens,
+        limits,
+        output,
+        stream,
+        stream_policy,
+        provider_params,
+        no_web_search,
+        export_atif,
+        output_schema,
+        structured_output_retries,
+        comms_overrides,
+        enable_builtins,
+        enable_shell,
+        enable_memory,
+        enable_workgraph,
+        enable_mob,
+        wait_for_mcp,
+        mcp_auth,
+        verbose,
+        keep_alive,
+        stdin_events,
+        line_format,
+        config,
+        preload_skills,
+        allow_tools,
+        block_tools,
+        labels,
+        instructions,
+        app_context,
+        config_base_dir,
+        hooks_override,
+        auth_binding,
+        manifest,
+        persistence,
+        storage_scope,
+        help_tools,
+        scope,
+        None,
+    )
+    .await
+}
+
+/// [`run_agent`] with the model client the run's session is built with, and
+/// with it any session the schedule host of the surface this run builds
+/// makes live; `None`, as the command passes, builds each session's own.
+#[allow(clippy::too_many_arguments)]
+async fn run_agent_with_llm_override(
+    prompt: &str,
+    system_prompt: Option<String>,
+    model: &str,
+    provider: Provider,
+    model_was_explicit: bool,
+    provider_was_explicit: bool,
+    max_tokens: u32,
+    limits: BudgetLimits,
+    output: CliOutputSelection,
+    stream: bool,
+    stream_policy: Option<stream_renderer::StreamRenderPolicy>,
+    provider_params: Option<meerkat_core::lifecycle::run_primitive::ProviderParamsOverride>,
+    no_web_search: bool,
+    export_atif: bool,
+    output_schema: Option<OutputSchema>,
+    structured_output_retries: Option<u32>,
+    comms_overrides: CommsOverrides,
+    enable_builtins: bool,
+    enable_shell: bool,
+    enable_memory: bool,
+    enable_workgraph: bool,
+    enable_mob: bool,
+    wait_for_mcp: bool,
+    mcp_auth: CliMcpAuthMode,
+    verbose: bool,
+    keep_alive: bool,
+    stdin_events: bool,
+    line_format: LineFormat,
+    config: &Config,
+    preload_skills: Vec<String>,
+    allow_tools: Vec<String>,
+    block_tools: Vec<String>,
+    labels: Vec<(String, String)>,
+    instructions: Vec<String>,
+    app_context: Option<String>,
+    config_base_dir: PathBuf,
+    hooks_override: HookRunOverrides,
+    auth_binding: Option<AuthBindingRef>,
+    manifest: meerkat_store::RealmManifest,
+    persistence: PersistenceBundle,
+    storage_scope: &RuntimeScope,
+    help_tools: Option<(
+        Arc<dyn AgentToolDispatcher>,
+        meerkat_core::ops::ToolAccessPolicy,
+    )>,
+    scope: &RuntimeScope,
+    llm_override: Option<Arc<dyn meerkat_client::LlmClient>>,
+) -> anyhow::Result<()> {
     #[cfg(not(feature = "session-store"))]
     {
         let _ = (
@@ -16075,6 +16899,7 @@ async fn run_agent(
             storage_scope,
             help_tools,
             scope,
+            llm_override,
         );
         anyhow::bail!("rkat built without session-store support");
     }
@@ -16208,9 +17033,13 @@ async fn run_agent(
         let default_schedule_tools =
             Some(Arc::new(ScheduleToolDispatcher::new(schedule_service))
                 as Arc<dyn AgentToolDispatcher>);
-        let default_workgraph_tools = Some(Arc::new(meerkat::WorkGraphToolSurface::new(
-            scoped_workgraph_service(storage_scope, &persistence),
-        )) as Arc<dyn AgentToolDispatcher>);
+        let default_workgraph_tools = Some(meerkat::surface::session_workgraph_tools(
+            scoped_workgraph_service(
+                storage_scope,
+                &persistence,
+                &cli_workgraph_attention_keys(scope).await?,
+            ),
+        ));
         let (service, runtime_adapter) = build_cli_runtime_backed_service_waiting_for_mcp(
             factory,
             config.clone(),
@@ -16233,15 +17062,24 @@ async fn run_agent(
         // reconfigure host can hold the same service the surface shares with
         // the stdin reader task.
 
+        // The live sessions the persistent surface's schedule host knows of
+        // this process's runs, where this run builds that surface.
+        #[cfg(feature = "mob")]
+        let mut surface_run_sessions: Option<Arc<CliRunSessions>> = None;
         #[cfg(feature = "mob")]
         let run_mob_tools = if effective_mob {
-            let mob_surface = get_or_create_cli_persistent_surface_from_bundle(
+            let mob_surface = get_or_create_cli_persistent_surface_from_bundle_with_resume_seams(
                 storage_scope,
                 config.clone(),
                 manifest.clone(),
                 persistence.clone(),
+                CliScheduledResumeSeams {
+                    llm_override: llm_override.clone(),
+                    load: None,
+                },
             )
             .await?;
+            surface_run_sessions = Some(Arc::clone(&mob_surface.run_sessions));
             let ctx = prepare_run_mob_tools_from_surface(storage_scope, mob_surface).await?;
             // The members of these mobs hold the schedule tools of this
             // run's schedule service: their schedule writes are judged by
@@ -16264,8 +17102,6 @@ async fn run_agent(
         } else {
             None
         };
-        #[cfg(not(feature = "mob"))]
-        let run_mob_tools: Option<()> = None;
         // Prepare epoch-local bindings before MCP startup so the router stages
         // and applies external-tool surface lifecycle directly on the
         // session-owned MeerkatMachine handle.
@@ -16332,6 +17168,8 @@ async fn run_agent(
             model_fallback: None,
             tool_access_policy: help_tool_access_policy,
             declared_tool_restriction: None,
+            // No tool discovery choice: the build does what it did before.
+            tool_discovery: Default::default(),
             tool_dispatch_admission: None,
             application_tool_policy: meerkat_core::ApplicationToolPolicyBinding::Unmanaged,
             tool_consequence_policy_registry: None,
@@ -16358,7 +17196,7 @@ async fn run_agent(
             mcp_servers: governed_mcp.clone().unwrap_or_default(),
             refused_mcp_servers: governed_refused_mcp,
             recoverable_tool_defs: None,
-            llm_client_override: None,
+            llm_client_override: llm_override.map(meerkat::encode_llm_client_override_for_service),
             mcp_auth_resolver_override: None,
             session_comms_runtime_override: None,
             prepared_controller: None,
@@ -16513,6 +17351,7 @@ async fn run_agent(
                 )
             })?;
             let executor = Box::new(CliRuntimeExecutor {
+                stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch::default(),
                 service: service.clone() as Arc<dyn meerkat_core::service::SessionService>,
                 #[cfg(feature = "session-store")]
                 persistent_service: Some(service.clone()),
@@ -16520,7 +17359,11 @@ async fn run_agent(
                 publication_actor_witness: Some(publication_actor_witness),
                 session_id: session_id.clone(),
                 runtime_adapter: runtime_adapter.clone(),
-                workgraph_service: Some(scoped_workgraph_service(storage_scope, &persistence)),
+                workgraph_service: Some(scoped_workgraph_service(
+                    storage_scope,
+                    &persistence,
+                    &cli_workgraph_attention_keys(scope).await?,
+                )),
                 event_tx: output_pipeline.event_sender(),
             });
             runtime_adapter
@@ -16531,6 +17374,21 @@ async fn run_agent(
                         format!("runtime executor registration failed: {error}")
                     })
                 })?;
+
+            // Where this run built the persistent surface, that surface's
+            // schedule host delivers into this session through this run's
+            // runtime for as long as the run holds it. The registration ends
+            // when this turn's future does.
+            #[cfg(feature = "mob")]
+            let _surface_run_session = surface_run_sessions.as_ref().map(|sessions| {
+                sessions.register(
+                    session_id.clone(),
+                    CliRunSessionServing {
+                        service: service.clone(),
+                        runtime_adapter: runtime_adapter.clone(),
+                    },
+                )
+            });
 
             #[cfg(feature = "comms")]
             if stdin_events && keep_alive {
@@ -16543,6 +17401,10 @@ async fn run_agent(
                     },
                 ));
             }
+            // Without `comms` no stdin reader starts, so nothing reads the
+            // line format.
+            #[cfg(not(feature = "comms"))]
+            let _ = line_format;
 
             // Post-wave-a: `keep_alive` is now a typed `KeepAlivePolicy`
             // (ttl + mode), not a boolean. The CLI `--keep-alive` flag still
@@ -16890,6 +17752,8 @@ async fn resume_session_with_llm_override(
         log_stage("load_config");
         let (config, config_base_dir) = load_config(scope).await?;
         let (config, runtime_preload_skills) = resolve_runtime_skills(config, skills).await?;
+        // Only the --comms-* overrides change the loaded config.
+        #[cfg_attr(not(feature = "comms"), allow(unused_mut))]
         let mut config = config;
         #[cfg(feature = "comms")]
         comms_overrides.apply_to(&mut config);
@@ -16925,240 +17789,59 @@ async fn resume_session_with_llm_override(
         let (manifest, persistence) = create_persistence_bundle(scope).await?;
         let store = persistence.session_store();
         log_stage("load_persisted");
-        let session = store
-            .load(&session_id)
+        let session = load_cli_resumable_session(store.as_ref(), &session_id)
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to load session: {e}"))?
-            .ok_or_else(|| exit_status::session_not_found(&session_id))?;
-        // A help session continues only on the live session its help entry
-        // point built: refuse the rebuild before anything is composed.
-        meerkat::help::HelpSessionNotResumable::check(&session).map_err(anyhow::Error::new)?;
-        let message_count = session.messages().len();
-        let stored_metadata = session
-            .session_metadata()
-            .ok_or_else(|| anyhow::anyhow!("persisted session {session_id} is missing metadata"))?;
-        // A mob member's session is its mob's to materialize: a standalone
-        // resume would build the member outside its mob, bypassing its wake,
-        // its wiring and its tools. No mob runs in this command's process, so
-        // it is refused typed; deliver to the member through its mob, which
-        // wakes it.
-        if let Some(binding) = stored_metadata.mob_member_binding.as_ref() {
-            return Err(exit_status::typed_failure(
-                meerkat_core::SessionError::Unsupported(format!(
-                    "session {session_id} belongs to member '{}' of mob '{}': deliver to the member through its mob, which wakes it",
-                    binding.member, binding.mob_id
-                )),
-                ToString::to_string,
-            ));
-        }
-        let build_state = session.build_state().unwrap_or_default();
-        let mut tooling = stored_metadata.tooling.clone();
-        let explicit_tooling = if yolo || tools.is_some() {
-            Some(resolve_tool_preset(tools.unwrap_or(ToolPreset::Safe), yolo))
-        } else {
-            None
-        };
-        if let Some(resolved) = explicit_tooling {
-            tooling.builtins =
-                meerkat_core::ToolCategoryOverride::from_effective(resolved.builtins);
-            tooling.shell = meerkat_core::ToolCategoryOverride::from_effective(resolved.shell);
-            tooling.memory = meerkat_core::ToolCategoryOverride::from_effective(resolved.memory);
-            tooling.workgraph =
-                meerkat_core::ToolCategoryOverride::from_effective(resolved.workgraph);
-            tooling.mob = meerkat_core::ToolCategoryOverride::from_effective(resolved.mob);
-        }
-
-        let model_override = if provider.is_some() && model.is_none() {
-            Some(stored_metadata.model.clone())
-        } else {
-            model
-        };
-        let mut limits = build_state
-            .budget_limits
-            .clone()
-            .unwrap_or_else(|| config.budget_limits());
-        if let Some(dur) = duration {
-            limits.max_duration = Some(dur);
-        }
-        if let Some(calls) = max_tool_calls {
-            limits.max_tool_calls = Some(calls);
-        }
-        let budget_override = if has_max_duration || has_max_tool_calls {
-            Some(limits)
-        } else {
-            None
-        };
-
-        let keep_alive_override = (keep_alive || stdin_events).then_some(true);
-        let keep_alive =
-            resolve_keep_alive(keep_alive_override.unwrap_or(stored_metadata.keep_alive))?;
-        log_stage("load_mcp_external_tools");
-
-        // Build factory with flags restored from stored session metadata
-        let project_root = scope.context_root.clone().unwrap_or_else(|| {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            find_project_root(&cwd).unwrap_or(cwd)
-        });
-        let store_path = persistence
-            .store_path()
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or_else(|| realm_store_path(&manifest, scope));
-
-        let mut factory = AgentFactory::new(store_path)
-            .session_store(store.clone())
-            .runtime_root(
-                meerkat_store::realm_paths_in(
-                    &scope.locator.state_root,
-                    scope.locator.realm.as_str(),
-                )
-                .root,
-            )
-            .project_root(project_root.clone())
-            .builtins(tooling.builtins.resolve(config.tools.builtins_enabled))
-            .shell(tooling.shell.resolve(config.tools.shell_enabled))
-            .workgraph(tooling.workgraph.resolve(config.tools.workgraph_enabled))
-            .schedule(config.tools.schedule_enabled)
-            .mob(config.tools.mob_enabled);
-        if let Some(context_root) = scope.context_root.clone() {
-            factory = factory.context_root(context_root);
-        }
-        if let Some(user_root) = scope.user_config_root.clone() {
-            factory = factory.user_config_root(user_root);
-        }
-        let factory = with_cli_confinement(factory, &config, scope, &project_root)?;
-        let host_launch_guard = cli_host_launch_guard(&factory);
-
-        #[cfg(feature = "comms")]
-        let factory = factory.comms(
-            !comms_overrides.disabled
-                && (tooling.comms.resolve(config.tools.comms_enabled)
-                    || keep_alive
-                    || comms_overrides.requires_runtime()),
-        );
-        let (governed_mcp, governed_refused_mcp) = match governed_configured_mcp_servers(
-            &persistence,
-            scope,
-            &config.tools.mcp_servers,
-            factory.host_confinement(),
-        )
-        .await?
-        {
-            Some(governed) => (Some(governed.servers), governed.refused),
-            None => (None, Vec::new()),
-        };
-        let factory = with_governed_mcp_auth(factory, scope, governed_mcp.as_deref(), mcp_auth)?;
-        // The loader's router launches stdio servers inside the factory's
-        // own launch boundary.
-        let mcp_stdio_profile = cli_mcp_stdio_profile(&factory);
-
-        log_stage("build_cli_persistent_service");
-        // Build persistent session service for resume — durable runtime
-        // semantics AND the canonical reconfigure host.
-        //
-        // Resume must not take the hostless path: the factory advertises
-        // `brain_swap` from the same config every other CLI path uses, so a
-        // resumed session would accept the call, commit the request, and never
-        // realize it. Routing through the shared CLI builder is what keeps
-        // resume identical to a fresh run.
-        let schedule_service = persistence.schedule_service();
-        // Whether this host's agents may write a schedule that creates a
-        // session, from the host's own configuration.
-        schedule_service
-            .allow_agent_session_creation(config.tools.agent_schedules_may_create_sessions);
-        #[cfg(feature = "mob")]
-        let run_schedule_service = schedule_service.clone();
-        let default_schedule_tools =
-            Some(Arc::new(ScheduleToolDispatcher::new(schedule_service))
-                as Arc<dyn AgentToolDispatcher>);
-        let default_workgraph_tools = Some(Arc::new(meerkat::WorkGraphToolSurface::new(
-            scoped_workgraph_service(scope, &persistence),
-        )) as Arc<dyn AgentToolDispatcher>);
-        let (service, resume_adapter) = build_cli_runtime_backed_service_waiting_for_mcp(
-            factory,
-            config.clone(),
-            persistence.clone(),
-            config_base_dir.join("config_state.json"),
-            default_schedule_tools,
-            default_workgraph_tools,
-            Some(scope),
-            governed_mcp_wait(governed_mcp.as_deref(), wait_for_mcp),
-        )?;
-
-        log_stage("compose_external_tool_dispatchers");
-        #[cfg(feature = "mob")]
-        let run_mob_tools = if tooling.mob.resolve(config.tools.mob_enabled) {
-            log_stage("get_or_create_mob_persistent_service");
-            let mob_persistent = remember_mob_persistent_service(scope, Arc::clone(&service))?;
-            let run_mob_service: Arc<dyn meerkat_mob::MobSessionService> =
-                Arc::new(MobCliSessionService::new(mob_persistent));
-            let ctx = prepare_run_mob_tools(scope, run_mob_service).await?;
-            // The members of these mobs hold the schedule tools of this
-            // run's schedule service: their schedule writes are judged by
-            // the mobs' own wiring.
-            run_schedule_service.attach_write_judge(Arc::new(
-                meerkat_mob_mcp::MobScheduleWriteJudge::new(&ctx.state),
-            ));
-            if keep_alive {
-                ctx.state.set_detached_completion_delivery(
-                    meerkat_mob_mcp::DetachedCompletionDelivery::Available,
-                );
-                if let Err(error) = ctx.state.bind_continuations(
-                    persistence.runtime_delivery_inbox(),
-                    &persistence.continuation_bindings(),
-                ) {
-                    tracing::warn!(%error, "fork_off and council run in the turn: continuation owner not bound");
-                }
-            }
-            Some(ctx)
-        } else {
-            None
-        };
-        #[cfg(not(feature = "mob"))]
-        let run_mob_tools: Option<()> = None;
-        // Prepare epoch-local bindings before MCP startup so resumed sessions
-        // stage and apply MCP surface lifecycle directly on the session-owned
-        // MeerkatMachine handle.
-        let resume_bindings = resume_adapter
-            .prepare_bindings(session_id.clone())
-            .await
-            .map_err(|e| anyhow::anyhow!("runtime bindings: {e}"))?;
-        #[cfg(feature = "local-authorization")]
-        bind_stock_session_agent(
-            &persistence,
-            &resume_adapter,
+            .map_err(|refusal| refusal.into_command_error(&session_id))?;
+        let CliResumedSessionParts {
+            service,
+            resume_adapter,
+            mcp_adapter,
+            #[cfg(feature = "mob")]
+                run_mob_tools: _run_mob_tools,
+            host_launch_guard,
+            keep_alive,
+            model,
+            max_tokens,
+            build,
+            parsed_labels,
+        } = compose_cli_resumed_session(
             &session_id,
-            governed_mcp.as_deref().unwrap_or_default(),
-        )
-        .await?;
-
-        // Load optional MCP tools immediately before external tool composition so
-        // later early-return windows cannot skip adapter shutdown.
-        let (mcp_external_tools, mcp_adapter) = if governed_mcp.is_some() {
-            (None, None)
-        } else {
-            load_mcp_external_tools(
-                scope,
-                &config.tools.mcp_servers,
+            session,
+            scope,
+            &config,
+            &config_base_dir,
+            &manifest,
+            &persistence,
+            CliResumeOverrides {
+                yolo,
+                tools,
+                provider,
+                model,
+                duration,
+                max_tool_calls,
+                has_max_duration,
+                has_max_tool_calls,
+                keep_alive,
+                stdin_events,
+                comms_overrides: comms_overrides.clone(),
+                hooks_override,
+                merged_provider_params,
+                reasoning_effort,
+                max_tokens,
+                parsed_output_schema,
+                no_web_search,
+                runtime_preload_skills,
+                parsed_app_context,
+                auth_binding,
+                labels,
                 wait_for_mcp,
                 mcp_auth,
-                Some(Arc::clone(resume_bindings.external_tool_surface())),
-                mcp_stdio_profile,
-                Some(&CliMcpRouterOwner::resumed(&session_id, &stored_metadata)),
-            )
-            .await?
-        };
-        // Mob tools now flow through mob_tools (factory pattern), not external_tools.
-        // Only MCP tools remain as external_tools.
-        let external_tools = mcp_external_tools;
-        #[cfg(feature = "mob")]
-        let mob_tools_factory: Option<Arc<dyn meerkat_core::service::MobToolsFactory>> =
-            run_mob_tools.as_ref().map(|ctx| {
-                Arc::new(meerkat_mob_mcp::AgentMobToolSurfaceFactory::new(
-                    Arc::clone(&ctx.state),
-                )) as Arc<dyn meerkat_core::service::MobToolsFactory>
-            });
-        #[cfg(not(feature = "mob"))]
-        let mob_tools_factory: Option<Arc<dyn meerkat_core::service::MobToolsFactory>> = None;
+                llm_override,
+            },
+            None,
+            &log_stage,
+        )
+        .await?;
 
         let output_pipeline = CliOutputPipeline::new(
             stream,
@@ -17174,127 +17857,10 @@ async fn resume_session_with_llm_override(
             cli_run_total_source(keep_alive),
         )?;
 
-        // Wave-c C-12: lift runtime-side preload-skill names into typed
-        // `SkillKey`s (builtin source) before the SessionBuildOptions
-        // construction so a parse error surfaces loud on resume instead
-        // of panicking at the collect site.
-        let resumed_preload_skills: Option<Vec<meerkat_core::skills::SkillKey>> =
-            if runtime_preload_skills.is_empty() {
-                None
-            } else {
-                let keys: Result<Vec<_>, _> = runtime_preload_skills
-                    .into_iter()
-                    .map(|raw| {
-                        meerkat_core::skills::SkillName::parse(&raw)
-                            .map(meerkat_core::skills::SkillKey::builtin)
-                            .map_err(|e| {
-                                anyhow::anyhow!("invalid preloaded skill name `{raw}`: {e}")
-                            })
-                    })
-                    .collect();
-                Some(keys?)
-            };
-
-        let hooks_override =
-            (hooks_override != HookRunOverrides::default()).then_some(hooks_override);
-        let comms_name_override = if cfg!(feature = "comms") && !comms_overrides.disabled {
-            comms_overrides.name.clone().or_else(|| {
-                comms_overrides
-                    .requires_runtime()
-                    .then(|| format!("cli/{session_id}"))
-            })
-        } else {
-            None
-        };
         // A resume-time CLI system prompt is turn input, not recovered session
         // configuration. Keep it outside the recovery/build identity ledger and
         // admit it exactly once with the runtime prompt below.
         let turn_system_prompt = system_prompt;
-        let recovery_overrides = meerkat_core::session_recovery::SurfaceSessionRecoveryOverrides {
-            model: model_override,
-            provider: provider.map(Provider::as_core),
-            provider_params: merged_provider_params
-                .map(meerkat_core::lifecycle::run_primitive::TurnMetadataOverride::Set),
-            // `--reasoning-effort` sets the session's level, and
-            // `--no-reasoning-effort` removes it; neither keeps it.
-            reasoning_effort,
-            max_tokens,
-            output_schema: parsed_output_schema,
-            keep_alive: keep_alive_override,
-            comms_name: comms_name_override,
-            peer_meta: comms_overrides.peer_meta,
-            hooks_override,
-            budget_limits: budget_override,
-            override_builtins: explicit_tooling.map(|resolved| resolved.builtins),
-            override_shell: explicit_tooling.map(|resolved| resolved.shell),
-            override_memory: explicit_tooling.map(|resolved| resolved.memory),
-            override_workgraph: explicit_tooling.map(|resolved| resolved.workgraph),
-            override_mob: explicit_tooling.map(|resolved| resolved.mob),
-            override_web_search: if no_web_search { Some(false) } else { None },
-            preload_skills: resumed_preload_skills,
-            app_context: parsed_app_context,
-            ..Default::default()
-        };
-        // A resume that names the reasoning effort level in two places that
-        // disagree is the caller's request. The recovery applies this rule
-        // too, but reports its refusal as text; asked here first, with the
-        // same inputs, the typed refusal stays in the error chain and the
-        // command exits as an invalid request, as on a new session.
-        meerkat_core::resolve_session_provider_params(
-            stored_metadata.provider_params.as_ref(),
-            recovery_overrides
-                .provider_params
-                .as_ref()
-                .map(meerkat_core::lifecycle::run_primitive::TurnMetadataOverride::as_ref),
-            recovery_overrides.reasoning_effort.clone(),
-        )
-        .map_err(anyhow::Error::new)?;
-        let recovered = meerkat_core::session_recovery::build_recovered_session(
-            session,
-            &recovery_overrides,
-            meerkat_core::session_recovery::SurfaceSessionRecoveryContext {
-                realm_id: Some(scope.locator.realm.clone()),
-                instance_id: scope.instance_id.clone(),
-                backend: Some(manifest.backend.as_str().to_string()),
-                config_generation: stored_metadata.config_generation,
-                ..Default::default()
-            },
-        )
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let model = recovered.model;
-        let max_tokens = recovered.max_tokens;
-        let keep_alive = resolve_keep_alive(recovered.keep_alive)?;
-        let mut build = recovered.build;
-        build.external_tools = external_tools;
-        // Recovery leaves the declarative servers empty; a governed resume
-        // re-supplies the effective set for the factory to authorize.
-        if let Some(servers) = governed_mcp {
-            build.mcp_servers = servers;
-        }
-        build.refused_mcp_servers = governed_refused_mcp;
-        build.llm_client_override =
-            llm_override.map(meerkat::encode_llm_client_override_for_service);
-        build.runtime_build_mode = meerkat_core::RuntimeBuildMode::SessionOwned(resume_bindings);
-        if let Some(auth_binding) = auth_binding {
-            build.auth_binding = Some(auth_binding);
-        }
-        build.mob_tools = mob_tools_factory;
-
-        let parsed_labels = if labels.is_empty() {
-            None
-        } else {
-            Some(std::collections::BTreeMap::from_iter(labels))
-        };
-        meerkat::surface::validate_raw_labels(parsed_labels.as_ref())
-            .map_err(|e| anyhow::anyhow!(e))?;
-
-        tracing::info!(
-            "Resuming session {} with {} messages (provider: {:?}, model: {})",
-            session_id,
-            message_count,
-            build.provider,
-            model
-        );
 
         #[cfg(feature = "comms")]
         let mut stdin_reader_handle: Option<tokio::task::JoinHandle<()>> = None;
@@ -17304,23 +17870,19 @@ async fn resume_session_with_llm_override(
             // staged in the build config. The service builds the agent (which picks up
             // the resume_session), runs the first turn, and returns RunResult.
             log_stage("service.create_session(start)");
-            let create_result = service
-                .create_session(CreateSessionRequest {
-                    injected_context: Vec::new(),
-                    model,
-                    prompt: prompt.clone().into(),
-                    system_prompt: meerkat_core::SystemPromptOverride::Inherit,
-                    max_tokens,
-                    event_tx: output_pipeline.event_sender(),
-
-                    // Always defer — runtime adapter handles execution.
-                    initial_turn: meerkat_core::service::InitialTurnPolicy::Defer,
-                    deferred_prompt_policy: DeferredPromptPolicy::Discard,
-                    build: Some(build),
-                    labels: parsed_labels,
-                })
-                .await
-                .map_err(session_err_to_anyhow)?;
+            let create_result = start_cli_resumed_session(
+                &service,
+                &resume_adapter,
+                scope,
+                &persistence,
+                model,
+                prompt.clone(),
+                max_tokens,
+                output_pipeline.event_sender(),
+                build,
+                parsed_labels,
+            )
+            .await?;
 
             let additional_instructions = if instructions.is_empty() {
                 None
@@ -17330,33 +17892,6 @@ async fn resume_session_with_llm_override(
 
             // Route through runtime adapter (same pattern as run command)
             let session_id = create_result.session_id.clone();
-            let publication_actor_witness = service
-                .live_session_actor_witness(&session_id)
-                .await
-                .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "resumed session {session_id} has no exact live actor publication authority"
-                )
-            })?;
-            let executor = Box::new(CliRuntimeExecutor {
-                service: service.clone() as Arc<dyn meerkat_core::service::SessionService>,
-                #[cfg(feature = "session-store")]
-                persistent_service: Some(service.clone()),
-                #[cfg(feature = "session-store")]
-                publication_actor_witness: Some(publication_actor_witness),
-                session_id: session_id.clone(),
-                runtime_adapter: resume_adapter.clone(),
-                workgraph_service: Some(scoped_workgraph_service(scope, &persistence)),
-                event_tx: output_pipeline.event_sender(),
-            });
-            resume_adapter
-                .register_session_with_executor(session_id.clone(), executor)
-                .await
-                .map_err(|error| {
-                    exit_status::typed_failure(error, |error| {
-                        format!("runtime executor registration failed: {error}")
-                    })
-                })?;
 
             #[cfg(feature = "comms")]
             if stdin_events && keep_alive {
@@ -17369,6 +17904,10 @@ async fn resume_session_with_llm_override(
                     },
                 ));
             }
+            // Without `comms` no stdin reader starts, so nothing reads the
+            // line format.
+            #[cfg(not(feature = "comms"))]
+            let _ = line_format;
 
             // Post-wave-a: `keep_alive` is typed `KeepAlivePolicy`, and
             // `additional_instructions` is typed `Vec<TurnInstruction>`.
@@ -17532,6 +18071,603 @@ async fn resume_session_with_llm_override(
     }
 }
 
+/// Why a stored session is not resumed, before anything is composed for it.
+#[cfg(feature = "session-store")]
+enum CliResumeLoadRefusal {
+    /// The store did not answer the load.
+    Load(meerkat::SessionStoreError),
+    /// The store holds no such session.
+    NotFound,
+    /// A help session continues only on the live session its help entry
+    /// point built.
+    Help(meerkat::help::HelpSessionNotResumable),
+    /// The stored record holds no session metadata.
+    MissingMetadata,
+    /// A mob member's session is its mob's to materialize.
+    MobMember { member: String, mob_id: String },
+}
+
+#[cfg(feature = "session-store")]
+impl CliResumeLoadRefusal {
+    /// The error `rkat resume` exits with, as before the load had a type.
+    fn into_command_error(self, session_id: &SessionId) -> anyhow::Error {
+        match self {
+            Self::Load(e) => anyhow::anyhow!("Failed to load session: {e}"),
+            Self::NotFound => exit_status::session_not_found(session_id),
+            Self::Help(refusal) => anyhow::Error::new(refusal),
+            Self::MissingMetadata => {
+                anyhow::anyhow!("persisted session {session_id} is missing metadata")
+            }
+            Self::MobMember { member, mob_id } => exit_status::typed_failure(
+                meerkat_core::SessionError::Unsupported(format!(
+                    "session {session_id} belongs to member '{member}' of mob '{mob_id}': deliver to the member through its mob, which wakes it"
+                )),
+                ToString::to_string,
+            ),
+        }
+    }
+}
+
+/// Load a stored session for a resume and refuse the ones that are not
+/// resumed standalone, in the order `rkat resume` always asked: the load
+/// itself, a session the store does not hold, a help session, a record with
+/// no session metadata, a mob member's session.
+#[cfg(feature = "session-store")]
+async fn load_cli_resumable_session(
+    store: &dyn meerkat::SessionStore,
+    session_id: &SessionId,
+) -> Result<Session, CliResumeLoadRefusal> {
+    let session = store
+        .load(session_id)
+        .await
+        .map_err(CliResumeLoadRefusal::Load)?
+        .ok_or(CliResumeLoadRefusal::NotFound)?;
+    // A help session continues only on the live session its help entry
+    // point built: refuse the rebuild before anything is composed.
+    meerkat::help::HelpSessionNotResumable::check(&session).map_err(CliResumeLoadRefusal::Help)?;
+    let stored_metadata = session
+        .session_metadata()
+        .ok_or(CliResumeLoadRefusal::MissingMetadata)?;
+    // A mob member's session is its mob's to materialize: a standalone
+    // resume would build the member outside its mob, bypassing its wake,
+    // its wiring and its tools. No mob runs in this command's process, so
+    // it is refused typed; deliver to the member through its mob, which
+    // wakes it.
+    if let Some(binding) = stored_metadata.mob_member_binding.as_ref() {
+        return Err(CliResumeLoadRefusal::MobMember {
+            member: binding.member.clone(),
+            mob_id: binding.mob_id.clone(),
+        });
+    }
+    Ok(session)
+}
+
+/// What a resume supplies beyond the stored session's own facts: the
+/// command's flags. A resume that supplies nothing leaves every field at
+/// its empty value.
+#[cfg(feature = "session-store")]
+struct CliResumeOverrides {
+    yolo: bool,
+    tools: Option<ToolPreset>,
+    provider: Option<Provider>,
+    model: Option<String>,
+    duration: Option<Duration>,
+    max_tool_calls: Option<usize>,
+    has_max_duration: bool,
+    has_max_tool_calls: bool,
+    keep_alive: bool,
+    stdin_events: bool,
+    comms_overrides: CommsOverrides,
+    hooks_override: HookRunOverrides,
+    merged_provider_params: Option<meerkat_core::lifecycle::run_primitive::ProviderParamsOverride>,
+    reasoning_effort: Option<
+        meerkat_core::lifecycle::run_primitive::TurnMetadataOverride<
+            meerkat_core::model_profile::capabilities::EffortLevel,
+        >,
+    >,
+    max_tokens: Option<u32>,
+    parsed_output_schema: Option<OutputSchema>,
+    no_web_search: bool,
+    runtime_preload_skills: Vec<String>,
+    parsed_app_context: Option<serde_json::Value>,
+    auth_binding: Option<AuthBindingRef>,
+    labels: Vec<(String, String)>,
+    wait_for_mcp: bool,
+    mcp_auth: CliMcpAuthMode,
+    llm_override: Option<Arc<dyn meerkat_client::LlmClient>>,
+}
+
+/// A stored session composed for a resume, up to its create: the session
+/// service and runtime it will live in, what must stay alive beside it,
+/// and the request its create takes.
+#[cfg(feature = "session-store")]
+struct CliResumedSessionParts {
+    service: Arc<CliPersistentService>,
+    resume_adapter: Arc<meerkat_runtime::MeerkatMachine>,
+    mcp_adapter: Option<Arc<McpRouterAdapter>>,
+    #[cfg(feature = "mob")]
+    run_mob_tools: Option<RunMobToolsContext>,
+    host_launch_guard: Option<Arc<meerkat_core::confinement::UntrustedPathFn>>,
+    keep_alive: bool,
+    model: String,
+    max_tokens: Option<u32>,
+    build: SessionBuildOptions,
+    parsed_labels: Option<std::collections::BTreeMap<String, String>>,
+}
+
+/// Compose a stored session for a resume: the factory with the session's
+/// stored tool flags, the realm's governed MCP servers, the session service
+/// and runtime, the mob tools, the session's runtime bindings and its stock
+/// agent binding, the MCP tools, and the build recovered from the session's
+/// own facts under `overrides`. `rkat resume` composes with its flags; a
+/// schedule host that makes a stored session live for a due delivery
+/// composes with none, so the session is bound and served as the same
+/// session resumed by hand.
+///
+/// `host_workgraph` is the WorkGraph service of the schedule host that
+/// makes the session live. `persistence` is a bundle of the session's own,
+/// and its WorkGraph store is a second opening of the realm's: the timer a
+/// schedule host lends is on the store the host opened. With the host's
+/// service the session's WorkGraph tools stand on that store, so a turn of
+/// a session made live is offered `workgraph_wait` as a session the host
+/// built is. `rkat resume` passes `None`: it runs no schedule host, and its
+/// tools stand on its own bundle's store.
+#[cfg(feature = "session-store")]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn compose_cli_resumed_session(
+    session_id: &SessionId,
+    session: Session,
+    scope: &RuntimeScope,
+    config: &Config,
+    config_base_dir: &std::path::Path,
+    manifest: &meerkat_store::RealmManifest,
+    persistence: &PersistenceBundle,
+    overrides: CliResumeOverrides,
+    host_workgraph: Option<&meerkat::WorkGraphService>,
+    log_stage: &(dyn Fn(&str) + Sync),
+) -> anyhow::Result<CliResumedSessionParts> {
+    let CliResumeOverrides {
+        yolo,
+        tools,
+        provider,
+        model,
+        duration,
+        max_tool_calls,
+        has_max_duration,
+        has_max_tool_calls,
+        keep_alive,
+        stdin_events,
+        comms_overrides,
+        hooks_override,
+        merged_provider_params,
+        reasoning_effort,
+        max_tokens,
+        parsed_output_schema,
+        no_web_search,
+        runtime_preload_skills,
+        parsed_app_context,
+        auth_binding,
+        labels,
+        wait_for_mcp,
+        mcp_auth,
+        llm_override,
+    } = overrides;
+    let store = persistence.session_store();
+    let message_count = session.messages().len();
+    let stored_metadata = session
+        .session_metadata()
+        .ok_or_else(|| anyhow::anyhow!("persisted session {session_id} is missing metadata"))?;
+    let build_state = session.build_state().unwrap_or_default();
+    let mut tooling = stored_metadata.tooling.clone();
+    let explicit_tooling = if yolo || tools.is_some() {
+        Some(resolve_tool_preset(tools.unwrap_or(ToolPreset::Safe), yolo))
+    } else {
+        None
+    };
+    if let Some(resolved) = explicit_tooling {
+        tooling.builtins = meerkat_core::ToolCategoryOverride::from_effective(resolved.builtins);
+        tooling.shell = meerkat_core::ToolCategoryOverride::from_effective(resolved.shell);
+        tooling.memory = meerkat_core::ToolCategoryOverride::from_effective(resolved.memory);
+        tooling.workgraph = meerkat_core::ToolCategoryOverride::from_effective(resolved.workgraph);
+        tooling.mob = meerkat_core::ToolCategoryOverride::from_effective(resolved.mob);
+    }
+
+    let model_override = if provider.is_some() && model.is_none() {
+        Some(stored_metadata.model.clone())
+    } else {
+        model
+    };
+    let mut limits = build_state
+        .budget_limits
+        .clone()
+        .unwrap_or_else(|| config.budget_limits());
+    if let Some(dur) = duration {
+        limits.max_duration = Some(dur);
+    }
+    if let Some(calls) = max_tool_calls {
+        limits.max_tool_calls = Some(calls);
+    }
+    let budget_override = if has_max_duration || has_max_tool_calls {
+        Some(limits)
+    } else {
+        None
+    };
+
+    let keep_alive_override = (keep_alive || stdin_events).then_some(true);
+    let keep_alive = resolve_keep_alive(keep_alive_override.unwrap_or(stored_metadata.keep_alive))?;
+    // Only the comms runtime and the mob tools read the resolved value.
+    #[cfg(not(any(feature = "comms", feature = "mob")))]
+    let _ = keep_alive;
+    log_stage("load_mcp_external_tools");
+
+    // Build factory with flags restored from stored session metadata
+    let project_root = scope.context_root.clone().unwrap_or_else(|| {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        find_project_root(&cwd).unwrap_or(cwd)
+    });
+    let store_path = persistence
+        .store_path()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| realm_store_path(manifest, scope));
+
+    let mut factory = AgentFactory::new(store_path)
+        .session_store(store.clone())
+        .runtime_root(
+            meerkat_store::realm_paths_in(&scope.locator.state_root, scope.locator.realm.as_str())
+                .root,
+        )
+        .project_root(project_root.clone())
+        .builtins(tooling.builtins.resolve(config.tools.builtins_enabled))
+        .shell(tooling.shell.resolve(config.tools.shell_enabled))
+        .workgraph(tooling.workgraph.resolve(config.tools.workgraph_enabled))
+        .schedule(config.tools.schedule_enabled)
+        .mob(config.tools.mob_enabled);
+    if let Some(context_root) = scope.context_root.clone() {
+        factory = factory.context_root(context_root);
+    }
+    if let Some(user_root) = scope.user_config_root.clone() {
+        factory = factory.user_config_root(user_root);
+    }
+    let factory = with_cli_confinement(factory, config, scope, &project_root)?;
+    let host_launch_guard = cli_host_launch_guard(&factory);
+
+    #[cfg(feature = "comms")]
+    let factory = factory.comms(
+        !comms_overrides.disabled
+            && (tooling.comms.resolve(config.tools.comms_enabled)
+                || keep_alive
+                || comms_overrides.requires_runtime()),
+    );
+    let (governed_mcp, governed_refused_mcp) = match governed_configured_mcp_servers(
+        persistence,
+        scope,
+        &config.tools.mcp_servers,
+        factory.host_confinement(),
+    )
+    .await?
+    {
+        Some(governed) => (Some(governed.servers), governed.refused),
+        None => (None, Vec::new()),
+    };
+    let factory = with_governed_mcp_auth(factory, scope, governed_mcp.as_deref(), mcp_auth)?;
+    // The loader's router launches stdio servers inside the factory's
+    // own launch boundary.
+    let mcp_stdio_profile = cli_mcp_stdio_profile(&factory);
+
+    log_stage("build_cli_persistent_service");
+    // Build persistent session service for resume — durable runtime
+    // semantics AND the canonical reconfigure host.
+    //
+    // Resume must not take the hostless path: the factory advertises
+    // `brain_swap` from the same config every other CLI path uses, so a
+    // resumed session would accept the call, commit the request, and never
+    // realize it. Routing through the shared CLI builder is what keeps
+    // resume identical to a fresh run.
+    let schedule_service = persistence.schedule_service();
+    // Whether this host's agents may write a schedule that creates a
+    // session, from the host's own configuration.
+    schedule_service.allow_agent_session_creation(config.tools.agent_schedules_may_create_sessions);
+    #[cfg(feature = "mob")]
+    let run_schedule_service = schedule_service.clone();
+    let default_schedule_tools = Some(
+        Arc::new(ScheduleToolDispatcher::new(schedule_service)) as Arc<dyn AgentToolDispatcher>
+    );
+    let workgraph_service = match host_workgraph.cloned() {
+        Some(service) => service,
+        None => scoped_workgraph_service(
+            scope,
+            persistence,
+            &cli_workgraph_attention_keys(scope).await?,
+        ),
+    };
+    let default_workgraph_tools = Some(Arc::new(meerkat::WorkGraphToolSurface::new(
+        workgraph_service,
+    )) as Arc<dyn AgentToolDispatcher>);
+    let (service, resume_adapter) = build_cli_runtime_backed_service_waiting_for_mcp(
+        factory,
+        config.clone(),
+        persistence.clone(),
+        config_base_dir.join("config_state.json"),
+        default_schedule_tools,
+        default_workgraph_tools,
+        Some(scope),
+        governed_mcp_wait(governed_mcp.as_deref(), wait_for_mcp),
+    )?;
+
+    log_stage("compose_external_tool_dispatchers");
+    #[cfg(feature = "mob")]
+    let run_mob_tools = if tooling.mob.resolve(config.tools.mob_enabled) {
+        log_stage("get_or_create_mob_persistent_service");
+        let mob_persistent = remember_mob_persistent_service(scope, Arc::clone(&service))?;
+        let run_mob_service: Arc<dyn meerkat_mob::MobSessionService> =
+            Arc::new(MobCliSessionService::new(mob_persistent));
+        let ctx = prepare_run_mob_tools(scope, run_mob_service).await?;
+        // The members of these mobs hold the schedule tools of this
+        // run's schedule service: their schedule writes are judged by
+        // the mobs' own wiring.
+        run_schedule_service.attach_write_judge(Arc::new(
+            meerkat_mob_mcp::MobScheduleWriteJudge::new(&ctx.state),
+        ));
+        if keep_alive {
+            ctx.state.set_detached_completion_delivery(
+                meerkat_mob_mcp::DetachedCompletionDelivery::Available,
+            );
+            if let Err(error) = ctx.state.bind_continuations(
+                persistence.runtime_delivery_inbox(),
+                &persistence.continuation_bindings(),
+            ) {
+                tracing::warn!(%error, "fork_off and council run in the turn: continuation owner not bound");
+            }
+        }
+        Some(ctx)
+    } else {
+        None
+    };
+    // Prepare epoch-local bindings before MCP startup so resumed sessions
+    // stage and apply MCP surface lifecycle directly on the session-owned
+    // MeerkatMachine handle.
+    let resume_bindings = resume_adapter
+        .prepare_bindings(session_id.clone())
+        .await
+        .map_err(|e| anyhow::anyhow!("runtime bindings: {e}"))?;
+    #[cfg(feature = "local-authorization")]
+    bind_stock_session_agent(
+        persistence,
+        &resume_adapter,
+        session_id,
+        governed_mcp.as_deref().unwrap_or_default(),
+    )
+    .await?;
+
+    // Load optional MCP tools immediately before external tool composition so
+    // later early-return windows cannot skip adapter shutdown.
+    let (mcp_external_tools, mcp_adapter) = if governed_mcp.is_some() {
+        (None, None)
+    } else {
+        load_mcp_external_tools(
+            scope,
+            &config.tools.mcp_servers,
+            wait_for_mcp,
+            mcp_auth,
+            Some(Arc::clone(resume_bindings.external_tool_surface())),
+            mcp_stdio_profile,
+            Some(&CliMcpRouterOwner::resumed(session_id, &stored_metadata)),
+        )
+        .await?
+    };
+    // Mob tools now flow through mob_tools (factory pattern), not external_tools.
+    // Only MCP tools remain as external_tools.
+    let external_tools = mcp_external_tools;
+    #[cfg(feature = "mob")]
+    let mob_tools_factory: Option<Arc<dyn meerkat_core::service::MobToolsFactory>> =
+        run_mob_tools.as_ref().map(|ctx| {
+            Arc::new(meerkat_mob_mcp::AgentMobToolSurfaceFactory::new(
+                Arc::clone(&ctx.state),
+            )) as Arc<dyn meerkat_core::service::MobToolsFactory>
+        });
+    #[cfg(not(feature = "mob"))]
+    let mob_tools_factory: Option<Arc<dyn meerkat_core::service::MobToolsFactory>> = None;
+
+    // Wave-c C-12: lift runtime-side preload-skill names into typed
+    // `SkillKey`s (builtin source) before the SessionBuildOptions
+    // construction so a parse error surfaces loud on resume instead
+    // of panicking at the collect site.
+    let resumed_preload_skills: Option<Vec<meerkat_core::skills::SkillKey>> =
+        if runtime_preload_skills.is_empty() {
+            None
+        } else {
+            let keys: Result<Vec<_>, _> = runtime_preload_skills
+                .into_iter()
+                .map(|raw| {
+                    meerkat_core::skills::SkillName::parse(&raw)
+                        .map(meerkat_core::skills::SkillKey::builtin)
+                        .map_err(|e| anyhow::anyhow!("invalid preloaded skill name `{raw}`: {e}"))
+                })
+                .collect();
+            Some(keys?)
+        };
+
+    let hooks_override = (hooks_override != HookRunOverrides::default()).then_some(hooks_override);
+    let comms_name_override = if cfg!(feature = "comms") && !comms_overrides.disabled {
+        comms_overrides.name.clone().or_else(|| {
+            comms_overrides
+                .requires_runtime()
+                .then(|| format!("cli/{session_id}"))
+        })
+    } else {
+        None
+    };
+    let recovery_overrides = meerkat_core::session_recovery::SurfaceSessionRecoveryOverrides {
+        model: model_override,
+        provider: provider.map(Provider::as_core),
+        provider_params: merged_provider_params
+            .map(meerkat_core::lifecycle::run_primitive::TurnMetadataOverride::Set),
+        // `--reasoning-effort` sets the session's level, and
+        // `--no-reasoning-effort` removes it; neither keeps it.
+        reasoning_effort,
+        max_tokens,
+        output_schema: parsed_output_schema,
+        keep_alive: keep_alive_override,
+        comms_name: comms_name_override,
+        peer_meta: comms_overrides.peer_meta,
+        hooks_override,
+        budget_limits: budget_override,
+        override_builtins: explicit_tooling.map(|resolved| resolved.builtins),
+        override_shell: explicit_tooling.map(|resolved| resolved.shell),
+        override_memory: explicit_tooling.map(|resolved| resolved.memory),
+        override_workgraph: explicit_tooling.map(|resolved| resolved.workgraph),
+        override_mob: explicit_tooling.map(|resolved| resolved.mob),
+        override_web_search: if no_web_search { Some(false) } else { None },
+        preload_skills: resumed_preload_skills,
+        app_context: parsed_app_context,
+        ..Default::default()
+    };
+    // A resume that names the reasoning effort level in two places that
+    // disagree is the caller's request. The recovery applies this rule
+    // too, but reports its refusal as text; asked here first, with the
+    // same inputs, the typed refusal stays in the error chain and the
+    // command exits as an invalid request, as on a new session.
+    meerkat_core::resolve_session_provider_params(
+        stored_metadata.provider_params.as_ref(),
+        recovery_overrides
+            .provider_params
+            .as_ref()
+            .map(meerkat_core::lifecycle::run_primitive::TurnMetadataOverride::as_ref),
+        recovery_overrides.reasoning_effort.clone(),
+    )
+    .map_err(anyhow::Error::new)?;
+    let recovered = meerkat_core::session_recovery::build_recovered_session(
+        session,
+        &recovery_overrides,
+        meerkat_core::session_recovery::SurfaceSessionRecoveryContext {
+            realm_id: Some(scope.locator.realm.clone()),
+            instance_id: scope.instance_id.clone(),
+            backend: Some(manifest.backend.as_str().to_string()),
+            config_generation: stored_metadata.config_generation,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let model = recovered.model;
+    let max_tokens = recovered.max_tokens;
+    let keep_alive = resolve_keep_alive(recovered.keep_alive)?;
+    let mut build = recovered.build;
+    build.external_tools = external_tools;
+    // Recovery leaves the declarative servers empty; a governed resume
+    // re-supplies the effective set for the factory to authorize.
+    if let Some(servers) = governed_mcp {
+        build.mcp_servers = servers;
+    }
+    build.refused_mcp_servers = governed_refused_mcp;
+    build.llm_client_override = llm_override.map(meerkat::encode_llm_client_override_for_service);
+    build.runtime_build_mode = meerkat_core::RuntimeBuildMode::SessionOwned(resume_bindings);
+    if let Some(auth_binding) = auth_binding {
+        build.auth_binding = Some(auth_binding);
+    }
+    build.mob_tools = mob_tools_factory;
+
+    let parsed_labels = if labels.is_empty() {
+        None
+    } else {
+        Some(std::collections::BTreeMap::from_iter(labels))
+    };
+    meerkat::surface::validate_raw_labels(parsed_labels.as_ref())
+        .map_err(|e| anyhow::anyhow!(e))?;
+
+    tracing::info!(
+        "Resuming session {} with {} messages (provider: {:?}, model: {})",
+        session_id,
+        message_count,
+        build.provider,
+        model
+    );
+
+    Ok(CliResumedSessionParts {
+        service,
+        resume_adapter,
+        mcp_adapter,
+        #[cfg(feature = "mob")]
+        run_mob_tools,
+        host_launch_guard,
+        keep_alive,
+        model,
+        max_tokens,
+        build,
+        parsed_labels,
+    })
+}
+
+/// Create a composed resumed session with its first turn deferred, and
+/// register the CLI's runtime executor for it with its runtime. Nothing is
+/// admitted here: the caller admits the turn's input through the runtime.
+#[cfg(feature = "session-store")]
+#[allow(clippy::too_many_arguments)]
+async fn start_cli_resumed_session(
+    service: &Arc<CliPersistentService>,
+    resume_adapter: &Arc<meerkat_runtime::MeerkatMachine>,
+    scope: &RuntimeScope,
+    persistence: &PersistenceBundle,
+    model: String,
+    prompt: String,
+    max_tokens: Option<u32>,
+    event_tx: Option<mpsc::Sender<EventEnvelope<AgentEvent>>>,
+    build: SessionBuildOptions,
+    parsed_labels: Option<std::collections::BTreeMap<String, String>>,
+) -> anyhow::Result<meerkat_core::RunResult> {
+    let create_result = service
+        .create_session(CreateSessionRequest {
+            injected_context: Vec::new(),
+            model,
+            prompt: prompt.into(),
+            system_prompt: meerkat_core::SystemPromptOverride::Inherit,
+            max_tokens,
+            event_tx: event_tx.clone(),
+
+            // Always defer — runtime adapter handles execution.
+            initial_turn: meerkat_core::service::InitialTurnPolicy::Defer,
+            deferred_prompt_policy: DeferredPromptPolicy::Discard,
+            build: Some(build),
+            labels: parsed_labels,
+        })
+        .await
+        .map_err(session_err_to_anyhow)?;
+
+    let session_id = create_result.session_id.clone();
+    let publication_actor_witness = service
+        .live_session_actor_witness(&session_id)
+        .await
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "resumed session {session_id} has no exact live actor publication authority"
+            )
+        })?;
+    let executor = Box::new(CliRuntimeExecutor {
+        stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch::default(),
+        service: service.clone() as Arc<dyn meerkat_core::service::SessionService>,
+        #[cfg(feature = "session-store")]
+        persistent_service: Some(service.clone()),
+        #[cfg(feature = "session-store")]
+        publication_actor_witness: Some(publication_actor_witness),
+        session_id: session_id.clone(),
+        runtime_adapter: resume_adapter.clone(),
+        workgraph_service: Some(scoped_workgraph_service(
+            scope,
+            persistence,
+            &cli_workgraph_attention_keys(scope).await?,
+        )),
+        event_tx,
+    });
+    resume_adapter
+        .register_session_with_executor(session_id.clone(), executor)
+        .await
+        .map_err(|error| {
+            exit_status::typed_failure(error, |error| {
+                format!("runtime executor registration failed: {error}")
+            })
+        })?;
+    Ok(create_result)
+}
+
 #[cfg(feature = "session-store")]
 async fn build_cli_persistent_service(
     scope: &RuntimeScope,
@@ -17569,6 +18705,27 @@ async fn get_or_create_cli_persistent_surface_from_bundle(
     config: Config,
     manifest: meerkat_store::RealmManifest,
     persistence: PersistenceBundle,
+) -> anyhow::Result<Arc<CliPersistentSurfaceState>> {
+    get_or_create_cli_persistent_surface_from_bundle_with_resume_seams(
+        scope,
+        config,
+        manifest,
+        persistence,
+        CliScheduledResumeSeams::default(),
+    )
+    .await
+}
+
+/// [`get_or_create_cli_persistent_surface_from_bundle`] with what a test
+/// puts in the way of the schedule host's resume of a stored session; rkat
+/// passes the default.
+#[cfg(feature = "session-store")]
+async fn get_or_create_cli_persistent_surface_from_bundle_with_resume_seams(
+    scope: &RuntimeScope,
+    config: Config,
+    manifest: meerkat_store::RealmManifest,
+    persistence: PersistenceBundle,
+    resume_seams: CliScheduledResumeSeams,
 ) -> anyhow::Result<Arc<CliPersistentSurfaceState>> {
     if let Some(existing) = cached_cli_persistent_surface(scope)? {
         return Ok(existing);
@@ -17615,10 +18772,20 @@ async fn get_or_create_cli_persistent_surface_from_bundle(
     let default_schedule_tools = Some(Arc::new(ScheduleToolDispatcher::new(
         schedule_service.clone(),
     )) as Arc<dyn AgentToolDispatcher>);
-    let workgraph_service = scoped_workgraph_service(scope, &persistence);
-    let default_workgraph_tools = Some(Arc::new(meerkat::WorkGraphToolSurface::new(
+    let workgraph_service = scoped_workgraph_service(
+        scope,
+        &persistence,
+        &cli_workgraph_attention_keys(scope).await?,
+    );
+    // The store this host's agents' WorkGraph tools write to: while the
+    // schedule host runs, it lends that store its timer.
+    let workgraph_store = persistence.workgraph_store();
+    // The realm's stored session records, as the schedule host reads them
+    // to say how a session a wake is owed to stands.
+    let stored_sessions = persistence.session_store();
+    let default_workgraph_tools = Some(meerkat::surface::session_workgraph_tools(
         workgraph_service.clone(),
-    )) as Arc<dyn AgentToolDispatcher>);
+    ));
     let (service, runtime_adapter) = build_cli_runtime_backed_service_with_defaults(
         factory,
         config,
@@ -17635,6 +18802,10 @@ async fn get_or_create_cli_persistent_surface_from_bundle(
         state: tokio::sync::Mutex::new(None),
         schedule_service: Some(schedule_service.clone()),
     });
+    let run_sessions = Arc::new(CliRunSessions::default());
+    let resumed_sessions = Arc::new(CliHostResumedSessions::default());
+    #[cfg(test)]
+    let mut schedule_session_host: Option<Arc<dyn SurfaceScheduleSessionHost>> = None;
     let schedule_host = if schedule_host_supported(schedule_service.store().kind()) {
         #[cfg(all(feature = "mob", feature = "session-store"))]
         let mob_host = build_cli_schedule_mob_host(
@@ -17653,13 +18824,36 @@ async fn get_or_create_cli_persistent_surface_from_bundle(
         let session_host: Arc<dyn SurfaceScheduleSessionHost> = Arc::new(CliScheduleSessionHost {
             service: Arc::clone(&service),
             runtime_adapter: Arc::clone(&runtime_adapter),
-            workgraph_service,
+            workgraph_service: workgraph_service.clone(),
+            stored_sessions,
+            run_sessions: Arc::clone(&run_sessions),
+            resume: CliScheduledResume {
+                scope: scope.clone(),
+                seams: resume_seams,
+            },
+            resumed: Arc::clone(&resumed_sessions),
         });
-        let shared_adapter = Arc::new(SharedScheduleTargetAdapter::new(
-            schedule_service.clone(),
-            session_host,
-            mob_host,
-        ));
+        #[cfg(test)]
+        {
+            schedule_session_host = Some(Arc::clone(&session_host));
+        }
+        // The host serves the waits of that store: a wait an agent opens
+        // ends at its deadline, and its wake is delivered through this
+        // host's session and mob hosts.
+        let shared_adapter = Arc::new(
+            cli_schedule_target_adapter(
+                schedule_service.clone(),
+                session_host,
+                mob_host,
+                CliScheduleWakeReader {
+                    workgraph_service,
+                    service: Arc::clone(&service),
+                    run_sessions: Arc::clone(&run_sessions),
+                    resumed: Arc::clone(&resumed_sessions),
+                },
+            )
+            .with_workgraph_waits(workgraph_store),
+        );
         Some(spawn_schedule_host(
             schedule_service,
             shared_adapter,
@@ -17676,6 +18870,11 @@ async fn get_or_create_cli_persistent_surface_from_bundle(
             runtime_adapter,
             #[cfg(all(feature = "mob", feature = "session-store"))]
             mob_state_cache,
+            run_sessions,
+            #[cfg(test)]
+            resumed_sessions,
+            #[cfg(test)]
+            schedule_session_host,
             _schedule_host: schedule_host,
         }),
     )
@@ -17720,7 +18919,101 @@ struct CliPersistentSurfaceState {
     runtime_adapter: Arc<meerkat_runtime::MeerkatMachine>,
     #[cfg(all(feature = "mob", feature = "session-store"))]
     mob_state_cache: Arc<CliMobStateCache>,
+    /// The sessions a run of this process holds live in its own
+    /// composition; the schedule host delivers into those through the run.
+    run_sessions: Arc<CliRunSessions>,
+    /// The stored sessions the schedule host made live for a delivery. The
+    /// schedule host holds them; this handle is the tests' read of them.
+    #[cfg(test)]
+    resumed_sessions: Arc<CliHostResumedSessions>,
+    /// The session host of the schedule host, where one runs: the tests'
+    /// way to ask it what it states about a session.
+    #[cfg(test)]
+    schedule_session_host: Option<Arc<dyn SurfaceScheduleSessionHost>>,
     _schedule_host: Option<meerkat::surface::ScheduleHostHandle>,
+}
+
+/// What serves a session an `rkat run` of this process holds live: the
+/// run's own session service and runtime, where the session and its
+/// executor are registered.
+#[cfg(feature = "session-store")]
+#[derive(Clone)]
+struct CliRunSessionServing {
+    service: Arc<CliPersistentService>,
+    runtime_adapter: Arc<meerkat_runtime::MeerkatMachine>,
+}
+
+/// The live sessions of this process's runs, as the persistent surface's
+/// schedule host knows them. A run registers its session once its executor
+/// is registered with its runtime, and the registration ends with the run.
+/// The host delivers into a registered session through the run's runtime and
+/// never builds a second live copy of it; an entry is the host's own fact,
+/// written by the run that holds the session and by nothing else.
+#[cfg(feature = "session-store")]
+#[derive(Default)]
+struct CliRunSessions {
+    serving: Mutex<std::collections::HashMap<SessionId, CliRunSessionServing>>,
+}
+
+#[cfg(feature = "session-store")]
+impl CliRunSessions {
+    /// Register `session_id` as held live by a run for as long as the
+    /// answered registration lives.
+    fn register(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        serving: CliRunSessionServing,
+    ) -> CliRunSessionRegistration {
+        self.serving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.clone(), serving);
+        CliRunSessionRegistration {
+            sessions: Arc::clone(self),
+            session_id,
+        }
+    }
+
+    /// What serves `session_id`, while a run holds it.
+    fn serving(&self, session_id: &SessionId) -> Option<CliRunSessionServing> {
+        self.serving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .cloned()
+    }
+
+    /// The sessions registered now. Read by the one row that runs the run
+    /// command with the mob tools on, which is compiled only with the mob
+    /// feature.
+    #[cfg(all(test, feature = "mob"))]
+    fn session_ids(&self) -> Vec<SessionId> {
+        self.serving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
+    }
+}
+
+/// A run's registration of its live session with the schedule host; it ends
+/// when this value is dropped.
+#[cfg(feature = "session-store")]
+struct CliRunSessionRegistration {
+    sessions: Arc<CliRunSessions>,
+    session_id: SessionId,
+}
+
+#[cfg(feature = "session-store")]
+impl Drop for CliRunSessionRegistration {
+    fn drop(&mut self) {
+        self.sessions
+            .serving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.session_id);
+    }
 }
 
 #[cfg(all(feature = "mob", feature = "session-store"))]
@@ -17864,6 +19157,10 @@ impl SurfaceScheduleMobHost for CliScheduleMobHost {
             .await
     }
 
+    // `resolve_identity_target` is left to the trait's provided answer: the
+    // stock mob host this wrapper asks states none of its own, so handing
+    // it on would cost a hydration for the same answer.
+
     async fn deliver_identity_target(
         &self,
         occurrence: &meerkat::Occurrence,
@@ -17881,6 +19178,101 @@ impl SurfaceScheduleMobHost for CliScheduleMobHost {
         meerkat_mob_mcp::MobMcpScheduleHost::new(state)
             .deliver_identity_target(occurrence, identity, binding)
             .await
+    }
+
+    /// A wake outside a fired occurrence goes to the mob host: it owns the
+    /// member's lane, and the trait's default would own no identity.
+    async fn deliver_identity_wake(
+        &self,
+        schedule_id: &meerkat::ScheduleId,
+        identity: &meerkat::ScheduleDeliveryIdentity,
+        binding: &meerkat::IdentityTargetBinding,
+    ) -> Result<Option<meerkat::surface::IdentityWakeDelivery>, meerkat::ScheduleDomainError> {
+        let state = get_or_hydrate_cli_mob_state(
+            &self.scope,
+            Arc::clone(&self.service),
+            Arc::clone(&self.runtime_adapter),
+            Arc::clone(&self.mob_state_cache),
+        )
+        .await
+        .map_err(|error| meerkat::ScheduleDomainError::Internal(error.to_string()))?;
+        meerkat_mob_mcp::MobMcpScheduleHost::new(state)
+            .deliver_identity_wake(schedule_id, identity, binding)
+            .await
+    }
+
+    /// The wake goes to the mob host with the occurrence: a host that
+    /// carries a member's wake is handed it here, where the trait's
+    /// default would make this wrapper's own released deliveries.
+    async fn deliver_owned_occurrence_with_wake(
+        &self,
+        occurrence: &meerkat::Occurrence,
+        identity: &meerkat::ScheduleDeliveryIdentity,
+        wake: &meerkat::surface::ScheduledWake<'_>,
+    ) -> Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError> {
+        let state = get_or_hydrate_cli_mob_state(
+            &self.scope,
+            Arc::clone(&self.service),
+            Arc::clone(&self.runtime_adapter),
+            Arc::clone(&self.mob_state_cache),
+        )
+        .await
+        .map_err(|error| meerkat::ScheduleDomainError::Internal(error.to_string()))?;
+        meerkat_mob_mcp::MobMcpScheduleHost::new(state)
+            .deliver_owned_occurrence_with_wake(occurrence, identity, wake)
+            .await
+    }
+
+    /// Whether the stock mob host holds the mob of the member `binding`
+    /// names, asked over the mob state this wrapper has already hydrated.
+    /// Answering must load nothing, and the wrapper's only route to the
+    /// stock mob host is its hydrated mob state: while the cache holds
+    /// none, or its lock is held (a hydration may be under way, and the
+    /// question does not wait for it), the wrapper cannot say and starts
+    /// nothing. The first delivery's hydration is what lets a later
+    /// occurrence be answered: the sequence the wait host describes for
+    /// the stock mob host.
+    async fn identity_holding(
+        &self,
+        binding: &meerkat::IdentityTargetBinding,
+    ) -> meerkat::surface::MobIdentityHolding {
+        let hydrated = self
+            .mob_state_cache
+            .state
+            .try_lock()
+            .ok()
+            .and_then(|cached| cached.clone());
+        match hydrated {
+            Some(state) => {
+                meerkat_mob_mcp::MobMcpScheduleHost::new(state)
+                    .identity_holding(binding)
+                    .await
+            }
+            None => meerkat::surface::MobIdentityHolding::CannotSay,
+        }
+    }
+
+    /// Which member of a mob a name names is the stock mob host's to say,
+    /// over the hydrated mob state. The question is put for a delivery,
+    /// inside a fired occurrence, so the mob state is hydrated for it as a
+    /// delivery hydrates it. A mob state that cannot be hydrated now is no
+    /// statement about the name: the question is put again.
+    async fn member_named(&self, mob_id: &str, name: &str) -> meerkat::surface::MobMemberNamed {
+        match get_or_hydrate_cli_mob_state(
+            &self.scope,
+            Arc::clone(&self.service),
+            Arc::clone(&self.runtime_adapter),
+            Arc::clone(&self.mob_state_cache),
+        )
+        .await
+        {
+            Ok(state) => {
+                meerkat_mob_mcp::MobMcpScheduleHost::new(state)
+                    .member_named(mob_id, name)
+                    .await
+            }
+            Err(_) => meerkat::surface::MobMemberNamed::NotNow,
+        }
     }
 
     /// A redelivery is the mob host's to decide: its existing-only answer
@@ -17955,9 +19347,551 @@ struct CliScheduleSessionHost {
     service: Arc<CliPersistentService>,
     runtime_adapter: Arc<meerkat_runtime::MeerkatMachine>,
     workgraph_service: meerkat::WorkGraphService,
+    /// The realm's stored session records. A stored session is read here,
+    /// and nothing is built, to say whether this host will ever make it
+    /// live.
+    stored_sessions: Arc<dyn meerkat::SessionStore>,
+    /// The sessions a run of this process holds live.
+    run_sessions: Arc<CliRunSessions>,
+    /// What a stored session is made live with when a delivery is due for it.
+    resume: CliScheduledResume,
+    /// The stored sessions this host made live, each in its own stack.
+    resumed: Arc<CliHostResumedSessions>,
+}
+
+/// What this host makes a stored session live with when a delivery of the
+/// schedule host is due for it.
+#[cfg(feature = "session-store")]
+#[derive(Clone)]
+struct CliScheduledResume {
+    /// The realm this host serves. Each session it makes live gets a
+    /// persistence bundle of its own over this scope, as `rkat resume` opens
+    /// its own: a bundle owns one runtime, and a second composition over the
+    /// surface's bundle would replace that runtime's reconfigure host.
+    scope: RuntimeScope,
+    seams: CliScheduledResumeSeams,
+}
+
+/// What a test puts in the way of a resume; rkat passes the default.
+#[cfg(feature = "session-store")]
+#[derive(Clone, Default)]
+struct CliScheduledResumeSeams {
+    /// The model client of a session made live; `None` builds the
+    /// session's own.
+    llm_override: Option<Arc<dyn meerkat_client::LlmClient>>,
+    /// How the stored record is read; `None` reads the realm's session
+    /// store.
+    load: Option<CliResumeLoad>,
+}
+
+/// A read of a stored session for a resume, in the shape of
+/// [`load_cli_resumable_session`].
+#[cfg(feature = "session-store")]
+type CliResumeLoad = Arc<
+    dyn for<'a> Fn(
+            &'a dyn meerkat::SessionStore,
+            &'a SessionId,
+        ) -> futures::future::BoxFuture<'a, Result<Session, CliResumeLoadRefusal>>
+        + Send
+        + Sync,
+>;
+
+/// A stored session the schedule host made live for a due delivery: what
+/// serves it, and what must stay alive beside it. It is composed as
+/// `rkat resume` composes the session, and it lives for as long as the
+/// process does.
+#[cfg(feature = "session-store")]
+struct CliHostResumedSession {
+    serving: CliRunSessionServing,
+    _mcp_adapter: Option<Arc<McpRouterAdapter>>,
+    #[cfg(feature = "mob")]
+    _run_mob_tools: Option<RunMobToolsContext>,
+    _persistence: PersistenceBundle,
+    /// The realm's hosting claim for the session, taken before anything of
+    /// it was loaded or built.
+    _hosting_claim: meerkat_core::session_hosting::HostingClaim,
+}
+
+/// The stored sessions the schedule host made live. A later delivery for one
+/// of them goes into the stack that holds it; none is built twice.
+#[cfg(feature = "session-store")]
+#[derive(Default)]
+struct CliHostResumedSessions {
+    sessions: Mutex<std::collections::HashMap<SessionId, Arc<CliHostResumedSession>>>,
+    /// One resume at a time: a delivery that waited here finds the session
+    /// another one just made live.
+    resume_gate: tokio::sync::Mutex<()>,
+}
+
+#[cfg(feature = "session-store")]
+impl CliHostResumedSessions {
+    /// What serves `session_id`, when this host made it live.
+    fn serving(&self, session_id: &SessionId) -> Option<CliRunSessionServing> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .map(|session| session.serving.clone())
+    }
+
+    fn keep(&self, session_id: &SessionId, session: CliHostResumedSession) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.clone(), Arc::new(session));
+    }
+}
+
+/// Why a session could not be readied for a delivery that is due.
+#[cfg(feature = "session-store")]
+enum CliScheduledSessionUnready {
+    /// The realm's store holds no committed record of the session.
+    NotStored,
+    /// The session is stored and this host cannot make it live: its record
+    /// is one this host does not resume. No later pass mends that.
+    NotResumable { detail: String },
+    /// The session's record loaded and its build failed afterwards: the
+    /// configuration, the skills, the composition or the start. A stored
+    /// session whose durable run is withheld from resume fails here. A
+    /// later pass may build it.
+    NotBuilt { detail: String },
+    /// Another runtime owner serves the session: another process on the
+    /// realm, or another runtime of this one. The realm's hosting claim says
+    /// so, and this host builds no second live copy.
+    ServedElsewhere,
+    /// Whether another process serves the session cannot be told: the
+    /// realm's store has no hosting claims. Nothing is built.
+    NoHostingClaims,
+    /// The session cannot be readied now and may be later: the delivery
+    /// stays owed and is driven again.
+    NotNow { detail: String },
+    /// Readying it failed in another way.
+    Failed(meerkat::ScheduleDomainError),
+}
+
+#[cfg(feature = "session-store")]
+impl From<meerkat::ScheduleDomainError> for CliScheduledSessionUnready {
+    fn from(error: meerkat::ScheduleDomainError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+#[cfg(feature = "session-store")]
+impl CliScheduledSessionUnready {
+    /// What a fired occurrence ends as: a session that is not stored is a
+    /// missing target; a stored session this host does not make live (it
+    /// cannot, another runtime owner serves it, or the realm's store cannot
+    /// say whether one does) is a target it could not materialize, each with
+    /// the reason in words. A session that cannot be readied now leaves the
+    /// occurrence owed: the driver leaves it reclaimable and drives it again.
+    fn into_delivery(
+        self,
+        session_id: &SessionId,
+        occurrence: &meerkat::Occurrence,
+        identity: &meerkat::ScheduleDeliveryIdentity,
+    ) -> Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError> {
+        let (detail, reason) = match self {
+            Self::NotStored => (
+                format!("session not found: {session_id}"),
+                meerkat::DeliveryFailureReason::TargetMissing,
+            ),
+            Self::NotResumable { detail } | Self::NotBuilt { detail } => (
+                detail,
+                meerkat::DeliveryFailureReason::TargetMaterializationFailed,
+            ),
+            Self::ServedElsewhere => (
+                format!(
+                    "session {session_id} is served by another runtime owner on this realm: this host makes no second live copy of it for a scheduled delivery"
+                ),
+                meerkat::DeliveryFailureReason::TargetMaterializationFailed,
+            ),
+            Self::NoHostingClaims => (
+                format!(
+                    "the realm's store has no session hosting claims, so this host cannot tell whether another process serves session {session_id}: it is not made live for a scheduled delivery"
+                ),
+                meerkat::DeliveryFailureReason::TargetMaterializationFailed,
+            ),
+            Self::NotNow { detail } => {
+                return Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail });
+            }
+            Self::Failed(error) => return Err(error),
+        };
+        Ok(meerkat::surface::immediate_delivery_failure(
+            occurrence,
+            detail,
+            reason,
+            Some(identity.correlation_id.clone()),
+            None,
+        ))
+    }
+
+    /// What a wake no occurrence fired is answered when its session cannot
+    /// be readied: nothing was admitted. A cause no later pass of this host
+    /// mends is answered as a session this host does not deliver the wake
+    /// to, with the reason in words, so the wait is told and the wake ends
+    /// as undeliverable once the wait's deadline plus its fixed age has
+    /// passed: a record this host does not resume, a session another
+    /// runtime owner serves (that owner's host delivers the wake itself),
+    /// and a realm whose store has no hosting claims (the store's
+    /// capability, read when it is opened). A cause that can be mended is
+    /// answered as not deliverable now, and the same wake is asked again
+    /// and does not age out: a session the store does not hold yet, one
+    /// that cannot be readied now, and one whose build failed after its
+    /// record loaded (a durable run withheld from resume fails there).
+    /// Whether the session is durably gone is not judged here: the host
+    /// states that in `wake_session_standing`.
+    fn into_wake_answer(
+        self,
+        session_id: &SessionId,
+    ) -> Result<meerkat::surface::WakePromptDelivery, meerkat::ScheduleDomainError> {
+        use meerkat::surface::WakePromptDelivery;
+        match self {
+            Self::NotStored => Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred {
+                detail: format!("session not found: {session_id}"),
+            }),
+            Self::NotResumable { detail } => Ok(WakePromptDelivery::never_delivered_here(detail)),
+            Self::NotBuilt { detail } => {
+                Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail })
+            }
+            Self::ServedElsewhere => Ok(WakePromptDelivery::never_delivered_here(format!(
+                "session {session_id} is served by another runtime owner on this realm: this host makes no second live copy of it for a wake"
+            ))),
+            Self::NoHostingClaims => Ok(WakePromptDelivery::never_delivered_here(
+                Self::no_hosting_claims_for_a_wake(session_id),
+            )),
+            Self::NotNow { detail } => {
+                Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail })
+            }
+            Self::Failed(error) => Err(error),
+        }
+    }
+
+    /// What the reader of a wake's work item is told when the session
+    /// cannot be readied for it: this host's refusal to make the session
+    /// live, with the reason in words. It fails no wake and admits nothing.
+    /// It stands beside [`Self::into_wake_answer`] because the wake's
+    /// delivery answers for itself there, by its own rule.
+    fn into_wake_refusal(self, session_id: &SessionId) -> meerkat::ScheduleDomainError {
+        match self {
+            Self::NotStored => meerkat::ScheduleDomainError::DeliveryRepairDeferred {
+                detail: format!("session not found: {session_id}"),
+            },
+            Self::NotResumable { detail } => meerkat::ScheduleDomainError::InvalidSchedule(detail),
+            Self::NotBuilt { detail } => {
+                meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail }
+            }
+            Self::ServedElsewhere => meerkat::ScheduleDomainError::DeliveryRepairDeferred {
+                detail: format!(
+                    "session {session_id} is served by another runtime owner on this realm: this host makes no second live copy of it for a wake"
+                ),
+            },
+            Self::NoHostingClaims => meerkat::ScheduleDomainError::InvalidSchedule(
+                Self::no_hosting_claims_for_a_wake(session_id),
+            ),
+            Self::NotNow { detail } => {
+                meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail }
+            }
+            Self::Failed(error) => error,
+        }
+    }
+
+    fn no_hosting_claims_for_a_wake(session_id: &SessionId) -> String {
+        format!(
+            "the realm's store has no session hosting claims, so this host cannot tell whether another process serves session {session_id}: it is not made live for a wake"
+        )
+    }
+
+    /// The reason in words when this is a typed fact, held before anything
+    /// is built, by which this host never makes the stored session live: a
+    /// record it does not resume, or a store without hosting claims. `None`
+    /// for a reason that may pass. Asked only of what the hosting capability
+    /// and the record's load answer: a session found unbuildable at the
+    /// build is not such a fact, and the standing, which builds nothing,
+    /// never holds it.
+    fn never_made_live_here(self, session_id: &SessionId) -> Option<String> {
+        match self {
+            Self::NotResumable { detail } => Some(detail),
+            Self::NoHostingClaims => Some(Self::no_hosting_claims_for_a_wake(session_id)),
+            Self::NotStored
+            | Self::NotBuilt { .. }
+            | Self::ServedElsewhere
+            | Self::NotNow { .. }
+            | Self::Failed(_) => None,
+        }
+    }
+}
+
+#[cfg(feature = "session-store")]
+impl CliScheduledSessionUnready {
+    /// Why a stored session's load refused, as this host answers it. Only a
+    /// record the store says it cannot read, or does not hold, is final: any
+    /// other failure of the load may be a store that is busy or away for a
+    /// moment, and leaves the delivery owed.
+    fn from_load_refusal(refusal: CliResumeLoadRefusal, session_id: &SessionId) -> Self {
+        match refusal {
+            CliResumeLoadRefusal::NotFound
+            | CliResumeLoadRefusal::Load(meerkat::SessionStoreError::NotFound(_)) => {
+                Self::NotStored
+            }
+            CliResumeLoadRefusal::Load(
+                error @ (meerkat::SessionStoreError::Corrupted(_)
+                | meerkat::SessionStoreError::Serialization(_)),
+            ) => Self::NotResumable {
+                detail: format!(
+                    "the stored record of session {session_id} cannot be read: {error}"
+                ),
+            },
+            CliResumeLoadRefusal::Load(error) => Self::NotNow {
+                detail: format!(
+                    "the store did not answer the load of session {session_id}: {error}"
+                ),
+            },
+            CliResumeLoadRefusal::Help(refusal) => Self::NotResumable {
+                detail: format!("the stored session {session_id} is not resumed: {refusal}"),
+            },
+            CliResumeLoadRefusal::MissingMetadata => Self::NotResumable {
+                detail: format!("the stored session {session_id} holds no session metadata"),
+            },
+            CliResumeLoadRefusal::MobMember { member, mob_id } => Self::NotResumable {
+                detail: format!(
+                    "session {session_id} belongs to member '{member}' of mob '{mob_id}': it is delivered to through its mob, which wakes it"
+                ),
+            },
+        }
+    }
+}
+
+#[cfg(feature = "session-store")]
+impl CliResumeOverrides {
+    /// A resume with no flag at all: what `rkat resume <id>` supplies when
+    /// nothing follows the id.
+    fn none(
+        runtime_preload_skills: Vec<String>,
+        llm_override: Option<Arc<dyn meerkat_client::LlmClient>>,
+    ) -> Self {
+        Self {
+            yolo: false,
+            tools: None,
+            provider: None,
+            model: None,
+            duration: None,
+            max_tool_calls: None,
+            has_max_duration: false,
+            has_max_tool_calls: false,
+            keep_alive: false,
+            stdin_events: false,
+            comms_overrides: CommsOverrides::default(),
+            hooks_override: HookRunOverrides::default(),
+            merged_provider_params: None,
+            reasoning_effort: None,
+            max_tokens: None,
+            parsed_output_schema: None,
+            no_web_search: false,
+            runtime_preload_skills,
+            parsed_app_context: None,
+            auth_binding: None,
+            labels: Vec::new(),
+            wait_for_mcp: false,
+            mcp_auth: CliMcpAuthMode::Stored,
+            llm_override,
+        }
+    }
+}
+
+/// Make a stored session live because a delivery of the schedule host is due
+/// for it.
+///
+/// First, before anything of the session is loaded or built, the realm's
+/// hosting claim for it: the one fact every process on the realm can read
+/// about who serves a session. Another runtime owner's claim (another
+/// process, or another runtime of this one) means nothing is built; so does
+/// a store that has no claims, where this host cannot tell.
+///
+/// Then the session is composed exactly as `rkat resume` composes it with no
+/// flag, by the same two functions, over a persistence bundle of its own:
+/// its stored tool flags, the realm's governed MCP servers, its stock agent
+/// binding, its MCP and mob tools, and the build recovered from its own
+/// facts. One part is not the bundle's: its WorkGraph tools stand on
+/// `host_workgraph`, this host's own service, whose store holds the timer
+/// the host lent. It is created with its first turn deferred and an empty
+/// prompt that is discarded. This authors nothing: no prompt and no build
+/// section. The due delivery's input is admitted afterwards by the caller,
+/// and is the only thing that is.
+#[cfg(feature = "session-store")]
+async fn resume_stored_cli_session(
+    resume: &CliScheduledResume,
+    session_id: &SessionId,
+    host_workgraph: &meerkat::WorkGraphService,
+) -> Result<CliHostResumedSession, CliScheduledSessionUnready> {
+    use meerkat_core::session_hosting::{HostingCapability, HostingRefused};
+
+    let scope = &resume.scope;
+    let (manifest, persistence) = create_persistence_bundle(scope).await.map_err(|error| {
+        CliScheduledSessionUnready::NotNow {
+            detail: format!(
+                "the realm's store could not be opened to make session {session_id} live: {error:#}"
+            ),
+        }
+    })?;
+
+    let hosting = persistence.runtime_adapter().hosting_authority();
+    match hosting.capability() {
+        HostingCapability::OsLock(_) | HostingCapability::ProcessLocal => {}
+        HostingCapability::None => return Err(CliScheduledSessionUnready::NoHostingClaims),
+    }
+    let hosting_claim = match hosting.grant(session_id) {
+        Ok(claim) => claim,
+        Err(HostingRefused::ServedElsewhere(_)) => {
+            return Err(CliScheduledSessionUnready::ServedElsewhere);
+        }
+        // The local cause names paths and stays in the log.
+        Err(HostingRefused::Unavailable(unavailable)) => {
+            tracing::warn!(
+                %session_id,
+                reason = %unavailable.reason,
+                "hosting claim unavailable for a scheduled delivery"
+            );
+            return Err(CliScheduledSessionUnready::NotNow {
+                detail: format!(
+                    "session {session_id} cannot be hosted now: its hosting claim is unavailable on this realm"
+                ),
+            });
+        }
+    };
+
+    let store = persistence.session_store();
+    let loaded = match &resume.seams.load {
+        Some(load) => load(store.as_ref(), session_id).await,
+        None => load_cli_resumable_session(store.as_ref(), session_id).await,
+    };
+    let session = loaded
+        .map_err(|refusal| CliScheduledSessionUnready::from_load_refusal(refusal, session_id))?;
+
+    let not_built = |what: &str, error: anyhow::Error| CliScheduledSessionUnready::NotBuilt {
+        detail: format!("the stored session {session_id} could not be {what}: {error:#}"),
+    };
+    let (config, config_base_dir) = load_config(scope)
+        .await
+        .map_err(|error| not_built("rebuilt", error))?;
+    let (config, runtime_preload_skills) = resolve_runtime_skills(config, Vec::new())
+        .await
+        .map_err(|error| not_built("rebuilt", error))?;
+    #[allow(unused_mut)]
+    let mut config = config;
+    #[cfg(feature = "comms")]
+    CommsOverrides::default().apply_to(&mut config);
+
+    let CliResumedSessionParts {
+        service,
+        resume_adapter,
+        mcp_adapter,
+        #[cfg(feature = "mob")]
+        run_mob_tools,
+        host_launch_guard: _,
+        keep_alive,
+        model,
+        max_tokens,
+        build,
+        parsed_labels,
+    } = compose_cli_resumed_session(
+        session_id,
+        session,
+        scope,
+        &config,
+        &config_base_dir,
+        &manifest,
+        &persistence,
+        CliResumeOverrides::none(runtime_preload_skills, resume.seams.llm_override.clone()),
+        Some(host_workgraph),
+        &|_stage: &str| {},
+    )
+    .await
+    .map_err(|error| not_built("rebuilt", error))?;
+    start_cli_resumed_session(
+        &service,
+        &resume_adapter,
+        scope,
+        &persistence,
+        model,
+        String::new(),
+        max_tokens,
+        None,
+        build,
+        parsed_labels,
+    )
+    .await
+    .map_err(|error| not_built("resumed", error))?;
+    #[cfg(feature = "comms")]
+    {
+        let comms_rt = service.comms_runtime(session_id).await;
+        resume_adapter
+            .update_peer_ingress_context(session_id, keep_alive, comms_rt)
+            .await
+            .map_err(|error| meerkat::ScheduleDomainError::Internal(error.to_string()))?;
+    }
+    #[cfg(not(feature = "comms"))]
+    let _ = keep_alive;
+
+    Ok(CliHostResumedSession {
+        serving: CliRunSessionServing {
+            service,
+            runtime_adapter: resume_adapter,
+        },
+        _mcp_adapter: mcp_adapter,
+        #[cfg(feature = "mob")]
+        _run_mob_tools: run_mob_tools,
+        _persistence: persistence,
+        _hosting_claim: hosting_claim,
+    })
 }
 
 const SCHEDULED_PROMPT_VISIBLE_COMPLETION_INSTRUCTION: &str = "This is a scheduled run. After completing any side effects, produce a concise user-visible status line. Do not intentionally return an empty response.";
+
+/// The delivery adapter of the CLI's schedule host over `session_host` and
+/// `mob_host`, with the reader of what a wake refers to: a work item is
+/// read through `workgraph_service`, the WorkGraph service the host's
+/// sessions' own tools read, as the wake's target in the service that
+/// serves it ([`CliScheduleWakeReader`]).
+#[cfg(feature = "session-store")]
+fn cli_schedule_target_adapter(
+    schedule_service: meerkat::ScheduleService,
+    session_host: Arc<dyn meerkat::surface::SurfaceScheduleSessionHost>,
+    mob_host: Arc<dyn meerkat::surface::SurfaceScheduleMobHost>,
+    reader: CliScheduleWakeReader,
+) -> SharedScheduleTargetAdapter {
+    SharedScheduleTargetAdapter::new(schedule_service, session_host, mob_host)
+        .with_wake_reader(Arc::new(reader))
+}
+
+/// The CLI host's reader of what a wake refers to. A session of this host
+/// is live in one of three places: the surface's own service, the run of
+/// this process that holds it, or the stack this host made a stored session
+/// live in. A work item is read as the wake's target through the service
+/// that serves it, by the stock reader over that service; a target none of
+/// them holds live answers as that reader answers a target that is not
+/// live.
+#[cfg(feature = "session-store")]
+struct CliScheduleWakeReader {
+    workgraph_service: meerkat::WorkGraphService,
+    service: Arc<CliPersistentService>,
+    run_sessions: Arc<CliRunSessions>,
+    resumed: Arc<CliHostResumedSessions>,
+}
+
+#[cfg(feature = "session-store")]
+#[async_trait::async_trait]
+impl meerkat::ScheduleWakeReader for CliScheduleWakeReader {
+    async fn read_work_item(&self, target: &SessionId, id: &str) -> meerkat::ScheduleWakeRead {
+        let service = self
+            .run_sessions
+            .serving(target)
+            .or_else(|| self.resumed.serving(target))
+            .map_or_else(|| Arc::clone(&self.service), |serving| serving.service);
+        meerkat::surface::workgraph_schedule_wake_reader(self.workgraph_service.clone(), service)
+            .read_work_item(target, id)
+            .await
+    }
+}
 
 #[cfg(feature = "session-store")]
 impl CliScheduleSessionHost {
@@ -17975,6 +19909,7 @@ impl CliScheduleSessionHost {
                 ))
             })?;
         Ok(CliRuntimeExecutor {
+            stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch::default(),
             service: Arc::clone(&self.service) as Arc<dyn meerkat_core::service::SessionService>,
             #[cfg(feature = "session-store")]
             persistent_service: Some(Arc::clone(&self.service)),
@@ -17987,25 +19922,81 @@ impl CliScheduleSessionHost {
         })
     }
 
+    /// What serves a session that is live outside this surface's own
+    /// service: the run of this process that registered it, or the stack
+    /// this host made a stored session live in.
+    fn serving_elsewhere(&self, session_id: &SessionId) -> Option<CliRunSessionServing> {
+        self.run_sessions
+            .serving(session_id)
+            .or_else(|| self.resumed.serving(session_id))
+    }
+
+    /// The typed fact, where this host holds one, by which it will never
+    /// make the stored session `session_id` live for a wake: the realm's
+    /// store has no hosting claims, or the session's record is one this
+    /// host does not resume (a help session, a record with no session
+    /// metadata, a mob member's session, a record the store says it cannot
+    /// read). The record is read as a resume reads it first, and nothing is
+    /// built. A store that does not answer the read, and a record it does
+    /// not hold, are no such fact: `None`.
+    async fn never_delivers_a_wake_to(&self, session_id: &SessionId) -> Option<String> {
+        use meerkat_core::session_hosting::HostingCapability;
+
+        if matches!(
+            self.runtime_adapter.hosting_authority().capability(),
+            HostingCapability::None
+        ) {
+            return CliScheduledSessionUnready::NoHostingClaims.never_made_live_here(session_id);
+        }
+        let loaded = match &self.resume.seams.load {
+            Some(load) => load(self.stored_sessions.as_ref(), session_id).await,
+            None => load_cli_resumable_session(self.stored_sessions.as_ref(), session_id).await,
+        };
+        let refusal = loaded.err()?;
+        CliScheduledSessionUnready::from_load_refusal(refusal, session_id)
+            .never_made_live_here(session_id)
+    }
+
+    /// The runtime a delivery for `session_id` is admitted into, with the
+    /// session ready there. A session a run of this process holds live is
+    /// served by that run's runtime, where it and its executor already
+    /// are: nothing is built. A session this surface's own service holds
+    /// live (one it created for a schedule) is registered with this
+    /// surface's runtime. A session that is only stored is made live once,
+    /// in a stack of its own, and served there from then on.
+    async fn ready_session_for_delivery(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Arc<meerkat_runtime::MeerkatMachine>, CliScheduledSessionUnready> {
+        if let Some(serving) = self.serving_elsewhere(session_id) {
+            return Ok(serving.runtime_adapter);
+        }
+        if self
+            .service
+            .live_session_actor_witness(session_id)
+            .await
+            .is_some()
+        {
+            self.ensure_runtime_session_registered(session_id).await?;
+            return Ok(Arc::clone(&self.runtime_adapter));
+        }
+        let _one_resume = self.resumed.resume_gate.lock().await;
+        if let Some(serving) = self.serving_elsewhere(session_id) {
+            return Ok(serving.runtime_adapter);
+        }
+        let session =
+            resume_stored_cli_session(&self.resume, session_id, &self.workgraph_service).await?;
+        let runtime_adapter = Arc::clone(&session.serving.runtime_adapter);
+        self.resumed.keep(session_id, session);
+        Ok(runtime_adapter)
+    }
+
+    /// Register a session this surface's own service holds live with this
+    /// surface's runtime.
     async fn ensure_runtime_session_registered(
         &self,
         session_id: &SessionId,
     ) -> Result<(), meerkat::ScheduleDomainError> {
-        // A session another process is running holds a provisional tail
-        // ahead of its committed snapshot; presence reads that snapshot.
-        let session_exists = self.service.read(session_id).await.is_ok()
-            || self
-                .service
-                .load_committed_session_tolerating_tail(session_id)
-                .await
-                .map_err(|error| meerkat::ScheduleDomainError::Internal(error.to_string()))?
-                .is_some();
-        if !session_exists {
-            return Err(meerkat::ScheduleDomainError::InvalidSchedule(format!(
-                "session not found: {session_id}"
-            )));
-        }
-
         self.runtime_adapter
             .ensure_session_with_executor(
                 session_id.clone(),
@@ -18121,7 +20112,13 @@ impl SurfaceScheduleSessionHost for CliScheduleSessionHost {
             return Ok(meerkat::TargetProbeOutcome::Ready);
         };
 
-        if let Ok(view) = self.service.read(session_id).await {
+        // A session a run of this process holds live, or one this host made
+        // live in a stack of its own, is read where it lives.
+        let live_view = match self.serving_elsewhere(session_id) {
+            Some(serving) => serving.service.read(session_id).await,
+            None => self.service.read(session_id).await,
+        };
+        if let Ok(view) = live_view {
             return Ok(if view.state.is_active {
                 meerkat::TargetProbeOutcome::Busy {
                     detail: Some(format!("session still running: {session_id}")),
@@ -18240,7 +20237,10 @@ impl SurfaceScheduleSessionHost for CliScheduleSessionHost {
         identity: &meerkat::ScheduleDeliveryIdentity,
         dispatch: ScheduledPromptDispatch,
     ) -> Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError> {
-        self.ensure_runtime_session_registered(session_id).await?;
+        let runtime_adapter = match self.ready_session_for_delivery(session_id).await {
+            Ok(runtime_adapter) => runtime_adapter,
+            Err(unready) => return unready.into_delivery(session_id, occurrence, identity),
+        };
 
         let mut scheduled_instructions = dispatch.additional_instructions.clone();
         scheduled_instructions.push(SCHEDULED_PROMPT_VISIBLE_COMPLETION_INSTRUCTION.to_string());
@@ -18296,7 +20296,7 @@ impl SurfaceScheduleSessionHost for CliScheduleSessionHost {
         prompt_input.header.source = InputOrigin::System;
         prompt_input.header.idempotency_key = Some(IdempotencyKey::new(
             schedule_runtime_delivery_idempotency_key(
-                self.runtime_adapter.as_ref(),
+                runtime_adapter.as_ref(),
                 session_id,
                 occurrence,
                 &identity.idempotency_key,
@@ -18306,16 +20306,13 @@ impl SurfaceScheduleSessionHost for CliScheduleSessionHost {
         prompt_input.header.correlation_id = Some(schedule_runtime_correlation_id(identity)?);
 
         accept_schedule_runtime_input_with_reconciliation(
-            self.runtime_adapter.as_ref(),
+            runtime_adapter.as_ref(),
             session_id,
             occurrence,
             identity,
             Input::Prompt(prompt_input),
             dispatch.materialized_session_id,
-            |input| {
-                self.runtime_adapter
-                    .accept_input_with_completion(session_id, input)
-            },
+            |input| runtime_adapter.accept_input_with_completion(session_id, input),
         )
         .await
     }
@@ -18327,7 +20324,10 @@ impl SurfaceScheduleSessionHost for CliScheduleSessionHost {
         identity: &meerkat::ScheduleDeliveryIdentity,
         dispatch: ScheduledEventDispatch,
     ) -> Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError> {
-        self.ensure_runtime_session_registered(session_id).await?;
+        let runtime_adapter = match self.ready_session_for_delivery(session_id).await {
+            Ok(runtime_adapter) => runtime_adapter,
+            Err(unready) => return unready.into_delivery(session_id, occurrence, identity),
+        };
 
         let input = Input::ExternalEvent(meerkat_runtime::ExternalEventInput {
             objective_id: None,
@@ -18344,7 +20344,7 @@ impl SurfaceScheduleSessionHost for CliScheduleSessionHost {
                 visibility: InputVisibility::default(),
                 idempotency_key: Some(IdempotencyKey::new(
                     schedule_runtime_delivery_idempotency_key(
-                        self.runtime_adapter.as_ref(),
+                        runtime_adapter.as_ref(),
                         session_id,
                         occurrence,
                         &identity.idempotency_key,
@@ -18361,19 +20361,100 @@ impl SurfaceScheduleSessionHost for CliScheduleSessionHost {
             handling_mode: meerkat_core::types::HandlingMode::Queue,
             render_metadata: dispatch.render_metadata,
         });
+        // The wake's typed facts, as a scheduled prompt's turn gets them.
+        let turn_context = meerkat::surface::scheduled_turn_context(occurrence)?;
         accept_schedule_runtime_input_with_reconciliation(
-            self.runtime_adapter.as_ref(),
+            runtime_adapter.as_ref(),
             session_id,
             occurrence,
             identity,
             input,
             dispatch.materialized_session_id,
             |input| {
-                self.runtime_adapter
-                    .accept_input_with_completion(session_id, input)
+                runtime_adapter.accept_queued_external_event_with_turn_context(
+                    session_id,
+                    input,
+                    turn_context.clone(),
+                )
             },
         )
         .await
+    }
+
+    /// The session service's own observation of the session's durable
+    /// source: a committed archive says the session is durably gone, so its
+    /// wake ends; any other session with no committed record gets no such
+    /// fact and is probed. A committed session is present, unless it is
+    /// only stored and this host holds a typed fact by which it will never
+    /// make it live ([`Self::never_delivers_a_wake_to`]): then it states
+    /// that, and no delivery is asked of it. A session that is live in this
+    /// process (a run's, one this host made live, the surface's own) is
+    /// present and is not asked about.
+    async fn wake_session_standing(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<meerkat::surface::WakeSessionStanding, meerkat::ScheduleDomainError> {
+        use meerkat::surface::WakeSessionStanding;
+        let observed =
+            meerkat::surface::observed_wake_session_standing(self.service.as_ref(), session_id)
+                .await?;
+        if !matches!(observed, WakeSessionStanding::Present) {
+            return Ok(observed);
+        }
+        if self.serving_elsewhere(session_id).is_some()
+            || self
+                .service
+                .live_session_actor_witness(session_id)
+                .await
+                .is_some()
+        {
+            return Ok(observed);
+        }
+        Ok(match self.never_delivers_a_wake_to(session_id).await {
+            Some(detail) => WakeSessionStanding::NeverDeliveredHere { detail },
+            None => observed,
+        })
+    }
+
+    /// The session delivery of a scheduled prompt, for a wake no occurrence
+    /// fired (the wake a WorkGraph wait owes): the session is readied as for
+    /// a scheduled delivery, a stored session being made live once in a
+    /// stack of its own, and the wake is admitted under its own key into
+    /// the runtime that serves the session. A wake delivered again under
+    /// that key finds the first admission and admits nothing. A session
+    /// that cannot be readied leaves the wake owed.
+    async fn deliver_wake_prompt(
+        &self,
+        session_id: &SessionId,
+        identity: &meerkat::ScheduleDeliveryIdentity,
+        dispatch: ScheduledPromptDispatch,
+    ) -> Result<meerkat::surface::WakePromptDelivery, meerkat::ScheduleDomainError> {
+        let runtime_adapter = match self.ready_session_for_delivery(session_id).await {
+            Ok(runtime_adapter) => runtime_adapter,
+            Err(unready) => return unready.into_wake_answer(session_id),
+        };
+        meerkat::surface::admit_wake_prompt(identity, dispatch, |input| {
+            runtime_adapter.accept_input_with_completion(session_id, input)
+        })
+        .await
+        .map(meerkat::surface::WakePromptDelivery::admitted)
+    }
+
+    /// The session a wake's work item is read for is readied by the step
+    /// this host's own delivery runs: a stored session is made live once,
+    /// in a stack of its own, and the host's reader reads the item through
+    /// the service of that stack. Nothing is admitted and nothing is
+    /// authored here. A session that cannot be readied is this host's
+    /// refusal: the item answers as unavailable, and the delivery answers
+    /// for itself.
+    async fn make_wake_target_live(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<(), meerkat::ScheduleDomainError> {
+        self.ready_session_for_delivery(session_id)
+            .await
+            .map(|_serving_runtime| ())
+            .map_err(|unready| unready.into_wake_refusal(session_id))
     }
 }
 
@@ -18462,6 +20543,13 @@ impl MobCliSessionService {
 #[async_trait::async_trait]
 #[cfg(all(feature = "mob", feature = "session-store"))]
 impl SessionService for MobCliSessionService {
+    async fn read_no_action_record(
+        &self,
+        id: &meerkat_core::SessionId,
+    ) -> Result<Option<meerkat_core::NoActionRecord>, meerkat_core::service::SessionError> {
+        self.inner.read_no_action_record(id).await
+    }
+
     async fn read_tool_application_observations(
         &self,
         id: &meerkat_core::SessionId,
@@ -18640,6 +20728,24 @@ impl SessionService for MobCliSessionService {
         self.inner
             .update_session_mob_authority_context(id, authority_context)
             .await
+    }
+
+    // Handed on to the persistent service's own answer, which is the
+    // trait's refusal, as this wrapper's was: a caller sees no change. The
+    // persistent service does not offer this trait method (its door for the
+    // change is its own owned form, which this wrapper does not reach).
+    async fn update_session_mcp_attachment_intent(
+        &self,
+        id: &SessionId,
+        mutation: meerkat_core::McpAttachmentIntentMutation,
+    ) -> Result<meerkat_core::McpAttachmentIntentRecorded, meerkat_core::service::SessionError>
+    {
+        <meerkat::PersistentSessionService<FactoryAgentBuilder> as SessionService>::update_session_mcp_attachment_intent(
+            &self.inner,
+            id,
+            mutation,
+        )
+        .await
     }
 }
 
@@ -19057,6 +21163,13 @@ impl meerkat_mob::MobSessionService for MobCliSessionService {
             .await;
     }
 
+    /// Forwarded for the same reason: the wrapped service retains the
+    /// removed actors, so only it can say which have not finished. The
+    /// trait default answers "cannot say".
+    fn removed_actor_exits_read(&self) -> Option<meerkat_mob::RemovedActorExitsRead> {
+        meerkat_mob::MobSessionService::removed_actor_exits_read(self.inner.as_ref())
+    }
+
     async fn subscribe_session_events(
         &self,
         session_id: &SessionId,
@@ -19204,6 +21317,72 @@ impl meerkat_mob::MobSessionService for MobCliSessionService {
         .await
     }
 
+    async fn archived_session_background_work_not_ended(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<Vec<String>>, meerkat_core::service::SessionError> {
+        <meerkat::PersistentSessionService<FactoryAgentBuilder> as meerkat_mob::MobSessionService>::archived_session_background_work_not_ended(
+            &self.inner,
+            session_id,
+        )
+        .await
+    }
+
+    // The four methods below hand on the persistent service's own answer.
+    // For each of them that answer is, today, what this wrapper answered by
+    // the trait's default: the persistent service keeps the default of
+    // each, and the reads the derived ones answer from
+    // (`observe_session_resume_authority`, `load_persisted_session_metadata`)
+    // and `start_turn` are plain forwards here too. A caller sees no change;
+    // a method the persistent service comes to define is answered here from
+    // then on.
+
+    fn keeps_durable_member_sessions(&self) -> bool {
+        <meerkat::PersistentSessionService<FactoryAgentBuilder> as meerkat_mob::MobSessionService>::keeps_durable_member_sessions(
+            &self.inner,
+        )
+    }
+
+    async fn revalidate_session_resume_authority(
+        &self,
+        session_id: &SessionId,
+        expected: &meerkat_mob::SessionResumeAuthority,
+    ) -> Result<Result<(), meerkat_mob::SessionResumeRejection>, meerkat_core::service::SessionError>
+    {
+        <meerkat::PersistentSessionService<FactoryAgentBuilder> as meerkat_mob::MobSessionService>::revalidate_session_resume_authority(
+            &self.inner,
+            session_id,
+            expected,
+        )
+        .await
+    }
+
+    async fn session_projection_visible(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<bool, meerkat_core::service::SessionError> {
+        <meerkat::PersistentSessionService<FactoryAgentBuilder> as meerkat_mob::MobSessionService>::session_projection_visible(
+            &self.inner,
+            session_id,
+        )
+        .await
+    }
+
+    async fn start_turn_with_admission_notification(
+        &self,
+        session_id: &SessionId,
+        req: meerkat_core::service::StartTurnRequest,
+        admitted: tokio::sync::oneshot::Sender<()>,
+    ) -> Result<meerkat_core::types::RunResult, meerkat_core::service::SessionError> {
+        <meerkat::PersistentSessionService<FactoryAgentBuilder> as meerkat_mob::MobSessionService>::start_turn_with_admission_notification(
+            &self.inner,
+            session_id,
+            req,
+            admitted,
+        )
+        .await
+    }
+
     async fn load_revivable_retired_session(
         &self,
         session_id: &SessionId,
@@ -19277,6 +21456,29 @@ impl meerkat_mob::MobSessionService for MobCliSessionService {
     > {
         <meerkat::PersistentSessionService<FactoryAgentBuilder> as meerkat_mob::MobSessionService>::load_retained_session_metadata(
             &self.inner,
+            session_id,
+        )
+        .await
+    }
+
+    async fn standalone_tool_caller_actor(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<meerkat::LiveSessionActorWitness> {
+        meerkat_mob::MobSessionService::standalone_tool_caller_actor(
+            self.inner.as_ref(),
+            session_id,
+        )
+        .await
+    }
+
+    async fn inherited_visibility_for_rebuild(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<meerkat_core::InheritedVisibilityEvidence, meerkat_core::service::SessionError>
+    {
+        meerkat_mob::MobSessionService::inherited_visibility_for_rebuild(
+            self.inner.as_ref(),
             session_id,
         )
         .await
@@ -19700,6 +21902,20 @@ impl meerkat_mob::MobSessionService for MobCliSessionService {
         <meerkat::PersistentSessionService<FactoryAgentBuilder> as meerkat_mob::MobSessionService>::read_member_instructions(
             &self.inner,
             session_ids,
+        )
+        .await
+    }
+
+    async fn read_member_guidance(
+        &self,
+        session_id: &meerkat_core::types::SessionId,
+    ) -> Result<
+        meerkat_core::service::SessionGuidanceRead,
+        meerkat_core::service::SessionGuidanceReadError,
+    > {
+        <meerkat::PersistentSessionService<FactoryAgentBuilder> as meerkat_mob::MobSessionService>::read_member_guidance(
+            &self.inner,
+            session_id,
         )
         .await
     }
@@ -20777,6 +22993,69 @@ fn held_tail_repair_failure(
             "the repair of session {session_id}'s held durable tail answered a verdict this \
              rkat does not know: {other:?}"
         )),
+    }
+}
+
+/// What `rkat session no-action-record` prints for `result`: the wire
+/// record's JSON, or `none` when nothing is on record.
+#[cfg(feature = "session-store")]
+fn render_no_action_record(
+    result: &meerkat_contracts::SessionNoActionRecordResult,
+) -> anyhow::Result<String> {
+    match &result.record {
+        Some(record) => Ok(serde_json::to_string_pretty(record)?),
+        None => Ok("none".to_string()),
+    }
+}
+
+/// `rkat session no-action-record`: print the session's no-action record,
+/// the id and the reason of a run that ended by declaring no action, as
+/// JSON, or `none` when nothing is on record. With `run_id`, only that
+/// run's record is printed, as `session/no_action_record` answers `run_id`.
+async fn print_session_no_action_record(
+    id: &str,
+    run_id: Option<&str>,
+    scope: &RuntimeScope,
+) -> anyhow::Result<()> {
+    #[cfg(not(feature = "session-store"))]
+    {
+        let _ = (id, run_id, scope);
+        anyhow::bail!(
+            "reading a session's no-action record requires rkat built with session-store support"
+        );
+    }
+    #[cfg(feature = "session-store")]
+    {
+        // Parse session locator (<session_id> or <realm_id>:<session_id>).
+        let session_id = resolve_scoped_session_id(id, scope)?;
+        // A caller that asks about one run names it: the record is then
+        // printed only if it is that run's.
+        let asked_run = run_id
+            .map(uuid::Uuid::parse_str)
+            .transpose()
+            .map_err(|error| anyhow::anyhow!("--run-id is not a run id: {error}"))?
+            .map(meerkat_core::lifecycle::RunId);
+
+        let (config, _) = load_config(scope).await?;
+        let (service, _runtime_adapter) = build_cli_persistent_service(scope, config).await?;
+        let record =
+            service
+                .read_no_action_record(&session_id)
+                .await
+                .map_err(|error| match error {
+                    meerkat_core::SessionError::NotFound { .. } => {
+                        exit_status::session_not_found(&session_id)
+                    }
+                    other => exit_status::typed_failure(other, |e| {
+                        format!("Failed to read the session's no-action record: {e}")
+                    }),
+                })?;
+        let result = meerkat_contracts::SessionNoActionRecordResult::from_record_for(
+            record,
+            asked_run.as_ref(),
+        );
+        println!("{}", render_no_action_record(&result)?);
+        Ok(())
     }
 }
 
@@ -22201,7 +24480,10 @@ async fn hydrate_mob_state(
         meerkat_mob::MobControlPrincipal::Owner,
     )?
     .with_persistent_storage_root(Some(mob_persistent_runtime_root(scope)))
-    .with_workgraph_service(Some(workgraph_service))
+    // The service comes with the host's pursuit over it: each mob of this
+    // host (restored, created, or seeded below) is asked once, when it
+    // comes up in this process, what attention turn its members are owed.
+    .with_workgraph_host_start_pursuit(Some(workgraph_service))
     .with_default_llm_client_provider(default_llm_client_provider)
     .with_external_tools_provider(external_tools_provider.clone())
     // The CLI is one-shot unless a surface declares otherwise: a detached
@@ -22282,6 +24564,47 @@ where
     E: std::error::Error + Send + Sync + 'static,
 {
     anyhow::Error::new(err)
+}
+
+/// The lines `rkat mob release` prints for a release answer, in order. A
+/// stale expectation (the seat's occupant is not on the expected session,
+/// or the seat is empty: nobody was released and nothing else done) prints
+/// one line and nothing else.
+#[cfg(feature = "mob")]
+fn mob_release_lines(answer: &meerkat_contracts::MobReleaseMemberResult) -> Vec<String> {
+    if answer.release == meerkat_contracts::MobReleaseOutcome::Stale {
+        return vec!["not released: the member is not on the expected session".to_string()];
+    }
+    // The release was not refused. What it did to the member: closed its
+    // live session here, or found nothing live to release.
+    let mut lines = vec![
+        "ok".to_string(),
+        format!("release: {}", answer.release.as_str()),
+    ];
+    if let Some(session) = &answer.session_id {
+        lines.push(format!("session: {session}"));
+    }
+    // The release recorded that the mob stands although the session of the
+    // member that created it is archived.
+    if answer.mob_kept {
+        lines.push(format!("mob kept: {}", answer.mob_id));
+    }
+    // The call went on to the keep and did not record it: why.
+    if let Some(not_recorded) = &answer.keep_not_recorded {
+        lines.push(format!(
+            "keep not recorded: {}",
+            not_recorded.reason.as_str()
+        ));
+    }
+    // The members that reported their work to the released member: each is
+    // refused until it is released too.
+    for member in &answer.reporting_members {
+        lines.push(format!(
+            "refused until released: {} {}",
+            member.mob_id, member.agent_identity
+        ));
+    }
+    lines
 }
 
 /// Human host-roster row (grants-verb rendering precedent): the wire enum
@@ -22465,26 +24788,42 @@ async fn handle_mob_live_command(
     }
 }
 
-#[cfg(all(test, feature = "mob"))]
-#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
-mod mob_typed_exit_tests {
-    use super::*;
+#[cfg(test)]
+mod cli_log_capture {
+    use std::sync::{Arc, Mutex};
 
-    #[derive(Clone)]
-    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+    #[derive(Clone, Default)]
+    pub(super) struct Buffer(pub(super) Arc<Mutex<Vec<u8>>>);
 
-    impl std::io::Write for CaptureWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            if let Ok(mut sink) = self.0.lock() {
-                sink.extend_from_slice(buf);
-            }
-            Ok(buf.len())
+    impl std::io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
         }
 
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
+
+    // One factory keeps the capture and its anchor the same concrete
+    // subscriber type, including the writer closure.
+    pub(super) fn subscriber(buffer: Buffer) -> impl tracing::Subscriber + Send + Sync {
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || buffer.clone())
+            .finish()
+    }
+}
+
+#[cfg(all(test, feature = "mob"))]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod mob_typed_exit_tests {
+    use super::*;
 
     /// T-B10 (DEC-P7B-13): `rkat mob live open` prints the verbatim
     /// `LiveOpenResult` JSON on stdout only; the single-use token appears
@@ -22513,12 +24852,12 @@ mod mob_typed_exit_tests {
             advisories: Vec::new(),
         };
 
-        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let writer = CaptureWriter(Arc::clone(&captured));
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::level_filters::LevelFilter::TRACE)
-            .with_writer(move || writer.clone())
-            .finish();
+        let captured = cli_log_capture::Buffer::default();
+        // Ask every registered dispatch when an unsubscribed thread reaches
+        // a callsite first, rather than caching that thread's empty interest.
+        let _interest_anchor =
+            tracing::Dispatch::new(cli_log_capture::subscriber(Default::default()));
+        let subscriber = cli_log_capture::subscriber(captured.clone());
 
         let (stdout_doc, stderr_note) = tracing::subscriber::with_default(subscriber, || {
             // Probe event proves the capture pipeline works — the token
@@ -22539,7 +24878,7 @@ mod mob_typed_exit_tests {
 
         // tracing: probe present, token absent.
         let logs =
-            String::from_utf8_lossy(captured.lock().expect("capture lock poisoned").as_slice())
+            String::from_utf8_lossy(captured.0.lock().expect("capture lock poisoned").as_slice())
                 .to_string();
         assert!(
             logs.contains("live-open-capture-probe"),
@@ -23230,6 +25569,12 @@ async fn handle_mob_command(command: MobCommands, scope: &RuntimeScope) -> anyho
         return Ok(());
     }
 
+    // A deploy states nothing about the WorkGraph attention ledger
+    // (`execute_mob_deploy_internal` takes a scope that holds the default
+    // keys). On the cli surface that rests on this place: one command runs
+    // per process, and this branch returns before anything makes the
+    // process's kept persistent surface, which is kept by state root and
+    // realm and not by the scope that asks for it.
     if let MobCommands::Deploy {
         pack,
         prompt,
@@ -23719,6 +26064,24 @@ async fn handle_mob_command(command: MobCommands, scope: &RuntimeScope) -> anyho
                 .await
                 .map_err(mob_anyhow)?;
             println!("cancelled");
+            Ok(())
+        }
+        MobCommands::Release {
+            mob_id,
+            agent_identity,
+            expected_session,
+        } => {
+            let released = state
+                .mob_release_member_expecting_wire(
+                    &meerkat_mob::MobId::from(mob_id.clone()),
+                    &meerkat_mob::AgentIdentity::from(agent_identity.clone()),
+                    expected_session.as_deref(),
+                )
+                .await
+                .map_err(mob_anyhow)?;
+            for line in mob_release_lines(&released.into_wire(mob_id, agent_identity)) {
+                println!("{line}");
+            }
             Ok(())
         }
         MobCommands::Respawn {
@@ -24718,6 +27081,13 @@ async fn execute_mob_deploy_internal(
     prompt: &str,
     invocation: DeployInvocation,
 ) -> anyhow::Result<String> {
+    // A mobpack deploy states nothing about the attention ledger, whatever
+    // the realm's documents state: every WorkGraph service this process
+    // builds (the deployed mob's, the rpc surface's, its mob set's) takes
+    // the default keys, so the process makes no ledger, enrolls no witness
+    // and starts no attention turn. A mob that is to have attention turns
+    // runs under `rkat run` or a stock host.
+    let scope = &scope.stating_nothing_about_the_attention_ledger();
     let VerifiedMobpack {
         archive,
         trust_warnings: mut warnings,
@@ -25286,14 +27656,19 @@ where
     // fan-out. `NotificationSink` (next line) wraps `mpsc::Sender<RpcNotification>`
     // (RPC wire type — see `crates/meerkat-rpc/src/router.rs`). Both are RPC-host
     // contracts and not lift candidates.
-    let runtime = meerkat_rpc::session_runtime::SessionRuntime::new_with_config_store(
-        factory,
-        config.clone(),
-        Arc::clone(&config_store),
-        max_sessions,
-        persistence,
-        meerkat_rpc::router::NotificationSink::noop(),
-    )?;
+    // What the realm's documents state about the WorkGraph attention ledger
+    // goes with the runtime: the typed configuration does not carry it.
+    let workgraph_attention = cli_workgraph_attention_keys(scope).await?;
+    let runtime =
+        meerkat_rpc::session_runtime::SessionRuntime::new_with_config_store_and_workgraph_attention(
+            factory,
+            config.clone(),
+            Arc::clone(&config_store),
+            &workgraph_attention,
+            max_sessions,
+            persistence,
+            meerkat_rpc::router::NotificationSink::noop(),
+        )?;
     let session_service = runtime.session_service();
     let runtime_adapter = runtime.runtime_adapter();
     let default_user_root = std::env::var_os("HOME").map(std::path::PathBuf::from);
@@ -25570,6 +27945,15 @@ mod tests {
     use tokio::sync::RwLock;
 
     mod committed_reads_tests;
+    #[cfg(all(feature = "session-store", feature = "copilot"))]
+    mod copilot_sign_in_at_the_door_tests;
+    #[cfg(feature = "session-store")]
+    mod schedule_into_unbuilt_session_rows;
+    mod secret_slot_subject_tests;
+    #[cfg(feature = "mob")]
+    mod workgraph_pursuit_host_start_tests;
+    #[cfg(feature = "session-store")]
+    mod workgraph_wait_rows;
 
     /// Only a revocation is reported as one; every other attempt says what
     /// it did, never that the grant is live.
@@ -25952,6 +28336,7 @@ mod tests {
         )))]
         let auth_lease = new_cli_auth_lease();
         RuntimeScope {
+            workgraph_attention: Arc::default(),
             root_choice: meerkat_core::RealmRootChoice::Explicit,
             locator: RealmLocator {
                 state_root: state_root.clone(),
@@ -29401,6 +31786,7 @@ default_model = "gemma"
         let runtime_adapter = Arc::new(meerkat_runtime::MeerkatMachine::ephemeral());
         let service = Arc::new(BoundaryCancelTurnService::new(session_id.clone()));
         let executor = Box::new(CliRuntimeExecutor {
+            stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch::default(),
             service: Arc::clone(&service) as Arc<dyn meerkat_core::service::SessionService>,
             #[cfg(feature = "session-store")]
             persistent_service: None,
@@ -29602,6 +31988,7 @@ default_model = "gemma"
             .await
             .expect("the created session has a live actor");
         let executor = Box::new(CliRuntimeExecutor {
+            stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch::default(),
             service: Arc::clone(&service) as Arc<dyn meerkat_core::service::SessionService>,
             persistent_service: Some(Arc::clone(&service)),
             publication_actor_witness: Some(publication_actor_witness),
@@ -29721,6 +32108,7 @@ default_model = "gemma"
         let service: Arc<dyn meerkat_core::service::SessionService> =
             Arc::new(CapturingEventTurnService::new(session_id.clone()));
         let executor = Box::new(CliRuntimeExecutor {
+            stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch::default(),
             service,
             #[cfg(feature = "session-store")]
             persistent_service: None,
@@ -29826,6 +32214,7 @@ default_model = "gemma"
         let service: Arc<dyn meerkat_core::service::SessionService> =
             Arc::new(CapturingEventTurnService::new(session_id.clone()));
         let executor = Box::new(CliRuntimeExecutor {
+            stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch::default(),
             service,
             #[cfg(feature = "session-store")]
             persistent_service: None,
@@ -32041,6 +34430,7 @@ default_model = "gemma"
         let runtime_adapter = Arc::new(meerkat_runtime::MeerkatMachine::ephemeral());
         let (event_tx, mut event_rx) = mpsc::channel::<EventEnvelope<AgentEvent>>(8);
         let mut executor = CliRuntimeExecutor {
+            stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch::default(),
             service: service.clone(),
             #[cfg(feature = "session-store")]
             persistent_service: None,
@@ -32098,6 +34488,7 @@ default_model = "gemma"
         let session_id = SessionId::new();
         let service = Arc::new(CapturingEventTurnService::new(session_id.clone()));
         let mut executor = CliRuntimeExecutor {
+            stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch::default(),
             service: service.clone(),
             #[cfg(feature = "session-store")]
             persistent_service: None,
@@ -32131,6 +34522,254 @@ default_model = "gemma"
                 .saw_work_authorization
                 .load(std::sync::atomic::Ordering::Acquire),
             "an ungoverned turn carries no work context"
+        );
+    }
+
+    /// `rkat workgraph goal-create --finish-by`: the argument parser types the
+    /// flag's value, the create request carries that value, and the created
+    /// item's printed lines show it once. A value that is no timestamp is
+    /// refused by the parser, before a request exists. Without the flag the
+    /// request has no target and the item prints no such line.
+    #[tokio::test]
+    async fn test_workgraph_goal_create_finish_by_flag_reaches_request_and_printed_item() {
+        fn goal_create_parts(
+            args: &[&str],
+        ) -> (
+            String,
+            Option<String>,
+            Option<chrono::DateTime<chrono::Utc>>,
+            WorkAttentionModeArg,
+            WorkCompletionPolicyArg,
+        ) {
+            let cli = Cli::try_parse_from(args).expect("goal-create arguments parse");
+            match cli.command.expect("test invocation parses a subcommand") {
+                Commands::WorkGraph {
+                    command:
+                        WorkGraphCommands::GoalCreate {
+                            title,
+                            description,
+                            finish_by,
+                            mode,
+                            completion_policy,
+                            ..
+                        },
+                } => (title, description, finish_by, mode, completion_policy),
+                _ => unreachable!("expected workgraph goal-create command"),
+            }
+        }
+
+        let session_id = SessionId::new();
+        let session = session_id.to_string();
+        let expected: chrono::DateTime<chrono::Utc> = "2030-01-02T03:04:05Z"
+            .parse()
+            .expect("the target as a typed value");
+        let service = meerkat::WorkGraphService::new(std::sync::Arc::new(
+            meerkat::MemoryWorkGraphStore::new(),
+        ));
+
+        // The flag, written with an offset: the parser's value is the instant.
+        let (title, description, finish_by, mode, completion_policy) = goal_create_parts(&[
+            "rkat",
+            "workgraph",
+            "goal-create",
+            &session,
+            "goal with a target",
+            "--finish-by",
+            "2030-01-02T04:04:05+01:00",
+        ]);
+        assert_eq!(finish_by, Some(expected));
+        let request = workgraph_goal_create_request(
+            title,
+            None,
+            description,
+            meerkat::GoalAttentionTarget::Session { session_id },
+            mode.into(),
+            work_completion_policy_from_args(completion_policy),
+        );
+        let targets = workgraph_goal_targets(finish_by);
+        assert_eq!(targets.finish_by, Some(expected));
+        let result = service
+            .create_goal_with_targets(request, targets)
+            .await
+            .expect("create a goal with a target");
+        assert_eq!(result.item.targets.finish_by, Some(expected));
+        let lines = workgraph_item_lines(&result.item);
+        let finish_by_lines: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.starts_with("finish_by: "))
+            .collect();
+        assert_eq!(
+            finish_by_lines,
+            vec!["finish_by: 2030-01-02 03:04:05 UTC"],
+            "printed lines: {lines:?}"
+        );
+
+        // A value that is no timestamp never becomes a request.
+        for malformed in ["tomorrow", "2030-01-02", "2030-01-02T03:04:05"] {
+            let err = match Cli::try_parse_from([
+                "rkat",
+                "workgraph",
+                "goal-create",
+                session.as_str(),
+                "goal with a malformed target",
+                "--finish-by",
+                malformed,
+            ]) {
+                Ok(_) => panic!("goal-create --finish-by {malformed:?} must be refused"),
+                Err(err) => err,
+            };
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "unexpected parse error for --finish-by {malformed:?}: {err}"
+            );
+            assert!(
+                err.to_string().contains("--finish-by"),
+                "the refusal names the flag: {err}"
+            );
+        }
+
+        // Without the flag: no target in the request, no line for the item.
+        let (title, description, finish_by, mode, completion_policy) = goal_create_parts(&[
+            "rkat",
+            "workgraph",
+            "goal-create",
+            &session,
+            "goal without a target",
+        ]);
+        assert_eq!(finish_by, None);
+        let request = workgraph_goal_create_request(
+            title,
+            None,
+            description,
+            meerkat::GoalAttentionTarget::Session {
+                session_id: SessionId::new(),
+            },
+            mode.into(),
+            work_completion_policy_from_args(completion_policy),
+        );
+        let targets = workgraph_goal_targets(finish_by);
+        assert!(targets.is_none());
+        let result = service
+            .create_goal_with_targets(request, targets)
+            .await
+            .expect("create a goal without a target");
+        let lines = workgraph_item_lines(&result.item);
+        assert!(
+            !lines.iter().any(|line| line.starts_with("finish_by")),
+            "printed lines: {lines:?}"
+        );
+        assert!(lines.contains(&"title: goal without a target".to_string()));
+    }
+
+    /// `rkat workgraph goal-confirm` and `goal-close` print a goal that a
+    /// write left from the service's whole answer of that write. Where the
+    /// targets were read the item prints its target and nothing more. Where
+    /// they could not be read the write is still answered: the item prints
+    /// without a target, the binding prints whole, and one more line says
+    /// the targets were not read; as JSON the answer carries
+    /// `targets_not_read` beside the item and the binding.
+    #[tokio::test]
+    async fn test_workgraph_written_goal_output_says_when_the_targets_were_not_read() {
+        let service = meerkat::WorkGraphService::new(std::sync::Arc::new(
+            meerkat::MemoryWorkGraphStore::new(),
+        ));
+        let finish_by: chrono::DateTime<chrono::Utc> = "2030-01-02T03:04:05Z"
+            .parse()
+            .expect("the target as a typed value");
+        let goal = service
+            .create_goal_with_targets(
+                workgraph_goal_create_request(
+                    "a goal a write left".to_string(),
+                    None,
+                    None,
+                    meerkat::GoalAttentionTarget::Session {
+                        session_id: SessionId::new(),
+                    },
+                    WorkAttentionModeArg::Pursue.into(),
+                    work_completion_policy_from_args(WorkCompletionPolicyArg::SelfAttest),
+                ),
+                workgraph_goal_targets(Some(finish_by)),
+            )
+            .await
+            .expect("create a goal with a target");
+        let item = goal.item.item.clone();
+        let not_read_line = "targets: not read after the write (the write happened; read the goal again with goal-status)";
+
+        // The targets were read: the service's own answer of a write.
+        let read = service.written_item_answer(item.clone()).await;
+        let lines = workgraph_written_goal_output(item.clone(), &read, &goal.attention, false)
+            .expect("the lines of a goal whose targets were read");
+        assert!(
+            lines.contains(&"finish_by: 2030-01-02 03:04:05 UTC".to_string()),
+            "printed lines: {lines:?}"
+        );
+        assert!(
+            lines.contains(&format!(
+                "attention_binding_id: {}",
+                goal.attention.binding_id
+            )),
+            "printed lines: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.starts_with("targets:")),
+            "printed lines: {lines:?}"
+        );
+        let json_lines = workgraph_written_goal_output(item.clone(), &read, &goal.attention, true)
+            .expect("the JSON of a goal whose targets were read");
+        let printed: serde_json::Value =
+            serde_json::from_str(&json_lines.join("\n")).expect("one JSON document");
+        assert_eq!(printed["item"]["finish_by"], "2030-01-02T03:04:05Z");
+        assert_eq!(
+            printed["attention"],
+            serde_json::to_value(&goal.attention).expect("the binding")
+        );
+        assert!(printed.get("targets_not_read").is_none(), "{printed}");
+
+        // The targets could not be read: the answer the service gives then.
+        let unread = serde_json::json!({
+            "item": item,
+            "targets_not_read": { "cause": "read_failed_after_write" },
+        });
+        let lines = workgraph_written_goal_output(item.clone(), &unread, &goal.attention, false)
+            .expect("the lines of a goal whose targets were not read");
+        assert!(
+            !lines.iter().any(|line| line.starts_with("finish_by")),
+            "an unread target is not printed: {lines:?}"
+        );
+        assert!(
+            lines.contains(&"title: a goal a write left".to_string()),
+            "printed lines: {lines:?}"
+        );
+        assert!(
+            lines.contains(&format!(
+                "attention_binding_id: {}",
+                goal.attention.binding_id
+            )),
+            "the binding prints whole: {lines:?}"
+        );
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some(not_read_line),
+            "printed lines: {lines:?}"
+        );
+        let json_lines = workgraph_written_goal_output(item, &unread, &goal.attention, true)
+            .expect("the JSON of a goal whose targets were not read");
+        let printed: serde_json::Value =
+            serde_json::from_str(&json_lines.join("\n")).expect("one JSON document");
+        assert_eq!(
+            printed["targets_not_read"],
+            serde_json::json!({ "cause": "read_failed_after_write" })
+        );
+        assert!(printed["item"].get("finish_by").is_none(), "{printed}");
+        assert_eq!(
+            printed["attention"],
+            serde_json::to_value(&goal.attention).expect("the binding")
+        );
+        assert_eq!(
+            printed.as_object().map(serde_json::Map::len),
+            Some(3),
+            "the item, the binding and the one typed member: {printed}"
         );
     }
 
@@ -32175,6 +34814,7 @@ default_model = "gemma"
             .expect("create session-scoped goal");
 
         let mut executor = CliRuntimeExecutor {
+            stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch::default(),
             service: service.clone(),
             #[cfg(feature = "session-store")]
             persistent_service: None,
@@ -32228,6 +34868,7 @@ default_model = "gemma"
         let service = Arc::new(CapturingEventTurnService::new(session_id.clone()));
         let runtime_adapter = Arc::new(meerkat_runtime::MeerkatMachine::ephemeral());
         let mut executor = CliRuntimeExecutor {
+            stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch::default(),
             service: service.clone(),
             #[cfg(feature = "session-store")]
             persistent_service: None,
@@ -32997,6 +35638,59 @@ default_model = "gemma"
         }
     }
 
+    /// `rkat workgraph goal-create --finish-by` parses an RFC3339 instant as
+    /// the goal's finish-by target. The flag is optional, an offset is read
+    /// as the same instant, and a value that is not an RFC3339 instant is
+    /// refused at the command line. This row reads the parsed command only:
+    /// it does not run the command, so it does not show the value reaching
+    /// the created goal.
+    #[test]
+    fn test_workgraph_goal_create_takes_a_finish_by_target() {
+        fn goal_create(extra: &[&str]) -> Result<Cli, clap::Error> {
+            let mut args = vec![
+                "rkat",
+                "workgraph",
+                "goal-create",
+                "019e63c2-0000-7000-8000-000000000030",
+                "goal title",
+            ];
+            args.extend_from_slice(extra);
+            Cli::try_parse_from(args)
+        }
+        fn finish_by_of(cli: Cli) -> Option<String> {
+            match cli.command.expect("test invocation parses a subcommand") {
+                Commands::WorkGraph {
+                    command: WorkGraphCommands::GoalCreate { finish_by, .. },
+                } => finish_by.map(|at| at.to_rfc3339()),
+                _ => unreachable!("expected workgraph goal-create command"),
+            }
+        }
+
+        let with_target = goal_create(&["--finish-by", "2031-03-04T05:06:07Z"])
+            .expect("goal-create --finish-by should take an RFC3339 instant");
+        assert_eq!(
+            finish_by_of(with_target).as_deref(),
+            Some("2031-03-04T05:06:07+00:00")
+        );
+        let with_offset = goal_create(&["--finish-by", "2031-03-04T07:06:07+02:00"])
+            .expect("goal-create --finish-by should take an instant with an offset");
+        assert_eq!(
+            finish_by_of(with_offset).as_deref(),
+            Some("2031-03-04T05:06:07+00:00"),
+            "an offset is read as the same instant"
+        );
+        let without = goal_create(&[]).expect("goal-create should not need --finish-by");
+        assert_eq!(finish_by_of(without), None);
+        assert!(
+            goal_create(&["--finish-by", "next week"]).is_err(),
+            "a value that is not an RFC3339 instant must be refused"
+        );
+        assert!(
+            goal_create(&["--finish-by", "2031-03-04"]).is_err(),
+            "a date without a time must be refused"
+        );
+    }
+
     #[cfg(feature = "mob")]
     #[test]
     fn test_mob_free_text_options_accept_leading_hyphen_values() {
@@ -33038,6 +35732,153 @@ default_model = "gemma"
                 assert_eq!(initial_message.as_deref(), Some("- leading message"));
             }
             _ => unreachable!("expected mob respawn command"),
+        }
+    }
+
+    /// The lines `rkat mob release` prints for each release answer
+    /// ([`mob_release_lines`]), and their order: a stale expectation prints
+    /// one line and nothing else; every other answer prints `ok`, the
+    /// release word, the session when it is answered, `mob kept` when the
+    /// keep was recorded, `keep not recorded` with its reason when it was
+    /// not, then one line per member that is refused until it is released.
+    #[cfg(feature = "mob")]
+    #[test]
+    fn test_mob_release_prints_what_the_release_answered() {
+        use meerkat_contracts::{
+            MobKeepNotRecorded, MobKeepNotRecordedReason as Reason, MobReleaseMemberResult,
+            MobReleaseOutcome as Word, MobReportingMember,
+        };
+
+        let answer = |release: Word, session: Option<&str>| MobReleaseMemberResult {
+            mob_id: "mob-1".to_string(),
+            agent_identity: "agent-1".to_string(),
+            release,
+            session_id: session.map(str::to_string),
+            reporting_members: Vec::new(),
+            mob_kept: false,
+            keep_not_recorded: None,
+        };
+        let shown = |case: &str, answer: &MobReleaseMemberResult| {
+            let lines = mob_release_lines(answer);
+            println!("MOB RELEASE LINES | {case} | {}", lines.join(" / "));
+            lines
+        };
+        let member = |mob: &str, member: &str| MobReportingMember {
+            mob_id: mob.to_string(),
+            agent_identity: member.to_string(),
+        };
+
+        // A stale expectation: one line, whatever else the answer holds.
+        let mut stale = answer(Word::Stale, Some("session-1"));
+        stale.mob_kept = true;
+        stale.reporting_members = vec![member("mob-1", "agent-2")];
+        assert_eq!(
+            shown("stale", &stale),
+            ["not released: the member is not on the expected session"]
+        );
+
+        assert_eq!(
+            shown(
+                "released, with a session",
+                &answer(Word::Released, Some("session-1"))
+            ),
+            ["ok", "release: released", "session: session-1"]
+        );
+        assert_eq!(
+            shown(
+                "released, no session answered",
+                &answer(Word::Released, None)
+            ),
+            ["ok", "release: released"]
+        );
+        assert_eq!(
+            shown(
+                "nothing to release",
+                &answer(Word::NothingToRelease, Some("session-1"))
+            ),
+            ["ok", "release: nothing_to_release", "session: session-1"]
+        );
+
+        let mut kept = answer(Word::Released, Some("session-1"));
+        kept.mob_kept = true;
+        kept.reporting_members = vec![member("mob-1", "agent-2"), member("mob-2", "agent-3")];
+        assert_eq!(
+            shown("released, mob kept, two reporting members", &kept),
+            [
+                "ok",
+                "release: released",
+                "session: session-1",
+                "mob kept: mob-1",
+                "refused until released: mob-1 agent-2",
+                "refused until released: mob-2 agent-3"
+            ]
+        );
+
+        for (reason, word) in [
+            (Reason::RecordFailed, "record_failed"),
+            (Reason::RecordOutcomeUnknown, "record_outcome_unknown"),
+            (Reason::LifecycleQuiesceOpen, "lifecycle_quiesce_open"),
+            (Reason::MobNotRunning, "mob_not_running"),
+        ] {
+            let mut not_recorded = answer(Word::Released, Some("session-1"));
+            not_recorded.keep_not_recorded = Some(MobKeepNotRecorded { reason });
+            not_recorded.reporting_members = vec![member("mob-1", "agent-2")];
+            assert_eq!(
+                shown(
+                    &format!("released, keep not recorded: {word}"),
+                    &not_recorded
+                ),
+                [
+                    "ok".to_string(),
+                    "release: released".to_string(),
+                    "session: session-1".to_string(),
+                    format!("keep not recorded: {word}"),
+                    "refused until released: mob-1 agent-2".to_string()
+                ]
+            );
+        }
+    }
+
+    /// `rkat mob release <MOB_ID> <AGENT_IDENTITY>` parses to the release
+    /// command, whose arm calls the shared mob state's release.
+    #[cfg(feature = "mob")]
+    #[test]
+    fn test_mob_release_parses_its_mob_and_member() {
+        let cli = Cli::try_parse_from(["rkat", "mob", "release", "mob-1", "agent-1"])
+            .expect("mob release takes a mob and a member");
+        match cli.command {
+            Some(Commands::Mob {
+                command:
+                    MobCommands::Release {
+                        mob_id,
+                        agent_identity,
+                        expected_session,
+                    },
+            }) => {
+                assert_eq!(mob_id, "mob-1");
+                assert_eq!(agent_identity, "agent-1");
+                assert_eq!(expected_session, None, "no expectation unless one is given");
+            }
+            _ => unreachable!("expected mob release command"),
+        }
+        let cli = Cli::try_parse_from([
+            "rkat",
+            "mob",
+            "release",
+            "mob-1",
+            "agent-1",
+            "--expected-session",
+            "session-1",
+        ])
+        .expect("mob release takes the session the caller expects");
+        match cli.command {
+            Some(Commands::Mob {
+                command:
+                    MobCommands::Release {
+                        expected_session, ..
+                    },
+            }) => assert_eq!(expected_session.as_deref(), Some("session-1")),
+            _ => unreachable!("expected mob release command"),
         }
     }
 
@@ -34598,20 +37439,6 @@ default_model = "gemma"
         );
     }
 
-    #[derive(Clone, Default)]
-    struct CanaryLogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for CanaryLogBuffer {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     /// CLI entry point of the MCP OAuth canary (ADR-001 secret-canary requirement):
     /// the CLI host login (loopback, advisory launch, completion), a launch
     /// that reports failure but navigated, a refused exchange, and the
@@ -34625,14 +37452,12 @@ default_model = "gemma"
         };
         use tracing_subscriber::util::SubscriberInitExt;
 
-        let logs = CanaryLogBuffer::default();
-        let writer = logs.clone();
-        let _capture = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish()
-            .set_default();
+        let logs = cli_log_capture::Buffer::default();
+        // Keep a second dispatch registered while another test thread may
+        // reach the same callsite without a subscriber.
+        let _interest_anchor =
+            tracing::Dispatch::new(cli_log_capture::subscriber(Default::default()));
+        let _capture = cli_log_capture::subscriber(logs.clone()).set_default();
 
         let fixture = McpOAuthFixture::spawn().await.unwrap();
         let runtime = meerkat_runtime::MeerkatMachine::ephemeral();
@@ -34740,21 +37565,33 @@ default_model = "gemma"
         let authorize_url = format!(
             "https://auth.example.test/authorize?client_id=c&state={STATE}&code_challenge={CHALLENGE}&code_challenge_method=S256"
         );
-        let logs = CanaryLogBuffer::default();
-        let writer = logs.clone();
-        let _capture = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish()
-            .set_default();
+        let logs = cli_log_capture::Buffer::default();
+        // Keep a second dispatch registered while another test thread may
+        // reach the same callsite without a subscriber.
+        let _interest_anchor =
+            tracing::Dispatch::new(cli_log_capture::subscriber(Default::default()));
+        let _capture = cli_log_capture::subscriber(logs.clone()).set_default();
         let captured = || String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
 
-        // Positive control: an opener that logs what it spawns is caught.
-        assert!(launch_provider_authorize_url(&authorize_url, |url| {
+        fn logging_opener(url: &str) -> std::io::Result<()> {
             tracing::debug!("background spawn: {url}");
             Ok(())
-        }));
+        }
+
+        // Register this exact logging callsite first on a thread with no
+        // subscriber. In a fresh process, one capture alone can then miss
+        // the logging opener below even though its subscriber enables DEBUG.
+        std::thread::spawn(|| {
+            logging_opener("unsubscribed opener").expect("the first opener succeeds");
+        })
+        .join()
+        .expect("the unsubscribed opener finished");
+
+        // Positive control: an opener that logs what it spawns is caught.
+        assert!(launch_provider_authorize_url(
+            &authorize_url,
+            logging_opener
+        ));
         assert!(
             captured().contains(STATE),
             "positive control: a logging opener's record is captured"
@@ -39745,6 +42582,141 @@ default_model = "gpt-5.4"
         );
     }
 
+    /// A member retired on a mob state over rkat's persistent surface has a
+    /// journal row that holds what its archived session left not ended. The
+    /// surface is the real one (its persistent service and runtime adapter,
+    /// from the realm's own persistence), wrapped in `MobCliSessionService`
+    /// and handed to `hydrate_mob_state`, as a run with the mob tools hands
+    /// it. The retirement's read goes through that wrapper to the persistent
+    /// service; the session ran no background job, so the read answers that
+    /// none was left: an empty list. A wrapper that kept the trait default
+    /// answered that it is not known, whatever the session left.
+    ///
+    /// The member needs a model to be built, and the run's own composition
+    /// takes none from a test, so the row gives `hydrate_mob_state` a
+    /// scripted one. It therefore does not hold
+    /// `hydrate_cli_mob_state_cached` itself: that the run's composition
+    /// wraps the surface's service in `MobCliSessionService` stays with the
+    /// source row in the facade's `host_launch_sites` tests.
+    ///
+    /// RED (with the wrapper's forward taken out): the row says it is not
+    /// known.
+    #[cfg(all(feature = "mob", feature = "session-store"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_member_retired_over_the_persistent_surface_records_what_its_session_left() {
+        let state_root = tempfile::tempdir().expect("tempdir must be created");
+        let scope = test_scope(
+            state_root.path().to_path_buf(),
+            "surface-mob-retired-journal",
+        );
+        let (manifest, persistence) = create_persistence_bundle(&scope)
+            .await
+            .expect("the realm's persistence opens");
+        let surface = get_or_create_cli_persistent_surface_from_bundle(
+            &scope,
+            Config::default(),
+            manifest,
+            persistence,
+        )
+        .await
+        .expect("the persistent surface composes");
+        let mob_service: Arc<dyn meerkat_mob::MobSessionService> =
+            Arc::new(MobCliSessionService::new(Arc::clone(&surface.service)));
+        let llm: Arc<dyn LlmClient> = Arc::new(CapturingLlmClient::new(
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(None)),
+        ));
+        let scripted_model: LlmClientProvider = Arc::new(move || Some(Arc::clone(&llm)));
+        let mob_state = hydrate_mob_state(
+            &scope,
+            mob_service,
+            None,
+            Some(Arc::clone(&surface.runtime_adapter)),
+            Some(scripted_model),
+            None,
+            std::collections::BTreeMap::new(),
+        )
+        .await
+        .expect("the mob state composes over the surface");
+
+        // Unique per test: the mob id names the process-global in-process
+        // supervisor participant.
+        let mob_id = meerkat_mob::MobId::from(format!(
+            "surface-mob-retired-journal-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let definition: meerkat_mob::MobDefinition = serde_json::from_value(serde_json::json!({
+            "id": mob_id.to_string(),
+            "profiles": {
+                "worker": {
+                    "model": "claude-sonnet-4-5",
+                    "tools": { "comms": true }
+                }
+            }
+        }))
+        .expect("the test mob definition decodes");
+        mob_state
+            .mob_create_definition(definition)
+            .await
+            .expect("the mob is created on the mob state");
+        let handle = mob_state.handle_for(&mob_id).await.expect("the mob runs");
+        let identity = meerkat_mob::AgentIdentity::from("worker-1");
+        handle
+            .spawn_spec(meerkat_mob::SpawnMemberSpec::new(
+                "worker",
+                identity.clone(),
+            ))
+            .await
+            .expect("spawn the worker");
+
+        let retired = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                match handle.retire(identity.clone()).await {
+                    Err(meerkat_mob::MobError::MemberRetirementInProgress { .. }) => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    settled => return settled,
+                }
+            }
+        })
+        .await
+        .expect("retiring the worker settles");
+        retired.expect("the worker retires");
+
+        // The retirement records its row when the session's archive is done:
+        // wait for that fact, bounded.
+        let recorded = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let page = handle
+                    .member_lifecycle_events(
+                        meerkat_mob::MobJournalCursor::START,
+                        meerkat_mob::IDENTITY_ENTRY_PAGE_MAX,
+                    )
+                    .await
+                    .expect("the member lifecycle journal");
+                let row = page.records.iter().find_map(|record| match &record.event {
+                    meerkat_mob::MemberLifecycleEvent::Retired {
+                        agent_identity,
+                        jobs_not_ended,
+                        ..
+                    } if agent_identity == &identity => Some(jobs_not_ended.clone()),
+                    _ => None,
+                });
+                if let Some(row) = row {
+                    break row;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the retirement is journaled");
+        assert_eq!(
+            recorded,
+            Some(Vec::new()),
+            "the row holds the answer of the read behind the wrapper: none was left"
+        );
+    }
+
     /// Council participants are forked from durable bodies, which the
     /// wrapped persistent service owns: the CLI wrapper must expose it as the
     /// forked-participant source runtime, or no council ever seats.
@@ -40126,6 +43098,709 @@ default_model = "gpt-5.4"
             )
             .await
             .expect("the first attempt's terminal");
+    }
+
+    /// A session host for the wake row: the mob host delivers its
+    /// occurrence, so nothing reaches this one.
+    #[cfg(all(feature = "mob", feature = "session-store"))]
+    struct NoSessionDeliveries;
+
+    #[cfg(all(feature = "mob", feature = "session-store"))]
+    #[async_trait::async_trait]
+    impl meerkat::surface::SurfaceScheduleSessionHost for NoSessionDeliveries {
+        async fn probe_session_target(
+            &self,
+            _binding: &meerkat::SessionTargetBinding,
+        ) -> Result<meerkat::TargetProbeOutcome, meerkat::ScheduleDomainError> {
+            Ok(meerkat::TargetProbeOutcome::Ready)
+        }
+
+        async fn materialize_session(
+            &self,
+            _occurrence: &meerkat::Occurrence,
+            _create: &meerkat::SessionMaterializationSpec,
+        ) -> Result<meerkat_core::types::SessionId, meerkat::ScheduleDomainError> {
+            Err(meerkat::ScheduleDomainError::Internal(
+                "the wake row materializes no session".to_string(),
+            ))
+        }
+
+        async fn deliver_prompt(
+            &self,
+            _session_id: &meerkat_core::types::SessionId,
+            _occurrence: &meerkat::Occurrence,
+            _identity: &meerkat::ScheduleDeliveryIdentity,
+            _dispatch: meerkat::surface::ScheduledPromptDispatch,
+        ) -> Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError> {
+            Err(meerkat::ScheduleDomainError::Internal(
+                "the wake row delivers to no session".to_string(),
+            ))
+        }
+
+        async fn deliver_event(
+            &self,
+            _session_id: &meerkat_core::types::SessionId,
+            _occurrence: &meerkat::Occurrence,
+            _identity: &meerkat::ScheduleDeliveryIdentity,
+            _dispatch: meerkat::surface::ScheduledEventDispatch,
+        ) -> Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError> {
+            Err(meerkat::ScheduleDomainError::Internal(
+                "the wake row delivers to no session".to_string(),
+            ))
+        }
+    }
+
+    /// The wake reader of the wake row: it answers one text for every work
+    /// item and records as which session it was asked.
+    #[cfg(all(feature = "mob", feature = "session-store"))]
+    struct RecordingWakeReader {
+        asked_as: Arc<std::sync::Mutex<Vec<meerkat_core::types::SessionId>>>,
+    }
+
+    #[cfg(all(feature = "mob", feature = "session-store"))]
+    #[async_trait::async_trait]
+    impl meerkat::ScheduleWakeReader for RecordingWakeReader {
+        async fn read_work_item(
+            &self,
+            target: &meerkat_core::types::SessionId,
+            _id: &str,
+        ) -> meerkat::ScheduleWakeRead {
+            self.asked_as
+                .lock()
+                .expect("asked lock")
+                .push(target.clone());
+            meerkat::ScheduleWakeRead::Current {
+                text: "status: as the member reads it".to_string(),
+            }
+        }
+    }
+
+    /// Seat member `deploy-monitor` in a new mob `ops-wake` of an in-memory
+    /// mob state, create a schedule that sends to it and reads a work item
+    /// at its wake, and deliver the schedule's first occurrence through an
+    /// adapter over `mob_host`. Answers the member's session and the
+    /// sessions the wake's reader was asked as.
+    #[cfg(all(feature = "mob", feature = "session-store"))]
+    async fn deliver_a_members_wake_through(
+        mob_state: &Arc<meerkat_mob_mcp::MobMcpState>,
+        mob_host: Arc<dyn SurfaceScheduleMobHost>,
+    ) -> (
+        meerkat_core::types::SessionId,
+        Vec<meerkat_core::types::SessionId>,
+    ) {
+        let member = meerkat_mob::AgentIdentity::from("deploy-monitor");
+        let mob_id = meerkat_mob::MobId::from("ops-wake");
+        mob_state
+            .mob_spawn(
+                &mob_id,
+                meerkat_mob::ProfileName::from("worker"),
+                member.clone(),
+                Some(meerkat_mob::MobRuntimeMode::TurnDriven),
+                None,
+                None,
+            )
+            .await
+            .expect("the member is seated");
+        let member_session = mob_state
+            .mob_resolve_bridge_session_id(&mob_id, &member)
+            .await
+            .expect("the member's session is read")
+            .expect("the member has a session");
+        let store =
+            Arc::new(meerkat::MemoryScheduleStore::new()) as Arc<dyn meerkat::ScheduleStore>;
+        let service = meerkat::ScheduleService::new(store);
+        let asked_as = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let adapter = meerkat::surface::SharedScheduleTargetAdapter::new(
+            service.clone(),
+            Arc::new(NoSessionDeliveries),
+            mob_host,
+        )
+        .with_wake_reader(Arc::new(RecordingWakeReader {
+            asked_as: Arc::clone(&asked_as),
+        }));
+        let schedule = service
+            .create_with_options(
+                meerkat::CreateScheduleRequest {
+                    name: Some("member-wake".to_string()),
+                    description: None,
+                    trigger: meerkat::TriggerSpec::Interval(meerkat::IntervalTriggerSpec {
+                        start_at_utc: chrono::Utc::now(),
+                        every_seconds: 60,
+                        end_at_utc: None,
+                    }),
+                    target: meerkat::TargetBinding::Mob(Box::new(
+                        meerkat::MobTargetBinding::Member {
+                            mob_id: "ops-wake".to_string(),
+                            member_id: "deploy-monitor".to_string(),
+                            action: meerkat::ScheduledMobAction::Send {
+                                content: "Check deploy state.".to_string().into(),
+                                render_metadata: None,
+                            },
+                        },
+                    )),
+                    misfire_policy: meerkat::MisfirePolicy::Skip,
+                    overlap_policy: meerkat::OverlapPolicy::AllowConcurrent,
+                    missing_target_policy: meerkat::MissingTargetPolicy::Skip,
+                    labels: Default::default(),
+                    planning_horizon_days: Some(1),
+                    planning_horizon_occurrences: Some(1),
+                },
+                &meerkat::ScheduleDefinitionOptions::default()
+                    .with_read_at_wake(vec![meerkat::ScheduleWakeReference::work_item("item-1")]),
+            )
+            .await
+            .expect("schedule create");
+        let occurrence = service
+            .list_occurrences(&schedule.schedule_id)
+            .await
+            .expect("list occurrences")
+            .into_iter()
+            .next()
+            .expect("the create planned an occurrence");
+        let identity = meerkat::ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+        let dispatch =
+            meerkat::ScheduleTargetDelivery::deliver_occurrence(&adapter, &occurrence, &identity)
+                .await
+                .expect("delivery dispatch");
+        let terminal = dispatch.completion.await.expect("delivery completion");
+        assert_eq!(
+            terminal.phase,
+            meerkat::OccurrencePhase::Completed,
+            "the member takes the wake: {terminal:?}"
+        );
+        let asked = asked_as.lock().expect("asked lock").clone();
+        (member_session, asked)
+    }
+
+    /// A session host that keeps the request-only context of each
+    /// scheduled prompt it is handed and lets the host it wraps do
+    /// everything else, the delivery included.
+    #[cfg(feature = "session-store")]
+    struct KeepingWakeContexts<H> {
+        host: H,
+        contexts: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    }
+
+    #[cfg(feature = "session-store")]
+    #[async_trait::async_trait]
+    impl<H: meerkat::surface::SurfaceScheduleSessionHost>
+        meerkat::surface::SurfaceScheduleSessionHost for KeepingWakeContexts<H>
+    {
+        async fn probe_session_target(
+            &self,
+            binding: &meerkat::SessionTargetBinding,
+        ) -> Result<meerkat::TargetProbeOutcome, meerkat::ScheduleDomainError> {
+            self.host.probe_session_target(binding).await
+        }
+
+        async fn probe_identity_target(
+            &self,
+            binding: &meerkat::IdentityTargetBinding,
+        ) -> Result<meerkat::TargetProbeOutcome, meerkat::ScheduleDomainError> {
+            self.host.probe_identity_target(binding).await
+        }
+
+        async fn resolve_identity_target(
+            &self,
+            binding: &meerkat::IdentityTargetBinding,
+        ) -> Result<Option<meerkat_core::types::SessionId>, meerkat::ScheduleDomainError> {
+            self.host.resolve_identity_target(binding).await
+        }
+
+        async fn recover_session_target_identity(
+            &self,
+            binding: &meerkat::SessionTargetBinding,
+        ) -> Result<Option<meerkat::IdentityTargetBinding>, meerkat::ScheduleDomainError> {
+            self.host.recover_session_target_identity(binding).await
+        }
+
+        async fn materialize_session(
+            &self,
+            occurrence: &meerkat::Occurrence,
+            create: &meerkat::SessionMaterializationSpec,
+        ) -> Result<meerkat_core::types::SessionId, meerkat::ScheduleDomainError> {
+            self.host.materialize_session(occurrence, create).await
+        }
+
+        fn decides_existing_admission(&self) -> bool {
+            self.host.decides_existing_admission()
+        }
+
+        async fn deliver_prompt(
+            &self,
+            session_id: &meerkat_core::types::SessionId,
+            occurrence: &meerkat::Occurrence,
+            identity: &meerkat::ScheduleDeliveryIdentity,
+            dispatch: meerkat::surface::ScheduledPromptDispatch,
+        ) -> Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError> {
+            self.contexts.lock().expect("contexts lock").push(
+                dispatch
+                    .transient_turn_context
+                    .as_ref()
+                    .map(|context| context.as_str().to_string()),
+            );
+            self.host
+                .deliver_prompt(session_id, occurrence, identity, dispatch)
+                .await
+        }
+
+        async fn deliver_event(
+            &self,
+            session_id: &meerkat_core::types::SessionId,
+            occurrence: &meerkat::Occurrence,
+            identity: &meerkat::ScheduleDeliveryIdentity,
+            dispatch: meerkat::surface::ScheduledEventDispatch,
+        ) -> Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError> {
+            self.host
+                .deliver_event(session_id, occurrence, identity, dispatch)
+                .await
+        }
+
+        async fn deliver_wake_prompt(
+            &self,
+            session_id: &meerkat_core::types::SessionId,
+            identity: &meerkat::ScheduleDeliveryIdentity,
+            dispatch: meerkat::surface::ScheduledPromptDispatch,
+        ) -> Result<meerkat::surface::WakePromptDelivery, meerkat::ScheduleDomainError> {
+            self.host
+                .deliver_wake_prompt(session_id, identity, dispatch)
+                .await
+        }
+
+        async fn make_wake_target_live(
+            &self,
+            session_id: &meerkat_core::types::SessionId,
+        ) -> Result<(), meerkat::ScheduleDomainError> {
+            self.host.make_wake_target_live(session_id).await
+        }
+    }
+
+    /// The CLI's schedule host reads the work item a wake refers to as the
+    /// wake's target: a session that is live in the host is handed the item
+    /// as its own `workgraph_get` answers it, through the adapter the host
+    /// composes and the host's own session host.
+    #[cfg(feature = "session-store")]
+    #[tokio::test]
+    async fn test_cli_schedule_host_hands_a_live_session_the_work_item_its_wake_refers_to() {
+        use meerkat::ScheduleTargetDelivery as _;
+        let temp = tempfile::tempdir().expect("tempdir must be created");
+        // A realm bundle: the host issues the WorkGraph namespace grant from
+        // the realm's manifest, never from a session's build request.
+        let scope = test_scope(temp.path().to_path_buf(), "wake-read");
+        let (_, persistence) = create_persistence_bundle(&scope)
+            .await
+            .expect("the realm opens");
+        let workgraph = scoped_workgraph_service(
+            &scope,
+            &persistence,
+            &meerkat_core::WorkGraphAttentionHostKeys::default(),
+        );
+        let schedule_service = persistence.schedule_service();
+        let stored_sessions = persistence.session_store();
+        let factory = AgentFactory::new(temp.path().join("sessions"))
+            .session_store(persistence.session_store())
+            .builtins(false)
+            .shell(false)
+            .workgraph(true);
+        let (service, runtime_adapter) = build_cli_runtime_backed_service_with_defaults(
+            factory,
+            Config::default(),
+            persistence,
+            temp.path().join("config_state.json"),
+            None,
+            Some(
+                Arc::new(meerkat::WorkGraphToolSurface::new(workgraph.clone()))
+                    as Arc<dyn AgentToolDispatcher>,
+            ),
+            None,
+        )
+        .expect("compose the CLI runtime-backed service");
+
+        let session = Session::new();
+        let session_id = session.id().clone();
+        let bindings = runtime_adapter
+            .prepare_bindings(session_id.clone())
+            .await
+            .expect("runtime bindings should be prepared");
+        let llm_override: Arc<dyn LlmClient> = Arc::new(meerkat_client::TestClient::default());
+        service
+            .create_session(CreateSessionRequest {
+                injected_context: Vec::new(),
+                model: "gpt-5.4".to_string(),
+                prompt: String::new().into(),
+                system_prompt: meerkat::SystemPromptOverride::Inherit,
+                max_tokens: Some(32),
+                event_tx: None,
+                initial_turn: meerkat_core::service::InitialTurnPolicy::Defer,
+                deferred_prompt_policy: DeferredPromptPolicy::Discard,
+                build: Some(SessionBuildOptions {
+                    resume_session: Some(session),
+                    runtime_build_mode: meerkat_core::RuntimeBuildMode::SessionOwned(bindings),
+                    llm_client_override: Some(meerkat::encode_llm_client_override_for_service(
+                        llm_override,
+                    )),
+                    ..SessionBuildOptions::default()
+                }),
+                labels: None,
+            })
+            .await
+            .expect("a live session with the WorkGraph tools is created");
+
+        let created = meerkat::handle_unscoped_workgraph_tools_call(
+            &workgraph,
+            "workgraph_create",
+            &serde_json::json!({ "title": "the item a wake refers to" }),
+        )
+        .await
+        .expect("the item is created");
+        let id = created["item"]["id"].as_str().expect("the item's id");
+        let own_read = meerkat::handle_unscoped_workgraph_tools_call(
+            &workgraph,
+            "workgraph_get",
+            &serde_json::json!({ "id": id }),
+        )
+        .await
+        .expect("the item is read")
+        .to_string();
+
+        let schedule = schedule_service
+            .create_with_options(
+                meerkat::CreateScheduleRequest {
+                    name: Some("cli-wake-reads-the-item".to_string()),
+                    description: None,
+                    trigger: meerkat::TriggerSpec::Interval(meerkat::IntervalTriggerSpec {
+                        start_at_utc: chrono::Utc::now(),
+                        every_seconds: 60,
+                        end_at_utc: None,
+                    }),
+                    target: meerkat::TargetBinding::session(
+                        meerkat::SessionTargetBinding::ExactSession {
+                            session_id: session_id.clone(),
+                            action: meerkat::ScheduledSessionAction::Prompt {
+                                prompt: meerkat_core::ContentInput::Text(
+                                    "look at the item".to_string(),
+                                ),
+                                system_prompt: None,
+                                render_metadata: None,
+                                skill_refs: Vec::new(),
+                                additional_instructions: Vec::new(),
+                            },
+                        },
+                    ),
+                    misfire_policy: meerkat::MisfirePolicy::Skip,
+                    overlap_policy: meerkat::OverlapPolicy::AllowConcurrent,
+                    missing_target_policy: meerkat::MissingTargetPolicy::Skip,
+                    labels: Default::default(),
+                    planning_horizon_days: Some(1),
+                    planning_horizon_occurrences: Some(1),
+                },
+                &meerkat::ScheduleDefinitionOptions::default()
+                    .with_read_at_wake(vec![meerkat::ScheduleWakeReference::work_item(id)]),
+            )
+            .await
+            .expect("schedule create");
+        let occurrence = schedule_service
+            .list_occurrences(&schedule.schedule_id)
+            .await
+            .expect("list occurrences")
+            .into_iter()
+            .next()
+            .expect("the create planned an occurrence");
+
+        let contexts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let run_sessions = Arc::new(CliRunSessions::default());
+        let resumed = Arc::new(CliHostResumedSessions::default());
+        let adapter = cli_schedule_target_adapter(
+            schedule_service.clone(),
+            Arc::new(KeepingWakeContexts {
+                host: CliScheduleSessionHost {
+                    service: Arc::clone(&service),
+                    runtime_adapter: Arc::clone(&runtime_adapter),
+                    workgraph_service: workgraph.clone(),
+                    stored_sessions,
+                    run_sessions: Arc::clone(&run_sessions),
+                    resume: CliScheduledResume {
+                        scope: scope.clone(),
+                        seams: CliScheduledResumeSeams::default(),
+                    },
+                    resumed: Arc::clone(&resumed),
+                },
+                contexts: Arc::clone(&contexts),
+            }),
+            Arc::new(meerkat::surface::NoopScheduleMobHost::new(
+                "mob targets unsupported in this test",
+            )),
+            CliScheduleWakeReader {
+                workgraph_service: workgraph.clone(),
+                service: Arc::clone(&service),
+                run_sessions,
+                resumed,
+            },
+        );
+        let identity = meerkat::ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+        let dispatch = adapter
+            .deliver_occurrence(&occurrence, &identity)
+            .await
+            .expect("the wake is delivered to the live session");
+        dispatch.completion.await.expect("delivery completion");
+        let context = contexts.lock().expect("contexts lock")[0]
+            .clone()
+            .expect("a fired occurrence carries the host's context for the turn");
+        assert!(
+            context.contains(r#""outcome":"current""#),
+            "the item was read for the live session: {context}"
+        );
+        assert!(
+            context.ends_with(&own_read),
+            "the turn is handed the item as the session's own read answers it: {context}"
+        );
+    }
+
+    /// A wake that refers to a work item reads it for a session this host
+    /// only stores. An earlier rkat process ran the session with the
+    /// WorkGraph tools and ended; this host makes the stored session live
+    /// by the step its own delivery runs, in a stack of its own, and the
+    /// turn is handed the item as that session's own `workgraph_get`
+    /// answers it, read through the service of that stack.
+    #[cfg(feature = "session-store")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_cli_schedule_host_reads_a_wakes_work_item_for_a_session_it_only_stores() {
+        use meerkat::ScheduleTargetDelivery as _;
+        let temp = tempfile::tempdir().expect("tempdir must be created");
+        let scope = test_scope(temp.path().to_path_buf(), "wake-read-stored");
+        let session_id =
+            schedule_into_unbuilt_session_rows::a_session_an_earlier_process_stored_with_the_workgraph_tools(
+                &scope,
+            )
+            .await;
+
+        let (_, persistence) = create_persistence_bundle(&scope)
+            .await
+            .expect("the realm opens");
+        let workgraph = scoped_workgraph_service(
+            &scope,
+            &persistence,
+            &meerkat_core::WorkGraphAttentionHostKeys::default(),
+        );
+        let schedule_service = persistence.schedule_service();
+        let stored_sessions = persistence.session_store();
+        let factory = AgentFactory::new(temp.path().join("sessions"))
+            .session_store(persistence.session_store())
+            .builtins(false)
+            .shell(false)
+            .workgraph(true);
+        let (service, runtime_adapter) = build_cli_runtime_backed_service_with_defaults(
+            factory,
+            Config::default(),
+            persistence,
+            temp.path().join("config_state.json"),
+            None,
+            Some(
+                Arc::new(meerkat::WorkGraphToolSurface::new(workgraph.clone()))
+                    as Arc<dyn AgentToolDispatcher>,
+            ),
+            Some(&scope),
+        )
+        .expect("compose the CLI runtime-backed service");
+        assert!(
+            service
+                .live_session_actor_witness(&session_id)
+                .await
+                .is_none(),
+            "the host holds the session as a stored record only"
+        );
+
+        let created = meerkat::handle_unscoped_workgraph_tools_call(
+            &workgraph,
+            "workgraph_create",
+            &serde_json::json!({ "title": "the item a stored session's wake refers to" }),
+        )
+        .await
+        .expect("the item is created");
+        let id = created["item"]["id"].as_str().expect("the item's id");
+        let own_read = meerkat::handle_unscoped_workgraph_tools_call(
+            &workgraph,
+            "workgraph_get",
+            &serde_json::json!({ "id": id }),
+        )
+        .await
+        .expect("the item is read")
+        .to_string();
+
+        let schedule = schedule_service
+            .create_with_options(
+                meerkat::CreateScheduleRequest {
+                    name: Some("cli-stored-session-wake-reads-the-item".to_string()),
+                    description: None,
+                    trigger: meerkat::TriggerSpec::Interval(meerkat::IntervalTriggerSpec {
+                        start_at_utc: chrono::Utc::now(),
+                        every_seconds: 60,
+                        end_at_utc: None,
+                    }),
+                    target: meerkat::TargetBinding::session(
+                        meerkat::SessionTargetBinding::ExactSession {
+                            session_id: session_id.clone(),
+                            action: meerkat::ScheduledSessionAction::Prompt {
+                                prompt: meerkat_core::ContentInput::Text(
+                                    "look at the item".to_string(),
+                                ),
+                                system_prompt: None,
+                                render_metadata: None,
+                                skill_refs: Vec::new(),
+                                additional_instructions: Vec::new(),
+                            },
+                        },
+                    ),
+                    misfire_policy: meerkat::MisfirePolicy::Skip,
+                    overlap_policy: meerkat::OverlapPolicy::AllowConcurrent,
+                    missing_target_policy: meerkat::MissingTargetPolicy::Skip,
+                    labels: Default::default(),
+                    planning_horizon_days: Some(1),
+                    planning_horizon_occurrences: Some(1),
+                },
+                &meerkat::ScheduleDefinitionOptions::default()
+                    .with_read_at_wake(vec![meerkat::ScheduleWakeReference::work_item(id)]),
+            )
+            .await
+            .expect("schedule create");
+        let occurrence = schedule_service
+            .list_occurrences(&schedule.schedule_id)
+            .await
+            .expect("list occurrences")
+            .into_iter()
+            .next()
+            .expect("the create planned an occurrence");
+
+        let contexts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let run_sessions = Arc::new(CliRunSessions::default());
+        let resumed = Arc::new(CliHostResumedSessions::default());
+        let model: Arc<dyn LlmClient> = Arc::new(meerkat_client::TestClient::default());
+        let adapter = cli_schedule_target_adapter(
+            schedule_service.clone(),
+            Arc::new(KeepingWakeContexts {
+                host: CliScheduleSessionHost {
+                    service: Arc::clone(&service),
+                    runtime_adapter: Arc::clone(&runtime_adapter),
+                    workgraph_service: workgraph.clone(),
+                    stored_sessions,
+                    run_sessions: Arc::clone(&run_sessions),
+                    resume: CliScheduledResume {
+                        scope: scope.clone(),
+                        seams: CliScheduledResumeSeams {
+                            llm_override: Some(model),
+                            load: None,
+                        },
+                    },
+                    resumed: Arc::clone(&resumed),
+                },
+                contexts: Arc::clone(&contexts),
+            }),
+            Arc::new(meerkat::surface::NoopScheduleMobHost::new(
+                "mob targets unsupported in this test",
+            )),
+            CliScheduleWakeReader {
+                workgraph_service: workgraph.clone(),
+                service: Arc::clone(&service),
+                run_sessions,
+                resumed: Arc::clone(&resumed),
+            },
+        );
+        let identity = meerkat::ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+        let dispatch = tokio::time::timeout(
+            std::time::Duration::from_mins(1),
+            adapter.deliver_occurrence(&occurrence, &identity),
+        )
+        .await
+        .expect("the delivery answers")
+        .expect("the wake is delivered to the stored session");
+        tokio::time::timeout(std::time::Duration::from_mins(1), dispatch.completion)
+            .await
+            .expect("the delivery completes")
+            .expect("delivery completion");
+        let context = contexts.lock().expect("contexts lock")[0]
+            .clone()
+            .expect("a fired occurrence carries the host's context for the turn");
+        assert!(
+            context.contains(r#""outcome":"current""#),
+            "the item was read for the session the host made live: {context}"
+        );
+        assert!(
+            context.ends_with(&own_read),
+            "the turn is handed the item as the session's own read answers it: {context}"
+        );
+        assert!(
+            resumed.serving(&session_id).is_some(),
+            "the stored session was made live once, in a stack of this host"
+        );
+    }
+
+    /// The CLI host's mob host (the wrapper the schedule host composes)
+    /// hands a scheduled wake on to the mob host it wraps: a member's wake
+    /// is composed for that member, so the schedule's work item is read
+    /// once, as the member's current session. The trait's default the
+    /// wrapper fell back to made the wrapper's own released delivery, and
+    /// nothing was read for the wake.
+    #[cfg(all(feature = "mob", feature = "session-store"))]
+    #[tokio::test]
+    async fn test_cli_schedule_mob_host_hands_a_members_scheduled_wake_to_the_mob_host() {
+        let temp = tempfile::tempdir().expect("tempdir must be created");
+        let session_store = sqlite_session_store(&temp);
+        let persistence = PersistenceBundle::new(
+            Arc::clone(&session_store),
+            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new()),
+            Arc::new(meerkat_store::MemoryBlobStore::default()),
+        )
+        .expect("construct runtime authority");
+        let factory = AgentFactory::new(temp.path().join("sessions"))
+            .session_store(session_store)
+            .builtins(false)
+            .shell(false);
+        let (service, runtime_adapter) = build_cli_runtime_backed_service_with_defaults(
+            factory,
+            Config::default(),
+            persistence,
+            temp.path().join("config_state.json"),
+            None,
+            None,
+            None,
+        )
+        .expect("compose the CLI runtime-backed service");
+        let mob_state = meerkat_mob_mcp::MobMcpState::new_in_memory();
+        let definition: meerkat_mob::MobDefinition = serde_json::from_value(serde_json::json!({
+            "id": "ops-wake",
+            "profiles": {
+                "worker": {
+                    "model": "gpt-5.4",
+                    "external_addressable": true,
+                    "tools": {
+                        "comms": true
+                    }
+                }
+            }
+        }))
+        .expect("test mob definition should decode");
+        mob_state
+            .mob_create_definition(definition)
+            .await
+            .expect("the mob is created");
+        // The cache holds the hydrated state, so the wrapper never hydrates.
+        let host = build_cli_schedule_mob_host(
+            test_scope(temp.path().to_path_buf(), "cli-member-wake"),
+            service,
+            runtime_adapter,
+            Arc::new(CliMobStateCache {
+                state: tokio::sync::Mutex::new(Some(Arc::clone(&mob_state))),
+                schedule_service: None,
+            }),
+        );
+
+        let (member_session, asked_as) = deliver_a_members_wake_through(&mob_state, host).await;
+
+        assert_eq!(
+            asked_as,
+            vec![member_session],
+            "the wake reached the mob host: its item is read once, as the member"
+        );
     }
 
     /// The CLI host's mob host (the wrapper the schedule host composes,
@@ -43147,12 +46822,116 @@ supports_reasoning = true
         assert_eq!(servers.len(), 1);
     }
 
+    /// A config document is a JSON object, and so is a patch of one.
+    /// `config patch` refuses a patch that is no JSON object (it would
+    /// replace the whole document) and a patch that names a top-level
+    /// member the typed config does not hold (it would be written as a key
+    /// nothing reads), as `--json` text and as a file; each refusal leaves
+    /// the document bytes and the generation as they were. Every case is
+    /// judged. A `null` for such a member is applied: it removes the stale
+    /// table from the document, the only way a caller can take one out.
+    #[tokio::test]
+    async fn test_config_patch_refuses_a_patch_that_is_no_object_or_names_an_unknown_member() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let scope = test_scope(dir.path().to_path_buf(), "child");
+        write_policy_parent_and_child_realm_docs(dir.path(), "").await;
+        tokio::fs::write(
+            meerkat_store::realm_paths_in(dir.path(), "child").config_path,
+            "[realm.child]\nparent = \"parent\"\n\n[stale_section]\nkey = 1\n",
+        )
+        .await
+        .expect("write child realm doc with a stale table");
+        let (before, _) = realm_doc(dir.path(), "child").await;
+        let generation = config_generation(&scope).await;
+
+        let array_file = dir.path().join("array.json");
+        tokio::fs::write(&array_file, "[]")
+            .await
+            .expect("write array file");
+        let misspelled_file = dir.path().join("misspelled.json");
+        tokio::fs::write(
+            &misspelled_file,
+            r#"{"agnt": {"model": "claude-sonnet-4-5"}}"#,
+        )
+        .await
+        .expect("write misspelled file");
+        let patch = |json: &str| handle_config_patch(None, Some(json.to_string()), None, &scope);
+        let cases = [
+            (
+                "--json array",
+                patch("[]").await,
+                "expected a config object",
+            ),
+            (
+                "--json array of a section",
+                patch(r#"[{"model": "by position"}]"#).await,
+                "expected a config object",
+            ),
+            (
+                "--json string",
+                patch(r#""replace""#).await,
+                "expected a config object",
+            ),
+            (
+                "FILE array",
+                handle_config_patch(Some(array_file), None, None, &scope).await,
+                "expected a config object",
+            ),
+            (
+                "--json section",
+                patch(r#"{"agnt": {"model": "claude-sonnet-4-5"}}"#).await,
+                "agnt: unknown member",
+            ),
+            (
+                "--json key",
+                patch(r#"{"max_tokens": 2048, "max_tokns": 1}"#).await,
+                "max_tokns: unknown member",
+            ),
+            (
+                "--json wrapped",
+                patch(r#"{"patch": {"max_tokens": 2048}, "expected_generation": 1}"#).await,
+                "unknown member",
+            ),
+            (
+                "FILE section",
+                handle_config_patch(Some(misspelled_file), None, None, &scope).await,
+                "agnt: unknown member",
+            ),
+        ];
+        let mut not_refused = Vec::new();
+        for (source, result, names) in cases {
+            match result {
+                Err(error) if error.to_string().contains(names) => {}
+                other => not_refused.push(format!("{source}: wanted `{names}`, got {other:?}")),
+            }
+        }
+        let (after, _) = realm_doc(dir.path(), "child").await;
+        assert!(
+            not_refused.is_empty(),
+            "each is refused as no patch: {not_refused:#?}\nthe document now reads:\n{after}"
+        );
+        assert_eq!(after, before, "refused patches leave the document bytes");
+        assert_eq!(config_generation(&scope).await, generation);
+
+        patch(r#"{"stale_section": null}"#)
+            .await
+            .expect("a null for a stale member is applied");
+        let (after, _) = realm_doc(dir.path(), "child").await;
+        assert!(
+            !after.contains("stale_section"),
+            "the stale table is gone: {after}"
+        );
+        assert_eq!(config_generation(&scope).await, generation + 1);
+    }
+
     /// `config set` refuses a wrapped config in every input form: a
     /// `config get --with-generation` read envelope, a set request
     /// `{config, expected_generation}` and a bare `{config}` (each would
-    /// replace the realm's config with defaults), and a stale
-    /// `--expected-generation`; each refusal leaves the document bytes and the
-    /// generation as they were. A matching generation writes.
+    /// replace the realm's config with defaults), a JSON array in place of a
+    /// config (it would be read by position, an empty one as a config of
+    /// defaults), and a stale `--expected-generation`; each refusal leaves
+    /// the document bytes and the generation as they were. A matching
+    /// generation writes.
     #[tokio::test]
     async fn test_config_set_refuses_wrapped_configs_and_stale_generations_without_writing() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -43240,6 +47019,116 @@ supports_reasoning = true
                 "{source}: {error}"
             );
         }
+        // A config is a JSON object. A JSON array in its place would be read
+        // by position, an empty one as a config of defaults.
+        let array_file = dir.path().join("array.json");
+        tokio::fs::write(&array_file, "[]")
+            .await
+            .expect("write array file");
+        let not_objects = [
+            (
+                "--json array",
+                handle_config_set(None, Some("[]".to_string()), None, None, &scope).await,
+            ),
+            (
+                "--json array of a section",
+                handle_config_set(
+                    None,
+                    Some(r#"[{"model": "by position"}]"#.to_string()),
+                    None,
+                    None,
+                    &scope,
+                )
+                .await,
+            ),
+            (
+                "FILE array",
+                handle_config_set(Some(array_file), None, None, None, &scope).await,
+            ),
+        ];
+        // Every case is judged, so one that is not refused does not hide the
+        // ones after it.
+        let mut not_refused = Vec::new();
+        for (source, result) in not_objects {
+            match result {
+                Err(error) if error.to_string().contains("expected a config object") => {}
+                other => not_refused.push(format!("{source}: {other:?}")),
+            }
+        }
+        // A top-level member that the typed config does not hold (a
+        // misspelled section or key) is refused in every input form.
+        // Skipped, the section the caller meant would be written as its
+        // default.
+        let misspelled_json = r#"{"agnt": {"model": "claude-sonnet-4-5"}}"#;
+        let misspelled_toml = "[agnt]\nmodel = \"claude-sonnet-4-5\"\n";
+        let misspelled_json_file = dir.path().join("misspelled.json");
+        tokio::fs::write(&misspelled_json_file, misspelled_json)
+            .await
+            .expect("write misspelled JSON file");
+        let misspelled_toml_file = dir.path().join("misspelled.toml");
+        tokio::fs::write(&misspelled_toml_file, misspelled_toml)
+            .await
+            .expect("write misspelled TOML file");
+        let unknown_members = [
+            (
+                "--json section",
+                handle_config_set(None, Some(misspelled_json.to_string()), None, None, &scope)
+                    .await,
+                "agnt",
+            ),
+            (
+                "--json key",
+                handle_config_set(
+                    None,
+                    Some(r#"{"max_tokns": 2048}"#.to_string()),
+                    None,
+                    None,
+                    &scope,
+                )
+                .await,
+                "max_tokns",
+            ),
+            (
+                "FILE json",
+                handle_config_set(Some(misspelled_json_file), None, None, None, &scope).await,
+                "agnt",
+            ),
+            (
+                "--toml table",
+                handle_config_set(None, None, Some(misspelled_toml.to_string()), None, &scope)
+                    .await,
+                "agnt",
+            ),
+            (
+                "--toml key",
+                handle_config_set(
+                    None,
+                    None,
+                    Some("max_tokns = 2048\n".to_string()),
+                    None,
+                    &scope,
+                )
+                .await,
+                "max_tokns",
+            ),
+            (
+                "FILE toml",
+                handle_config_set(Some(misspelled_toml_file), None, None, None, &scope).await,
+                "agnt",
+            ),
+        ];
+        for (source, result, member) in unknown_members {
+            match result {
+                Err(error)
+                    if error.to_string().contains(member)
+                        && error.to_string().contains("unknown member") => {}
+                other => not_refused.push(format!("{source}: {other:?}")),
+            }
+        }
+        assert!(
+            not_refused.is_empty(),
+            "each is refused as no config: {not_refused:#?}"
+        );
         let stale = handle_config_set(
             None,
             None,
@@ -43298,6 +47187,7 @@ supports_reasoning = true
         )))]
         let auth_lease = new_cli_auth_lease();
         RuntimeScope {
+            workgraph_attention: Arc::default(),
             root_choice: meerkat_core::RealmRootChoice::Explicit,
             locator: RealmLocator {
                 state_root: root.clone(),

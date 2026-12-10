@@ -57,13 +57,33 @@ use tokio::task::JoinHandle;
 
 use crate::session_runtime::live_orchestration::RealtimeSessionOpenProjection;
 
-/// Public Live client-context execution profile: the released `gpt-live-1`
+/// Public Live client-context execution profile: a released public Live
 /// voice model speaks while the channel-bound Meerkat executor performs
 /// delegated work and returns commentary. Consumers select this identity
 /// through `live/open { execution_identity: { version: "v1", profile_id } }`.
+///
+/// The id names the profile, not the model revision: the host identity owns
+/// the model, so the id is the same for `gpt-live-1.1` as it was for
+/// `gpt-live-1` and no consumer changes its selection.
 pub const GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID: &str = "openai.gpt-live-1.client-context.v1";
-/// Catalog model row served by the public Live broker.
-pub const GPT_LIVE_PUBLIC_MODEL: &str = "gpt-live-1";
+/// Catalog model row the public Live path serves by default: the current
+/// public Live model. A host identity may name any released public Live row
+/// instead (`gpt-live-1`, to keep the original model's behaviour); see
+/// [`ExperimentalGptLiveOpenAuthority::new_public`].
+pub const GPT_LIVE_PUBLIC_MODEL: &str = "gpt-live-1.1";
+
+/// Whether the canonical catalog lists `model` as a released public Live
+/// row. The catalog is the one list and the public broker owns the rule
+/// (`PublicLiveBrokerFactory::admit_model_profile`, which it applies again to
+/// the resolved target at open), so a new released Live model is a catalog
+/// row and nothing here.
+fn is_released_public_live_model(model: &str) -> bool {
+    meerkat_models::canonical()
+        .profile_for(meerkat_core::Provider::OpenAI, model)
+        .is_some_and(|profile| {
+            meerkat_openai::PublicLiveBrokerFactory::admit_model_profile(&profile).is_ok()
+        })
+}
 
 /// Sanitized failure from the host-injected experimental open authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -394,15 +414,17 @@ pub struct ExperimentalGptLiveOpenAuthorityConfig {
     pub voice: String,
 }
 
-/// Host composition for the public Live (`gpt-live-1`) open authority.
+/// Host composition for the public Live open authority.
 ///
 /// `execution_identity` is the host-owned voice identity: provider OpenAI,
-/// model `gpt-live-1`, and a configured auth binding in `realm` that resolves
-/// to an OpenAI API key. Session instructions default to the platform
-/// client-context guidance; hosts may replace them with their own trusted
-/// voice guidance. No operator, Gate0, or realm admission exists for the
-/// public path: the catalog row, the configured binding, and the compiled
-/// `openai-live` feature are the admission.
+/// a released public Live model ([`GPT_LIVE_PUBLIC_MODEL`], `gpt-live-1.1`,
+/// by default; `gpt-live-1` to keep the original model), and a configured
+/// auth binding in `realm` that resolves to an OpenAI API key. Session
+/// instructions default to the platform client-context guidance; hosts may
+/// replace them with their own trusted voice guidance. No operator, Gate0,
+/// or realm admission exists for the public path: the catalog row, the
+/// configured binding, and the compiled `openai-live` feature are the
+/// admission.
 pub struct PublicGptLiveOpenAuthorityConfig {
     pub agent_factory: crate::AgentFactory,
     pub config_source: Arc<dyn ExperimentalLiveCurrentConfigSource>,
@@ -984,7 +1006,7 @@ impl ExperimentalGptLiveOpenAuthority {
             &config.voice,
             &config.execution_identity,
             &config.realm,
-            "gpt-live-1-codex",
+            |model| model == "gpt-live-1-codex",
         )?;
         Ok(Self::compose(
             config.agent_factory,
@@ -1000,7 +1022,13 @@ impl ExperimentalGptLiveOpenAuthority {
         ))
     }
 
-    /// Compose the public Live (`gpt-live-1`) authority.
+    /// Compose the public Live authority.
+    ///
+    /// The host identity names a released public Live catalog row:
+    /// [`GPT_LIVE_PUBLIC_MODEL`] (`gpt-live-1.1`) or, for a host that pins
+    /// the original model, `gpt-live-1`. Any other model, the experimental
+    /// `gpt-live-1-codex` row included, is refused here, before an authority
+    /// exists.
     pub fn new_public(
         config: PublicGptLiveOpenAuthorityConfig,
     ) -> Result<Self, ExperimentalGptLiveOpenAuthorityError> {
@@ -1008,7 +1036,7 @@ impl ExperimentalGptLiveOpenAuthority {
             &config.voice,
             &config.execution_identity,
             &config.realm,
-            GPT_LIVE_PUBLIC_MODEL,
+            is_released_public_live_model,
         )?;
         Ok(Self::compose(
             config.agent_factory,
@@ -1108,13 +1136,13 @@ impl ExperimentalGptLiveOpenAuthority {
         voice: &str,
         execution_identity: &meerkat_core::SessionLlmIdentity,
         realm: &meerkat_core::RealmId,
-        model: &str,
+        model_admitted: impl FnOnce(&str) -> bool,
     ) -> Result<(), ExperimentalGptLiveOpenAuthorityError> {
         if voice.trim().is_empty() {
             return Err(ExperimentalGptLiveOpenAuthorityError::MissingVoice);
         }
         if execution_identity.provider != meerkat_core::Provider::OpenAI
-            || execution_identity.model != model
+            || !model_admitted(&execution_identity.model)
             || execution_identity.self_hosted_server_id.is_some()
             || execution_identity.provider_params.is_some()
             || !matches!(
@@ -10559,7 +10587,7 @@ mod tests {
     async fn spoken_context_waits_for_the_open_user_turn_within_a_bound() {
         let adapter = Arc::new(ExperimentalGptLiveDeferredAdapter::new(
             meerkat_core::SessionLlmIdentity {
-                model: "gpt-live-1".to_string(),
+                model: GPT_LIVE_PUBLIC_MODEL.to_string(),
                 provider: meerkat_core::Provider::OpenAI,
                 self_hosted_server_id: None,
                 provider_params: None,
@@ -10609,7 +10637,7 @@ mod tests {
     fn quiet_user_test_adapter() -> Arc<ExperimentalGptLiveDeferredAdapter> {
         Arc::new(ExperimentalGptLiveDeferredAdapter::new(
             meerkat_core::SessionLlmIdentity {
-                model: "gpt-live-1".to_string(),
+                model: GPT_LIVE_PUBLIC_MODEL.to_string(),
                 provider: meerkat_core::Provider::OpenAI,
                 self_hosted_server_id: None,
                 provider_params: None,
@@ -11495,19 +11523,28 @@ mod tests {
             command: LiveSidebandCommand,
         ) -> Result<LiveSidebandCommandDelivery, ProviderWebrtcBrokerError> {
             if self.acknowledge_context.load(Ordering::Acquire) {
+                let binding = command.binding().clone();
+                let attempt = command.attempt();
+                let provider_command = command.__into_provider_command();
+                // `reject_context` rejects the history summary only: a
+                // failed summary no longer silences the channel, so the rows
+                // queued behind it are delivered next and must be
+                // acknowledged like any other.
+                let rejected = self.reject_context.load(Ordering::Acquire)
+                    && matches!(
+                        &provider_command,
+                        LiveSidebandProviderCommand::AppendThinkingContext { text, .. }
+                            | LiveSidebandProviderCommand::AppendInstructionsContext { text, .. }
+                            if text.starts_with(LIVE_LATE_SUMMARY_PREFIX)
+                    );
                 let observation = LiveSidebandObservation::new(
-                    command.binding().clone(),
-                    if self.reject_context.load(Ordering::Acquire) {
-                        LiveSidebandObservationKind::AppendDeliveryAmbiguousTerminal {
-                            attempt: command.attempt(),
-                        }
+                    binding,
+                    if rejected {
+                        LiveSidebandObservationKind::AppendDeliveryAmbiguousTerminal { attempt }
                     } else {
-                        LiveSidebandObservationKind::AppendAcknowledged {
-                            attempt: command.attempt(),
-                        }
+                        LiveSidebandObservationKind::AppendAcknowledged { attempt }
                     },
                 );
-                let provider_command = command.__into_provider_command();
                 if let LiveSidebandProviderCommand::AppendSessionContext { text, .. } =
                     &provider_command
                 {
@@ -12575,7 +12612,7 @@ mod tests {
     }
 
     // ----------------------------------------------------------------------
-    // Public GPT Live (`gpt-live-1`) open path. These tests never touch the
+    // Public GPT Live (`gpt-live-1.1`) open path. These tests never touch the
     // network or real credentials: the host identity carries an inline API
     // key binding and any provider destination is a local listener.
     // ----------------------------------------------------------------------
@@ -13087,8 +13124,38 @@ mod tests {
         assert_eq!(
             compose("marin", configured_live_identity(selected_binding.clone())).err(),
             Some(ExperimentalGptLiveOpenAuthorityError::InvalidExecutionIdentity),
-            "the deprecated gpt-live-1-codex row is not the public model"
+            "the deprecated gpt-live-1-codex row is not a public model"
         );
+        for refused in ["gpt-realtime-2", "gpt-5.5", "gpt-live-2"] {
+            assert_eq!(
+                compose(
+                    "marin",
+                    meerkat_core::SessionLlmIdentity {
+                        model: refused.to_string(),
+                        ..public_live_identity(selected_binding.clone())
+                    }
+                )
+                .err(),
+                Some(ExperimentalGptLiveOpenAuthorityError::InvalidExecutionIdentity),
+                "{refused} is not a released public Live catalog row"
+            );
+        }
+        // The default is the current public Live model; a host may pin the
+        // original one. Both are released `gpt-live` catalog rows.
+        assert_eq!(GPT_LIVE_PUBLIC_MODEL, "gpt-live-1.1");
+        for admitted in [GPT_LIVE_PUBLIC_MODEL, "gpt-live-1"] {
+            assert!(
+                compose(
+                    "marin",
+                    meerkat_core::SessionLlmIdentity {
+                        model: admitted.to_string(),
+                        ..public_live_identity(selected_binding.clone())
+                    }
+                )
+                .is_ok(),
+                "{admitted} is a released public Live catalog row"
+            );
+        }
         assert_eq!(
             compose(
                 "marin",
@@ -13453,7 +13520,7 @@ mod tests {
         }
 
         async fn serve_sideband(mut socket: WebSocket, capture: SharedCapture) {
-            let snapshot = json!({"id":"live_fixture","model":"gpt-live-1","status":"active","expires_at":12345.5});
+            let snapshot = json!({"id":"live_fixture","model":"gpt-live-1.1","status":"active","expires_at":12345.5});
             send_json(
                 &mut socket,
                 json!({"type":"session.started","event_id":"s","session":snapshot}),
@@ -13621,7 +13688,7 @@ mod tests {
         }
     }
 
-    /// One resolved `gpt-live-1` target over the plain OpenAI API backend with
+    /// One resolved `gpt-live-1.1` target over the plain OpenAI API backend with
     /// an inline fixture secret, exactly what `resolve_public_live_target`
     /// hands the pending channel.
     #[cfg(feature = "test-realtime-fixtures")]
@@ -13639,7 +13706,7 @@ mod tests {
         let identity = public_live_identity(selected_binding.clone());
         let witness = registry
             .profile_witness_for_provider(Provider::OpenAI, &identity.model)
-            .expect("gpt-live-1 catalog witness");
+            .expect("gpt-live-1.1 catalog witness");
         let backend_kind = meerkat_openai::OpenAiBackendKind::OpenAiApi;
         let connection = ResolvedConnection {
             provider: Provider::OpenAI,
@@ -15707,6 +15774,47 @@ mod tests {
         meerkat_live::LiveChannelId,
         tempfile::TempDir,
     ) {
+        let (service, runtime, host, session_id, channel_id, temp, _) =
+            deferred_rows_fixture_with(false).await;
+        (service, runtime, host, session_id, channel_id, temp)
+    }
+
+    /// [`deferred_rows_fixture`] whose close owes a replay: the custody is
+    /// taken while the channel is still bound, as the shipped close takes
+    /// it, so the session machine holds the replay as running from the close
+    /// on.
+    async fn deferred_rows_fixture_owing_replay() -> (
+        Arc<crate::PersistentSessionService<crate::FactoryAgentBuilder>>,
+        Arc<meerkat_runtime::MeerkatMachine>,
+        meerkat_live::LiveAdapterHost,
+        meerkat_core::SessionId,
+        meerkat_live::LiveChannelId,
+        tempfile::TempDir,
+        meerkat_runtime::meerkat_machine::LiveCloseReplayCustody,
+    ) {
+        let (service, runtime, host, session_id, channel_id, temp, replay) =
+            deferred_rows_fixture_with(true).await;
+        let replay = replay.expect("the fixture took the replay's custody");
+        assert!(replay.is_recorded(), "{replay:?}");
+        assert_eq!(
+            runtime.session_live_close_replay(&session_id).await,
+            Some(meerkat_runtime::SessionLiveCloseReplay::Running),
+            "the channel is closed and its replay has not ended"
+        );
+        (service, runtime, host, session_id, channel_id, temp, replay)
+    }
+
+    async fn deferred_rows_fixture_with(
+        owing_replay: bool,
+    ) -> (
+        Arc<crate::PersistentSessionService<crate::FactoryAgentBuilder>>,
+        Arc<meerkat_runtime::MeerkatMachine>,
+        meerkat_live::LiveAdapterHost,
+        meerkat_core::SessionId,
+        meerkat_live::LiveChannelId,
+        tempfile::TempDir,
+        Option<meerkat_runtime::meerkat_machine::LiveCloseReplayCustody>,
+    ) {
         let (service, runtime, session_id, temp) = materialized_member_session().await;
         let channel_id = meerkat_live::LiveChannelId::new("deferred-close-rows");
         let admission = runtime
@@ -15723,6 +15831,15 @@ mod tests {
         )
         .await
         .expect("host channel opened");
+        let replay = if owing_replay {
+            Some(
+                runtime
+                    .begin_live_close_replay(&session_id, &channel_id)
+                    .await,
+            )
+        } else {
+            None
+        };
         runtime
             .abandon_live_open_admission(&session_id, &channel_id)
             .await
@@ -15731,7 +15848,7 @@ mod tests {
             .defer_live_close_settlement(&session_id, &channel_id)
             .await
             .expect("deferral recorded on the closed channel");
-        (service, runtime, host, session_id, channel_id, temp)
+        (service, runtime, host, session_id, channel_id, temp, replay)
     }
 
     /// A user row the transport deferred to the close.
@@ -16164,6 +16281,7 @@ mod tests {
                 session_id.clone(),
                 channel_id.clone(),
                 None,
+                runtime.__unrecorded_live_close_replay_custody_for_test(&session_id, &channel_id),
             )
             .await,
             crate::session_runtime::live_orchestration::DeferredCloseSettlementOutcome::GaveUp(
@@ -16280,6 +16398,7 @@ mod tests {
                 session_id.clone(),
                 channel_id.clone(),
                 None,
+                runtime.__unrecorded_live_close_replay_custody_for_test(&session_id, &channel_id),
             ),
         );
         // The settlement queues on the boundary the member turn holds.
@@ -16346,6 +16465,7 @@ mod tests {
                 session_id.clone(),
                 channel_id.clone(),
                 None,
+                runtime.__unrecorded_live_close_replay_custody_for_test(&session_id, &channel_id),
             )
             .await,
             crate::session_runtime::live_orchestration::DeferredCloseSettlementOutcome::Settled,
@@ -16391,6 +16511,7 @@ mod tests {
                 session_id.clone(),
                 channel_id.clone(),
                 None,
+                runtime.__unrecorded_live_close_replay_custody_for_test(&session_id, &channel_id),
             )
             .await,
             crate::session_runtime::live_orchestration::DeferredCloseSettlementOutcome::Settled,
@@ -16460,6 +16581,7 @@ mod tests {
                 session_id.clone(),
                 channel_id.clone(),
                 None,
+                runtime.__unrecorded_live_close_replay_custody_for_test(&session_id, &channel_id),
             )
             .await,
             crate::session_runtime::live_orchestration::DeferredCloseSettlementOutcome::Settled,
@@ -16548,6 +16670,7 @@ mod tests {
                 session_id.clone(),
                 channel_id.clone(),
                 None,
+                runtime.__unrecorded_live_close_replay_custody_for_test(&session_id, &channel_id),
             )
             .await,
             crate::session_runtime::live_orchestration::DeferredCloseSettlementOutcome::Settled,
@@ -16788,6 +16911,7 @@ mod tests {
                 session_id.clone(),
                 channel_id.clone(),
                 None,
+                runtime.__unrecorded_live_close_replay_custody_for_test(&session_id, &channel_id),
             )
             .await,
             crate::session_runtime::live_orchestration::DeferredCloseSettlementOutcome::GaveUp(
@@ -16820,6 +16944,7 @@ mod tests {
                 session_id.clone(),
                 channel_id.clone(),
                 None,
+                runtime.__unrecorded_live_close_replay_custody_for_test(&session_id, &channel_id),
             )
             .await,
             crate::session_runtime::live_orchestration::DeferredCloseSettlementOutcome::GaveUp(
@@ -16827,6 +16952,135 @@ mod tests {
             ),
         );
         drop(boundary);
+        assert_eventually_user_row(&service, &session_id, ROW).await;
+    }
+
+    /// Wait (bounded) until the session machine holds no running close
+    /// replay, and answer what it holds then.
+    async fn close_replay_once_none_runs(
+        runtime: &meerkat_runtime::MeerkatMachine,
+        session_id: &meerkat_core::SessionId,
+    ) -> meerkat_runtime::SessionLiveCloseReplay {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let replay = runtime
+                    .session_live_close_replay(session_id)
+                    .await
+                    .expect("the session is registered");
+                if replay != meerkat_runtime::SessionLiveCloseReplay::Running {
+                    break replay;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the close's replay ends")
+    }
+
+    /// The replay a given-up settlement leaves behind is a fact of the
+    /// session machine: it reads as running while its row waits for the
+    /// member turn's boundary, with the settlement long returned, and as
+    /// ended cleanly once the row has landed.
+    #[tokio::test(start_paused = true)]
+    async fn the_machine_holds_the_replay_running_until_its_rows_have_landed() {
+        let (service, runtime, host, session_id, channel_id, _temp, replay) =
+            deferred_rows_fixture_owing_replay().await;
+        let boundary = service
+            .acquire_runtime_turn_finalization_guard(&session_id)
+            .await;
+        const ROW: &str = "A row the replay holds behind a long member turn.";
+        assert_eq!(
+            crate::session_runtime::live_orchestration::settle_live_close_playback_deferred(
+                Arc::clone(&service),
+                Arc::clone(&runtime),
+                host.owned_handle(),
+                vec![deferred_user_row("item:replay-fact", ROW)],
+                session_id.clone(),
+                channel_id.clone(),
+                None,
+                replay,
+            )
+            .await,
+            crate::session_runtime::live_orchestration::DeferredCloseSettlementOutcome::GaveUp(
+                crate::session_runtime::live_orchestration::DeferredCloseSettlementGiveUp::HangGuard
+            ),
+        );
+        // The settlement has returned; the replay waits on the boundary.
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            runtime.session_live_close_replay(&session_id).await,
+            Some(meerkat_runtime::SessionLiveCloseReplay::Running),
+            "the row has not landed: the replay has not ended"
+        );
+        drop(boundary);
+        assert_eventually_user_row(&service, &session_id, ROW).await;
+        assert_eq!(
+            close_replay_once_none_runs(&runtime, &session_id).await,
+            meerkat_runtime::SessionLiveCloseReplay::EndedCleanly,
+        );
+    }
+
+    /// A settlement that applies its rows itself ends the replay when it
+    /// returns. A row the session refused is not in the transcript: the
+    /// replay ends as rows unrecorded, not cleanly.
+    #[tokio::test]
+    async fn a_refused_deferred_row_ends_the_replay_as_rows_unrecorded() {
+        let (service, runtime, host, session_id, channel_id, _temp, replay) =
+            deferred_rows_fixture_owing_replay().await;
+        assert_eq!(
+            crate::session_runtime::live_orchestration::settle_live_close_playback_deferred(
+                Arc::clone(&service),
+                Arc::clone(&runtime),
+                host.owned_handle(),
+                vec![output_start_without_custody()],
+                session_id.clone(),
+                channel_id.clone(),
+                None,
+                replay,
+            )
+            .await,
+            crate::session_runtime::live_orchestration::DeferredCloseSettlementOutcome::Settled,
+        );
+        assert_eq!(
+            runtime.session_live_close_replay(&session_id).await,
+            Some(meerkat_runtime::SessionLiveCloseReplay::EndedOtherwise(
+                meerkat_runtime::SessionLiveCloseReplayEnd::RowsUnrecorded
+            )),
+            "the settlement ended the replay before it returned"
+        );
+        assert_eq!(
+            eventually_unrecorded_row_notices(&service, &session_id).await,
+            vec![unrecorded_output_start_notice()]
+        );
+    }
+
+    /// A settlement whose rows all land ends the replay cleanly when it
+    /// returns.
+    #[tokio::test]
+    async fn a_settlement_that_applies_its_rows_ends_the_replay_cleanly() {
+        let (service, runtime, host, session_id, channel_id, _temp, replay) =
+            deferred_rows_fixture_owing_replay().await;
+        const ROW: &str = "A row the settlement applies itself.";
+        assert_eq!(
+            crate::session_runtime::live_orchestration::settle_live_close_playback_deferred(
+                Arc::clone(&service),
+                Arc::clone(&runtime),
+                host.owned_handle(),
+                vec![deferred_user_row("item:settled-replay", ROW)],
+                session_id.clone(),
+                channel_id.clone(),
+                None,
+                replay,
+            )
+            .await,
+            crate::session_runtime::live_orchestration::DeferredCloseSettlementOutcome::Settled,
+        );
+        assert_eq!(
+            runtime.session_live_close_replay(&session_id).await,
+            Some(meerkat_runtime::SessionLiveCloseReplay::EndedCleanly),
+        );
         assert_eventually_user_row(&service, &session_id, ROW).await;
     }
 
@@ -16880,6 +17134,7 @@ mod tests {
             session_id.clone(),
             channel_id.clone(),
             None,
+            runtime.__unrecorded_live_close_replay_custody_for_test(session_id, channel_id),
         )
     }
 
@@ -17076,6 +17331,7 @@ mod tests {
                 session_id.clone(),
                 channel_id.clone(),
                 None,
+                runtime.__unrecorded_live_close_replay_custody_for_test(&session_id, &channel_id),
             ),
         );
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -17289,6 +17545,7 @@ mod tests {
                 session_id.clone(),
                 channel_id.clone(),
                 None,
+                runtime.__unrecorded_live_close_replay_custody_for_test(&session_id, &channel_id),
             ),
         );
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -18894,12 +19151,19 @@ mod tests {
         }
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let writer = SharedLog(Arc::clone(&log));
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let make_subscriber = |writer: SharedLog| {
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish()
+        };
+        // Keep a second dispatcher of the same concrete subscriber type alive:
+        // first registration on another thread must not cache no interest.
+        let _anchor = tracing::Dispatch::new(make_subscriber(SharedLog(Arc::new(
+            std::sync::Mutex::new(Vec::new()),
+        ))));
+        let _subscriber = tracing::subscriber::set_default(make_subscriber(writer));
 
         let transport = ExperimentalGptLiveWebrtcTransport::new();
         let binding = ProviderWebrtcBinding::new(
@@ -18941,6 +19205,31 @@ mod tests {
         assert!(text.contains("unmeasured_seals=Some(0)"), "{text:?}");
         assert!(text.contains("pending_projection=0"), "{text:?}");
         assert!(text.contains("forced-retirement-with-backlog"), "{text:?}");
+
+        // A callsite first reached on an unsubscribed thread must still be
+        // visible to this capture on its own thread.
+        fn capture_probe() {
+            tracing::warn!(
+                "facade capture probe: a_retired_pump_reports_the_observations_it_drops"
+            );
+        }
+        std::thread::spawn(capture_probe)
+            .join()
+            .expect("unsubscribed capture probe");
+        capture_probe();
+        let captured = String::from_utf8(
+            log.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        )
+        .expect("capture probe is text");
+        assert_eq!(
+            captured
+                .matches("facade capture probe: a_retired_pump_reports_the_observations_it_drops")
+                .count(),
+            1,
+            "the capture sees the probe exactly once: {captured}"
+        );
     }
 
     /// #1821 diagnostics: a watched live await that stays pending is reported
@@ -18964,12 +19253,40 @@ mod tests {
         }
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let writer = SharedLog(Arc::clone(&log));
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let make_subscriber = |writer: SharedLog| {
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish()
+        };
+        // Keep a second dispatcher of the same concrete subscriber type alive:
+        // first registration on another thread must not cache no interest.
+        let _anchor = tracing::Dispatch::new(make_subscriber(SharedLog(Arc::new(
+            std::sync::Mutex::new(Vec::new()),
+        ))));
+        let _subscriber = tracing::subscriber::set_default(make_subscriber(writer));
+        // Register the actual slow-await callsites from another thread
+        // while this capture is installed. Its warning must not decide
+        // whether this row sees its own later warnings.
+        std::thread::spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .expect("the unsubscribed thread's runtime")
+                .block_on(async {
+                    meerkat_core::slow_await::warn_if_slow(
+                        &meerkat_live::LiveChannelId::new("unsubscribed-stalled-channel"),
+                        "unsubscribed first await",
+                        Box::pin(tokio::time::sleep(std::time::Duration::from_secs(8))),
+                    )
+                    .await;
+                });
+        })
+        .join()
+        .expect("the unsubscribed slow await finished");
+
         let channel = meerkat_live::LiveChannelId::new("stalled-pump-channel");
 
         meerkat_core::slow_await::warn_if_slow(
@@ -19838,6 +20155,9 @@ mod tests {
     struct DelayedSourceMirror {
         inner: Arc<crate::surface::ExperimentalGptLiveContextMirrorHost>,
         first_read: Mutex<Option<Arc<RecoveryRegistrationBarrier>>>,
+        // When set, hold the scripted append receipt until close has revoked
+        // the channel. Count unexpected recovery without opening any channel.
+        ambiguous_receipt: Option<(Arc<RecoveryRegistrationBarrier>, u64)>,
         recoveries: AtomicUsize,
     }
 
@@ -19878,7 +20198,21 @@ mod tests {
             ),
             String,
         > {
-            self.inner.append_context(authority, context).await
+            let receipt = self.inner.append_context(authority, context).await?;
+            if let Some((gate, seed)) = &self.ambiguous_receipt {
+                assert_eq!(
+                    receipt.0.next_cursor(),
+                    *seed,
+                    "no later row in the transcript"
+                );
+                assert_eq!(
+                    receipt.1,
+                    meerkat_core::LiveAppendDeliveryOutcome::Ambiguous
+                );
+                gate.entered.notify_one();
+                gate.release.notified().await;
+            }
+            Ok(receipt)
         }
 
         async fn recover_ambiguous_append(
@@ -19886,6 +20220,9 @@ mod tests {
             authority: meerkat_runtime::live_execution::LiveContextAmbiguityRecoveryAuthority,
         ) -> Result<(), String> {
             self.recoveries.fetch_add(1, Ordering::SeqCst);
+            if self.ambiguous_receipt.is_some() {
+                return Err("unexpected recovery on a closing test channel".into());
+            }
             self.inner.recover_ambiguous_append(authority).await
         }
 
@@ -19923,6 +20260,34 @@ mod tests {
         session_id: &meerkat_core::SessionId,
         channel_id: &meerkat_live::LiveChannelId,
     ) {
+        assert_quiet_close_inventory(
+            service,
+            runtime,
+            member_host,
+            authority,
+            mirror_host,
+            (session_id, channel_id),
+            false,
+        )
+        .await;
+    }
+
+    #[cfg(all(
+        feature = "session-store",
+        feature = "memory-store",
+        feature = "test-realtime-fixtures",
+        not(target_arch = "wasm32")
+    ))]
+    async fn assert_quiet_close_inventory(
+        service: &Arc<crate::PersistentSessionService<crate::FactoryAgentBuilder>>,
+        runtime: &Arc<meerkat_runtime::MeerkatMachine>,
+        member_host: &Arc<crate::surface::ServiceMemberLiveHost>,
+        authority: &Arc<ScriptedStrictOpenAuthority>,
+        mirror_host: &Arc<crate::surface::ExperimentalGptLiveContextMirrorHost>,
+        channel: (&meerkat_core::SessionId, &meerkat_live::LiveChannelId),
+        hold_append_receipt: bool,
+    ) {
+        let (session_id, channel_id) = channel;
         let prepares_before_close = authority.prepare_sequence.load(Ordering::SeqCst);
         assert!(
             mirror_host
@@ -19946,7 +20311,13 @@ mod tests {
         let physical_gate = Arc::new(RecoveryRegistrationBarrier::default());
         let delayed = Arc::new(DelayedSourceMirror {
             inner: Arc::clone(mirror_host),
-            first_read: Mutex::new(Some(Arc::clone(&source_gate))),
+            first_read: Mutex::new((!hold_append_receipt).then(|| Arc::clone(&source_gate))),
+            ambiguous_receipt: hold_append_receipt.then(|| {
+                (
+                    Arc::clone(&source_gate),
+                    u64::try_from(committed_before_close.messages().len()).expect("fixture cursor"),
+                )
+            }),
             recoveries: AtomicUsize::new(0),
         });
         runtime.set_live_context_mirror_host(delayed.clone());
@@ -19956,7 +20327,7 @@ mod tests {
             source_gate.entered.notified(),
         )
         .await
-        .expect("canonical source read is held");
+        .expect("the selected context operation is held");
         *authority.physical_close_barrier.lock().await = Some(Arc::clone(&physical_gate));
         let closing_host = Arc::clone(member_host);
         let closing_authority = Arc::clone(authority);
@@ -19982,13 +20353,11 @@ mod tests {
             "barrier is after actual provider retirement, not a fabricated close observation"
         );
         source_gate.release.notify_one();
-        tokio::time::timeout(
+        let drained = tokio::time::timeout(
             std::time::Duration::from_secs(3),
             runtime.drain_live_context_outbox(session_id),
         )
-        .await
-        .expect("late committed read settles without replacement")
-        .expect("revoked context remains canonical without sending");
+        .await;
         physical_gate.release.notify_one();
         assert_eq!(
             tokio::time::timeout(std::time::Duration::from_secs(3), closing)
@@ -20003,6 +20372,9 @@ mod tests {
             0,
             "explicit close must never mint a new context or result recovery"
         );
+        drained
+            .expect("context drain settled")
+            .expect("context did not fail");
         assert_eq!(
             authority.prepare_sequence.load(Ordering::SeqCst),
             prepares_before_close,
@@ -24202,6 +24574,23 @@ mod tests {
         CancelledRawDuringRegistration,
         /// The client reports the channel's first unmeasured output silent.
         MediaFaultOnFirstOutput,
+        QuietWithAmbiguousReceipt,
+    }
+
+    #[cfg(all(
+        feature = "session-store",
+        feature = "memory-store",
+        feature = "test-realtime-fixtures"
+    ))]
+    #[tokio::test]
+    async fn quiet_close_with_ambiguous_receipt_leaves_no_registration_or_active_binding() {
+        run_context_and_result_recovery_close_case(
+            None,
+            false,
+            false,
+            Some(RecoveryCloseCase::QuietWithAmbiguousReceipt),
+        )
+        .await;
     }
 
     #[cfg(all(
@@ -24738,6 +25127,22 @@ mod tests {
             .activation_receipt()
             .expect("initial real answer has active custody")
             .to_string();
+        if matches!(
+            close_case,
+            Some(RecoveryCloseCase::QuietWithAmbiguousReceipt)
+        ) {
+            assert_quiet_close_inventory(
+                &service,
+                &runtime,
+                &member_host,
+                &authority,
+                &mirror_host,
+                (&session_id, &old_channel),
+                true,
+            )
+            .await;
+            return;
+        }
         if concurrent {
             use crate::surface::{
                 LiveContextPreparationFailure, LiveContextPreparationStage,
@@ -25247,12 +25652,59 @@ mod tests {
                     )),
                     "assistant observations retain unmeasured provenance through quiet reconciliation"
                 );
-            } else if matches!(summary_case, Some(SummaryTestCase::ConcurrentRejected)) {
-                assert_eq!(commands.len(), 1, "rejected bootstrap is never replayed");
             } else {
+                // A failed summary degrades the call, it does not silence
+                // it: the row typed during the call is still delivered,
+                // behind the forgone history prefix. The summary itself is
+                // sent once when the provider rejected it and never when
+                // its generation failed, and no raw history takes its place.
+                let summaries = commands
+                    .iter()
+                    .filter(|command| {
+                        matches!(
+                            command,
+                            LiveSidebandProviderCommand::AppendThinkingContext { text, .. }
+                                | LiveSidebandProviderCommand::AppendInstructionsContext { text, .. }
+                                if text.starts_with(LIVE_LATE_SUMMARY_PREFIX)
+                        )
+                    })
+                    .count();
+                if matches!(summary_case, Some(SummaryTestCase::ConcurrentRejected)) {
+                    assert_eq!(summaries, 1, "rejected bootstrap is never replayed");
+                    assert!(
+                        matches!(
+                            commands.first(),
+                            Some(LiveSidebandProviderCommand::AppendThinkingContext { text, .. })
+                                if text.starts_with(LIVE_LATE_SUMMARY_PREFIX)
+                        ),
+                        "the rejected summary was the first and only bootstrap append"
+                    );
+                } else {
+                    assert_eq!(
+                        summaries, 0,
+                        "failed preparation cannot fall back to a summary or raw history"
+                    );
+                }
                 assert!(
-                    commands.is_empty(),
-                    "failed preparation cannot fall back to raw history"
+                    commands.iter().any(|command| matches!(
+                        command,
+                        LiveSidebandProviderCommand::AppendSessionContext { text, .. }
+                            | LiveSidebandProviderCommand::AppendThinkingContext { text, .. }
+                            if !text.starts_with(LIVE_LATE_SUMMARY_PREFIX)
+                                && text.contains("Newer code: Amber.")
+                    )),
+                    "the row typed during the call is delivered although the summary failed"
+                );
+                assert!(
+                    !commands.iter().any(|command| matches!(
+                        command,
+                        LiveSidebandProviderCommand::AppendSessionContext { text, .. }
+                            | LiveSidebandProviderCommand::AppendThinkingContext { text, .. }
+                            | LiveSidebandProviderCommand::AppendInstructionsContext { text, .. }
+                            if !text.starts_with(LIVE_LATE_SUMMARY_PREFIX)
+                                && text.contains("Factual context summary")
+                    )),
+                    "the summary's text travels only as the summary"
                 );
             }
             drop(commands);

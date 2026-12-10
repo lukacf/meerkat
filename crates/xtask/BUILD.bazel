@@ -58,11 +58,14 @@ rust_library(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_MANIFEST_DIR": "./crates/xtask",
     },
     proc_macro_deps = all_crate_deps(
@@ -70,8 +73,11 @@ rust_library(
         proc_macro = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -97,11 +103,14 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_MANIFEST_DIR": "./crates/xtask",
     },
     tags = [
@@ -110,6 +119,7 @@ rust_test(
     ],
     size = "large",
     data = [
+        "//:github_workflows",
         "//:repo_governance_files",
         "//:test_fixtures",
         "//:workspace_cargo_manifests",
@@ -171,6 +181,8 @@ rust_test(
         "//tests/fixtures/machine-dsl-tests:package_runfiles",
         "//tests/fixtures/mcp-test-server:package_runfiles",
         "//tests/fixtures/surface-build-fixtures:package_runfiles",
+        "//tests/integration:cargo_manifest",
+        "//tests/integration:package_runfiles",
         ":package_runfiles",
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
@@ -192,8 +204,11 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -214,11 +229,14 @@ rust_binary(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "xtask",
         "CARGO_MANIFEST_DIR": "crates/xtask",
     },
@@ -227,9 +245,12 @@ rust_binary(
         proc_macro = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
         "//crates/xtask:xtask",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -255,13 +276,16 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = [
         "tests/buildbuddy_static_lanes.rs",
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "buildbuddy_static_lanes",
         "CARGO_MANIFEST_DIR": "./crates/xtask",
     },
@@ -322,9 +346,12 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
         "//crates/xtask:xtask",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -351,13 +378,16 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = [
         "tests/ci_gate_requires_rmat.rs",
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "ci_gate_requires_rmat",
         "CARGO_MANIFEST_DIR": "./crates/xtask",
     },
@@ -388,9 +418,12 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
         "//crates/xtask:xtask",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -417,13 +450,16 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = [
         "tests/effect_authority.rs",
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "effect_authority",
         "CARGO_MANIFEST_DIR": "./crates/xtask",
     },
@@ -468,9 +504,12 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
         "//crates/xtask:xtask",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -497,13 +536,16 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = [
         "tests/machines_contracts.rs",
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "machines_contracts",
         "CARGO_MANIFEST_DIR": "./crates/xtask",
     },
@@ -541,9 +583,12 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
         "//crates/xtask:xtask",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -570,13 +615,16 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = [
         "tests/no_provider_data_in_core.rs",
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "no_provider_data_in_core",
         "CARGO_MANIFEST_DIR": "./crates/xtask",
     },
@@ -611,9 +659,12 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
         "//crates/xtask:xtask",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -640,13 +691,16 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = [
         "tests/protocol_codegen_drift.rs",
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "protocol_codegen_drift",
         "CARGO_MANIFEST_DIR": "./crates/xtask",
     },
@@ -744,9 +798,12 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
         "//crates/xtask:xtask",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -773,13 +830,16 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = [
         "tests/release_workflow_asset_manifest.rs",
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "release_workflow_asset_manifest",
         "CARGO_MANIFEST_DIR": "./crates/xtask",
     },
@@ -813,9 +873,12 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
         "//crates/xtask:xtask",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -842,13 +905,16 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = [
         "tests/released_enum_ordinals.rs",
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "released_enum_ordinals",
         "CARGO_MANIFEST_DIR": "./crates/xtask",
     },
@@ -879,9 +945,12 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
         "//crates/xtask:xtask",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -908,13 +977,16 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = [
         "tests/rmat_audit.rs",
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "rmat_audit",
         "CARGO_MANIFEST_DIR": "./crates/xtask",
     },
@@ -950,9 +1022,12 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
         "//crates/xtask:xtask",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -979,13 +1054,16 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = [
         "tests/rmat_strict.rs",
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "rmat_strict",
         "CARGO_MANIFEST_DIR": "./crates/xtask",
     },
@@ -1015,9 +1093,12 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
         "//crates/xtask:xtask",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -1044,13 +1125,16 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = [
         "tests/runtime_authority_bypass.rs",
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "runtime_authority_bypass",
         "CARGO_MANIFEST_DIR": "./crates/xtask",
     },
@@ -1082,9 +1166,12 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
         "//crates/xtask:xtask",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -1111,13 +1198,16 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = [
         "tests/seam_inventory_strict.rs",
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "seam_inventory_strict",
         "CARGO_MANIFEST_DIR": "./crates/xtask",
     },
@@ -1147,9 +1237,12 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
         "//crates/xtask:xtask",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -2026,6 +2119,838 @@ sh_test(
     name = "machine_verify_audits_ab_tlc_test",
     srcs = ["tests/machine_verify_all_tlc_test.sh"],
     args = ["$(rootpath :xtask_bin)", "--part", "audits-ab"],
+    data = [
+        ":xtask_bin",
+        "//:workspace_runfiles",
+        "tests/rustfmt_host.sh",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
+    ],
+    env = {
+        "RUSTFMT": "$(rootpath tests/rustfmt_host.sh)",
+        "RUSTFMT_DARWIN": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin)",
+        "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
+        "TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",
+    },
+    exec_properties = {
+        "EstimatedCPU": "8",
+        "EstimatedMemory": "24GB",
+    },
+    size = "enormous",
+    timeout = "eternal",
+    tags = [
+        "buildbuddy",
+        "required-feature",
+    ],
+)
+
+sh_test(
+    name = "machine_verify_audits_ac_tlc_test",
+    srcs = ["tests/machine_verify_all_tlc_test.sh"],
+    args = ["$(rootpath :xtask_bin)", "--part", "audits-ac"],
+    data = [
+        ":xtask_bin",
+        "//:workspace_runfiles",
+        "tests/rustfmt_host.sh",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
+    ],
+    env = {
+        "RUSTFMT": "$(rootpath tests/rustfmt_host.sh)",
+        "RUSTFMT_DARWIN": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin)",
+        "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
+        "TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",
+    },
+    exec_properties = {
+        "EstimatedCPU": "8",
+        "EstimatedMemory": "24GB",
+    },
+    size = "enormous",
+    timeout = "eternal",
+    tags = [
+        "buildbuddy",
+        "required-feature",
+    ],
+)
+
+sh_test(
+    name = "machine_verify_audits_ad_tlc_test",
+    srcs = ["tests/machine_verify_all_tlc_test.sh"],
+    args = ["$(rootpath :xtask_bin)", "--part", "audits-ad"],
+    data = [
+        ":xtask_bin",
+        "//:workspace_runfiles",
+        "tests/rustfmt_host.sh",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
+    ],
+    env = {
+        "RUSTFMT": "$(rootpath tests/rustfmt_host.sh)",
+        "RUSTFMT_DARWIN": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin)",
+        "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
+        "TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",
+    },
+    exec_properties = {
+        "EstimatedCPU": "8",
+        "EstimatedMemory": "24GB",
+    },
+    size = "enormous",
+    timeout = "eternal",
+    tags = [
+        "buildbuddy",
+        "required-feature",
+    ],
+)
+
+sh_test(
+    name = "machine_verify_audits_ae_tlc_test",
+    srcs = ["tests/machine_verify_all_tlc_test.sh"],
+    args = ["$(rootpath :xtask_bin)", "--part", "audits-ae"],
+    data = [
+        ":xtask_bin",
+        "//:workspace_runfiles",
+        "tests/rustfmt_host.sh",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
+    ],
+    env = {
+        "RUSTFMT": "$(rootpath tests/rustfmt_host.sh)",
+        "RUSTFMT_DARWIN": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin)",
+        "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
+        "TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",
+    },
+    exec_properties = {
+        "EstimatedCPU": "8",
+        "EstimatedMemory": "24GB",
+    },
+    size = "enormous",
+    timeout = "eternal",
+    tags = [
+        "buildbuddy",
+        "required-feature",
+    ],
+)
+
+sh_test(
+    name = "machine_verify_audits_af_tlc_test",
+    srcs = ["tests/machine_verify_all_tlc_test.sh"],
+    args = ["$(rootpath :xtask_bin)", "--part", "audits-af"],
+    data = [
+        ":xtask_bin",
+        "//:workspace_runfiles",
+        "tests/rustfmt_host.sh",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
+    ],
+    env = {
+        "RUSTFMT": "$(rootpath tests/rustfmt_host.sh)",
+        "RUSTFMT_DARWIN": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin)",
+        "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
+        "TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",
+    },
+    exec_properties = {
+        "EstimatedCPU": "8",
+        "EstimatedMemory": "24GB",
+    },
+    size = "enormous",
+    timeout = "eternal",
+    tags = [
+        "buildbuddy",
+        "required-feature",
+    ],
+)
+
+sh_test(
+    name = "machine_verify_audits_ag_tlc_test",
+    srcs = ["tests/machine_verify_all_tlc_test.sh"],
+    args = ["$(rootpath :xtask_bin)", "--part", "audits-ag"],
+    data = [
+        ":xtask_bin",
+        "//:workspace_runfiles",
+        "tests/rustfmt_host.sh",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
+    ],
+    env = {
+        "RUSTFMT": "$(rootpath tests/rustfmt_host.sh)",
+        "RUSTFMT_DARWIN": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin)",
+        "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
+        "TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",
+    },
+    exec_properties = {
+        "EstimatedCPU": "8",
+        "EstimatedMemory": "24GB",
+    },
+    size = "enormous",
+    timeout = "eternal",
+    tags = [
+        "buildbuddy",
+        "required-feature",
+    ],
+)
+
+sh_test(
+    name = "machine_verify_audits_ah_tlc_test",
+    srcs = ["tests/machine_verify_all_tlc_test.sh"],
+    args = ["$(rootpath :xtask_bin)", "--part", "audits-ah"],
+    data = [
+        ":xtask_bin",
+        "//:workspace_runfiles",
+        "tests/rustfmt_host.sh",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
+    ],
+    env = {
+        "RUSTFMT": "$(rootpath tests/rustfmt_host.sh)",
+        "RUSTFMT_DARWIN": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin)",
+        "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
+        "TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",
+    },
+    exec_properties = {
+        "EstimatedCPU": "8",
+        "EstimatedMemory": "24GB",
+    },
+    size = "enormous",
+    timeout = "eternal",
+    tags = [
+        "buildbuddy",
+        "required-feature",
+    ],
+)
+
+sh_test(
+    name = "machine_verify_audits_ai_tlc_test",
+    srcs = ["tests/machine_verify_all_tlc_test.sh"],
+    args = ["$(rootpath :xtask_bin)", "--part", "audits-ai"],
+    data = [
+        ":xtask_bin",
+        "//:workspace_runfiles",
+        "tests/rustfmt_host.sh",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
+    ],
+    env = {
+        "RUSTFMT": "$(rootpath tests/rustfmt_host.sh)",
+        "RUSTFMT_DARWIN": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin)",
+        "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
+        "TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",
+    },
+    exec_properties = {
+        "EstimatedCPU": "8",
+        "EstimatedMemory": "24GB",
+    },
+    size = "enormous",
+    timeout = "eternal",
+    tags = [
+        "buildbuddy",
+        "required-feature",
+    ],
+)
+
+sh_test(
+    name = "machine_verify_audits_aj_tlc_test",
+    srcs = ["tests/machine_verify_all_tlc_test.sh"],
+    args = ["$(rootpath :xtask_bin)", "--part", "audits-aj"],
+    data = [
+        ":xtask_bin",
+        "//:workspace_runfiles",
+        "tests/rustfmt_host.sh",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
+    ],
+    env = {
+        "RUSTFMT": "$(rootpath tests/rustfmt_host.sh)",
+        "RUSTFMT_DARWIN": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin)",
+        "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
+        "TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",
+    },
+    exec_properties = {
+        "EstimatedCPU": "8",
+        "EstimatedMemory": "24GB",
+    },
+    size = "enormous",
+    timeout = "eternal",
+    tags = [
+        "buildbuddy",
+        "required-feature",
+    ],
+)
+
+sh_test(
+    name = "machine_verify_audits_ak_tlc_test",
+    srcs = ["tests/machine_verify_all_tlc_test.sh"],
+    args = ["$(rootpath :xtask_bin)", "--part", "audits-ak"],
+    data = [
+        ":xtask_bin",
+        "//:workspace_runfiles",
+        "tests/rustfmt_host.sh",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
+    ],
+    env = {
+        "RUSTFMT": "$(rootpath tests/rustfmt_host.sh)",
+        "RUSTFMT_DARWIN": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin)",
+        "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
+        "TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",
+    },
+    exec_properties = {
+        "EstimatedCPU": "8",
+        "EstimatedMemory": "24GB",
+    },
+    size = "enormous",
+    timeout = "eternal",
+    tags = [
+        "buildbuddy",
+        "required-feature",
+    ],
+)
+
+sh_test(
+    name = "machine_verify_audits_al_tlc_test",
+    srcs = ["tests/machine_verify_all_tlc_test.sh"],
+    args = ["$(rootpath :xtask_bin)", "--part", "audits-al"],
+    data = [
+        ":xtask_bin",
+        "//:workspace_runfiles",
+        "tests/rustfmt_host.sh",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
+    ],
+    env = {
+        "RUSTFMT": "$(rootpath tests/rustfmt_host.sh)",
+        "RUSTFMT_DARWIN": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin)",
+        "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
+        "TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",
+    },
+    exec_properties = {
+        "EstimatedCPU": "8",
+        "EstimatedMemory": "24GB",
+    },
+    size = "enormous",
+    timeout = "eternal",
+    tags = [
+        "buildbuddy",
+        "required-feature",
+    ],
+)
+
+sh_test(
+    name = "machine_verify_audits_am_tlc_test",
+    srcs = ["tests/machine_verify_all_tlc_test.sh"],
+    args = ["$(rootpath :xtask_bin)", "--part", "audits-am"],
+    data = [
+        ":xtask_bin",
+        "//:workspace_runfiles",
+        "tests/rustfmt_host.sh",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
+    ],
+    env = {
+        "RUSTFMT": "$(rootpath tests/rustfmt_host.sh)",
+        "RUSTFMT_DARWIN": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin)",
+        "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
+        "TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",
+    },
+    exec_properties = {
+        "EstimatedCPU": "8",
+        "EstimatedMemory": "24GB",
+    },
+    size = "enormous",
+    timeout = "eternal",
+    tags = [
+        "buildbuddy",
+        "required-feature",
+    ],
+)
+
+sh_test(
+    name = "machine_verify_audits_an_tlc_test",
+    srcs = ["tests/machine_verify_all_tlc_test.sh"],
+    args = ["$(rootpath :xtask_bin)", "--part", "audits-an"],
+    data = [
+        ":xtask_bin",
+        "//:workspace_runfiles",
+        "tests/rustfmt_host.sh",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
+    ],
+    env = {
+        "RUSTFMT": "$(rootpath tests/rustfmt_host.sh)",
+        "RUSTFMT_DARWIN": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin)",
+        "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
+        "TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",
+    },
+    exec_properties = {
+        "EstimatedCPU": "8",
+        "EstimatedMemory": "24GB",
+    },
+    size = "enormous",
+    timeout = "eternal",
+    tags = [
+        "buildbuddy",
+        "required-feature",
+    ],
+)
+
+sh_test(
+    name = "machine_verify_audits_ao_tlc_test",
+    srcs = ["tests/machine_verify_all_tlc_test.sh"],
+    args = ["$(rootpath :xtask_bin)", "--part", "audits-ao"],
+    data = [
+        ":xtask_bin",
+        "//:workspace_runfiles",
+        "tests/rustfmt_host.sh",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
+    ],
+    env = {
+        "RUSTFMT": "$(rootpath tests/rustfmt_host.sh)",
+        "RUSTFMT_DARWIN": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin)",
+        "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
+        "TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",
+    },
+    exec_properties = {
+        "EstimatedCPU": "8",
+        "EstimatedMemory": "24GB",
+    },
+    size = "enormous",
+    timeout = "eternal",
+    tags = [
+        "buildbuddy",
+        "required-feature",
+    ],
+)
+
+sh_test(
+    name = "machine_verify_audits_ap_tlc_test",
+    srcs = ["tests/machine_verify_all_tlc_test.sh"],
+    args = ["$(rootpath :xtask_bin)", "--part", "audits-ap"],
+    data = [
+        ":xtask_bin",
+        "//:workspace_runfiles",
+        "tests/rustfmt_host.sh",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
+    ],
+    env = {
+        "RUSTFMT": "$(rootpath tests/rustfmt_host.sh)",
+        "RUSTFMT_DARWIN": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin)",
+        "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
+        "TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",
+    },
+    exec_properties = {
+        "EstimatedCPU": "8",
+        "EstimatedMemory": "24GB",
+    },
+    size = "enormous",
+    timeout = "eternal",
+    tags = [
+        "buildbuddy",
+        "required-feature",
+    ],
+)
+
+sh_test(
+    name = "machine_verify_audits_aq_tlc_test",
+    srcs = ["tests/machine_verify_all_tlc_test.sh"],
+    args = ["$(rootpath :xtask_bin)", "--part", "audits-aq"],
+    data = [
+        ":xtask_bin",
+        "//:workspace_runfiles",
+        "tests/rustfmt_host.sh",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
+    ],
+    env = {
+        "RUSTFMT": "$(rootpath tests/rustfmt_host.sh)",
+        "RUSTFMT_DARWIN": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin)",
+        "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
+        "TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",
+    },
+    exec_properties = {
+        "EstimatedCPU": "8",
+        "EstimatedMemory": "24GB",
+    },
+    size = "enormous",
+    timeout = "eternal",
+    tags = [
+        "buildbuddy",
+        "required-feature",
+    ],
+)
+
+sh_test(
+    name = "machine_verify_audits_as_tlc_test",
+    srcs = ["tests/machine_verify_all_tlc_test.sh"],
+    args = ["$(rootpath :xtask_bin)", "--part", "audits-as"],
+    data = [
+        ":xtask_bin",
+        "//:workspace_runfiles",
+        "tests/rustfmt_host.sh",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
+    ],
+    env = {
+        "RUSTFMT": "$(rootpath tests/rustfmt_host.sh)",
+        "RUSTFMT_DARWIN": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin)",
+        "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
+        "TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",
+    },
+    exec_properties = {
+        "EstimatedCPU": "8",
+        "EstimatedMemory": "24GB",
+    },
+    size = "enormous",
+    timeout = "eternal",
+    tags = [
+        "buildbuddy",
+        "required-feature",
+    ],
+)
+
+sh_test(
+    name = "machine_verify_audits_at_tlc_test",
+    srcs = ["tests/machine_verify_all_tlc_test.sh"],
+    args = ["$(rootpath :xtask_bin)", "--part", "audits-at"],
+    data = [
+        ":xtask_bin",
+        "//:workspace_runfiles",
+        "tests/rustfmt_host.sh",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
+    ],
+    env = {
+        "RUSTFMT": "$(rootpath tests/rustfmt_host.sh)",
+        "RUSTFMT_DARWIN": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin)",
+        "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
+        "TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",
+    },
+    exec_properties = {
+        "EstimatedCPU": "8",
+        "EstimatedMemory": "24GB",
+    },
+    size = "enormous",
+    timeout = "eternal",
+    tags = [
+        "buildbuddy",
+        "required-feature",
+    ],
+)
+
+sh_test(
+    name = "machine_verify_audits_au_tlc_test",
+    srcs = ["tests/machine_verify_all_tlc_test.sh"],
+    args = ["$(rootpath :xtask_bin)", "--part", "audits-au"],
+    data = [
+        ":xtask_bin",
+        "//:workspace_runfiles",
+        "tests/rustfmt_host.sh",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
+    ],
+    env = {
+        "RUSTFMT": "$(rootpath tests/rustfmt_host.sh)",
+        "RUSTFMT_DARWIN": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin)",
+        "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
+        "TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",
+    },
+    exec_properties = {
+        "EstimatedCPU": "8",
+        "EstimatedMemory": "24GB",
+    },
+    size = "enormous",
+    timeout = "eternal",
+    tags = [
+        "buildbuddy",
+        "required-feature",
+    ],
+)
+
+sh_test(
+    name = "machine_verify_audits_av_tlc_test",
+    srcs = ["tests/machine_verify_all_tlc_test.sh"],
+    args = ["$(rootpath :xtask_bin)", "--part", "audits-av"],
+    data = [
+        ":xtask_bin",
+        "//:workspace_runfiles",
+        "tests/rustfmt_host.sh",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
+    ],
+    env = {
+        "RUSTFMT": "$(rootpath tests/rustfmt_host.sh)",
+        "RUSTFMT_DARWIN": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin)",
+        "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
+        "TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",
+    },
+    exec_properties = {
+        "EstimatedCPU": "8",
+        "EstimatedMemory": "24GB",
+    },
+    size = "enormous",
+    timeout = "eternal",
+    tags = [
+        "buildbuddy",
+        "required-feature",
+    ],
+)
+
+sh_test(
+    name = "machine_verify_audits_ax_tlc_test",
+    srcs = ["tests/machine_verify_all_tlc_test.sh"],
+    args = ["$(rootpath :xtask_bin)", "--part", "audits-ax"],
+    data = [
+        ":xtask_bin",
+        "//:workspace_runfiles",
+        "tests/rustfmt_host.sh",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
+    ],
+    env = {
+        "RUSTFMT": "$(rootpath tests/rustfmt_host.sh)",
+        "RUSTFMT_DARWIN": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin)",
+        "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
+        "TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",
+    },
+    exec_properties = {
+        "EstimatedCPU": "8",
+        "EstimatedMemory": "24GB",
+    },
+    size = "enormous",
+    timeout = "eternal",
+    tags = [
+        "buildbuddy",
+        "required-feature",
+    ],
+)
+
+sh_test(
+    name = "machine_verify_audits_ay_tlc_test",
+    srcs = ["tests/machine_verify_all_tlc_test.sh"],
+    args = ["$(rootpath :xtask_bin)", "--part", "audits-ay"],
+    data = [
+        ":xtask_bin",
+        "//:workspace_runfiles",
+        "tests/rustfmt_host.sh",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
+    ],
+    env = {
+        "RUSTFMT": "$(rootpath tests/rustfmt_host.sh)",
+        "RUSTFMT_DARWIN": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin)",
+        "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
+        "TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",
+    },
+    exec_properties = {
+        "EstimatedCPU": "8",
+        "EstimatedMemory": "24GB",
+    },
+    size = "enormous",
+    timeout = "eternal",
+    tags = [
+        "buildbuddy",
+        "required-feature",
+    ],
+)
+
+sh_test(
+    name = "machine_verify_audits_az_tlc_test",
+    srcs = ["tests/machine_verify_all_tlc_test.sh"],
+    args = ["$(rootpath :xtask_bin)", "--part", "audits-az"],
+    data = [
+        ":xtask_bin",
+        "//:workspace_runfiles",
+        "tests/rustfmt_host.sh",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
+    ],
+    env = {
+        "RUSTFMT": "$(rootpath tests/rustfmt_host.sh)",
+        "RUSTFMT_DARWIN": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin)",
+        "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
+        "TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",
+    },
+    exec_properties = {
+        "EstimatedCPU": "8",
+        "EstimatedMemory": "24GB",
+    },
+    size = "enormous",
+    timeout = "eternal",
+    tags = [
+        "buildbuddy",
+        "required-feature",
+    ],
+)
+
+sh_test(
+    name = "machine_verify_audits_ba_tlc_test",
+    srcs = ["tests/machine_verify_all_tlc_test.sh"],
+    args = ["$(rootpath :xtask_bin)", "--part", "audits-ba"],
+    data = [
+        ":xtask_bin",
+        "//:workspace_runfiles",
+        "tests/rustfmt_host.sh",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
+    ],
+    env = {
+        "RUSTFMT": "$(rootpath tests/rustfmt_host.sh)",
+        "RUSTFMT_DARWIN": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin)",
+        "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
+        "TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",
+    },
+    exec_properties = {
+        "EstimatedCPU": "8",
+        "EstimatedMemory": "24GB",
+    },
+    size = "enormous",
+    timeout = "eternal",
+    tags = [
+        "buildbuddy",
+        "required-feature",
+    ],
+)
+
+sh_test(
+    name = "machine_verify_audits_bb_tlc_test",
+    srcs = ["tests/machine_verify_all_tlc_test.sh"],
+    args = ["$(rootpath :xtask_bin)", "--part", "audits-bb"],
+    data = [
+        ":xtask_bin",
+        "//:workspace_runfiles",
+        "tests/rustfmt_host.sh",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
+    ],
+    env = {
+        "RUSTFMT": "$(rootpath tests/rustfmt_host.sh)",
+        "RUSTFMT_DARWIN": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin)",
+        "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
+        "TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",
+    },
+    exec_properties = {
+        "EstimatedCPU": "8",
+        "EstimatedMemory": "24GB",
+    },
+    size = "enormous",
+    timeout = "eternal",
+    tags = [
+        "buildbuddy",
+        "required-feature",
+    ],
+)
+
+sh_test(
+    name = "machine_verify_audits_bc_tlc_test",
+    srcs = ["tests/machine_verify_all_tlc_test.sh"],
+    args = ["$(rootpath :xtask_bin)", "--part", "audits-bc"],
+    data = [
+        ":xtask_bin",
+        "//:workspace_runfiles",
+        "tests/rustfmt_host.sh",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
+    ],
+    env = {
+        "RUSTFMT": "$(rootpath tests/rustfmt_host.sh)",
+        "RUSTFMT_DARWIN": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin)",
+        "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
+        "TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",
+    },
+    exec_properties = {
+        "EstimatedCPU": "8",
+        "EstimatedMemory": "24GB",
+    },
+    size = "enormous",
+    timeout = "eternal",
+    tags = [
+        "buildbuddy",
+        "required-feature",
+    ],
+)
+
+sh_test(
+    name = "machine_verify_audits_bd_tlc_test",
+    srcs = ["tests/machine_verify_all_tlc_test.sh"],
+    args = ["$(rootpath :xtask_bin)", "--part", "audits-bd"],
     data = [
         ":xtask_bin",
         "//:workspace_runfiles",

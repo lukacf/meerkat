@@ -21,6 +21,8 @@ impl SessionServiceRuntimeExt for MeerkatMachine {
                     admission_requirement: crate::accept::AdmissionRequirement::Any,
                     member_residency: MemberResidencyExpectation::Unfenced,
                     expected_attachment: None,
+                    peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                    operator_notice: None,
                 },
             )
             .await;
@@ -361,6 +363,30 @@ impl SessionServiceRuntimeExt for MeerkatMachine {
             "SessionServiceRuntimeExt::list_active_inputs",
             |result| match result {
                 MeerkatMachineCommandResult::ActiveInputs(inputs) => Ok(inputs),
+                other => Err(Box::new(other)),
+            },
+        )
+    }
+
+    async fn list_session_inputs(
+        &self,
+        session_id: &SessionId,
+        ended_tail: usize,
+    ) -> Result<crate::session_inputs::SessionInputsRead, RuntimeDriverError> {
+        let result = self
+            .execute_meerkat_machine_command(
+                None,
+                MeerkatMachineCommand::ListSessionInputs {
+                    session_id: session_id.clone(),
+                    ended_tail,
+                },
+            )
+            .await;
+        MeerkatMachine::driver_command_answer(
+            result,
+            "SessionServiceRuntimeExt::list_session_inputs",
+            |result| match result {
+                MeerkatMachineCommandResult::SessionInputs(read) => Ok(read),
                 other => Err(Box::new(other)),
             },
         )
@@ -1845,24 +1871,64 @@ impl MeerkatMachine {
         lease: &mut super::MachineServiceTurnCommitLease,
         session: meerkat_core::lifecycle::core_executor::BoundSessionCommit,
     ) -> Result<Option<crate::store::PreparedRuntimeSessionCommitResult>, RuntimeDriverError> {
-        let still_current = {
+        // The session's operation registry and cursor projection, read with
+        // the binding check: the registry whose machine holds which run's
+        // requests carry job ends no completed run has taken.
+        let completion_carry = {
             let sessions = self.sessions.read().await;
-            sessions.get(&lease.session_id).is_some_and(|entry| {
-                Arc::ptr_eq(&entry.driver, &lease.driver)
-                    && entry.generated_service_turn_binding_open(&lease.session_id)
-            })
+            sessions
+                .get(&lease.session_id)
+                .filter(|entry| {
+                    Arc::ptr_eq(&entry.driver, &lease.driver)
+                        && entry.generated_service_turn_binding_open(&lease.session_id)
+                })
+                .map(|entry| {
+                    (
+                        Arc::clone(&entry.ops_lifecycle),
+                        Arc::clone(&entry.cursor_state),
+                    )
+                })
         };
-        if !still_current {
+        let Some((ops_lifecycle, cursor_state)) = completion_carry else {
             return Err(RuntimeDriverError::NotReady {
                 state: RuntimeState::Destroyed,
             });
-        }
-        let receipt_result = {
+        };
+        let (receipt_result, completed_run) = {
             let mut driver = lease.driver.lock().await;
-            machine_commit_service_turn_terminal_receipt(&mut driver, session).await
+            let completed_run =
+                super::driver::service_turn_terminal_is_a_completed_run(&driver, &lease.run_id);
+            (
+                machine_commit_service_turn_terminal_receipt(&mut driver, session).await,
+                completed_run,
+            )
         };
         match receipt_result {
-            Ok(result) => Ok(result),
+            Ok(result) => {
+                // A direct service turn is committed here, not by the
+                // runtime loop: when it commits as a completed run, the job
+                // ends its boundaries placed in a request are taken now,
+                // under the commit's lease, before another turn of the
+                // session can start. A hard-failure terminal committed here
+                // is a failed run and takes nothing. A refusal takes nothing
+                // either: the ends are then told again, never lost.
+                if completed_run
+                    && let Err(error) = meerkat_core::ops_lifecycle::take_carried_completions(
+                        ops_lifecycle.as_ref(),
+                        &lease.run_id,
+                        Some(cursor_state.as_ref()),
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        session_id = %lease.session_id,
+                        run_id = %lease.run_id,
+                        %error,
+                        "the job ends a completed service turn carried were not taken; the next run is told them again"
+                    );
+                }
+                Ok(result)
+            }
             Err(error) => Err(self
                 .classify_session_driver_rejection(&lease.session_id, error)
                 .await),
@@ -1911,6 +1977,7 @@ impl MeerkatMachine {
             let mut d = driver.lock().await;
             if Self::stage_dsl_transition_on_authority(
                 &d.shared_dsl_authority(),
+                &d.quiescence_counter(),
                 crate::meerkat_machine::dsl::MeerkatMachineInput::StopCurrentRunForRun {
                     run_id: crate::meerkat_machine::dsl::RunId::from_domain(run_id),
                 },
@@ -3049,6 +3116,24 @@ impl MeerkatMachine {
                 .await
             }
         };
+        // The retire ended the session for the peer records the machine
+        // held marked: what it made owed is sent now, while the wire the
+        // input came over may still stand. It is sent before the retire's
+        // own answer: a step that failed after the durable retire (the
+        // first error below) does not undo the retirement, and nothing else
+        // would send what it made owed. A registration that the archive
+        // itself loaded from the store has been removed above when no step
+        // failed: the pass then finds no registration and sends nothing.
+        // Such a registration holds no peer record, so nothing was owed
+        // for it.
+        self.send_owed_peer_end_answers_through_drain_runtime(&session_id)
+            .await;
+        // The pass went on at its bound and nothing was cut: a claimed
+        // answer's send may still be with its transport, in work the
+        // runtime owns. The retire does not wait for it: a retire always
+        // answers. A caller that takes the wire to the session's peers away
+        // next waits for the session's sends in flight first, with a bound
+        // of its own (`wait_owed_peer_end_answer_sends`).
         if let Some(error) = first_error {
             return Err(error);
         }

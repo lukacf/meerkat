@@ -18,7 +18,7 @@ NC     := \033[0m
 
 # ── meta ──────────────────────────────────────────────────────
 
-.PHONY: e2e-live all build release test test-python test-flow-editor test-flow-editor-rkat test-flow-editor-rkat-deploy test-all lint fmt fmt-check \
+.PHONY: e2e-live all build release test test-python test-sdk-held-question-rows test-flow-editor test-flow-editor-rkat test-flow-editor-rkat-deploy test-all lint fmt fmt-check \
         audit bright-line memory-evals ci ci-smoke check doc doc-open coverage clean \
         install-hooks uninstall-hooks pre-commit-all update outdated \
         verify-version-parity bump-sdk-versions publish-dry-run-python \
@@ -45,22 +45,33 @@ test: ## Run Rust tests via cargo-nextest
 	$(CARGO) nextest run $(META_PACKAGES) --no-fail-fast
 	@echo "$(GREEN)Rust tests passed.$(NC)"
 
+# The target triple can change the artifact directory. Take the executable from
+# the successful build, not from an earlier build under the same target root.
+PYTHON_SDK_GATEWAY = CARGO_INCREMENTAL=0 python3 -I sdk/python/scripts/built_gateway.py $(CARGO)
+
 test-python: ## Run Python SDK tests
 	@echo "$(YELLOW)Running Python SDK tests…$(NC)"
-	CARGO_INCREMENTAL=0 $(CARGO) build -p meerkat-meta --bin rpc_gateway --locked
-	@gateway_target_dir="$$($(CARGO) --print-env | awk -F= '$$1 == "CARGO_TARGET_DIR" { print substr($$0, index($$0, "=") + 1) }')"; \
-		gateway_bin="$$gateway_target_dir/debug/rpc_gateway"; \
-		test -x "$$gateway_bin" || { echo "missing freshly built rpc_gateway at $$gateway_bin" >&2; exit 1; }; \
-		META_GATEWAY_BIN="$$gateway_bin" PYTHONPATH=sdk/python python3 -m pytest sdk/python/tests/ -q
+	@gateway_bin="$$($(PYTHON_SDK_GATEWAY))" && \
+		META_GATEWAY_BIN="$$gateway_bin" PYTHONPATH=sdk/python python3 -m pytest sdk/python/tests/ -q --require-gateway-cases
 	@echo "$(GREEN)Python SDK tests passed.$(NC)"
+
+# The three held-question rows of each SDK need a question set that is
+# pending before a gateway starts, which no SDK call opens, so the SDK suites
+# skip them. The script seeds one fresh directory per SDK under a temporary
+# parent in /tmp (the ignored Rust test seed_a_pending_question_set_for_an_sdk_row,
+# run by name), runs each SDK's file on its own directory, and fails unless
+# every row ran. It builds one configuration: the seed step's test target,
+# which also builds rpc_gateway. The TypeScript rows need the SDK's installed
+# dependencies (npm --prefix sdk/typescript ci).
+test-sdk-held-question-rows: ## Run both SDKs' held-question rows, each on a freshly seeded directory of its own
+	@echo "$(YELLOW)Running the SDKs' held-question rows on seeded directories...$(NC)"
+	CARGO_INCREMENTAL=0 CARGO="$(CARGO)" scripts/run-sdk-held-question-rows.sh
+	@echo "$(GREEN)The SDKs' held-question rows passed.$(NC)"
 
 e2e-live: ## Real-API end-to-end lane: real rpc_gateway + Python SDK + real Anthropic turns (needs ANTHROPIC_API_KEY)
 	@echo "$(YELLOW)Running real-API e2e lane…$(NC)"
 	@test -n "$${ANTHROPIC_API_KEY:-$${RKAT_ANTHROPIC_API_KEY:-}}" || { echo "e2e-live: ANTHROPIC_API_KEY (or RKAT_ANTHROPIC_API_KEY) is not set; refusing to run a lane that would skip" >&2; exit 1; }
-	CARGO_INCREMENTAL=0 $(CARGO) build -p meerkat-meta --bin rpc_gateway --locked
-	@gateway_target_dir="$$($(CARGO) --print-env | awk -F= '$$1 == "CARGO_TARGET_DIR" { print substr($$0, index($$0, "=") + 1) }')"; \
-		gateway_bin="$$gateway_target_dir/debug/rpc_gateway"; \
-		test -x "$$gateway_bin" || { echo "missing freshly built rpc_gateway at $$gateway_bin" >&2; exit 1; }; \
+	@gateway_bin="$$($(PYTHON_SDK_GATEWAY))" && \
 		META_E2E_LIVE=1 META_GATEWAY_BIN="$$gateway_bin" PYTHONPATH=sdk/python python3 -m pytest sdk/python/tests/e2e_live -q -rA
 	@echo "$(GREEN)Real-API e2e lane passed.$(NC)"
 

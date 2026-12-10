@@ -1360,6 +1360,415 @@ pub struct MobRestoreRetryResult {
     pub outcome: WireMobRestoreRetryOutcome,
 }
 
+/// The open form of a growing vocabulary's schema: the words the derived
+/// schema lists, and any other string. A known word matches its own
+/// alternative and the plain string one, so the alternatives are `anyOf`.
+/// A derived schema that lists its words in another way is left as it was
+/// derived: no vocabulary of the macro below has one.
+#[cfg(feature = "schema")]
+fn open_vocabulary_schema(mut known: schemars::Schema) -> schemars::Schema {
+    let object = known.ensure_object();
+    if let Some(serde_json::Value::Array(mut words)) = object.remove("oneOf") {
+        words.push(serde_json::json!({
+            "description": "A word this version does not know, as it was sent.",
+            "type": "string"
+        }));
+        object.insert("anyOf".to_owned(), serde_json::Value::Array(words));
+    }
+    known
+}
+
+/// A vocabulary of the wire that may grow: a closed list of the words this
+/// version knows, and a carrier for any other word. A word this version
+/// does not know decodes as `Unrecognized` with the value as it was sent
+/// and is written back the same, so a reader built on an older version
+/// keeps the answer instead of failing it. The schema lists the known words
+/// and accepts any other string, so a reader generated from it keeps such a
+/// word too.
+macro_rules! tolerant_wire_vocabulary {
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident, schema $schema_mod:ident {
+            $( $(#[$variant_meta:meta])* $variant:ident => $word:literal, )+
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+        #[serde(from = "String", into = "String")]
+        #[non_exhaustive]
+        pub enum $name {
+            $( $(#[$variant_meta])* $variant, )+
+            /// A word this version does not know, as it was sent.
+            Unrecognized(String),
+        }
+
+        impl $name {
+            /// The value on the wire.
+            #[must_use]
+            pub fn as_str(&self) -> &str {
+                match self {
+                    $( Self::$variant => $word, )+
+                    Self::Unrecognized(raw) => raw,
+                }
+            }
+        }
+
+        impl From<String> for $name {
+            fn from(raw: String) -> Self {
+                match raw.as_str() {
+                    $( $word => Self::$variant, )+
+                    _ => Self::Unrecognized(raw),
+                }
+            }
+        }
+
+        impl From<$name> for String {
+            fn from(word: $name) -> Self {
+                match word {
+                    $name::Unrecognized(raw) => raw,
+                    known => known.as_str().to_owned(),
+                }
+            }
+        }
+
+        // The schema of the vocabulary: the words this version knows, and
+        // any other string, which a reader keeps as a word it does not know.
+        #[cfg(feature = "schema")]
+        mod $schema_mod {
+            $(#[$meta])*
+            #[derive(schemars::JsonSchema)]
+            #[schemars(rename_all = "snake_case")]
+            #[allow(dead_code)]
+            pub(super) enum $name {
+                $( $(#[$variant_meta])* $variant, )+
+            }
+        }
+
+        #[cfg(feature = "schema")]
+        impl schemars::JsonSchema for $name {
+            fn schema_name() -> std::borrow::Cow<'static, str> {
+                stringify!($name).into()
+            }
+
+            fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                open_vocabulary_schema(
+                    <$schema_mod::$name as schemars::JsonSchema>::json_schema(generator),
+                )
+            }
+        }
+    };
+}
+
+tolerant_wire_vocabulary! {
+    /// Where a mob stands, as `mob/standing` answers it. The first six words
+    /// are a served mob's, from what its actor observed; the others say why
+    /// the mob is not served, and none of them means idle. Two of the first
+    /// six are also given without counts from the host's own record of a
+    /// mob that has no actor to ask: see `finished` and `stopped`. Only
+    /// `idle` says idle: a quiet running mob whose evidence was not all read
+    /// reads `unknown`. The vocabulary may grow: a reader keeps a word it
+    /// does not know and treats it as unknown, never as idle.
+    pub enum WireMobStanding, schema mob_standing_schema {
+        /// Work is in flight or owed in the mob.
+        Busy => "busy",
+        /// A running mob with admission open in which nothing is in flight:
+        /// every piece of evidence the observation reads was read, was
+        /// empty, and held still while it was read. It covers the mob's own
+        /// admission and nothing outside it (a schedule that is due, a
+        /// delivery another owner holds for a member, the mobs its members
+        /// created), and the mob may be busy again when the caller next
+        /// acts. An answer that carries `composed` covers the mobs the
+        /// mob's members own on the same host too.
+        Idle => "idle",
+        /// The mob has finished and takes no more work; `reason` says how.
+        /// Also given, with `destroyed` and no counts, for an id whose mob
+        /// this host process destroyed, until the process restarts.
+        Finished => "finished",
+        /// The mob's admission is closed and this actor takes no more work;
+        /// `reason` says why. Closed is not finished.
+        Closed => "closed",
+        /// The mob is stopped: paused until it is resumed. Also given, with
+        /// no counts, for a mob that is not loaded when the host's record of
+        /// it says it is stopped.
+        Stopped => "stopped",
+        /// Nothing was counted in flight, but the read cannot say that the
+        /// mob is idle; `causes` names each piece of evidence it could not
+        /// read, could not validate or found lost.
+        Unknown => "unknown",
+        /// The mob's idle unload is admitted and not answered yet: its actor
+        /// may still answer busy.
+        Unloading => "unloading",
+        /// A child mob held before activation, until its owner resolves.
+        Held => "held",
+        /// The mob's store did not restore and is kept quarantined.
+        Quarantined => "quarantined",
+        /// The mob is known and not loaded; this read loads nothing. A mob
+        /// that completed and was then unloaded reads this: finished is told
+        /// only while the mob is loaded or, for a destroy, until the host
+        /// process restarts. A stopped mob reads this until the host has
+        /// read its store's stop.
+        Dormant => "dormant",
+        /// The mob's one load is in flight.
+        Loading => "loading",
+        /// Another actor serves the mob by now: ask again.
+        Changed => "changed",
+        /// The host has not read every mob it holds yet: a mob of this id
+        /// may exist.
+        SetIncomplete => "set_incomplete",
+        /// The host has no mob of this id. An id whose create is in flight
+        /// reads this until the mob is there, and so does a mob that was
+        /// destroyed before the host process last started.
+        Absent => "absent",
+    }
+}
+
+tolerant_wire_vocabulary! {
+    /// How a mob finished (`completed`, `destroyed`) or why its admission
+    /// closed (every other word). The vocabulary may grow: a reader keeps a
+    /// word it does not know.
+    pub enum WireMobStandingReason, schema mob_standing_reason_schema {
+        /// Finished: the mob completed.
+        Completed => "completed",
+        /// Finished: the mob was destroyed. Closed: its destroy is admitted
+        /// and not complete yet.
+        Destroyed => "destroyed",
+        /// Closed: an explicit idle close found the mob idle.
+        IdleClose => "idle_close",
+        /// Closed: the last public owner released the mob and it was then
+        /// idle.
+        LastOwnerReleased => "last_owner_released",
+        /// Closed: the embedder stood the mob down.
+        StandDown => "stand_down",
+        /// Closed: the mob admitted a shutdown.
+        Shutdown => "shutdown",
+        /// Closed: the actor stopped because a durable write's outcome
+        /// stayed uncertain or its recovery failed.
+        DurabilityFailStop => "durability_fail_stop",
+        /// Closed: the actor task ended without its loop returning.
+        ActorLost => "actor_lost",
+        /// Closed: a dispatch failure stopped the actor.
+        DispatchFailed => "dispatch_failed",
+    }
+}
+
+tolerant_wire_vocabulary! {
+    /// One piece of evidence an observation of a quiet mob could not read,
+    /// could not validate or found lost, so that it answers `unknown`
+    /// instead of idle. An `unknown` an observation gives names at least
+    /// one. The vocabulary may grow: a reader keeps a cause it does not
+    /// know.
+    pub enum WireMobUnknownCause, schema mob_unknown_cause_schema {
+        /// The mob has no runtime to ask about its members' work.
+        NoRuntimeAdapter => "no_runtime_adapter",
+        /// Members are placed on another host, whose work is not read.
+        MembersPlaced => "members_placed",
+        /// A member's session is not registered with the runtime of this
+        /// process, and its store did not say in time whether it holds
+        /// durable work.
+        SessionsNotReadable => "sessions_not_readable",
+        /// A member's inbox could not be read.
+        MemberInboxUnread => "member_inbox_unread",
+        /// The mob handed an item to a member's inbox (a peer message, a
+        /// notice, an injected event) and what became of it can no longer
+        /// be read.
+        PeerDeliveryUnconfirmed => "peer_delivery_unconfirmed",
+        /// The evidence moved while it was read, on every attempt of the
+        /// observation.
+        Unstable => "unstable",
+        /// A member's runtime work could not be read without waiting, or
+        /// was not complete.
+        MemberWorkUnvalidated => "member_work_unvalidated",
+        /// A task the mob owned ended without settling its work: what it
+        /// carried is lost from view.
+        DetachedWorkLost => "detached_work_lost",
+        /// The mob aborted a task of its own while it kept running, and
+        /// what that task had started in a member's runtime is not held by
+        /// anything the observation reads.
+        AbortedTaskLeftWork => "aborted_task_left_work",
+        /// Which removed session actors are still exiting could not be
+        /// read, or one is still exiting under a session this mob never
+        /// bound.
+        SessionExitUnread => "session_exit_unread",
+        /// A member's live channel work is not vouched for: the replay of
+        /// the rows a closed live channel left did not end cleanly (a row
+        /// of the closed channel is not in the transcript, or whether
+        /// every row landed is not known), or that replay is still
+        /// outstanding for a member that has gone dormant. While a live
+        /// channel is open, or its replay runs under a member hosted
+        /// here, the mob reads busy. A live channel that closed cleanly
+        /// leaves no cause. The cause follows the live channel admitted
+        /// last on the session: a replay that did not end cleanly stands
+        /// until another live channel is admitted there (what that
+        /// channel's own close leaves then decides) or the session is
+        /// registered anew.
+        LiveChannelUnread => "live_channel_unread",
+        /// The last scan of the remote turn intents could not read its
+        /// store.
+        RemoteTurnIntentsUnread => "remote_turn_intents_unread",
+        /// A member's previous attachment was still stopping when this
+        /// actor took the member over.
+        PreviousAttachmentCleanup => "previous_attachment_cleanup",
+        /// A member's resume failed after its inputs were requeued, and its
+        /// run state has not been read again since.
+        InputsOwedToNoRegistration => "inputs_owed_to_no_registration",
+        /// The observation did not make its full read of the members: the
+        /// mob was not quiet when the observation began. Ask again.
+        ScanNotRun => "scan_not_run",
+        /// A session of this mob seats a member of another mob (one a
+        /// member of this mob created or owns), whose work is not read.
+        OwnedMobMembersUnread => "owned_mob_members_unread",
+        /// The mob holds a member as seated whose operation its owner's
+        /// registry does not hold as running or in flight.
+        MemberOperationMissing => "member_operation_missing",
+        /// The mob's actor did not answer the observation within the
+        /// surface's bound: it may be inside a long command.
+        ObservationTimedOut => "observation_timed_out",
+        /// The mob's actor refused the observation or could not be asked
+        /// (it is shutting down, or it is gone). `mob/standing` answers an
+        /// error only for the read's own refusals: a caller without the
+        /// list scope, or a host that is standing down.
+        ObservationFailed => "observation_failed",
+        /// The surface does not tell this caller where the mob stands:
+        /// the caller is not entitled to every member a mob's standing
+        /// is read from (the mob's own members, or those of a mob its
+        /// members own). Answered only by a host surface that tells its
+        /// callers apart, as the one cause and without counts, whatever
+        /// those members are doing. Such a surface may give it to a
+        /// whole class of callers, whatever the mob holds. Core's own
+        /// surfaces (`mob/standing` and the agent tools) never answer it.
+        MembersNotVisible => "members_not_visible",
+    }
+}
+
+/// The four counts an idle close reads, as diagnostics of a `mob/standing`
+/// answer. All four at zero is not by itself idle: `standing` says.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct WireMobStandingCounts {
+    /// Roster changes in flight: spawns, retirements, respawns.
+    pub roster_transitions: u64,
+    /// Member turns and flow runs in flight or accepted.
+    pub runs: u64,
+    /// Commands parked before their admission.
+    pub parked_admission: u64,
+    /// Foreground owners of the mob.
+    pub foreground_owners: u64,
+}
+
+impl WireMobStandingCounts {
+    /// The four counts, member by member. The struct may gain members:
+    /// outside this crate it is built here, never by a literal.
+    #[must_use]
+    pub fn new(
+        roster_transitions: u64,
+        runs: u64,
+        parked_admission: u64,
+        foreground_owners: u64,
+    ) -> Self {
+        Self {
+            roster_transitions,
+            runs,
+            parked_admission,
+            foreground_owners,
+        }
+    }
+}
+
+/// The mark of a standing the host composed, and the mob's own answer
+/// beside it.
+///
+/// A mob's actor reads its own members and nothing outside them: while a
+/// member of the mob owns a mob with seated members, the actor answers
+/// `unknown` with the one cause `owned_mob_members_unread`. A host that
+/// serves the mob can read it together with the mobs its members own or
+/// created and answer `idle` or `busy` over all of them. Such an answer
+/// carries this mark, and an answer that is the mob's own, as its actor
+/// observed it, never does. The mark holds what the mob's own observation
+/// said, so the answer keeps both: `unknown` with that cause, or `idle`
+/// once the sessions that seated those members were registered anew (the
+/// mob was unloaded and loaded again, or the host restarted). It stands
+/// only beside a composed `idle` or `busy`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct WireMobStandingComposed {
+    /// Where the mob stands by its own actor's observation alone.
+    pub own_standing: WireMobStanding,
+    /// The causes of that own answer. They are not causes of the answer
+    /// that carries the mark: a composed answer has no `causes` of its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own_causes: Vec<WireMobUnknownCause>,
+}
+
+impl WireMobStandingComposed {
+    /// The mark, member by member. The struct may gain members: outside
+    /// this crate it is built here, never by a literal.
+    #[must_use]
+    pub fn new(own_standing: WireMobStanding, own_causes: Vec<WireMobUnknownCause>) -> Self {
+        Self {
+            own_standing,
+            own_causes,
+        }
+    }
+}
+
+/// Response payload for `mob/standing`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct MobStandingResult {
+    pub mob_id: String,
+    /// Where the mob stands.
+    pub standing: WireMobStanding,
+    /// For `finished`, how; for `closed`, why. Absent otherwise, and for a
+    /// reason this vocabulary does not name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<WireMobStandingReason>,
+    /// For `unknown`: each piece of evidence the observation could not
+    /// read, could not validate or found lost.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub causes: Vec<WireMobUnknownCause>,
+    /// The idle close's four counts. Present when the mob's actor answered.
+    /// They are the asked mob's own, also in a composed answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counts: Option<WireMobStandingCounts>,
+    /// Present exactly when the host composed `standing` over the mobs the
+    /// mob's members own or created. Absent otherwise: `standing` is then
+    /// the mob's own answer, with one exception. `unknown` with the one
+    /// cause `owned_mob_members_unread` is also the host's word for a mob
+    /// that reads `idle` by itself while a mob one of its members created
+    /// could not be read together with it (it is not loaded, for one); it
+    /// has the form of the mob's own answer and no mark.
+    /// A reader that does not know this member reads the answer without
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composed: Option<WireMobStandingComposed>,
+}
+
+impl MobStandingResult {
+    /// The answer, member by member. The struct may gain members: outside
+    /// this crate it is built here, never by a literal.
+    #[must_use]
+    pub fn new(
+        mob_id: String,
+        standing: WireMobStanding,
+        reason: Option<WireMobStandingReason>,
+        causes: Vec<WireMobUnknownCause>,
+        counts: Option<WireMobStandingCounts>,
+        composed: Option<WireMobStandingComposed>,
+    ) -> Self {
+        Self {
+            mob_id,
+            standing,
+            reason,
+            causes,
+            counts,
+            composed,
+        }
+    }
+}
+
 /// Request payload for `mob/spawn`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1627,11 +2036,225 @@ pub struct MobSpawnManyResult {
     pub results: Vec<MobSpawnManyResultEntry>,
 }
 
+/// A member whose dispatched work reported to the session of a member that
+/// was retired or released: one that member seated with its member tools.
+/// Its dispatches are refused from then on, until the host releases it
+/// (`mob/release_member`) and its next delivery wakes it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MobReportingMember {
+    pub mob_id: String,
+    pub agent_identity: String,
+}
+
+// The doc line below is the released one, word for word: it is also the
+// description of this type in the schema and the docstring of the generated
+// SDK class, which stay what the last release had. The type is kept in
+// exactly its released shape (one member, `retired`), and the typed contract
+// of `mob/retire` names it. The answer of the call carries one more member,
+// `reporting_members`: [`MobRetireMemberResult`] types the whole answer, and
+// this type reads such an answer and ignores the list.
 /// Response payload for `mob/retire`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct MobRetireResult {
     pub retired: bool,
+}
+
+/// The whole answer of `mob/retire`: `retired`, as the released
+/// `MobRetireResult` carries it, plus `reporting_members`.
+///
+/// The typed contract of the method (the RPC method catalog and the
+/// generated SDK contracts) names `MobRetireResult`, as the last release
+/// did; that type reads this answer and ignores the list. This type is what
+/// the call answers on the wire, and what the SDKs' `with_result` retire
+/// methods return.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct MobRetireMemberResult {
+    pub retired: bool,
+    /// The members whose dispatched work reported to the retired member's
+    /// session when the call was made, and that were not retired with it.
+    /// Their dispatches are refused from now until the host releases each.
+    /// Information for the host: the retire released and re-owned none of
+    /// them. Only members of mobs the caller may list are named; an answer
+    /// from a host before this member existed decodes as an empty list.
+    #[serde(default)]
+    pub reporting_members: Vec<MobReportingMember>,
+}
+
+impl MobRetireMemberResult {
+    /// The answer of a member retire: whether the member was retired, and
+    /// the members that reported their work to it. The type is
+    /// non-exhaustive, so that a later member is not a source break: code
+    /// outside this crate builds it here and not with a struct literal.
+    pub fn new(retired: bool, reporting_members: Vec<MobReportingMember>) -> Self {
+        Self {
+            retired,
+            reporting_members,
+        }
+    }
+}
+
+/// Request payload for `mob/release_member`: the member to release, and
+/// optionally the session the caller expects that member to be on.
+///
+/// Without `expected_session_id` the call is the ordinary release of the
+/// member that holds the seat when the call is handled. With it the call
+/// releases that member only while the seat's occupant is on exactly that
+/// session; when it is not (another member holds the identity now, or the
+/// seat is empty) the call releases nobody and does nothing else
+/// (`release: "stale"` in the answer). A match is no evidence of an earlier
+/// release: a matching call is a release in its own right, of the member
+/// that holds the seat now. A caller that sends the `session_id` of an
+/// earlier answer here cannot act on a member seated since.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct MobReleaseMemberParams {
+    pub mob_id: String,
+    pub agent_identity: String,
+    /// The session the caller expects the member to be on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_session_id: Option<String>,
+}
+
+/// Optional request body of the REST release route
+/// (`POST /mob/{id}/members/{agent_identity}/release`): the expectation of
+/// [`MobReleaseMemberParams`], for a member the path names.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct MobReleaseMemberRequest {
+    /// The session the caller expects the member to be on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_session_id: Option<String>,
+}
+
+/// What a release of a member did to the member ([`MobReleaseMemberResult`]).
+/// A closed set.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum MobReleaseOutcome {
+    /// The release was applied to the member that held the seat: its live
+    /// session in this process was closed, or the release set out to close
+    /// it and found it already gone or being closed by another call.
+    Released,
+    /// This call released nothing: the member that holds the seat held
+    /// nothing live to release, or this host closes no member (a host that
+    /// keeps no durable sessions keeps every member live).
+    NothingToRelease,
+    /// This call released nobody and did nothing else: the session the
+    /// caller expected (`expected_session_id`) is not the seat's current
+    /// one, or the seat is empty.
+    Stale,
+}
+
+impl MobReleaseOutcome {
+    /// The outcome's wire word.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Released => "released",
+            Self::NothingToRelease => "nothing_to_release",
+            Self::Stale => "stale",
+        }
+    }
+}
+
+/// Why a release did not record that the host keeps the member's mob
+/// ([`MobKeepNotRecorded`]). A closed set.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum MobKeepNotRecordedReason {
+    /// The write of the record failed and the mob's journal, read back,
+    /// does not hold it. The mob keeps serving, and the ordinary release
+    /// made again records it.
+    RecordFailed,
+    /// The write of the record failed and the mob's journal could not be
+    /// read back: this call does not know whether the record is there.
+    RecordOutcomeUnknown,
+    /// A lifecycle change of the mob (a stop, a reset, a completion, a
+    /// retire of every member, a destroy) is in progress, during which the
+    /// mob takes no keep.
+    LifecycleQuiesceOpen,
+    /// The mob is not running; a mob that is not running takes no keep.
+    MobNotRunning,
+}
+
+impl MobKeepNotRecordedReason {
+    /// The reason's wire word.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RecordFailed => "record_failed",
+            Self::RecordOutcomeUnknown => "record_outcome_unknown",
+            Self::LifecycleQuiesceOpen => "lifecycle_quiesce_open",
+            Self::MobNotRunning => "mob_not_running",
+        }
+    }
+}
+
+/// What a release of a member did not record, and why: the call went on to
+/// the keep, the member's mob was created by a member whose session is
+/// archived, and this call did not record that the host keeps the mob.
+///
+/// It says what this call did not record. It says nothing of what a later
+/// start of the host does with the mob.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MobKeepNotRecorded {
+    pub reason: MobKeepNotRecordedReason,
+}
+
+/// Response payload for `mob/release_member`: the member the release was
+/// asked for, and what the call did. Two facts, answered apart: what the
+/// call did to the member (`release`), and whether the call recorded that
+/// the host keeps the member's mob (`mob_kept`, `keep_not_recorded`). A
+/// refusal of the release is an error, with nothing released and nothing
+/// recorded. A released member stays seated on its session and its next
+/// delivery wakes it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MobReleaseMemberResult {
+    pub mob_id: String,
+    pub agent_identity: String,
+    /// What the call did to the member: `released`, `nothing_to_release`
+    /// or `stale` ([`MobReleaseOutcome`]).
+    pub release: MobReleaseOutcome,
+    /// The session of the member the call addressed, present when `release`
+    /// is `released` or `nothing_to_release` and the caller may list the
+    /// mob's members. Absent when `release` is `stale`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// The members whose dispatched work reported to the released member's
+    /// session when the call was made. Their dispatches are refused from
+    /// now until the host releases each. Information for the host: this
+    /// release released and re-owned none of them. Only members of mobs the
+    /// caller may list are named. Empty on a host that keeps no durable
+    /// sessions, where a release closes nothing, and when `release` is
+    /// `stale`.
+    #[serde(default)]
+    pub reporting_members: Vec<MobReportingMember>,
+    /// True when this release recorded that the member's mob stands
+    /// although the session of the member that created it is archived: such
+    /// a mob would otherwise be destroyed at the host's next start. False
+    /// in every other answer: there was nothing to record (the mob was not
+    /// created by a member, its creator's session is not archived, or an
+    /// earlier release recorded it already), the call did not go on to the
+    /// keep (`release` is `stale`, or a call that carried
+    /// `expected_session_id` found nothing to release), or the call did not
+    /// record it (`keep_not_recorded` then says why).
+    #[serde(default)]
+    pub mob_kept: bool,
+    /// Present when the call went on to the keep, the member's mob was
+    /// created by a member whose session is archived, and this call did not
+    /// record that the host keeps the mob: why. `mob_kept` is then false.
+    /// Absent in every other answer. It says what this call did not record,
+    /// and nothing of what a later start of the host does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_not_recorded: Option<MobKeepNotRecorded>,
 }
 
 /// Request payload for `mob/respawn`.
@@ -3440,6 +4063,930 @@ pub struct MobSnapshotResult {
     pub members: Vec<MobMemberListEntryWire>,
 }
 
+/// Request payload for `mob/member_inbox`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct MobMemberInboxParams {
+    pub mob_id: String,
+    pub agent_identity: String,
+    /// How many of the most recently ended inputs to read. Absent reads 16;
+    /// the read never gives more than the runtime's maximum of 512.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_tail: Option<u32>,
+}
+
+tolerant_wire_vocabulary! {
+    /// Whether a `mob/member_inbox` answer may leave something out because
+    /// of who asked. It is said from the caller alone, never from whether
+    /// something was left out. The vocabulary may grow: a reader keeps a word
+    /// it does not know and never reads it as `complete`.
+    pub enum WireMemberInboxCompleteness, schema member_inbox_completeness_schema {
+        /// Nothing is left out because of who asked.
+        Complete => "complete",
+        /// Rows and counts may be left out; the answer does not say whether
+        /// any are.
+        MayBeIncomplete => "may_be_incomplete",
+    }
+}
+
+tolerant_wire_vocabulary! {
+    /// Why a part of a `mob/member_inbox` answer was not read. The vocabulary
+    /// may grow: a reader keeps a word it does not know; the part is still
+    /// not read.
+    pub enum WireMemberInboxUnreadCause, schema member_inbox_unread_cause_schema {
+        /// The member has no session: it is not built.
+        MemberNotBuilt => "member_not_built",
+        /// The member's session has no comms runtime this host can read.
+        NoCommsRuntime => "no_comms_runtime",
+        /// The comms runtime refused the read.
+        CommsReadFailed => "comms_read_failed",
+        /// The mob has no runtime adapter: the input ledger is not readable
+        /// here.
+        NoRuntimeAdapter => "no_runtime_adapter",
+        /// The runtime refused the read.
+        RuntimeReadFailed => "runtime_read_failed",
+        /// Not read, for a cause this version does not name.
+        NotRead => "not_read",
+    }
+}
+
+tolerant_wire_vocabulary! {
+    /// What kind of item a member's comms queue holds or handed off. The
+    /// vocabulary may grow: a reader keeps a word it does not know.
+    pub enum WireMemberInboxItemKind, schema member_inbox_item_kind_schema {
+        /// A message from a peer.
+        Message => "message",
+        /// A request from a peer, which expects a response.
+        Request => "request",
+        /// A response to a request.
+        Response => "response",
+        /// An acknowledgement.
+        Ack => "ack",
+        /// An event that names no sending peer.
+        PlainEvent => "plain_event",
+    }
+}
+
+/// Who sent a row of a `mob/member_inbox` answer. A kind this version does
+/// not know reads as `not_known`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WireMemberInboxSender {
+    /// A member of the same mob.
+    Member { agent_identity: String },
+    /// A comms peer that is no member of the mob.
+    Peer {
+        peer_id: String,
+        /// The display name fixed at ingress. Not an identity.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_name: Option<String>,
+    },
+    /// No peer sent it: an operator's input, a flow step, an external event
+    /// or the system's own.
+    NoPeer,
+    /// The record no longer says who sent it.
+    #[serde(other)]
+    NotKnown,
+}
+
+/// An item the member's comms queue holds: arrived, not yet taken by the
+/// runtime.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct WireMemberInboxQueuedRow {
+    pub from: WireMemberInboxSender,
+    pub kind: WireMemberInboxItemKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interaction_id: Option<String>,
+    /// When the queue admitted the item (RFC 3339, UTC, milliseconds). Left
+    /// out where the queue held no clock for it or the clock is no date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_at: Option<String>,
+}
+
+/// How an admitted input ended, in the runtime's own form: `outcome_type`
+/// names the outcome, and the members beside it are that outcome's own (the
+/// input that superseded it, the reason it was abandoned). The outcomes may
+/// grow: a reader keeps an `outcome_type` it does not know.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct WireMemberInboxInputOutcome {
+    pub outcome_type: String,
+    #[serde(flatten)]
+    pub detail: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+/// One admitted input of the member, as its runtime's ledger holds it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct WireMemberInboxInputRow {
+    pub input_id: String,
+    pub from: WireMemberInboxSender,
+    /// The input's lifecycle phase, in the runtime's own word (`queued`,
+    /// `staged`, `applied`, ...). The phases may grow: a reader keeps a word
+    /// it does not know.
+    pub phase: String,
+    /// When the input was admitted (RFC 3339, UTC, milliseconds).
+    pub admitted_at: String,
+    /// When the input last changed (RFC 3339, UTC, milliseconds).
+    pub updated_at: String,
+    /// The session's number of this input among all it admitted. Left out
+    /// of an answer that may be incomplete: the session numbers every
+    /// sender's inputs with one counter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_sequence: Option<u64>,
+    /// How the input ended, for an ended input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<WireMemberInboxInputOutcome>,
+}
+
+/// How an item left the member's comms queue. A `by` this version does not
+/// know reads as `not_known`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "by", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WireMemberInboxDeliveredOutcome {
+    /// The runtime's admission answered it; `answer` is the runtime's own
+    /// word for how. The answers may grow: a reader keeps a word it does not
+    /// know.
+    Runtime { answer: String },
+    /// It was handed to the control consumer; no runtime admission stands
+    /// behind it.
+    Control,
+    /// An outcome this version does not name.
+    #[serde(other)]
+    NotKnown,
+}
+
+/// An item the member's comms queue handed off, among the most recent ones
+/// of its sender.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct WireMemberInboxDeliveredRow {
+    pub from: WireMemberInboxSender,
+    pub kind: WireMemberInboxItemKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interaction_id: Option<String>,
+    /// When the queue admitted the item (RFC 3339, UTC, milliseconds). Left
+    /// out where the clock is no date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_at: Option<String>,
+    /// When the queue handed the item off (RFC 3339, UTC, milliseconds).
+    /// Left out where the clock is no date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_at: Option<String>,
+    pub outcome: WireMemberInboxDeliveredOutcome,
+    /// The runtime input the item became, while one is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_id: Option<String>,
+}
+
+/// One part of a `mob/member_inbox` answer, in one of three states that a
+/// reader keeps apart: `observed` with the value that was read,
+/// `not_observed` with the cause it was not read, or `hidden` from this
+/// caller. Neither of the last two says anything about the value: a part
+/// that is not observed is never an empty list and never a zero. A reader
+/// that does not know a part's `state` refuses the part; it never reads it
+/// as observed. The enum is non-exhaustive: a Rust match on it outside this
+/// crate takes a wildcard arm, and that arm never reads the part as
+/// observed either.
+macro_rules! member_inbox_part {
+    ($(#[$meta:meta])* $name:ident, $value:ty) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+        #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+        #[serde(tag = "state", rename_all = "snake_case")]
+        #[non_exhaustive]
+        pub enum $name {
+            /// The part was read, and this is its value.
+            Observed { value: $value },
+            /// The read did not reach the part.
+            NotObserved { cause: WireMemberInboxUnreadCause },
+            /// The caller is not shown this part.
+            Hidden,
+        }
+
+        impl $name {
+            /// The value, when the part was read.
+            #[must_use]
+            pub fn value(&self) -> Option<&$value> {
+                match self {
+                    Self::Observed { value } => Some(value),
+                    Self::NotObserved { .. } | Self::Hidden => None,
+                }
+            }
+        }
+    };
+}
+
+member_inbox_part! {
+    /// The queued items of a `mob/member_inbox` answer: observed, not
+    /// observed with its cause, or hidden.
+    WireMemberInboxQueuedPart, Vec<WireMemberInboxQueuedRow>
+}
+
+member_inbox_part! {
+    /// A list of admitted inputs of a `mob/member_inbox` answer (waiting,
+    /// running or ended): observed, not observed with its cause, or hidden.
+    WireMemberInboxInputsPart, Vec<WireMemberInboxInputRow>
+}
+
+member_inbox_part! {
+    /// The kept hand-offs of a `mob/member_inbox` answer: observed, not
+    /// observed with its cause, or hidden.
+    WireMemberInboxDeliveredPart, Vec<WireMemberInboxDeliveredRow>
+}
+
+member_inbox_part! {
+    /// A count of a `mob/member_inbox` answer: observed, not observed with
+    /// its cause, or hidden.
+    WireMemberInboxCountPart, u64
+}
+
+/// What one sender has with the member now, counted over the rows the
+/// answer shows. Each count is a part: a count of a part that was not read
+/// is `not_observed` with that part's cause, never a zero.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct WireMemberInboxSenderCounts {
+    pub from: WireMemberInboxSender,
+    /// Items of this sender the comms queue holds now.
+    pub queued: WireMemberInboxCountPart,
+    /// Admitted inputs of this sender that wait for a run.
+    pub waiting: WireMemberInboxCountPart,
+    /// Admitted inputs of this sender a run has taken.
+    pub running: WireMemberInboxCountPart,
+    /// How many of this sender's hand-offs the queue keeps a row of now. It
+    /// is no count of what the sender ever sent.
+    pub delivered_kept: WireMemberInboxCountPart,
+}
+
+/// Response payload for `mob/member_inbox`: one member's inbox as the caller
+/// is shown it. No row holds the content of a message, and the answer holds
+/// no total and no count of what it leaves out.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct MobMemberInboxResult {
+    pub mob_id: String,
+    pub agent_identity: String,
+    pub completeness: WireMemberInboxCompleteness,
+    /// The items the member's comms queue holds and the runtime has not
+    /// taken yet.
+    pub queued: WireMemberInboxQueuedPart,
+    /// The admitted inputs that wait for a run, in the backlog's order.
+    pub waiting: WireMemberInboxInputsPart,
+    /// The admitted inputs a run has taken and not consumed yet.
+    pub running: WireMemberInboxInputsPart,
+    /// The hand-offs the comms queue keeps, oldest first.
+    pub delivered: WireMemberInboxDeliveredPart,
+    /// The inputs that ended most recently, oldest first.
+    pub ended: WireMemberInboxInputsPart,
+    /// Counts per sender the answer shows, ordered by sender: the senders
+    /// seen in the parts that were read. Left out when none of `queued`,
+    /// `waiting` and `running` was read: such an answer names no senders,
+    /// and an absent list is not an empty one. An empty list says that what
+    /// was read of them held no sender's item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub senders: Option<Vec<WireMemberInboxSenderCounts>>,
+}
+
+impl MobMemberInboxParams {
+    /// A request for the inbox of `agent_identity` in mob `mob_id`. With
+    /// `ended_tail` left out the read gives its default number of ended
+    /// inputs. The struct may gain members: outside this crate it is built
+    /// here, never by a literal.
+    #[must_use]
+    pub fn new(mob_id: String, agent_identity: String, ended_tail: Option<u32>) -> Self {
+        Self {
+            mob_id,
+            agent_identity,
+            ended_tail,
+        }
+    }
+}
+
+impl WireMemberInboxQueuedRow {
+    /// A queued item, member by member. The struct may gain members: outside
+    /// this crate it is built here, never by a literal.
+    #[must_use]
+    pub fn new(
+        from: WireMemberInboxSender,
+        kind: WireMemberInboxItemKind,
+        interaction_id: Option<String>,
+        queued_at: Option<String>,
+    ) -> Self {
+        Self {
+            from,
+            kind,
+            interaction_id,
+            queued_at,
+        }
+    }
+}
+
+impl WireMemberInboxInputOutcome {
+    /// How an input ended: the outcome's name and the outcome's own members.
+    /// The struct may gain members: outside this crate it is built here,
+    /// never by a literal.
+    #[must_use]
+    pub fn new(
+        outcome_type: String,
+        detail: std::collections::BTreeMap<String, serde_json::Value>,
+    ) -> Self {
+        Self {
+            outcome_type,
+            detail,
+        }
+    }
+}
+
+impl WireMemberInboxInputRow {
+    /// An admitted input, member by member. The struct may gain members:
+    /// outside this crate it is built here, never by a literal.
+    #[must_use]
+    pub fn new(
+        input_id: String,
+        from: WireMemberInboxSender,
+        phase: String,
+        admitted_at: String,
+        updated_at: String,
+        admission_sequence: Option<u64>,
+        outcome: Option<WireMemberInboxInputOutcome>,
+    ) -> Self {
+        Self {
+            input_id,
+            from,
+            phase,
+            admitted_at,
+            updated_at,
+            admission_sequence,
+            outcome,
+        }
+    }
+}
+
+impl WireMemberInboxDeliveredRow {
+    /// A hand-off the queue keeps, member by member. The struct may gain
+    /// members: outside this crate it is built here, never by a literal.
+    #[must_use]
+    pub fn new(
+        from: WireMemberInboxSender,
+        kind: WireMemberInboxItemKind,
+        interaction_id: Option<String>,
+        queued_at: Option<String>,
+        delivered_at: Option<String>,
+        outcome: WireMemberInboxDeliveredOutcome,
+        input_id: Option<String>,
+    ) -> Self {
+        Self {
+            from,
+            kind,
+            interaction_id,
+            queued_at,
+            delivered_at,
+            outcome,
+            input_id,
+        }
+    }
+}
+
+impl WireMemberInboxSenderCounts {
+    /// One sender's counts, member by member. The struct may gain members:
+    /// outside this crate it is built here, never by a literal.
+    #[must_use]
+    pub fn new(
+        from: WireMemberInboxSender,
+        queued: WireMemberInboxCountPart,
+        waiting: WireMemberInboxCountPart,
+        running: WireMemberInboxCountPart,
+        delivered_kept: WireMemberInboxCountPart,
+    ) -> Self {
+        Self {
+            from,
+            queued,
+            waiting,
+            running,
+            delivered_kept,
+        }
+    }
+}
+
+impl MobMemberInboxResult {
+    /// The answer, member by member. The struct may gain members: outside
+    /// this crate it is built here, never by a literal.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        mob_id: String,
+        agent_identity: String,
+        completeness: WireMemberInboxCompleteness,
+        queued: WireMemberInboxQueuedPart,
+        waiting: WireMemberInboxInputsPart,
+        running: WireMemberInboxInputsPart,
+        delivered: WireMemberInboxDeliveredPart,
+        ended: WireMemberInboxInputsPart,
+        senders: Option<Vec<WireMemberInboxSenderCounts>>,
+    ) -> Self {
+        Self {
+            mob_id,
+            agent_identity,
+            completeness,
+            queued,
+            waiting,
+            running,
+            delivered,
+            ended,
+            senders,
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod member_inbox_wire_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn member(name: &str) -> WireMemberInboxSender {
+        WireMemberInboxSender::Member {
+            agent_identity: name.to_owned(),
+        }
+    }
+
+    /// Each constructor puts every argument into the member of its own name:
+    /// a value built by `new` equals the one written member by member. The
+    /// arguments of one type differ in value, so two that changed places
+    /// would show.
+    #[test]
+    fn a_constructor_puts_every_argument_into_its_own_member() {
+        let clock = |millis: u32| format!("2026-01-02T03:04:05.{millis:03}Z");
+
+        let params = MobMemberInboxParams::new("mob-1".to_owned(), "desk".to_owned(), Some(4));
+        assert_eq!(
+            params,
+            MobMemberInboxParams {
+                mob_id: "mob-1".to_owned(),
+                agent_identity: "desk".to_owned(),
+                ended_tail: Some(4),
+            }
+        );
+
+        let queued_row = WireMemberInboxQueuedRow::new(
+            member("scout"),
+            WireMemberInboxItemKind::Request,
+            Some("i-1".to_owned()),
+            Some(clock(1)),
+        );
+        assert_eq!(
+            queued_row,
+            WireMemberInboxQueuedRow {
+                from: member("scout"),
+                kind: WireMemberInboxItemKind::Request,
+                interaction_id: Some("i-1".to_owned()),
+                queued_at: Some(clock(1)),
+            }
+        );
+
+        let detail =
+            std::collections::BTreeMap::from([("superseded_by".to_owned(), json!("in-2"))]);
+        let outcome = WireMemberInboxInputOutcome::new("superseded".to_owned(), detail.clone());
+        assert_eq!(
+            outcome,
+            WireMemberInboxInputOutcome {
+                outcome_type: "superseded".to_owned(),
+                detail,
+            }
+        );
+
+        let input_row = WireMemberInboxInputRow::new(
+            "in-1".to_owned(),
+            member("scout"),
+            "queued".to_owned(),
+            clock(6),
+            clock(7),
+            Some(9),
+            Some(outcome.clone()),
+        );
+        assert_eq!(
+            input_row,
+            WireMemberInboxInputRow {
+                input_id: "in-1".to_owned(),
+                from: member("scout"),
+                phase: "queued".to_owned(),
+                admitted_at: clock(6),
+                updated_at: clock(7),
+                admission_sequence: Some(9),
+                outcome: Some(outcome),
+            }
+        );
+
+        let delivered_row = WireMemberInboxDeliveredRow::new(
+            member("scout"),
+            WireMemberInboxItemKind::Message,
+            Some("i-2".to_owned()),
+            Some(clock(2)),
+            Some(clock(3)),
+            WireMemberInboxDeliveredOutcome::Control,
+            Some("in-3".to_owned()),
+        );
+        assert_eq!(
+            delivered_row,
+            WireMemberInboxDeliveredRow {
+                from: member("scout"),
+                kind: WireMemberInboxItemKind::Message,
+                interaction_id: Some("i-2".to_owned()),
+                queued_at: Some(clock(2)),
+                delivered_at: Some(clock(3)),
+                outcome: WireMemberInboxDeliveredOutcome::Control,
+                input_id: Some("in-3".to_owned()),
+            }
+        );
+
+        let count = |value: u64| WireMemberInboxCountPart::Observed { value };
+        let counts = WireMemberInboxSenderCounts::new(
+            member("scout"),
+            count(1),
+            count(2),
+            count(3),
+            count(4),
+        );
+        assert_eq!(
+            counts,
+            WireMemberInboxSenderCounts {
+                from: member("scout"),
+                queued: count(1),
+                waiting: count(2),
+                running: count(3),
+                delivered_kept: count(4),
+            }
+        );
+
+        let result = MobMemberInboxResult::new(
+            "mob-1".to_owned(),
+            "desk".to_owned(),
+            WireMemberInboxCompleteness::MayBeIncomplete,
+            WireMemberInboxQueuedPart::Observed {
+                value: vec![queued_row.clone()],
+            },
+            WireMemberInboxInputsPart::Observed {
+                value: vec![input_row.clone()],
+            },
+            WireMemberInboxInputsPart::NotObserved {
+                cause: WireMemberInboxUnreadCause::NoRuntimeAdapter,
+            },
+            WireMemberInboxDeliveredPart::Observed {
+                value: vec![delivered_row.clone()],
+            },
+            WireMemberInboxInputsPart::Hidden,
+            Some(vec![counts.clone()]),
+        );
+        assert_eq!(
+            result,
+            MobMemberInboxResult {
+                mob_id: "mob-1".to_owned(),
+                agent_identity: "desk".to_owned(),
+                completeness: WireMemberInboxCompleteness::MayBeIncomplete,
+                queued: WireMemberInboxQueuedPart::Observed {
+                    value: vec![queued_row],
+                },
+                waiting: WireMemberInboxInputsPart::Observed {
+                    value: vec![input_row],
+                },
+                running: WireMemberInboxInputsPart::NotObserved {
+                    cause: WireMemberInboxUnreadCause::NoRuntimeAdapter,
+                },
+                delivered: WireMemberInboxDeliveredPart::Observed {
+                    value: vec![delivered_row],
+                },
+                ended: WireMemberInboxInputsPart::Hidden,
+                senders: Some(vec![counts]),
+            }
+        );
+    }
+
+    /// The answer's spelling, member by member: the three states of a part,
+    /// the four sender kinds, the three hand-off outcomes, the clocks left
+    /// out where there is none, and the runtime's own form of an input's
+    /// end.
+    #[test]
+    fn the_answer_is_spelled_as_the_read_spells_it() {
+        let result = MobMemberInboxResult {
+            mob_id: "mob-1".to_owned(),
+            agent_identity: "desk".to_owned(),
+            completeness: WireMemberInboxCompleteness::MayBeIncomplete,
+            queued: WireMemberInboxQueuedPart::Observed {
+                value: vec![WireMemberInboxQueuedRow {
+                    from: member("scout"),
+                    kind: WireMemberInboxItemKind::Request,
+                    interaction_id: Some("i-1".to_owned()),
+                    queued_at: None,
+                }],
+            },
+            waiting: WireMemberInboxInputsPart::Observed {
+                value: vec![WireMemberInboxInputRow {
+                    input_id: "in-1".to_owned(),
+                    from: WireMemberInboxSender::Peer {
+                        peer_id: "peer-1".to_owned(),
+                        display_name: None,
+                    },
+                    phase: "queued".to_owned(),
+                    admitted_at: "2026-01-02T03:04:05.006Z".to_owned(),
+                    updated_at: "2026-01-02T03:04:05.007Z".to_owned(),
+                    admission_sequence: None,
+                    outcome: None,
+                }],
+            },
+            running: WireMemberInboxInputsPart::NotObserved {
+                cause: WireMemberInboxUnreadCause::NoRuntimeAdapter,
+            },
+            delivered: WireMemberInboxDeliveredPart::Hidden,
+            ended: WireMemberInboxInputsPart::Hidden,
+            senders: Some(vec![WireMemberInboxSenderCounts {
+                from: member("scout"),
+                queued: WireMemberInboxCountPart::Observed { value: 1 },
+                waiting: WireMemberInboxCountPart::Observed { value: 0 },
+                running: WireMemberInboxCountPart::NotObserved {
+                    cause: WireMemberInboxUnreadCause::NoRuntimeAdapter,
+                },
+                delivered_kept: WireMemberInboxCountPart::Hidden,
+            }]),
+        };
+        let wire = json!({
+            "mob_id": "mob-1",
+            "agent_identity": "desk",
+            "completeness": "may_be_incomplete",
+            "queued": {"state": "observed", "value": [
+                {"from": {"kind": "member", "agent_identity": "scout"},
+                 "kind": "request", "interaction_id": "i-1"}
+            ]},
+            "waiting": {"state": "observed", "value": [
+                {"input_id": "in-1", "from": {"kind": "peer", "peer_id": "peer-1"},
+                 "phase": "queued", "admitted_at": "2026-01-02T03:04:05.006Z",
+                 "updated_at": "2026-01-02T03:04:05.007Z"}
+            ]},
+            "running": {"state": "not_observed", "cause": "no_runtime_adapter"},
+            "delivered": {"state": "hidden"},
+            "ended": {"state": "hidden"},
+            "senders": [
+                {"from": {"kind": "member", "agent_identity": "scout"},
+                 "queued": {"state": "observed", "value": 1},
+                 "waiting": {"state": "observed", "value": 0},
+                 "running": {"state": "not_observed", "cause": "no_runtime_adapter"},
+                 "delivered_kept": {"state": "hidden"}}
+            ]
+        });
+        assert_eq!(serde_json::to_value(&result).expect("serialize"), wire);
+        assert_eq!(
+            serde_json::from_value::<MobMemberInboxResult>(wire).expect("deserialize"),
+            result
+        );
+
+        let delivered = WireMemberInboxDeliveredRow {
+            from: WireMemberInboxSender::NoPeer,
+            kind: WireMemberInboxItemKind::PlainEvent,
+            interaction_id: None,
+            queued_at: Some("2026-01-02T03:04:05.006Z".to_owned()),
+            delivered_at: None,
+            outcome: WireMemberInboxDeliveredOutcome::Runtime {
+                answer: "accepted".to_owned(),
+            },
+            input_id: Some("in-2".to_owned()),
+        };
+        assert_eq!(
+            serde_json::to_value(&delivered).expect("serialize"),
+            json!({
+                "from": {"kind": "no_peer"},
+                "kind": "plain_event",
+                "queued_at": "2026-01-02T03:04:05.006Z",
+                "outcome": {"by": "runtime", "answer": "accepted"},
+                "input_id": "in-2"
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(WireMemberInboxDeliveredOutcome::Control).expect("serialize"),
+            json!({"by": "control"})
+        );
+        assert_eq!(
+            serde_json::to_value(WireMemberInboxDeliveredOutcome::NotKnown).expect("serialize"),
+            json!({"by": "not_known"})
+        );
+        assert_eq!(
+            serde_json::to_value(WireMemberInboxSender::NotKnown).expect("serialize"),
+            json!({"kind": "not_known"})
+        );
+    }
+
+    /// A sender's count is a part too: a bare number is refused, so a zero
+    /// can never be said of a part that was not read. An answer that read
+    /// nothing names no senders: the member is left out, and an absent list
+    /// is not an empty one.
+    #[test]
+    fn a_senders_count_is_a_part_and_an_unread_inbox_names_no_senders() {
+        let sender = |queued: serde_json::Value| {
+            json!({
+                "from": {"kind": "member", "agent_identity": "scout"},
+                "queued": queued,
+                "waiting": {"state": "not_observed", "cause": "no_runtime_adapter"},
+                "running": {"state": "not_observed", "cause": "no_runtime_adapter"},
+                "delivered_kept": {"state": "hidden"}
+            })
+        };
+        let counts: WireMemberInboxSenderCounts =
+            serde_json::from_value(sender(json!({"state": "observed", "value": 0})))
+                .expect("counts");
+        assert_eq!(counts.queued.value(), Some(&0));
+        assert_eq!(counts.waiting.value(), None);
+        assert_eq!(counts.running.value(), None);
+        for bare in [json!(0), json!(1), json!("1"), json!(null)] {
+            assert!(
+                serde_json::from_value::<WireMemberInboxSenderCounts>(sender(bare.clone()))
+                    .is_err(),
+                "a bare {bare} is no count of a part"
+            );
+        }
+
+        let unread = || WireMemberInboxInputsPart::NotObserved {
+            cause: WireMemberInboxUnreadCause::MemberNotBuilt,
+        };
+        let result = MobMemberInboxResult {
+            mob_id: "mob-1".to_owned(),
+            agent_identity: "desk".to_owned(),
+            completeness: WireMemberInboxCompleteness::Complete,
+            queued: WireMemberInboxQueuedPart::NotObserved {
+                cause: WireMemberInboxUnreadCause::MemberNotBuilt,
+            },
+            waiting: unread(),
+            running: unread(),
+            delivered: WireMemberInboxDeliveredPart::NotObserved {
+                cause: WireMemberInboxUnreadCause::MemberNotBuilt,
+            },
+            ended: unread(),
+            senders: None,
+        };
+        let wire = serde_json::to_value(&result).expect("serialize");
+        assert!(
+            wire.get("senders").is_none(),
+            "an answer that read nothing names no senders: {wire}"
+        );
+        assert_eq!(
+            serde_json::from_value::<MobMemberInboxResult>(wire.clone()).expect("deserialize"),
+            result
+        );
+        let mut looked = wire;
+        looked["senders"] = json!([]);
+        let looked: MobMemberInboxResult = serde_json::from_value(looked).expect("deserialize");
+        assert_eq!(looked.senders, Some(Vec::new()));
+        assert_ne!(looked, result, "an empty list is not an absent one");
+    }
+
+    /// A part keeps its three states apart: an observed empty list is not a
+    /// hidden part and not an unread one, a count that is hidden or unread
+    /// is no zero, and a state this version does not know is refused, never
+    /// read as observed.
+    #[test]
+    fn a_part_is_observed_not_observed_or_hidden_and_never_anything_else() {
+        let empty: WireMemberInboxQueuedPart =
+            serde_json::from_value(json!({"state": "observed", "value": []})).expect("observed");
+        let hidden: WireMemberInboxQueuedPart =
+            serde_json::from_value(json!({"state": "hidden"})).expect("hidden");
+        let unread: WireMemberInboxQueuedPart =
+            serde_json::from_value(json!({"state": "not_observed", "cause": "member_not_built"}))
+                .expect("not observed");
+        assert_eq!(empty.value(), Some(&Vec::new()));
+        assert_eq!(hidden.value(), None);
+        assert_eq!(unread.value(), None);
+        assert_ne!(empty, hidden);
+        assert_ne!(empty, unread);
+        assert_ne!(hidden, unread);
+
+        let count: WireMemberInboxCountPart =
+            serde_json::from_value(json!({"state": "hidden"})).expect("hidden count");
+        assert_eq!(count.value(), None);
+        let zero: WireMemberInboxCountPart =
+            serde_json::from_value(json!({"state": "observed", "value": 0})).expect("zero");
+        assert_eq!(zero.value(), Some(&0));
+        assert_ne!(count, zero);
+
+        for refused in [
+            json!({"state": "withheld"}),
+            json!({"state": "withheld", "value": []}),
+            json!({"value": []}),
+            json!({"state": "observed"}),
+            json!({"state": "not_observed"}),
+            json!([]),
+            json!(null),
+        ] {
+            assert!(
+                serde_json::from_value::<WireMemberInboxQueuedPart>(refused.clone()).is_err(),
+                "{refused} must not read as a part"
+            );
+        }
+    }
+
+    /// The words that may grow are kept as they were sent and written back
+    /// the same; a sender kind or a hand-off `by` this version does not know
+    /// reads as not known. No unknown word reads as `complete`.
+    #[test]
+    fn words_this_version_does_not_know_are_kept_and_never_read_as_complete() {
+        let completeness: WireMemberInboxCompleteness =
+            serde_json::from_value(json!("complete_for_this_host")).expect("word");
+        assert_ne!(completeness, WireMemberInboxCompleteness::Complete);
+        assert_eq!(
+            serde_json::to_value(&completeness).expect("serialize"),
+            json!("complete_for_this_host")
+        );
+        let cause: WireMemberInboxUnreadCause =
+            serde_json::from_value(json!("member_on_another_host")).expect("word");
+        assert_eq!(
+            serde_json::to_value(&cause).expect("serialize"),
+            json!("member_on_another_host")
+        );
+        let kind: WireMemberInboxItemKind = serde_json::from_value(json!("receipt")).expect("word");
+        assert_eq!(
+            serde_json::to_value(&kind).expect("serialize"),
+            json!("receipt")
+        );
+
+        let sender: WireMemberInboxSender =
+            serde_json::from_value(json!({"kind": "schedule", "schedule_id": "s-1"}))
+                .expect("sender");
+        assert_eq!(sender, WireMemberInboxSender::NotKnown);
+        let outcome: WireMemberInboxDeliveredOutcome =
+            serde_json::from_value(json!({"by": "relay", "to": "elsewhere"})).expect("outcome");
+        assert_eq!(outcome, WireMemberInboxDeliveredOutcome::NotKnown);
+    }
+
+    /// An ended input's outcome is carried in the runtime's own form: the
+    /// outcome's name and whatever stands beside it, a name this version
+    /// does not know included.
+    #[test]
+    fn an_input_outcome_keeps_the_runtimes_own_form() {
+        for wire in [
+            json!({"outcome_type": "consumed"}),
+            json!({"outcome_type": "superseded", "superseded_by": "in-9"}),
+            json!({"outcome_type": "abandoned",
+                   "reason": {"max_attempts_exhausted": {"attempts": 3}}}),
+            json!({"outcome_type": "handed_over", "to": "another session"}),
+        ] {
+            let outcome: WireMemberInboxInputOutcome =
+                serde_json::from_value(wire.clone()).expect("outcome");
+            assert_eq!(
+                Some(outcome.outcome_type.as_str()),
+                wire["outcome_type"].as_str()
+            );
+            assert_eq!(serde_json::to_value(&outcome).expect("serialize"), wire);
+        }
+        assert!(
+            serde_json::from_value::<WireMemberInboxInputOutcome>(json!({"reason": "stopped"}))
+                .is_err(),
+            "an outcome without its name is refused"
+        );
+    }
+
+    /// The request names the mob and the member; the ended tail is optional
+    /// and a member this version does not know is refused.
+    #[test]
+    fn the_request_refuses_a_member_it_does_not_know() {
+        let params: MobMemberInboxParams =
+            serde_json::from_value(json!({"mob_id": "mob-1", "agent_identity": "desk"}))
+                .expect("params");
+        assert_eq!(params.ended_tail, None);
+        assert_eq!(
+            serde_json::to_value(&params).expect("serialize"),
+            json!({"mob_id": "mob-1", "agent_identity": "desk"})
+        );
+        let params: MobMemberInboxParams = serde_json::from_value(
+            json!({"mob_id": "mob-1", "agent_identity": "desk", "ended_tail": 4}),
+        )
+        .expect("params");
+        assert_eq!(params.ended_tail, Some(4));
+        assert!(
+            serde_json::from_value::<MobMemberInboxParams>(
+                json!({"mob_id": "mob-1", "agent_identity": "desk", "caller": "scout"})
+            )
+            .is_err(),
+            "the request names no caller"
+        );
+        assert!(
+            serde_json::from_value::<MobMemberInboxParams>(
+                json!({"mob_id": "mob-1", "agent_identity": "desk", "ended_tail": -1})
+            )
+            .is_err()
+        );
+    }
+}
+
 #[cfg(test)]
 mod member_status_capability_tests {
     use super::*;
@@ -4255,6 +5802,138 @@ impl WireMemberHistoryPageBody {
             next_index,
             complete: !page.has_more,
         })
+    }
+}
+
+/// Request payload for `mob/member_job`: one durable job of one mob member,
+/// read by member.
+///
+/// `member_ref` is the opaque [`WireMemberRef`] of the member (its mob and
+/// its identity) and `job_id` the job's id, as a retirement names it or a
+/// job read returned it. The answer is [`MobMemberJobResult`]: the job as
+/// `jobs/get` answers it, and why its cancel was requested. A job is
+/// answered only when the mob's own records hold its origin session as a
+/// session of that member; every other case (an unknown job, a job of
+/// another member or another mob, a member or a mob that does not exist, a
+/// caller the mob does not let read the member's history) is answered
+/// exactly as `jobs/get` answers an unknown job id.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct MobMemberJobParams {
+    pub member_ref: WireMemberRef,
+    pub job_id: String,
+}
+
+impl MobMemberJobParams {
+    /// The request for `job_id` of the member `member_ref` names.
+    pub fn new(member_ref: WireMemberRef, job_id: impl Into<String>) -> Self {
+        Self {
+            member_ref,
+            job_id: job_id.into(),
+        }
+    }
+}
+
+tolerant_wire_vocabulary! {
+    /// Why a job's cancel was requested, where the request named a cause.
+    /// The vocabulary may grow: a reader keeps a word it does not know.
+    pub enum WireJobCancelCause, schema job_cancel_cause_schema {
+        /// The session the job was started from was archived.
+        OriginSessionArchived => "origin_session_archived",
+    }
+}
+
+/// Response payload for `mob/member_job`: the job as `jobs/get` answers it,
+/// and why its cancel was requested where the request named a cause.
+///
+/// `cancel_cause` is absent for a job with no cancel request and for a
+/// request that named no cause (a caller's own cancel, or a request recorded
+/// before the cause existed); the answer is then the result of `jobs/get`,
+/// member for member.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct MobMemberJobResult {
+    pub job: super::jobs::JobSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_cause: Option<WireJobCancelCause>,
+}
+
+impl MobMemberJobResult {
+    /// The answer for `job`, with the cause of its cancel request where one
+    /// was recorded.
+    pub fn new(job: super::jobs::JobSummary, cancel_cause: Option<WireJobCancelCause>) -> Self {
+        Self { job, cancel_cause }
+    }
+}
+
+#[cfg(test)]
+mod member_job_result_tests {
+    use super::super::jobs::{
+        JobPhase, JobRestartClass, JobRunner, JobSummary, JobTerminalResult, JobsGetResult,
+    };
+    use super::{MobMemberJobResult, WireJobCancelCause};
+
+    fn a_cancelled_job() -> JobSummary {
+        JobSummary {
+            job_id: "job-1".to_string(),
+            runner: JobRunner {
+                name: "shell".to_string(),
+                version: "v1".to_string(),
+            },
+            phase: JobPhase::Cancelled,
+            restart_class: JobRestartClass::NonResumable,
+            attempt_count: 1,
+            progress: None,
+            cancel_requested: true,
+            terminal_result: Some(JobTerminalResult::Cancelled),
+            subscription_count: 0,
+            delivery_backlog: 0,
+        }
+    }
+
+    /// An answer with no cause is the result of `jobs/get`, member for
+    /// member: a reader of that result reads it unchanged.
+    #[test]
+    fn an_answer_with_no_cause_is_the_result_of_jobs_get() -> Result<(), serde_json::Error> {
+        let job = a_cancelled_job();
+        assert_eq!(
+            serde_json::to_value(MobMemberJobResult::new(job.clone(), None))?,
+            serde_json::to_value(JobsGetResult { job })?,
+        );
+        Ok(())
+    }
+
+    /// The known cause is written as its word, and a cause this version
+    /// does not know is kept as it was sent and written back the same.
+    #[test]
+    fn a_cause_is_written_as_its_word_and_an_unknown_one_is_kept() -> Result<(), serde_json::Error>
+    {
+        let known = MobMemberJobResult::new(
+            a_cancelled_job(),
+            Some(WireJobCancelCause::OriginSessionArchived),
+        );
+        let encoded = serde_json::to_value(&known)?;
+        assert_eq!(encoded["cancel_cause"], "origin_session_archived");
+        assert_eq!(
+            serde_json::from_value::<MobMemberJobResult>(encoded)?,
+            known
+        );
+
+        let mut later = serde_json::to_value(MobMemberJobResult::new(a_cancelled_job(), None))?;
+        later["cancel_cause"] = serde_json::json!("a_later_cause");
+        // An unknown cause is read, not refused.
+        let decoded: MobMemberJobResult = serde_json::from_value(later.clone())?;
+        assert_eq!(
+            decoded.cancel_cause,
+            Some(WireJobCancelCause::Unrecognized(
+                "a_later_cause".to_string()
+            ))
+        );
+        assert_eq!(serde_json::to_value(&decoded)?, later);
+        Ok(())
     }
 }
 
@@ -5571,6 +7250,559 @@ mod tests {
         }
     }
 
+    /// Each word this version knows of the three `mob/standing` vocabularies
+    /// is the one `as_str` gives, decodes to its variant and is written back
+    /// the same. Exactly one word says idle.
+    #[test]
+    fn each_known_mob_standing_word_round_trips_and_one_says_idle() {
+        let standings = [
+            (WireMobStanding::Busy, "busy"),
+            (WireMobStanding::Idle, "idle"),
+            (WireMobStanding::Finished, "finished"),
+            (WireMobStanding::Closed, "closed"),
+            (WireMobStanding::Stopped, "stopped"),
+            (WireMobStanding::Unknown, "unknown"),
+            (WireMobStanding::Unloading, "unloading"),
+            (WireMobStanding::Held, "held"),
+            (WireMobStanding::Quarantined, "quarantined"),
+            (WireMobStanding::Dormant, "dormant"),
+            (WireMobStanding::Loading, "loading"),
+            (WireMobStanding::Changed, "changed"),
+            (WireMobStanding::SetIncomplete, "set_incomplete"),
+            (WireMobStanding::Absent, "absent"),
+        ];
+        assert_eq!(
+            standings
+                .iter()
+                .filter(|(_, wire)| wire.contains("idle"))
+                .count(),
+            1,
+            "one word of the vocabulary says idle"
+        );
+        for (standing, wire) in standings {
+            assert_eq!(standing.as_str(), wire);
+            let value = serde_json::to_value(&standing).expect("serialize standing");
+            assert_eq!(value, serde_json::json!(wire));
+            let decoded: WireMobStanding = serde_json::from_value(value).expect("decode standing");
+            assert_eq!(decoded, standing);
+        }
+
+        for (reason, wire) in [
+            (WireMobStandingReason::Completed, "completed"),
+            (WireMobStandingReason::Destroyed, "destroyed"),
+            (WireMobStandingReason::IdleClose, "idle_close"),
+            (
+                WireMobStandingReason::LastOwnerReleased,
+                "last_owner_released",
+            ),
+            (WireMobStandingReason::StandDown, "stand_down"),
+            (WireMobStandingReason::Shutdown, "shutdown"),
+            (
+                WireMobStandingReason::DurabilityFailStop,
+                "durability_fail_stop",
+            ),
+            (WireMobStandingReason::ActorLost, "actor_lost"),
+            (WireMobStandingReason::DispatchFailed, "dispatch_failed"),
+        ] {
+            assert_eq!(reason.as_str(), wire);
+            let value = serde_json::to_value(&reason).expect("serialize reason");
+            assert_eq!(value, serde_json::json!(wire));
+            let decoded: WireMobStandingReason =
+                serde_json::from_value(value).expect("decode reason");
+            assert_eq!(decoded, reason);
+        }
+
+        for (cause, wire) in [
+            (WireMobUnknownCause::NoRuntimeAdapter, "no_runtime_adapter"),
+            (WireMobUnknownCause::MembersPlaced, "members_placed"),
+            (
+                WireMobUnknownCause::SessionsNotReadable,
+                "sessions_not_readable",
+            ),
+            (
+                WireMobUnknownCause::MemberInboxUnread,
+                "member_inbox_unread",
+            ),
+            (
+                WireMobUnknownCause::PeerDeliveryUnconfirmed,
+                "peer_delivery_unconfirmed",
+            ),
+            (WireMobUnknownCause::Unstable, "unstable"),
+            (
+                WireMobUnknownCause::MemberWorkUnvalidated,
+                "member_work_unvalidated",
+            ),
+            (WireMobUnknownCause::DetachedWorkLost, "detached_work_lost"),
+            (
+                WireMobUnknownCause::AbortedTaskLeftWork,
+                "aborted_task_left_work",
+            ),
+            (
+                WireMobUnknownCause::SessionExitUnread,
+                "session_exit_unread",
+            ),
+            (
+                WireMobUnknownCause::LiveChannelUnread,
+                "live_channel_unread",
+            ),
+            (
+                WireMobUnknownCause::RemoteTurnIntentsUnread,
+                "remote_turn_intents_unread",
+            ),
+            (
+                WireMobUnknownCause::PreviousAttachmentCleanup,
+                "previous_attachment_cleanup",
+            ),
+            (
+                WireMobUnknownCause::InputsOwedToNoRegistration,
+                "inputs_owed_to_no_registration",
+            ),
+            (WireMobUnknownCause::ScanNotRun, "scan_not_run"),
+            (
+                WireMobUnknownCause::OwnedMobMembersUnread,
+                "owned_mob_members_unread",
+            ),
+            (
+                WireMobUnknownCause::MemberOperationMissing,
+                "member_operation_missing",
+            ),
+            (
+                WireMobUnknownCause::ObservationTimedOut,
+                "observation_timed_out",
+            ),
+            (WireMobUnknownCause::ObservationFailed, "observation_failed"),
+            (
+                WireMobUnknownCause::MembersNotVisible,
+                "members_not_visible",
+            ),
+        ] {
+            assert_eq!(cause.as_str(), wire);
+            let value = serde_json::to_value(&cause).expect("serialize cause");
+            assert_eq!(value, serde_json::json!(wire));
+            let decoded: WireMobUnknownCause = serde_json::from_value(value).expect("decode cause");
+            assert_eq!(decoded, cause);
+        }
+    }
+
+    /// The three vocabularies may grow. A word a later server sends is kept
+    /// as it was sent, in its own variant, and written back the same; the
+    /// answer that carries it still decodes. Only a value that is not a
+    /// string is refused.
+    #[test]
+    fn a_mob_standing_word_this_version_does_not_know_is_kept_as_sent() {
+        let standing: WireMobStanding =
+            serde_json::from_value(serde_json::json!("a_later_word")).expect("decode standing");
+        assert_eq!(
+            standing,
+            WireMobStanding::Unrecognized("a_later_word".to_string())
+        );
+        assert_eq!(standing.as_str(), "a_later_word");
+        assert_eq!(
+            serde_json::to_value(&standing).expect("serialize standing"),
+            serde_json::json!("a_later_word")
+        );
+
+        let reason: WireMobStandingReason =
+            serde_json::from_value(serde_json::json!("a_later_reason")).expect("decode reason");
+        assert_eq!(
+            reason,
+            WireMobStandingReason::Unrecognized("a_later_reason".to_string())
+        );
+        assert_eq!(
+            serde_json::to_value(&reason).expect("serialize reason"),
+            serde_json::json!("a_later_reason")
+        );
+
+        let cause: WireMobUnknownCause =
+            serde_json::from_value(serde_json::json!("a_later_cause")).expect("decode cause");
+        assert_eq!(
+            cause,
+            WireMobUnknownCause::Unrecognized("a_later_cause".to_string())
+        );
+        assert_eq!(
+            serde_json::to_value(&cause).expect("serialize cause"),
+            serde_json::json!("a_later_cause")
+        );
+
+        // The whole answer of a later server decodes and is written back.
+        let later = serde_json::json!({
+            "mob_id": "quiet",
+            "standing": "a_later_word",
+            "reason": "a_later_reason",
+            "causes": ["members_placed", "a_later_cause"],
+        });
+        let decoded: MobStandingResult =
+            serde_json::from_value(later.clone()).expect("decode a later server's answer");
+        assert_eq!(
+            decoded.causes,
+            vec![
+                WireMobUnknownCause::MembersPlaced,
+                WireMobUnknownCause::Unrecognized("a_later_cause".to_string()),
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&decoded).expect("serialize the answer"),
+            later
+        );
+
+        assert!(serde_json::from_value::<WireMobStanding>(serde_json::json!(7)).is_err());
+        assert!(serde_json::from_value::<WireMobStandingReason>(serde_json::json!(null)).is_err());
+        assert!(serde_json::from_value::<WireMobUnknownCause>(serde_json::json!(["x"])).is_err());
+    }
+
+    /// The schema of each vocabulary is open: it lists exactly the words
+    /// `as_str` gives for the variants this version knows, in their order,
+    /// and then accepts any other string, so a reader generated from it
+    /// keeps a word it does not know. Only these three: the quarantine
+    /// class, a released vocabulary, keeps the closed list it was released
+    /// with.
+    #[cfg(feature = "schema")]
+    #[test]
+    fn the_mob_standing_schemas_list_the_known_words() {
+        fn consts(schema: &schemars::Schema) -> Vec<String> {
+            let value = serde_json::to_value(schema).expect("schema value");
+            assert!(
+                value.get("oneOf").is_none(),
+                "an open vocabulary is not a oneOf of its known words: {value}"
+            );
+            let alternatives = value["anyOf"]
+                .as_array()
+                .expect("an anyOf of the known words and any other string");
+            let (open, known) = alternatives
+                .split_last()
+                .expect("at least the plain string alternative");
+            assert_eq!(open["type"], "string", "{open}");
+            assert!(
+                open.get("const").is_none() && open.get("enum").is_none(),
+                "the last alternative is any string: {open}"
+            );
+            known
+                .iter()
+                .map(|word| {
+                    assert_eq!(word["type"], "string", "{word}");
+                    word["const"]
+                        .as_str()
+                        .expect("each known word is a const")
+                        .to_string()
+                })
+                .collect()
+        }
+        assert_eq!(
+            consts(&schemars::schema_for!(WireMobStanding)),
+            [
+                "busy",
+                "idle",
+                "finished",
+                "closed",
+                "stopped",
+                "unknown",
+                "unloading",
+                "held",
+                "quarantined",
+                "dormant",
+                "loading",
+                "changed",
+                "set_incomplete",
+                "absent",
+            ]
+        );
+        assert_eq!(
+            consts(&schemars::schema_for!(WireMobStandingReason)),
+            [
+                "completed",
+                "destroyed",
+                "idle_close",
+                "last_owner_released",
+                "stand_down",
+                "shutdown",
+                "durability_fail_stop",
+                "actor_lost",
+                "dispatch_failed",
+            ]
+        );
+        assert_eq!(
+            consts(&schemars::schema_for!(WireMobUnknownCause)),
+            [
+                "no_runtime_adapter",
+                "members_placed",
+                "sessions_not_readable",
+                "member_inbox_unread",
+                "peer_delivery_unconfirmed",
+                "unstable",
+                "member_work_unvalidated",
+                "detached_work_lost",
+                "aborted_task_left_work",
+                "session_exit_unread",
+                "live_channel_unread",
+                "remote_turn_intents_unread",
+                "previous_attachment_cleanup",
+                "inputs_owed_to_no_registration",
+                "scan_not_run",
+                "owned_mob_members_unread",
+                "member_operation_missing",
+                "observation_timed_out",
+                "observation_failed",
+                "members_not_visible",
+            ]
+        );
+
+        // A guard of this change's scope: the released vocabulary beside
+        // them keeps its closed list here. A change that opens it moves this
+        // line with it.
+        let released = serde_json::to_value(schemars::schema_for!(WireMobQuarantineClass))
+            .expect("schema value");
+        assert!(released.get("anyOf").is_none(), "{released}");
+        let classes = released["oneOf"]
+            .as_array()
+            .expect("a oneOf of the known classes");
+        assert_eq!(classes.len(), 3, "{released}");
+        assert!(
+            classes.iter().all(|class| class["const"].is_string()),
+            "{released}"
+        );
+    }
+
+    /// A `mob/standing` answer carries the reason only for a finished or
+    /// closed mob, the causes only for an unknown one, and the counts only
+    /// for a served one; a mob that is not served answers its word alone.
+    #[test]
+    fn a_mob_standing_result_leaves_out_what_does_not_apply() {
+        let counts = WireMobStandingCounts {
+            roster_transitions: 0,
+            runs: 0,
+            parked_admission: 0,
+            foreground_owners: 0,
+        };
+        let unknown = MobStandingResult {
+            mob_id: "quiet".to_string(),
+            standing: WireMobStanding::Unknown,
+            reason: None,
+            causes: vec![
+                WireMobUnknownCause::MembersPlaced,
+                WireMobUnknownCause::MemberWorkUnvalidated,
+            ],
+            counts: Some(counts),
+            composed: None,
+        };
+        let value = serde_json::to_value(&unknown).expect("serialize unknown standing");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "mob_id": "quiet",
+                "standing": "unknown",
+                "causes": ["members_placed", "member_work_unvalidated"],
+                "counts": {
+                    "roster_transitions": 0,
+                    "runs": 0,
+                    "parked_admission": 0,
+                    "foreground_owners": 0,
+                },
+            })
+        );
+        let decoded: MobStandingResult =
+            serde_json::from_value(value).expect("decode unknown standing");
+        assert_eq!(decoded, unknown);
+
+        let finished = MobStandingResult {
+            mob_id: "done".to_string(),
+            standing: WireMobStanding::Finished,
+            reason: Some(WireMobStandingReason::Completed),
+            causes: Vec::new(),
+            counts: Some(counts),
+            composed: None,
+        };
+        let value = serde_json::to_value(&finished).expect("serialize finished standing");
+        assert_eq!(value["reason"], serde_json::json!("completed"));
+        assert!(value.get("causes").is_none());
+
+        let dormant = MobStandingResult {
+            mob_id: "asleep".to_string(),
+            standing: WireMobStanding::Dormant,
+            reason: None,
+            causes: Vec::new(),
+            counts: None,
+            composed: None,
+        };
+        let value = serde_json::to_value(&dormant).expect("serialize dormant standing");
+        assert_eq!(
+            value,
+            serde_json::json!({ "mob_id": "asleep", "standing": "dormant" })
+        );
+        let decoded: MobStandingResult =
+            serde_json::from_value(value).expect("decode dormant standing");
+        assert_eq!(decoded, dormant);
+    }
+
+    /// A standing the host composed carries its mark, with the mob's own
+    /// answer in it; an answer that is the mob's own carries none, and its
+    /// bytes are what they were before the mark existed.
+    #[test]
+    fn a_composed_mob_standing_carries_its_mark_with_the_mobs_own_answer() {
+        let counts = WireMobStandingCounts {
+            roster_transitions: 0,
+            runs: 0,
+            parked_admission: 0,
+            foreground_owners: 0,
+        };
+        let composed = MobStandingResult {
+            mob_id: "planner".to_string(),
+            standing: WireMobStanding::Idle,
+            reason: None,
+            causes: Vec::new(),
+            counts: Some(counts),
+            composed: Some(WireMobStandingComposed {
+                own_standing: WireMobStanding::Unknown,
+                own_causes: vec![WireMobUnknownCause::OwnedMobMembersUnread],
+            }),
+        };
+        let value = serde_json::to_value(&composed).expect("serialize a composed standing");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "mob_id": "planner",
+                "standing": "idle",
+                "counts": {
+                    "roster_transitions": 0,
+                    "runs": 0,
+                    "parked_admission": 0,
+                    "foreground_owners": 0,
+                },
+                "composed": {
+                    "own_standing": "unknown",
+                    "own_causes": ["owned_mob_members_unread"],
+                },
+            })
+        );
+        let decoded: MobStandingResult =
+            serde_json::from_value(value).expect("decode a composed standing");
+        assert_eq!(decoded, composed);
+
+        // The mob's own answer: no mark, in either direction.
+        let own = MobStandingResult {
+            composed: None,
+            ..composed
+        };
+        let value = serde_json::to_value(&own).expect("serialize the mob's own standing");
+        assert!(value.get("composed").is_none(), "{value}");
+        let decoded: MobStandingResult =
+            serde_json::from_value(value).expect("decode the mob's own standing");
+        assert_eq!(decoded.composed, None);
+    }
+
+    /// The mark is optional on the wire: a reader built before it existed
+    /// (the answer's four members and nothing else) reads a composed answer,
+    /// and this version reads an answer that was written without it.
+    #[test]
+    fn a_reader_that_does_not_know_the_mark_still_reads_a_composed_standing() {
+        /// `MobStandingResult` as it was before the mark.
+        #[derive(Debug, Deserialize, PartialEq, Eq)]
+        struct BeforeTheMark {
+            mob_id: String,
+            standing: WireMobStanding,
+            #[serde(default)]
+            reason: Option<WireMobStandingReason>,
+            #[serde(default)]
+            causes: Vec<WireMobUnknownCause>,
+            #[serde(default)]
+            counts: Option<WireMobStandingCounts>,
+        }
+        let composed = serde_json::json!({
+            "mob_id": "planner",
+            "standing": "busy",
+            "counts": {
+                "roster_transitions": 0,
+                "runs": 0,
+                "parked_admission": 0,
+                "foreground_owners": 0,
+            },
+            "composed": {
+                "own_standing": "unknown",
+                "own_causes": ["owned_mob_members_unread"],
+            },
+        });
+        let older: BeforeTheMark =
+            serde_json::from_value(composed.clone()).expect("an older reader decodes the answer");
+        assert_eq!(older.mob_id, "planner");
+        assert_eq!(older.standing, WireMobStanding::Busy);
+        assert_eq!(older.reason, None);
+        assert!(older.causes.is_empty());
+        assert!(older.counts.is_some());
+
+        // An answer of a host that wrote no mark.
+        let mut unmarked = composed;
+        unmarked
+            .as_object_mut()
+            .expect("an object")
+            .remove("composed");
+        let decoded: MobStandingResult =
+            serde_json::from_value(unmarked).expect("decode an answer without the mark");
+        assert_eq!(decoded.composed, None);
+        assert_eq!(decoded.standing, WireMobStanding::Busy);
+    }
+
+    /// The mark does not weaken the rule of the vocabularies: a standing
+    /// word this version does not know stays that word beside a mark, and
+    /// the words inside the mark are kept as sent too. Nothing reads either
+    /// as idle.
+    #[test]
+    fn a_word_this_version_does_not_know_is_kept_beside_and_inside_the_mark() {
+        let later = serde_json::json!({
+            "mob_id": "planner",
+            "standing": "a_later_word",
+            "composed": {
+                "own_standing": "a_later_own_word",
+                "own_causes": ["a_later_cause"],
+                "a_later_member": true,
+            },
+        });
+        let decoded: MobStandingResult =
+            serde_json::from_value(later).expect("decode a later answer");
+        assert_eq!(
+            decoded.standing,
+            WireMobStanding::Unrecognized("a_later_word".to_string())
+        );
+        assert_ne!(decoded.standing, WireMobStanding::Idle);
+        let mark = decoded.composed.expect("the mark is kept");
+        assert_eq!(
+            mark.own_standing,
+            WireMobStanding::Unrecognized("a_later_own_word".to_string())
+        );
+        assert_eq!(
+            mark.own_causes,
+            [WireMobUnknownCause::Unrecognized(
+                "a_later_cause".to_string()
+            )]
+        );
+    }
+
+    /// The schema of the answer lists the mark as an optional member.
+    #[cfg(feature = "schema")]
+    #[test]
+    fn the_mob_standing_schema_lists_the_mark_as_optional() {
+        let schema =
+            serde_json::to_value(schemars::schema_for!(MobStandingResult)).expect("schema value");
+        assert!(
+            schema["properties"].get("composed").is_some(),
+            "the answer's schema names the mark: {schema}"
+        );
+        let required: Vec<&str> = schema["required"]
+            .as_array()
+            .expect("the required members")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(required, ["mob_id", "standing"], "{schema}");
+        let mark = serde_json::to_value(schemars::schema_for!(WireMobStandingComposed))
+            .expect("schema value");
+        let required: Vec<&str> = mark["required"]
+            .as_array()
+            .expect("the required members of the mark")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(required, ["own_standing"], "{mark}");
+    }
+
     /// A deferred custody restore is a closed snake_case object at the top
     /// level of the status result: the restore and the cause its last
     /// attempt met.
@@ -6013,7 +8245,13 @@ mod tests {
 
 #[cfg(test)]
 mod destroy_report_tests {
-    use super::{WireMemberReloadRefusal, WireMobDestroyIncompleteData, WireMobDestroyReport};
+    use super::{
+        MobKeepNotRecorded, MobKeepNotRecordedReason, MobReleaseMemberParams,
+        MobReleaseMemberResult, MobReleaseOutcome, MobReportingMember, MobRetireMemberResult,
+        MobRetireResult, WireMemberReloadRefusal, WireMobDestroyIncompleteData,
+        WireMobDestroyReport,
+    };
+    use serde::Deserialize;
 
     #[test]
     fn an_unknown_member_reload_refusal_kind_parses_as_unknown() -> Result<(), serde_json::Error> {
@@ -6029,6 +8267,202 @@ mod destroy_report_tests {
                 .map(|refused| &refused.refusal)
                 .collect::<Vec<_>>(),
             [&WireMemberReloadRefusal::Unknown]
+        );
+        Ok(())
+    }
+
+    /// The release answer against readers of other ages. A reader built
+    /// before the new members reads every answer and never reads a keep
+    /// that was not recorded as kept. This reader reads an absent keep
+    /// member as none and a present one typed, and refuses a reason or a
+    /// word outside the closed sets: an unknown word is never read as
+    /// released or as kept.
+    #[test]
+    fn release_answer_reads_across_reader_ages() -> Result<(), serde_json::Error> {
+        /// What a reader built before `release`, `session_id` and
+        /// `keep_not_recorded` existed knows of the answer.
+        #[derive(Debug, Deserialize)]
+        struct EarlierReader {
+            mob_id: String,
+            #[serde(default)]
+            mob_kept: bool,
+        }
+        let answer = |extra: serde_json::Value| {
+            let mut answer = serde_json::json!({
+                "mob_id": "mob-1",
+                "agent_identity": "worker-1",
+                "release": "released",
+                "reporting_members": [],
+                "mob_kept": false,
+            });
+            if let (Some(answer), Some(extra)) = (answer.as_object_mut(), extra.as_object()) {
+                answer.extend(extra.clone());
+            }
+            answer
+        };
+        let absent = answer(serde_json::json!({ "session_id": "session-1", "mob_kept": true }));
+        let present = answer(serde_json::json!({
+            "keep_not_recorded": { "reason": "record_failed" }
+        }));
+        let unknown_reason = answer(serde_json::json!({
+            "keep_not_recorded": { "reason": "a_reason_from_a_later_host" }
+        }));
+        let unknown_word = answer(serde_json::json!({ "release": "a_word_from_a_later_host" }));
+
+        for (case, wire, kept) in [
+            ("absent member", &absent, true),
+            ("present member", &present, false),
+            ("unknown reason", &unknown_reason, false),
+            ("unknown word", &unknown_word, false),
+        ] {
+            let earlier: EarlierReader = serde_json::from_value(wire.clone())?;
+            let current = serde_json::from_value::<MobReleaseMemberResult>(wire.clone());
+            let current_shown = match &current {
+                Ok(read) => format!(
+                    "release={} mob_kept={} keep_not_recorded={:?}",
+                    read.release.as_str(),
+                    read.mob_kept,
+                    read.keep_not_recorded
+                        .map(|not_recorded| not_recorded.reason.as_str())
+                ),
+                Err(error) => format!("refused ({error})"),
+            };
+            println!(
+                "RELEASE ANSWER, {case} | earlier reader: mob {} mob_kept={} | this reader: \
+                 {current_shown}",
+                earlier.mob_id, earlier.mob_kept
+            );
+            assert_eq!(earlier.mob_kept, kept, "{case}: the earlier reader");
+            match (case, current) {
+                ("absent member", Ok(read)) => {
+                    assert_eq!(read.keep_not_recorded, None);
+                    assert!(read.mob_kept);
+                }
+                ("present member", Ok(read)) => {
+                    assert_eq!(
+                        read.keep_not_recorded,
+                        Some(MobKeepNotRecorded {
+                            reason: MobKeepNotRecordedReason::RecordFailed
+                        })
+                    );
+                    assert!(!read.mob_kept);
+                }
+                ("unknown reason" | "unknown word", Err(_)) => {}
+                (case, other) => {
+                    return Err(<serde_json::Error as serde::de::Error>::custom(format!(
+                        "{case}: unexpected read {other:?}"
+                    )));
+                }
+            }
+        }
+
+        // An absent member is not written, and the words are the wire words.
+        let written = serde_json::to_value(MobReleaseMemberResult {
+            mob_id: "mob-1".to_string(),
+            agent_identity: "worker-1".to_string(),
+            release: MobReleaseOutcome::Stale,
+            session_id: None,
+            reporting_members: Vec::new(),
+            mob_kept: false,
+            keep_not_recorded: None,
+        })?;
+        assert_eq!(
+            written,
+            serde_json::json!({
+                "mob_id": "mob-1",
+                "agent_identity": "worker-1",
+                "release": "stale",
+                "reporting_members": [],
+                "mob_kept": false,
+            })
+        );
+        for word in [
+            MobReleaseOutcome::Released,
+            MobReleaseOutcome::NothingToRelease,
+            MobReleaseOutcome::Stale,
+        ] {
+            assert_eq!(serde_json::to_value(word)?, word.as_str());
+        }
+        for reason in [
+            MobKeepNotRecordedReason::RecordFailed,
+            MobKeepNotRecordedReason::RecordOutcomeUnknown,
+            MobKeepNotRecordedReason::LifecycleQuiesceOpen,
+            MobKeepNotRecordedReason::MobNotRunning,
+        ] {
+            assert_eq!(serde_json::to_value(reason)?, reason.as_str());
+        }
+        // The request's expectation is optional, and unknown members are
+        // refused as on its neighbours.
+        let plain: MobReleaseMemberParams = serde_json::from_value(serde_json::json!({
+            "mob_id": "mob-1", "agent_identity": "worker-1"
+        }))?;
+        assert_eq!(plain.expected_session_id, None);
+        assert_eq!(
+            serde_json::to_value(&plain)?,
+            serde_json::json!({ "mob_id": "mob-1", "agent_identity": "worker-1" })
+        );
+        assert!(
+            serde_json::from_value::<MobReleaseMemberParams>(serde_json::json!({
+                "mob_id": "mob-1", "agent_identity": "worker-1", "expected_session": "s"
+            }))
+            .is_err()
+        );
+        Ok(())
+    }
+
+    /// The answer of a member retire is what the released `MobRetireResult`
+    /// carried plus the list of reporting members, in that order and with
+    /// nothing else. The released struct keeps its released shape: it is
+    /// built and taken apart here as code written against the last release
+    /// does it, and it reads the answer.
+    #[test]
+    fn retire_answer_is_the_released_result_plus_the_reporting_members()
+    -> Result<(), serde_json::Error> {
+        // A struct literal and a pattern without `..`: both compile only
+        // while `retired` is the struct's one member.
+        let released = MobRetireResult { retired: true };
+        let MobRetireResult { retired } = &released;
+        assert!(*retired);
+        let released_text = serde_json::to_string(&released)?;
+        assert_eq!(released_text, r#"{"retired":true}"#);
+
+        let answer = MobRetireMemberResult::new(
+            true,
+            vec![MobReportingMember {
+                mob_id: "mob-1".to_string(),
+                agent_identity: "worker-2".to_string(),
+            }],
+        );
+        let answer_text = serde_json::to_string(&answer)?;
+        println!(
+            "RETIRE ANSWER | released struct: {released_text} | the call answers: {answer_text}"
+        );
+        assert_eq!(
+            answer_text,
+            r#"{"retired":true,"reporting_members":[{"mob_id":"mob-1","agent_identity":"worker-2"}]}"#
+        );
+        let mut released_plus_list = serde_json::to_value(&released)?;
+        if let Some(members) = released_plus_list.as_object_mut() {
+            members.insert(
+                "reporting_members".to_string(),
+                serde_json::json!([{ "mob_id": "mob-1", "agent_identity": "worker-2" }]),
+            );
+        }
+        assert_eq!(serde_json::to_value(&answer)?, released_plus_list);
+        assert_eq!(
+            serde_json::to_string(&MobRetireMemberResult::new(true, Vec::new()))?,
+            r#"{"retired":true,"reporting_members":[]}"#
+        );
+
+        // The released struct reads the answer and ignores the list; the
+        // answer type reads what the released struct wrote as an empty list.
+        assert_eq!(
+            serde_json::from_str::<MobRetireResult>(&answer_text)?,
+            released
+        );
+        assert_eq!(
+            serde_json::from_str::<MobRetireMemberResult>(&released_text)?,
+            MobRetireMemberResult::new(true, Vec::new())
         );
         Ok(())
     }

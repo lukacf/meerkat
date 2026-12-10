@@ -571,6 +571,153 @@ async fn a_plain_retirement_journals_its_session_and_no_rotation() {
     );
 }
 
+/// What the journal says of the jobs a retirement left running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RetiredJobs {
+    /// The journal holds no such `Retired` fact.
+    NoRow,
+    /// The fact says it is not known.
+    NotKnown,
+    /// The fact keeps the list its read answered, which may be empty.
+    Read(Vec<String>),
+}
+
+/// What the `Retired` fact of `name` at `generation` says of the jobs that
+/// had not ended.
+fn jobs_not_ended(
+    records: &[MemberLifecycleRecord],
+    name: &str,
+    generation: Generation,
+) -> RetiredJobs {
+    records
+        .iter()
+        .find_map(|record| match &record.event {
+            MemberLifecycleEvent::Retired {
+                agent_identity,
+                generation: retired,
+                jobs_not_ended,
+                ..
+            } if agent_identity.as_str() == name && *retired == generation => Some(
+                jobs_not_ended
+                    .clone()
+                    .map_or(RetiredJobs::NotKnown, RetiredJobs::Read),
+            ),
+            _ => None,
+        })
+        .unwrap_or(RetiredJobs::NoRow)
+}
+
+/// A retirement names the background shell jobs of its session that had not
+/// ended when it recorded its row: it reads them from the session service
+/// once the session's archive is done, and its journal row keeps them, so
+/// the journal read names them after a restart too. The retire answer is
+/// what it was.
+///
+/// RED (before the retirement reads them): the row names no job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retirement_names_the_jobs_of_its_session_that_had_not_ended() {
+    let mut mob = JournalMob::new("retirement-names-jobs").await;
+    mob.spawn_worker("worker").await;
+    let session = mob.session("worker").await;
+    mob.service
+        .set_background_work_not_ended(&session, &["job-1", "job-2"]);
+    mob.retire("worker").await;
+    let named = vec!["job-1".to_string(), "job-2".to_string()];
+    let records = mob.lifecycle().await;
+    assert_eq!(
+        jobs_not_ended(&records, "worker", G0),
+        RetiredJobs::Read(named.clone()),
+        "the retirement names the two jobs that had not ended"
+    );
+    assert_eq!(
+        retired(&records, "worker", G0).map(|(_, facts)| facts),
+        Some(RetiredFacts::plain(Some(session))),
+        "its other facts are what they were"
+    );
+    mob.restart().await;
+    assert_eq!(
+        jobs_not_ended(&mob.lifecycle().await, "worker", G0),
+        RetiredJobs::Read(named),
+        "the journal row keeps the names across a restart"
+    );
+}
+
+/// A retirement keeps what it could not read apart from "none was left".
+/// A session service that answers that none is left gives a row that says
+/// so: an empty list, the read's own word. One that answers nothing for the
+/// session (the default of a service without such work) and one whose read
+/// is refused give a row that says it is not known. All three retire all
+/// the same: the fact is a record beside the retirement, never a condition
+/// of it. The difference survives a restart, so it is in the stored row.
+///
+/// RED (while an unread answer and "none left" were one empty list): the
+/// rows of the service that cannot say and of the refused read read as
+/// "none left".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retirement_keeps_what_it_could_not_read_apart_from_none_left() {
+    let mut mob = JournalMob::new("retirement-names-no-job").await;
+    for name in ["unsaid", "none-left", "refused"] {
+        mob.spawn_worker(name).await;
+    }
+    let none_left = mob.session("none-left").await;
+    mob.service.set_background_work_not_ended(&none_left, &[]);
+    let refused = mob.session("refused").await;
+    mob.service
+        .refuse_background_work_not_ended(&refused, "the job store is not readable");
+    for name in ["unsaid", "none-left", "refused"] {
+        mob.retire(name).await;
+    }
+    let expected = [
+        ("unsaid", RetiredJobs::NotKnown),
+        ("none-left", RetiredJobs::Read(Vec::new())),
+        ("refused", RetiredJobs::NotKnown),
+    ];
+    let records = mob.lifecycle().await;
+    for (name, fact) in &expected {
+        assert_eq!(
+            &jobs_not_ended(&records, name, G0),
+            fact,
+            "{name} is retired, and its row says what its read answered and no more"
+        );
+    }
+    mob.restart().await;
+    let records = mob.lifecycle().await;
+    for (name, fact) in &expected {
+        assert_eq!(
+            &jobs_not_ended(&records, name, G0),
+            fact,
+            "{name}: the stored row keeps the difference across a restart"
+        );
+    }
+}
+
+/// A rotation onto a fresh session archives the old session, so its
+/// retirement names the old session's jobs that had not ended, like a plain
+/// retirement's. What the service answers for any other session, the new
+/// one included (set before the rotation, for every session but the old
+/// one), is not the retired incarnation's and is not named.
+///
+/// Not run red on its own: the rotation's terminal step makes the same read
+/// as the plain retirement, whose row was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rotation_onto_a_fresh_session_names_the_old_sessions_jobs() {
+    let mob = JournalMob::new("rotation-names-jobs").await;
+    mob.spawn_worker("rotated").await;
+    let old = mob.session("rotated").await;
+    mob.service
+        .set_background_work_not_ended(&old, &["job-old"]);
+    mob.service
+        .set_default_background_work_not_ended(&["job-of-another-session"]);
+    let new = mob.rotate(worker_spec("rotated")).await;
+    assert_ne!(old, new, "the rotation moves the member onto a new session");
+    let records = mob.lifecycle().await;
+    assert_eq!(
+        jobs_not_ended(&records, "rotated", G0),
+        RetiredJobs::Read(vec!["job-old".to_string()]),
+        "the rotation's retirement names the old session's job"
+    );
+}
+
 /// A peer-only member is bound to no session of its own: its retirement and
 /// its seat name none.
 ///
@@ -1629,7 +1776,7 @@ fn every_member_retired_writer_records_its_facts_but_the_spawn_compensations() {
     assert_eq!(
         unannotated,
         BTreeSet::from([
-            "runtime/actor.rs::finalize_spawn_admit".to_string(),
+            "runtime/actor.rs::append_failed_spawn_terminal".to_string(),
             "runtime/actor/retirement_io.rs::prepare_spawn_rollback_step".to_string(),
         ]),
         "the spawn compensations record none"
@@ -1731,4 +1878,437 @@ async fn lifecycle_fact_rows_are_read_by_097() {
         },
     )
     .await;
+}
+
+/// A host's record takes a cursor of the journal and is no event, so the
+/// journal's latest cursor can lie past its last event. The member lifecycle
+/// page's `next` is the cursor a caller reads the next page after, and a
+/// caller that reads the journal up to its latest cursor (the lifecycle
+/// projection of a product does) has to be able to get there: a page that
+/// read every event after its cursor answers the journal's latest cursor as
+/// it stood before the page was read, a record's included. A page full to
+/// its limit still answers its last event: events it did not read may lie
+/// before the journal's latest cursor.
+///
+/// RED (before the page read the journal's latest cursor): over a journal
+/// whose last row is a record, the page read from the last event answers the
+/// cursor it was asked for, below the journal's latest cursor, for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_lifecycle_page_reads_past_a_host_record_at_the_journals_end() {
+    let mob = JournalMob::new("page-past-a-host-record").await;
+    mob.spawn_worker("worker").await;
+    let events = mob.storage.events.clone();
+
+    // Read the journal to its last event.
+    let mut last_event = MobJournalCursor::START;
+    loop {
+        let page = mob
+            .handle
+            .member_lifecycle_events(last_event, IDENTITY_ENTRY_PAGE_MAX)
+            .await
+            .expect("the journal read answers");
+        if page.next == last_event {
+            break;
+        }
+        last_event = page.next;
+    }
+    assert_eq!(
+        last_event.get(),
+        events.latest_cursor().await.expect("latest cursor"),
+        "with events alone, the pages end at the journal's latest cursor"
+    );
+
+    // The journal's last row is a record.
+    let record = events
+        .append_record(crate::event::NewMobJournalRecord {
+            mob_id: mob.handle.mob_id().clone(),
+            timestamp: None,
+            kind: crate::event::MobJournalRecordKind::MobOwnerArchiveCleanupCleared,
+        })
+        .await
+        .expect("the record");
+    let latest = events.latest_cursor().await.expect("latest cursor");
+    assert_eq!(latest, record.cursor, "the latest cursor is the record's");
+    let page = mob
+        .handle
+        .member_lifecycle_events(last_event, IDENTITY_ENTRY_PAGE_MAX)
+        .await
+        .expect("the journal read answers");
+    println!(
+        "last event at cursor {}, a record at cursor {} (the journal's latest): the page after \
+         {} holds {} facts and answers next {}",
+        last_event.get(),
+        record.cursor,
+        last_event.get(),
+        page.records.len(),
+        page.next.get()
+    );
+    assert!(page.records.is_empty(), "a record is no lifecycle fact");
+    assert_eq!(
+        page.next.get(),
+        latest,
+        "a page that read every event after its cursor answers the journal's latest cursor"
+    );
+    let again = mob
+        .handle
+        .member_lifecycle_events(page.next, IDENTITY_ENTRY_PAGE_MAX)
+        .await
+        .expect("the journal read answers");
+    assert_eq!(again.next, page.next, "and nothing lies after it");
+
+    // Events after the record: a page full to its limit answers its last
+    // event, not the journal's latest cursor.
+    mob.retire("worker").await;
+    mob.spawn_worker("second").await;
+    let later: Vec<u64> = mob
+        .journal()
+        .await
+        .iter()
+        .map(|event| event.cursor)
+        .filter(|cursor| *cursor > record.cursor)
+        .collect();
+    assert!(later.len() >= 2, "events after the record: {later:?}");
+    // The journal's last row is an event again: the page that reads to the
+    // end answers that event's cursor, as it did before records existed.
+    let to_the_end = mob
+        .handle
+        .member_lifecycle_events(last_event, IDENTITY_ENTRY_PAGE_MAX)
+        .await
+        .expect("the journal read answers");
+    assert_eq!(
+        Some(to_the_end.next.get()),
+        later.last().copied(),
+        "events after the record: the page ends at the last event"
+    );
+    assert_eq!(
+        to_the_end.next.get(),
+        events.latest_cursor().await.expect("latest cursor")
+    );
+    let one = mob
+        .handle
+        .member_lifecycle_events(last_event, 1)
+        .await
+        .expect("the journal read answers");
+    println!(
+        "events after the record at cursors {later:?}: the page of one event after {} answers \
+         next {}",
+        last_event.get(),
+        one.next.get()
+    );
+    assert_eq!(
+        Some(one.next.get()),
+        later.first().copied(),
+        "a full page answers the event it read, past the record before it"
+    );
+
+    // And the whole journal still reads to its latest cursor, a record at
+    // its end or not.
+    let closing = events
+        .append_record(crate::event::NewMobJournalRecord {
+            mob_id: mob.handle.mob_id().clone(),
+            timestamp: None,
+            kind: crate::event::MobJournalRecordKind::MobOwnerArchiveCleanupCleared,
+        })
+        .await
+        .expect("a second record");
+    let mut after = MobJournalCursor::START;
+    loop {
+        let page = mob
+            .handle
+            .member_lifecycle_events(after, 2)
+            .await
+            .expect("the journal read answers");
+        if page.next == after {
+            break;
+        }
+        assert!(page.next > after, "pages move forward");
+        after = page.next;
+    }
+    assert_eq!(
+        after.get(),
+        closing.cursor,
+        "pages of two events end at the journal's latest cursor"
+    );
+}
+
+/// A journal without records answers as it did before a journal could hold
+/// one, and that is every journal a released build wrote: a page's `next`
+/// is the cursor of its last event, a page that reads nothing answers the
+/// cursor it was asked for, a page full to its limit answers the event it
+/// read, and the pages end at the journal's latest cursor, which is its
+/// last event's.
+///
+/// Guard: green before and after the page answered the journal's latest
+/// cursor when it read to the journal's end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_lifecycle_page_over_a_journal_without_records_answers_as_before() {
+    let mob = JournalMob::new("page-without-records").await;
+    mob.spawn_worker("worker").await;
+    mob.retire("worker").await;
+    mob.spawn_worker("second").await;
+    let events = mob.storage.events.clone();
+    let cursors: Vec<u64> = mob
+        .journal()
+        .await
+        .iter()
+        .map(|event| event.cursor)
+        .collect();
+    let latest = events.latest_cursor().await.expect("latest cursor");
+    assert!(cursors.len() >= 3, "a few events: {cursors:?}");
+    assert_eq!(
+        cursors.last().copied(),
+        Some(latest),
+        "the journal's latest cursor is its last event's"
+    );
+    assert!(
+        events
+            .replay_journal()
+            .await
+            .expect("the journal")
+            .records
+            .is_empty(),
+        "the journal holds no record"
+    );
+
+    // The whole journal in one page: its last event's cursor.
+    let whole = mob
+        .handle
+        .member_lifecycle_events(MobJournalCursor::START, IDENTITY_ENTRY_PAGE_MAX)
+        .await
+        .expect("the journal read answers");
+    assert_eq!(whole.next.get(), latest);
+    assert!(!whole.records.is_empty(), "the seats and the retirement");
+
+    // A page after the last event reads nothing: the cursor it was asked
+    // for, at the journal's end and past it.
+    let empty = mob
+        .handle
+        .member_lifecycle_events(whole.next, IDENTITY_ENTRY_PAGE_MAX)
+        .await
+        .expect("the journal read answers");
+    assert!(empty.records.is_empty());
+    assert_eq!(empty.next, whole.next);
+    let past = MobJournalCursor::new(latest + 5);
+    let beyond = mob
+        .handle
+        .member_lifecycle_events(past, IDENTITY_ENTRY_PAGE_MAX)
+        .await
+        .expect("the journal read answers");
+    assert!(beyond.records.is_empty());
+    assert_eq!(beyond.next, past);
+
+    // Pages full to their limit answer the event they read: pages of one
+    // event walk the journal's events in turn, and pages of two reach the
+    // same end.
+    for limit in [1_usize, 2] {
+        let mut after = MobJournalCursor::START;
+        let mut answered = Vec::new();
+        loop {
+            let page = mob
+                .handle
+                .member_lifecycle_events(after, limit)
+                .await
+                .expect("the journal read answers");
+            if page.next == after {
+                break;
+            }
+            answered.push(page.next.get());
+            after = page.next;
+        }
+        let expected: Vec<u64> = cursors
+            .chunks(limit)
+            .filter_map(|page| page.last().copied())
+            .collect();
+        assert_eq!(
+            answered, expected,
+            "pages of {limit}: each answers the last event it read"
+        );
+        assert_eq!(
+            after.get(),
+            latest,
+            "pages of {limit} end at the journal's end"
+        );
+    }
+    println!(
+        "a journal of {} events and no record, latest cursor {latest}: the whole page answers \
+         next {}, the page after it and a page past the end answer the cursor asked, pages of \
+         one and of two answer the last event they read",
+        cursors.len(),
+        whole.next.get()
+    );
+}
+
+/// An event that lands between the page's two reads (after the journal's
+/// latest cursor is read, before the events are) is in the page: the page
+/// answers the event and, as its `next`, the event's cursor, the larger of
+/// the page's own next and the latest cursor it read first. The page after
+/// it reads nothing.
+///
+/// Guard: a page that answered the latest cursor it read first in place of
+/// the larger would hand its caller the event and a `next` before it, and
+/// the caller would read the event again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_lifecycle_page_answers_an_event_that_lands_between_its_two_reads() {
+    let racing = Arc::new(EventLandsBeforeTheNextPoll {
+        inner: Arc::new(InMemoryMobEventStore::new()),
+        lands: std::sync::Mutex::new(None),
+        lands_after_latest: std::sync::Mutex::new(None),
+        landed_after: std::sync::Mutex::new(None),
+    });
+    let mob = JournalMob::over(
+        with_unique_mob_id(sample_definition(), "page-event-between-reads"),
+        MobStorage::with_events(racing.clone()),
+    )
+    .await;
+    mob.spawn_worker("worker").await;
+
+    // Read the journal to its end.
+    let mut end = MobJournalCursor::START;
+    loop {
+        let page = mob
+            .handle
+            .member_lifecycle_events(end, IDENTITY_ENTRY_PAGE_MAX)
+            .await
+            .expect("the journal read answers");
+        if page.next == end {
+            break;
+        }
+        end = page.next;
+    }
+    let before = racing.inner.latest_cursor().await.expect("latest cursor");
+    assert_eq!(end.get(), before, "the pages end at the journal's end");
+
+    // Another writer of the store lands one event of this mob once the
+    // page's own read of the latest cursor has its answer: between the
+    // page's two reads. The landing follows only a read made by this task
+    // inside the marked scope, so a read of the latest cursor by the mob's
+    // background work cannot take it first.
+    *racing
+        .lands_after_latest
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(NewMobEvent {
+        mob_id: mob.handle.mob_id().clone(),
+        timestamp: None,
+        kind: MobEventKind::MobReset,
+    });
+    let page = LANDING_FOLLOWS_THIS_TASKS_READ
+        .scope(
+            (),
+            mob.handle
+                .member_lifecycle_events(end, IDENTITY_ENTRY_PAGE_MAX),
+        )
+        .await
+        .expect("the journal read answers");
+    let landed_after = *racing
+        .landed_after
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let landed = racing.inner.latest_cursor().await.expect("latest cursor");
+    let answered: Vec<u64> = page
+        .records
+        .iter()
+        .map(|record| record.cursor.get())
+        .collect();
+    println!(
+        "the page after {} read the latest cursor {before}; an event landed at cursor {landed} \
+         before its events were read (the landing followed a read that answered \
+         {landed_after:?}): the page answers facts at {answered:?} and next {}",
+        end.get(),
+        page.next.get()
+    );
+    assert_eq!(
+        landed_after,
+        Some(before),
+        "the landing followed the page's own read of the latest cursor"
+    );
+    assert!(
+        landed > before,
+        "the event landed after the latest cursor the page read"
+    );
+    assert_eq!(answered, vec![landed], "the page answers the event");
+    assert_eq!(
+        page.next.get(),
+        landed,
+        "and its next is the event's cursor, not the latest cursor it read first"
+    );
+    let again = mob
+        .handle
+        .member_lifecycle_events(page.next, IDENTITY_ENTRY_PAGE_MAX)
+        .await
+        .expect("the journal read answers");
+    assert!(again.records.is_empty(), "the event is read once");
+    assert_eq!(again.next, page.next);
+}
+
+/// A record of a member's operation owner that stands before the mob's last
+/// reset row is replayed by no pass of a restart: the fold is handed the
+/// records of the epoch after the reset, and the pass over the whole
+/// history replays the keep's records alone. So after the reset a restart
+/// holds the record's name neither marked nor released. The same record is
+/// replayed while no reset stands after it: a restart before the reset holds
+/// the name marked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_operation_owner_record_before_the_last_reset_is_not_replayed() {
+    let mut mob = JournalMob::new("owner-record-before-a-reset").await;
+    let name = AgentIdentity::from("a-name-of-the-epoch-before");
+    let record = mob
+        .storage
+        .events
+        .append_record(crate::event::NewMobJournalRecord {
+            mob_id: mob.handle.mob_id().clone(),
+            timestamp: None,
+            kind: crate::event::MobJournalRecordKind::MemberOperationOwnerRecorded(
+                crate::event::MemberOperationOwnerJournalRecord::new(
+                    name.clone(),
+                    crate::event::MemberOperationOwnerRecord::OwnerEnded,
+                    SessionId::new(),
+                ),
+            ),
+        })
+        .await
+        .expect("the record");
+    // Whether the machine holds the name marked, and released.
+    let facts = |mob: &JournalMob| {
+        let state = mob.handle.machine_state_watch_rx.borrow();
+        let name = dsl::AgentIdentity::from_domain(&name);
+        (
+            state.member_operation_owner_ended.contains(&name),
+            state.member_released_from_owner.contains(&name),
+        )
+    };
+
+    let storage = mob.storage.clone();
+    mob.restart_into(storage).await;
+    let before_the_reset = facts(&mob);
+
+    mob.handle.reset().await.expect("the reset");
+    let reset = mob
+        .journal()
+        .await
+        .iter()
+        .rev()
+        .find(|event| matches!(event.kind, MobEventKind::MobReset))
+        .map(|event| event.cursor)
+        .expect("the reset's row");
+    let storage = mob.storage.clone();
+    mob.restart_into(storage).await;
+    let after_the_reset = facts(&mob);
+
+    println!(
+        "an owner_ended record at cursor {}, the reset's row at cursor {reset}: a restart before \
+         the reset holds the name (marked, released) {before_the_reset:?}, a restart after it \
+         {after_the_reset:?}",
+        record.cursor
+    );
+    assert!(record.cursor < reset, "the record stands before the reset");
+    assert_eq!(
+        before_the_reset,
+        (true, false),
+        "with no reset after it the record is replayed"
+    );
+    assert_eq!(
+        after_the_reset,
+        (false, false),
+        "a record before the last reset is replayed by no pass"
+    );
 }

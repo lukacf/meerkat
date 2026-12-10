@@ -151,6 +151,7 @@ export const CONSOLE_COMMAND_NAMES = {
   resetIdentity: "resetIdentity",
   stopMemberRun: "stopMemberRun",
   forkMember: "forkMember",
+  readMemberInbox: "readMemberInbox",
   listSchedules: "listSchedules",
   createSchedule: "createSchedule",
   updateSchedule: "updateSchedule",
@@ -163,6 +164,7 @@ export const CONSOLE_COMMAND_NAMES = {
   listGatingAudit: "listGatingAudit",
   decideGating: "decideGating",
   listQuestionSets: "listQuestionSets",
+  listAlerts: "listAlerts",
   listDecisions: "listDecisions",
   getDecisionRendering: "getDecisionRendering",
   listConsoleAttention: "listConsoleAttention",
@@ -187,6 +189,8 @@ export const CONSOLE_COMMAND_NAMES = {
   listMemoryDreamRuns: "listMemoryDreamRuns",
   listMemoryAuditVerdicts: "listMemoryAuditVerdicts",
   decideMemoryQuarantine: "decideMemoryQuarantine",
+  forgetMemoryInScope: "forgetMemoryInScope",
+  purgeMemoryRecord: "purgeMemoryRecord",
   workgraphSnapshot: "workgraphSnapshot",
   workgraphEvents: "workgraphEvents",
   workgraphGet: "workgraphGet",
@@ -199,6 +203,15 @@ export const CONSOLE_COMMAND_NAMES = {
   workgraphAttentionPause: "workgraphAttentionPause",
   workgraphAttentionResume: "workgraphAttentionResume",
   workgraphAttentionReassign: "workgraphAttentionReassign",
+  workOrderGet: "workOrderGet",
+  workOrderList: "workOrderList",
+  workOrderPending: "workOrderPending",
+  workOrderOffer: "workOrderOffer",
+  workOrderWithdraw: "workOrderWithdraw",
+  workOrderAccept: "workOrderAccept",
+  workOrderDecline: "workOrderDecline",
+  workOrderClose: "workOrderClose",
+  workOrderSever: "workOrderSever",
   topologyQuery: "topologyQuery",
   topologyPlan: "topologyPlan",
   topologyApply: "topologyApply",
@@ -215,6 +228,7 @@ export const CONSOLE_COMMAND_NAMES = {
   listAgentRecords: "listAgentRecords",
   getAgentChange: "getAgentChange",
   listAgentDirectory: "listAgentDirectory",
+  getAgentTools: "getAgentTools",
   planAgentChange: "planAgentChange",
 } as const;
 
@@ -280,6 +294,15 @@ const CONSOLE_COMMAND_SPECS: Record<ConsoleCommandName, ConsoleCommandSpec> = {
   // `agent_identity` explicitly; the source is the conversation's agent.
   [CONSOLE_COMMAND_NAMES.forkMember]: {
     method: CONSOLE_RPC_METHODS.forkMember,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>([
+      "meta/identity-chat",
+      "meta/identity-inspect",
+    ]),
+  },
+  // An agent's inbox: params carry `identity` explicitly, the agent as the
+  // roster of its door's mob names it. A read, for the person who asks.
+  [CONSOLE_COMMAND_NAMES.readMemberInbox]: {
+    method: CONSOLE_RPC_METHODS.memberInbox,
     targetKinds: new Set<MetaWorkbenchTarget["kind"]>([
       "meta/identity-chat",
       "meta/identity-inspect",
@@ -353,6 +376,12 @@ const CONSOLE_COMMAND_SPECS: Record<ConsoleCommandName, ConsoleCommandSpec> = {
   // through decideGating.
   [CONSOLE_COMMAND_NAMES.listQuestionSets]: {
     method: CONSOLE_RPC_METHODS.gatingQuestions,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/gating"]),
+  },
+  // The open alerts agents raised; an alert is acknowledged through
+  // decideGating.
+  [CONSOLE_COMMAND_NAMES.listAlerts]: {
+    method: CONSOLE_RPC_METHODS.gatingAlerts,
     targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/gating"]),
   },
   [CONSOLE_COMMAND_NAMES.listDecisions]: {
@@ -453,6 +482,14 @@ const CONSOLE_COMMAND_SPECS: Record<ConsoleCommandName, ConsoleCommandSpec> = {
     method: CONSOLE_RPC_METHODS.memoryQuarantineDecide,
     targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/memory"]),
   },
+  [CONSOLE_COMMAND_NAMES.forgetMemoryInScope]: {
+    method: CONSOLE_RPC_METHODS.agentMemoryForgetInScope,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/memory"]),
+  },
+  [CONSOLE_COMMAND_NAMES.purgeMemoryRecord]: {
+    method: CONSOLE_RPC_METHODS.agentMemoryPurge,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/memory"]),
+  },
   [CONSOLE_COMMAND_NAMES.workgraphSnapshot]: {
     method: CONSOLE_RPC_METHODS.workgraphSnapshot,
     targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
@@ -501,6 +538,45 @@ const CONSOLE_COMMAND_SPECS: Record<ConsoleCommandName, ConsoleCommandSpec> = {
     method: CONSOLE_RPC_METHODS.workgraphAttentionReassign,
     targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
   },
+  // Work orders: the order doors of the mob a request names (none: the
+  // launch mob). A command names no row and no member: the caller is the
+  // signed-in person, and the door binds it.
+  [CONSOLE_COMMAND_NAMES.workOrderGet]: {
+    method: CONSOLE_RPC_METHODS.workOrderGet,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
+  },
+  [CONSOLE_COMMAND_NAMES.workOrderList]: {
+    method: CONSOLE_RPC_METHODS.workOrderList,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
+  },
+  [CONSOLE_COMMAND_NAMES.workOrderPending]: {
+    method: CONSOLE_RPC_METHODS.workOrderPending,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
+  },
+  [CONSOLE_COMMAND_NAMES.workOrderOffer]: {
+    method: CONSOLE_RPC_METHODS.workOrderOffer,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
+  },
+  [CONSOLE_COMMAND_NAMES.workOrderWithdraw]: {
+    method: CONSOLE_RPC_METHODS.workOrderWithdraw,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
+  },
+  [CONSOLE_COMMAND_NAMES.workOrderAccept]: {
+    method: CONSOLE_RPC_METHODS.workOrderAccept,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
+  },
+  [CONSOLE_COMMAND_NAMES.workOrderDecline]: {
+    method: CONSOLE_RPC_METHODS.workOrderDecline,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
+  },
+  [CONSOLE_COMMAND_NAMES.workOrderClose]: {
+    method: CONSOLE_RPC_METHODS.workOrderClose,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
+  },
+  [CONSOLE_COMMAND_NAMES.workOrderSever]: {
+    method: CONSOLE_RPC_METHODS.workOrderSever,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
+  },
   [CONSOLE_COMMAND_NAMES.topologyQuery]: {
     method: CONSOLE_RPC_METHODS.topologyQuery,
     targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/topology"]),
@@ -541,6 +617,7 @@ const CONSOLE_COMMAND_SPECS: Record<ConsoleCommandName, ConsoleCommandSpec> = {
   [CONSOLE_COMMAND_NAMES.listAgentRecords]: { method: CONSOLE_RPC_METHODS.identityList, targetKinds: IDENTITY_CHANGE_TARGETS },
   [CONSOLE_COMMAND_NAMES.getAgentChange]: { method: CONSOLE_RPC_METHODS.identityOperation, targetKinds: IDENTITY_CHANGE_TARGETS },
   [CONSOLE_COMMAND_NAMES.listAgentDirectory]: { method: CONSOLE_RPC_METHODS.identityDirectory, targetKinds: IDENTITY_CHANGE_TARGETS },
+  [CONSOLE_COMMAND_NAMES.getAgentTools]: { method: CONSOLE_RPC_METHODS.identityTools, targetKinds: IDENTITY_CHANGE_TARGETS },
   [CONSOLE_COMMAND_NAMES.planAgentChange]: { method: CONSOLE_RPC_METHODS.identityPlan, targetKinds: IDENTITY_CHANGE_TARGETS },
 };
 

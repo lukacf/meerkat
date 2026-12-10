@@ -629,12 +629,15 @@ unsafe extern "Rust" {
     ) -> CoreAgentFactoryBuildFuture;
 
     #[link_name = concat!(
-        "__meerkat_agent_factory_parent_tool_composition_authority_new_v2_",
+        "__meerkat_agent_factory_parent_tool_composition_authority_new_v4_",
         env!("MEERKAT_AGENT_FACTORY_POLICY_BRIDGE_SYMBOL_SUFFIX")
     )]
     fn core_agent_factory_parent_tool_composition_authority_new(
         factory_bridge_token: &'static (dyn Any + Send + Sync),
         resolved_tool_access_policy: Option<meerkat_core::ops::ToolAccessPolicy>,
+        session_id: meerkat_core::SessionId,
+        build_intent: meerkat_core::SessionBuildIntent,
+        member_binding: Option<meerkat_core::MobMemberBinding>,
     ) -> Result<meerkat_core::service::ParentToolCompositionAuthority, String>;
 
     #[link_name = concat!(
@@ -883,7 +886,7 @@ const fn test_client_shim_requested() -> bool {
 pub struct AgentBuildConfig {
     /// Whole-table fallback override. None inherits the host policy.
     pub model_fallback: Option<meerkat_core::config::ModelFallbackConfig>,
-    /// Model name (e.g. "claude-sonnet-4-5").
+    /// Model name (e.g. "claude-sonnet-5-5").
     pub model: String,
     /// Explicit provider. If `None`, inferred from the model name.
     pub provider: Option<Provider>,
@@ -1193,6 +1196,15 @@ pub struct AgentBuildConfig {
     /// and rejects a deny name that no statically composed tool family
     /// provides. Recomputed by every build, never restored from metadata.
     pub declared_tool_restriction: Option<meerkat_core::ops::DeclaredToolRestriction>,
+    /// What the host of this build says about tool discovery: whether the
+    /// build's tools may wait behind the deferred tool catalog, and which of
+    /// them are sent with every request all the same. Set by host code only
+    /// (a mob's member build sets it from the member's profile): it has no
+    /// wire form, no tool sets it, and nothing a model writes reaches it.
+    /// The default states nothing, and a build then does what it did before
+    /// the field existed. Recomputed by every build, never restored from
+    /// metadata.
+    pub tool_discovery: meerkat_core::ToolDiscovery,
     /// Process-local authority awaited at the outermost actual dispatcher.
     /// It is not persisted; live delegation reconstructs it from generated
     /// operation admission when rematerialization is supported.
@@ -1475,6 +1487,7 @@ impl AgentBuildConfig {
             initial_tool_filter: None,
             tool_access_policy: None,
             declared_tool_restriction: None,
+            tool_discovery: meerkat_core::ToolDiscovery::default(),
             tool_dispatch_admission: None,
             grant_gated_tools: None,
             grant_gated_tools_where_mounted: None,
@@ -1627,6 +1640,7 @@ impl AgentBuildConfig {
         self.initial_tool_visibility_state = build.initial_tool_visibility_state.clone();
         self.tool_access_policy = build.tool_access_policy.clone();
         self.declared_tool_restriction = build.declared_tool_restriction.clone();
+        self.tool_discovery = build.tool_discovery.clone();
         self.tool_dispatch_admission = build.tool_dispatch_admission.clone();
         self.grant_gated_tools = build.grant_gated_tools.clone();
         self.grant_gated_tools_where_mounted = build.grant_gated_tools_where_mounted.clone();
@@ -1735,6 +1749,7 @@ impl AgentBuildConfig {
             initial_tool_visibility_state: self.initial_tool_visibility_state.clone(),
             tool_access_policy: self.tool_access_policy.clone(),
             declared_tool_restriction: self.declared_tool_restriction.clone(),
+            tool_discovery: self.tool_discovery.clone(),
             tool_dispatch_admission: self.tool_dispatch_admission.clone(),
             application_tool_policy: self.application_tool_policy.clone(),
             tool_consequence_policy_registry: self.tool_consequence_policy_registry.clone(),
@@ -1782,10 +1797,13 @@ fn metadata_memory_override_for_realm(
     }
 }
 
-/// Tool names of the memory family (`meerkat_memory::MemorySearchDispatcher`),
-/// known whatever the compiled features so a deny list means the same thing
-/// on every build; pinned by a drift test where the family is compiled.
-pub(crate) const MEMORY_TOOL_NAMES: &[&str] = &["memory_search"];
+/// Tool names of the memory family: `memory_search`
+/// (`meerkat_memory::MemorySearchDispatcher`, mounted with the memory store)
+/// and `memory_handover` (`meerkat_session::CompactionHandoverDispatcher`,
+/// mounted wherever a session can be compacted). Known whatever the compiled
+/// features so a deny list means the same thing on every build; pinned by a
+/// drift test where both are compiled.
+pub(crate) const MEMORY_TOOL_NAMES: &[&str] = &["memory_search", "memory_handover"];
 
 /// The mob operator authority facts a restored member's settled build holds
 /// that its persisted authority record does not: spawn profiles per mob,
@@ -1872,7 +1890,11 @@ fn builtin_tool_vocabulary() -> Vec<(meerkat_core::ToolVocabularySource, Vec<&'s
         (family("memory"), MEMORY_TOOL_NAMES.to_vec()),
         (
             family("workgraph"),
-            meerkat_workgraph::workgraph_tool_names(),
+            // The released catalog, then the tools a host serves.
+            meerkat_workgraph::workgraph_tool_names()
+                .into_iter()
+                .chain(meerkat_workgraph::workgraph_hosted_tool_names())
+                .collect(),
         ),
         (
             family("schedule"),
@@ -1893,6 +1915,56 @@ pub fn tool_family_names(family: &str) -> Option<Vec<&'static str>> {
             _ => None,
         })
 }
+
+/// The names of a built-in tool family that a build mounts outside that
+/// family's switch, each with its family: [`tool_family_switch_names`]
+/// leaves them out. There is one: `memory_handover`, a name of the memory
+/// family's vocabulary that a build mounts with its compactor, wherever a
+/// session can be compacted, whether or not the memory switch is on.
+const MOUNTED_OUTSIDE_ITS_FAMILY_SWITCH: &[(&str, &str)] =
+    &[("memory", meerkat_core::COMPACTION_HANDOVER_TOOL_NAME)];
+
+/// The tool names the switch of a built-in tool family brings: the family's
+/// names ([`tool_family_names`]) without the tools a build mounts outside
+/// that switch. One tool is left out, of one family: `memory_handover`
+/// ([`meerkat_core::COMPACTION_HANDOVER_TOOL_NAME`]) of the memory family,
+/// which a build mounts with its compactor, wherever a session can be
+/// compacted, whether or not the memory switch is on. Every other family's
+/// switch names are its names.
+///
+/// A caller that judges a family's SWITCH reads this list: what the switch
+/// brings, what a deny list must hold for the family to be off, what a
+/// child is kept from when its parent has the family off. A caller that
+/// names or denies a tool by its family's vocabulary reads
+/// [`tool_family_names`], which keeps the name. `None` for a name that is
+/// not a built-in tool family.
+#[must_use]
+pub fn tool_family_switch_names(family: &str) -> Option<Vec<&'static str>> {
+    tool_family_names(family).map(|names| {
+        names
+            .into_iter()
+            .filter(|name| {
+                !MOUNTED_OUTSIDE_ITS_FAMILY_SWITCH
+                    .iter()
+                    .any(|(of_family, outside)| *of_family == family && outside == name)
+            })
+            .collect()
+    })
+}
+
+/// The built-in tool families, as [`tool_family_names`] names them, whose
+/// tools the `builtins` switch of a tool configuration can mount: the task
+/// tools and the utility tools, which it always mounts; the skill tools,
+/// which it registers where the build has a skill engine (each is offered
+/// only where the build's tool policy or the tool's own default enables
+/// it); and the model switch tool, which it mounts where the host can
+/// switch models. The switch mounts no tool of another built-in family:
+/// each of those has a switch of its own.
+///
+/// A caller that turns the switch on for some of these tools only, or that
+/// names what the switch can bring, reads this list, so that it denies or
+/// withholds every name of it and not the task and utility tools alone.
+pub const BUILTINS_SWITCH_TOOL_FAMILIES: &[&str] = &["tasks", "utility", "skills", "brain_swap"];
 
 /// Why a build's scoped tool grant gate was refused: core's
 /// [`meerkat_core::tool_grant::GrantGateRefusal`], which a session service
@@ -2881,6 +2953,38 @@ fn refuse_resumed_entries_the_model_cannot_carry(
             session.id()
         ))),
     }
+}
+
+/// The WorkGraph tools of a session being built, bound to who waits when
+/// its agent opens a wait. The agent never names a waiter.
+///
+/// A mob member's session waits as the member, in owner form: the key its
+/// mob lowers the member to (`WorkOwnerKey::mob_agent` of the binding's mob
+/// and member identity), with no session id and no generation, so a wake
+/// goes to the session that is the member's current one when it is
+/// delivered. Any other session waits as itself. A member binding that
+/// lowers to no owner key builds no tools: the member is not bound to a
+/// session id that a respawn would leave behind.
+pub(crate) fn workgraph_tools_of_the_built_session(
+    tools: Arc<dyn AgentToolDispatcher>,
+    session_id: &meerkat_core::SessionId,
+    mob_member_binding: Option<&meerkat_core::MobMemberBinding>,
+) -> Result<meerkat_workgraph::CurrentSessionWorkGraphToolDispatcher, BuildAgentError> {
+    let Some(binding) = mob_member_binding else {
+        return Ok(
+            meerkat_workgraph::CurrentSessionWorkGraphToolDispatcher::new(
+                tools,
+                session_id.clone(),
+            ),
+        );
+    };
+    let member = meerkat_workgraph::WorkOwnerKey::mob_agent(&binding.mob_id, &binding.member)
+        .map_err(|error| {
+            BuildAgentError::Config(format!(
+                "the mob member binding of this session names no WorkGraph owner: {error}"
+            ))
+        })?;
+    Ok(meerkat_workgraph::CurrentSessionWorkGraphToolDispatcher::for_owner(tools, member))
 }
 
 /// Errors that can occur when building an agent via [`AgentFactory::build_agent()`].
@@ -4291,6 +4395,20 @@ pub struct AgentFactory {
     /// Session requests and recovered job metadata cannot weaken this policy.
     #[cfg(not(target_arch = "wasm32"))]
     shell_confinement: meerkat_tools::builtin::shell::ShellConfinement,
+    /// Host variables, by name, that a shell launch of a session declaring
+    /// secret slots still takes from the host's environment. Host
+    /// configuration: a session request cannot add to it.
+    #[cfg(not(target_arch = "wasm32"))]
+    shell_secret_slot_inherit: std::collections::BTreeSet<String>,
+    /// The host's decision of which named secret slots a session's shell
+    /// commands receive, asked at every build. Without one no session
+    /// receives a slot.
+    #[cfg(not(target_arch = "wasm32"))]
+    shell_secret_slot_policy: Option<Arc<dyn meerkat_core::auth::ShellSecretSlotPolicy>>,
+    /// The host's limits on the shell processes of the sessions this
+    /// factory builds ([`Self::with_shell_limits`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    shell_limits: meerkat_tools::builtin::shell::ShellHostLimits,
     /// Required command launch restriction retained only by the host adapter.
     /// Absence preserves legacy trusted-host compatibility.
     #[cfg(not(target_arch = "wasm32"))]
@@ -4391,6 +4509,12 @@ pub struct AgentFactory {
     /// deterministic and off the canonical-seam-bypass path
     /// (dogma §65).
     provider_registry: Arc<meerkat_llm_core::provider_runtime::ProviderRuntimeRegistry>,
+    /// Test seam: the clock this factory's provider resolutions read in
+    /// place of the system clock
+    /// ([`Self::with_scripted_copilot_clock_for_tests`]). Compiled only under
+    /// the internal feature `__meerkat-test-scripted-copilot`.
+    #[cfg(feature = "__meerkat-test-scripted-copilot")]
+    scripted_copilot_clock: Option<Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>>,
     /// Off-by-default authority for pre-release live factories. This remains
     /// provider-neutral and can mint only from an exact resolved target.
     experimental_live_admission: crate::ExperimentalLiveAdmissionOwner,
@@ -4418,7 +4542,20 @@ pub struct AgentFactory {
     /// `AgentBuildConfig`, session build options and every wire type.
     operation_refusal_observer:
         Option<Arc<dyn meerkat_core::authorization::OperationRefusalObserver>>,
+    /// See [`Self::with_auth_failure_detail_slot`]. One build's, set on that
+    /// build's clone of the factory.
+    auth_failure_detail_slot: Option<meerkat_core::AuthFailureDetailSlot>,
 }
+
+// `AgentFactory` is shared between a host's surfaces and their tasks. A
+// private member that is not `Send + Sync` (a trait object without those
+// bounds, an `Rc`), or one that is not `Unpin` held inline, would take that
+// away from every holder without a word; it stops the native build here.
+#[cfg(not(target_arch = "wasm32"))]
+const _: () = {
+    const fn keeps_its_auto_traits<T: Send + Sync + Unpin>() {}
+    keeps_its_auto_traits::<AgentFactory>();
+};
 
 impl std::fmt::Debug for AgentFactory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -4436,6 +4573,13 @@ impl std::fmt::Debug for AgentFactory {
             .field("enable_mob", &self.enable_mob);
         #[cfg(not(target_arch = "wasm32"))]
         d.field("shell_confinement", &self.shell_confinement);
+        #[cfg(not(target_arch = "wasm32"))]
+        d.field("shell_secret_slot_inherit", &self.shell_secret_slot_inherit);
+        #[cfg(not(target_arch = "wasm32"))]
+        d.field(
+            "shell_secret_slot_policy",
+            &self.shell_secret_slot_policy.is_some(),
+        );
         #[cfg(not(target_arch = "wasm32"))]
         d.field("hook_source_trust", &self.hook_source_trust.is_some());
         #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
@@ -4477,6 +4621,43 @@ impl std::fmt::Debug for AgentFactory {
 struct AccountModelDefinition {
     definition: Option<meerkat_core::config::CustomModelConfig>,
     connection: meerkat_llm_core::provider_runtime::ResolvedConnection,
+}
+
+/// Build the text client of `target`. When the route does not build the
+/// client and the account behind the connection states that it does not
+/// serve the model
+/// ([`meerkat_llm_core::provider_runtime::ProviderRuntimeRegistry::account_model`]:
+/// it does not offer it, lists it with a policy that is not enabled, lists
+/// it with no endpoints, or offers it only on endpoints Meerkat does not
+/// speak), the failure is that statement ([`FactoryError::AccountModel`])
+/// in place of the client error. The account is asked only after its route
+/// did not build the client: a model whose route builds is never asked
+/// about. An account whose model list is not loaded, and one that offers
+/// the model, keep the client error. Nothing is read from the error's text.
+fn build_text_client_or_account_refusal(
+    registry: &meerkat_llm_core::provider_runtime::ProviderRuntimeRegistry,
+    target: meerkat_llm_core::provider_runtime::ResolvedTextTarget,
+) -> Result<Arc<dyn LlmClient>, FactoryError> {
+    use meerkat_llm_core::provider_runtime::{
+        AccountModelLookup, AccountModelRefusal, ProviderClientError,
+    };
+
+    let connection = target.connection().clone();
+    let model = target.identity().model.clone();
+    let error = match registry.build_text_client(target) {
+        Ok(client) => return Ok(client),
+        Err(error) => error,
+    };
+    if matches!(error, ProviderClientError::ClientInit(_)) {
+        match registry.account_model(&connection, &model) {
+            AccountModelLookup::Refused(AccountModelRefusal::ModelsUnavailable { .. }) => {}
+            AccountModelLookup::Refused(refusal) => {
+                return Err(FactoryError::AccountModel(Box::new(refusal)));
+            }
+            _ => {}
+        }
+    }
+    Err(FactoryError::ClientBuild(error))
 }
 
 /// Output of `AgentFactory::resolve_llm_client_phase` (build_agent phase 3).
@@ -5120,7 +5301,7 @@ impl AgentFactory {
         Ok(auth_binding)
     }
 
-    /// Materialize the public Live (`gpt-live-1`) realtime target for the
+    /// Materialize the public Live (`gpt-live-1.1`) realtime target for the
     /// host identity, honoring the exact authorized binding-use witness and
     /// the generated AuthMachine lease for the same durable session.
     ///
@@ -5422,7 +5603,7 @@ impl AgentFactory {
         auth_binding: AuthBindingRef,
         auth_lease_handle: Option<meerkat_core::handles::GeneratedAuthLeaseHandle>,
     ) -> Result<meerkat_providers::ResolvedConnection, FactoryError> {
-        let mut env = self.host_resolver_environment();
+        let mut env = self.returned_failure_resolver_environment();
         if let Some(auth_lease_handle) = auth_lease_handle {
             env = env.with_auth_lease_handle(auth_lease_handle);
         }
@@ -5626,6 +5807,12 @@ impl AgentFactory {
             #[cfg(not(target_arch = "wasm32"))]
             shell_confinement: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
+            shell_secret_slot_inherit: std::collections::BTreeSet::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            shell_secret_slot_policy: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            shell_limits: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             command_hook_confinement: None,
             #[cfg(not(target_arch = "wasm32"))]
             host_confinement: None,
@@ -5661,6 +5848,8 @@ impl AgentFactory {
             skill_source: None,
             custom_store: None,
             provider_registry: Arc::new(build_provider_registry()),
+            #[cfg(feature = "__meerkat-test-scripted-copilot")]
+            scripted_copilot_clock: None,
             experimental_live_admission: crate::ExperimentalLiveAdmissionOwner::default(),
             mob_tools: None,
             #[cfg(feature = "comms")]
@@ -5677,6 +5866,7 @@ impl AgentFactory {
             connector_oauth_authority: None,
             operation_review: None,
             operation_refusal_observer: None,
+            auth_failure_detail_slot: None,
         }
     }
 
@@ -5752,9 +5942,13 @@ impl AgentFactory {
         let custom_skill_source = self.skill_source.is_some();
         #[cfg(not(feature = "skills"))]
         let custom_skill_source = false;
+        // A configured repository, or a declared skill resource (a file of
+        // the host that a skill may read), needs the skill runtime the
+        // browser profile excludes.
         if build.skill_engine_override.is_some()
             || custom_skill_source
             || !config.skills.repositories.is_empty()
+            || !config.skills.resources.is_empty()
         {
             profile.require(Capability::RuntimeSkills)?;
         }
@@ -5840,6 +6034,12 @@ impl AgentFactory {
             #[cfg(not(target_arch = "wasm32"))]
             shell_confinement: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
+            shell_secret_slot_inherit: std::collections::BTreeSet::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            shell_secret_slot_policy: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            shell_limits: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             command_hook_confinement: None,
             #[cfg(not(target_arch = "wasm32"))]
             host_confinement: None,
@@ -5881,6 +6081,8 @@ impl AgentFactory {
             provider_auth_persistence,
             external_auth_resolvers: BTreeMap::new(),
             provider_registry: Arc::new(build_provider_registry()),
+            #[cfg(feature = "__meerkat-test-scripted-copilot")]
+            scripted_copilot_clock: None,
             experimental_live_admission: crate::ExperimentalLiveAdmissionOwner::default(),
             image_generation_machine: None,
             #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
@@ -5891,6 +6093,7 @@ impl AgentFactory {
             connector_oauth_authority: None,
             operation_review: None,
             operation_refusal_observer: None,
+            auth_failure_detail_slot: None,
         }
     }
 
@@ -6040,6 +6243,66 @@ impl AgentFactory {
         Arc::clone(&self.provider_registry)
     }
 
+    /// Test support; not part of the supported API. This factory with its
+    /// provider runtimes replaced by one: the OpenAI provider runtime over a
+    /// GitHub Copilot runtime whose HTTP transport answers `answers` in
+    /// order, one `(status, JSON body)` per request, whatever the request's
+    /// URL (`meerkat_copilot::CopilotRuntime::with_scripted_answers_for_tests`).
+    /// Everything else of the factory's client resolution stays the
+    /// product's own (the realm's binding, the stored sign-in, the Copilot
+    /// runtime's resolution and mint, the routed client), so a surface's
+    /// tests can run a Copilot route through it without a provider. The
+    /// returned function reads how many requests the transport has answered.
+    ///
+    /// Compiled only under the internal feature
+    /// `__meerkat-test-scripted-copilot`, which a crate turns on from its
+    /// `[dev-dependencies]` and no release build has
+    /// (`scripts/non-shipping-features.json`).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "__meerkat-test-scripted-copilot")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_scripted_copilot_answers_for_tests(
+        mut self,
+        answers: Vec<(u16, serde_json::Value)>,
+    ) -> (Self, Arc<dyn Fn() -> u64 + Send + Sync>) {
+        tracing::debug!("test seam: scripted answers replace the Copilot HTTP transport");
+        let (copilot, requests) = meerkat_copilot::CopilotRuntime::with_scripted_answers_for_tests(
+            answers
+                .into_iter()
+                .map(|(status, body)| meerkat_copilot::CopilotScriptedAnswer { status, body })
+                .collect(),
+        );
+        self.provider_registry = Arc::new(
+            meerkat_llm_core::provider_runtime::ProviderRuntimeRegistry::empty().with_runtime(
+                Arc::new(meerkat_openai::OpenAiProviderRuntime::with_copilot(
+                    Arc::new(copilot),
+                )),
+            ),
+        );
+        (self, Arc::new(move || requests.count()))
+    }
+
+    /// Test seam, with [`Self::with_scripted_copilot_answers_for_tests`]:
+    /// the clock this factory's provider resolutions read, so that a
+    /// surface's test can let the scripted account's own deadlines pass (a
+    /// model listing that is due again) without waiting for them.
+    ///
+    /// Compiled only under the internal feature
+    /// `__meerkat-test-scripted-copilot`
+    /// (`scripts/non-shipping-features.json`).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "__meerkat-test-scripted-copilot")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_scripted_copilot_clock_for_tests(
+        mut self,
+        now: Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>,
+    ) -> Self {
+        self.scripted_copilot_clock = Some(now);
+        self
+    }
+
     pub fn with_image_generation_machine(
         mut self,
         machine: Arc<dyn meerkat_tools::builtin::image_generation::ImageGenerationMachine>,
@@ -6166,6 +6429,75 @@ impl AgentFactory {
         &self.shell_confinement
     }
 
+    /// The host variables, by name, that a shell launch of a session with
+    /// secret slots still takes from this host's environment (`PATH`, for
+    /// one). Such a launch starts from an empty environment and asks the
+    /// granted custody for each slot; a name the host does not set stays
+    /// unset. Host configuration: no session request adds a name, and a
+    /// confined launch takes nothing from the host's environment whatever
+    /// this lists.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn with_shell_secret_slot_inherit(
+        mut self,
+        names: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.shell_secret_slot_inherit = names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Install the host's secret slot policy: which named secret slots the
+    /// shell commands of each session this factory builds receive, and the
+    /// custody that answers their values.
+    ///
+    /// The host grants slots by who a session is, from facts the host itself
+    /// stamped (its realm and its id); no build request names a slot, and no
+    /// name a spawn or a caller chose reaches the policy.
+    /// The policy is asked at every build, so nothing of its answer is
+    /// stored with a session and a rebuild or a fork child gets what the
+    /// policy says then. Meerkat keeps no slot value: a grant names the
+    /// host's own custody over a secret store the host already has, each
+    /// launch asks it, and a slot it has no value for refuses the launch by
+    /// name. Without a policy no session receives a slot; the stock hosts
+    /// (`rkat`, `rkat-rpc`, `rkat-rest`, `rkat-mcp`) install none.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn with_shell_secret_slot_policy(
+        mut self,
+        policy: Arc<dyn meerkat_core::auth::ShellSecretSlotPolicy>,
+    ) -> Self {
+        self.shell_secret_slot_policy = Some(policy);
+        self
+    }
+
+    /// Set the host's limits on the shell processes of the sessions this
+    /// factory builds: the most operations of one session that run at once,
+    /// the most background commands of one session that wait for a slot,
+    /// and the most shell processes of one mob's members and of the realm.
+    /// Every build writes the session's limit into its shell configuration
+    /// and gives the other three to its durable job runtime.
+    ///
+    /// The limits are facts of this host process. No configuration document
+    /// states them, so a child realm inherits none and a configuration read
+    /// shows none. A factory that was given none builds with the defaults:
+    /// 10, 100, no mob limit, no realm limit. A stock host reads them once
+    /// at launch
+    /// ([`ShellHostLimits::from_host_environment`](meerkat_tools::builtin::shell::ShellHostLimits::from_host_environment)).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_shell_limits(
+        mut self,
+        limits: meerkat_tools::builtin::shell::ShellHostLimits,
+    ) -> Self {
+        self.shell_limits = limits;
+        self
+    }
+
+    /// The host's limits on shell processes ([`Self::with_shell_limits`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn shell_limits(&self) -> &meerkat_tools::builtin::shell::ShellHostLimits {
+        &self.shell_limits
+    }
+
     /// The stock host confinement installed with
     /// [`Self::with_host_confinement`], if any: what it guarantees and which
     /// convention sources it trusts.
@@ -6253,12 +6585,63 @@ impl AgentFactory {
         }
     }
 
+    /// Hand the builds of this factory a slot for what a provider-auth
+    /// failure adds to its kind ([`meerkat_core::AuthFailureDetail`]). The
+    /// errors a build fails with are released, closed types and carry no
+    /// such detail; the provider runtime states it into the slot, and the
+    /// caller takes it from its own clone once the build has failed with a
+    /// provider-auth error. Set it on a clone of the factory made for ONE
+    /// build: what the slot holds after a failed build belongs to the
+    /// resolution error that build returned, and a build that resolved
+    /// leaves it empty.
+    #[must_use]
+    pub fn with_auth_failure_detail_slot(
+        mut self,
+        slot: meerkat_core::AuthFailureDetailSlot,
+    ) -> Self {
+        self.auth_failure_detail_slot = Some(slot);
+        self
+    }
+
+    /// Empty the build's detail slot and give what it held: called around
+    /// each resolution attempt so that a detail is kept only with the error
+    /// it was stated for.
+    fn take_auth_failure_detail(&self) -> Option<meerkat_core::AuthFailureDetail> {
+        self.auth_failure_detail_slot
+            .as_ref()
+            .and_then(meerkat_core::AuthFailureDetailSlot::take)
+    }
+
+    /// Put back the detail that was stated for the resolution error a build
+    /// is about to return.
+    fn restate_auth_failure_detail(&self, detail: Option<meerkat_core::AuthFailureDetail>) {
+        if let (Some(slot), Some(detail)) = (&self.auth_failure_detail_slot, detail) {
+            slot.state(detail);
+        }
+    }
+
     /// The resolver environment of this factory's provider resolutions: the
     /// process environment and, under a host confinement, its guard for the
     /// programs the host runs as itself, so a credential command a confined
     /// process could change is refused before it runs.
+    ///
+    /// It states into no slot. It is the environment of a resolution a build
+    /// goes on without or only observes (the image tool's binding, the web
+    /// search helper, a readiness observation): what such a resolution
+    /// would state belongs to no error the build returns. A resolution
+    /// whose failure the build returns takes
+    /// [`Self::returned_failure_resolver_environment`].
     fn host_resolver_environment(&self) -> meerkat_providers::ResolverEnvironment {
         let env = meerkat_providers::ResolverEnvironment::with_process_env();
+        #[cfg(feature = "__meerkat-test-scripted-copilot")]
+        let env = match &self.scripted_copilot_clock {
+            Some(now) => {
+                let mut env = env;
+                env.now = Arc::clone(now);
+                env
+            }
+            None => env,
+        };
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(guard) = self
             .host_confinement
@@ -6268,6 +6651,19 @@ impl AgentFactory {
             return env.with_host_launch_guard(guard);
         }
         env
+    }
+
+    /// The resolver environment of a resolution whose provider-auth failure
+    /// the build returns: [`Self::host_resolver_environment`] with the
+    /// build's detail slot, emptied first, so that what the slot holds after
+    /// the failure was stated for that failure and for no earlier one.
+    fn returned_failure_resolver_environment(&self) -> meerkat_providers::ResolverEnvironment {
+        self.take_auth_failure_detail();
+        let env = self.host_resolver_environment();
+        match &self.auth_failure_detail_slot {
+            Some(slot) => env.with_auth_failure_detail_slot(slot.clone()),
+            None => env,
+        }
     }
 
     /// Install the host's trust over the convention hook sources
@@ -6628,7 +7024,9 @@ impl AgentFactory {
         config: &Config,
     ) -> Result<Option<Arc<meerkat_core::skills::SkillRuntime>>, BuildAgentError> {
         if let Some(profile) = self.browser_runtime_profile
-            && (self.skill_source.is_some() || !config.skills.repositories.is_empty())
+            && (self.skill_source.is_some()
+                || !config.skills.repositories.is_empty()
+                || !config.skills.resources.is_empty())
         {
             profile.require(meerkat_capabilities::RuntimeProfileCapability::RuntimeSkills)?;
         }
@@ -7082,7 +7480,7 @@ impl AgentFactory {
         .map_err(FactoryError::ConnectionTarget)?;
 
         #[allow(unused_mut)]
-        let mut env = self.host_resolver_environment();
+        let mut env = self.returned_failure_resolver_environment();
         #[cfg(not(target_arch = "wasm32"))]
         {
             if let Some(persistence) = self.resolution_provider_auth_persistence()? {
@@ -7094,7 +7492,10 @@ impl AgentFactory {
         }
         let provider_registry = Arc::clone(&self.provider_registry);
         let mut first_resolution_error = None;
+        // What the provider runtime stated for `first_resolution_error`.
+        let mut first_resolution_detail = None;
         for target in candidates {
+            self.take_auth_failure_detail();
             let lease_auth_binding = (!target.auth_binding.is_env_default()
                 || explicit_auth_binding)
                 .then_some(target.auth_binding.clone());
@@ -7139,9 +7540,8 @@ impl AgentFactory {
                             "resolved text target identity mismatch".to_string(),
                         )
                     })?;
-                    let client = provider_registry
-                        .build_text_client(text_target)
-                        .map_err(FactoryError::ClientBuild)?;
+                    let client =
+                        build_text_client_or_account_refusal(&provider_registry, text_target)?;
                     return Ok(LlmClientForIdentity { client, selection });
                 }
                 // A credential command the host refused ends resolution with
@@ -7154,13 +7554,18 @@ impl AgentFactory {
                     },
                 ) => return Err(FactoryError::ProviderAuth(error)),
                 Err(error) => {
-                    first_resolution_error.get_or_insert(error);
+                    let stated = self.take_auth_failure_detail();
+                    if first_resolution_error.is_none() {
+                        first_resolution_error = Some(error);
+                        first_resolution_detail = stated;
+                    }
                     if explicit_auth_binding {
                         break;
                     }
                 }
             }
         }
+        self.restate_auth_failure_detail(first_resolution_detail);
         Err(FactoryError::ProviderAuth(
             first_resolution_error.unwrap_or_else(|| {
                 meerkat_llm_core::provider_runtime::ProviderAuthError::SourceResolutionFailed(
@@ -7685,7 +8090,7 @@ impl AgentFactory {
             RuntimeBuildMode::SessionOwned(bindings) => Some(bindings.auth_lease().clone()),
             RuntimeBuildMode::StandaloneEphemeral => None,
         };
-        let mut env = self.host_resolver_environment();
+        let mut env = self.returned_failure_resolver_environment();
         #[cfg(not(target_arch = "wasm32"))]
         {
             if let Some(persistence) = self
@@ -8104,7 +8509,7 @@ impl AgentFactory {
                 self.resolve_self_hosted_connection(config, identity, &spec, preferred_realm)?;
 
             #[allow(unused_mut)]
-            let mut env = self.host_resolver_environment();
+            let mut env = self.returned_failure_resolver_environment();
             #[cfg(not(target_arch = "wasm32"))]
             {
                 if let Some(persistence) = self.resolution_provider_auth_persistence()? {
@@ -8404,6 +8809,7 @@ impl AgentFactory {
             Vec::new(),
             false,
             None,
+            meerkat_tools::builtin::shell::ShellSecretSlots::default(),
         )
         .await
     }
@@ -8438,6 +8844,7 @@ impl AgentFactory {
         brain_swap_models: Vec<String>,
         brain_swap_realization_host_ready: bool,
         durable_shell_runtime: Option<meerkat_tools::builtin::shell::DurableShellJobRuntime>,
+        shell_secret_slots: meerkat_tools::builtin::shell::ShellSecretSlots,
     ) -> Result<Arc<dyn AgentToolDispatcher>, CompositeDispatcherError> {
         let BuiltinDispatcherConfig {
             store,
@@ -8470,16 +8877,18 @@ impl AgentFactory {
             .or_else(|| Some(self.shell_project_root()));
 
         #[cfg_attr(not(feature = "skills"), allow(unused_mut))]
-        let mut composite = CompositeDispatcher::new_with_ops_lifecycle_and_durable_shell(
-            store,
-            &config,
-            project_root,
-            shell_config,
-            external,
-            session_id.clone(),
-            ops_lifecycle,
-            durable_shell_runtime,
-        )?;
+        let mut composite =
+            CompositeDispatcher::new_with_ops_lifecycle_durable_shell_and_secret_slots(
+                store,
+                &config,
+                project_root,
+                shell_config,
+                external,
+                session_id.clone(),
+                ops_lifecycle,
+                durable_shell_runtime,
+                shell_secret_slots,
+            )?;
         // Before the blob file tools are registered: they are built with the
         // declared paths.
         self.protect_host_paths_of(&mut composite);
@@ -8648,6 +9057,21 @@ impl AgentFactory {
         build_config: AgentBuildConfig,
         config: &Config,
     ) -> Result<PreparedAgent, BuildAgentError> {
+        self.prepare_agent_keeping(build_config, config, None).await
+    }
+
+    /// [`Self::prepare_agent`] for a construction whose host named the
+    /// native tools it keeps (`kept_native_tools`, see
+    /// [`meerkat_core::ToolSurfaceGate::mounted_native_tools`]): a tool of
+    /// one of the runtime's own families that the host did not name is left
+    /// out of the composed dispatcher. `None` composes what the
+    /// configuration mounts.
+    async fn prepare_agent_keeping(
+        &self,
+        build_config: AgentBuildConfig,
+        config: &Config,
+        kept_native_tools: Option<meerkat_core::ToolNameSet>,
+    ) -> Result<PreparedAgent, BuildAgentError> {
         // Built in its own frame: boxed here, the assembly future was first
         // materialized at its full size in this poll frame.
         meerkat_runtime::stack_relief::box_in_own_frame(|| {
@@ -8656,6 +9080,7 @@ impl AgentFactory {
                 config,
                 ControllerClientRequirement::NotRequested,
                 AgentBuildPhase::Prepare,
+                kept_native_tools,
             )
         })
         .await
@@ -8676,6 +9101,7 @@ impl AgentFactory {
                 config,
                 ControllerClientRequirement::Required,
                 AgentBuildPhase::Prepare,
+                None,
             )
         })
         .await
@@ -8746,17 +9172,32 @@ impl AgentFactory {
     /// actual surface, then finish that same construction under it. A
     /// refusal abandons the construction, awaiting the shutdown of what it
     /// started, and fails the build; nothing is built twice.
+    ///
+    /// Before anything is composed the gate is asked once which native tools
+    /// its host keeps
+    /// ([`meerkat_core::ToolSurfaceGate::mounted_native_tools`]). A gate that
+    /// names them gets a construction without the runtime's other native
+    /// tools: they are absent from its dispatcher, its catalog and its
+    /// surface, so the surface the gate then decides holds, of the runtime's
+    /// own tools, exactly what the host kept. Tools the host itself supplies
+    /// are not touched. A gate that names none (the default) gets the
+    /// construction every other build gets. A refusal of that question fails
+    /// the build before anything is started.
     pub async fn build_agent_through_surface_gate(
         &self,
         build_config: AgentBuildConfig,
         config: &Config,
         gate: &dyn meerkat_core::ToolSurfaceGate,
     ) -> Result<DynAgent, BuildAgentError> {
+        let kept_native_tools = gate
+            .mounted_native_tools()
+            .await
+            .map_err(|refusal| BuildAgentError::Config(refusal.to_string()))?;
         // The preparation and the finish are built in their own frames: at
         // opt-level 0 each awaited future reserved twice its size in this
         // poll frame, beneath the whole construction.
         let prepared = meerkat_runtime::stack_relief::box_in_own_frame(|| {
-            self.prepare_agent(build_config, config)
+            self.prepare_agent_keeping(build_config, config, kept_native_tools)
         })
         .await?;
         let selection = match gate.decide(prepared.tool_surface()).await {
@@ -8787,6 +9228,7 @@ impl AgentFactory {
                 config,
                 controller_requirement,
                 AgentBuildPhase::Complete,
+                None,
             )
         })
         .await?;
@@ -8925,6 +9367,10 @@ impl AgentFactory {
             // `host_tools` is one more part composed BESIDE the build's
             // tools, whatever the base is: it adds and takes none away.
             host_tools: _,
+            // `tool_discovery` decides how tools the build already has are
+            // offered (with every request, or behind the deferred catalog):
+            // it adds none and takes none away.
+            tool_discovery: _,
             mob_tool_authority_context: _,
             mob_tools: _,
             session_store_override: _,
@@ -9046,6 +9492,10 @@ impl AgentFactory {
         config: &Config,
         controller_requirement: ControllerClientRequirement,
         phase: AgentBuildPhase,
+        // The native tools the construction's host keeps, where it named
+        // them: the composed dispatcher is finished without the runtime's
+        // other native tools. `None` composes what the configuration mounts.
+        kept_native_tools: Option<meerkat_core::ToolNameSet>,
     ) -> Result<AgentAssembly, BuildAgentError> {
         #[cfg(not(target_arch = "wasm32"))]
         if self.command_hook_confinement.is_some() && build_config.hook_engine_override.is_some() {
@@ -10224,6 +10674,18 @@ impl AgentFactory {
             build_config.session_comms_runtime_override.take(),
             build_config.comms_name.as_deref(),
         )?;
+        // A host that restores the session's trust rows after this build asks,
+        // on the build's runtime bindings, for the session's listeners to be
+        // bound with their accept held. The request is taken here, by this
+        // build, whether or not it makes a runtime with listeners: a later
+        // build from the same bindings accepts at once.
+        #[cfg(all(feature = "comms", not(target_arch = "wasm32")))]
+        let hold_listener_accept = match &build_config.runtime_build_mode {
+            meerkat_core::RuntimeBuildMode::SessionOwned(bindings) => {
+                bindings.take_peer_listener_hold_request()
+            }
+            meerkat_core::RuntimeBuildMode::StandaloneEphemeral => false,
+        };
         // If the factory has a pre-built runtime (surface with stable identity),
         // use it directly. Otherwise create a per-session runtime from config.
         #[cfg(all(feature = "comms", not(target_arch = "wasm32")))]
@@ -10280,6 +10742,7 @@ impl AgentFactory {
                     session.id(),
                     silent_intents,
                     session_claim_handle,
+                    hold_listener_accept,
                 )
                 .await
                 ?;
@@ -10671,6 +11134,27 @@ impl AgentFactory {
         // family-level guidance whose owning tools are actually composed is
         // appended below (comms usage, deferred catalog discovery, skill
         // discovery).
+        // The secret slots this session's shell commands receive, and the
+        // custody that answers their values: what the host's policy grants
+        // this session, asked at every build, so nothing of it is stored with
+        // the session and a rebuild asks again. Without a policy no session
+        // receives a slot. The values are never part of a build; each launch
+        // asks the granted custody.
+        #[cfg(not(target_arch = "wasm32"))]
+        let shell_secret_slot_grant = match &self.shell_secret_slot_policy {
+            Some(policy) => policy
+                .grant_for(&meerkat_core::auth::ShellSecretSlotSubject::new(
+                    build_config.realm_id.as_ref(),
+                    session.id(),
+                ))
+                .map_err(|refusal| {
+                    BuildAgentError::Config(format!(
+                        "the shell secret slot policy refused this session: {}",
+                        refusal.kind()
+                    ))
+                })?,
+            None => None,
+        };
         #[allow(unused_mut)]
         let mut tools: Arc<dyn AgentToolDispatcher> =
             if let Some(dispatcher) = build_config.tool_dispatcher_override.take() {
@@ -10717,13 +11201,15 @@ impl AgentFactory {
                         brain_swap_models,
                         brain_swap_realization_host_ready,
                         durable_shell_runtime,
+                        self.shell_secret_slots_for(shell_secret_slot_grant),
+                        &build_config.tool_discovery,
                     )
                     .await?
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
                     // Fallback: empty tool dispatcher when no override is set on wasm32.
-                    Arc::new(EmptyToolDispatcher) as Arc<dyn AgentToolDispatcher>
+                    EmptyToolDispatcher::for_tool_discovery(&build_config.tool_discovery)
                 }
             };
         let mut tool_usage_instructions = String::new();
@@ -10788,11 +11274,22 @@ impl AgentFactory {
         // 9a. Compose tools with comms gateway.
         #[cfg(feature = "comms")]
         if let Some(ref runtime) = comms_runtime {
+            // A session over machine-prepared bindings can acknowledge its
+            // own arrivals: the authority is read from those bindings, is
+            // bound to their session and names no other. A standalone build
+            // has none, and its acknowledgement tool stays unavailable.
+            let arrival_acknowledger = match resolved_mode {
+                RuntimeBuildMode::SessionOwned(bindings) => {
+                    meerkat_runtime::session_arrival_acknowledger(bindings)
+                }
+                RuntimeBuildMode::StandaloneEphemeral => None,
+            };
             let composed = compose_tools_with_comms_and_post_commit_hooks(
                 tools,
                 tool_usage_instructions,
                 runtime.tool_material(),
                 Arc::clone(&post_commit_hooks),
+                arrival_acknowledger,
             )
             .map_err(|e| BuildAgentError::Config(format!("Failed to compose comms tools: {e}")))?;
             tools = composed.0;
@@ -10907,6 +11404,15 @@ impl AgentFactory {
                     }
                 }
             };
+            // The session being built is the waiter of every wait its agent
+            // opens, a mob member's as the member; the agent never names
+            // one.
+            let workgraph_dispatcher: Arc<dyn AgentToolDispatcher> =
+                Arc::new(workgraph_tools_of_the_built_session(
+                    workgraph_dispatcher,
+                    session.id(),
+                    build_config.mob_member_binding.as_ref(),
+                )?);
             tools = Arc::new(meerkat_core::DynamicToolComposite::new(vec![
                 tools,
                 workgraph_dispatcher,
@@ -10998,6 +11504,11 @@ impl AgentFactory {
                 core_agent_factory_parent_tool_composition_authority_new(
                     agent_factory_policy_bridge_token(),
                     build_config.tool_access_policy.clone(),
+                    session.id().clone(),
+                    build_config
+                        .resume_session_intent
+                        .for_carrier(build_config.resume_session.as_ref()),
+                    build_config.mob_member_binding.clone(),
                 )
             }
             .map_err(|err| {
@@ -11017,6 +11528,7 @@ impl AgentFactory {
                 snapshot_context: meerkat_core::service::MobToolSnapshotContext::ParentOwned(
                     parent_tool_authority.clone(),
                 ),
+                tool_discovery: build_config.tool_discovery.clone(),
             };
             let mob_dispatcher = mob_factory
                 .build_mob_tools(mob_args)
@@ -11054,7 +11566,29 @@ impl AgentFactory {
             "tool composition: final dispatcher"
         );
 
-        if CatalogControlDispatcher::should_compose_for(tools.as_ref()) {
+        // 9e. The host's tool discovery choice. A tool the choice keeps
+        // inline (every tool under mode `inline`, the pinned names
+        // otherwise) is sent with every request whatever source supplies
+        // it, so everything below reads the dispatcher with that tool's
+        // catalog entry as one that never waits: the deferred catalog's
+        // guidance and control tools, the declared deny list's check, the
+        // grant gate and the finished agent. A build whose host states
+        // neither keeps the dispatcher it has: no wrapper is on its path.
+        tools = crate::inline_by_choice::offered_by(tools, &build_config.tool_discovery);
+
+        // The guidance is for the tools the finished construction shows: a
+        // host that named the native tools it keeps is read through that set.
+        let (compose_catalog_guidance, prompt_tool_defs) = {
+            let kept = crate::kept_native_tools::as_kept_by(&tools, kept_native_tools.as_ref());
+            (
+                crate::inline_by_choice::composes_catalog_control_plane(
+                    &build_config.tool_discovery,
+                    kept.as_ref(),
+                ),
+                kept.tools(),
+            )
+        };
+        if compose_catalog_guidance {
             if !tool_usage_instructions.is_empty() {
                 tool_usage_instructions.push_str("\n\n");
             }
@@ -11300,8 +11834,146 @@ impl AgentFactory {
             Vec<String>,
             Option<Vec<meerkat_core::skills::SkillKey>>,
         ) = (String::new(), Vec::new(), None);
-        let (inventory_section, preloaded_skill_sections, active_skill_ids) =
+        let (inventory_section, mut preloaded_skill_sections, mut active_skill_ids) =
             skill_inventory_section;
+
+        // 11a. Product guidance: a text the product owns, matched to this
+        // build by the tools it composed and the tools its own policy and
+        // its inherited ceiling show the model, and never by a caller's
+        // word. A
+        // session this build creates reads it in its first prompt, as the
+        // builtin skill it is, or, when that prompt is pinned to the
+        // member's portable spec, at its first fresh run start on every
+        // road. A session this build continues is owed it at its next fresh
+        // run start on an open road, where the agent gives it once as a
+        // typed skill-context block; a resume authors nothing, so nothing
+        // is added here. The session's document authority holds where the
+        // session stands, and decides it from the facts stated here: the
+        // tools, whether this build creates the session, whether its first
+        // prompt holds the text, and the run-start road.
+        let fresh_guidance_build = resumed_session_metadata.is_none();
+        let guidance_road = if skill_engine.is_none() {
+            meerkat_core::GuidanceBuildRoad::SkillsUnavailable
+        } else if matches!(
+            &build_config.runtime_build_mode,
+            RuntimeBuildMode::SessionOwned(bindings)
+                if bindings.configured_mcp_attachment().is_some()
+        ) {
+            // A governed runtime: content nobody authorized is not added to
+            // a turn of a session that already exists. A session this build
+            // creates is not such a session: its first run is its birth.
+            meerkat_core::GuidanceBuildRoad::GovernedHost
+        } else {
+            meerkat_core::GuidanceBuildRoad::Open
+        };
+        let mut product_guidance: Vec<meerkat_core::ProductGuidance> = Vec::new();
+        if let Some(guidance) = meerkat_workgraph::work_order_product_guidance() {
+            // The text tells an agent how to use the order tools, so it is
+            // for a build that mounts the tools it names and shows the model
+            // at least one order tool. Two filters of the build hide a name
+            // for good: the one its execution policy makes (a declared deny
+            // list, a launch deny list, the complement of an allow list),
+            // and the ceiling the session inherited from the session that
+            // spawned it, which this build is handed or finds stored in the
+            // session it continues, and which a later build only narrows.
+            // They are composed by the tool scope's own rule, so a build
+            // that shows the model none of the order tools at any run is not
+            // matched. A grant gate, a filter staged for the session and
+            // read-only intent are not read here: none of them is a fact of
+            // the build that hides a name for good.
+            let stored_ceiling = session
+                .tool_visibility_state()
+                .ok()
+                .flatten()
+                .map(|state| state.inherited_base_filter);
+            let build_filters: Vec<ToolFilter> = tool_execution_policy
+                .as_ref()
+                .map(meerkat_core::ToolExecutionPolicy::static_visibility_filter)
+                .into_iter()
+                .chain(
+                    initial_visibility_state
+                        .as_ref()
+                        .map(|handoff| handoff.filter().clone()),
+                )
+                .chain(stored_ceiling)
+                .collect();
+            let shown_by_build = meerkat_core::ToolScope::compose(&build_filters);
+            let shows_an_order_tool = meerkat_workgraph::work_order_tool_names()
+                .into_iter()
+                .any(|name| shown_by_build.allows(name));
+            let applicable = meerkat_workgraph::work_order_tools_composed(&prompt_tool_defs)
+                && shows_an_order_tool;
+            let key = guidance.skill_key();
+            let mut born_with = false;
+            // A spec-pinned build keeps its first prompt a pure function of
+            // the member's portable spec: its session is owed the text at
+            // its first fresh run start instead.
+            if applicable
+                && fresh_guidance_build
+                && skill_inventory_prompt_section_enabled(build_config.host_prompt_sections)
+            {
+                if active_skill_ids
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(&key))
+                {
+                    // The preload's key alone does not show that its byte
+                    // budget admitted the entire versioned text.
+                    born_with = active_skill_ids
+                        .iter()
+                        .flatten()
+                        .zip(&preloaded_skill_sections)
+                        .any(|(key, section)| guidance.matches_rendering(key, section));
+                } else if let Some(engine) = skill_engine.as_ref() {
+                    // A guidance that does not resolve never fails a build:
+                    // the session is then owed it at a run start, which
+                    // records the reason if it still does not resolve.
+                    match engine.resolve_and_render(std::slice::from_ref(&key)).await {
+                        Ok(resolved) => {
+                            if let Some(skill) = resolved.into_iter().find(|skill| {
+                                guidance.matches_rendering(&skill.key, &skill.rendered_body)
+                            }) {
+                                preloaded_skill_sections.push(skill.rendered_body);
+                                active_skill_ids
+                                    .get_or_insert_with(Vec::new)
+                                    .push(skill.key);
+                                born_with = true;
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                session_id = %session.id(),
+                                guidance = guidance.name(),
+                                error = %error,
+                                "the text of a guidance did not resolve for the first prompt"
+                            );
+                        }
+                    }
+                }
+            }
+            match session.observe_guidance_at_build(
+                &guidance,
+                applicable,
+                fresh_guidance_build,
+                born_with,
+                guidance_road,
+            ) {
+                Ok(_) => {
+                    if applicable {
+                        product_guidance.push(guidance);
+                    }
+                }
+                Err(error) => {
+                    // A guidance state that cannot be read is not a reason
+                    // to refuse the session; nothing is given from it.
+                    tracing::warn!(
+                        session_id = %session.id(),
+                        guidance = guidance.name(),
+                        error = %error,
+                        "the session's guidance state could not be read; no guidance is matched"
+                    );
+                }
+            }
+        }
 
         // 12. Build system prompt (single canonical path)
         let mut extra_sections: Vec<&str> = Vec::new();
@@ -11317,7 +11989,7 @@ impl AgentFactory {
         {
             extra_sections.push(inventory_section.as_str());
             #[cfg(feature = "skills")]
-            if meerkat_tools::builtin::skills::skill_discovery_tools_composed(&tools.tools()) {
+            if meerkat_tools::builtin::skills::skill_discovery_tools_composed(&prompt_tool_defs) {
                 extra_sections.push(meerkat_tools::builtin::skills::SKILL_DISCOVERY_TOOL_GUIDANCE);
             }
         }
@@ -11725,22 +12397,40 @@ impl AgentFactory {
         // The provider-neutral reasoning effort level is judged against the
         // route of the client this build made, with the catalog row of the
         // model as its backend serves it. A build that carries no level
-        // reads neither.
+        // reads neither. A level source that cannot be read now is brought
+        // up to date once before the level is refused for it, as at a run's
+        // start, and the level is judged again on what it then states.
         if build_config
             .provider_params
             .as_ref()
             .is_some_and(|params| params.reasoning_effort.is_some())
         {
-            validate_reasoning_effort_for_route(
-                provider,
-                &model,
-                build_config.provider_params.as_ref(),
-                llm_adapter.reasoning_route().as_ref(),
-                registry
-                    .profile_witness_for_identity(config, &resolved_llm_identity)
-                    .and_then(|witness| witness.catalog_capabilities()),
-            )
-            .map_err(BuildAgentError::ReasoningEffortRefused)?;
+            let judge = || {
+                validate_reasoning_effort_for_route(
+                    provider,
+                    &model,
+                    build_config.provider_params.as_ref(),
+                    llm_adapter.reasoning_route().as_ref(),
+                    registry
+                        .profile_witness_for_identity(config, &resolved_llm_identity)
+                        .and_then(|witness| witness.catalog_capabilities()),
+                )
+            };
+            let judged = match judge() {
+                Err(refusal) if refusal.reason.is_transient() => {
+                    llm_adapter.refresh_reasoning_effort_source().await;
+                    judge()
+                }
+                judged => judged,
+            };
+            judged.map_err(|mut refusal| {
+                if refusal.reason.is_transient() {
+                    let diagnostics = llm_adapter.on_reasoning_effort_unavailable();
+                    refusal.cause = diagnostics.cause;
+                    refusal.not_before = diagnostics.not_before;
+                }
+                BuildAgentError::ReasoningEffortRefused(refusal)
+            })?;
         }
         if let Some(params) = build_config.provider_params.clone() {
             builder = builder.provider_params(params);
@@ -11848,7 +12538,10 @@ impl AgentFactory {
             });
         }
 
-        // 12c. Wire compactor (when session-compaction is enabled)
+        // 12c. Wire compactor (when session-compaction is enabled), and with
+        // it the agent's handover tool, `memory_handover`, whether or not the
+        // build has a memory store. A build whose host names the native tools
+        // it keeps and does not name the tool leaves it out after this step.
         #[cfg(feature = "session-compaction")]
         {
             let compactor = Arc::new(meerkat_session::DefaultCompactor::new(
@@ -11862,6 +12555,16 @@ impl AgentFactory {
                 ),
             ));
             builder = builder.compactor(compactor);
+            let handover_dispatcher =
+                meerkat_session::CompactionHandoverDispatcher::for_session(session_id.clone());
+            let gateway = meerkat_core::ToolGatewayBuilder::new()
+                .add_dispatcher(tools)
+                .add_dispatcher(Arc::new(handover_dispatcher))
+                .build()
+                .map_err(|e| {
+                    BuildAgentError::Config(format!("Failed to compose the handover tool: {e}"))
+                })?;
+            tools = Arc::new(gateway);
         }
         // Host-supplied summary curator: substitutes summary content
         // production only; the trigger/rebuild stay with the compactor above.
@@ -11873,6 +12576,9 @@ impl AgentFactory {
         if let Some(engine) = skill_engine {
             builder = builder.with_skill_engine(engine);
         }
+        // The product guidance this build matched: the agent gives each one
+        // that its session is owed at the next fresh run start.
+        builder = builder.with_product_guidance(product_guidance, guidance_road);
 
         // 12e. Wire shared event tap (shared with LLM adapter)
         builder = builder.with_event_tap(event_tap);
@@ -11958,9 +12664,35 @@ impl AgentFactory {
             builder = builder.with_completion_enrichment(enrichment);
         }
 
+        // 12h-kept. A host that named the native tools it keeps gets the
+        // composed dispatcher without the runtime's other native tools. This
+        // is the one place: every native family is composed above it (the
+        // builtins, comms, the scheduler, WorkGraph, the mob surface, memory),
+        // and everything below reads the dispatcher as it is left here: the
+        // deferred catalog's control tools, the declared deny list's check,
+        // the grant gate, the prepared surface the host decides and the
+        // finished agent. A build narrower than its configuration is said in
+        // the log, once, with the names left out.
+        if let Some(kept) = kept_native_tools {
+            let left_out = crate::kept_native_tools::names_left_out(tools.as_ref(), &kept);
+            if !left_out.is_empty() {
+                tracing::warn!(
+                    target: crate::kept_native_tools::LEFT_OUT_LOG_TARGET,
+                    session_id = %session_id,
+                    left_out = %left_out.join(", "),
+                    "this build is composed without native tools its configuration mounts: \
+                     its host's recorded tool surface does not name them"
+                );
+            }
+            tools = Arc::new(crate::kept_native_tools::KeptNativeTools::new(tools, kept));
+        }
+
         let mut hoisted_control_visibility_provider: Option<Arc<CatalogControlVisibilityProvider>> =
             None;
-        if CatalogControlDispatcher::should_compose_for(tools.as_ref()) {
+        if crate::inline_by_choice::composes_catalog_control_plane(
+            &build_config.tool_discovery,
+            tools.as_ref(),
+        ) {
             let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
             let control_dispatcher = Arc::new(CatalogControlDispatcher::new(
                 Arc::clone(&tools),
@@ -12437,6 +13169,10 @@ impl AgentFactory {
                         ..
                     }
                 )) => {
+                    // The build goes on without this target: whatever was
+                    // stated for its failure belongs to no error the build
+                    // returns.
+                    self.take_auth_failure_detail();
                     skipped.push(meerkat_core::AgentLlmFallbackSkippedTarget::new(
                         identity,
                         meerkat_core::model_fallback::ModelFallbackSkipReason::AuthUnavailable,
@@ -12865,7 +13601,7 @@ impl AgentFactory {
                         // `rkat auth login`, server-side OAuth completion, etc.)
                         // are read during resolve_binding.
                         #[allow(unused_mut)]
-                        let mut env = self.host_resolver_environment();
+                        let mut env = self.returned_failure_resolver_environment();
                         #[cfg(not(target_arch = "wasm32"))]
                         {
                             if let Some(persistence) = self
@@ -12897,6 +13633,9 @@ impl AgentFactory {
                         let mut first_resolution_error: Option<
                             meerkat_llm_core::provider_runtime::ProviderAuthError,
                         > = None;
+                        // What the provider runtime stated for
+                        // `first_resolution_error`.
+                        let mut first_resolution_detail = None;
                         let mut resolved = None;
                         let candidates = Self::resolve_realm_binding_candidates_for_provider(
                             config,
@@ -12908,6 +13647,7 @@ impl AgentFactory {
                             BuildAgentError::LlmClient(FactoryError::ConnectionTarget(e))
                         })?;
                         for target in candidates {
+                            self.take_auth_failure_detail();
                             let resolved_auth_binding = target.auth_binding.clone();
                             let lease_auth_binding = if resolved_auth_binding.is_env_default()
                                 && !explicit_auth_binding
@@ -12966,12 +13706,19 @@ impl AgentFactory {
                                     ));
                                 }
                                 Err(err) => {
-                                    first_resolution_error.get_or_insert(err);
+                                    let stated = self.take_auth_failure_detail();
+                                    if first_resolution_error.is_none() {
+                                        first_resolution_error = Some(err);
+                                        first_resolution_detail = stated;
+                                    }
                                     if explicit_auth_binding {
                                         break;
                                     }
                                 }
                             }
+                        }
+                        if resolved.is_none() {
+                            self.restate_auth_failure_detail(first_resolution_detail);
                         }
                         let (connection, resolved_auth_binding, lease_auth_binding, resolved_model) =
                             resolved.ok_or_else(|| {
@@ -13088,19 +13835,13 @@ impl AgentFactory {
                                     BuildAgentError::LlmClient(FactoryError::ClientBuild(e))
                                 })?
                         } else {
-                            provider_registry
-                                .build_text_client(text_target)
-                                .map_err(|e| {
-                                    BuildAgentError::LlmClient(FactoryError::ClientBuild(e))
-                                })?
+                            build_text_client_or_account_refusal(&provider_registry, text_target)
+                                .map_err(BuildAgentError::LlmClient)?
                         }
                         #[cfg(not(feature = "openai-realtime"))]
                         {
-                            provider_registry
-                                .build_text_client(text_target)
-                                .map_err(|e| {
-                                    BuildAgentError::LlmClient(FactoryError::ClientBuild(e))
-                                })?
+                            build_text_client_or_account_refusal(&provider_registry, text_target)
+                                .map_err(BuildAgentError::LlmClient)?
                         }
                     }
                 }
@@ -14006,6 +14747,9 @@ mod tests {
         let authority = unsafe {
             core_agent_factory_parent_tool_composition_authority_new(
                 agent_factory_policy_bridge_token(),
+                None,
+                meerkat_core::SessionId::new(),
+                meerkat_core::SessionBuildIntent::Mint,
                 None,
             )
         }
@@ -16742,33 +17486,36 @@ mod tests {
             )
             .expect("an entry beside the prompt");
 
-        for (target, build, config) in [
-            (
-                "a leading-prefix-only model",
+        // A wire that carries one leading System row takes no entry: the
+        // resumed build is refused.
+        let Err(error) = factory
+            .build_agent(resume("gpt-5.5", beside_the_prompt), &chatgpt_config)
+            .await
+        else {
+            panic!("a resumed build on the ChatGPT backend must be refused");
+        };
+        assert!(
+            matches!(
+                &error,
+                BuildAgentError::Config(message)
+                    if message.contains("cannot represent the operator-instruction entries")
+            ),
+            "unexpected build error on the ChatGPT backend: {error}"
+        );
+
+        // A model that lowers System rows only inside the leading prefix
+        // resumes a session whose own entry stands after a conversation row:
+        // its request places the entry there.
+        factory
+            .build_agent(
                 resume(
                     "custom-prefix-model",
                     after_conversation("custom-prefix-model"),
                 ),
                 &api_config,
-            ),
-            (
-                "the ChatGPT backend",
-                resume("gpt-5.5", beside_the_prompt),
-                &chatgpt_config,
-            ),
-        ] {
-            let Err(error) = factory.build_agent(build, config).await else {
-                panic!("a resumed build on {target} must be refused");
-            };
-            assert!(
-                matches!(
-                    &error,
-                    BuildAgentError::Config(message)
-                        if message.contains("cannot represent the operator-instruction entries")
-                ),
-                "unexpected build error on {target}: {error}"
-            );
-        }
+            )
+            .await
+            .expect("a leading-prefix-only model resumes the session");
 
         factory
             .build_agent(
@@ -17208,21 +17955,31 @@ mod tests {
             tools
         }
 
+        /// `tools` and the handover tool, sorted: a build that can be
+        /// compacted offers `memory_handover` beside whatever else it
+        /// offers, so the lists below hold it where the facade is built
+        /// with compaction.
+        fn with_the_handover_tool(tools: &[&str]) -> Vec<String> {
+            let mut tools: Vec<String> = tools.iter().map(|tool| (*tool).to_string()).collect();
+            if cfg!(feature = "session-compaction") {
+                tools.push(meerkat_core::COMPACTION_HANDOVER_TOOL_NAME.to_string());
+            }
+            tools.sort();
+            tools
+        }
+
         /// A build whose base is its own MCP adapter keeps its first-turn
         /// tool list with a host tool in the slot, the catalog's two control
         /// tools included, and gains the one tool. Without the slot the
         /// build is the build it was before the slot existed: the control
-        /// tools and nothing of the server inline (its tools are deferred
-        /// catalog entries).
+        /// tools, the handover tool and nothing of the server inline (its
+        /// tools are deferred catalog entries).
         #[tokio::test]
         async fn a_host_tool_joins_a_build_whose_base_is_its_mcp_adapter() {
             let without = first_turn(vec![fixture_server()], None, None).await;
             assert_eq!(
                 without.tools,
-                vec![
-                    "tool_catalog_load".to_string(),
-                    "tool_catalog_search".to_string()
-                ],
+                with_the_handover_tool(&["tool_catalog_load", "tool_catalog_search"]),
                 "a build without the slot lists what it listed before the slot existed"
             );
             assert!(without.catalog_guidance);
@@ -17242,20 +17999,21 @@ mod tests {
         }
 
         /// A build whose base is the empty dispatcher is not exact with or
-        /// without a host tool: it offers the host's tool alone, and the
-        /// catalog's control tools are not composed for it.
+        /// without a host tool: beside the handover tool it offers the
+        /// host's tool alone, and the catalog's control tools are not
+        /// composed for it.
         #[tokio::test]
         async fn a_host_tool_joins_a_build_whose_base_is_empty() {
             let without = first_turn(Vec::new(), None, None).await;
             assert_eq!(
                 without.tools,
-                Vec::<String>::new(),
+                with_the_handover_tool(&[]),
                 "a build without the slot lists what it listed before the slot existed"
             );
             assert!(!without.catalog_guidance);
 
             let with = first_turn(Vec::new(), None, Some(HostTool::dispatcher(true))).await;
-            assert_eq!(with.tools, vec![HOST_TOOL.to_string()]);
+            assert_eq!(with.tools, with_the_handover_tool(&[HOST_TOOL]));
             assert!(!with.catalog_guidance);
         }
 
@@ -17308,10 +18066,7 @@ mod tests {
             .await;
             assert_eq!(
                 without.tools,
-                vec![
-                    "tool_catalog_load".to_string(),
-                    "tool_catalog_search".to_string()
-                ]
+                with_the_handover_tool(&["tool_catalog_load", "tool_catalog_search"])
             );
             assert_eq!(with.tools, with_host_tool(&without.tools));
             assert_eq!(
@@ -17529,6 +18284,9 @@ mod tests {
             let authority = unsafe {
                 core_agent_factory_parent_tool_composition_authority_new(
                     agent_factory_policy_bridge_token(),
+                    None,
+                    parent.session().id().clone(),
+                    meerkat_core::SessionBuildIntent::Mint,
                     None,
                 )
             }
@@ -27281,6 +28039,81 @@ mod tests {
         );
     }
 
+    /// A session built over bindings its machine prepared is offered
+    /// `acknowledge_arrival`: the factory attaches that session's own
+    /// acknowledgement authority, read from those bindings. A standalone
+    /// build of the same factory has no runtime that holds its arrivals, and
+    /// is not offered the tool; the send tools stay as they were in both.
+    #[cfg(all(feature = "comms", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn a_session_over_machine_prepared_bindings_is_offered_the_acknowledgement_tool() {
+        let temp = tempfile::tempdir().unwrap();
+        let visible_names = |agent: &DynAgent| -> Vec<String> {
+            agent
+                .tool_scope()
+                .visible_tools()
+                .iter()
+                .map(|tool| tool.name.to_string())
+                .collect()
+        };
+        let build_for = |mode: meerkat_core::RuntimeBuildMode, session: Option<Session>| {
+            let mut build = AgentBuildConfig::new("gpt-5.4");
+            build.llm_client_override = Some(Arc::new(meerkat_client::TestClient::default()));
+            build.resume_session = session;
+            build.runtime_build_mode = mode;
+            build.override_builtins = ToolCategoryOverride::Disable;
+            build
+        };
+        let factory_with = |name: &str| {
+            AgentFactory::new(temp.path().join(name))
+                .builtins(false)
+                .with_comms_runtime(Arc::new(
+                    meerkat_comms::CommsRuntime::inproc_only(&format!(
+                        "{name}-{}",
+                        meerkat_core::SessionId::new()
+                    ))
+                    .unwrap(),
+                ))
+        };
+
+        let session = Session::new();
+        let runtime = meerkat_runtime::MeerkatMachine::ephemeral();
+        let bindings = runtime
+            .prepare_bindings(session.id().clone())
+            .await
+            .expect("session runtime bindings");
+        let owned = factory_with("session-owned")
+            .build_agent(
+                build_for(
+                    meerkat_core::RuntimeBuildMode::SessionOwned(bindings),
+                    Some(session),
+                ),
+                &Config::default(),
+            )
+            .await
+            .expect("session-owned build should succeed");
+        let names = visible_names(&owned);
+        assert!(
+            names.contains(&"acknowledge_arrival".to_string()),
+            "a session over machine-prepared bindings can acknowledge: {names:?}"
+        );
+        assert!(names.contains(&"send_message".to_string()), "{names:?}");
+
+        let standalone = factory_with("standalone")
+            .build_agent(
+                build_for(meerkat_core::RuntimeBuildMode::StandaloneEphemeral, None),
+                &Config::default(),
+            )
+            .await
+            .expect("standalone build should succeed");
+        let names = visible_names(&standalone);
+        assert!(
+            !names.contains(&"acknowledge_arrival".to_string()),
+            "a standalone build holds no acknowledgement authority: {names:?}"
+        );
+        assert!(names.contains(&"send_message".to_string()), "{names:?}");
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn image_planner_derives_scoped_target_realtime_capability() {
@@ -28135,6 +28968,34 @@ auth_profile = "openai_key"
         );
     }
 
+    /// A build's tool discovery choice survives the deferred-session round
+    /// trip through `SessionBuildOptions`. Every member of a mob takes this
+    /// hop: its build reaches the factory as the build options of a session
+    /// request. A mode and a pinned name come back as they went in, and a
+    /// build that states nothing comes back stating nothing.
+    #[test]
+    fn a_tool_discovery_choice_survives_the_session_build_options_round_trip() {
+        let mut stated =
+            meerkat_core::ToolDiscovery::with_mode(Some(meerkat_core::ToolDiscoveryMode::Deferred));
+        stated.inline.insert("orders_lookup");
+        for choice in [stated, meerkat_core::ToolDiscovery::default()] {
+            let mut build = AgentBuildConfig::new("claude-sonnet-4-5");
+            build.tool_discovery = choice.clone();
+            let options = build.to_session_build_options();
+            assert_eq!(
+                options.tool_discovery, choice,
+                "the build options carry the build's choice"
+            );
+
+            let mut rebuilt = AgentBuildConfig::new("claude-sonnet-4-5");
+            rebuilt.apply_session_build_options(&options);
+            assert_eq!(
+                rebuilt.tool_discovery, choice,
+                "a build made from the build options carries the choice they hold"
+            );
+        }
+    }
+
     #[test]
     fn resumed_self_hosted_binding_overrides_current_registry_server() {
         let temp = tempfile::tempdir().unwrap();
@@ -28369,6 +29230,8 @@ auth_profile = "openai_key"
                 Vec::new(),
                 false,
                 None,
+                meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                &meerkat_core::ToolDiscovery::default(),
             )
             .await
             .expect("dispatcher should build with blob store");
@@ -28432,6 +29295,8 @@ auth_profile = "openai_key"
                 Vec::new(),
                 false,
                 None,
+                meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                &meerkat_core::ToolDiscovery::default(),
             )
             .await
             .expect("dispatcher should build without blob store");
@@ -28492,6 +29357,8 @@ auth_profile = "openai_key"
                 Vec::new(),
                 false,
                 None,
+                meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                &meerkat_core::ToolDiscovery::default(),
             )
             .await
             .expect("shell-only builtin composition should succeed");
@@ -28514,6 +29381,84 @@ auth_profile = "openai_key"
         assert_eq!(
             visible_names, expected_names,
             "shell-only builtin composition without a durable job runtime must expose exactly the four standard shell tools, no monitor_start, while preserving the external dispatcher unchanged"
+        );
+    }
+
+    /// What the built-ins switch brings is listed once
+    /// ([`BUILTINS_SWITCH_TOOL_FAMILIES`]). A build with the switch on, on
+    /// a host that can switch models, offers the model switch tool beside
+    /// the task and utility tools, and offers no tool outside the listed
+    /// families; with the switch off it offers none of them. A caller that
+    /// turns the switch on for single tools denies by that list, so a tool
+    /// the switch came to offer without being listed would reach such a
+    /// member unasked.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn the_builtins_switch_offers_no_tool_outside_its_listed_families() {
+        let temp = tempfile::tempdir().unwrap();
+        let factory = AgentFactory::new(temp.path().join("sessions"));
+        let offered = |builtins: bool| {
+            let factory = &factory;
+            async move {
+                let ops_lifecycle: Arc<dyn OpsLifecycleRegistry> =
+                    Arc::new(RuntimeOpsLifecycleRegistry::new());
+                let dispatcher = factory
+                    .build_tool_dispatcher_for_agent_with_overrides(
+                        &Config::default(),
+                        None,
+                        builtins,
+                        false,
+                        None,
+                        None,
+                        SessionId::new().to_string(),
+                        ops_lifecycle,
+                        None,
+                        None,
+                        None,
+                        None,
+                        ToolCategoryOverride::Inherit,
+                        None,
+                        ToolCategoryOverride::Inherit,
+                        Some(Arc::new(
+                            meerkat_core::session::model_routing_handoff_staging::ModelRoutingHandoffStagingSlot::new(),
+                        )),
+                        vec!["model-one".to_owned(), "model-two".to_owned()],
+                        true,
+                        None,
+                        meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                        &meerkat_core::ToolDiscovery::default(),
+                    )
+                    .await
+                    .expect("the builtin composition should succeed");
+                dispatcher
+                    .tools()
+                    .iter()
+                    .map(|tool| tool.name.as_str().to_string())
+                    .collect::<std::collections::BTreeSet<String>>()
+            }
+        };
+        let on = offered(true).await;
+        let off = offered(false).await;
+        assert!(
+            off.is_empty(),
+            "with the switch off nothing is offered: {off:?}"
+        );
+        let listed: std::collections::BTreeSet<&str> = BUILTINS_SWITCH_TOOL_FAMILIES
+            .iter()
+            .filter_map(|family| tool_family_names(family))
+            .flatten()
+            .collect();
+        assert!(
+            on.contains("datetime") && on.contains("brain_swap"),
+            "the switch offers the utility tools and, on a host that can switch models, the model switch tool: {on:?}"
+        );
+        let unlisted: Vec<&String> = on
+            .iter()
+            .filter(|name| !listed.contains(name.as_str()))
+            .collect();
+        assert!(
+            unlisted.is_empty(),
+            "the built-ins switch offers tools its list of families does not name: {unlisted:?}"
         );
     }
 
@@ -28551,6 +29496,8 @@ auth_profile = "openai_key"
                 Vec::new(),
                 false,
                 None,
+                meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                &meerkat_core::ToolDiscovery::default(),
             )
             .await
             .expect("shell-only composition should succeed");
@@ -28628,6 +29575,8 @@ auth_profile = "openai_key"
                 Vec::new(),
                 false,
                 None,
+                meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                &meerkat_core::ToolDiscovery::default(),
             )
             .await
             .expect("shell-only composition should succeed");
@@ -28651,12 +29600,148 @@ auth_profile = "openai_key"
         );
     }
 
+    /// The limits a host gives its factory reach the composed shell tool:
+    /// the session's limit through its shell configuration, the others
+    /// through its durable job runtime. Shown with the session's limit and
+    /// the queue's bound: with room for one operation and nothing allowed to
+    /// wait, a second background call is refused, where the defaults (10 at
+    /// once, 100 waiting) would run it. A factory that was given no limits
+    /// builds with those defaults.
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn factory_shell_tool_honors_the_hosts_shell_limits() {
+        struct NoDelivery;
+
+        #[async_trait::async_trait]
+        impl meerkat_tools::builtin::shell::ShellJobDeliveryProjector for NoDelivery {
+            async fn project_job(&self, _job_id: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let project_root = temp.path().join("workspace");
+        tokio::fs::create_dir_all(&project_root).await.unwrap();
+        let unset = AgentFactory::new(temp.path().join("sessions")).project_root(&project_root);
+        assert_eq!(
+            unset.shell_limits(),
+            &meerkat_tools::builtin::shell::ShellHostLimits::default(),
+            "a factory that was given no limits holds the defaults"
+        );
+        let mut limits = meerkat_tools::builtin::shell::ShellHostLimits::default();
+        limits.max_concurrent_processes = 1;
+        limits.jobs.max_queued_jobs = 0;
+        let factory = unset.with_shell_limits(limits.clone());
+        assert_eq!(factory.shell_limits(), &limits);
+        let ops_lifecycle: Arc<dyn OpsLifecycleRegistry> =
+            Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let session_id = SessionId::new();
+        let durable = meerkat_tools::builtin::shell::DurableShellJobRuntime::new(
+            "limits-realm",
+            session_id.clone(),
+            Arc::new(
+                meerkat_jobs::SqliteDetachedJobStore::open(temp.path().join("jobs.db")).unwrap(),
+            ),
+            Arc::new(meerkat_store::FsBlobStore::new(temp.path().join("blobs"))),
+            Arc::new(NoDelivery),
+        )
+        .unwrap();
+
+        let mut effective_config = Config::default();
+        effective_config.shell.program = "sh".to_string();
+
+        let dispatcher = factory
+            .build_tool_dispatcher_for_agent_with_overrides(
+                &effective_config,
+                None,
+                false,
+                true,
+                None,
+                None,
+                session_id.to_string(),
+                ops_lifecycle,
+                None,
+                None,
+                None,
+                None,
+                ToolCategoryOverride::Inherit,
+                None,
+                ToolCategoryOverride::Inherit,
+                None,
+                Vec::new(),
+                false,
+                Some(durable),
+                meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                &meerkat_core::ToolDiscovery::default(),
+            )
+            .await
+            .expect("shell composition with a durable job runtime should succeed");
+
+        let holder_json = serde_json::value::RawValue::from_string(
+            r#"{"command":"while [ ! -e release ]; do sleep 0.05; done","background":true}"#
+                .to_string(),
+        )
+        .unwrap();
+        dispatcher
+            .dispatch(ToolCallView {
+                id: "shell-limits-holder",
+                name: "shell",
+                args: &holder_json,
+            })
+            .await
+            .expect("the first background call takes the session's one place");
+
+        let second_json = serde_json::value::RawValue::from_string(
+            r#"{"command":"true","background":true}"#.to_string(),
+        )
+        .unwrap();
+        let refused = dispatcher
+            .dispatch(ToolCallView {
+                id: "shell-limits-second",
+                name: "shell",
+                args: &second_json,
+            })
+            .await;
+        std::fs::write(project_root.join("release"), "").unwrap();
+        let refused = match refused {
+            Err(refused) => refused.to_string(),
+            Ok(outcome) => panic!(
+                "the host's limits (one operation at once, nothing waits) must reach the \
+                 composed shell tool; the call was admitted: {}",
+                outcome.result.text_content()
+            ),
+        };
+        assert!(
+            refused.contains("does not wait for a slot"),
+            "the refusal is the limit's: {refused}"
+        );
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::panic)]
     mod prepared_controller;
 }
 
 impl AgentFactory {
+    /// The secret slots a session's shell launches with: the names the
+    /// host's policy granted it, the custody that grant named, and the host
+    /// variables this host lets such a launch inherit. A session with no
+    /// grant, or a grant of no slot, gets none of it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn shell_secret_slots_for(
+        &self,
+        grant: Option<meerkat_core::auth::ShellSecretSlotGrant>,
+    ) -> meerkat_tools::builtin::shell::ShellSecretSlots {
+        let Some(grant) = grant.filter(|grant| !grant.slots.is_empty()) else {
+            return meerkat_tools::builtin::shell::ShellSecretSlots::default();
+        };
+        let mut slots = meerkat_tools::builtin::shell::ShellSecretSlots::default();
+        slots.declared = grant.slots;
+        slots.inherit = self.shell_secret_slot_inherit.clone();
+        slots.custody = Some(grant.custody);
+        slots
+    }
+
     /// Build the base tool dispatcher.
     ///
     /// `effective_builtins` and `effective_shell` override the factory-level
@@ -28688,6 +29773,8 @@ impl AgentFactory {
         brain_swap_models: Vec<String>,
         brain_swap_realization_host_ready: bool,
         durable_shell_runtime: Option<meerkat_tools::builtin::shell::DurableShellJobRuntime>,
+        shell_secret_slots: meerkat_tools::builtin::shell::ShellSecretSlots,
+        tool_discovery: &meerkat_core::ToolDiscovery,
     ) -> Result<Arc<dyn AgentToolDispatcher>, BuildAgentError> {
         let compose_image_generation =
             image_generation_visibility.resolve(false) && image_generation_machine.is_some();
@@ -28702,7 +29789,9 @@ impl AgentFactory {
             && !compose_web_search
         {
             // No builtins - return the external tools if provided, otherwise empty.
-            return Ok(external.unwrap_or_else(|| Arc::new(EmptyToolDispatcher)));
+            return Ok(
+                external.unwrap_or_else(|| EmptyToolDispatcher::for_tool_discovery(tool_discovery))
+            );
         }
 
         // Create a task store.
@@ -28723,10 +29812,12 @@ impl AgentFactory {
         // Create shell config if shell is enabled. The loaded config's
         // `[shell]` vocabulary (program, timeout, security mode/patterns) is
         // projected through `ShellConfig::from_defaults`; `ShellConfig::default`
-        // only ever sees the embedded template defaults.
+        // only ever sees the embedded template defaults. The session's limit
+        // on running operations is the host's, not the section's.
         let shell_config = if effective_shell {
             let project_root = self.shell_project_root();
             let mut shell_tool_config = ShellConfig::from_defaults(&config.shell, project_root);
+            shell_tool_config.max_concurrent_processes = self.shell_limits.max_concurrent_processes;
             #[cfg(not(target_arch = "wasm32"))]
             {
                 shell_tool_config.confinement = self.shell_confinement.clone();
@@ -28738,6 +29829,11 @@ impl AgentFactory {
         } else {
             None
         };
+        // The host's limits on waiting jobs and on a mob's and the realm's
+        // processes act only through a durable job runtime, so they are
+        // given to it here.
+        let durable_shell_runtime = durable_shell_runtime
+            .map(|runtime| runtime.with_job_limits(self.shell_limits.jobs.clone()));
 
         // Create builtin tool config. When a non-builtin capability such as
         // image generation or web search needs the composite dispatcher, keep the general
@@ -28772,6 +29868,27 @@ impl AgentFactory {
                 ..Default::default()
             }
         };
+        // The two read-only skill resource tools are off unless a policy
+        // enables them by name. Where this build composes the skill tool
+        // set (the builtin tools are on), a configuration that declares a
+        // skill resource (`[skills.resources]`) enables exactly those two;
+        // the skill discovery tools stay as the build had them. The rule
+        // reads the configuration alone: the tools are composed whether or
+        // not a declaration finds its skill source. A build without the
+        // builtin tools composes neither, and a configuration that declares
+        // nothing changes nothing here.
+        #[cfg(feature = "skills")]
+        let builtin_config = if effective_builtins && !config.skills.resources.is_empty() {
+            BuiltinToolConfig {
+                policy: builtin_config
+                    .policy
+                    .enable_tool(meerkat_tools::builtin::skills::SKILL_LIST_RESOURCES_TOOL_NAME)
+                    .enable_tool(meerkat_tools::builtin::skills::SKILL_READ_RESOURCE_TOOL_NAME),
+                ..builtin_config
+            }
+        } else {
+            builtin_config
+        };
         let skill_engine = effective_builtins.then_some(skill_engine).flatten();
 
         let dispatcher = self
@@ -28795,6 +29912,7 @@ impl AgentFactory {
                 brain_swap_models,
                 brain_swap_realization_host_ready,
                 durable_shell_runtime,
+                shell_secret_slots,
             )
             .await?;
 
@@ -30020,14 +31138,50 @@ mod host_prompt_sections_tests {
     }
 }
 
-#[cfg(all(test, feature = "memory-store-session"))]
+#[cfg(all(test, feature = "memory-store-session", feature = "session-compaction"))]
 mod memory_vocabulary_tests {
     #[test]
     fn memory_tool_names_match_the_memory_family() {
+        let family: Vec<&str> = meerkat_memory::MemorySearchDispatcher::tool_names()
+            .iter()
+            .chain(meerkat_session::CompactionHandoverDispatcher::tool_names())
+            .copied()
+            .collect();
+        assert_eq!(super::MEMORY_TOOL_NAMES, family);
+    }
+
+    /// The memory switch's names are the memory family's without the tools
+    /// of the dispatcher a build mounts with its compactor, and no other
+    /// family's switch names differ from its names.
+    #[test]
+    fn the_memory_switch_names_leave_out_what_the_compactor_mounts() {
+        let with_the_compactor = meerkat_session::CompactionHandoverDispatcher::tool_names();
         assert_eq!(
-            super::MEMORY_TOOL_NAMES,
-            meerkat_memory::MemorySearchDispatcher::tool_names()
+            with_the_compactor,
+            [meerkat_core::COMPACTION_HANDOVER_TOOL_NAME],
+            "the dispatcher a build mounts with its compactor names the one tool left out"
         );
+        for (source, names) in super::builtin_tool_vocabulary() {
+            let meerkat_core::ToolVocabularySource::Family(family) = source else {
+                continue;
+            };
+            let switch_names = super::tool_family_switch_names(&family);
+            let expected: Vec<&str> = if family == "memory" {
+                names
+                    .iter()
+                    .copied()
+                    .filter(|name| !with_the_compactor.contains(name))
+                    .collect()
+            } else {
+                names.clone()
+            };
+            assert_eq!(switch_names, Some(expected), "family {family}");
+        }
+        assert_eq!(
+            super::tool_family_switch_names("memory"),
+            Some(vec!["memory_search"])
+        );
+        assert_eq!(super::tool_family_switch_names("no_such_family"), None);
     }
 }
 
@@ -30035,6 +31189,7 @@ mod memory_vocabulary_tests {
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod prepared_agent_tests {
     use super::*;
+    use meerkat_core::ToolDef;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct NeverLlm;
@@ -30477,6 +31632,447 @@ mod prepared_agent_tests {
             Err(other) => panic!("unexpected refusal: {other}"),
         }
         assert_eq!(refusing.decided.lock().unwrap().len(), 1);
+    }
+
+    /// A gate whose host names the native tools it keeps (`None`: it names
+    /// none, as a gate without the method does). It records the surfaces it
+    /// decided.
+    struct KeepingGate {
+        keeps: Option<meerkat_core::ToolNameSet>,
+        decided: std::sync::Mutex<Vec<PreparedToolSurface>>,
+    }
+
+    impl KeepingGate {
+        fn keeping(keeps: Option<meerkat_core::ToolNameSet>) -> Self {
+            Self {
+                keeps,
+                decided: Default::default(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl meerkat_core::ToolSurfaceGate for KeepingGate {
+        async fn decide(
+            &self,
+            surface: &PreparedToolSurface,
+        ) -> Result<ToolSurfaceSelection, meerkat_core::ToolSurfaceRefusal> {
+            self.decided.lock().unwrap().push(surface.clone());
+            Ok(selection("host", surface))
+        }
+
+        async fn mounted_native_tools(
+            &self,
+        ) -> Result<Option<meerkat_core::ToolNameSet>, meerkat_core::ToolSurfaceRefusal> {
+            Ok(self.keeps.clone())
+        }
+    }
+
+    /// Four tools a host supplies: a callback tool, a registered bundle's
+    /// tool, an MCP server's tool and a tool that states no provenance.
+    struct HostSupplied(Arc<[Arc<ToolDef>]>);
+
+    const HOST_SUPPLIED: [&str; 4] = [
+        "host_callback_tool",
+        "host_bundle_tool",
+        "host_mcp_tool",
+        "host_unowned_tool",
+    ];
+
+    impl HostSupplied {
+        fn dispatcher() -> Arc<dyn AgentToolDispatcher> {
+            let schema = || serde_json::json!({"type": "object", "properties": {}});
+            let owned = |name: &str, kind: meerkat_core::ToolSourceKind| {
+                Arc::new(
+                    ToolDef::new(name, "a tool its host supplies", schema())
+                        .with_provenance(meerkat_core::ToolProvenance::new(kind, "host")),
+                )
+            };
+            Arc::new(Self(Arc::from(vec![
+                owned(HOST_SUPPLIED[0], meerkat_core::ToolSourceKind::Callback),
+                owned(HOST_SUPPLIED[1], meerkat_core::ToolSourceKind::RustBundle),
+                owned(HOST_SUPPLIED[2], meerkat_core::ToolSourceKind::Mcp),
+                Arc::new(ToolDef::new(
+                    HOST_SUPPLIED[3],
+                    "a tool its host supplies",
+                    schema(),
+                )),
+            ])))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AgentToolDispatcher for HostSupplied {
+        fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+            Arc::clone(&self.0)
+        }
+
+        async fn dispatch(
+            &self,
+            call: meerkat_core::ToolCallView<'_>,
+        ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+            Err(meerkat_core::ToolError::not_found(call.name))
+        }
+    }
+
+    /// The names anywhere in a prepared surface: its upper bound, its
+    /// projection and its catalog.
+    fn names_in(surface: &PreparedToolSurface) -> std::collections::BTreeSet<String> {
+        let catalog: Vec<&meerkat_core::ToolIdentity> = match &surface.catalog {
+            meerkat_core::PreparedToolCatalog::Complete(entries) => {
+                entries.iter().map(|entry| &entry.identity).collect()
+            }
+            meerkat_core::PreparedToolCatalog::VisibleOnly => Vec::new(),
+        };
+        surface
+            .tools
+            .iter()
+            .chain(&surface.projected)
+            .chain(catalog)
+            .map(|identity| identity.name.to_string())
+            .collect()
+    }
+
+    /// The surface a gate decided for a gated build that mounts the
+    /// builtins and four tools its host supplies, and what the finished
+    /// agent shows.
+    async fn gated_surface(
+        keeps: Option<meerkat_core::ToolNameSet>,
+    ) -> (PreparedToolSurface, Vec<String>) {
+        let mut build = governed("host", &Arc::new(AtomicUsize::new(0)));
+        build.external_tools = Some(HostSupplied::dispatcher());
+        let gate = KeepingGate::keeping(keeps);
+        let agent = AgentFactory::minimal()
+            .builtins(true)
+            .build_agent_through_surface_gate(build, &Config::default(), &gate)
+            .await
+            .expect("the gated build is finished under its selection");
+        let decided = gate.decided.lock().unwrap().clone();
+        assert_eq!(decided.len(), 1, "decided once");
+        let mut visible: Vec<String> = agent
+            .visible_tool_defs()
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        visible.sort_unstable();
+        (decided.into_iter().next().unwrap(), visible)
+    }
+
+    #[cfg(all(feature = "skills", feature = "workgraph"))]
+    #[tokio::test]
+    async fn work_order_guidance_follows_the_native_tools_the_host_keeps() {
+        let temp = tempfile::tempdir().unwrap();
+        let factory = AgentFactory::new(temp.path().join("sessions"));
+        let config = Config::default();
+        let offer = meerkat_workgraph::WorkOrderToolContract::Offer.name();
+        let evidence = meerkat_workgraph::WorkGraphToolContract::AddEvidence.name();
+        for (keep_orders, keep_evidence) in [(false, true), (true, false), (true, true)] {
+            let mut build = governed("host", &Arc::new(AtomicUsize::new(0)));
+            build.override_builtins = ToolCategoryOverride::Disable;
+            build.override_workgraph = ToolCategoryOverride::Enable;
+            build.realm_id = Some(meerkat_core::RealmId::parse("dev").unwrap());
+            build.workgraph_namespace_grant =
+                Some(meerkat_core::WorkGraphNamespaceGrant::new("dev", "default").unwrap());
+            let graph = meerkat_workgraph::WorkGraphService::new(Arc::new(
+                meerkat_workgraph::MemoryWorkGraphStore::new(),
+            ));
+            build.workgraph_tools = Some(Arc::new(
+                meerkat_workgraph::WorkGraphToolSurface::new(graph).with_order_tools(),
+            ));
+            let mut kept = meerkat_core::ToolNameSet::new();
+            kept.insert("workgraph_get");
+            if keep_orders {
+                use meerkat_workgraph::WorkOrderToolContract::{Sever, Withdraw};
+                for name in meerkat_workgraph::work_order_tool_names() {
+                    if name != Withdraw.name() && name != Sever.name() {
+                        kept.insert(name);
+                    }
+                }
+            }
+            if keep_evidence {
+                kept.insert(evidence);
+            }
+            let gate = KeepingGate::keeping(Some(kept));
+            let agent = factory
+                .build_agent_through_surface_gate(build, &config, &gate)
+                .await
+                .expect("a host-selected workgraph build");
+            let visible = agent.visible_tool_defs();
+            assert!(visible.iter().any(|tool| tool.name == "workgraph_get"));
+            assert_eq!(visible.iter().any(|tool| tool.name == offer), keep_orders);
+            assert_eq!(
+                visible.iter().any(|tool| tool.name == evidence),
+                keep_evidence
+            );
+            let applicable = keep_orders && keep_evidence;
+            let session = agent.session();
+            let Some(meerkat_core::Message::System(prompt)) = session.messages().first() else {
+                panic!("a new session starts with its system prompt");
+            };
+            assert_eq!(
+                prompt
+                    .content
+                    .contains("It applies when your tools include"),
+                applicable,
+            );
+            let state = session.guidance_state().unwrap();
+            let record = state
+                .as_ref()
+                .and_then(|state| state.of(meerkat_workgraph::WORK_ORDER_GUIDANCE_SKILL));
+            assert_eq!(
+                record.map(|record| record.status),
+                applicable.then_some(meerkat_core::SessionGuidanceStatus::Given {
+                    road: meerkat_core::GuidanceRoad::Birth,
+                }),
+            );
+        }
+    }
+
+    /// A gate that names no native tools (every gate before the method
+    /// existed) gets the surface a preparation has that no gate was asked
+    /// about.
+    #[tokio::test]
+    async fn a_gated_build_whose_gate_names_no_native_tools_is_composed_as_an_ungated_one() {
+        let (unnamed, _) = gated_surface(None).await;
+        let mut build = governed("host", &Arc::new(AtomicUsize::new(0)));
+        build.external_tools = Some(HostSupplied::dispatcher());
+        let ungated = AgentFactory::minimal()
+            .builtins(true)
+            .prepare_agent(build, &Config::default())
+            .await
+            .expect("prepared");
+        assert_eq!(
+            &unnamed,
+            ungated.tool_surface(),
+            "a gate that names no native tools changes nothing"
+        );
+        ungated.abort().await;
+    }
+
+    /// A gated build leaves out the native tools its gate does not name:
+    /// they are absent from the surface the gate decides (its upper bound,
+    /// its projection and its catalog) and from what the finished agent
+    /// shows, and every other tool is as in a build whose gate names none.
+    /// A name that is no tool of the build adds nothing.
+    #[tokio::test]
+    async fn a_gated_build_leaves_out_the_native_tools_its_gate_does_not_name() {
+        let (unnamed, visible_unnamed) = gated_surface(None).await;
+        let every = names_in(&unnamed);
+        let native: Vec<String> = unnamed
+            .tools
+            .iter()
+            .filter(|identity| {
+                identity.provenance.as_ref().is_some_and(|provenance| {
+                    provenance.kind == meerkat_core::ToolSourceKind::Builtin
+                })
+            })
+            .map(|identity| identity.name.to_string())
+            .collect();
+        assert!(
+            native.len() >= 2,
+            "the build mounts builtin tools to leave out: {native:?}"
+        );
+        let left_out: std::collections::BTreeSet<String> = native.iter().take(2).cloned().collect();
+
+        let mut keeps: meerkat_core::ToolNameSet = every
+            .iter()
+            .filter(|name| !left_out.contains(*name))
+            .map(String::as_str)
+            .collect();
+        keeps.insert("not_a_tool_of_this_build");
+        let (narrowed, visible_narrowed) = gated_surface(Some(keeps)).await;
+
+        let expected: std::collections::BTreeSet<String> =
+            every.difference(&left_out).cloned().collect();
+        assert_eq!(names_in(&narrowed), expected);
+        for name in &left_out {
+            assert!(visible_unnamed.contains(name), "{name} is shown ungated");
+            assert!(!visible_narrowed.contains(name), "{name} is left out");
+        }
+        let expected_visible: Vec<String> = visible_unnamed
+            .iter()
+            .filter(|name| !left_out.contains(*name))
+            .cloned()
+            .collect();
+        assert_eq!(visible_narrowed, expected_visible);
+
+        // A gate that names every tool of the build leaves nothing out.
+        let all: meerkat_core::ToolNameSet = every.iter().map(String::as_str).collect();
+        let (named_all, _) = gated_surface(Some(all)).await;
+        assert_eq!(named_all, unnamed);
+    }
+
+    /// The gate's set narrows the runtime's own tools only. A gate that
+    /// names nothing at all gets a build without any builtin, and with
+    /// every tool its host supplies: the callback tool, the bundle's tool,
+    /// the MCP server's tool and the tool that states no provenance.
+    #[tokio::test]
+    async fn a_gated_build_keeps_the_tools_its_host_supplies_whatever_its_gate_names() {
+        let (unnamed, _) = gated_surface(None).await;
+        let (narrowed, visible) = gated_surface(Some(meerkat_core::ToolNameSet::new())).await;
+        let names = names_in(&narrowed);
+        for name in HOST_SUPPLIED {
+            assert!(
+                names_in(&unnamed).contains(name),
+                "{name} is composed ungated"
+            );
+            assert!(names.contains(name), "{name} is kept");
+            assert!(visible.iter().any(|shown| shown == name), "{name} is shown");
+        }
+        assert!(
+            !narrowed.tools.iter().any(|identity| {
+                identity.provenance.as_ref().is_some_and(|provenance| {
+                    provenance.kind == meerkat_core::ToolSourceKind::Builtin
+                })
+            }),
+            "no builtin is kept by a gate that names none: {narrowed:?}"
+        );
+    }
+
+    /// One warning a gated build logged for the native tools it left out.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    struct LeftOutWarning {
+        session_id: String,
+        left_out: String,
+    }
+
+    impl tracing::field::Visit for LeftOutWarning {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            match field.name() {
+                "session_id" => self.session_id = format!("{value:?}"),
+                "left_out" => self.left_out = format!("{value:?}"),
+                _ => {}
+            }
+        }
+    }
+
+    /// Keeps every left-out warning logged while it is the subscriber.
+    #[derive(Clone, Default)]
+    struct LeftOutWarnings(Arc<std::sync::Mutex<Vec<LeftOutWarning>>>);
+
+    impl tracing::Subscriber for LeftOutWarnings {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target() == crate::kept_native_tools::LEFT_OUT_LOG_TARGET
+                && *metadata.level() == tracing::Level::WARN
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut warning = LeftOutWarning::default();
+            event.record(&mut warning);
+            self.0.lock().unwrap().push(warning);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// A build composed narrower than its configuration says so: one
+    /// warning for the build, naming its session and the native tools left
+    /// out. A build that leaves nothing out, and a build whose gate names
+    /// no set, log nothing.
+    #[tokio::test]
+    async fn a_gated_build_says_once_which_native_tools_it_left_out() {
+        let warnings = LeftOutWarnings::default();
+        let capture = tracing::Dispatch::new(warnings.clone());
+        // A second registered dispatcher makes callsite interest come from
+        // every dispatcher, so a callsite another thread reached first under
+        // no subscriber still reaches this one.
+        let _anchor = tracing::Dispatch::new(LeftOutWarnings::default());
+        let _guard = tracing::dispatcher::set_default(&capture);
+
+        let (unnamed, _) = gated_surface(None).await;
+        assert!(
+            warnings.0.lock().unwrap().is_empty(),
+            "a gate that names no set leaves nothing out"
+        );
+        let every = names_in(&unnamed);
+        let all: meerkat_core::ToolNameSet = every.iter().map(String::as_str).collect();
+        gated_surface(Some(all)).await;
+        assert!(
+            warnings.0.lock().unwrap().is_empty(),
+            "a gate that names every tool leaves nothing out"
+        );
+
+        let mut native: Vec<String> = unnamed
+            .tools
+            .iter()
+            .filter(|identity| {
+                identity.provenance.as_ref().is_some_and(|provenance| {
+                    provenance.kind == meerkat_core::ToolSourceKind::Builtin
+                })
+            })
+            .map(|identity| identity.name.to_string())
+            .collect();
+        native.sort_unstable();
+        let left_out: Vec<String> = native.into_iter().take(2).collect();
+        let keeps: meerkat_core::ToolNameSet = every
+            .iter()
+            .filter(|name| !left_out.contains(*name))
+            .map(String::as_str)
+            .collect();
+        gated_surface(Some(keeps)).await;
+
+        let seen = warnings.0.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "one warning for the one build: {seen:?}");
+        assert_eq!(seen[0].left_out, left_out.join(", "));
+        assert!(
+            meerkat_core::SessionId::parse(&seen[0].session_id).is_ok(),
+            "the warning names the build's session: {seen:?}"
+        );
+    }
+
+    /// A member whose host names the native tools it keeps, and does not
+    /// name the handover tool (a record made on a runtime that had none),
+    /// is built without it and shows the list it showed before: the surface
+    /// its gate decides and the finished agent's tools are those of the same
+    /// build under a gate that names no set, less that one name. The build
+    /// whose gate names no set has the tool.
+    #[cfg(feature = "session-compaction")]
+    #[tokio::test]
+    async fn a_gated_build_whose_gate_does_not_name_the_handover_tool_shows_its_old_list() {
+        let handover = meerkat_core::COMPACTION_HANDOVER_TOOL_NAME;
+        let (unnamed, visible_unnamed) = gated_surface(None).await;
+        let every = names_in(&unnamed);
+        assert!(
+            every.contains(handover) && visible_unnamed.iter().any(|name| name == handover),
+            "a build whose gate names no set has the handover tool: {visible_unnamed:?}"
+        );
+
+        let keeps: meerkat_core::ToolNameSet = every
+            .iter()
+            .filter(|name| name.as_str() != handover)
+            .map(String::as_str)
+            .collect();
+        let (narrowed, visible) = gated_surface(Some(keeps)).await;
+
+        let old_names: std::collections::BTreeSet<String> = every
+            .iter()
+            .filter(|name| name.as_str() != handover)
+            .cloned()
+            .collect();
+        assert_eq!(
+            names_in(&narrowed),
+            old_names,
+            "the surface the gate decides is the one without the handover tool"
+        );
+        let old_visible: Vec<String> = visible_unnamed
+            .iter()
+            .filter(|name| name.as_str() != handover)
+            .cloned()
+            .collect();
+        assert_eq!(
+            visible, old_visible,
+            "the agent shows the list it showed before the tool existed"
+        );
     }
 
     #[tokio::test]

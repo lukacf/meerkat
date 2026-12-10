@@ -383,22 +383,17 @@ mod tests {
     fn test_verified_archive_default_policy_rejects_unknown_signer() {
         // A validly-signed pack from an unknown signer is rejected under the
         // fail-closed default; trust truth must travel with archive truth.
-        use crate::signing::PackSignature;
-        use crate::vocabulary::{
-            Ed25519PublicKeyHex, Ed25519SignatureHex, Rfc3339Timestamp, SignerId,
-        };
-        use ed25519_dalek::{Signer, SigningKey};
+        use crate::signing::{PackSignature, sign_digest_with_seed};
+        use crate::vocabulary::{Ed25519PublicKeyHex, Rfc3339Timestamp, SignerId};
         use std::str::FromStr;
 
         let mut files = fixture_files();
-        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
         let digest = crate::digest::canonical_digest_from_map(&files);
-        let signature = signing_key.sign(digest.as_bytes());
         let signature_doc = toml::to_string(&PackSignature {
             signer_id: SignerId::from_str("ci").unwrap(),
-            public_key: Ed25519PublicKeyHex::from_verifying_key(signing_key.verifying_key()),
+            public_key: Ed25519PublicKeyHex::from_signing_seed(&[7u8; 32]),
             digest,
-            signature: Ed25519SignatureHex::from_signature(signature),
+            signature: sign_digest_with_seed(&[7u8; 32], digest),
             timestamp: Rfc3339Timestamp::from_str("2026-02-24T00:00:00Z").unwrap(),
         })
         .unwrap();

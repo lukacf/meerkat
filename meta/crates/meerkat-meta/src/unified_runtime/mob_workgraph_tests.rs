@@ -39,7 +39,7 @@ const IN_THE_SECOND: &str = "an item of the second mob";
 /// sent [`WRITE_AN_ITEM`]: there it calls `workgraph_create` once (the
 /// request then carries the call and its title), and answers every request
 /// after that with text.
-struct ItemWriter;
+pub(super) struct ItemWriter;
 
 #[async_trait]
 impl LlmClient for ItemWriter {
@@ -209,7 +209,7 @@ impl LlmClient for CallMaker {
 
 /// A definition with one profile whose members have the WorkGraph tools,
 /// under an id of its own.
-fn definition(tag: &str) -> MobDefinition {
+pub(super) fn definition(tag: &str) -> MobDefinition {
     MobDefinition::from_toml(&format!(
         "[mob]\nid = \"mob-workgraph-{tag}-{}\"\n\n[profiles.worker]\nmodel = \"gpt-5.5\"\n\n[profiles.worker.tools]\ncomms = true\nworkgraph = true\n",
         uuid::Uuid::new_v4().simple()
@@ -233,6 +233,19 @@ async fn launch_with(
     definition: MobDefinition,
     model: Arc<dyn LlmClient>,
 ) -> UnifiedRuntime {
+    let workgraph =
+        crate::workgraph_wiring::open_workgraph_service(temp.path(), definition.id.as_str())
+            .expect("the WorkGraph store opens under the state directory");
+    launch_over(temp, definition, model, workgraph).await
+}
+
+/// [`launch_with`], over the WorkGraph service `workgraph`.
+pub(super) async fn launch_over(
+    temp: &tempfile::TempDir,
+    definition: MobDefinition,
+    model: Arc<dyn LlmClient>,
+    workgraph: WorkGraphService,
+) -> UnifiedRuntime {
     let store: Arc<dyn meerkat_runtime::RuntimeStore> =
         Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
     let blobs: Arc<dyn meerkat_core::BlobStore> = Arc::new(Base64BlobStoreAdapter::new(Arc::new(
@@ -248,9 +261,6 @@ async fn launch_with(
         Config::default(),
     );
     builder.default_detached_job_store = Some(Arc::clone(&jobs));
-    let workgraph =
-        crate::workgraph_wiring::open_workgraph_service(temp.path(), definition.id.as_str())
-            .expect("the WorkGraph store opens under the state directory");
     let admission_slot = crate::workgraph_wiring::install_workgraph_tools(&builder, &workgraph);
     let service = Arc::new(meerkat_session::PersistentSessionService::new(
         builder,
@@ -315,7 +325,7 @@ fn realm_of(mob_id: &MobId) -> String {
 }
 
 /// One request on the stdio dispatch, with its answer.
-async fn stdio(runtime: &UnifiedRuntime, method: &str, params: Value) -> Value {
+pub(super) async fn stdio(runtime: &UnifiedRuntime, method: &str, params: Value) -> Value {
     let request =
         json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
     let answer = tokio::time::timeout(
@@ -328,7 +338,7 @@ async fn stdio(runtime: &UnifiedRuntime, method: &str, params: Value) -> Value {
 }
 
 /// `params` naming the mob `mob`, or no mob.
-fn naming(params: Value, mob: Option<&MobId>) -> Value {
+pub(super) fn naming(params: Value, mob: Option<&MobId>) -> Value {
     let mut params = params;
     if let (Some(mob), Some(object)) = (mob, params.as_object_mut()) {
         object.insert("mob_id".to_string(), json!(mob.as_str()));
@@ -634,6 +644,42 @@ async fn a_hosted_mobs_admission_holds_the_hosts_sidecar_and_session_fallback() 
     shut_down(&host, &[&second_id]).await;
 }
 
+/// How long [`another_process_takes_the_admission_lock`] waits for the
+/// lock: as long as an admission of the host waits for it.
+const WAIT_FOR_THE_ADMISSION_LOCK: Duration = Duration::from_secs(30);
+
+/// The admission lock of the state directory `state_dir`, held as another
+/// process on that directory holds it: a write transaction open on the lock
+/// file. Dropping the connection gives the lock back.
+///
+/// The host may hold the lock when this is asked, and that is in order. The
+/// entry of a mob the set built is made by a task of the host's own, not by
+/// the create a row awaits, and its start takes the admission once the lock
+/// file exists, which the first admission of the state directory makes. An
+/// admission gives the lock back from a task of the runtime. So the lock is
+/// taken here on a blocking thread, where waiting for it leaves the
+/// runtime's one thread to that task: taken on the runtime's thread, the
+/// wait would keep the holder from ever letting go, and end as a busy
+/// answer. A lock the host does not give back within the wait fails the
+/// row here.
+async fn another_process_takes_the_admission_lock(
+    state_dir: &std::path::Path,
+) -> rusqlite::Connection {
+    let sidecar = crate::workgraph_admission::workgraph_admission_sidecar_path(state_dir);
+    tokio::task::spawn_blocking(move || {
+        let connection = rusqlite::Connection::open(&sidecar).expect("the lock file opens");
+        connection
+            .busy_timeout(WAIT_FOR_THE_ADMISSION_LOCK)
+            .expect("the wait for the lock is set");
+        connection
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("another process takes the admission lock");
+        connection
+    })
+    .await
+    .expect("the task that takes the lock ends")
+}
+
 /// While another process on the state directory holds the admission lock, a
 /// goal request waits for it, for the second mob as for the launch mob, and
 /// both are served once the lock is free.
@@ -649,11 +695,7 @@ async fn a_host_method_on_a_hosted_mob_waits_for_the_cross_process_lock_as_on_th
     )
     .await;
     assert!(served(&first), "the launch mob's first goal: {first}");
-    let sidecar = crate::workgraph_admission::workgraph_admission_sidecar_path(temp.path());
-    let another_process = rusqlite::Connection::open(&sidecar).expect("the lock file opens");
-    another_process
-        .execute_batch("BEGIN IMMEDIATE")
-        .expect("another process takes the admission lock");
+    let another_process = another_process_takes_the_admission_lock(temp.path()).await;
 
     let goal = |title: &'static str, named: Option<&MobId>| {
         stdio(
@@ -972,7 +1014,7 @@ async fn host_of_one_mob_with(
 
 /// Seat the member `name` of the mob `mob_id` on the fixture's profile,
 /// which has the WorkGraph tools, with `labels`.
-async fn seated(
+pub(super) async fn seated(
     host: &UnifiedRuntime,
     mob_id: &MobId,
     name: &str,
@@ -2500,6 +2542,25 @@ impl ReadsThatFail {
 
 #[async_trait]
 impl meerkat::WorkGraphStore for ReadsThatFail {
+    fn keeps_audiences(&self) -> bool {
+        self.inner.keeps_audiences()
+    }
+
+    fn audience_keeping(&self) -> meerkat::WorkGraphAudienceKeeping {
+        self.inner.audience_keeping()
+    }
+
+    fn attention_ledger_host_stated(&self, statement: &meerkat::AttentionLedgerHostStart) {
+        self.inner.attention_ledger_host_stated(statement);
+    }
+
+    async fn attention_ledger_host_start(
+        &self,
+        start: &meerkat::AttentionLedgerHostStart,
+    ) -> Result<meerkat::AttentionLedgerHostStartOutcome, meerkat::WorkGraphError> {
+        self.inner.attention_ledger_host_start(start).await
+    }
+
     fn kind(&self) -> meerkat::WorkGraphStoreKind {
         self.inner.kind()
     }
@@ -2942,3 +3003,7 @@ async fn each_mobs_handle_lists_its_own_member_whose_resumed_run_the_gate_holds(
     );
     shut_down(&host, &[]).await;
 }
+
+/// The fixture of the rows for a wait a member opens on a work item.
+#[path = "mob_workgraph_wait_tests.rs"]
+mod waits;

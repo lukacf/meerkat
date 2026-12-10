@@ -18,6 +18,17 @@ use std::sync::{
 };
 use uuid::Uuid;
 
+// The attachment types are exported one by one with their first use from
+// another crate: the two the delivery marks name, the lines a receiving
+// host shows with the most attachments it shows them for, and the sender's
+// check with its refusal, which the send tools ask. The text limit the
+// check applies stays private: no other crate reads it.
+mod attachment;
+pub use attachment::{
+    MAX_PEER_ATTACHMENTS, PeerAttachment, PeerAttachmentContent, PeerAttachmentsRefusal,
+    check_peer_attachments, peer_attachment_notice_lines,
+};
+
 /// Comms request intent used for all supervisor bridge commands.
 ///
 /// This is auth-exempt at peer ingress so a supervisor can complete the
@@ -25,6 +36,39 @@ use uuid::Uuid;
 /// under core ingress authority; transport crates should compare through typed
 /// core policy rather than owning a local string exemption.
 pub const SUPERVISOR_BRIDGE_INTENT: &str = "supervisor.bridge";
+
+/// A peer wake ask: the params of a request a sender in another process
+/// makes when its envelope found nothing listening at a mob member's
+/// address.
+///
+/// A member of a mob listens at its own address only while it is built. The
+/// member's mob gives the peers it wired to that member a wake contact: the
+/// mob's own identity, which is served whether or not a member is built. The
+/// ask goes to that contact and asks the mob to make the member behind
+/// `recipient` ready for the envelope `envelope_id`; the sender then hands
+/// that envelope to the member's own address. The mob decides from its own
+/// state whether the ask's verified signer may wake that member, never from
+/// the ask's text, and does not answer an ask it serves.
+///
+/// The ask is sent under [`SUPERVISOR_BRIDGE_INTENT`]: the mob's identity
+/// is a control endpoint, and that intent is the one request such an
+/// endpoint admits. It is not a supervisor bridge command (it has no
+/// `command` member, and a bridge command has no `ask` member), so a mob
+/// that does not know it refuses it as it refuses any request it cannot
+/// read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "ask", rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
+pub enum PeerWakeAsk {
+    /// Make the member ready for one envelope.
+    PeerWake {
+        /// The peer the sender's envelope is addressed to.
+        recipient: PeerId,
+        /// The id of the envelope the sender hands over once the peer is
+        /// ready.
+        envelope_id: uuid::Uuid,
+    },
+}
 
 /// Closed request-intent vocabulary for [`CommsCommandRequest::PeerRequest`].
 ///
@@ -2602,6 +2646,41 @@ pub enum SendError {
         in_reply_to: crate::interaction::InteractionId,
         addressee: PeerId,
     },
+    /// The message is larger than the transport to the peer carries in one
+    /// frame. It is judged before any transport: nothing reached the peer,
+    /// no delivery is pending, and the same message is refused again. A
+    /// smaller message can be sent, or the same content in parts.
+    #[error(
+        "message too large: {actual_bytes} bytes on the wire, the transport to this peer carries at most {limit_bytes}; nothing was sent"
+    )]
+    MessageTooLarge {
+        /// The most bytes one message takes on the transport to this peer.
+        limit_bytes: u64,
+        /// The bytes this message takes on that transport.
+        actual_bytes: u64,
+        /// The largest attachment the message carries inline, if it has one.
+        largest_attachment: Option<InlineAttachmentSize>,
+    },
+}
+
+/// The size of an attachment a message carries inline: what the sender named
+/// its media type, and the bytes of its encoded form. It says nothing of what
+/// the attachment holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct InlineAttachmentSize {
+    pub media_type: String,
+    pub bytes: u64,
+}
+
+impl InlineAttachmentSize {
+    /// The size `bytes` of an inline attachment the sender named `media_type`.
+    pub fn new(media_type: impl Into<String>, bytes: u64) -> Self {
+        Self {
+            media_type: media_type.into(),
+            bytes,
+        }
+    }
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -2645,6 +2724,19 @@ pub enum SessionCommsIdentityRoot {
     /// fails the same way.
     Unresolved(String),
 }
+
+// The brief types are exported with their first use from another crate: the
+// mark and its topic are part of the delivery marks; the cause and the
+// delivery fact stay private until the feature that writes them.
+#[allow(dead_code)]
+mod brief;
+pub use brief::{PeerBrief, PeerBriefTopic, PeerBriefTopicError};
+mod marks;
+pub use marks::PeerMessageMarks;
+mod marks_delivery;
+pub use marks_delivery::{MarkedSendReceipt, PeerMessageMarksDelivery};
+mod message_member;
+pub use message_member::PeerMessageMember;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

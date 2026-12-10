@@ -970,6 +970,84 @@ mod sqlite {
             .expect("admission row");
         assert_eq!(indexed, item.id.as_str());
     }
+
+    /// The ledger of the file at `path`: every schema domain stamped there
+    /// and its version, by domain name.
+    fn ledger_rows(path: &std::path::Path) -> Vec<(String, i64)> {
+        let conn =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .expect("inspect");
+        let mut stmt = conn
+            .prepare("SELECT domain, version FROM meerkat_schema ORDER BY domain")
+            .expect("ledger query");
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("ledger rows")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("ledger row")
+    }
+
+    /// Waits are not a migration of the WorkGraph domain. A file at the
+    /// released WorkGraph schema (version 4, the one an earlier release
+    /// reads) stays exactly there when this build opens it and admits items;
+    /// its first wait adds the waits' own domain beside it, and the wait
+    /// works: it is owed after the item's close.
+    #[tokio::test]
+    async fn a_released_file_stays_at_its_version_until_its_first_wait() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("workgraph.sqlite3");
+        // The WorkGraph domain has no migration past the released schema, so
+        // a file this build creates is a released file.
+        drop(open_service(&path));
+        let released = vec![("workgraph".to_string(), 4)];
+        assert_eq!(ledger_rows(&path), released);
+
+        let (_store, service) = open_service(&path);
+        let item = created(
+            service
+                .create_idempotent(key("setup-1"), request("setup"))
+                .await
+                .expect("admit on the released file"),
+        );
+        assert_eq!(
+            ledger_rows(&path),
+            released,
+            "opening the file and admitting an item moves no version and adds no domain"
+        );
+
+        let request: crate::OpenWorkWaitRequest = serde_json::from_value(serde_json::json!({
+            "id": item.id,
+            "until": "closed",
+            "deadline_at": chrono::Utc::now() + chrono::Duration::hours(1),
+            "waiter": { "kind": "owner", "owner_key": { "kind": "label", "id": "waiter" } },
+        }))
+        .expect("wait request");
+        let wait = service
+            .open_wait(request)
+            .await
+            .expect("first wait on the released file");
+        assert_eq!(
+            ledger_rows(&path),
+            vec![
+                ("workgraph".to_string(), 4),
+                ("workgraph-waits".to_string(), 1)
+            ],
+            "the first wait adds its own domain and leaves the WorkGraph domain alone"
+        );
+
+        let close: crate::types::CloseWorkItemRequest = serde_json::from_value(serde_json::json!({
+            "id": item.id,
+            "expected_revision": item.revision,
+            "status": "cancelled",
+        }))
+        .expect("close request");
+        service.close(close).await.expect("close");
+        let owed = service
+            .undelivered_wait_wakes(None, None, 4)
+            .await
+            .expect("owed wakes");
+        assert_eq!(owed.len(), 1, "{owed:?}");
+        assert_eq!(owed[0].wait_id, wait.wait_id);
+    }
 }
 
 #[test]

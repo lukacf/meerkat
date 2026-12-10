@@ -91,6 +91,110 @@ pub enum AuthError {
     SourceUnavailable { reason: String },
 }
 
+/// The detail of a token exchange the provider refused while naming neither
+/// a rate limit nor an action on the account: nothing says whether a later
+/// attempt passes. The built-in Copilot backend reports it.
+pub const AUTH_DETAIL_TOKEN_EXCHANGE_REFUSED: &str = "token_exchange_refused";
+
+/// What a provider-authentication failure adds to its kind: a bounded name
+/// a provider runtime states from a typed fact it holds, never the
+/// provider's own words.
+///
+/// It rides beside the released error and failure types, never inside them:
+/// a provider runtime states it into the resolution's
+/// [`AuthFailureDetailSlot`], and a session error carries it in its
+/// provider-auth data as the member `detail`
+/// ([`crate::service::SessionError::provider_auth_failure_with_detail`],
+/// [`crate::service::SessionError::provider_auth_failure_detail`]).
+///
+/// What the failure tells the caller to do ([`Self::what_to_do`]) matches
+/// it without a wildcard, so a detail added here does not compile until its
+/// words are decided. On the wire the detail is its name, an open string
+/// ([`AUTH_DETAIL_TOKEN_EXCHANGE_REFUSED`]). A name this build does not
+/// know reads as no detail ([`Self::from_name`]): the failure keeps its
+/// kind, which decides everything a host does, and says nothing more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum AuthFailureDetail {
+    /// The token exchange was refused, and the answer named neither a rate
+    /// limit nor an action on the account. The failure keeps its kind (it
+    /// may pass by itself); when it keeps being refused a person signs in
+    /// again or checks the account's access.
+    TokenExchangeRefused,
+}
+
+impl AuthFailureDetail {
+    /// The detail a wire name states, when this build knows the name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            AUTH_DETAIL_TOKEN_EXCHANGE_REFUSED => Some(Self::TokenExchangeRefused),
+            _ => None,
+        }
+    }
+
+    /// The detail's wire name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TokenExchangeRefused => AUTH_DETAIL_TOKEN_EXCHANGE_REFUSED,
+        }
+    }
+
+    /// What the detail tells the caller to do, as one sentence.
+    pub const fn what_to_do(self) -> &'static str {
+        match self {
+            // Both directions, because the provider stated neither.
+            Self::TokenExchangeRefused => {
+                "The provider refused the account's token exchange and named neither a rate \
+                 limit nor an action on the account: try again, and if it is refused again, \
+                 sign in again or check the account's access."
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for AuthFailureDetail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Where a provider runtime states what its failure adds to the kind
+/// ([`AuthFailureDetail`]), for one resolution.
+///
+/// The error types a resolution fails with are released and closed, so the
+/// detail does not ride in them. The caller that wants it makes a slot,
+/// hands it to the resolution, and takes what was stated once the resolution
+/// has failed. A slot is shared by its clones. Nothing is stated for a
+/// failure whose kind says it all, and a resolution that succeeds leaves
+/// whatever an earlier attempt stated for its caller to clear.
+#[derive(Debug, Clone, Default)]
+pub struct AuthFailureDetailSlot(std::sync::Arc<std::sync::Mutex<Option<AuthFailureDetail>>>);
+
+impl AuthFailureDetailSlot {
+    /// An empty slot.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// State the detail of the failure this resolution is about to return.
+    /// A later statement replaces an earlier one.
+    pub fn state(&self, detail: AuthFailureDetail) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(detail);
+    }
+
+    /// Take what was stated, leaving the slot empty.
+    pub fn take(&self) -> Option<AuthFailureDetail> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
 impl AuthError {
     /// Return the stable discriminant kind for wire classification.
     pub fn kind(&self) -> AuthErrorKind {
@@ -286,6 +390,65 @@ mod tests {
         );
         let back: AuthError = serde_json::from_value(wire).unwrap();
         assert_eq!(back, error);
+    }
+
+    /// The error's wire form is the released one: a kind and a reason, and
+    /// no other member. A form that carries a member this type does not
+    /// have (a `detail` an unreleased build wrote) still reads, as its kind
+    /// and reason. The detail's own names read by name, and a name this
+    /// build does not know is no detail.
+    #[test]
+    fn a_source_unavailable_error_has_the_released_wire_form_and_a_detail_is_a_name() {
+        let error = AuthError::SourceUnavailable {
+            reason: "token endpoint answered 403".into(),
+        };
+        let wire = serde_json::to_value(&error).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "kind": "source_unavailable",
+                "reason": "token endpoint answered 403",
+            })
+        );
+        let with_member: AuthError = serde_json::from_value(serde_json::json!({
+            "kind": "source_unavailable",
+            "reason": "token endpoint answered 403",
+            "detail": "token_exchange_refused",
+        }))
+        .unwrap();
+        assert_eq!(with_member, error);
+
+        assert_eq!(AuthFailureDetail::from_name("a_later_detail"), None);
+        assert_eq!(
+            AuthFailureDetail::from_name(AUTH_DETAIL_TOKEN_EXCHANGE_REFUSED),
+            Some(AuthFailureDetail::TokenExchangeRefused)
+        );
+        assert_eq!(
+            AuthFailureDetail::TokenExchangeRefused.to_string(),
+            AUTH_DETAIL_TOKEN_EXCHANGE_REFUSED
+        );
+        assert!(
+            AuthFailureDetail::TokenExchangeRefused
+                .what_to_do()
+                .contains("sign in again")
+        );
+    }
+
+    /// A slot holds what the resolution stated last, is shared by its
+    /// clones, and is empty once taken.
+    #[test]
+    fn a_detail_slot_gives_what_was_stated_once() {
+        let slot = AuthFailureDetailSlot::new();
+        assert_eq!(slot.take(), None, "nothing stated");
+        let handed_down = slot.clone();
+        handed_down.state(AuthFailureDetail::TokenExchangeRefused);
+        assert_eq!(
+            slot.take(),
+            Some(AuthFailureDetail::TokenExchangeRefused),
+            "the caller's clone reads what the resolution's clone stated"
+        );
+        assert_eq!(slot.take(), None, "taken once");
+        assert_eq!(handed_down.take(), None);
     }
 
     /// Exactly the kinds whose cause passes without any change to the

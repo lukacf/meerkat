@@ -142,6 +142,8 @@ cpu-time = "1"
 # - `integration-real-tests`: opt-in suite for end-to-end smoke tests that boot
 #   real sessions (see `[[test]]` entries below).
 [features]
+# Non-shipping diagnostics for this crate’s own machine-driving tests.
+transition-exclusivity-checks = ["meerkat-machine-schema/transition-exclusivity-checks"]
 default = ["runtime-adapter"]
 # Vestigial: meerkat-runtime is now mandatory under the DSL cutover, so this
 # feature is retained only to keep the cfg-gates compiling. The dep expression
@@ -216,7 +218,7 @@ path = "../../examples/019-mob-pipeline-rs/main.rs"
 # standalone test lane (scripts/published_crates_standalone.py) reads them
 # from here too. The cold-restart fixtures need the `test-support` helpers.
 [package.metadata.meerkat.standalone-tests]
-features = ["test-support"]
+features = ["transition-exclusivity-checks", "test-support"]
 # The README's command sets this thread stack, the workspace's
 # (.cargo/config.toml [env]); the suite is not checked at Rust's 2 MiB default.
 min-stack = 8388608

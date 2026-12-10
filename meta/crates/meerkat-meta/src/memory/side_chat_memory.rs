@@ -86,8 +86,8 @@ use std::sync::{Arc, OnceLock, RwLock};
 use meerkat_core::service::CreateSessionRequest;
 
 use crate::identity_first::agent_memory::{
-    AgentMemoryConfig, AgentMemoryProvider, COUNCIL_PARTICIPANT_KEEPS_NO_MEMORY, MemberMemoryKept,
-    MemoryRecorder, ReboundMemory, ReboundRecorder, RecorderToolDispatcher,
+    AgentMemoryConfig, AgentMemoryProvider, COUNCIL_PARTICIPANT_KEEPS_NO_MEMORY, InnerMemory,
+    MemberMemoryKept, MemoryRecorder, ReboundMemory, ReboundRecorder, RecorderToolDispatcher,
     definition_profile_enables_agent_memory,
 };
 
@@ -244,7 +244,7 @@ struct MemberRebinding {
 }
 
 impl ReboundRecorder for MemberRebinding {
-    fn memory(&self, inner_holds_memory: bool) -> ReboundMemory<'_> {
+    fn memory(&self, inner: InnerMemory) -> ReboundMemory<'_> {
         // A member of a mob that has no memory, or whose memory is not
         // decided, is given none: no `memory` tool of the tools it carries
         // is listed or reached either.
@@ -256,7 +256,14 @@ impl ReboundRecorder for MemberRebinding {
             RecorderSourceState::Awaited => return ReboundMemory::Withheld,
             RecorderSourceState::Bound(source) => source,
         };
-        if !(inner_holds_memory
+        // A recorder the member's source has by its own record alone is
+        // the source's: it makes no `memory` of the member's.
+        let carried = inner.held()
+            && !(inner == InnerMemory::Recorder
+                && home
+                    .of_the_mob
+                    .sources_recorder_is_its_own_alone(&source.gate, &self.member));
+        if !(carried
             || home
                 .of_the_mob
                 .source_build_has_memory(&source.gate, &self.member))
@@ -275,6 +282,46 @@ impl ReboundRecorder for MemberRebinding {
             return ReboundMemory::Withheld;
         }
         ReboundMemory::Own(recorder)
+    }
+}
+
+/// The late-bound decision of one wrapped build of a fork that is neither
+/// a side chat nor private (a fork of a member, a temporary council's
+/// participant): it carries its source's tools as they are, the source's
+/// recorder among them, except a recorder its source has by its own record
+/// alone, which is withheld.
+struct ForkRebinding {
+    slot: SideChatMemorySlot,
+    /// The mob of the member the fork was made from: the mob whose memory
+    /// that member's recorder is of.
+    source_mob_id: String,
+    /// The roster id of the member the fork was made from.
+    source_member: meerkat_mob::ids::AgentIdentity,
+    /// The profile of the member the fork was made from.
+    source_profile: String,
+}
+
+impl ReboundRecorder for ForkRebinding {
+    fn memory(&self, inner: InnerMemory) -> ReboundMemory<'_> {
+        if inner != InnerMemory::Recorder {
+            return ReboundMemory::Untouched;
+        }
+        let Some(home) = self.slot.home_of(&self.source_mob_id) else {
+            return ReboundMemory::Untouched;
+        };
+        let RecorderSourceState::Bound(source) = home.recorder else {
+            return ReboundMemory::Untouched;
+        };
+        if home.of_the_mob.agents_recorder_is_its_own_alone(
+            &source.gate,
+            &self.source_member,
+            &self.source_profile,
+            false,
+        ) {
+            ReboundMemory::Withheld
+        } else {
+            ReboundMemory::Untouched
+        }
     }
 }
 
@@ -512,9 +559,21 @@ impl SideChatMemorySlot {
         gate: &SideChatMemoryGate,
         member: &MemberRecorderFacts,
     ) -> bool {
-        let Some(source_member) = member.side_chat_of.as_ref() else {
-            return false;
-        };
+        member.side_chat_of.as_ref().is_some_and(|source_member| {
+            self.agents_build_has_memory(gate, source_member, &member.profile)
+        })
+    }
+
+    /// Whether the build of the member `source_member`, on `profile`, has
+    /// the recorder by `gate`: where every member has it, or, per agent
+    /// profile, where the member is a registered agent's and its profile
+    /// enables agent memory (see [`Self::source_build_has_memory`]).
+    fn agents_build_has_memory(
+        &self,
+        gate: &SideChatMemoryGate,
+        source_member: &meerkat_mob::ids::AgentIdentity,
+        profile: &str,
+    ) -> bool {
         match gate {
             SideChatMemoryGate::EveryMember => true,
             SideChatMemoryGate::AgentProfiles(explicit) => {
@@ -525,12 +584,76 @@ impl SideChatMemorySlot {
                 {
                     return false;
                 }
-                let profile = meerkat_mob::ProfileName::from(member.profile.as_str());
+                let profile = meerkat_mob::ProfileName::from(profile);
                 match self.bound_definition() {
                     Some(definition) => {
                         definition_profile_enables_agent_memory(&definition, &profile, explicit)
                     }
                     None => explicit.get(&profile).copied().unwrap_or(false),
+                }
+            }
+        }
+    }
+
+    /// Whether a recorder among the tools `member` carries from the member
+    /// it was made from is that member's by its own record alone, by
+    /// `gate`: `false` for a member made from no other
+    /// ([`Self::agents_recorder_is_its_own_alone`]).
+    fn sources_recorder_is_its_own_alone(
+        &self,
+        gate: &SideChatMemoryGate,
+        member: &MemberRecorderFacts,
+    ) -> bool {
+        member.side_chat_of.as_ref().is_some_and(|source_member| {
+            self.agents_recorder_is_its_own_alone(
+                gate,
+                source_member,
+                &member.profile,
+                member.owner.is_some(),
+            )
+        })
+    }
+
+    /// Whether the recorder the member `source_member`, on `profile`,
+    /// publishes among its tools is its by its own record alone, by `gate`,
+    /// asked for a member made from it that is private to a person
+    /// (`for_a_private_member`) or not.
+    ///
+    /// Per agent profile a registered agent's build has the recorder when
+    /// its profile enables agent memory, and beside that only when the
+    /// agent's own record switches memory on. So where the member is a
+    /// registered agent's and its profile gives it none
+    /// ([`Self::agents_build_has_memory`] answers no), the recorder it
+    /// publishes is there by its record alone: a tool choice of that one
+    /// agent, and nothing of a member made from it. A member that is no
+    /// registered agent's has no record, and where every member has the
+    /// recorder none is there by a record.
+    ///
+    /// While it cannot be told whether the member is a registered agent's
+    /// (the reader of Core's identity entries is not bound yet, or can no
+    /// longer be read), the answer depends on who asks, and the next read
+    /// asks again. A member private to a person keeps its own `memory`
+    /// tool through that time, as it did: the tool answers that memory is
+    /// not ready, and nothing is read or written, until the reader can be
+    /// read. For every other member the answer is `true`: the recorder is
+    /// not handed on on a guess.
+    fn agents_recorder_is_its_own_alone(
+        &self,
+        gate: &SideChatMemoryGate,
+        source_member: &meerkat_mob::ids::AgentIdentity,
+        profile: &str,
+        for_a_private_member: bool,
+    ) -> bool {
+        match gate {
+            SideChatMemoryGate::EveryMember => false,
+            SideChatMemoryGate::AgentProfiles(_) => {
+                match self
+                    .identity_entries()
+                    .names_registered_agent(source_member)
+                {
+                    Some(false) => false,
+                    Some(true) => !self.agents_build_has_memory(gate, source_member, profile),
+                    None => !for_a_private_member,
                 }
             }
         }
@@ -618,6 +741,7 @@ impl SideChatMemorySlot {
             .and_then(crate::access::private_owner)
             .map(str::to_string);
         if !is_side_chat && owner.is_none() {
+            self.withhold_a_recorder_of_the_sources_alone(req);
             return;
         }
         if matches!(self.recorder_state(), RecorderSourceState::Unbound) {
@@ -676,6 +800,47 @@ impl SideChatMemorySlot {
                 member,
                 recorder: OnceLock::new(),
             }),
+        )));
+    }
+
+    /// Wrap the tools of the build of a fork that is neither a side chat
+    /// nor private (a fork of a member, a temporary council's participant),
+    /// so that a recorder its source has by its own record alone is
+    /// withheld from it ([`ForkRebinding`]): every other tool it carries, a
+    /// recorder its source has by its profile included, is served as it
+    /// is. The decision is made at each read of the fork's tools, since its
+    /// source's build publishes into them at any time, and it is asked of
+    /// the source's own mob, profile and roster id, as the fork's build
+    /// names them.
+    ///
+    /// Nothing changes for a request that is not a member build, a member
+    /// that is no fork or carries no tools, or a composition that binds no
+    /// recorder.
+    fn withhold_a_recorder_of_the_sources_alone(&self, req: &mut CreateSessionRequest) {
+        if matches!(self.recorder_state(), RecorderSourceState::Unbound) {
+            return;
+        }
+        let Some(build) = req.build.as_mut() else {
+            return;
+        };
+        let (Some(_), Some(fork), Some(overlay)) = (
+            build.mob_member_binding.as_ref(),
+            build.fork_source.as_ref(),
+            build.external_tools.clone(),
+        ) else {
+            return;
+        };
+        let rebinding = ForkRebinding {
+            slot: self.clone(),
+            source_mob_id: fork.source_member.mob_id.clone(),
+            source_member: meerkat_mob::ids::AgentIdentity::from(
+                fork.source_member.member.as_str(),
+            ),
+            source_profile: fork.source_member.role.clone(),
+        };
+        build.external_tools = Some(Arc::new(RecorderToolDispatcher::rebinding(
+            Some(overlay),
+            Arc::new(rebinding),
         )));
     }
 
@@ -788,6 +953,7 @@ impl IdentityEntriesSlot {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::collections::BTreeMap;
@@ -2267,6 +2433,63 @@ model = "gpt-5.5"
                 "the note on {fact} is kept under the member's owner: {records:#?}"
             );
         }
+    }
+
+    /// A side chat that is private to no person is handed no recorder that
+    /// is its source's by the source's own record alone, and none on a
+    /// guess. Its source publishes a recorder, and its profile enables no
+    /// agent memory. While the reader of Core's identity entries is not
+    /// bound, whether the source is a registered agent's member cannot be
+    /// told: the side chat is offered no `memory`. Once the reader is
+    /// bound and Core holds no identity entry for the source, the source
+    /// has no record: the side chat is offered its own `memory`, as a side
+    /// chat of such a member is while the tools it carries hold one. Where
+    /// Core holds the source as an identity entry, the recorder is there by
+    /// the agent's record alone: the side chat is offered none. Each
+    /// answer is given at the read that asks.
+    #[tokio::test]
+    async fn a_side_chat_is_handed_no_recorder_its_source_has_by_its_record_alone() {
+        let memory = Memory::new();
+        memory.slot.await_identity_entries();
+        let tool = memory.tool(
+            "team",
+            NAME,
+            BTreeMap::from([(
+                crate::side_chat::SIDE_CHAT_OF_LABEL.to_string(),
+                "alpha".to_string(),
+            )]),
+            "alpha",
+        );
+        let offered = || {
+            tool.tools()
+                .iter()
+                .any(|tool| tool.name.as_ref() == MEMORY_TOOL_NAME)
+        };
+        assert!(
+            !offered(),
+            "while it cannot be told whether the source is a registered agent's member, its \
+             recorder is not handed on"
+        );
+
+        memory
+            .slot
+            .hold_identity_entries(std::collections::BTreeSet::new());
+        assert!(
+            offered(),
+            "a side chat of a member that is no registered agent's has its own memory while \
+             the tools it carries hold one"
+        );
+
+        memory
+            .slot
+            .hold_identity_entries(std::collections::BTreeSet::from([
+                crate::member_comms_id::mob_member_id("alpha"),
+            ]));
+        assert!(
+            !offered(),
+            "a recorder a registered agent has by its record alone makes no memory of its \
+             side chat's"
+        );
     }
 
     /// A registered agent that is private to a person keeps its memory

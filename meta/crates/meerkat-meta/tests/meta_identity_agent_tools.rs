@@ -57,6 +57,8 @@ use meerkat_meta::identity_first::{
 use meerkat_mob::{MobDefinition, MobHandle, ProfileName, SpawnMemberSpec};
 use serde_json::{Value, json};
 
+#[path = "support/custody_wait.rs"]
+mod custody_wait;
 #[path = "support/llm_usage.rs"]
 mod llm_usage;
 
@@ -517,6 +519,18 @@ struct Rig {
 /// Boot the gateway's runtime composition on `state` for the mob `mob_id`.
 /// No identity family is attached: the launch has no identity policy.
 async fn boot(state: &Path, mob_id: &str) -> Rig {
+    boot_opening(state, mob_id, "first open").await
+}
+
+/// [`boot`] on a state directory the row opened before and shut down with
+/// [`Rig::shutdown_for_reopen`]: a refused open says it was the second.
+async fn boot_reopened(state: &Path, mob_id: &str) -> Rig {
+    boot_opening(state, mob_id, "second open").await
+}
+
+/// The boot of [`boot`] and of [`boot_reopened`]. `opening` tells, in the
+/// panic of a refused open, which open of the row's state directory it was.
+async fn boot_opening(state: &Path, mob_id: &str, opening: &str) -> Rig {
     let model = ScriptedModel::default();
     let runtime = Box::pin(
         UnifiedRuntimeBuilder::default()
@@ -524,7 +538,12 @@ async fn boot(state: &Path, mob_id: &str) -> Rig {
             .persistent_state(state)
             .continuity_from_state_dir(state)
             .await
-            .expect("open the state-dir identity substrate")
+            .unwrap_or_else(|error| {
+                panic!(
+                    "open the state-dir identity substrate ({opening} of this state \
+                     directory): {error:?}"
+                )
+            })
             .roster_provider(Arc::new(DeclaredRoster))
             .identity_runtime_instance_id("meta-identity-agent-tools")
             .default_llm_client(Arc::new(model.clone()))
@@ -545,6 +564,85 @@ async fn boot_with_family(state: &Path, mob_id: &str) -> Rig {
     let rig = boot(state, mob_id).await;
     rig.attach_family();
     rig
+}
+
+/// [`boot_with_family`], as [`boot_reopened`] is to [`boot`].
+async fn boot_reopened_with_family(state: &Path, mob_id: &str) -> Rig {
+    let rig = boot_reopened(state, mob_id).await;
+    rig.attach_family();
+    rig
+}
+
+/// What the kernel's lock table says of the execution custody of the runtime
+/// store in `state` (`support/custody_wait.rs`): whether it names a holder,
+/// `None` where it cannot be read.
+fn custody_holder(state: &Path) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut custody = state
+            .join(meerkat_meta::storage_layout::RUNTIME_DB_FILE_NAME)
+            .into_os_string();
+        custody.push(".execution-custody");
+        custody_wait::custody_holder_named(Path::new(&custody))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = state;
+        None
+    }
+}
+
+/// [`custody_holder`], read up to three times: right after a drop, and when
+/// the wait has ended. One reading of the kernel's table can miss a held
+/// entry (`support/custody_wait.rs`), so the first reading that does not say
+/// "no holder" decides, and "no holder" takes three readings in a row.
+fn custody_holder_repeated(state: &Path) -> Option<bool> {
+    (0..3)
+        .map(|_| custody_holder(state))
+        .find(|reading| *reading != Some(false))
+        .unwrap_or(Some(false))
+}
+
+/// The environment variable by which a hosted job names its summary file.
+const JOB_SUMMARY: &str = "GITHUB_STEP_SUMMARY";
+
+/// The line a late release leaves in a job summary: the row, that its
+/// teardown reported settled, the time from the drop of the first lifetime
+/// to a free execution custody, and the open that followed.
+fn late_release_line(row: &str, waited: Duration) -> String {
+    format!(
+        "- reopen diagnostic: `{row}`: teardown settled; the execution custody was still held \
+         when the first lifetime was dropped and was free {} ms after the drop, before the \
+         second open\n",
+        waited.as_millis()
+    )
+}
+
+fn append_line(file: &Path, line: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(file)?
+        .write_all(line.as_bytes())
+}
+
+/// Leave a trace of a late release where a passing row's output is not
+/// shown. A custody that was still held when the first lifetime was dropped
+/// and was released inside the wait's bound lets the row pass; where the
+/// environment names a job summary file ([`JOB_SUMMARY`]), one line
+/// ([`late_release_line`]) is appended to it. Without that variable nothing
+/// is written: the row's own stderr says it. A line that cannot be written
+/// fails the row, so that the late release is not passed over in silence.
+fn note_late_release(row: &str, waited: Duration) {
+    let Some(summary) = std::env::var_os(JOB_SUMMARY).filter(|path| !path.is_empty()) else {
+        return;
+    };
+    let line = late_release_line(row, waited);
+    if let Err(error) = append_line(Path::new(&summary), &line) {
+        panic!("the job summary did not take the line of a late release ({error}): {line}");
+    }
 }
 
 fn sha(text: &str) -> Sha256Digest {
@@ -760,9 +858,27 @@ impl Rig {
         let _ = self.runtime.shutdown().await;
     }
 
-    /// Shut down before a reopen over the same state directory in this
-    /// process, until the durable child root is released.
-    async fn shutdown_for_reopen(self) {
+    /// Shut down before the one reopen a row makes over `state` in this
+    /// process, and say on stderr what was seen on the way (the lines that
+    /// start with "reopen diagnostic:").
+    ///
+    /// The steps are those of the shared contract
+    /// (`support/custody_wait.rs`). The shutdown's report must say the
+    /// teardown settled: the mob's part before the durable child root is
+    /// stood down again, bounded, until it is released; the whole report,
+    /// with the root's last outcome, after. Then this lifetime's handles are
+    /// dropped and the shared bounded wait runs until its execution custody
+    /// is released.
+    ///
+    /// A teardown that did not settle fails the row at the report, which the
+    /// failure carries whole. A custody the kernel's lock table still names
+    /// as held when the wait has ended fails the row here, with the time
+    /// since the drop. A custody that was still held at the drop and was
+    /// released inside the bound lets the row (`row`, its name) pass and
+    /// leaves a line in the job summary, where there is one
+    /// ([`note_late_release`]). Nothing is retried, and no open is made
+    /// here: the caller makes the second one ([`boot_reopened`]).
+    async fn shutdown_for_reopen(self, state: &Path, row: &str) {
         let released = |outcome: &meerkat_meta::ChildMobStandDownOutcome| {
             matches!(
                 outcome,
@@ -770,7 +886,16 @@ impl Rig {
                     | meerkat_meta::ChildMobStandDownOutcome::NotConfigured
             )
         };
-        let mut outcome = self.runtime.shutdown().await.child_mob_stand_down;
+        let while_live = custody_holder(state);
+        let asked = std::time::Instant::now();
+        let mut report = self.runtime.shutdown().await;
+        eprintln!(
+            "reopen diagnostic: the first lifetime's shutdown returned after {:?} with: \
+             {report:?}",
+            asked.elapsed()
+        );
+        custody_wait::mob_teardown_settled(&report);
+        let mut outcome = report.child_mob_stand_down.clone();
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while !released(&outcome) && std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -784,6 +909,31 @@ impl Rig {
             released(&outcome),
             "the durable child root is released before the reopen: {outcome:?}"
         );
+        eprintln!("reopen diagnostic: the durable child root's last outcome: {outcome:?}");
+        report.child_mob_stand_down = outcome;
+        custody_wait::teardown_settled(&report);
+        drop(self);
+        let dropped = std::time::Instant::now();
+        let after_drop = custody_holder_repeated(state);
+        custody_wait::predecessor_custody_released(state).await;
+        let waited = dropped.elapsed();
+        let after_wait = custody_holder_repeated(state);
+        eprintln!(
+            "reopen diagnostic: whether the kernel's lock table named a holder of the \
+             execution custody (None: it could not be read): while the first lifetime was \
+             live {while_live:?}, right after its drop {after_drop:?}, and when the wait \
+             ended, {waited:?} after the drop, {after_wait:?}"
+        );
+        assert_ne!(
+            after_wait,
+            Some(true),
+            "the first lifetime's teardown reported settled and its handles are dropped, but \
+             its execution custody was still held {waited:?} after the drop, when the \
+             bounded wait had ended"
+        );
+        if after_drop == Some(true) && after_wait == Some(false) {
+            note_late_release(row, waited);
+        }
     }
 }
 
@@ -921,9 +1071,13 @@ async fn the_first_request_of_a_run_offers_the_identity_tools_after_a_wake_and_a
         "the first request of a newly created agent's first run: {:?}",
         asked[0].tools
     );
-    rig.shutdown_for_reopen().await;
+    rig.shutdown_for_reopen(
+        state.path(),
+        "the_first_request_of_a_run_offers_the_identity_tools_after_a_wake_and_a_restore",
+    )
+    .await;
 
-    let rig = boot_with_family(state.path(), &mob_id).await;
+    let rig = boot_reopened_with_family(state.path(), &mob_id).await;
     for (agent, mark) in [(LEAD, "restored-lead"), ("keeper", "restored-keeper")] {
         let asked = rig.send(agent, mark, mark).await;
         assert!(
@@ -2042,9 +2196,7 @@ fn the_descriptions_say_what_a_model_must_know() {
         "It reaches the agent at its next run, or later when the result says so; a run that \
          starts within moments of the change may still use the earlier instructions; earlier \
          instructions are never rewritten.",
-        "which a short conversation may never reach",
         "`applies_at_next_run`",
-        "`applies_after_compaction`",
         "`applies_at_next_session`",
         "`unchanged`",
         "You cannot change yourself",
@@ -2550,9 +2702,13 @@ async fn an_agent_an_agents_tool_created_exists_after_a_restart() {
         .await;
     assert_eq!(created.content["outcome"], "done", "{}", created.content);
     let digest = created.content["agents"][0]["spec_digest"].clone();
-    rig.shutdown_for_reopen().await;
+    rig.shutdown_for_reopen(
+        state.path(),
+        "an_agent_an_agents_tool_created_exists_after_a_restart",
+    )
+    .await;
 
-    let rig = boot(state.path(), &mob_id).await;
+    let rig = boot_reopened(state.path(), &mob_id).await;
     assert!(
         rig.runtime
             .attach_identity_policy(policy(), IdentityFamilyOptions::new())
@@ -4124,8 +4280,9 @@ async fn an_agents_update_keeps_a_reserved_label_and_is_refused_a_change_of_it()
 /// An agent's `identity_archive` of an agent whose session still owns a mob
 /// answers the family's refusal: `refused`, `owns_mobs`, about `name`, with
 /// how many mobs there are and no list of them (the mobs are the other
-/// agent's). Nothing is archived. Once the mob is destroyed the same call
-/// archives the agent.
+/// agent's), and that the count may be incomplete, which a caller that is
+/// not given the list is told every time. Nothing is archived. Once the mob
+/// is destroyed the same call archives the agent.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agents_identity_archive_of_an_agent_that_owns_a_mob_is_refused_owns_mobs() {
     let state = tempfile::tempdir().unwrap();
@@ -4181,23 +4338,24 @@ comms = true
         .tool(LEAD, "owner-archive", IDENTITY_ARCHIVE, archive.clone())
         .await;
     assert!(refused.is_error, "{refused:?}");
-    let mut answer = refused.content.clone();
-    let detail = answer
-        .as_object_mut()
-        .and_then(|answer| answer.remove("detail"))
-        .unwrap_or_default();
+    // The agent's whole answer: how many mobs, no list of them, and the
+    // word that goes with every count given without its list.
     assert_eq!(
-        answer,
-        json!({"outcome": "refused", "kind": "owns_mobs", "count": 1, "field": "name",
-               "retryable": false}),
+        refused.content,
+        json!({"outcome": "refused", "kind": "owns_mobs", "count": 1,
+               "may_be_incomplete": true, "field": "name", "retryable": false,
+               "detail": "The agent still owns mobs it created, and an archive or a removal \
+                          would remove them: have the agent destroy its mobs first, or keep \
+                          the agent. Nothing was changed. The count may be incomplete: this \
+                          answer does not say whether other mobs could not be read or \
+                          reached."}),
         "{}",
         refused.content
     );
     assert!(
-        detail
-            .as_str()
-            .is_some_and(|detail| detail.contains("destroy") && !detail.contains(&child)),
-        "the sentence says what to do and names no mob: {detail}"
+        !refused.content.to_string().contains(&child),
+        "the answer names no mob: {}",
+        refused.content
     );
     let listed = rig.tool(LEAD, "owner-list", IDENTITY_LIST, json!({})).await;
     assert!(
@@ -4216,6 +4374,181 @@ comms = true
         .tool(LEAD, "owner-archive-again", IDENTITY_ARCHIVE, archive)
         .await;
     assert_eq!(archived.content["outcome"], "done", "{}", archived.content);
+    rig.shutdown().await;
+}
+
+/// A Rust host can keep a mob while the mob's owner sits on a live
+/// session: it asks the mob's own handle (`clear_owner_archive_cleanup`).
+/// No gateway door does that: a member release records a keep only while
+/// the mob's creator is archived. The kept mob does not end with its
+/// owner's archive, the family lists none for the agent, and an agent's
+/// `identity_archive` of the owner answers done.
+///
+/// The mob's handle still resolves right after the archive, in the same
+/// process. That read shows that the archive removed nothing at once. It
+/// does not show that the mob stands past a start: a mob that was not kept
+/// resolves there too until the host's next start (the gateway rows read a
+/// kept mob after a restart). The row sends no dispatch into the mob: the
+/// gateway rows where the host asks send one right after the change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rust_hosts_keep_of_a_live_owners_mob_lets_an_agents_identity_archive_through() {
+    let state = tempfile::tempdir().unwrap();
+    let rig = boot(state.path(), &fresh_mob_id()).await;
+    assert!(
+        rig.runtime
+            .attach_identity_policy(policy(), IdentityFamilyOptions::new()),
+        "the launch attaches its identity policy"
+    );
+    let created = rig
+        .tool(
+            LEAD,
+            "owner-create",
+            IDENTITY_CREATE,
+            json!({"request_id": "scout-1", "agents": [{"name": "scout", "profile": WORKER}]}),
+        )
+        .await;
+    assert_eq!(created.content["outcome"], "done", "{}", created.content);
+    let digest = created.content["agents"][0]["spec_digest"].clone();
+
+    // The agent's session owns a mob that ends with its archive, as its
+    // own `mob_create` records one.
+    let child = format!("{}-child", rig.runtime.mob_handle().mob_id());
+    let child_id = meerkat_mob::MobId::from(child.as_str());
+    let mobs = rig
+        .runtime
+        .mob_runtime()
+        .agent_mob_mcp_state()
+        .expect("the agent mob tools' state");
+    mobs.mob_create_definition_with_owner_bridge_session(
+        MobDefinition::from_toml(&format!(
+            r#"
+[mob]
+id = "{child}"
+
+[profiles.worker]
+model = "gpt-5.5"
+runtime_mode = "turn_driven"
+
+[profiles.worker.tools]
+comms = true
+"#
+        ))
+        .expect("parse the child definition"),
+        rig.session_of("scout").await,
+        true,
+        false,
+    )
+    .await
+    .expect("the mob is created for its owner");
+
+    // The Rust host keeps the mob, by the mob's own handle, while its
+    // owner sits on a live session.
+    let kept = mobs
+        .handle_for(&child_id)
+        .await
+        .expect("the child mob's handle")
+        .clear_owner_archive_cleanup()
+        .await
+        .expect("the keep is asked of the mob");
+    assert_eq!(
+        kept,
+        meerkat_mob::OwnerArchiveCleanupClear::Cleared,
+        "setup: the mob did not record the keep"
+    );
+
+    let archive = json!({"request_id": "scout-2", "name": "scout", "expected_spec_digest": digest});
+    let archived = rig
+        .tool(LEAD, "owner-archive", IDENTITY_ARCHIVE, archive)
+        .await;
+    assert_eq!(
+        archived.content["outcome"], "done",
+        "the archive of an agent whose only mob is kept: {}",
+        archived.content
+    );
+    assert!(
+        mobs.handle_for(&child_id).await.is_ok(),
+        "the kept mob is gone after its owner's archive"
+    );
+    rig.shutdown().await;
+}
+
+/// The same keep by a Rust host, and the agent's `identity_remove` of the
+/// owner answers done; the mob's handle still resolves right after it, in
+/// the same process. No dispatch is sent into the mob here either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rust_hosts_keep_of_a_live_owners_mob_lets_an_agents_identity_remove_through() {
+    let state = tempfile::tempdir().unwrap();
+    let rig = boot(state.path(), &fresh_mob_id()).await;
+    assert!(
+        rig.runtime
+            .attach_identity_policy(policy(), IdentityFamilyOptions::new()),
+        "the launch attaches its identity policy"
+    );
+    let created = rig
+        .tool(
+            LEAD,
+            "owner-create",
+            IDENTITY_CREATE,
+            json!({"request_id": "scout-1", "agents": [{"name": "scout", "profile": WORKER}]}),
+        )
+        .await;
+    assert_eq!(created.content["outcome"], "done", "{}", created.content);
+    let digest = created.content["agents"][0]["spec_digest"].clone();
+
+    let child = format!("{}-child", rig.runtime.mob_handle().mob_id());
+    let child_id = meerkat_mob::MobId::from(child.as_str());
+    let mobs = rig
+        .runtime
+        .mob_runtime()
+        .agent_mob_mcp_state()
+        .expect("the agent mob tools' state");
+    mobs.mob_create_definition_with_owner_bridge_session(
+        MobDefinition::from_toml(&format!(
+            r#"
+[mob]
+id = "{child}"
+
+[profiles.worker]
+model = "gpt-5.5"
+runtime_mode = "turn_driven"
+
+[profiles.worker.tools]
+comms = true
+"#
+        ))
+        .expect("parse the child definition"),
+        rig.session_of("scout").await,
+        true,
+        false,
+    )
+    .await
+    .expect("the mob is created for its owner");
+    let kept = mobs
+        .handle_for(&child_id)
+        .await
+        .expect("the child mob's handle")
+        .clear_owner_archive_cleanup()
+        .await
+        .expect("the keep is asked of the mob");
+    assert_eq!(
+        kept,
+        meerkat_mob::OwnerArchiveCleanupClear::Cleared,
+        "setup: the mob did not record the keep"
+    );
+
+    let removal = json!({"request_id": "scout-2", "name": "scout", "expected_spec_digest": digest});
+    let removed = rig
+        .tool(LEAD, "owner-remove", IDENTITY_REMOVE, removal)
+        .await;
+    assert_eq!(
+        removed.content["outcome"], "done",
+        "the removal of an agent whose only mob is kept: {}",
+        removed.content
+    );
+    assert!(
+        mobs.handle_for(&child_id).await.is_ok(),
+        "the kept mob is gone after its owner's removal"
+    );
     rig.shutdown().await;
 }
 
@@ -4281,8 +4614,8 @@ comms = true
     }
     assert_eq!(
         answer,
-        json!({"outcome": "refused", "kind": "owns_mobs", "count": 1, "field": "name",
-               "retryable": false}),
+        json!({"outcome": "refused", "kind": "owns_mobs", "count": 1,
+               "may_be_incomplete": true, "field": "name", "retryable": false}),
         "{}",
         refused.content
     );
@@ -4304,4 +4637,26 @@ comms = true
         .await;
     assert_eq!(removed.content["outcome"], "done", "{}", removed.content);
     rig.shutdown().await;
+}
+
+/// The trace a late release leaves ([`note_late_release`]) is one line
+/// appended to the job summary: what the file holds already stays, and the
+/// line names the row, the settled teardown, the time from the drop to a
+/// free execution custody, and the open that followed.
+#[test]
+fn a_late_release_appends_one_line_to_a_job_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let summary = dir.path().join("summary.md");
+    std::fs::write(&summary, "an earlier line\n").unwrap();
+    append_line(
+        &summary,
+        &late_release_line("a_reopen_row", Duration::from_millis(37)),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&summary).unwrap(),
+        "an earlier line\n- reopen diagnostic: `a_reopen_row`: teardown settled; the execution \
+         custody was still held when the first lifetime was dropped and was free 37 ms after \
+         the drop, before the second open\n"
+    );
 }

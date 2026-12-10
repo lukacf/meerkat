@@ -37,7 +37,38 @@ pub struct IdentityRefusal {
     /// refusal's source gave one (Core's commit path does). `None` leaves
     /// [`Self::detail`] to describe the kind.
     pub detail: Option<String>,
+    /// Whether the refusal is the surface's own to answer: the family
+    /// refused a change of tools because the caller's surface refuses that
+    /// caller tools, and the surface answers it with its own refusal. A
+    /// surface that does not is answered the kind as it is.
+    pub(crate) by_the_surface: bool,
+    /// Whether [`Self::field`] names one entry of a tool choice (a family
+    /// of it) and not the member as a whole. A surface that answers the
+    /// refusal with its own carries the field of such a refusal, so its
+    /// caller reads which entry was refused; the field of any other
+    /// refusal it answers itself stays unsaid.
+    pub(crate) at_an_entry_of_the_choice: bool,
+    /// The sentence for a caller that is not given lists, when
+    /// [`Self::detail`] names what such a caller is not told
+    /// ([`Self::with_unlisted_detail`]).
+    unlisted_detail: Option<String>,
+    /// Whether an operator must act before the same request can succeed,
+    /// for a refusal of a kind whose requests otherwise may succeed later
+    /// unchanged ([`Self::needing_an_operator`]).
+    needs_an_operator: bool,
+    /// Whether this is an `owns_mobs` given without the list of its mobs:
+    /// its data and its sentence then say that the count may be incomplete
+    /// ([`Self::without_mob_list`]).
+    count_may_be_incomplete: bool,
 }
+
+/// What an `owns_mobs` says after its sentence to a caller that is not given
+/// the list of the mobs. It is said every time, whatever else the launch
+/// knows of other mobs, so that the answer tells such a caller nothing of a
+/// mob that could not be read or reached: not that there is one, not how
+/// many there are, not why.
+const COUNT_MAY_BE_INCOMPLETE: &str = "The count may be incomplete: this answer does not say \
+                                       whether other mobs could not be read or reached.";
 
 impl IdentityRefusal {
     /// A refusal of the request as a whole.
@@ -46,7 +77,38 @@ impl IdentityRefusal {
             kind,
             field: None,
             detail: None,
+            by_the_surface: false,
+            at_an_entry_of_the_choice: false,
+            unlisted_detail: None,
+            needs_an_operator: false,
+            count_may_be_incomplete: false,
         }
+    }
+
+    /// This refusal, as the surface's own to answer.
+    #[must_use]
+    pub(crate) fn refused_by_the_surface(mut self) -> Self {
+        self.by_the_surface = true;
+        self
+    }
+
+    /// This refusal, as the surface's own to answer, of the one entry of a
+    /// tool choice its field names: the surface's answer says that field.
+    #[must_use]
+    pub(crate) fn refused_by_the_surface_at_its_entry(mut self) -> Self {
+        self.by_the_surface = true;
+        self.at_an_entry_of_the_choice = true;
+        self
+    }
+
+    /// The entry of a tool choice the surface's own answer names: the
+    /// field of a refusal made at one entry
+    /// ([`Self::refused_by_the_surface_at_its_entry`]), and nothing for
+    /// any other.
+    pub(crate) fn entry_the_surface_names(&self) -> Option<&str> {
+        self.at_an_entry_of_the_choice
+            .then_some(self.field.as_deref())
+            .flatten()
     }
 
     /// This refusal, about the request field `field`.
@@ -64,14 +126,49 @@ impl IdentityRefusal {
         self
     }
 
-    /// This refusal for a caller that is not given lists: an `owns_mobs`
-    /// says how many mobs there are and names none. Every other refusal is
-    /// as it was.
+    /// This refusal, whose detail tells of mobs what a caller that is not
+    /// given lists is not told, with `detail` as the sentence for such a
+    /// caller ([`Self::without_mob_list`]).
+    #[must_use]
+    pub(crate) fn with_unlisted_detail(mut self, detail: impl Into<String>) -> Self {
+        self.unlisted_detail = Some(detail.into());
+        self
+    }
+
+    /// This refusal for a caller that is not given lists (an agent, a
+    /// person who does not administer the runtime).
+    ///
+    /// An `owns_mobs` says how many mobs the agent can be told to destroy
+    /// and names none. It also says, in its data (`may_be_incomplete`) and
+    /// in one sentence that is the same every time, that this count may be
+    /// incomplete, and nothing else of any other mob: its answer is the
+    /// same whether or not mobs stand in the way that could not be read or
+    /// reached. A refusal whose detail tells of such mobs says its sentence
+    /// for this caller ([`Self::with_unlisted_detail`]), which holds no
+    /// count of them and no cause. Every other refusal is as it was.
     #[must_use]
     pub(crate) fn without_mob_list(mut self) -> Self {
         if let IdentityRefusalKind::OwnsMobs { mobs, .. } = &mut self.kind {
             *mobs = None;
+            self.count_may_be_incomplete = true;
+            self.unlisted_detail = None;
+            self.detail = Some(format!(
+                "{} {COUNT_MAY_BE_INCOMPLETE}",
+                self.kind.describe()
+            ));
+        } else if let Some(unlisted) = self.unlisted_detail.take() {
+            self.detail = Some(unlisted);
         }
+        self
+    }
+
+    /// This refusal, of a kind the same request may outlive, for a cause
+    /// that stays until an operator resolves it: asking the same request
+    /// again does not help before that, so the refusal is not retryable
+    /// ([`Self::is_retryable`]).
+    #[must_use]
+    pub(crate) fn needing_an_operator(mut self) -> Self {
+        self.needs_an_operator = true;
         self
     }
 
@@ -80,11 +177,14 @@ impl IdentityRefusal {
         self.kind.token()
     }
 
-    /// Whether the same request may succeed later unchanged
-    /// ([`IdentityRefusalKind::is_retryable`]). Every other kind is
-    /// permanent.
+    /// Whether the same request may succeed later unchanged, with nobody
+    /// acting in between: the refusal is of a kind that settles by itself
+    /// ([`IdentityRefusalKind::is_retryable`]), and its cause is not one
+    /// that stays until an operator resolves it. An `admission_unsettled`
+    /// for mobs whose stores an operator must resolve is the one refusal of
+    /// such a kind that is not retryable. Every other kind is permanent.
     pub fn is_retryable(&self) -> bool {
-        self.kind.is_retryable()
+        self.kind.is_retryable() && !self.needs_an_operator
     }
 
     /// What was wrong and what to send instead: the sentence the refusal's
@@ -108,13 +208,18 @@ impl IdentityRefusal {
     }
 
     /// The refusal as the wire's `error.data`: `kind`, the kind's details,
-    /// and `field` when the refusal concerns one field.
+    /// and `field` when the refusal concerns one field. An `owns_mobs`
+    /// given without the list of its mobs also holds `may_be_incomplete`,
+    /// always `true`.
     pub fn to_data(&self) -> Value {
         let mut data = self.kind.details();
         if let Value::Object(map) = &mut data {
             map.insert("kind".to_owned(), Value::from(self.kind.token()));
             if let Some(field) = &self.field {
                 map.insert("field".to_owned(), Value::from(field.as_str()));
+            }
+            if self.count_may_be_incomplete {
+                map.insert("may_be_incomplete".to_owned(), Value::from(true));
             }
         }
         data
@@ -432,11 +537,13 @@ pub enum IdentityRefusalKind {
     NotArchived,
     /// An archive or a removal of an agent whose session still owns mobs
     /// the agent created. Both retire the agent's member, and those mobs
-    /// end with the session's archive: at the host's next start each is
-    /// removed with its store, and an unarchive does not bring it back.
+    /// end with the session's archive: each is removed with its store at
+    /// its next load, at the latest the next start of the host, and an
+    /// unarchive does not bring it back.
     /// `count` is how many there are; `mobs` names them, in order, for a
     /// caller that is given the list (the host and an administrator), and
-    /// is `None` for every other caller.
+    /// is `None` for every other caller, whose answer says that the count
+    /// may be incomplete.
     OwnsMobs {
         count: u64,
         mobs: Option<Vec<String>>,
@@ -452,7 +559,19 @@ pub enum IdentityRefusalKind {
     /// The mob's records were purged before a downgrade: its changes are
     /// refused until it restarts.
     Purged,
+    /// The host's rules for a change of an agent's tools (`approval.tools`)
+    /// do not give the requester this change: none of them governs it, or
+    /// one denies it, or the launch has no policy. Such a change is no
+    /// change class, so [`Self::ChangeDenied`] cannot say it. On the wire
+    /// it reads as a denied change whose `change` is the word
+    /// [`TOOLS_CHANGE_WORD`]: the kind's token is `change_denied`.
+    /// Declared after every kind 0.9.19 published.
+    ToolsChangeDenied,
 }
+
+/// The word the wire says for a change of an agent's tools where it names
+/// what was planned or denied (`change`). It is no change class.
+pub const TOOLS_CHANGE_WORD: &str = "tools";
 
 impl IdentityRefusalKind {
     /// The kind's stable token, the wire's `data.kind`.
@@ -534,6 +653,10 @@ impl IdentityRefusalKind {
             Self::ChangeDenied { .. } => {
                 "The host's rules deny this change for you: it was not made, and repeating it \
                  changes nothing."
+            }
+            Self::ToolsChangeDenied => {
+                "The host's rules for a change of an agent's tools do not give you this change: \
+                 it was not made, and repeating it changes nothing."
             }
             Self::Unsupported { .. } => {
                 "The request needs something this release does not support: leave it out."
@@ -649,6 +772,7 @@ impl IdentityRefusalKind {
             Self::BatchTooLarge { max } => json!({ "max": max }),
             Self::ValidationRefused { reason } => json!({ "reason": reason }),
             Self::ChangeDenied { change } => json!({ "change": change.token() }),
+            Self::ToolsChangeDenied => json!({ "change": TOOLS_CHANGE_WORD }),
             Self::Unsupported { feature } => json!({ "feature": feature }),
             Self::StaleSpec {
                 current_digest,
@@ -769,6 +893,8 @@ closed_tokens!(IdentityRefusalKind {
     MobNotRunning => "mob_not_running",
     Purged => "purged",
     ConstructionRefused => "construction_refused",
+} also {
+    ToolsChangeDenied => "change_denied",
 });
 
 /// Why an identity policy is refused, with where in it. The path is

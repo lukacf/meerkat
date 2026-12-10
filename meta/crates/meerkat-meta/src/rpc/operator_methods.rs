@@ -2638,6 +2638,25 @@ mod tests {
             settled_transcript_len(&service, &session_id).await
         }
 
+        /// Wait until the turn `run_turn` ran on `text` is durable end to
+        /// end ([`wait_for_durable_turn`]): its input row is in the durable
+        /// transcript and the transcript ends on its assistant row.
+        /// `run_turn` returns on the identity's completion cursor, which
+        /// leads the durable transcript, so a count that is asserted right
+        /// after it names the turn it counts first.
+        async fn wait_for_durable_turn(&self, text: &str) {
+            let service: Arc<dyn crate::memory::hygienist::TranscriptEditSessionService> =
+                Arc::clone(&self.concrete) as _;
+            let session_id = self
+                .identity_runtime
+                .status(&self.identity)
+                .await
+                .expect("identity status")
+                .session_id
+                .expect("identity session");
+            wait_for_durable_turn(&service, &session_id, text).await;
+        }
+
         /// Wait (bounded) until the runtime holds no work for the identity's
         /// session: no accepted input queued, held or running, and no run it
         /// records as current. A retire is Core's release, which goes ahead
@@ -3110,12 +3129,18 @@ comms = true
         // Seed past both the floor and the recent-turn budget (4 turns) so
         // compaction has an older region to summarize away.
         let fat = "seeded transcript ballast ".repeat(160);
+        let mut last_seed = String::new();
         for turn in 0..8 {
-            harness.run_turn(format!("turn {turn}: {fat}")).await;
+            last_seed = format!("turn {turn}: {fat}");
+            harness.run_turn(last_seed.clone()).await;
         }
-        // Settled: this is a LOWER BOUND on a durable surface that lags the
-        // completion cursor, so an unsettled read fails at `>= 16` for a
-        // transcript that is merely still landing rather than one that is short.
+        // A LOWER BOUND on a durable surface that lags the completion cursor
+        // `run_turn` returns on. A count that stands still for a moment is
+        // not the whole seed: the last turn's rows can still be landing, and
+        // the count then reads short for a transcript that is not short. The
+        // last seeded turn is waited for by name, and the count is taken
+        // after it.
+        harness.wait_for_durable_turn(&last_seed).await;
         let messages_before = harness.settled_transcript_count().await;
         assert!(
             messages_before >= 16,
@@ -3312,9 +3337,15 @@ comms = true
     async fn compact_member_with_a_floor_serves_an_identity_whose_record_is_its_row() {
         let harness = operator_verb_harness_of_a_row("keeper", "operator-compact-row").await;
         let fat = "seeded transcript ballast ".repeat(160);
+        let mut last_seed = String::new();
         for turn in 0..8 {
-            harness.run_turn(format!("turn {turn}: {fat}")).await;
+            last_seed = format!("turn {turn}: {fat}");
+            harness.run_turn(last_seed.clone()).await;
         }
+        // The count is a lower bound on the durable transcript, which lags
+        // the completion cursor `run_turn` returns on: the last seeded turn
+        // is waited for by name before it is taken.
+        harness.wait_for_durable_turn(&last_seed).await;
         let messages_before = harness.settled_transcript_count().await;
         assert!(
             messages_before >= 16,
@@ -3394,6 +3425,10 @@ comms = true
         harness.fail_after_compaction.store(true, Ordering::SeqCst);
         harness.run_turn("hello".to_string()).await;
         harness.run_turn("one more message".to_string()).await;
+        // The callers count the conversation's rows next, on the durable
+        // transcript, which lags the completion cursor `run_turn` returns
+        // on: the last turn is waited for by name first.
+        harness.wait_for_durable_turn("one more message").await;
         assert_eq!(
             (
                 harness.seat_threshold().await,

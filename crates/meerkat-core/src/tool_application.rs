@@ -13,8 +13,9 @@ use std::sync::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::session::TranscriptRowsStamp;
 use crate::{
-    Message, OperationAuthorizationError, ResolvedToolExecutionPlan, RunId, SessionId,
+    Message, OperationAuthorizationError, ResolvedToolExecutionPlan, RunId, Session, SessionId,
     ToolExecutionOwnerWitness, ToolExecutionResolutionError, ToolUnavailableReason,
 };
 
@@ -91,6 +92,22 @@ impl std::fmt::Debug for ToolApplicationObservation {
     }
 }
 
+/// The observations of one transcript, in transcript order, as one walk of
+/// it yields them. The display reader and the invocation owner that
+/// published them hold the same list and the same records.
+type PublishedObservations = Arc<[Arc<ToolApplicationObservation>]>;
+
+fn no_observations() -> PublishedObservations {
+    Arc::from(Vec::new())
+}
+
+fn copied(observations: &PublishedObservations) -> Vec<ToolApplicationObservation> {
+    observations
+        .iter()
+        .map(|observation| observation.as_ref().clone())
+        .collect()
+}
+
 /// An Agent-owned read handle. Callers cannot publish or authorize actions
 /// through this handle, and must bind it to the exact live actor and run.
 #[derive(Clone, Default)]
@@ -99,8 +116,8 @@ pub struct ToolApplicationObservationReader {
 }
 
 enum ToolApplicationObservationState {
-    Idle(Vec<ToolApplicationObservation>),
-    ActiveRun(RunId, Vec<ToolApplicationObservation>),
+    Idle(PublishedObservations),
+    ActiveRun(RunId, PublishedObservations),
 }
 
 impl ToolApplicationObservationReader {
@@ -108,7 +125,7 @@ impl ToolApplicationObservationReader {
         let state = self.state.read().ok()?;
         match state.as_ref()? {
             ToolApplicationObservationState::ActiveRun(run_id, observations) => {
-                Some((run_id.clone(), observations.clone()))
+                Some((run_id.clone(), copied(observations)))
             }
             ToolApplicationObservationState::Idle(_) => None,
         }
@@ -119,12 +136,12 @@ impl ToolApplicationObservationReader {
     pub fn idle_snapshot(&self) -> Option<Vec<ToolApplicationObservation>> {
         let state = self.state.read().ok()?;
         match state.as_ref()? {
-            ToolApplicationObservationState::Idle(observations) => Some(observations.clone()),
+            ToolApplicationObservationState::Idle(observations) => Some(copied(observations)),
             ToolApplicationObservationState::ActiveRun(_, _) => None,
         }
     }
 
-    pub(crate) fn publish_idle(&self, messages: &[Message]) {
+    fn publish_idle(&self, observations: PublishedObservations) {
         let mut state = self
             .state
             .write()
@@ -133,51 +150,47 @@ impl ToolApplicationObservationReader {
             state.as_ref(),
             Some(ToolApplicationObservationState::ActiveRun(_, _))
         ) {
-            *state = Some(ToolApplicationObservationState::Idle(
-                ToolApplicationObservation::from_messages(messages),
-            ));
+            *state = Some(ToolApplicationObservationState::Idle(observations));
         }
     }
 
-    pub(crate) fn begin_run(
+    fn begin_run(
         &self,
         run_id: RunId,
-        messages: &[Message],
+        observations: PublishedObservations,
     ) -> ToolApplicationObservationRun {
         *self
             .state
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(ToolApplicationObservationState::ActiveRun(
-                run_id.clone(),
-                ToolApplicationObservation::from_messages(messages),
-            ));
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(
+            ToolApplicationObservationState::ActiveRun(run_id.clone(), observations),
+        );
         ToolApplicationObservationRun {
             reader: self.clone(),
             run_id,
         }
     }
 
-    pub(crate) fn invalidate(&self) {
+    fn invalidate(&self) {
         let mut state = self
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match state.as_mut() {
             Some(ToolApplicationObservationState::ActiveRun(_, observations)) => {
-                observations.clear();
+                *observations = no_observations();
             }
             _ => *state = None,
         }
     }
 
-    pub(crate) fn refresh(&self, messages: &[Message]) {
+    fn refresh(&self, observations: PublishedObservations) {
         let mut state = self
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(ToolApplicationObservationState::ActiveRun(_, observations)) = state.as_mut() {
-            *observations = ToolApplicationObservation::from_messages(messages);
+        if let Some(ToolApplicationObservationState::ActiveRun(_, current)) = state.as_mut() {
+            *current = observations;
         }
     }
 }
@@ -198,6 +211,14 @@ pub(crate) struct ToolApplicationInvocationOwner {
 struct ToolApplicationInvocationState {
     open: bool,
     accepted: BTreeMap<String, Arc<ToolApplicationObservation>>,
+    /// Which rows `accepted` was last published from
+    /// ([`Session::transcript_rows_stamp`]), with the observations of those
+    /// rows in transcript order. A publication of the same rows takes the
+    /// list and walks nothing. One slot: a publication of other rows
+    /// replaces it, [`ToolApplicationInvocationOwner::invalidate`] empties
+    /// it with `accepted`, and it goes with its owner, so an owner put in
+    /// another's place starts with none.
+    published: Option<(TranscriptRowsStamp, PublishedObservations)>,
 }
 
 impl Default for ToolApplicationInvocationState {
@@ -205,6 +226,7 @@ impl Default for ToolApplicationInvocationState {
         Self {
             open: true,
             accepted: BTreeMap::new(),
+            published: None,
         }
     }
 }
@@ -220,52 +242,85 @@ impl ToolApplicationInvocationOwner {
         }
     }
 
-    fn publish_accepted(&self, messages: &[Message]) {
+    /// Publish the accepted records of `session`'s transcript and answer its
+    /// observations. The transcript is walked once for the records and the
+    /// list together, and not at all when the records were last published
+    /// from the rows the session holds now.
+    fn publish_accepted(&self, session: &Session) -> PublishedObservations {
+        let rows = session.transcript_rows_stamp();
         let mut state = self
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((published, observations)) = state.published.as_ref()
+            && *published == rows
+        {
+            #[cfg(test)]
+            cross_check_published_observations(observations, session.messages());
+            return Arc::clone(observations);
+        }
         let mut previous = std::mem::take(&mut state.accepted);
-        state.accepted = ToolApplicationObservation::from_messages(messages)
-            .into_iter()
-            .map(|observation| {
-                let id = observation.tool_call_id.clone();
-                let accepted = previous
-                    .remove(&id)
-                    .filter(|old| old.as_ref() == &observation)
-                    .unwrap_or_else(|| Arc::new(observation));
-                (id, accepted)
-            })
+        let observations: PublishedObservations =
+            ToolApplicationObservation::from_messages(session.messages())
+                .into_iter()
+                .map(|observation| {
+                    previous
+                        .remove(&observation.tool_call_id)
+                        .filter(|old| old.as_ref() == &observation)
+                        .unwrap_or_else(|| Arc::new(observation))
+                })
+                .collect();
+        state.accepted = observations
+            .iter()
+            .map(|observation| (observation.tool_call_id.clone(), Arc::clone(observation)))
             .collect();
+        state.published = Some((rows, Arc::clone(&observations)));
+        observations
     }
 
-    pub(crate) fn publish_idle(&self, messages: &[Message]) {
-        self.publish_accepted(messages);
-        self.observations.publish_idle(messages);
+    pub(crate) fn publish_idle(&self, session: &Session) {
+        let observations = self.publish_accepted(session);
+        self.observations.publish_idle(observations);
     }
 
     pub(crate) fn begin_run(
         &self,
         run_id: RunId,
-        messages: &[Message],
+        session: &Session,
     ) -> ToolApplicationObservationRun {
-        self.publish_accepted(messages);
-        self.observations.begin_run(run_id, messages)
+        let observations = self.publish_accepted(session);
+        self.observations.begin_run(run_id, observations)
     }
 
-    pub(crate) fn refresh(&self, messages: &[Message]) {
-        self.publish_accepted(messages);
-        self.observations.refresh(messages);
+    pub(crate) fn refresh(&self, session: &Session) {
+        let observations = self.publish_accepted(session);
+        self.observations.refresh(observations);
     }
 
     pub(crate) fn invalidate(&self) {
-        self.state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .accepted
-            .clear();
+        {
+            let mut state = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.accepted.clear();
+            state.published = None;
+        }
         self.observations.invalidate();
     }
+}
+
+/// Test builds check every list a publication took instead of walking for
+/// it against a walk of the rows, as they check every witness-served
+/// transcript digest. The repeated walk is not counted.
+#[cfg(test)]
+fn cross_check_published_observations(taken: &PublishedObservations, messages: &[Message]) {
+    let _uncounted = crate::digest_observability::pause_transcript_pass_counting();
+    assert!(
+        copied(taken) == ToolApplicationObservation::from_messages(messages),
+        "a publication took the tool application observations of rows the transcript no longer \
+         holds"
+    );
 }
 
 impl Drop for ToolApplicationInvocationOwner {
@@ -810,18 +865,26 @@ mod tests {
         Ok(())
     }
 
+    /// The observations of `messages`, as an owner hands them to its reader.
+    fn published(messages: &[Message]) -> PublishedObservations {
+        ToolApplicationObservation::from_messages(messages)
+            .into_iter()
+            .map(Arc::new)
+            .collect()
+    }
+
     #[test]
     fn application_observation_reader_rebuilds_and_clears_at_run_lifecycle()
     -> Result<(), serde_json::Error> {
         let reader = ToolApplicationObservationReader::default();
         let messages = observed_messages()?;
-        reader.publish_idle(&messages);
+        reader.publish_idle(published(&messages));
         assert_eq!(reader.idle_snapshot().map(|rows| rows.len()), Some(1));
         assert!(reader.snapshot().is_none());
         let first_run = RunId::new();
-        let first = reader.begin_run(first_run.clone(), &messages);
+        let first = reader.begin_run(first_run.clone(), published(&messages));
         assert!(reader.idle_snapshot().is_none());
-        reader.publish_idle(&messages);
+        reader.publish_idle(published(&messages));
         assert!(
             reader.idle_snapshot().is_none(),
             "idle publication cannot replace an active run"
@@ -832,21 +895,231 @@ mod tests {
         );
         reader.invalidate();
         assert_eq!(reader.snapshot(), Some((first_run, Vec::new())));
-        reader.refresh(&messages);
+        reader.refresh(published(&messages));
         assert_eq!(reader.snapshot().map(|(_, rows)| rows.len()), Some(1));
-        reader.refresh(&[]);
+        reader.refresh(published(&[]));
         assert_eq!(reader.snapshot().map(|(_, rows)| rows.len()), Some(0));
         let second_run = RunId::new();
-        let second = reader.begin_run(second_run.clone(), &[]);
+        let second = reader.begin_run(second_run.clone(), published(&[]));
         drop(first);
         assert_eq!(reader.snapshot(), Some((second_run, Vec::new())));
         drop(second);
         assert!(reader.snapshot().is_none());
         assert!(reader.idle_snapshot().is_none());
-        reader.publish_idle(&messages);
+        reader.publish_idle(published(&messages));
         assert_eq!(reader.idle_snapshot().map(|rows| rows.len()), Some(1));
         reader.invalidate();
         assert!(reader.idle_snapshot().is_none());
+        Ok(())
+    }
+
+    fn observed_session() -> Result<Session, serde_json::Error> {
+        let mut session = Session::new();
+        session.push_batch(observed_messages()?);
+        Ok(session)
+    }
+
+    /// One more tool round with host data, under another call id.
+    fn observe_another_round(
+        session: &mut Session,
+        call_id: &str,
+    ) -> Result<(), serde_json::Error> {
+        session.push(Message::BlockAssistant(
+            crate::types::BlockAssistantMessage::snapshot(vec![
+                crate::types::AssistantBlock::ToolUse {
+                    id: call_id.into(),
+                    name: "canonical-tool".into(),
+                    args: serde_json::value::to_raw_value(&serde_json::json!({}))?,
+                    meta: None,
+                },
+            ]),
+        ));
+        let mut result = crate::ToolResult::new(call_id.into(), "text".into(), false);
+        result
+            .host_metadata
+            .insert("test".into(), serde_json::json!({"private":"private-ui"}));
+        session.push(Message::tool_results(vec![result]));
+        Ok(())
+    }
+
+    /// The transcript walks of this thread so far.
+    fn walks() -> u64 {
+        crate::digest_observability::transcript_passes_on_this_thread(
+            crate::digest_observability::TranscriptPass::ObservationWalk,
+        )
+        .passes
+    }
+
+    /// What `owner` published is what a walk of `session`'s transcript
+    /// yields: its reader's idle list, and its accepted records, which are
+    /// the reader's records and not copies of them.
+    fn assert_published_idle(owner: &ToolApplicationInvocationOwner, session: &Session) {
+        let expected = ToolApplicationObservation::from_messages(session.messages());
+        assert_eq!(owner.reader().idle_snapshot(), Some(expected.clone()));
+        let reader_state = owner
+            .observations
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let listed = match reader_state.as_ref() {
+            Some(ToolApplicationObservationState::Idle(listed)) => Some(listed),
+            _ => None,
+        };
+        assert!(listed.is_some(), "the reader holds an idle list");
+        let state = owner
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(state.accepted.len(), expected.len());
+        for record in listed.into_iter().flat_map(|listed| listed.iter()) {
+            assert!(
+                state
+                    .accepted
+                    .get(&record.tool_call_id)
+                    .is_some_and(|accepted| Arc::ptr_eq(accepted, record)),
+                "the reader lists the owner's own record of {}",
+                record.tool_call_id
+            );
+        }
+    }
+
+    /// One publication walks the transcript once for the owner's records
+    /// and the reader's list. The same rows published again, by any of the
+    /// three publications or from a clone of the session, are not walked
+    /// again; an append is walked once, and keeps the record of a result it
+    /// did not change.
+    #[test]
+    fn a_publication_walks_the_transcript_once_and_the_same_rows_never_again()
+    -> Result<(), serde_json::Error> {
+        let owner = ToolApplicationInvocationOwner::default();
+        let mut session = observed_session()?;
+
+        let before = walks();
+        owner.publish_idle(&session);
+        assert_eq!(walks() - before, 1, "one walk for the records and the list");
+        assert_published_idle(&owner, &session);
+        let first = owner
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .accepted["result-id"]
+            .clone();
+
+        let before = walks();
+        owner.publish_idle(&session);
+        owner.refresh(&session);
+        owner.publish_idle(&session.clone());
+        let run_id = RunId::new();
+        let run = owner.begin_run(run_id.clone(), &session);
+        assert_eq!(walks() - before, 0, "the same rows are not walked again");
+        assert_eq!(
+            owner.reader().snapshot(),
+            Some((
+                run_id,
+                ToolApplicationObservation::from_messages(session.messages())
+            ))
+        );
+        drop(run);
+
+        observe_another_round(&mut session, "later-result-id")?;
+        let before = walks();
+        owner.publish_idle(&session);
+        assert_eq!(walks() - before, 1, "an append is walked once");
+        assert_published_idle(&owner, &session);
+        let state = owner
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(state.accepted.len(), 2);
+        assert!(
+            Arc::ptr_eq(&state.accepted["result-id"], &first),
+            "a result the append did not change keeps its record"
+        );
+        Ok(())
+    }
+
+    /// What was published is dropped by `invalidate` and does not follow an
+    /// owner put in another's place: each publishes by a walk of its own,
+    /// and the owner put back still holds what it published.
+    #[test]
+    fn invalidate_and_a_replaced_owner_walk_the_transcript_again() -> Result<(), serde_json::Error>
+    {
+        let mut owner = ToolApplicationInvocationOwner::default();
+        let session = observed_session()?;
+        owner.publish_idle(&session);
+
+        owner.invalidate();
+        assert!(owner.reader().idle_snapshot().is_none());
+        assert!(
+            owner
+                .state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .accepted
+                .is_empty()
+        );
+        let before = walks();
+        owner.publish_idle(&session);
+        assert_eq!(walks() - before, 1, "nothing published is left to take");
+        assert_published_idle(&owner, &session);
+
+        let saved = std::mem::take(&mut owner);
+        let before = walks();
+        owner.publish_idle(&session);
+        assert_eq!(walks() - before, 1, "another owner has published nothing");
+        assert_published_idle(&owner, &session);
+
+        owner = saved;
+        let before = walks();
+        owner.publish_idle(&session);
+        assert_eq!(
+            walks() - before,
+            0,
+            "the owner put back holds what it published"
+        );
+        assert_published_idle(&owner, &session);
+        Ok(())
+    }
+
+    /// Rows that changed are walked for themselves: a rewrite of the
+    /// session's transcript, and another session in its place, even one
+    /// that holds equal rows.
+    #[test]
+    fn a_rewrite_and_another_session_are_walked_for_themselves() -> Result<(), serde_json::Error> {
+        let owner = ToolApplicationInvocationOwner::default();
+        let mut session = observed_session()?;
+        observe_another_round(&mut session, "later-result-id")?;
+        owner.publish_idle(&session);
+        assert_published_idle(&owner, &session);
+
+        // A rewrite folds the first tool round into one row.
+        session
+            .commit_transcript_rewrite(
+                crate::TranscriptRewriteSelection::MessageRange { start: 0, end: 2 },
+                vec![Message::User(crate::types::UserMessage::text(
+                    "an earlier tool round",
+                ))],
+                crate::TranscriptRewriteReason::new("observation test"),
+                Some("unit-test".to_string()),
+                None,
+            )
+            .map_err(<serde_json::Error as serde::de::Error>::custom)?;
+        let before = walks();
+        owner.publish_idle(&session);
+        assert_eq!(walks() - before, 1, "a rewrite is walked");
+        assert_published_idle(&owner, &session);
+        assert_eq!(
+            owner.reader().idle_snapshot().map(|rows| rows.len()),
+            Some(1)
+        );
+
+        // Another session with rows of its own, then one with equal rows.
+        for other in [observed_session()?, observed_session()?] {
+            let before = walks();
+            owner.publish_idle(&other);
+            assert_eq!(walks() - before, 1, "another session is walked");
+            assert_published_idle(&owner, &other);
+        }
         Ok(())
     }
 

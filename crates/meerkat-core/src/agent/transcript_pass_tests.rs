@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use meerkat_core::agent::compact::{estimate_request_bytes, estimate_tokens};
+use meerkat_core::agent::compact::{
+    ComposedBoundaryMeasures, estimate_request_bytes, estimate_tokens,
+};
 use meerkat_core::compact::{
     COMPACTION_SUMMARY_PREFIX, CompactionContext, CompactionCurator, CompactionCuratorError,
     CompactionDiscard, CompactionResult, CompactionRetained, CompactionSummary, CompactionWindow,
@@ -29,6 +31,7 @@ use meerkat_core::digest_observability::{
 use meerkat_core::tool_application::{
     ToolApplicationObservation, ToolApplicationObservationReader,
 };
+use meerkat_core::turn_execution_authority::TurnExecutionEffect;
 use meerkat_core::types::{
     InstructionActivationId, InstructionContentDigest, InstructionKey, InstructionNamespace,
     InstructionRevisionId, InstructionRevisionRef, SystemPromptKey, SystemPromptVersion,
@@ -527,6 +530,93 @@ async fn a_model_call_projects_and_copies_its_transcript_once() {
         "the observations are walked once per transcript they are published from; \
          all passes: {passes:?}"
     );
+    assert!(
+        rig.agent.composed_boundary_measures.is_none(),
+        "the check took the measures the composition left for it"
+    );
+}
+
+/// The measures a composition took serve a check only while the session
+/// still projects the boundary they were taken from: the session itself or
+/// a clone of it. After a row was appended or rewritten, for another
+/// session over the same rows, or under another fork seed, the check gets
+/// nothing and projects for itself.
+#[test]
+fn composed_measures_serve_only_the_boundary_they_were_taken_from() {
+    let session = session_with_history(2);
+    let composed = || {
+        ComposedBoundaryMeasures::of(
+            &session,
+            &session
+                .messages_for_model_boundary()
+                .expect("the session projects"),
+        )
+    };
+    let taken = composed().for_session(&session);
+    assert!(taken.is_some(), "the session they were taken from");
+    assert_eq!(
+        composed().for_session(&session.clone()),
+        taken,
+        "a clone holds the same rows"
+    );
+
+    let mut appended = session.clone();
+    appended.push(Message::User(UserMessage::text("one more row")));
+    assert_eq!(composed().for_session(&appended), None, "an appended row");
+
+    let mut rewritten = session.clone();
+    rewritten
+        .update_system_prompt(prompt_update(None, Some(0), "Another prompt."))
+        .expect("the head prompt is adopted in place");
+    assert_eq!(
+        rewritten.messages().len(),
+        session.messages().len(),
+        "the rewrite keeps the row count"
+    );
+    assert_eq!(composed().for_session(&rewritten), None, "a rewritten row");
+
+    let forked = session.fork();
+    assert_eq!(forked.messages(), session.messages());
+    assert_eq!(
+        composed().for_session(&forked),
+        None,
+        "another session over the same rows"
+    );
+
+    let mut seeded = session.clone();
+    seeded
+        .try_set_metadata(
+            meerkat_core::fork_notice::SESSION_FORK_SEED_KEY,
+            serde_json::json!({ "skills_carried": [] }),
+        )
+        .expect("the fork seed key is not reserved");
+    assert_eq!(seeded.messages(), session.messages());
+    assert_eq!(composed().for_session(&seeded), None, "another fork seed");
+}
+
+/// Measures that no check took go with the run: its end clears them with
+/// the check parked for it.
+#[tokio::test]
+async fn a_runs_end_clears_the_measures_no_check_took() {
+    let mut rig = Rig::on(session_with_history(1)).await;
+    let projection = rig
+        .agent
+        .session()
+        .messages_for_model_boundary()
+        .expect("the session projects");
+    rig.agent.composed_boundary_measures = Some(Box::new(ComposedBoundaryMeasures::of(
+        rig.agent.session(),
+        &projection,
+    )));
+
+    // No run is open, so the turn state refuses the effect; what a run
+    // parked for its check is cleared before it is asked.
+    let _ = rig
+        .agent
+        .execute_turn_terminal_effect(&TurnExecutionEffect::RunCompleted {
+            run_id: meerkat_core::RunId::new(),
+        });
+    assert!(rig.agent.composed_boundary_measures.is_none());
 }
 
 /// Every model call of a tool loop projects the transcript once and copies
@@ -563,6 +653,10 @@ async fn each_model_call_of_a_tool_loop_projects_its_transcript_once() {
         passes.walks.passes <= requests.len() as u64 + 1,
         "the observations are walked once per transcript they are published from; \
          all passes: {passes:?}"
+    );
+    assert!(
+        rig.agent.composed_boundary_measures.is_none(),
+        "each check took the measures the composition left for it"
     );
 }
 

@@ -237,12 +237,25 @@ thread_local! {
     static TRANSCRIPT_PASSES: [Cell<TranscriptPassCount>; TranscriptPass::KINDS] = const {
         [const { Cell::new(TranscriptPassCount { passes: 0, rows: 0 }) }; TranscriptPass::KINDS]
     };
+    // How many pauses of the counting are open on the calling thread.
+    static TRANSCRIPT_PASS_COUNTING_PAUSES: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Count one `pass` over `rows` rows. Only a test build keeps the count: the
 /// counts are a measure for tests, not a fact the runtime reads.
+#[inline]
 pub(crate) fn record_transcript_pass(pass: TranscriptPass, rows: usize) {
     #[cfg(test)]
+    count_transcript_pass(pass, rows);
+    #[cfg(not(test))]
+    let _ = (pass, rows);
+}
+
+#[cfg(test)]
+fn count_transcript_pass(pass: TranscriptPass, rows: usize) {
+    if TRANSCRIPT_PASS_COUNTING_PAUSES.with(Cell::get) != 0 {
+        return;
+    }
     TRANSCRIPT_PASSES.with(|counts| {
         let count = &counts[pass.index()];
         let TranscriptPassCount {
@@ -254,14 +267,35 @@ pub(crate) fn record_transcript_pass(pass: TranscriptPass, rows: usize) {
             rows: counted.saturating_add(rows as u64),
         });
     });
-    #[cfg(not(test))]
-    let _ = (pass, rows);
 }
 
 /// The passes of kind `pass` the current thread made so far.
 #[cfg(test)]
 pub(crate) fn transcript_passes_on_this_thread(pass: TranscriptPass) -> TranscriptPassCount {
     TRANSCRIPT_PASSES.with(|counts| counts[pass.index()].get())
+}
+
+/// Passes the current thread makes are not counted while this is alive.
+///
+/// A test build repeats a pass to check a result that was taken instead of
+/// computed again. That repetition is verification scaffolding: counted, it
+/// would put back into the counts the very pass the checked code saved.
+#[cfg(test)]
+pub(crate) struct TranscriptPassCountingPause(());
+
+/// Stop counting the passes of the current thread until the returned pause
+/// is dropped.
+#[cfg(test)]
+pub(crate) fn pause_transcript_pass_counting() -> TranscriptPassCountingPause {
+    TRANSCRIPT_PASS_COUNTING_PAUSES.with(|pauses| pauses.set(pauses.get().saturating_add(1)));
+    TranscriptPassCountingPause(())
+}
+
+#[cfg(test)]
+impl Drop for TranscriptPassCountingPause {
+    fn drop(&mut self) {
+        TRANSCRIPT_PASS_COUNTING_PAUSES.with(|pauses| pauses.set(pauses.get().saturating_sub(1)));
+    }
 }
 
 pub(crate) const DIGEST_SITE_COUNT: usize = 6;
@@ -352,13 +386,13 @@ pub(crate) fn write_canonical_json(
 #[allow(clippy::expect_used)]
 mod tests {
     use super::{
-        TranscriptPass, TranscriptPassCount, record_transcript_pass,
-        transcript_passes_on_this_thread,
+        TranscriptPass, TranscriptPassCount, pause_transcript_pass_counting,
+        record_transcript_pass, transcript_passes_on_this_thread,
     };
 
     /// A pass is counted under its own kind, with its rows, on the thread
     /// that made it: a test reads what its own work did while other threads
-    /// do theirs.
+    /// do theirs. A pass made while the counting is paused is not counted.
     #[test]
     fn transcript_passes_are_counted_by_kind_on_the_calling_thread() {
         let walks = transcript_passes_on_this_thread(TranscriptPass::ObservationWalk);
@@ -369,6 +403,10 @@ mod tests {
         std::thread::spawn(|| record_transcript_pass(TranscriptPass::ObservationWalk, 100))
             .join()
             .expect("the other thread counts its own pass");
+        {
+            let _pause = pause_transcript_pass_counting();
+            record_transcript_pass(TranscriptPass::ObservationWalk, 9);
+        }
 
         assert_eq!(
             transcript_passes_on_this_thread(TranscriptPass::ObservationWalk).since(walks),
@@ -380,6 +418,16 @@ mod tests {
         assert_eq!(
             transcript_passes_on_this_thread(TranscriptPass::BoundaryCopy).since(copies),
             TranscriptPassCount::default()
+        );
+
+        record_transcript_pass(TranscriptPass::ObservationWalk, 1);
+        assert_eq!(
+            transcript_passes_on_this_thread(TranscriptPass::ObservationWalk).since(walks),
+            TranscriptPassCount {
+                passes: 3,
+                rows: 13
+            },
+            "the counting goes on once the pause is over"
         );
     }
 }

@@ -149,7 +149,7 @@ mod transcript_history;
 
 pub(crate) use activation_retirement::{ActivationRetirement, with_retired_activation_bodies};
 pub use digest_accumulator::TranscriptDigestMidstate;
-pub(crate) use digest_accumulator::TranscriptMessages;
+pub(crate) use digest_accumulator::{TranscriptMessages, TranscriptRowsStamp};
 pub use guidance::{
     GuidanceBuildRoad, GuidanceDeferReason, GuidanceRoad, GuidanceRunStartOutcome,
     GuidanceStateError, GuidanceUnavailableReason, ProductGuidance, SessionGuidance,
@@ -180,7 +180,7 @@ pub use instruction_activation::{
 };
 pub(crate) use instruction_activation::{
     instruction_activation_offsets, instruction_activation_places,
-    project_instruction_activation_rows, refuse_own_retired_activation_head,
+    project_instruction_activation_rows_in_place, refuse_own_retired_activation_head,
     retired_activation_row, superseded_activation_rows,
 };
 pub(crate) use instruction_target::InstructionFold;
@@ -6013,6 +6013,27 @@ impl From<ModelBoundaryProjectionError> for crate::error::AgentError {
     }
 }
 
+/// Everything [`Session::messages_for_model_boundary`] reads of its
+/// session: which rows the transcript holds, whose session it is (a row
+/// reads differently to the session that wrote it and to one that copied
+/// it) and the session's undelivered fork seed. The projection is a function
+/// of these and nothing else, so two sessions with equal inputs project the
+/// same model boundary, and whoever kept something computed from a
+/// projection compares the inputs to learn whether the session still
+/// projects it.
+///
+/// A step added to the projection that reads another fact of the session
+/// adds that fact here.
+///
+/// Process-local, like the [`TranscriptRowsStamp`] it holds: never stored,
+/// never sent.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ModelBoundaryInputs {
+    rows: TranscriptRowsStamp,
+    session_id: SessionId,
+    fork_seed: Option<serde_json::Value>,
+}
+
 /// Failure when appending an identity-bearing System message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SystemMessageAppendError {
@@ -7982,22 +8003,18 @@ impl Session {
                 reason,
             }
         })?;
-        let prompts = crate::types::materialize_latest_system_prompt_versions(messages);
+        // The one copy of the rows: every later step writes into it.
+        let mut projected = crate::types::materialize_latest_system_prompt_versions(messages);
         crate::digest_observability::record_transcript_pass(
             crate::digest_observability::TranscriptPass::BoundaryCopy,
             messages.len(),
         );
-        let mut projected =
-            project_instruction_activation_rows(self.id(), &prompts).map_err(|reason| {
-                ModelBoundaryProjectionError {
-                    session_id: self.id().clone(),
-                    reason,
-                }
-            })?;
-        crate::digest_observability::record_transcript_pass(
-            crate::digest_observability::TranscriptPass::BoundaryCopy,
-            prompts.len(),
-        );
+        project_instruction_activation_rows_in_place(self.id(), &mut projected).map_err(
+            |reason| ModelBoundaryProjectionError {
+                session_id: self.id().clone(),
+                reason,
+            },
+        )?;
         // Operator-instruction entries a fork copied read as history in the
         // child.
         operator_instructions::project_verified_operator_instruction_messages_in_place(
@@ -8006,6 +8023,29 @@ impl Session {
         );
         crate::types::strip_tool_result_host_metadata(&mut projected);
         Ok(projected)
+    }
+
+    /// Which rows this session's transcript buffer holds
+    /// ([`TranscriptRowsStamp`]): process-local, never stored, never sent.
+    /// It is not the transcript's revision
+    /// ([`Self::transcript_revision`]), which is the durable digest of the
+    /// rows: two sessions read back from one stored document have one
+    /// revision and two stamps.
+    pub(crate) fn transcript_rows_stamp(&self) -> TranscriptRowsStamp {
+        self.messages.rows_stamp()
+    }
+
+    /// Everything [`Self::messages_for_model_boundary`] reads of this
+    /// session: see [`ModelBoundaryInputs`].
+    pub(crate) fn model_boundary_inputs(&self) -> ModelBoundaryInputs {
+        ModelBoundaryInputs {
+            rows: self.transcript_rows_stamp(),
+            session_id: self.id().clone(),
+            fork_seed: self
+                .metadata()
+                .get(crate::fork_notice::SESSION_FORK_SEED_KEY)
+                .cloned(),
+        }
     }
 
     /// The text [`Session::last_assistant_text`] returns, paired with the

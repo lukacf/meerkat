@@ -892,6 +892,7 @@ fn estimate_transcript_pressure(
     );
     let mut tokens: u64 = 0;
     let mut content_bytes: u64 = 0;
+    let mut serialized_assistant_rows: usize = 0;
     for msg in messages {
         match msg {
             Message::User(u) => {
@@ -962,9 +963,16 @@ fn estimate_transcript_pressure(
                     .map_err(|e| CompactionError::EstimationFailed(e.to_string()))?;
                 tokens += json.len() as u64 / 4;
                 content_bytes += json.len() as u64;
+                if matches!(other, Message::BlockAssistant(_)) {
+                    serialized_assistant_rows += 1;
+                }
             }
         }
     }
+    crate::digest_observability::record_transcript_pass(
+        crate::digest_observability::TranscriptPass::AssistantRowSerialization,
+        serialized_assistant_rows,
+    );
     Ok(TranscriptPressure {
         tokens,
         request_bytes: content_bytes.saturating_mul(REQUEST_BYTE_SAFETY_NUMERATOR)

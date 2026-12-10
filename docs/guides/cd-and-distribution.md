@@ -366,11 +366,13 @@ else could put an unread archive on a release or change what the read runs:
 
 - an upload's condition and patterns are read as the runner and the release
   action read them (a status function's name in any case, `files` split on
-  commas as well as on line ends);
+  commas as well as on line ends), and the condition names none of the four
+  status functions: `success()` too, negated or compared, runs the upload
+  after a failed read;
 - a file reaches a release through the release action, or through the semver
   baseline's `gh release upload`; the workflow runs no other `gh release`
-  subcommand but `download` and `view`, and a publisher uses no action but
-  its checkout, the artifact download and the release action;
+  subcommand but `download`, `view` and `list`, and a publisher uses no
+  action but its checkout, the artifact download and the release action;
 - every checkout before a publisher's read counts, and the one there is
   takes only the options that leave it this repository's tree at the
   workflow's own commit;

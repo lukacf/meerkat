@@ -5738,12 +5738,21 @@ def _publisher_read_faults(text: str, needed: list[str]) -> list[str]:
             violations.extend(_continues_on_error(text, job))
             # The runner takes a status function's name in any case (it
             # compares the four names without regard to case).
-            condition = (step.condition or "").replace(" ", "").lower()
+            condition = "".join((step.condition or "").split()).lower()
             late = [function for function in STATUS_FUNCTIONS if function in condition]
             if late:
                 violations.append(
                     f"{where} uploads release archives under a condition that lets it run after a failed step "
                     f"({', '.join(f'`{function}`' for function in late)})"
+                )
+            elif "success()" in condition:
+                # The fourth status function is what a step without a
+                # condition runs under; named in one, it can be negated or
+                # compared, and the upload then runs after a failed read.
+                violations.append(
+                    f"{where} uploads release archives under a condition that names `success()`; negated or "
+                    "compared it lets the upload run after a failed read, and a step without a status function "
+                    "runs only when every step before it passed"
                 )
             base = step.nested("with").get("working_directory")
             if base is not None:
@@ -5810,11 +5819,15 @@ def check_archive_shape(text: str) -> list[str]:
 
     An upload's condition and patterns are read as the runner and the
     release action read them: a status function's name in any case, and
-    `files` split on commas as well as on line ends. A file reaches a
+    `files` split on commas as well as on line ends. The condition names
+    none of the four status functions: `always()`, `failure()` and
+    `cancelled()` run the upload after a failed read, and so does
+    `success()` once it is negated or compared; a step that names none runs
+    only when every step before it passed. A file reaches a
     release through the release action alone, or through the semver
     baseline's `gh release upload`: the workflow runs no other `gh release`
-    subcommand but `download` and `view`, and a publisher uses no action but
-    its checkout, the artifact download and the release action. The read
+    subcommand but `download`, `view` and `list`, and a publisher uses no
+    action but its checkout, the artifact download and the release action. The read
     runs the check of this repository at the workflow's own commit: every
     checkout before the read counts, the one there is has no `if` and takes
     only the options that leave it this repository's tree; and neither a

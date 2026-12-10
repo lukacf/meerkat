@@ -904,8 +904,8 @@ def report(meta: Path) -> int:
         for problem in problems:
             print(f"error: {problem}", file=sys.stderr)
         print(
-            f"{len(problems)} problem(s). Name the file's cases where its SDK names them, or list it in "
-            f"meta/{LIST_NAME} with a class ({', '.join(CLASSES)}) and a reason.",
+            f"{len(problems)} problem(s). For a file that is neither named nor listed: name its cases where its "
+            f"SDK names them, or list it in meta/{LIST_NAME} with a class ({', '.join(CLASSES)}) and a reason.",
             file=sys.stderr,
         )
         return 1

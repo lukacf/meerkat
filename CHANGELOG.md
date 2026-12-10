@@ -46,6 +46,19 @@ them.
   reason for a name the session already holds a load of from another source
   (see Fixed). The enum is in no wire schema and in no SDK type.
 
+- Behaviour-only (not measured by the gate), Rust API of `meerkat-runtime`:
+  `EphemeralRuntimeDriver::drain_events` and
+  `PersistentRuntimeDriver::drain_events` keep their signatures and return
+  the undrained runtime events oldest first, as before, but a driver now
+  keeps at most the newest 256 undrained events. With more than 256 events
+  undrained, a drain returns the newest 256 and the older ones are gone: a
+  caller that needs every event drains before more than 256 are undrained.
+  An operation of the driver that fails and rolls its state back still
+  removes the events it recorded; it does not bring back an event the bound
+  dropped in between. The doc comments of both methods state the bound.
+  Until now the record grew without bound for the life of a session, by
+  about 3 KiB a turn, and nothing in a stock host reads it.
+
 ### Added
 
 - One controller restart is exercised with two recoveries at once: a turn
@@ -86,20 +99,6 @@ them.
   compiler stays private to `xtask`; digest manifests and drift checks guard
   the rescheduled companion, and failed checks retain exact inputs for
   reproduction.
-
-- Behaviour-only (not measured by the gate), Rust API of `meerkat-runtime`:
-  `EphemeralRuntimeDriver::drain_events` and
-  `PersistentRuntimeDriver::drain_events` return the undrained runtime
-  events oldest first, as before, and now at most the newest 256 of them. A
-  driver keeps no more than 256 undrained events: an event recorded at that
-  bound drops the oldest undrained one, so a caller that drains less often
-  than every 256 events no longer receives the older ones. An operation of
-  the driver that fails and rolls its state back still removes the events
-  it recorded, and it does not bring back an event the bound dropped in
-  between. The signatures are unchanged, and the doc comments of both
-  methods state the bound. Until now the record grew without bound for the
-  life of a session, by about 3 KiB a turn, and nothing in a stock host
-  reads it.
 
 - Finite-routing persistence tests replay captured fixtures without waiting
   for a host lease to expire, preserving the existing recovery checks.

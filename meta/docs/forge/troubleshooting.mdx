@@ -92,6 +92,41 @@ Or `The standalone SDK selection is missing. Unpack a fresh copy.` Forge could
 not read a valid runtime or SDK selection from the extracted package. Verify
 the download again and extract it into a new folder.
 
+### The package and its runtimes do not match
+
+A package [records what it pairs](/forge/reference#version-and-runtimes):
+its Forge release, the Meta release of the setup team, the Meta release that
+agent teams install, and the application runtime. When a start finds another
+pairing than the recorded one, it stops with one line that names both sides.
+Each of these lines ends with what to do.
+
+```text
+This Forge 0.3.1 runs its guide on Meta 0.9.23; this package carries the guide of Meta 0.9.22. Unpack one complete Forge package into a new folder.
+```
+
+The code in the folder and the package around it are of two releases. The
+same holds for the lines that begin `This package is recorded as Forge`,
+`This Forge 0.3.1 compiles agent teams onto Meta`, `The Meta gateway this
+package carries for applications is of Meta`, `This package's pairing record
+differs from the package in its` and `This package has no pairing record`.
+They arise when one package was unpacked over another, or when files in the
+folder were replaced. Do not repair the folder: extract the downloaded
+package into a new, empty folder and start Forge there. The refusal changes
+nothing in the folder's state folder (`.studio`, or the folder
+`META_FORGE_HOME` names), where the saved setups are.
+
+```text
+This Forge 0.3.1 runs its guide on Meta 0.9.23; its Python environment has meerkat-meta 0.9.22. Run bash start.sh again in this folder. If this line returns, move .venv to another name and run it once more.
+```
+
+The SDKs in `.venv` are not the ones the package carries; the line can also
+name `meerkat-toolkit`, or say that the environment has none. `start.sh`
+installs both from the package at every start, so the line means that this
+installation did not take effect in this `.venv`. Run `bash start.sh` again;
+if the line returns, move `.venv` aside as shown under
+[The existing environment uses the wrong Python](#the-existing-environment-uses-the-wrong-python)
+and start once more.
+
 ### A gateway override is set
 
 ```text

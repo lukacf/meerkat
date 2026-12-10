@@ -60,6 +60,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the server stops with exit code 80 and names both sides when one of the
   three differs. A server that does not report its guide runtime is served,
   and the command says so on standard error.
+- Forge: a package records what it pairs. The `pairing` entry of a
+  package's `standalone-manifest.json` names its Forge release, the runtime
+  of Forge's own setup team and the public Meta release that agent teams
+  install (with the keys `/api/capabilities` reports for them), the
+  application runtime, the supplemental native programs, and which of these
+  runtimes are on another Meta release than the setup team's. It is written
+  when the package is built, selects nothing, and is worked out again from
+  the package's pins and from Forge's code at every start. The release
+  script prints it when it checks a package.
 - Forge: `meta-forge`, a terminal command beside `start.sh` in the Forge
   folder, drives a running Forge from the same computer, over SSH too: talk
   to the guide, accept a plan, install an agent team on this computer and
@@ -108,6 +117,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     the host gives the item to both, and otherwise only that a wait on the
     item ended.
 
+- Forge: a start that finds another pairing than its package records stops
+  with one line that names both sides, for example `This Forge 0.3.1 runs
+  its guide on Meta 0.9.23; this package carries the guide of Meta 0.9.22.
+  Unpack one complete Forge package into a new folder.` Such a difference
+  was answered with `Standalone preparation could not verify its public
+  package inputs.`, which every other refusal of a package still prints.
+  `start.sh` gains one step: after it installed the package's SDKs it
+  checks that `.venv` holds the Meta SDK and the Toolkit the package
+  records, and names both versions when it does not. The refusal of an
+  application SDK pair names versions too: the unsupported Meta or Toolkit
+  version beside the supported ones, and the Meta version a Toolkit
+  requires beside the selected one. Packaging refuses release inputs that
+  select the guide of another Meta release with both releases named. See
+  "The package and its runtimes do not match" in Forge's troubleshooting
+  page.
 - Python and TypeScript SDKs: the declared type of
   `DecisionAttestation.presentation` is the typed `DecisionPresentation` or
   the mapping (Python `DecisionPresentation | dict[str, Any] | None`,

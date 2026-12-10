@@ -13,6 +13,7 @@ import zipfile
 
 from . import distribution as legacy
 from . import guide_sdk
+from . import pairing
 from .packaged_runtime import FORMAT, relocate_selection
 from .runtime_candidates import (ArtifactFile, MetaToolkitRuntimeTarget,
     MAX_PRODUCT_ARCHIVE_BYTES)
@@ -268,6 +269,22 @@ def _guide_client(path):
         raise legacy.DistributionError(str(exc)) from exc
 
 
+def _paired_application(target, ordinary):
+    """The application runtime as the pairing record states it: the selected
+    Meta and Toolkit SDKs, their target and the ordinary gateway, if one is
+    carried."""
+    return {"sdk": target.meta.distribution, "version": target.meta.version,
+        "toolkit": {"sdk": target.toolkit.distribution, "version": target.toolkit.version},
+        "target": target.target,
+        "gateway_sha256": None if ordinary is None else ordinary["gateway"]["sha256"]}
+
+
+def _paired_native_programs(records):
+    """The supplemental native programs as the pairing record states them."""
+    return {role: {"name": NATIVE_PROGRAMS[role], "sha256": pins["executable"]["sha256"]}
+        for role, pins in sorted((records or {}).items())}
+
+
 def package(root, target, guide, output, *, guide_wheel, ordinary_gateway=None, native_programs=None):
     """Select public source and the actual owner's complete product closure.
 
@@ -400,6 +417,11 @@ def package(root, target, guide, output, *, guide_wheel, ordinary_gateway=None, 
         if native_records is not None:
             data["native_programs"] = native_records
             _verify_native_bindings(data, target.target)
+        # Written once, here: what this package pairs. Verification recomputes it.
+        data["pairing"] = pairing.record(forge=pairing.forge_version(root),
+            guide={"version": guide.version, "core_version": guide.core_version, "gateway_sha256": guide_hash},
+            application=_paired_application(target, ordinary),
+            native_programs=_paired_native_programs(native_records))
         content = (json.dumps(data, sort_keys=True, indent=2, ensure_ascii=True) + "\n").encode()
         output.parent.mkdir(parents=True, exist_ok=True)
         with output.open("xb") as stream, zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED) as archive:
@@ -442,7 +464,7 @@ def verify(root):
     raw = legacy._read(root / legacy.MANIFEST)
     data = json.loads(raw, object_pairs_hook=legacy._unique_object)
     names = {"format", "product", "guide", "frontend_source_sha256", "dom_dependencies_sha256",
-        "files", "file_modes", "support"}
+        "files", "file_modes", "support", "pairing"}
     if (type(data) is not dict or not names <= data.keys() <= names | {"ordinary", "native_programs"} or data["format"] != FORMAT
             or type(data["files"]) is not dict or type(data["file_modes"]) is not dict
             or data["files"].keys() != data["file_modes"].keys()
@@ -453,6 +475,9 @@ def verify(root):
     if (type(product) is not dict or not {"selection", "paths"} <= product.keys()
             or type(product["selection"]) is not dict or type(product["paths"]) is not dict):
         raise legacy.DistributionError("The product distribution needs its original selection and paths.")
+    # A package of another release is told so, with both releases named,
+    # before any of its files is read.
+    pairing.require_guide_release(root, data["guide"])
     total = 0
     for name, record in data["files"].items():
         if (type(name) is not str or not _public_path(name) or type(record) is not dict
@@ -511,8 +536,8 @@ def verify(root):
                 parent.chmod(0o700)
     target = relocate_selection(product["selection"], product["paths"], root)
     selected_runtime_artifacts(target)
-    if ordinary is not None and ordinary["version"] != target.meta.version:
-        raise legacy.DistributionError("The ordinary Meta gateway is not the selected Meta SDK's release.")
+    if ordinary is not None:
+        pairing.require_ordinary_release(ordinary["version"], target.meta.version)
     guide = data["guide"]
     wheel = guide_sdk.wheel_path()
     if (type(guide) is not dict or guide.keys() != {"version", "core_version", "meta_source", "core_source", "gateway", "sdk"}
@@ -526,4 +551,10 @@ def verify(root):
                 for name in ("meta_source", "core_source"))):
         raise legacy.DistributionError("The product guide differs from its selected native bytes.")
     _guide_client(root / wheel)
+    # The record is the one these bindings and this code add up to.
+    pairing.require_record(data["pairing"], pairing.record(forge=pairing.forge_version(root),
+        guide={"version": guide["version"], "core_version": guide["core_version"],
+            "gateway_sha256": guide["gateway"]["sha256"]},
+        application=_paired_application(target, ordinary),
+        native_programs=_paired_native_programs(data.get("native_programs"))))
     return data

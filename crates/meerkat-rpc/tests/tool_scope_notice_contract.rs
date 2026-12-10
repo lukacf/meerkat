@@ -76,10 +76,13 @@ impl LlmClient for RecordingClient {
         Ok(messages.to_vec())
     }
     fn stream<'a>(&'a self, request: &'a LlmRequest) -> meerkat_client::types::LlmStream<'a> {
+        // The host's own tools among the offered ones. The tools every
+        // session is given are not this row's subject.
         let mut tools: Vec<String> = request
             .tools
             .iter()
             .map(|tool| tool.name.to_string())
+            .filter(|name| name == "kept" || name == "late")
             .collect();
         tools.sort();
         let statements: Vec<usize> = request

@@ -35,6 +35,17 @@ them.
 
 ## [Unreleased]
 
+### Breaking
+
+- **Rust hosts matching `ToolCatalogLoadRejectedReason` exhaustively:**
+  `meerkat_core::ToolCatalogLoadRejectedReason` gains `HeldByAnotherSource`,
+  after the last variant already published, `TemporarilyUnavailable`. No
+  published variant moves. A match over this enum needs one more arm, or a
+  wildcard; the word reaches the model only through the tool's answer, as
+  `held_by_another_source` in a resolution of `tool_catalog_load`. It is the
+  reason for a name the session already holds a load of from another source
+  (see Fixed). The enum is in no wire schema and in no SDK type.
+
 ### Added
 
 - One controller restart is exercised with two recoveries at once: a turn
@@ -84,21 +95,64 @@ them.
   `ReplaceFilterToolAuthorityCatalog`, met a build whose session held a tool
   filter or an inherited tool ceiling that names a tool the build did not
   mount. The first step of a build now extends both authority catalogs from
-  what the registration holds before it replaces them, as each model-call
-  boundary and a restore already did. A name the registration holds keeps
-  the identity it was witnessed with, so the build is not refused for it
-  and a same-name tool of another source does not take its place. A loaded
-  tool the build holds inline is sent with every request. One that no tool
-  of the build carries is not offered, and is offered again without a
-  second load once a boundary mounts it. Only recovery paths leave such a
-  registration (a session task that ended by a fault, a failed hot-swap
-  rollback, a restore over a registration without an owner), and the build
-  step and the guard are in the source since 0.9.0. One refusal of this kind
-  remains. A registration kept after its session's task ended by a fault
-  inside a turn that carried an allow list of tools (`allowed_tools`) still
-  holds that list, and a build whose tools lack one of its names is refused,
-  the generated authority rejecting `ReplaceFilterToolAuthorityCatalog`,
-  until the process is restarted or a build mounts every tool of the list.
+  what the registration holds before it replaces them, and takes the
+  registration's names first, as each model-call boundary already did. A
+  name the registration holds keeps the identity it was witnessed with, so
+  that step is not refused for it and a same-name tool of another source
+  does not take its place. A loaded tool the build holds inline is sent
+  with every request. One that no tool of the build carries is not offered,
+  and is offered again without a second load once a boundary mounts it.
+  Only recovery paths leave such a registration (a session task that ended
+  by a fault, a failed hot-swap rollback, a restore over a registration
+  without an owner), and the build step and the guard are in the source
+  since 0.9.0. One refusal of this kind remains. A registration kept after
+  its session's task ended by a fault inside a turn that carried an allow
+  list of tools (`allowed_tools`), or after a turn that could not clear its
+  list, still holds that list, and a build whose tools lack one of its
+  names is refused, the generated authority rejecting
+  `ReplaceFilterToolAuthorityCatalog`, until the process is restarted or a
+  build mounts every tool of the list.
+
+- A stored session that had loaded a tool from the catalog is built again
+  when another source carries a tool of that name. Up to 0.9.22 such a
+  session was refused at a cold start, at every start, for as long as a
+  same-name tool of another source waited behind the catalog (`failed to
+  restore canonical tool visibility state`, the generated authority
+  rejecting `ReplaceVisibilityState`), and it is built now. The same build
+  on a registration that outlived the session's task was refused at that
+  step too (`ReplaceDeferredToolAuthorityCatalog`). The restore of a
+  session's stored tool visibility now takes the loads that the
+  registration and the stored session hold first when it replaces the
+  deferred authority catalog, as the first step of a build and each
+  model-call boundary do. The load stays bound to the source it was made
+  from, and the other source's tool is never the loaded one: it is not
+  offered to that session, and the session cannot load it (next entry). A
+  build that holds the other source's tool inline offers it, like any tool
+  that does not wait. A restore replaces what the registration holds with
+  what the session stored, so a load the stored session lacks is gone
+  after it. Two refusals at the restore are unchanged: of a registration
+  and a stored session that hold loads of one name from two sources, and
+  of a session whose applied deny list names a tool of one source at a
+  build in which another source carries that name (the restore's filter
+  catalog keeps its order).
+
+- A run no longer fails when the model asks `tool_catalog_load` for a name
+  the session holds a load of from another source. 0.9.22 has this defect:
+  after a live change of the mounted tools that put a same-name tool of
+  another source behind the catalog in place of one the session had
+  loaded, the load accepted the name and the run failed (`failed to record
+  requested deferred tool authorities`, the generated authority rejecting
+  `RequestDeferredTools`). The load now refuses that name itself with
+  `held_by_another_source` (see Breaking), judges the other names of the
+  same load as before and asks the generated authority only for the names
+  it accepted, and the run goes on. A session built again after a cold
+  start, which the entry above now builds, gets the same answer. What
+  stays is a limit: a name a session loaded stays bound to the source it
+  was loaded from for the session's life. A same-name tool of another
+  source that waits behind the catalog is not offered to that session and
+  cannot be loaded by it, and on `held_by_another_source` the model should
+  not retry the name. A session that had not loaded the name loads the
+  other source's tool as usual.
 
 ## [0.9.22] - 2026-12-10
 

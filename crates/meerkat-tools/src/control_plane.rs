@@ -295,6 +295,29 @@ impl CatalogControlDispatcher {
         })
     }
 
+    /// Whether the session holds a load of `name`, applied at a boundary or
+    /// still staged, that was witnessed with another source than
+    /// `provenance` names. The comparison is the one tool visibility makes:
+    /// the source's kind and id, not the artifact. A load whose witness
+    /// names no source binds the name to none.
+    fn held_by_another_source(
+        visibility_state: &SessionToolVisibilityState,
+        name: &str,
+        provenance: &ToolProvenance,
+    ) -> bool {
+        let held = visibility_state
+            .active_requested_deferred_names
+            .contains(name)
+            || visibility_state
+                .staged_requested_deferred_names
+                .contains(name);
+        held && visibility_state
+            .requested_witnesses
+            .get(name)
+            .and_then(|witness| witness.last_seen_provenance.as_ref())
+            .is_some_and(|held_from| !held_from.same_source(provenance))
+    }
+
     fn search_results(&self, args: SearchArgs) -> SearchResponse {
         let Some(catalog) = self.exact_session_catalog() else {
             return SearchResponse {
@@ -555,6 +578,24 @@ impl CatalogControlDispatcher {
                             accepted_noop: false,
                             rejected_reason: Some(
                                 ToolCatalogLoadRejectedReason::TemporarilyUnavailable,
+                            ),
+                        });
+                        continue;
+                    }
+                    // A name the session holds a load of stays bound to the
+                    // source that load was witnessed with, and the generated
+                    // authority refuses a request for it from another source.
+                    // The name is refused here with its own reason, so that
+                    // the authority is not asked for a change it refuses and
+                    // the run goes on. The other names of this load are
+                    // still judged.
+                    if Self::held_by_another_source(&visibility_state, name.as_str(), provenance) {
+                        resolutions.push(ToolCatalogLoadResolution {
+                            name,
+                            accepted: false,
+                            accepted_noop: false,
+                            rejected_reason: Some(
+                                ToolCatalogLoadRejectedReason::HeldByAnotherSource,
                             ),
                         });
                         continue;

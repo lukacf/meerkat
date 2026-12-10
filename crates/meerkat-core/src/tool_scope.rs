@@ -1729,16 +1729,24 @@ impl ToolScope {
     /// from another source or no longer defers: a deferred tool the session
     /// loaded, a filter or an inherited ceiling. Both authority catalogs are
     /// therefore extended from the owner's current state before they replace
-    /// the owner's, as the boundary refresh and the restore extend theirs.
-    /// The state comes first: a name it holds keeps the identity it was
-    /// witnessed with, so the replacement is never refused for a name of the
-    /// state and never binds that name to another source's tool. Projection
-    /// still compares each mounted tool's source with its witness.
+    /// the owner's, as the boundary refresh extends its own.
+    ///
+    /// The deferred catalog takes the state first: a name the state holds a
+    /// load of keeps the source it was witnessed with, so this replacement
+    /// is not refused for it and does not bind it to another source's tool.
+    /// The filter catalog takes this build's tools, then the witnesses the
+    /// state retains for names the build does not mount, then the inherited
+    /// ceiling pinned to its witnesses. Projection still compares each
+    /// mounted tool's source with its witness. What is accepted here is this
+    /// step's alone: the build of a persisted session goes on to
+    /// [`Self::set_visibility_state`], which decides the restore.
     ///
     /// An owner whose state cannot be read gives nothing to extend from. The
-    /// replacement is then this build's alone, the owner's own guard decides
-    /// it, and every read of the scope fails with the owner's error: nothing
-    /// is put in the place of the state that could not be read.
+    /// replacement is then this build's alone, and the owner's own guard
+    /// decides it. Nothing is put in the place of the state that could not
+    /// be read: every later read of the scope fails with the owner's error,
+    /// and a build that makes such a read (the restore, or the authorized
+    /// state) is refused there, under that step's error.
     pub fn new_with_visibility_owner(
         base_tools: Arc<[Arc<ToolDef>]>,
         control_tool_names: HashSet<ToolName>,
@@ -2486,6 +2494,24 @@ impl ToolScope {
     }
 
     /// Replace the durable tool visibility state carried by this projection bridge.
+    ///
+    /// The deferred authority catalog is replaced first, and takes the
+    /// states before this build's names, as a build's first step and the
+    /// boundary refresh take theirs: a name the owner's state or the
+    /// restored state holds a load of keeps the source that load was
+    /// witnessed with, and this build's deferred tools fill the names
+    /// neither state holds. A restore is therefore not refused because a
+    /// same-name tool of another source waits in this build, and that tool
+    /// is never the loaded one: projection still compares each mounted
+    /// tool's source with its witness. The owner's state comes before the
+    /// restored one, as the owner's guard requires; where the two hold loads
+    /// of one name from two sources, the restore is refused.
+    ///
+    /// The filter authority catalog keeps its own order: this build's tools,
+    /// then the witnesses the states retain, then the restored state's
+    /// inherited ceiling pinned to its witnesses. A filter name outside that
+    /// ceiling that was witnessed with one source is not backed beside a
+    /// same-name tool of another source, and that restore is refused.
     pub fn set_visibility_state(
         &self,
         visibility_state: SessionToolVisibilityState,
@@ -2502,8 +2528,7 @@ impl ToolScope {
                 self.visibility_owner.visibility_state()?,
             )
         };
-        let mut deferred_authority_catalog =
-            deferred_authority_catalog_for_base_tools(&base_tools, &deferred_tool_names);
+        let mut deferred_authority_catalog = std::collections::BTreeMap::new();
         extend_deferred_authority_catalog_from_visibility_state(
             &mut deferred_authority_catalog,
             &current_visibility_state,
@@ -2512,6 +2537,11 @@ impl ToolScope {
             &mut deferred_authority_catalog,
             &visibility_state,
         );
+        for (name, witness) in
+            deferred_authority_catalog_for_base_tools(&base_tools, &deferred_tool_names)
+        {
+            deferred_authority_catalog.entry(name).or_insert(witness);
+        }
         self.visibility_owner
             .replace_deferred_tool_authority_catalog(deferred_authority_catalog)?;
 

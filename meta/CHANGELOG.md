@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `meta/compact_member` whose first rebuild fails at its wake no longer
+  leaves its temporary threshold on the member. The call's first rebuild
+  seats the member with the temporary threshold and then wakes it. Through
+  0.9.22, when that wake failed, the call answered
+  `compact_member_rebuild_failed` at stage `floor_install` with the threshold
+  left on the member's seat, and the member compacted at its next run and
+  again every third model request, across a gateway restart too (the known
+  issue in the Upgrade notes of 0.9.22). The call now has the member seated
+  once more before it answers, on the same session, without the threshold
+  and without waking it; the answer is unchanged, and the member's next
+  delivery wakes it. The member is seated twice in such a call, so its
+  generation advances twice, and for an agent the host's configuration
+  declares the host's `customize_build` is asked once more, for that seat.
+  When the member cannot be seated without the threshold (the host refuses
+  that build, or Meerkat refuses the step), the answer's message names both
+  failures and ends with "the temporary threshold may still be on the
+  member", as a failed restoring rebuild's does, and later calls for the
+  identity answer `compact_member_busy` until the gateway restarts. Not
+  changed: a gateway that stops between the call's two rebuilds still leaves
+  the threshold, and the rebuild of a member the same-session step does not
+  serve is as it was. A member that an earlier release left with the
+  threshold keeps it through the upgrade; the remedies in the
+  `meta/compact_member` section of the RPC reference clear it.
+
 ## [0.9.22] - 2026-12-10
 
 ### Breaking

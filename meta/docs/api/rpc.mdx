@@ -9807,14 +9807,15 @@ and on every release a gateway that stops between the call's two rebuilds, a
 terminal that is not definite, a maintenance turn whose end cannot be read
 (the call answers `compact_member_observation_failed` at stage
 `terminal_pending` and goes on reading), a restoring rebuild that failed, or
-a first rebuild whose wake failed (see
+a first rebuild whose wake failed: on every such call through 0.9.22, and
+from 0.9.23 only where the answer says so (see
 [A first rebuild whose wake fails](#a-first-rebuild-whose-wake-fails) below).
 The threshold is on the member's seat, so it survives a gateway restart and
 does not end by itself: the member compacts again every third model request,
 and an ordinary turn whose compaction cannot shrink the request fails as
 above. Later calls for the identity answer `compact_member_busy` until the
-gateway restarts, except after a first rebuild whose wake failed. A restart
-alone clears only the busy refusal, not the threshold. On Meta 0.9.9 through
+gateway restarts, except after a first rebuild whose wake failed on 0.9.22
+or earlier. A restart alone clears only the busy refusal, not the threshold. On Meta 0.9.9 through
 0.9.14, if the identity created mobs or delegates, use the creator-specific
 guidance below instead of the general remedies. Otherwise, what clears the
 threshold depends on the agent:
@@ -9889,22 +9890,41 @@ The effect on management is separate from the threshold:
 The call's first rebuild seats the member with the temporary threshold and
 then wakes it. When that wake fails, the call answers
 `compact_member_rebuild_failed` at stage `floor_install` and stops: no
-maintenance turn runs and no restoring rebuild follows, while the member's
-seat already carries the threshold. The answer does not say so yet. The
-member is not refused: it compacts at its next run, after a call that
-answered that it failed, and again every third model request, across a
-gateway restart too.
+maintenance turn runs and no restoring rebuild follows.
 
-Such a call keeps no pending record, so a second `meta/compact_member` for
-the member is taken at once, with no restart, and the threshold is gone when
-it completes. For an agent the host's configuration declares, `meta/respawn`
-seats it without the threshold, also while the member is not loaded.
+From 0.9.23 the call takes the threshold off again before it answers. It
+has Meerkat seat the member once more on the same session, without the
+threshold and without waking it; the member's next delivery wakes it. The
+member is seated twice in such a call, so its generation advances twice, and
+for an agent the host's configuration declares the host's `customize_build`
+is asked once more, for that seat. The call keeps no pending record, so a
+second `meta/compact_member` is taken at once. When the member cannot be
+seated without the threshold (the host refuses that build, or Meerkat
+refuses the step), the answer's message names both failures and ends with
+"the temporary threshold may still be on the member": the threshold is then
+on the member's seat as described above, and later calls for the identity
+answer `compact_member_busy` until the gateway restarts. Covered by tests
+with the wake refused for the session limit, for an agent the host's
+configuration declares and for one created at run time; not run on a
+gateway. A gateway that stops between the call's two rebuilds still leaves
+the threshold, and the rebuild of a member the same-session step does not
+serve is unchanged.
 
-Seen in runs on a gateway built from this release's source before its tag,
-with the wake refused for a cause that clears by itself
+Through 0.9.22 the threshold stayed on the member's seat and the answer did
+not say so. The member was not refused: it compacted at its next run, after
+a call that answered that it failed, and again every third model request,
+across a gateway restart too. A member an earlier release left this way
+keeps the threshold through an upgrade. Such a call kept no pending record,
+so a second `meta/compact_member` for the member is taken at once, with no
+restart, and the threshold is gone when it completes. For an agent the
+host's configuration declares, `meta/respawn` seats it without the
+threshold, also while the member is not loaded.
+
+Seen in runs on a gateway built from the 0.9.22 source before its tag, with
+the wake refused for a cause that clears by itself
 (`resume_gate_unavailable`, while the host kept writing operator instruction
-records for the member with `meta/set_instruction`, 30 or 60 of them during
-the rebuild):
+records for the member with `meta/set_instruction`, a stream of 30 or of 60
+of them that began 2.3 seconds after the call):
 the member's first run after the failed call compacted the whole
 conversation and it compacted again three runs later (one member); a second
 call sent at once completed for each of two members, and the five runs after
@@ -9918,16 +9938,17 @@ was then refused every run until the gateway restarted. After that restart
 the member runs with the threshold, on 0.9.21 and after an upgrade alike:
 two members each compacted the whole conversation at their first run after
 the restart and again three runs later, on the published 0.9.21 gateway and
-on a gateway built from this release's source over the state 0.9.21 left
-(one run each). From this release one such record no longer fails the call:
+on a gateway built from the 0.9.22 source over the state 0.9.21 left
+(one run each). From 0.9.22 one such record no longer fails the call:
 the rebuild reads the session again and goes on (two calls on a gateway
-built from this release's source, each met by one such record, both
+built from the 0.9.22 source, each met by one such record, both
 completed). Operator instruction records that keep arriving for the member
 while it is rebuilt can still refuse the wake, which is the refusal of the
 runs above (`resume_gate_unavailable`), and the call then fails at
-`floor_install` with the threshold left on the seat: 30 such records for
-the member in nine seconds failed one call of two, and 60 in fifteen seconds
-failed five of five.
+`floor_install`: a stream of 30 such records, sent within nine seconds,
+failed one call of two, and a stream of 60 failed five of five (the wake
+was refused 10 to 14 seconds after the call, when 31 to 49 of the 60 had
+been sent).
 
 ### `meta/bound_member_transcript`
 

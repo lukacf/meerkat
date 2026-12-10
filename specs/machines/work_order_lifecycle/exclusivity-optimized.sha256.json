@@ -8,7 +8,7 @@
     "model_sha256": "8aab543338c1e9d5f600e4bdc4b2da512683b2ec82d74a04590ffb8554752bbc",
     "config_sha256": "4c2278eeb17c6d680c31c6c33bf6365d1316b3f7f7126242e7559d64bd1e97a4",
     "incoming_companion_sha256": "d56dfeeb8b37a897ce0e048fb923268fa4cdee6414a1a56a8c044e45b2c5bbd2",
-    "output_companion_sha256": "8153ce5eaafec1ce07497b358c31379b5846f1cadaeeac2d20768d133c48624d",
+    "output_companion_sha256": "84818cf60a92fd066119406ef93d78ad53507f251f129714343de1afac97ea3f",
     "admitted_transitions": {
       "AcceptAcceptorNotLive": [
         "WorkOrderActorRelationValues",
@@ -730,6 +730,48 @@
         "InputSamples_Accept_subject_revision",
         "WorkOrderItemPreconditionsValues"
       ],
+      "ClassifyStandingEndedClosed": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_ClassifyStanding_subject_claim",
+        "OptionU64Values"
+      ],
+      "ClassifyStandingEndedDeclined": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_ClassifyStanding_subject_claim",
+        "OptionU64Values"
+      ],
+      "ClassifyStandingEndedExpired": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_ClassifyStanding_subject_claim",
+        "OptionU64Values"
+      ],
+      "ClassifyStandingEndedLapsed": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_ClassifyStanding_subject_claim",
+        "OptionU64Values"
+      ],
+      "ClassifyStandingEndedSevered": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_ClassifyStanding_subject_claim",
+        "OptionU64Values"
+      ],
+      "ClassifyStandingEndedSuperseded": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_ClassifyStanding_subject_claim",
+        "OptionU64Values"
+      ],
+      "ClassifyStandingEndedWithdrawn": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_ClassifyStanding_subject_claim",
+        "OptionU64Values"
+      ],
       "ClassifyStandingHeld": [
         "0..2",
         "WorkOrderSubjectItemValues",
@@ -749,6 +791,12 @@
         "OptionU64Values"
       ],
       "ClassifyStandingItemEnded": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_ClassifyStanding_subject_claim",
+        "OptionU64Values"
+      ],
+      "ClassifyStandingNoOrder": [
         "0..2",
         "WorkOrderSubjectItemValues",
         "InputSamples_ClassifyStanding_subject_claim",
@@ -1916,8 +1964,62 @@
       "ExpireDue": [
         "0..2"
       ],
+      "ExpireNoOrder": [
+        "0..2"
+      ],
       "ExpireNotDue": [
         "0..2"
+      ],
+      "ExpireWrongStateAccepted": [
+        "0..2"
+      ],
+      "ExpireWrongStateClosed": [
+        "0..2"
+      ],
+      "ExpireWrongStateDeclined": [
+        "0..2"
+      ],
+      "ExpireWrongStateExpired": [
+        "0..2"
+      ],
+      "ExpireWrongStateLapsed": [
+        "0..2"
+      ],
+      "ExpireWrongStateSevered": [
+        "0..2"
+      ],
+      "ExpireWrongStateSuperseded": [
+        "0..2"
+      ],
+      "ExpireWrongStateWithdrawn": [
+        "0..2"
+      ],
+      "HandOverNoOrder": [
+        "BOOLEAN"
+      ],
+      "HandOverWrongStateClosed": [
+        "BOOLEAN"
+      ],
+      "HandOverWrongStateDeclined": [
+        "BOOLEAN"
+      ],
+      "HandOverWrongStateExpired": [
+        "BOOLEAN"
+      ],
+      "HandOverWrongStateLapsed": [
+        "BOOLEAN"
+      ],
+      "HandOverWrongStateOffered": [
+        "BOOLEAN"
+      ],
+      "HandOverWrongStateSevered": [
+        "BOOLEAN"
+      ],
+      "HandOverWrongStateSuperseded": [
+        "BOOLEAN"
+      ],
+      "HandOverWrongStateWithdrawn": [
+        "BOOLEAN"
       ],
       "HostSeverAccepted": [
         "BOOLEAN",
@@ -2297,6 +2399,60 @@
         "InputSamples_Lapse_subject_claim",
         "OptionU64Values"
       ],
+      "LapseNoOrder": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_Lapse_subject_claim",
+        "OptionU64Values"
+      ],
+      "LapseWrongStateClosed": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_Lapse_subject_claim",
+        "OptionU64Values"
+      ],
+      "LapseWrongStateDeclined": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_Lapse_subject_claim",
+        "OptionU64Values"
+      ],
+      "LapseWrongStateExpired": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_Lapse_subject_claim",
+        "OptionU64Values"
+      ],
+      "LapseWrongStateLapsed": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_Lapse_subject_claim",
+        "OptionU64Values"
+      ],
+      "LapseWrongStateOffered": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_Lapse_subject_claim",
+        "OptionU64Values"
+      ],
+      "LapseWrongStateSevered": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_Lapse_subject_claim",
+        "OptionU64Values"
+      ],
+      "LapseWrongStateSuperseded": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_Lapse_subject_claim",
+        "OptionU64Values"
+      ],
+      "LapseWrongStateWithdrawn": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_Lapse_subject_claim",
+        "OptionU64Values"
+      ],
       "OfferAcceptorFenceUnsupported": [
         "BOOLEAN",
         "WorkOrderPartyKindValues",
@@ -2494,6 +2650,132 @@
         "WorkOrderItemPreconditionsValues"
       ],
       "OfferOffererNotLive": [
+        "BOOLEAN",
+        "WorkOrderPartyKindValues",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values",
+        "BOOLEAN",
+        "BOOLEAN",
+        "InputSamples_Offer_offerer_standing",
+        "WorkOrderPartyKindValues",
+        "WorkOrderAcceptorAnswerValues",
+        "WorkOrderApplyAnswerValues",
+        "WorkOrderItemPreconditionsValues"
+      ],
+      "OfferOnExistingOrderAccepted": [
+        "BOOLEAN",
+        "WorkOrderPartyKindValues",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values",
+        "BOOLEAN",
+        "BOOLEAN",
+        "InputSamples_Offer_offerer_standing",
+        "WorkOrderPartyKindValues",
+        "WorkOrderAcceptorAnswerValues",
+        "WorkOrderApplyAnswerValues",
+        "WorkOrderItemPreconditionsValues"
+      ],
+      "OfferOnExistingOrderClosed": [
+        "BOOLEAN",
+        "WorkOrderPartyKindValues",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values",
+        "BOOLEAN",
+        "BOOLEAN",
+        "InputSamples_Offer_offerer_standing",
+        "WorkOrderPartyKindValues",
+        "WorkOrderAcceptorAnswerValues",
+        "WorkOrderApplyAnswerValues",
+        "WorkOrderItemPreconditionsValues"
+      ],
+      "OfferOnExistingOrderDeclined": [
+        "BOOLEAN",
+        "WorkOrderPartyKindValues",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values",
+        "BOOLEAN",
+        "BOOLEAN",
+        "InputSamples_Offer_offerer_standing",
+        "WorkOrderPartyKindValues",
+        "WorkOrderAcceptorAnswerValues",
+        "WorkOrderApplyAnswerValues",
+        "WorkOrderItemPreconditionsValues"
+      ],
+      "OfferOnExistingOrderExpired": [
+        "BOOLEAN",
+        "WorkOrderPartyKindValues",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values",
+        "BOOLEAN",
+        "BOOLEAN",
+        "InputSamples_Offer_offerer_standing",
+        "WorkOrderPartyKindValues",
+        "WorkOrderAcceptorAnswerValues",
+        "WorkOrderApplyAnswerValues",
+        "WorkOrderItemPreconditionsValues"
+      ],
+      "OfferOnExistingOrderLapsed": [
+        "BOOLEAN",
+        "WorkOrderPartyKindValues",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values",
+        "BOOLEAN",
+        "BOOLEAN",
+        "InputSamples_Offer_offerer_standing",
+        "WorkOrderPartyKindValues",
+        "WorkOrderAcceptorAnswerValues",
+        "WorkOrderApplyAnswerValues",
+        "WorkOrderItemPreconditionsValues"
+      ],
+      "OfferOnExistingOrderOffered": [
+        "BOOLEAN",
+        "WorkOrderPartyKindValues",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values",
+        "BOOLEAN",
+        "BOOLEAN",
+        "InputSamples_Offer_offerer_standing",
+        "WorkOrderPartyKindValues",
+        "WorkOrderAcceptorAnswerValues",
+        "WorkOrderApplyAnswerValues",
+        "WorkOrderItemPreconditionsValues"
+      ],
+      "OfferOnExistingOrderSevered": [
+        "BOOLEAN",
+        "WorkOrderPartyKindValues",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values",
+        "BOOLEAN",
+        "BOOLEAN",
+        "InputSamples_Offer_offerer_standing",
+        "WorkOrderPartyKindValues",
+        "WorkOrderAcceptorAnswerValues",
+        "WorkOrderApplyAnswerValues",
+        "WorkOrderItemPreconditionsValues"
+      ],
+      "OfferOnExistingOrderSuperseded": [
+        "BOOLEAN",
+        "WorkOrderPartyKindValues",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values",
+        "BOOLEAN",
+        "BOOLEAN",
+        "InputSamples_Offer_offerer_standing",
+        "WorkOrderPartyKindValues",
+        "WorkOrderAcceptorAnswerValues",
+        "WorkOrderApplyAnswerValues",
+        "WorkOrderItemPreconditionsValues"
+      ],
+      "OfferOnExistingOrderWithdrawn": [
         "BOOLEAN",
         "WorkOrderPartyKindValues",
         "BOOLEAN",
@@ -4799,6 +5081,48 @@
         "subject_revision",
         "item_preconditions"
       ],
+      "ClassifyStandingEndedClosed": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "ClassifyStandingEndedDeclined": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "ClassifyStandingEndedExpired": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "ClassifyStandingEndedLapsed": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "ClassifyStandingEndedSevered": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "ClassifyStandingEndedSuperseded": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "ClassifyStandingEndedWithdrawn": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
       "ClassifyStandingHeld": [
         "subject_item",
         "now_utc_ms",
@@ -4820,6 +5144,12 @@
       "ClassifyStandingItemEnded": [
         "subject_item",
         "now_utc_ms",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "ClassifyStandingNoOrder": [
+        "now_utc_ms",
+        "subject_item",
         "subject_claim",
         "claim_lease_expires_at_utc_ms"
       ],
@@ -5963,8 +6293,62 @@
       "ExpireDue": [
         "now_utc_ms"
       ],
+      "ExpireNoOrder": [
+        "now_utc_ms"
+      ],
       "ExpireNotDue": [
         "now_utc_ms"
+      ],
+      "ExpireWrongStateAccepted": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateClosed": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateDeclined": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateExpired": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateLapsed": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateSevered": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateSuperseded": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateWithdrawn": [
+        "now_utc_ms"
+      ],
+      "HandOverNoOrder": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateClosed": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateDeclined": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateExpired": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateLapsed": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateOffered": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateSevered": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateSuperseded": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateWithdrawn": [
+        "successor_offered_by_holder"
       ],
       "HostSeverAccepted": [
         "actor",
@@ -6259,6 +6643,60 @@
         "subject_claim",
         "claim_lease_expires_at_utc_ms"
       ],
+      "LapseNoOrder": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "LapseWrongStateClosed": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "LapseWrongStateDeclined": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "LapseWrongStateExpired": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "LapseWrongStateLapsed": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "LapseWrongStateOffered": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "LapseWrongStateSevered": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "LapseWrongStateSuperseded": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "LapseWrongStateWithdrawn": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
       "OfferAcceptorFenceUnsupported": [
         "offerer_kind",
         "now_utc_ms",
@@ -6414,6 +6852,132 @@
         "acceptor_is_offerer",
         "now_utc_ms",
         "offer_expires_at_utc_ms",
+        "offerer_standing",
+        "acceptor_kind",
+        "acceptor_answer",
+        "acceptor_apply",
+        "item_preconditions"
+      ],
+      "OfferOnExistingOrderAccepted": [
+        "offerer_bound",
+        "offerer_kind",
+        "acceptor_is_offerer",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "host_answers_installed",
+        "store_holds_steps",
+        "offerer_standing",
+        "acceptor_kind",
+        "acceptor_answer",
+        "acceptor_apply",
+        "item_preconditions"
+      ],
+      "OfferOnExistingOrderClosed": [
+        "offerer_bound",
+        "offerer_kind",
+        "acceptor_is_offerer",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "host_answers_installed",
+        "store_holds_steps",
+        "offerer_standing",
+        "acceptor_kind",
+        "acceptor_answer",
+        "acceptor_apply",
+        "item_preconditions"
+      ],
+      "OfferOnExistingOrderDeclined": [
+        "offerer_bound",
+        "offerer_kind",
+        "acceptor_is_offerer",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "host_answers_installed",
+        "store_holds_steps",
+        "offerer_standing",
+        "acceptor_kind",
+        "acceptor_answer",
+        "acceptor_apply",
+        "item_preconditions"
+      ],
+      "OfferOnExistingOrderExpired": [
+        "offerer_bound",
+        "offerer_kind",
+        "acceptor_is_offerer",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "host_answers_installed",
+        "store_holds_steps",
+        "offerer_standing",
+        "acceptor_kind",
+        "acceptor_answer",
+        "acceptor_apply",
+        "item_preconditions"
+      ],
+      "OfferOnExistingOrderLapsed": [
+        "offerer_bound",
+        "offerer_kind",
+        "acceptor_is_offerer",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "host_answers_installed",
+        "store_holds_steps",
+        "offerer_standing",
+        "acceptor_kind",
+        "acceptor_answer",
+        "acceptor_apply",
+        "item_preconditions"
+      ],
+      "OfferOnExistingOrderOffered": [
+        "offerer_bound",
+        "offerer_kind",
+        "acceptor_is_offerer",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "host_answers_installed",
+        "store_holds_steps",
+        "offerer_standing",
+        "acceptor_kind",
+        "acceptor_answer",
+        "acceptor_apply",
+        "item_preconditions"
+      ],
+      "OfferOnExistingOrderSevered": [
+        "offerer_bound",
+        "offerer_kind",
+        "acceptor_is_offerer",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "host_answers_installed",
+        "store_holds_steps",
+        "offerer_standing",
+        "acceptor_kind",
+        "acceptor_answer",
+        "acceptor_apply",
+        "item_preconditions"
+      ],
+      "OfferOnExistingOrderSuperseded": [
+        "offerer_bound",
+        "offerer_kind",
+        "acceptor_is_offerer",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "host_answers_installed",
+        "store_holds_steps",
+        "offerer_standing",
+        "acceptor_kind",
+        "acceptor_answer",
+        "acceptor_apply",
+        "item_preconditions"
+      ],
+      "OfferOnExistingOrderWithdrawn": [
+        "offerer_bound",
+        "offerer_kind",
+        "acceptor_is_offerer",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "host_answers_installed",
+        "store_holds_steps",
         "offerer_standing",
         "acceptor_kind",
         "acceptor_answer",
@@ -7924,6 +8488,1544 @@
         "expected_version",
         "now_utc_ms"
       ]
+    },
+    "dead_bindings": {
+      "AcceptNoOrder": [
+        "acceptor_standing",
+        "expected_version",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNoPartyAccepted": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNoPartyClosed": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNoPartyDeclined": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNoPartyExpired": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNoPartyLapsed": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNoPartySevered": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNoPartySuperseded": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNoPartyWithdrawn": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNotAcceptorAccepted": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNotAcceptorClosed": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNotAcceptorDeclined": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNotAcceptorExpired": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNotAcceptorLapsed": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNotAcceptorSevered": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNotAcceptorSuperseded": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNotAcceptorWithdrawn": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptStaleAccepted": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptStaleClosed": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptStaleDeclined": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptStaleExpired": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptStaleLapsed": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptStaleSevered": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptStaleSuperseded": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptStaleWithdrawn": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptUnboundAbsent": [
+        "acceptor_standing",
+        "expected_version",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptUnboundAccepted": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptUnboundClosed": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptUnboundDeclined": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptUnboundExpired": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptUnboundLapsed": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptUnboundSevered": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptUnboundSuperseded": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptUnboundWithdrawn": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptWrongStateAccepted": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptWrongStateClosed": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptWrongStateDeclined": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptWrongStateExpired": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptWrongStateLapsed": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptWrongStateSevered": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptWrongStateSuperseded": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptWrongStateWithdrawn": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "ClassifyStandingEndedClosed": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "ClassifyStandingEndedDeclined": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "ClassifyStandingEndedExpired": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "ClassifyStandingEndedLapsed": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "ClassifyStandingEndedSevered": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "ClassifyStandingEndedSuperseded": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "ClassifyStandingEndedWithdrawn": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "ClassifyStandingNoOrder": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "CloseNoOrder": [
+        "claim_lease_expires_at_utc_ms",
+        "expected_version",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNoPartyClosed": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNoPartyDeclined": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNoPartyExpired": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNoPartyLapsed": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNoPartyOffered": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNoPartySevered": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNoPartySuperseded": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNoPartyWithdrawn": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNotAcceptorClosed": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNotAcceptorDeclined": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNotAcceptorExpired": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNotAcceptorLapsed": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNotAcceptorOffered": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNotAcceptorSevered": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNotAcceptorSuperseded": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNotAcceptorWithdrawn": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseStaleClosed": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseStaleDeclined": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseStaleExpired": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseStaleLapsed": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseStaleOffered": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseStaleSevered": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseStaleSuperseded": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseStaleWithdrawn": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseUnboundAbsent": [
+        "claim_lease_expires_at_utc_ms",
+        "expected_version",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseUnboundClosed": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseUnboundDeclined": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseUnboundExpired": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseUnboundLapsed": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseUnboundOffered": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseUnboundSevered": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseUnboundSuperseded": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseUnboundWithdrawn": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseWrongStateClosed": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseWrongStateDeclined": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseWrongStateExpired": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseWrongStateLapsed": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseWrongStateOffered": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseWrongStateSevered": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseWrongStateSuperseded": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseWrongStateWithdrawn": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "DeclineNoOrder": [
+        "expected_version",
+        "now_utc_ms"
+      ],
+      "DeclineNoPartyAccepted": [
+        "now_utc_ms"
+      ],
+      "DeclineNoPartyClosed": [
+        "now_utc_ms"
+      ],
+      "DeclineNoPartyDeclined": [
+        "now_utc_ms"
+      ],
+      "DeclineNoPartyExpired": [
+        "now_utc_ms"
+      ],
+      "DeclineNoPartyLapsed": [
+        "now_utc_ms"
+      ],
+      "DeclineNoPartySevered": [
+        "now_utc_ms"
+      ],
+      "DeclineNoPartySuperseded": [
+        "now_utc_ms"
+      ],
+      "DeclineNoPartyWithdrawn": [
+        "now_utc_ms"
+      ],
+      "DeclineNotAcceptorAccepted": [
+        "now_utc_ms"
+      ],
+      "DeclineNotAcceptorClosed": [
+        "now_utc_ms"
+      ],
+      "DeclineNotAcceptorDeclined": [
+        "now_utc_ms"
+      ],
+      "DeclineNotAcceptorExpired": [
+        "now_utc_ms"
+      ],
+      "DeclineNotAcceptorLapsed": [
+        "now_utc_ms"
+      ],
+      "DeclineNotAcceptorSevered": [
+        "now_utc_ms"
+      ],
+      "DeclineNotAcceptorSuperseded": [
+        "now_utc_ms"
+      ],
+      "DeclineNotAcceptorWithdrawn": [
+        "now_utc_ms"
+      ],
+      "DeclineStaleAccepted": [
+        "now_utc_ms"
+      ],
+      "DeclineStaleClosed": [
+        "now_utc_ms"
+      ],
+      "DeclineStaleDeclined": [
+        "now_utc_ms"
+      ],
+      "DeclineStaleExpired": [
+        "now_utc_ms"
+      ],
+      "DeclineStaleLapsed": [
+        "now_utc_ms"
+      ],
+      "DeclineStaleSevered": [
+        "now_utc_ms"
+      ],
+      "DeclineStaleSuperseded": [
+        "now_utc_ms"
+      ],
+      "DeclineStaleWithdrawn": [
+        "now_utc_ms"
+      ],
+      "DeclineUnboundAbsent": [
+        "expected_version",
+        "now_utc_ms"
+      ],
+      "DeclineUnboundAccepted": [
+        "now_utc_ms"
+      ],
+      "DeclineUnboundClosed": [
+        "now_utc_ms"
+      ],
+      "DeclineUnboundDeclined": [
+        "now_utc_ms"
+      ],
+      "DeclineUnboundExpired": [
+        "now_utc_ms"
+      ],
+      "DeclineUnboundLapsed": [
+        "now_utc_ms"
+      ],
+      "DeclineUnboundSevered": [
+        "now_utc_ms"
+      ],
+      "DeclineUnboundSuperseded": [
+        "now_utc_ms"
+      ],
+      "DeclineUnboundWithdrawn": [
+        "now_utc_ms"
+      ],
+      "DeclineWrongStateAccepted": [
+        "now_utc_ms"
+      ],
+      "DeclineWrongStateClosed": [
+        "now_utc_ms"
+      ],
+      "DeclineWrongStateDeclined": [
+        "now_utc_ms"
+      ],
+      "DeclineWrongStateExpired": [
+        "now_utc_ms"
+      ],
+      "DeclineWrongStateLapsed": [
+        "now_utc_ms"
+      ],
+      "DeclineWrongStateSevered": [
+        "now_utc_ms"
+      ],
+      "DeclineWrongStateSuperseded": [
+        "now_utc_ms"
+      ],
+      "DeclineWrongStateWithdrawn": [
+        "now_utc_ms"
+      ],
+      "ExpireNoOrder": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateAccepted": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateClosed": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateDeclined": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateExpired": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateLapsed": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateSevered": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateSuperseded": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateWithdrawn": [
+        "now_utc_ms"
+      ],
+      "HandOverNoOrder": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateClosed": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateDeclined": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateExpired": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateLapsed": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateOffered": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateSevered": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateSuperseded": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateWithdrawn": [
+        "successor_offered_by_holder"
+      ],
+      "HostSeverForAnotherCauseAbsent": [
+        "of_the_exchange"
+      ],
+      "HostSeverNoOrder": [
+        "of_the_exchange"
+      ],
+      "HostSeverWithAPartyBoundAbsent": [
+        "of_the_exchange"
+      ],
+      "HostSeverWithoutTheHostsOriginAbsent": [
+        "of_the_exchange"
+      ],
+      "LapseNoOrder": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "LapseWrongStateClosed": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "LapseWrongStateDeclined": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "LapseWrongStateExpired": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "LapseWrongStateLapsed": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "LapseWrongStateOffered": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "LapseWrongStateSevered": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "LapseWrongStateSuperseded": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "LapseWrongStateWithdrawn": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "OfferOnExistingOrderAccepted": [
+        "acceptor_answer",
+        "acceptor_apply",
+        "acceptor_is_offerer",
+        "acceptor_kind",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "offerer_bound",
+        "offerer_kind",
+        "offerer_standing",
+        "store_holds_steps"
+      ],
+      "OfferOnExistingOrderClosed": [
+        "acceptor_answer",
+        "acceptor_apply",
+        "acceptor_is_offerer",
+        "acceptor_kind",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "offerer_bound",
+        "offerer_kind",
+        "offerer_standing",
+        "store_holds_steps"
+      ],
+      "OfferOnExistingOrderDeclined": [
+        "acceptor_answer",
+        "acceptor_apply",
+        "acceptor_is_offerer",
+        "acceptor_kind",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "offerer_bound",
+        "offerer_kind",
+        "offerer_standing",
+        "store_holds_steps"
+      ],
+      "OfferOnExistingOrderExpired": [
+        "acceptor_answer",
+        "acceptor_apply",
+        "acceptor_is_offerer",
+        "acceptor_kind",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "offerer_bound",
+        "offerer_kind",
+        "offerer_standing",
+        "store_holds_steps"
+      ],
+      "OfferOnExistingOrderLapsed": [
+        "acceptor_answer",
+        "acceptor_apply",
+        "acceptor_is_offerer",
+        "acceptor_kind",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "offerer_bound",
+        "offerer_kind",
+        "offerer_standing",
+        "store_holds_steps"
+      ],
+      "OfferOnExistingOrderOffered": [
+        "acceptor_answer",
+        "acceptor_apply",
+        "acceptor_is_offerer",
+        "acceptor_kind",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "offerer_bound",
+        "offerer_kind",
+        "offerer_standing",
+        "store_holds_steps"
+      ],
+      "OfferOnExistingOrderSevered": [
+        "acceptor_answer",
+        "acceptor_apply",
+        "acceptor_is_offerer",
+        "acceptor_kind",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "offerer_bound",
+        "offerer_kind",
+        "offerer_standing",
+        "store_holds_steps"
+      ],
+      "OfferOnExistingOrderSuperseded": [
+        "acceptor_answer",
+        "acceptor_apply",
+        "acceptor_is_offerer",
+        "acceptor_kind",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "offerer_bound",
+        "offerer_kind",
+        "offerer_standing",
+        "store_holds_steps"
+      ],
+      "OfferOnExistingOrderWithdrawn": [
+        "acceptor_answer",
+        "acceptor_apply",
+        "acceptor_is_offerer",
+        "acceptor_kind",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "offerer_bound",
+        "offerer_kind",
+        "offerer_standing",
+        "store_holds_steps"
+      ],
+      "SeverNoOrder": [
+        "actor_kind",
+        "asker_standing",
+        "claim_lease_expires_at_utc_ms",
+        "expected_version",
+        "holder_seat_end",
+        "host_answers_installed",
+        "now_utc_ms",
+        "operator_mark",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "SeverUnboundAbsent": [
+        "actor_kind",
+        "asker_standing",
+        "claim_lease_expires_at_utc_ms",
+        "expected_version",
+        "holder_seat_end",
+        "host_answers_installed",
+        "now_utc_ms",
+        "operator_mark",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "WithdrawHonouredStaleAccepted": [
+        "now_utc_ms"
+      ],
+      "WithdrawHonouredStaleClosed": [
+        "now_utc_ms"
+      ],
+      "WithdrawHonouredStaleDeclined": [
+        "now_utc_ms"
+      ],
+      "WithdrawHonouredStaleSevered": [
+        "now_utc_ms"
+      ],
+      "WithdrawHonouredStaleWithdrawn": [
+        "now_utc_ms"
+      ],
+      "WithdrawHonouredWrongStateAccepted": [
+        "now_utc_ms"
+      ],
+      "WithdrawHonouredWrongStateClosed": [
+        "now_utc_ms"
+      ],
+      "WithdrawHonouredWrongStateDeclined": [
+        "now_utc_ms"
+      ],
+      "WithdrawHonouredWrongStateSevered": [
+        "now_utc_ms"
+      ],
+      "WithdrawHonouredWrongStateWithdrawn": [
+        "now_utc_ms"
+      ],
+      "WithdrawNoOrder": [
+        "expected_version",
+        "now_utc_ms"
+      ],
+      "WithdrawNoPartyAccepted": [
+        "now_utc_ms"
+      ],
+      "WithdrawNoPartyClosed": [
+        "now_utc_ms"
+      ],
+      "WithdrawNoPartyDeclined": [
+        "now_utc_ms"
+      ],
+      "WithdrawNoPartyExpired": [
+        "now_utc_ms"
+      ],
+      "WithdrawNoPartyLapsed": [
+        "now_utc_ms"
+      ],
+      "WithdrawNoPartySevered": [
+        "now_utc_ms"
+      ],
+      "WithdrawNoPartySuperseded": [
+        "now_utc_ms"
+      ],
+      "WithdrawNoPartyWithdrawn": [
+        "now_utc_ms"
+      ],
+      "WithdrawNotOffererAccepted": [
+        "now_utc_ms"
+      ],
+      "WithdrawNotOffererClosed": [
+        "now_utc_ms"
+      ],
+      "WithdrawNotOffererDeclined": [
+        "now_utc_ms"
+      ],
+      "WithdrawNotOffererExpired": [
+        "now_utc_ms"
+      ],
+      "WithdrawNotOffererLapsed": [
+        "now_utc_ms"
+      ],
+      "WithdrawNotOffererSevered": [
+        "now_utc_ms"
+      ],
+      "WithdrawNotOffererSuperseded": [
+        "now_utc_ms"
+      ],
+      "WithdrawNotOffererWithdrawn": [
+        "now_utc_ms"
+      ],
+      "WithdrawStaleAccepted": [
+        "now_utc_ms"
+      ],
+      "WithdrawStaleClosed": [
+        "now_utc_ms"
+      ],
+      "WithdrawStaleDeclined": [
+        "now_utc_ms"
+      ],
+      "WithdrawStaleExpired": [
+        "now_utc_ms"
+      ],
+      "WithdrawStaleLapsed": [
+        "now_utc_ms"
+      ],
+      "WithdrawStaleSevered": [
+        "now_utc_ms"
+      ],
+      "WithdrawStaleSuperseded": [
+        "now_utc_ms"
+      ],
+      "WithdrawStaleWithdrawn": [
+        "now_utc_ms"
+      ],
+      "WithdrawUnboundAbsent": [
+        "expected_version",
+        "now_utc_ms"
+      ],
+      "WithdrawUnboundAccepted": [
+        "now_utc_ms"
+      ],
+      "WithdrawUnboundClosed": [
+        "now_utc_ms"
+      ],
+      "WithdrawUnboundDeclined": [
+        "now_utc_ms"
+      ],
+      "WithdrawUnboundExpired": [
+        "now_utc_ms"
+      ],
+      "WithdrawUnboundLapsed": [
+        "now_utc_ms"
+      ],
+      "WithdrawUnboundSevered": [
+        "now_utc_ms"
+      ],
+      "WithdrawUnboundSuperseded": [
+        "now_utc_ms"
+      ],
+      "WithdrawUnboundWithdrawn": [
+        "now_utc_ms"
+      ],
+      "WithdrawWrongStateAccepted": [
+        "now_utc_ms"
+      ],
+      "WithdrawWrongStateClosed": [
+        "now_utc_ms"
+      ],
+      "WithdrawWrongStateDeclined": [
+        "now_utc_ms"
+      ],
+      "WithdrawWrongStateExpired": [
+        "now_utc_ms"
+      ],
+      "WithdrawWrongStateLapsed": [
+        "now_utc_ms"
+      ],
+      "WithdrawWrongStateSevered": [
+        "now_utc_ms"
+      ],
+      "WithdrawWrongStateSuperseded": [
+        "now_utc_ms"
+      ],
+      "WithdrawWrongStateWithdrawn": [
+        "now_utc_ms"
+      ]
     }
   },
   "deep": {
@@ -7933,7 +10035,7 @@
     "model_sha256": "8aab543338c1e9d5f600e4bdc4b2da512683b2ec82d74a04590ffb8554752bbc",
     "config_sha256": "9eec417a96de92648131018e7daa933cd1c458653550731ac928fe0b4223f113",
     "incoming_companion_sha256": "d56dfeeb8b37a897ce0e048fb923268fa4cdee6414a1a56a8c044e45b2c5bbd2",
-    "output_companion_sha256": "8153ce5eaafec1ce07497b358c31379b5846f1cadaeeac2d20768d133c48624d",
+    "output_companion_sha256": "84818cf60a92fd066119406ef93d78ad53507f251f129714343de1afac97ea3f",
     "admitted_transitions": {
       "AcceptAcceptorNotLive": [
         "WorkOrderActorRelationValues",
@@ -8655,6 +10757,48 @@
         "InputSamples_Accept_subject_revision",
         "WorkOrderItemPreconditionsValues"
       ],
+      "ClassifyStandingEndedClosed": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_ClassifyStanding_subject_claim",
+        "OptionU64Values"
+      ],
+      "ClassifyStandingEndedDeclined": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_ClassifyStanding_subject_claim",
+        "OptionU64Values"
+      ],
+      "ClassifyStandingEndedExpired": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_ClassifyStanding_subject_claim",
+        "OptionU64Values"
+      ],
+      "ClassifyStandingEndedLapsed": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_ClassifyStanding_subject_claim",
+        "OptionU64Values"
+      ],
+      "ClassifyStandingEndedSevered": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_ClassifyStanding_subject_claim",
+        "OptionU64Values"
+      ],
+      "ClassifyStandingEndedSuperseded": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_ClassifyStanding_subject_claim",
+        "OptionU64Values"
+      ],
+      "ClassifyStandingEndedWithdrawn": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_ClassifyStanding_subject_claim",
+        "OptionU64Values"
+      ],
       "ClassifyStandingHeld": [
         "0..2",
         "WorkOrderSubjectItemValues",
@@ -8674,6 +10818,12 @@
         "OptionU64Values"
       ],
       "ClassifyStandingItemEnded": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_ClassifyStanding_subject_claim",
+        "OptionU64Values"
+      ],
+      "ClassifyStandingNoOrder": [
         "0..2",
         "WorkOrderSubjectItemValues",
         "InputSamples_ClassifyStanding_subject_claim",
@@ -9841,8 +11991,62 @@
       "ExpireDue": [
         "0..2"
       ],
+      "ExpireNoOrder": [
+        "0..2"
+      ],
       "ExpireNotDue": [
         "0..2"
+      ],
+      "ExpireWrongStateAccepted": [
+        "0..2"
+      ],
+      "ExpireWrongStateClosed": [
+        "0..2"
+      ],
+      "ExpireWrongStateDeclined": [
+        "0..2"
+      ],
+      "ExpireWrongStateExpired": [
+        "0..2"
+      ],
+      "ExpireWrongStateLapsed": [
+        "0..2"
+      ],
+      "ExpireWrongStateSevered": [
+        "0..2"
+      ],
+      "ExpireWrongStateSuperseded": [
+        "0..2"
+      ],
+      "ExpireWrongStateWithdrawn": [
+        "0..2"
+      ],
+      "HandOverNoOrder": [
+        "BOOLEAN"
+      ],
+      "HandOverWrongStateClosed": [
+        "BOOLEAN"
+      ],
+      "HandOverWrongStateDeclined": [
+        "BOOLEAN"
+      ],
+      "HandOverWrongStateExpired": [
+        "BOOLEAN"
+      ],
+      "HandOverWrongStateLapsed": [
+        "BOOLEAN"
+      ],
+      "HandOverWrongStateOffered": [
+        "BOOLEAN"
+      ],
+      "HandOverWrongStateSevered": [
+        "BOOLEAN"
+      ],
+      "HandOverWrongStateSuperseded": [
+        "BOOLEAN"
+      ],
+      "HandOverWrongStateWithdrawn": [
+        "BOOLEAN"
       ],
       "HostSeverAccepted": [
         "BOOLEAN",
@@ -10222,6 +12426,60 @@
         "InputSamples_Lapse_subject_claim",
         "OptionU64Values"
       ],
+      "LapseNoOrder": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_Lapse_subject_claim",
+        "OptionU64Values"
+      ],
+      "LapseWrongStateClosed": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_Lapse_subject_claim",
+        "OptionU64Values"
+      ],
+      "LapseWrongStateDeclined": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_Lapse_subject_claim",
+        "OptionU64Values"
+      ],
+      "LapseWrongStateExpired": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_Lapse_subject_claim",
+        "OptionU64Values"
+      ],
+      "LapseWrongStateLapsed": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_Lapse_subject_claim",
+        "OptionU64Values"
+      ],
+      "LapseWrongStateOffered": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_Lapse_subject_claim",
+        "OptionU64Values"
+      ],
+      "LapseWrongStateSevered": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_Lapse_subject_claim",
+        "OptionU64Values"
+      ],
+      "LapseWrongStateSuperseded": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_Lapse_subject_claim",
+        "OptionU64Values"
+      ],
+      "LapseWrongStateWithdrawn": [
+        "0..2",
+        "WorkOrderSubjectItemValues",
+        "InputSamples_Lapse_subject_claim",
+        "OptionU64Values"
+      ],
       "OfferAcceptorFenceUnsupported": [
         "BOOLEAN",
         "WorkOrderPartyKindValues",
@@ -10419,6 +12677,132 @@
         "WorkOrderItemPreconditionsValues"
       ],
       "OfferOffererNotLive": [
+        "BOOLEAN",
+        "WorkOrderPartyKindValues",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values",
+        "BOOLEAN",
+        "BOOLEAN",
+        "InputSamples_Offer_offerer_standing",
+        "WorkOrderPartyKindValues",
+        "WorkOrderAcceptorAnswerValues",
+        "WorkOrderApplyAnswerValues",
+        "WorkOrderItemPreconditionsValues"
+      ],
+      "OfferOnExistingOrderAccepted": [
+        "BOOLEAN",
+        "WorkOrderPartyKindValues",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values",
+        "BOOLEAN",
+        "BOOLEAN",
+        "InputSamples_Offer_offerer_standing",
+        "WorkOrderPartyKindValues",
+        "WorkOrderAcceptorAnswerValues",
+        "WorkOrderApplyAnswerValues",
+        "WorkOrderItemPreconditionsValues"
+      ],
+      "OfferOnExistingOrderClosed": [
+        "BOOLEAN",
+        "WorkOrderPartyKindValues",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values",
+        "BOOLEAN",
+        "BOOLEAN",
+        "InputSamples_Offer_offerer_standing",
+        "WorkOrderPartyKindValues",
+        "WorkOrderAcceptorAnswerValues",
+        "WorkOrderApplyAnswerValues",
+        "WorkOrderItemPreconditionsValues"
+      ],
+      "OfferOnExistingOrderDeclined": [
+        "BOOLEAN",
+        "WorkOrderPartyKindValues",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values",
+        "BOOLEAN",
+        "BOOLEAN",
+        "InputSamples_Offer_offerer_standing",
+        "WorkOrderPartyKindValues",
+        "WorkOrderAcceptorAnswerValues",
+        "WorkOrderApplyAnswerValues",
+        "WorkOrderItemPreconditionsValues"
+      ],
+      "OfferOnExistingOrderExpired": [
+        "BOOLEAN",
+        "WorkOrderPartyKindValues",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values",
+        "BOOLEAN",
+        "BOOLEAN",
+        "InputSamples_Offer_offerer_standing",
+        "WorkOrderPartyKindValues",
+        "WorkOrderAcceptorAnswerValues",
+        "WorkOrderApplyAnswerValues",
+        "WorkOrderItemPreconditionsValues"
+      ],
+      "OfferOnExistingOrderLapsed": [
+        "BOOLEAN",
+        "WorkOrderPartyKindValues",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values",
+        "BOOLEAN",
+        "BOOLEAN",
+        "InputSamples_Offer_offerer_standing",
+        "WorkOrderPartyKindValues",
+        "WorkOrderAcceptorAnswerValues",
+        "WorkOrderApplyAnswerValues",
+        "WorkOrderItemPreconditionsValues"
+      ],
+      "OfferOnExistingOrderOffered": [
+        "BOOLEAN",
+        "WorkOrderPartyKindValues",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values",
+        "BOOLEAN",
+        "BOOLEAN",
+        "InputSamples_Offer_offerer_standing",
+        "WorkOrderPartyKindValues",
+        "WorkOrderAcceptorAnswerValues",
+        "WorkOrderApplyAnswerValues",
+        "WorkOrderItemPreconditionsValues"
+      ],
+      "OfferOnExistingOrderSevered": [
+        "BOOLEAN",
+        "WorkOrderPartyKindValues",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values",
+        "BOOLEAN",
+        "BOOLEAN",
+        "InputSamples_Offer_offerer_standing",
+        "WorkOrderPartyKindValues",
+        "WorkOrderAcceptorAnswerValues",
+        "WorkOrderApplyAnswerValues",
+        "WorkOrderItemPreconditionsValues"
+      ],
+      "OfferOnExistingOrderSuperseded": [
+        "BOOLEAN",
+        "WorkOrderPartyKindValues",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values",
+        "BOOLEAN",
+        "BOOLEAN",
+        "InputSamples_Offer_offerer_standing",
+        "WorkOrderPartyKindValues",
+        "WorkOrderAcceptorAnswerValues",
+        "WorkOrderApplyAnswerValues",
+        "WorkOrderItemPreconditionsValues"
+      ],
+      "OfferOnExistingOrderWithdrawn": [
         "BOOLEAN",
         "WorkOrderPartyKindValues",
         "BOOLEAN",
@@ -12726,6 +15110,48 @@
         "subject_revision",
         "item_preconditions"
       ],
+      "ClassifyStandingEndedClosed": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "ClassifyStandingEndedDeclined": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "ClassifyStandingEndedExpired": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "ClassifyStandingEndedLapsed": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "ClassifyStandingEndedSevered": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "ClassifyStandingEndedSuperseded": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "ClassifyStandingEndedWithdrawn": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
       "ClassifyStandingHeld": [
         "subject_item",
         "now_utc_ms",
@@ -12747,6 +15173,12 @@
       "ClassifyStandingItemEnded": [
         "subject_item",
         "now_utc_ms",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "ClassifyStandingNoOrder": [
+        "now_utc_ms",
+        "subject_item",
         "subject_claim",
         "claim_lease_expires_at_utc_ms"
       ],
@@ -13890,8 +16322,62 @@
       "ExpireDue": [
         "now_utc_ms"
       ],
+      "ExpireNoOrder": [
+        "now_utc_ms"
+      ],
       "ExpireNotDue": [
         "now_utc_ms"
+      ],
+      "ExpireWrongStateAccepted": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateClosed": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateDeclined": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateExpired": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateLapsed": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateSevered": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateSuperseded": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateWithdrawn": [
+        "now_utc_ms"
+      ],
+      "HandOverNoOrder": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateClosed": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateDeclined": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateExpired": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateLapsed": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateOffered": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateSevered": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateSuperseded": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateWithdrawn": [
+        "successor_offered_by_holder"
       ],
       "HostSeverAccepted": [
         "actor",
@@ -14186,6 +16672,60 @@
         "subject_claim",
         "claim_lease_expires_at_utc_ms"
       ],
+      "LapseNoOrder": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "LapseWrongStateClosed": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "LapseWrongStateDeclined": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "LapseWrongStateExpired": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "LapseWrongStateLapsed": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "LapseWrongStateOffered": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "LapseWrongStateSevered": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "LapseWrongStateSuperseded": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
+      "LapseWrongStateWithdrawn": [
+        "now_utc_ms",
+        "subject_item",
+        "subject_claim",
+        "claim_lease_expires_at_utc_ms"
+      ],
       "OfferAcceptorFenceUnsupported": [
         "offerer_kind",
         "now_utc_ms",
@@ -14341,6 +16881,132 @@
         "acceptor_is_offerer",
         "now_utc_ms",
         "offer_expires_at_utc_ms",
+        "offerer_standing",
+        "acceptor_kind",
+        "acceptor_answer",
+        "acceptor_apply",
+        "item_preconditions"
+      ],
+      "OfferOnExistingOrderAccepted": [
+        "offerer_bound",
+        "offerer_kind",
+        "acceptor_is_offerer",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "host_answers_installed",
+        "store_holds_steps",
+        "offerer_standing",
+        "acceptor_kind",
+        "acceptor_answer",
+        "acceptor_apply",
+        "item_preconditions"
+      ],
+      "OfferOnExistingOrderClosed": [
+        "offerer_bound",
+        "offerer_kind",
+        "acceptor_is_offerer",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "host_answers_installed",
+        "store_holds_steps",
+        "offerer_standing",
+        "acceptor_kind",
+        "acceptor_answer",
+        "acceptor_apply",
+        "item_preconditions"
+      ],
+      "OfferOnExistingOrderDeclined": [
+        "offerer_bound",
+        "offerer_kind",
+        "acceptor_is_offerer",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "host_answers_installed",
+        "store_holds_steps",
+        "offerer_standing",
+        "acceptor_kind",
+        "acceptor_answer",
+        "acceptor_apply",
+        "item_preconditions"
+      ],
+      "OfferOnExistingOrderExpired": [
+        "offerer_bound",
+        "offerer_kind",
+        "acceptor_is_offerer",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "host_answers_installed",
+        "store_holds_steps",
+        "offerer_standing",
+        "acceptor_kind",
+        "acceptor_answer",
+        "acceptor_apply",
+        "item_preconditions"
+      ],
+      "OfferOnExistingOrderLapsed": [
+        "offerer_bound",
+        "offerer_kind",
+        "acceptor_is_offerer",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "host_answers_installed",
+        "store_holds_steps",
+        "offerer_standing",
+        "acceptor_kind",
+        "acceptor_answer",
+        "acceptor_apply",
+        "item_preconditions"
+      ],
+      "OfferOnExistingOrderOffered": [
+        "offerer_bound",
+        "offerer_kind",
+        "acceptor_is_offerer",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "host_answers_installed",
+        "store_holds_steps",
+        "offerer_standing",
+        "acceptor_kind",
+        "acceptor_answer",
+        "acceptor_apply",
+        "item_preconditions"
+      ],
+      "OfferOnExistingOrderSevered": [
+        "offerer_bound",
+        "offerer_kind",
+        "acceptor_is_offerer",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "host_answers_installed",
+        "store_holds_steps",
+        "offerer_standing",
+        "acceptor_kind",
+        "acceptor_answer",
+        "acceptor_apply",
+        "item_preconditions"
+      ],
+      "OfferOnExistingOrderSuperseded": [
+        "offerer_bound",
+        "offerer_kind",
+        "acceptor_is_offerer",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "host_answers_installed",
+        "store_holds_steps",
+        "offerer_standing",
+        "acceptor_kind",
+        "acceptor_answer",
+        "acceptor_apply",
+        "item_preconditions"
+      ],
+      "OfferOnExistingOrderWithdrawn": [
+        "offerer_bound",
+        "offerer_kind",
+        "acceptor_is_offerer",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "host_answers_installed",
+        "store_holds_steps",
         "offerer_standing",
         "acceptor_kind",
         "acceptor_answer",
@@ -15849,6 +18515,1544 @@
       "WithdrawWrongStateWithdrawn": [
         "actor",
         "expected_version",
+        "now_utc_ms"
+      ]
+    },
+    "dead_bindings": {
+      "AcceptNoOrder": [
+        "acceptor_standing",
+        "expected_version",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNoPartyAccepted": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNoPartyClosed": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNoPartyDeclined": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNoPartyExpired": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNoPartyLapsed": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNoPartySevered": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNoPartySuperseded": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNoPartyWithdrawn": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNotAcceptorAccepted": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNotAcceptorClosed": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNotAcceptorDeclined": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNotAcceptorExpired": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNotAcceptorLapsed": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNotAcceptorSevered": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNotAcceptorSuperseded": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptNotAcceptorWithdrawn": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptStaleAccepted": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptStaleClosed": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptStaleDeclined": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptStaleExpired": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptStaleLapsed": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptStaleSevered": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptStaleSuperseded": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptStaleWithdrawn": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptUnboundAbsent": [
+        "acceptor_standing",
+        "expected_version",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptUnboundAccepted": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptUnboundClosed": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptUnboundDeclined": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptUnboundExpired": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptUnboundLapsed": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptUnboundSevered": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptUnboundSuperseded": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptUnboundWithdrawn": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptWrongStateAccepted": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptWrongStateClosed": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptWrongStateDeclined": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptWrongStateExpired": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptWrongStateLapsed": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptWrongStateSevered": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptWrongStateSuperseded": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "AcceptWrongStateWithdrawn": [
+        "acceptor_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offered_subject",
+        "offerer_standing",
+        "store_holds_steps",
+        "subject_revision"
+      ],
+      "ClassifyStandingEndedClosed": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "ClassifyStandingEndedDeclined": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "ClassifyStandingEndedExpired": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "ClassifyStandingEndedLapsed": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "ClassifyStandingEndedSevered": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "ClassifyStandingEndedSuperseded": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "ClassifyStandingEndedWithdrawn": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "ClassifyStandingNoOrder": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "CloseNoOrder": [
+        "claim_lease_expires_at_utc_ms",
+        "expected_version",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNoPartyClosed": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNoPartyDeclined": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNoPartyExpired": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNoPartyLapsed": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNoPartyOffered": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNoPartySevered": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNoPartySuperseded": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNoPartyWithdrawn": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNotAcceptorClosed": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNotAcceptorDeclined": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNotAcceptorExpired": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNotAcceptorLapsed": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNotAcceptorOffered": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNotAcceptorSevered": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNotAcceptorSuperseded": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseNotAcceptorWithdrawn": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseStaleClosed": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseStaleDeclined": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseStaleExpired": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseStaleLapsed": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseStaleOffered": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseStaleSevered": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseStaleSuperseded": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseStaleWithdrawn": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseUnboundAbsent": [
+        "claim_lease_expires_at_utc_ms",
+        "expected_version",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseUnboundClosed": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseUnboundDeclined": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseUnboundExpired": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseUnboundLapsed": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseUnboundOffered": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseUnboundSevered": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseUnboundSuperseded": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseUnboundWithdrawn": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseWrongStateClosed": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseWrongStateDeclined": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseWrongStateExpired": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseWrongStateLapsed": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseWrongStateOffered": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseWrongStateSevered": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseWrongStateSuperseded": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "CloseWrongStateWithdrawn": [
+        "claim_lease_expires_at_utc_ms",
+        "holder_standing",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "outcome",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "DeclineNoOrder": [
+        "expected_version",
+        "now_utc_ms"
+      ],
+      "DeclineNoPartyAccepted": [
+        "now_utc_ms"
+      ],
+      "DeclineNoPartyClosed": [
+        "now_utc_ms"
+      ],
+      "DeclineNoPartyDeclined": [
+        "now_utc_ms"
+      ],
+      "DeclineNoPartyExpired": [
+        "now_utc_ms"
+      ],
+      "DeclineNoPartyLapsed": [
+        "now_utc_ms"
+      ],
+      "DeclineNoPartySevered": [
+        "now_utc_ms"
+      ],
+      "DeclineNoPartySuperseded": [
+        "now_utc_ms"
+      ],
+      "DeclineNoPartyWithdrawn": [
+        "now_utc_ms"
+      ],
+      "DeclineNotAcceptorAccepted": [
+        "now_utc_ms"
+      ],
+      "DeclineNotAcceptorClosed": [
+        "now_utc_ms"
+      ],
+      "DeclineNotAcceptorDeclined": [
+        "now_utc_ms"
+      ],
+      "DeclineNotAcceptorExpired": [
+        "now_utc_ms"
+      ],
+      "DeclineNotAcceptorLapsed": [
+        "now_utc_ms"
+      ],
+      "DeclineNotAcceptorSevered": [
+        "now_utc_ms"
+      ],
+      "DeclineNotAcceptorSuperseded": [
+        "now_utc_ms"
+      ],
+      "DeclineNotAcceptorWithdrawn": [
+        "now_utc_ms"
+      ],
+      "DeclineStaleAccepted": [
+        "now_utc_ms"
+      ],
+      "DeclineStaleClosed": [
+        "now_utc_ms"
+      ],
+      "DeclineStaleDeclined": [
+        "now_utc_ms"
+      ],
+      "DeclineStaleExpired": [
+        "now_utc_ms"
+      ],
+      "DeclineStaleLapsed": [
+        "now_utc_ms"
+      ],
+      "DeclineStaleSevered": [
+        "now_utc_ms"
+      ],
+      "DeclineStaleSuperseded": [
+        "now_utc_ms"
+      ],
+      "DeclineStaleWithdrawn": [
+        "now_utc_ms"
+      ],
+      "DeclineUnboundAbsent": [
+        "expected_version",
+        "now_utc_ms"
+      ],
+      "DeclineUnboundAccepted": [
+        "now_utc_ms"
+      ],
+      "DeclineUnboundClosed": [
+        "now_utc_ms"
+      ],
+      "DeclineUnboundDeclined": [
+        "now_utc_ms"
+      ],
+      "DeclineUnboundExpired": [
+        "now_utc_ms"
+      ],
+      "DeclineUnboundLapsed": [
+        "now_utc_ms"
+      ],
+      "DeclineUnboundSevered": [
+        "now_utc_ms"
+      ],
+      "DeclineUnboundSuperseded": [
+        "now_utc_ms"
+      ],
+      "DeclineUnboundWithdrawn": [
+        "now_utc_ms"
+      ],
+      "DeclineWrongStateAccepted": [
+        "now_utc_ms"
+      ],
+      "DeclineWrongStateClosed": [
+        "now_utc_ms"
+      ],
+      "DeclineWrongStateDeclined": [
+        "now_utc_ms"
+      ],
+      "DeclineWrongStateExpired": [
+        "now_utc_ms"
+      ],
+      "DeclineWrongStateLapsed": [
+        "now_utc_ms"
+      ],
+      "DeclineWrongStateSevered": [
+        "now_utc_ms"
+      ],
+      "DeclineWrongStateSuperseded": [
+        "now_utc_ms"
+      ],
+      "DeclineWrongStateWithdrawn": [
+        "now_utc_ms"
+      ],
+      "ExpireNoOrder": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateAccepted": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateClosed": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateDeclined": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateExpired": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateLapsed": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateSevered": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateSuperseded": [
+        "now_utc_ms"
+      ],
+      "ExpireWrongStateWithdrawn": [
+        "now_utc_ms"
+      ],
+      "HandOverNoOrder": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateClosed": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateDeclined": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateExpired": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateLapsed": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateOffered": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateSevered": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateSuperseded": [
+        "successor_offered_by_holder"
+      ],
+      "HandOverWrongStateWithdrawn": [
+        "successor_offered_by_holder"
+      ],
+      "HostSeverForAnotherCauseAbsent": [
+        "of_the_exchange"
+      ],
+      "HostSeverNoOrder": [
+        "of_the_exchange"
+      ],
+      "HostSeverWithAPartyBoundAbsent": [
+        "of_the_exchange"
+      ],
+      "HostSeverWithoutTheHostsOriginAbsent": [
+        "of_the_exchange"
+      ],
+      "LapseNoOrder": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "LapseWrongStateClosed": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "LapseWrongStateDeclined": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "LapseWrongStateExpired": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "LapseWrongStateLapsed": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "LapseWrongStateOffered": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "LapseWrongStateSevered": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "LapseWrongStateSuperseded": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "LapseWrongStateWithdrawn": [
+        "claim_lease_expires_at_utc_ms",
+        "now_utc_ms",
+        "subject_claim",
+        "subject_item"
+      ],
+      "OfferOnExistingOrderAccepted": [
+        "acceptor_answer",
+        "acceptor_apply",
+        "acceptor_is_offerer",
+        "acceptor_kind",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "offerer_bound",
+        "offerer_kind",
+        "offerer_standing",
+        "store_holds_steps"
+      ],
+      "OfferOnExistingOrderClosed": [
+        "acceptor_answer",
+        "acceptor_apply",
+        "acceptor_is_offerer",
+        "acceptor_kind",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "offerer_bound",
+        "offerer_kind",
+        "offerer_standing",
+        "store_holds_steps"
+      ],
+      "OfferOnExistingOrderDeclined": [
+        "acceptor_answer",
+        "acceptor_apply",
+        "acceptor_is_offerer",
+        "acceptor_kind",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "offerer_bound",
+        "offerer_kind",
+        "offerer_standing",
+        "store_holds_steps"
+      ],
+      "OfferOnExistingOrderExpired": [
+        "acceptor_answer",
+        "acceptor_apply",
+        "acceptor_is_offerer",
+        "acceptor_kind",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "offerer_bound",
+        "offerer_kind",
+        "offerer_standing",
+        "store_holds_steps"
+      ],
+      "OfferOnExistingOrderLapsed": [
+        "acceptor_answer",
+        "acceptor_apply",
+        "acceptor_is_offerer",
+        "acceptor_kind",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "offerer_bound",
+        "offerer_kind",
+        "offerer_standing",
+        "store_holds_steps"
+      ],
+      "OfferOnExistingOrderOffered": [
+        "acceptor_answer",
+        "acceptor_apply",
+        "acceptor_is_offerer",
+        "acceptor_kind",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "offerer_bound",
+        "offerer_kind",
+        "offerer_standing",
+        "store_holds_steps"
+      ],
+      "OfferOnExistingOrderSevered": [
+        "acceptor_answer",
+        "acceptor_apply",
+        "acceptor_is_offerer",
+        "acceptor_kind",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "offerer_bound",
+        "offerer_kind",
+        "offerer_standing",
+        "store_holds_steps"
+      ],
+      "OfferOnExistingOrderSuperseded": [
+        "acceptor_answer",
+        "acceptor_apply",
+        "acceptor_is_offerer",
+        "acceptor_kind",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "offerer_bound",
+        "offerer_kind",
+        "offerer_standing",
+        "store_holds_steps"
+      ],
+      "OfferOnExistingOrderWithdrawn": [
+        "acceptor_answer",
+        "acceptor_apply",
+        "acceptor_is_offerer",
+        "acceptor_kind",
+        "host_answers_installed",
+        "item_preconditions",
+        "now_utc_ms",
+        "offer_expires_at_utc_ms",
+        "offerer_bound",
+        "offerer_kind",
+        "offerer_standing",
+        "store_holds_steps"
+      ],
+      "SeverNoOrder": [
+        "actor_kind",
+        "asker_standing",
+        "claim_lease_expires_at_utc_ms",
+        "expected_version",
+        "holder_seat_end",
+        "host_answers_installed",
+        "now_utc_ms",
+        "operator_mark",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "SeverUnboundAbsent": [
+        "actor_kind",
+        "asker_standing",
+        "claim_lease_expires_at_utc_ms",
+        "expected_version",
+        "holder_seat_end",
+        "host_answers_installed",
+        "now_utc_ms",
+        "operator_mark",
+        "store_holds_steps",
+        "subject_claim",
+        "subject_item",
+        "subject_revision"
+      ],
+      "WithdrawHonouredStaleAccepted": [
+        "now_utc_ms"
+      ],
+      "WithdrawHonouredStaleClosed": [
+        "now_utc_ms"
+      ],
+      "WithdrawHonouredStaleDeclined": [
+        "now_utc_ms"
+      ],
+      "WithdrawHonouredStaleSevered": [
+        "now_utc_ms"
+      ],
+      "WithdrawHonouredStaleWithdrawn": [
+        "now_utc_ms"
+      ],
+      "WithdrawHonouredWrongStateAccepted": [
+        "now_utc_ms"
+      ],
+      "WithdrawHonouredWrongStateClosed": [
+        "now_utc_ms"
+      ],
+      "WithdrawHonouredWrongStateDeclined": [
+        "now_utc_ms"
+      ],
+      "WithdrawHonouredWrongStateSevered": [
+        "now_utc_ms"
+      ],
+      "WithdrawHonouredWrongStateWithdrawn": [
+        "now_utc_ms"
+      ],
+      "WithdrawNoOrder": [
+        "expected_version",
+        "now_utc_ms"
+      ],
+      "WithdrawNoPartyAccepted": [
+        "now_utc_ms"
+      ],
+      "WithdrawNoPartyClosed": [
+        "now_utc_ms"
+      ],
+      "WithdrawNoPartyDeclined": [
+        "now_utc_ms"
+      ],
+      "WithdrawNoPartyExpired": [
+        "now_utc_ms"
+      ],
+      "WithdrawNoPartyLapsed": [
+        "now_utc_ms"
+      ],
+      "WithdrawNoPartySevered": [
+        "now_utc_ms"
+      ],
+      "WithdrawNoPartySuperseded": [
+        "now_utc_ms"
+      ],
+      "WithdrawNoPartyWithdrawn": [
+        "now_utc_ms"
+      ],
+      "WithdrawNotOffererAccepted": [
+        "now_utc_ms"
+      ],
+      "WithdrawNotOffererClosed": [
+        "now_utc_ms"
+      ],
+      "WithdrawNotOffererDeclined": [
+        "now_utc_ms"
+      ],
+      "WithdrawNotOffererExpired": [
+        "now_utc_ms"
+      ],
+      "WithdrawNotOffererLapsed": [
+        "now_utc_ms"
+      ],
+      "WithdrawNotOffererSevered": [
+        "now_utc_ms"
+      ],
+      "WithdrawNotOffererSuperseded": [
+        "now_utc_ms"
+      ],
+      "WithdrawNotOffererWithdrawn": [
+        "now_utc_ms"
+      ],
+      "WithdrawStaleAccepted": [
+        "now_utc_ms"
+      ],
+      "WithdrawStaleClosed": [
+        "now_utc_ms"
+      ],
+      "WithdrawStaleDeclined": [
+        "now_utc_ms"
+      ],
+      "WithdrawStaleExpired": [
+        "now_utc_ms"
+      ],
+      "WithdrawStaleLapsed": [
+        "now_utc_ms"
+      ],
+      "WithdrawStaleSevered": [
+        "now_utc_ms"
+      ],
+      "WithdrawStaleSuperseded": [
+        "now_utc_ms"
+      ],
+      "WithdrawStaleWithdrawn": [
+        "now_utc_ms"
+      ],
+      "WithdrawUnboundAbsent": [
+        "expected_version",
+        "now_utc_ms"
+      ],
+      "WithdrawUnboundAccepted": [
+        "now_utc_ms"
+      ],
+      "WithdrawUnboundClosed": [
+        "now_utc_ms"
+      ],
+      "WithdrawUnboundDeclined": [
+        "now_utc_ms"
+      ],
+      "WithdrawUnboundExpired": [
+        "now_utc_ms"
+      ],
+      "WithdrawUnboundLapsed": [
+        "now_utc_ms"
+      ],
+      "WithdrawUnboundSevered": [
+        "now_utc_ms"
+      ],
+      "WithdrawUnboundSuperseded": [
+        "now_utc_ms"
+      ],
+      "WithdrawUnboundWithdrawn": [
+        "now_utc_ms"
+      ],
+      "WithdrawWrongStateAccepted": [
+        "now_utc_ms"
+      ],
+      "WithdrawWrongStateClosed": [
+        "now_utc_ms"
+      ],
+      "WithdrawWrongStateDeclined": [
+        "now_utc_ms"
+      ],
+      "WithdrawWrongStateExpired": [
+        "now_utc_ms"
+      ],
+      "WithdrawWrongStateLapsed": [
+        "now_utc_ms"
+      ],
+      "WithdrawWrongStateSevered": [
+        "now_utc_ms"
+      ],
+      "WithdrawWrongStateSuperseded": [
+        "now_utc_ms"
+      ],
+      "WithdrawWrongStateWithdrawn": [
         "now_utc_ms"
       ]
     }

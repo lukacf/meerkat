@@ -3250,6 +3250,16 @@ pub(crate) mod disposal_reload_test_hooks {
             .push(session.clone());
     }
 
+    /// Whether the refusal [`refuse_next_boundary_reload`] armed for
+    /// `session` is still waiting: the session's disposal has asked for no
+    /// reload at its turn-finalization boundary since.
+    pub(crate) fn boundary_reload_refusal_is_armed(session: &SessionId) -> bool {
+        REFUSED_BOUNDARY_RELOADS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(session)
+    }
+
     pub(super) fn take_boundary_reload_refusal(session: &SessionId) -> bool {
         let mut armed = REFUSED_BOUNDARY_RELOADS
             .lock()
@@ -4466,6 +4476,15 @@ impl MemberSessionDisposalArc {
     /// operation: an intentionally retired recovered binding stays observable
     /// as a terminal-operation receipt until its successor registration is
     /// unregistered, so retry always recaptures it as `Witnessed`.
+    ///
+    /// A member seated under another session's owner context carries none
+    /// either. Its operation stands in that session's registry, not in the
+    /// registry of the runtime this flow reloads, discards or retires
+    /// ([`super::ops_adapter::ReloadRequiredSessionOpsBindingWitness::is_parent_owned`]),
+    /// so there is nothing of the binding to preserve in that runtime and no
+    /// registry for the binding to follow: the flow sends no preservation
+    /// request and makes no rebind, the binding stays with the owner's
+    /// registry, and the member's operation stands there untouched.
     fn recoverable_ops_binding_witness(
         ops_adapter: Option<&Arc<super::ops_adapter::MobOpsAdapter>>,
         session_id: &SessionId,
@@ -4479,7 +4498,7 @@ impl MemberSessionDisposalArc {
             .map_err(|error| Self::runtime_archive_error(error.to_string()))?
         {
             super::ops_adapter::ReloadRequiredSessionBindingCapture::Witnessed(witness) => {
-                Ok(Some(witness))
+                Ok((!witness.is_parent_owned(session_id)).then_some(witness))
             }
             super::ops_adapter::ReloadRequiredSessionBindingCapture::NeverBound
             | super::ops_adapter::ReloadRequiredSessionBindingCapture::OperationFree => Ok(None),

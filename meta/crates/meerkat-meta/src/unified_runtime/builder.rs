@@ -353,7 +353,11 @@ impl UnifiedRuntimeBuilder {
     ///
     /// Composes over [`meerkat_config`](Self::meerkat_config): this
     /// declaration replaces that config's compaction slot and leaves every
-    /// other field alone. Invalid declarations (a zero threshold) surface as
+    /// other field alone. One key of the slot is kept from that config when
+    /// the declaration does not state it: `near_notice`, the switch for the
+    /// notice that a compaction is near (see
+    /// [`crate::compaction_policy::apply_compaction_policy`]). Invalid
+    /// declarations (a zero threshold) surface as
     /// a build-time `ConflictingConfiguration` error, never as a silently
     /// ignored knob.
     pub fn compaction(mut self, policy: meerkat_core::config::CompactionRuntimeConfig) -> Self {

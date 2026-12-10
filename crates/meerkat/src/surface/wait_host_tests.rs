@@ -37,6 +37,10 @@ use super::*;
 
 #[path = "wait_host_tests/carrier_lookup_rows.rs"]
 mod carrier_lookup_rows;
+#[path = "wait_host_tests/deadline_millisecond_census.rs"]
+mod deadline_millisecond_census;
+#[path = "wait_host_tests/deadline_millisecond_rows.rs"]
+mod deadline_millisecond_rows;
 #[path = "wait_host_tests/late_answer_rows.rs"]
 mod late_answer_rows;
 #[path = "wait_host_tests/mandate_gate_rows.rs"]
@@ -57,6 +61,8 @@ mod reserved_runnable_rows;
 mod timer_removal_rows;
 #[path = "wait_host_tests/undecodable_row_rows.rs"]
 mod undecodable_row_rows;
+#[path = "wait_host_tests/wait_recorded_late_rows.rs"]
+mod wait_recorded_late_rows;
 
 const WAIT: &str = "workgraph_wait";
 const REALM: &str = "realm-a";

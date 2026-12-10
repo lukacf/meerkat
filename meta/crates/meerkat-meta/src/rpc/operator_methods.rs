@@ -1288,8 +1288,26 @@ impl CompactOperation {
             .await
         {
             Ok(owner) => owner,
-            Err(error) => {
-                return self.error("compact_member_rebuild_failed", "floor_install", error);
+            // The rebuild takes the threshold off the member's seat again
+            // when its wake fails; where it could not, the answer says so,
+            // and the rebuild kept this call's registry entry.
+            Err(failure) => {
+                return match failure.floor_left_on_seat {
+                    None => self.error(
+                        "compact_member_rebuild_failed",
+                        "floor_install",
+                        failure.error,
+                    ),
+                    Some(removal) => self.error(
+                        "compact_member_rebuild_failed",
+                        "floor_install",
+                        format!(
+                            "{}; the member could not be seated without the temporary threshold \
+                             again ({removal}); the temporary threshold may still be on the member",
+                            failure.error
+                        ),
+                    ),
+                };
             }
         };
         let key = format!("meta-compact:{}", self.operation_id);
@@ -1450,7 +1468,7 @@ impl CompactOperation {
         } else {
             None
         };
-        if let Err(error) = runtime
+        if let Err(crate::identity_first::runtime::CompactionRebuildError { error, .. }) = runtime
             .rebuild_compaction_owner(
                 &self.identity,
                 &observed_incarnation,

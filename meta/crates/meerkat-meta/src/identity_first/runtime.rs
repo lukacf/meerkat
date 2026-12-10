@@ -269,6 +269,30 @@ pub(crate) struct CapturedIncarnation {
     fencing_token: Option<FencingToken>,
 }
 
+/// Why a maintenance rebuild ([`IdentityRuntime::rebuild_compaction_owner`])
+/// failed.
+#[derive(Debug)]
+pub(crate) struct CompactionRebuildError {
+    /// What failed the rebuild: a refusal before the member's successor was
+    /// seated, or the failure of the successor's wake.
+    pub(crate) error: IdentityRuntimeError,
+    /// Why the floor the rebuild named is still on the member's seat, when
+    /// it is: Core seated the member's successor with the floor, the
+    /// successor's wake failed, and the step that seats the member without
+    /// the floor again was refused for this. The call's registry entry is
+    /// kept then.
+    pub(crate) floor_left_on_seat: Option<Box<IdentityRuntimeError>>,
+}
+
+impl From<IdentityRuntimeError> for CompactionRebuildError {
+    fn from(error: IdentityRuntimeError) -> Self {
+        Self {
+            error,
+            floor_left_on_seat: None,
+        }
+    }
+}
+
 /// Which bridge verb the shared send core delivers through.
 ///
 /// A typed mode rather than a bool, and one shared body rather than two, for
@@ -15725,21 +15749,24 @@ impl IdentityRuntime {
     /// Change a maintenance build input and rebuild only the captured owner.
     /// The step that ends the incarnation for its successor and the
     /// embodiment door share one lifecycle lock. The rebuild wires the
-    /// identity's managed edges again once the wake answers.
+    /// identity's managed edges again once the wake answers. A rebuild that
+    /// names a floor and whose wake fails does not leave the floor on the
+    /// seat Core made for it ([`Self::settle_failed_floor_wake_locked`]).
     pub(crate) async fn rebuild_compaction_owner(
         &self,
         identity: &AgentIdentity,
         expected: &CapturedIncarnation,
         expected_alias: Option<&str>,
         change: super::bridge::CompactionFloorChange<'_>,
-    ) -> Result<(SessionId, CapturedIncarnation), IdentityRuntimeError> {
+    ) -> Result<(SessionId, CapturedIncarnation), CompactionRebuildError> {
         let lock = self.lifecycle_lock_for(identity).await;
         let _guard = lock.lock().await;
         if self.capture_incarnation(identity).await? != *expected {
             return Err(IdentityRuntimeError::PostAdmissionSuperseded {
                 identity: identity.clone(),
                 detail: "maintenance owner changed before profile rebuild".to_string(),
-            });
+            }
+            .into());
         }
         if let Some(alias) = expected_alias {
             self.ensure_expected_member_alias_current(identity, alias)
@@ -15761,6 +15788,7 @@ impl IdentityRuntime {
                 )),
             )
             .await?;
+        let successor_seated = ended.successor_seated;
         match change.floor {
             Some(floor) => {
                 change
@@ -15780,7 +15808,7 @@ impl IdentityRuntime {
                 None,
                 &mut trace,
                 EmbodimentOverrides {
-                    successor_seated: ended.successor_seated,
+                    successor_seated,
                     composed_seat: ended.composed_seat,
                     ..EmbodimentOverrides::default()
                 },
@@ -15796,10 +15824,14 @@ impl IdentityRuntime {
         change
             .registry
             .finish_owned_build(identity, change.operation_id);
-        if result.is_err() && change.floor.is_some() {
-            change.registry.clear_owned(identity, change.operation_id);
-        }
-        let binding = result?;
+        let binding = match result {
+            Ok(binding) => binding,
+            Err(error) => {
+                return Err(self
+                    .settle_failed_floor_wake_locked(identity, &change, successor_seated, error)
+                    .await);
+            }
+        };
         // Core's retirement ended the member's wiring: its managed edges are
         // wired again now, bounded, as a respawn wires them. The reconcile
         // takes no lifecycle lock. A failed reconcile is logged; the next
@@ -15823,9 +15855,83 @@ impl IdentityRuntime {
                 identity: identity.clone(),
                 detail: "maintenance rebuild did not retain the captured durable session"
                     .to_string(),
-            });
+            }
+            .into());
         };
         Ok((session_id, self.capture_incarnation(identity).await?))
+    }
+
+    /// The wake of a maintenance rebuild failed with `error`, while the
+    /// caller holds the identity's lifecycle lock. A rebuild that named no
+    /// floor owes nothing more.
+    ///
+    /// A rebuild that named one has Core's seat to settle. When Core seated
+    /// the member's successor with the floor in the step before the wake
+    /// (`successor_seated`), the floor would stay on that seat: Core
+    /// journals it with the seat, so the member would build with it at its
+    /// next wake, after a restart too, and compact at the floor long after
+    /// the call that answered a failure. The same step is asked again with
+    /// no floor: Core seats the member's next successor without it, on the
+    /// same session, as the restoring rebuild's step does. Nothing is woken;
+    /// the member's next delivery wakes it. For an identity the host's
+    /// roster declares, the host composes that seat's build as it composes
+    /// every successor's, and a build it refuses refuses the step.
+    ///
+    /// Answers the rebuild's failure: `error`, and, when that step was
+    /// refused, why the floor is still on the seat. The call's registry
+    /// entry goes, unless the floor is still on the seat: a later call then
+    /// answers busy and names no floor over the one that was left.
+    async fn settle_failed_floor_wake_locked(
+        &self,
+        identity: &AgentIdentity,
+        change: &super::bridge::CompactionFloorChange<'_>,
+        successor_seated: bool,
+        error: IdentityRuntimeError,
+    ) -> CompactionRebuildError {
+        if change.floor.is_none() {
+            return error.into();
+        }
+        if successor_seated {
+            match self
+                .retire_locked_with_intent(
+                    identity,
+                    LifecycleRetireIntent::Reload(created::SuccessorCause::CompactionFloor(None)),
+                )
+                .await
+            {
+                Ok(ended) => {
+                    // A member Core's step did not serve this time was
+                    // retired instead. The build composed for it seats
+                    // nothing here, so its note goes: the identity's next
+                    // wake composes the build it seats.
+                    if ended.composed_seat.is_some() {
+                        self.forget_lifecycle_build(identity);
+                    }
+                    tracing::info!(
+                        %identity,
+                        wake_error = %error,
+                        "the maintenance rebuild's wake failed; the member is seated without \
+                         the compaction floor again"
+                    );
+                }
+                Err(removal) => {
+                    tracing::warn!(
+                        %identity,
+                        wake_error = %error,
+                        %removal,
+                        "the maintenance rebuild's wake failed, and the member could not be \
+                         seated without the compaction floor again: the floor is still on its \
+                         seat"
+                    );
+                    return CompactionRebuildError {
+                        error,
+                        floor_left_on_seat: Some(Box::new(removal)),
+                    };
+                }
+            }
+        }
+        change.registry.clear_owned(identity, change.operation_id);
+        error.into()
     }
 
     pub(crate) async fn invalidate_superseded_compaction_floor(

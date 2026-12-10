@@ -1797,6 +1797,50 @@ async fn join_ops_lifecycle_persistence_worker(
     })
 }
 
+/// Seal the operations registry of a registration that is removed from the
+/// session table without an unregister: the one a predecessor settlement
+/// published for its drain, and the one an archive recovered.
+///
+/// The caller holds the table's write lock, T and the registration's
+/// mutation gate, has found the entry to be exactly the one it may remove,
+/// and removes it next. From the seal on, a caller that kept the registry
+/// is refused every change of an operation and nothing more reaches the
+/// persistence worker. The seal waits for a write in flight: that change
+/// reached the registry while its registration stood, and is the session's
+/// own. A failed seal removes nothing: the entry stays, with its worker, for
+/// an exact retry.
+pub(super) fn seal_ops_lifecycle_for_registration_removal(
+    entry: &RuntimeSessionEntry,
+    session_id: &SessionId,
+) -> Result<(), RuntimeDriverError> {
+    entry
+        .ops_lifecycle
+        .seal_owner_for_registration_removal()
+        .map_err(|error| {
+            RuntimeDriverError::Internal(format!(
+                "failed to seal the operations registry of session {session_id} before its \
+                 registration is removed: {error}"
+            ))
+        })
+}
+
+/// Join the persistence worker of a registration that was removed from the
+/// session table with its operations registry sealed
+/// ([`seal_ops_lifecycle_for_registration_removal`]).
+///
+/// The caller still holds T, so the worker has ended before a successor can
+/// register. The seal took the worker's producer with nothing queued, so the
+/// join waits for no write. An entry that never started a worker (a runtime
+/// without a store) has none to join.
+pub(super) async fn join_removed_registration_ops_persistence(
+    entry: &mut RuntimeSessionEntry,
+) -> Result<(), RuntimeDriverError> {
+    match entry.ops_lifecycle_persistence_worker.take() {
+        Some(worker) => join_ops_lifecycle_persistence_worker(worker).await,
+        None => Ok(()),
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 async fn retire_ops_lifecycle_owner_for_unregister(
     registry: Arc<crate::ops_lifecycle::RuntimeOpsLifecycleRegistry>,
@@ -14157,9 +14201,9 @@ Ok::<(), RuntimeDriverError>(())
         Some(slot.support_hold_watcher_wake())
     }
 
-    /// Shorten this machine's unregister caller grace (the plain unregister's
+    /// Set this machine's unregister caller grace (the plain unregister's
     /// bounded wait before it reports `UnregisterInProgress`) for a test.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn test_set_unregister_caller_wait_grace(&self, grace: std::time::Duration) {
         *self
             .test_unregister_caller_wait_grace
@@ -14270,7 +14314,7 @@ Ok::<(), RuntimeDriverError>(())
 
     /// The deadline for a plain unregister caller's bounded wait.
     fn unregister_caller_wait_deadline(&self) -> meerkat_core::time_compat::Instant {
-        #[cfg(feature = "test-support")]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(grace) = *self
             .test_unregister_caller_wait_grace
             .lock()

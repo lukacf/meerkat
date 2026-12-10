@@ -215,8 +215,9 @@ def joined_attempts(artifacts, attempt, shards):
     workflow's, not the listing's: a listing that omits a shard's plan must
     not make the run look like one attempt's.
 
-    Not covered, here or before: the agent-team-live job. The backend job
-    needs it, but nothing a release reads says which attempt it ran in."""
+    Not covered, here or before: the agent-team-live job, and likewise the
+    cli-team-live job. The backend job needs both, but nothing a release
+    reads says which attempt either ran in."""
     planned = {}
     for name in artifacts:
         match = SHARD_PLAN.fullmatch(name)

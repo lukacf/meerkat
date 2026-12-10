@@ -2628,6 +2628,12 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `RevokeHost`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `RevokeHostNotRunningStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RevokeHostNotRunningCompleted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `RecoverOrdinaryHostBindRequestRunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -7124,6 +7130,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `placed_completion_custody_is_input_and_sequence_injective`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `kickoff_starting_excludes_pending_and_cancelled`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `placed_kickoff_custody_sets_are_disjoint`

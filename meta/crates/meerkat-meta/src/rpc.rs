@@ -32,6 +32,7 @@ pub(crate) mod identity_methods;
 pub(crate) mod memory_methods;
 pub(crate) mod memory_scope_methods;
 pub(crate) mod mob_addressing;
+pub(crate) mod mob_host_methods;
 pub(crate) mod mob_hosting;
 pub(crate) mod mob_methods;
 pub(crate) mod operator_methods;
@@ -69,6 +70,7 @@ use memory_methods::{
     parse_agent_memory_manifest_params, parse_agent_memory_recall_params,
     parse_agent_memory_remember_params, parse_agent_memory_update_params,
     parse_memory_index_params, parse_memory_query_params, parse_memory_stores_params,
+    with_review_by_applied,
 };
 use routing_delivery_methods::{
     RoutingDeliveryParamsError, parse_delivery_history_params, parse_delivery_send_params,
@@ -686,6 +688,15 @@ pub fn handle_meta_rpc_json(
     request_json: &str,
     timeout: Duration,
 ) -> String {
+    // The request is walked as the text it is, in front of its first parse,
+    // as the unified dispatch walks it (`handle_unified_rpc_json_inner`): a
+    // caller of this function passes no door of a gateway.
+    if let Some(refused) = meerkat::surface::RefusedJsonRpcLine::of(request_json) {
+        return match refused.kind() {
+            meerkat::surface::RefusedJsonRpcLineKind::Notification => String::new(),
+            _ => crate::reserved_json_keys::json_rpc_refusal(&refused).to_string(),
+        };
+    }
     let raw_request: Value = match serde_json::from_str(request_json) {
         Ok(raw_request) => raw_request,
         Err(_) => {
@@ -2279,6 +2290,9 @@ pub(crate) const CANDIDATE_LAUNCH_REFUSED_METHODS: &[&str] = &[
     "meta/call_tool",
     "meta/routing/routes/add",
     "meta/routing/routes/delete",
+    // A resolution is one call to the host's router module, which is the
+    // host's own program and can act.
+    "meta/routing/resolve",
     "meta/memory/index",
     "meta/memory/quarantine/decide",
     "meta/agent_memory/purge",
@@ -2345,10 +2359,15 @@ pub(crate) const CANDIDATE_LAUNCH_REFUSED_METHODS: &[&str] = &[
 /// Flow Editor change ([`candidate_launch_refuses_mobpack_change`]); or a
 /// change of the mobs of the host
 /// ([`mob_hosting::is_mob_hosting_mutating_method`]): a create, a stop, a
-/// resume or a destroy of a mob is the authoritative launch's. Reads
+/// resume or a destroy of a mob is the authoritative launch's; or a change
+/// of a mob's member hosts
+/// ([`mob_host_methods::is_mob_host_mutating_method`]): a bind and a revoke
+/// write the mob's journal and its host authority record, and a revoke ends
+/// the materializations a host holds. Reads
 /// still answer: the declaration read, the grant reads, the WorkGraph reads,
 /// the draft reads, a deploy plan, a structural validation, a BigQuery
-/// read and the list of the host's mobs among them.
+/// read, the list of the host's mobs and the list of a mob's member hosts
+/// among them.
 pub(crate) fn candidate_launch_refuses(
     method: &str,
     params: &Value,
@@ -2362,6 +2381,7 @@ pub(crate) fn candidate_launch_refuses(
         || workgraph_methods::is_workgraph_mutating_method(method)
         || work_register_methods::is_work_register_host_mutating_method(method)
         || mob_hosting::is_mob_hosting_mutating_method(method)
+        || mob_host_methods::is_mob_host_mutating_method(method)
         || candidate_launch_refuses_host_execution(method, params)
         || candidate_launch_refuses_mobpack_change(method, params, state_dir)
 }
@@ -2645,6 +2665,20 @@ async fn handle_unified_rpc_json_inner(
     launch_identity_ctx: Option<&IdentityFirstContext>,
     live: Option<&crate::live_wiring::LiveRpcHandler>,
 ) -> String {
+    // Every method enters here, whatever door handed the request over:
+    // the stdio reader, the Console's HTTP door, or a host in process.
+    // The request is walked as the text it is, in front of its first
+    // parse. One that uses a key the JSON layer reserves for itself, or
+    // nests deeper than a value is kept, is refused as an invalid
+    // request under its own id: a value in it would be written into a
+    // store of Meta's and could not be read back. A notification gets
+    // no answer, as any notification.
+    if let Some(refused) = meerkat::surface::RefusedJsonRpcLine::of(request_json) {
+        return match refused.kind() {
+            meerkat::surface::RefusedJsonRpcLineKind::Notification => String::new(),
+            _ => crate::reserved_json_keys::json_rpc_refusal(&refused).to_string(),
+        };
+    }
     let raw_request: Value = match serde_json::from_str(request_json) {
         Ok(raw_request) => raw_request,
         Err(_) => {
@@ -3107,6 +3141,13 @@ async fn handle_unified_rpc_json_inner(
                     result["unreadable_identities_error"] = Value::String(error.to_string());
                 }
             }
+            // The trust the gateway's start found missing, as its init
+            // result carried it: present only when the start had an entry
+            // to report, and absent on a runtime no gateway start reported
+            // for.
+            if let Some(missing_trust) = runtime.start_missing_trust() {
+                missing_trust.write_into(&mut result);
+            }
             // Persisted child mobs whose stores did not restore: hosted
             // here, kept quarantined, not running. A restore that failed as
             // a whole is named instead of an empty list.
@@ -3267,6 +3308,11 @@ async fn handle_unified_rpc_json_inner(
             // it cannot SERVE these. Advertising what a surface cannot serve is the
             // same defect as serving what it does not advertise.
             methods.extend_from_slice(mob_methods::MEMBER_DECLARATION_METHODS);
+            // A mob's member hosts, derived from the family's registry: the
+            // stdio dispatch serves them on the handle of the mob a request
+            // names, as it serves the declaration family, and no other
+            // surface does.
+            methods.extend_from_slice(mob_host_methods::MOB_HOST_METHODS);
             // The scoped tool grant family, derived from its registry: a grant
             // names an identity the identity runtime serves, so the family is
             // served and advertised with it.
@@ -3583,9 +3629,14 @@ async fn handle_unified_rpc_json_inner(
             // The gateway serves work orders for this mob (it has a
             // WorkGraph), and says whether its launch carries the applied
             // exchange declaration. A client checks for the first before it
-            // shows work orders.
+            // shows work orders. This door's caller is the host, an
+            // operator of itself: the door lists it every order of the mob,
+            // and names that too.
             if methods.contains(&"meta/workgraph/orders/list") {
-                let mut names = vec![work_order_methods::WORK_ORDERS_FEATURE];
+                let mut names = vec![
+                    work_order_methods::WORK_ORDERS_FEATURE,
+                    work_order_methods::WORK_ORDERS_ALL_FEATURE,
+                ];
                 if work_order_exchange_methods::launch_declaration_stands(runtime.work_order_host())
                     .await
                 {
@@ -4368,10 +4419,19 @@ async fn handle_unified_rpc_json_inner(
                         jsonrpc: JSONRPC_VERSION.to_string(),
                         id: response_id,
                         result: Some(
-                            agent_memory_remember_answer(
+                            with_review_by_applied(
                                 identity_runtime,
                                 &remember_request.realm,
-                                &record,
+                                &remember_request.identity,
+                                &record.memory_id,
+                                remember_request.review_by,
+                                crate::memory::records::MemoryAuthor::Application,
+                                agent_memory_remember_answer(
+                                    identity_runtime,
+                                    &remember_request.realm,
+                                    &record,
+                                )
+                                .await,
                             )
                             .await,
                         ),
@@ -4537,7 +4597,18 @@ async fn handle_unified_rpc_json_inner(
                     Ok(revised) => JsonRpcResponse {
                         jsonrpc: JSONRPC_VERSION.to_string(),
                         id: response_id,
-                        result: Some(agent_memory_update_answer(&revised)),
+                        result: Some(
+                            with_review_by_applied(
+                                identity_runtime,
+                                &update_request.realm,
+                                &update_request.identity,
+                                &revised.memory_id,
+                                update_request.review_by,
+                                crate::memory::records::MemoryAuthor::Application,
+                                agent_memory_update_answer(&revised),
+                            )
+                            .await,
+                        ),
                         error: None,
                     },
                     Err(err) => JsonRpcResponse {
@@ -4654,34 +4725,22 @@ async fn handle_unified_rpc_json_inner(
                 agent_memory_params_for(for_the_launch_mob, identity_runtime, &request.params)
                     .await;
             match parse_agent_memory_manifest_params(&params) {
-                Ok(manifest_request) => match identity_runtime
-                    .manifest_agent_memory(
-                        &manifest_request.realm,
-                        &manifest_request.identity,
-                        manifest_request.tier,
-                    )
-                    .await
-                {
-                    Ok(records) => JsonRpcResponse {
-                        jsonrpc: JSONRPC_VERSION.to_string(),
-                        id: response_id,
-                        result: Some(
-                            agent_memory_manifest_answer(
-                                identity_runtime,
-                                &manifest_request.realm,
-                                &records,
-                            )
-                            .await,
-                        ),
-                        error: None,
-                    },
-                    Err(err) => JsonRpcResponse {
-                        jsonrpc: JSONRPC_VERSION.to_string(),
-                        id: response_id,
-                        result: None,
-                        error: Some(agent_memory_rpc_error("manifest", err)),
-                    },
-                },
+                Ok(manifest_request) => {
+                    match agent_memory_manifest_answer(identity_runtime, manifest_request).await {
+                        Ok(answer) => JsonRpcResponse {
+                            jsonrpc: JSONRPC_VERSION.to_string(),
+                            id: response_id,
+                            result: Some(answer),
+                            error: None,
+                        },
+                        Err(err) => JsonRpcResponse {
+                            jsonrpc: JSONRPC_VERSION.to_string(),
+                            id: response_id,
+                            result: None,
+                            error: Some(agent_memory_rpc_error("manifest", err)),
+                        },
+                    }
+                }
                 Err(err) => JsonRpcResponse {
                     jsonrpc: JSONRPC_VERSION.to_string(),
                     id: response_id,
@@ -5078,6 +5137,38 @@ async fn handle_unified_rpc_json_inner(
                         code: -32601,
                         message: format!(
                             "{method} is registered in the member-declaration family but has no dispatcher arm"
+                        ),
+                        data: None,
+                    }),
+                },
+            }
+        }
+        // ONE arm for a mob's member hosts, from the family's registry: each
+        // method is one call of the handle of the mob the request names.
+        // The stdio host is the mob's operator, which runs the mob's other
+        // host verbs through that handle; the Console serves none of these.
+        method if mob_host_methods::is_mob_host_method(method) => {
+            let mob = request_mob!();
+            let handle = mob.mob_handle();
+            match mob_host_methods::handle_mob_host_rpc(
+                &handle,
+                method,
+                response_id.clone(),
+                &request.params,
+            )
+            .await
+            {
+                Some(response) => response,
+                // Unreachable while the guard and the handler read the same
+                // registry; a divergence answers a method error.
+                None => JsonRpcResponse {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: response_id,
+                    result: None,
+                    error: Some(JsonRpcError {
+                        code: -32601,
+                        message: format!(
+                            "{method} is registered in the member host family but has no dispatcher arm"
                         ),
                         data: None,
                     }),
@@ -7917,13 +8008,14 @@ async fn handle_unified_rpc_json_inner(
             let reconciled = match mob.refresh_desired_topology().await {
                 Ok(Some(result)) => Ok(result),
                 Ok(None) => {
-                    let roster_specs = match ctx
-                        .roster_provider
-                        .roster(&crate::identity_first::RosterContext {
+                    let roster_specs = match crate::identity_first::contracts::taken_roster(
+                        ctx.roster_provider.as_ref(),
+                        &crate::identity_first::RosterContext {
                             mob_definition: ctx.mob_definition.clone(),
                             previous_identities: Vec::new(),
-                        })
-                        .await
+                        },
+                    )
+                    .await
                     {
                         Ok(specs) => specs,
                         Err(e) => {
@@ -10094,6 +10186,11 @@ pub(crate) mod mob_hosting_tests;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod hosted_delivery_tests;
+
+/// Rows for a review-by time through the host's agent memory methods.
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod memory_review_by_tests;
 
 /// Test-only: the identity-first member fixtures of this module's tests, for
 /// the live rows that drive a stdio live method through the gateway's
@@ -14577,7 +14674,7 @@ shell = true
     }
 
     /// One stdio call of `method` with `params`: the whole response.
-    async fn agent_memory_call(
+    pub(super) async fn agent_memory_call(
         runtime: &UnifiedRuntime,
         identity_ctx: &IdentityFirstContext,
         method: &str,
@@ -14598,7 +14695,7 @@ shell = true
     /// A runtime that serves the agent memory methods over a SQLite store
     /// under `temp_dir`, with `identity` registered: the runtime, the identity
     /// context of its stdio calls, and the store as the provider it was given.
-    async fn agent_memory_rig(
+    pub(super) async fn agent_memory_rig(
         temp_dir: &tempfile::TempDir,
         namespace: &str,
         identity: &str,

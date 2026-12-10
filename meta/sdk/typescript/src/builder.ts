@@ -31,7 +31,8 @@ import type { MetaRuntime } from "./runtime.js";
 import type { DecisionIngressDeclaration } from "./decisions.js";
 import type { ExperimentalLiveGatewayConfig, OpenAiLiveGatewayConfig } from "./live.js";
 import type { JobCredentialResolver } from "./jobs.js";
-import type { GatewayTransportFactory } from "./transport.js";
+import { checkedInitProgressHandler } from "./transport.js";
+import type { GatewayTransportFactory, InitProgressHandler } from "./transport.js";
 import type {
   RosterProvider,
   AgentCustomizer,
@@ -42,6 +43,9 @@ import type {
 // Mirror the gateway's supported-field lists (rpc_gateway.rs); the runtime
 // checks exist so plain-JS callers fail loud on typos the way TS callers do
 // at compile time.
+
+/** The shortest console log retention a gateway takes: one hour. */
+const CONSOLE_LOG_MIN_RETENTION_MS = 60 * 60 * 1_000;
 
 const AGENT_MEMORY_KEYS = new Set([
   "enabled",
@@ -186,6 +190,8 @@ export interface MetaBuilderConfig {
   consoleReadOnly: boolean | null;
   /** `runtime_options.console_list_nested_mobs`; `null` sends nothing. */
   consoleListNestedMobs: boolean | null;
+  /** `runtime_options.console_log.retention_ms`; `null` sends nothing. */
+  consoleLogRetentionMs: number | null;
   consoleFetchTimeoutMs: number | null;
   demoLlm: boolean;
   memberCommsAddress: string | null;
@@ -223,6 +229,12 @@ export interface MetaBuilderConfig {
    * fails. Running out throws `InitOutcomeUnknownError`.
    */
   initDeadlineMs: number | null;
+  /**
+   * Observer of the gateway's startup phases (`onInitProgress()`): called
+   * with one `InitProgress` per `meta/init_progress` line. `null` or absent
+   * observes nothing.
+   */
+  initProgressHandler?: InitProgressHandler | null;
   /** The `meta/init` parameter `shutdown_in_flight_drain_ms`; `null` sends nothing. */
   shutdownInFlightDrainMs: number | null;
   modules: unknown[];
@@ -257,6 +269,7 @@ function defaultConfig(): MetaBuilderConfig {
     consoleRequireAppAuth: null,
     consoleReadOnly: null,
     consoleListNestedMobs: null,
+    consoleLogRetentionMs: null,
     consoleFetchTimeoutMs: null,
     demoLlm: false,
     memberCommsAddress: null,
@@ -274,6 +287,7 @@ function defaultConfig(): MetaBuilderConfig {
     gatewayTimeoutMs: null,
     gatewayBin: null,
     initDeadlineMs: null,
+    initProgressHandler: null,
     shutdownInFlightDrainMs: null,
     modules: [],
     persistentState: null,
@@ -620,6 +634,35 @@ export class MetaBuilder {
    */
   consoleListNestedMobs(listed: boolean): this {
     this._config.consoleListNestedMobs = listed;
+    return this;
+  }
+
+  /**
+   * Declare how long the console log keeps the frames retention removes.
+   *
+   * Emitted as `runtime_options.console_log = { retention_ms }`, a whole
+   * number of milliseconds, at least 3600000 (one hour). The gateway then
+   * removes, at its start and every hour, the console log's frames older
+   * than that from the old end of the log, and keeps the frames a person
+   * looks back for however old they are: send records, private replies,
+   * agent lifecycle records, app locators and the record of each removal.
+   * Without this call nothing is sent and the console log keeps every
+   * frame. A gateway older than the option refuses the launch as an
+   * unsupported runtime option.
+   */
+  consoleLog(options: { retentionMs: number }): this {
+    const retentionMs = options?.retentionMs;
+    if (typeof retentionMs !== "number" || !Number.isSafeInteger(retentionMs)) {
+      throw new Error(
+        "consoleLog retentionMs must be a whole number of milliseconds",
+      );
+    }
+    if (retentionMs < CONSOLE_LOG_MIN_RETENTION_MS) {
+      throw new Error(
+        `consoleLog retentionMs must be at least ${CONSOLE_LOG_MIN_RETENTION_MS} (one hour)`,
+      );
+    }
+    this._config.consoleLogRetentionMs = retentionMs;
     return this;
   }
 
@@ -1367,13 +1410,55 @@ export class MetaBuilder {
    * reader failing. Set a deadline only when the host has its own startup
    * budget: running out throws `InitOutcomeUnknownError`, because the gateway
    * may already have changed native state, and the gateway is asked to shut
-   * down.
+   * down. The deadline is noticed on this process's event loop: if the loop
+   * is busy when it passes, an init that has settled by the time the loop is
+   * free again is reported as it settled.
    */
   initDeadline(ms: number | null): this {
     if (ms !== null && (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0)) {
       throw new TypeError("initDeadline must be a positive finite number of milliseconds or null");
     }
     this._config.initDeadlineMs = ms;
+    return this;
+  }
+
+  /**
+   * Observe the gateway's startup phases while `connect()` waits.
+   *
+   * A gateway that accepted `meta/init` names each startup phase as it enters
+   * it (`storage` ... `restore` ... `serve`, and `cleanup` before a failed
+   * settlement). `handler` is called once per phase with an `InitProgress`
+   * (`initId` and `phase`, as the gateway sent them), in the gateway's order.
+   * Every call happens before `connect()` resolves or rejects, and none after
+   * it:
+   *
+   * ```ts
+   * const rt = await Meta.builder()
+   *   .mob("mob.toml")
+   *   .onInitProgress((progress) => console.log(`gateway: ${progress.phase}`))
+   *   .build();
+   * ```
+   *
+   * If the wait ends with `InitOutcomeUnknownError`, the error's `lastPhase`
+   * is the last phase the handler was given.
+   *
+   * The handler only observes. Its return value is ignored; what it throws,
+   * or a promise it returns that rejects, is reported with `console.warn` and
+   * dropped, and the init goes on. `null` removes it. An older gateway that
+   * answers `meta/init` with one final response sends no phases, so the
+   * handler is never called.
+   *
+   * Keep it short. The gateway asks for no answer to a progress line, so it
+   * never waits for the handler itself. A handler that blocks does hold up
+   * this process's event loop, which also runs the provider callbacks the
+   * gateway makes during startup (one that arrives meanwhile starts only
+   * when the handler returns, while the gateway's bound on it keeps running)
+   * and notices `initDeadline` (a deadline that passes meanwhile is noticed
+   * when the handler returns, and an init that has settled by then is
+   * reported as it settled).
+   */
+  onInitProgress(handler: InitProgressHandler | null): this {
+    this._config.initProgressHandler = checkedInitProgressHandler(handler);
     return this;
   }
 

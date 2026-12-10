@@ -113,6 +113,20 @@ fn persistent_service_with_client(
     Arc<PersistentSessionService<FactoryAgentBuilder>>,
     Arc<JsonlStore>,
 ) {
+    persistent_service_with_client_and_limit(paths, runtime_store, client, 32)
+}
+
+/// [`persistent_service_with_client`] on a service that admits
+/// `max_sessions` sessions with live work at once.
+fn persistent_service_with_client_and_limit(
+    paths: &Paths,
+    runtime_store: Arc<dyn meerkat_runtime::RuntimeStore>,
+    client: Arc<dyn meerkat_client::LlmClient>,
+    max_sessions: usize,
+) -> (
+    Arc<PersistentSessionService<FactoryAgentBuilder>>,
+    Arc<JsonlStore>,
+) {
     paths.materialize_project_context();
     let factory = factory(paths);
     let mut builder = FactoryAgentBuilder::new(factory, Config::default());
@@ -125,7 +139,7 @@ fn persistent_service_with_client(
         Arc::new(meerkat_store::MemoryBlobStore::default());
     let service = Arc::new(PersistentSessionService::new(
         builder,
-        32,
+        max_sessions,
         store_dyn,
         runtime_store,
         blob_store,
@@ -15843,4 +15857,1381 @@ async fn a_wired_pair_with_an_adopted_end_exchanges_messages_after_a_stop_and_st
     pair.exchange("started").await;
 
     pair.handle.shutdown().await.expect("shutdown mob");
+}
+
+// ---------------------------------------------------------------------------
+// A member whose stored session is written while the member is resumed
+// ---------------------------------------------------------------------------
+
+/// The second process start of the rows below: member `w-1` dormant over the
+/// session its first start ran a turn on, and the session service the mob
+/// reaches that session through, which can hold the session's resume
+/// verdicts.
+#[cfg(feature = "test-support")]
+struct DormantWorkerStart {
+    handle: MobHandle,
+    sessions: Arc<FailingOnceSessionService>,
+    worker: AgentIdentity,
+    w1_sid: meerkat_core::types::SessionId,
+    _temp: tempfile::TempDir,
+}
+
+/// One turn-driven worker `w-1` runs a turn in a first process start, which
+/// then ends; the second start, over the same stores (HeadCanonical or
+/// WholeBlob), leaves the worker dormant.
+#[cfg(feature = "test-support")]
+async fn start_with_a_dormant_worker(head_canonical: bool) -> DormantWorkerStart {
+    use meerkat_mob::machines::mob_machine::MemberMaterializationPhase;
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let paths = Paths::new(temp.path());
+    let worker = AgentIdentity::from("w-1");
+    let mut definition = mob_definition(MobRuntimeMode::TurnDriven);
+    definition.orchestrator = None;
+    definition.wiring = WiringRules {
+        auto_wire_orchestrator: false,
+        role_wiring: vec![],
+    };
+    let open_runtime_store = || -> Arc<dyn meerkat_runtime::RuntimeStore> {
+        if head_canonical {
+            Arc::new(
+                meerkat_runtime::store::SqliteRuntimeStore::new_head_canonical(
+                    &paths.realm_db_path,
+                )
+                .expect("open the durable runtime store"),
+            )
+        } else {
+            Arc::new(
+                meerkat_runtime::store::SqliteRuntimeStore::new_whole_blob(&paths.realm_db_path)
+                    .expect("open the durable runtime store"),
+            )
+        }
+    };
+    let open_service = |runtime_store: Arc<dyn meerkat_runtime::RuntimeStore>| {
+        if head_canonical {
+            persistent_head_canonical_service(&paths, runtime_store).0
+        } else {
+            persistent_service(&paths, runtime_store).0
+        }
+    };
+
+    let runtime_store_1 = open_runtime_store();
+    let service_1 = open_service(runtime_store_1.clone());
+    let handle_1 = MobBuilder::new(
+        definition,
+        MobStorage::persistent(&paths.mob_db_path).expect("persistent mob storage"),
+    )
+    .with_session_service(service_1.clone())
+    .with_default_llm_client(openai_test_client())
+    .create()
+    .await
+    .expect("create persistent mob");
+    handle_1
+        .spawn_spec(SpawnMemberSpec::new("worker", worker.clone()))
+        .await
+        .expect("spawn worker");
+    let w1_sid = handle_1
+        .resolve_bridge_session_id(&worker)
+        .await
+        .expect("worker session id");
+    send_and_wait(
+        &handle_1,
+        service_1.as_ref(),
+        "w-1",
+        "PRE_RESTART_RESUME_ROW_TURN",
+        "first start",
+    )
+    .await;
+    handle_1
+        .shutdown()
+        .await
+        .expect("shutdown mob before restart");
+    service_1
+        .discard_live_session(&w1_sid)
+        .await
+        .expect("discard live session before restart");
+    drop(handle_1);
+    drop(service_1);
+    drop(runtime_store_1);
+
+    let persistent_owner: Arc<dyn MobSessionService> = open_service(open_runtime_store());
+    let sessions = FailingOnceSessionService::new(persistent_owner, None, None, 0, false);
+    let handle = MobBuilder::for_resume(
+        MobStorage::persistent(&paths.mob_db_path).expect("reopen mob storage"),
+    )
+    .with_session_service(sessions.clone())
+    .with_default_llm_client(openai_test_client())
+    .notify_orchestrator_on_resume(false)
+    .resume()
+    .await
+    .expect("mob resume after cold restart");
+    assert_eq!(
+        handle.member_materialization_for_test(&worker),
+        Some(MemberMaterializationPhase::Dormant),
+        "the start leaves the member dormant"
+    );
+    DormantWorkerStart {
+        handle,
+        sessions,
+        worker,
+        w1_sid,
+        _temp: temp,
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl DormantWorkerStart {
+    /// Wake the worker in a task of its own.
+    fn wake(&self) -> tokio::task::JoinHandle<Result<(), meerkat_mob::MobError>> {
+        let handle = self.handle.clone();
+        let worker = self.worker.clone();
+        tokio::spawn(async move { handle.ensure_member_live(&worker).await })
+    }
+
+    /// Wait until the worker's resume holds its `count`-th verdict.
+    async fn resume_holds_verdict(&self, count: u64) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.sessions.resume_verdicts_held() < count {
+            assert!(
+                Instant::now() < deadline,
+                "the worker's resume never took verdict {count}"
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Write one operator instruction at `revision` for every member, and
+    /// wait until the mob recorded it in the worker's stored session: the
+    /// generation the mob answered.
+    async fn record_operator_instruction(&self, revision: u64) -> u64 {
+        let receipt = self
+            .handle
+            .set_operator_instruction(meerkat_mob::OperatorInstructionWrite {
+                slot: meerkat_core::InstructionSlot {
+                    namespace: meerkat_core::InstructionNamespace::new("app.example")
+                        .expect("namespace"),
+                    key: meerkat_core::InstructionKey::new("tone").expect("key"),
+                },
+                revision: meerkat_core::InstructionRevision::new(revision).expect("revision"),
+                body: format!("Answer formally (revision {revision})."),
+                content_sha256: None,
+                target: meerkat_mob::OperatorInstructionTarget::Mob,
+            })
+            .await
+            .unwrap_or_else(|error| {
+                panic!("the operator instruction at revision {revision} commits: {error:?}")
+            });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.records_written(receipt.generation) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the mob never recorded generation {} in the worker's session",
+                receipt.generation
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
+        receipt.generation
+    }
+
+    /// How many records of `generation` wrote the worker's session.
+    fn records_written(&self, generation: u64) -> usize {
+        self.sessions
+            .recorded_instruction_records()
+            .iter()
+            .filter(|record| {
+                record.session_id == self.w1_sid
+                    && record.generation == generation
+                    && record.disposition
+                        == Some(meerkat_core::InstructionRecordDisposition::Recorded)
+            })
+            .count()
+    }
+
+    /// The worker is built, and its session holds the mob's instructions at
+    /// `generation`, with nothing owed.
+    async fn assert_resumed_holding(&self, generation: u64, context: &str) {
+        use meerkat_mob::machines::mob_machine::MemberMaterializationPhase;
+
+        assert_eq!(
+            self.handle.member_materialization_for_test(&self.worker),
+            Some(MemberMaterializationPhase::Live),
+            "[{context}] the member is live"
+        );
+        assert_member_active(&member_entry(&self.handle, "w-1").await, context);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let member = self
+                .handle
+                .operator_instruction_status(meerkat_mob::OperatorInstructionStatusQuery {
+                    agent_identity: Some(self.worker.clone()),
+                    ..Default::default()
+                })
+                .await
+                .expect("the status read answers")
+                .members
+                .into_iter()
+                .find(|member| member.agent_identity == self.worker);
+            if member.as_ref().is_some_and(|member| {
+                member.delivery.state == meerkat_mob::MemberInstructionDeliveryState::Current
+                    && member.delivery.recorded_generation == Some(generation)
+            }) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "[{context}] the worker's session never held generation {generation}: {member:?}"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// An operator instruction the mob records in a dormant member's stored
+/// session while the member is being resumed, after the resume took its
+/// verdict and before the member's provision, moves the session's durable
+/// authority under the resume. The resume takes a fresh verdict and builds
+/// the member from the session as it then stands: the wake that met the
+/// write answers ready, and the built session holds the instruction, which
+/// was written once.
+#[cfg(feature = "test-support")]
+async fn an_instruction_recorded_during_a_members_resume_is_resumed_over(head_canonical: bool) {
+    let start = start_with_a_dormant_worker(head_canonical).await;
+    let gate = start.sessions.hold_resume_verdicts(start.w1_sid.clone());
+    let waking = start.wake();
+    start.resume_holds_verdict(1).await;
+
+    let generation = start.record_operator_instruction(1).await;
+    // The resume goes on from the verdict it holds, which the write is not
+    // in; no later verdict is held.
+    start.sessions.serve_resume_verdicts();
+    gate.add_permits(1);
+
+    let woken = tokio::time::timeout(Duration::from_mins(1), waking)
+        .await
+        .expect("the wake answers")
+        .expect("the wake's task ends");
+    if let Err(error) = &woken {
+        panic!("the wake that met the write resumes the member: {error}");
+    }
+    start
+        .assert_resumed_holding(generation, "after the wake")
+        .await;
+    assert_eq!(
+        start.records_written(generation),
+        1,
+        "the instruction was written to the session once: {:?}",
+        start.sessions.recorded_instruction_records()
+    );
+    send_and_wait(
+        &start.handle,
+        start.sessions.as_ref(),
+        "w-1",
+        "POST_WAKE_RESUME_ROW_TURN",
+        "after the wake",
+    )
+    .await;
+    start
+        .handle
+        .ensure_member_live(&start.worker)
+        .await
+        .expect("a later wake of the live member answers ready");
+    start.handle.shutdown().await.expect("shutdown mob");
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_instruction_recorded_during_a_members_resume_is_resumed_over_head_canonical() {
+    an_instruction_recorded_during_a_members_resume_is_resumed_over(true).await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_instruction_recorded_during_a_members_resume_is_resumed_over_whole_blob() {
+    an_instruction_recorded_during_a_members_resume_is_resumed_over(false).await;
+}
+
+/// A stored session that is written again each time its member's resume
+/// takes a verdict never lets that resume finish. The resume gives up after
+/// a bounded number of verdicts with a retryable refusal: the member is
+/// dormant again, never broken. Once the session is at rest, the member's
+/// next wake in the same process resumes it, with every instruction the
+/// writes carried, each written once.
+#[cfg(feature = "test-support")]
+async fn a_member_whose_session_changes_at_every_resume_verdict_is_retried(head_canonical: bool) {
+    let start = start_with_a_dormant_worker(head_canonical).await;
+    let gate = start.sessions.hold_resume_verdicts(start.w1_sid.clone());
+    let waking = start.wake();
+    let mut generations = Vec::new();
+    let first = loop {
+        let written = generations.len() as u64;
+        let answered = tokio::time::timeout(Duration::from_mins(1), async {
+            loop {
+                if waking.is_finished() {
+                    return true;
+                }
+                if start.sessions.resume_verdicts_held() > written {
+                    return false;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the wake answers or its resume takes another verdict");
+        if answered {
+            break waking.await.expect("the wake's task ends");
+        }
+        assert!(
+            written < 16,
+            "the resume takes a bounded number of verdicts: {written} so far"
+        );
+        // The session changes under the verdict the resume now holds.
+        generations.push(start.record_operator_instruction(written + 1).await);
+        gate.add_permits(1);
+    };
+    let verdicts = start.sessions.resume_verdicts_held();
+    start.sessions.serve_resume_verdicts();
+
+    // The session is at rest: the member's next wake, in this same process,
+    // resumes it.
+    let retried = tokio::time::timeout(
+        Duration::from_mins(1),
+        start.handle.ensure_member_live(&start.worker),
+    )
+    .await
+    .expect("the next wake answers");
+    assert!(
+        retried.is_ok(),
+        "the member's next wake in the same process resumes it: the first wake answered \
+         {first:?}, the next {retried:?}"
+    );
+    assert!(
+        matches!(
+            first,
+            Err(meerkat_mob::MobError::MemberWakeRefused {
+                refusal: meerkat_mob::MemberWakeRefusal::ResumeGateUnavailable,
+                ..
+            })
+        ),
+        "a resume whose session never rests ends with the retryable refusal: {first:?}"
+    );
+    assert!(
+        (2..=8).contains(&verdicts),
+        "the resume took a bounded number of verdicts, more than one: {verdicts}"
+    );
+    let last = *generations.last().expect("the session was written");
+    start.assert_resumed_holding(last, "after the retry").await;
+    for generation in &generations {
+        assert_eq!(
+            start.records_written(*generation),
+            1,
+            "generation {generation} was written to the session once: {:?}",
+            start.sessions.recorded_instruction_records()
+        );
+    }
+    start.handle.shutdown().await.expect("shutdown mob");
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_whose_session_changes_at_every_resume_verdict_is_retried_head_canonical() {
+    a_member_whose_session_changes_at_every_resume_verdict_is_retried(true).await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_whose_session_changes_at_every_resume_verdict_is_retried_whole_blob() {
+    a_member_whose_session_changes_at_every_resume_verdict_is_retried(false).await;
+}
+
+// ---------------------------------------------------------------------------
+// A seat whose first create could not be served
+// ---------------------------------------------------------------------------
+
+/// Bound for one step of the seat rows; it only turns a hang into a failure.
+#[cfg(feature = "test-support")]
+const SEAT_CREATE_STEP: Duration = Duration::from_secs(30);
+
+/// The durable stores a seat row runs over.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeatStores {
+    /// A JSONL session store and the whole-blob SQLite runtime store.
+    WholeBlob,
+    /// The SQLite session store and the head-canonical SQLite runtime store,
+    /// in one database.
+    HeadCanonical,
+}
+
+/// A mob on a persistent session service and a durable runtime store with
+/// one seated member, whose session is unborn, and the session service the
+/// mob reaches its sessions through, which can refuse a create. The seat's
+/// comms key is read under the root that session service reports for its
+/// own builds, so the endpoint the seat records is the one its first build
+/// publishes.
+#[cfg(feature = "test-support")]
+struct SeatOnDurableStores {
+    handle: MobHandle,
+    sessions: Arc<FailingOnceSessionService>,
+    seat: AgentIdentity,
+    seat_session: meerkat_core::types::SessionId,
+    stores: SeatStores,
+    paths: Paths,
+    _temp: tempfile::TempDir,
+}
+
+#[cfg(feature = "test-support")]
+impl SeatOnDurableStores {
+    async fn new(stores: SeatStores) -> Self {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let paths = Paths::new(temp.path());
+        let sessions = Self::open_sessions(&paths, stores);
+        let handle = MobBuilder::new(
+            Self::definition(),
+            MobStorage::persistent(&paths.mob_db_path).expect("persistent mob storage"),
+        )
+        .with_session_service(sessions.clone())
+        .with_default_llm_client(openai_test_client())
+        .create()
+        .await
+        .expect("create persistent mob");
+        let seat = AgentIdentity::from("w-seat");
+        let mut spec = SpawnMemberSpec::new("worker", seat.clone());
+        spec.runtime_mode = Some(MobRuntimeMode::TurnDriven);
+        let outcomes = handle
+            .seat_dormant_members(vec![spec])
+            .await
+            .expect("the seat batch answers");
+        let seat_session = match &outcomes[0] {
+            meerkat_mob::DormantSeatOutcome::Seated { session_id, .. } => session_id.clone(),
+            other => panic!("the fresh spec is seated: {other:?}"),
+        };
+        Self {
+            handle,
+            sessions,
+            seat,
+            seat_session,
+            stores,
+            paths,
+            _temp: temp,
+        }
+    }
+
+    /// The seat rows' mob: turn-driven workers, no orchestrator, no wiring.
+    fn definition() -> MobDefinition {
+        let mut definition = mob_definition(MobRuntimeMode::TurnDriven);
+        definition.orchestrator = None;
+        definition.wiring = WiringRules {
+            auto_wire_orchestrator: false,
+            role_wiring: vec![],
+        };
+        definition
+    }
+
+    /// The session service over the stores under `paths`, opened anew.
+    fn open_sessions(paths: &Paths, stores: SeatStores) -> Arc<FailingOnceSessionService> {
+        Self::open_sessions_admitting(paths, stores, 32)
+    }
+
+    /// [`Self::open_sessions`] on a service that admits `max_sessions`
+    /// sessions with live work at once.
+    fn open_sessions_admitting(
+        paths: &Paths,
+        stores: SeatStores,
+        max_sessions: usize,
+    ) -> Arc<FailingOnceSessionService> {
+        let persistent_owner: Arc<dyn MobSessionService> = match stores {
+            SeatStores::WholeBlob => {
+                let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> = Arc::new(
+                    meerkat_runtime::store::SqliteRuntimeStore::new_whole_blob(
+                        &paths.realm_db_path,
+                    )
+                    .expect("open the durable runtime store"),
+                );
+                persistent_service_with_client_and_limit(
+                    paths,
+                    runtime_store,
+                    openai_test_client(),
+                    max_sessions,
+                )
+                .0
+            }
+            SeatStores::HeadCanonical => {
+                let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> = Arc::new(
+                    meerkat_runtime::store::SqliteRuntimeStore::new_head_canonical(
+                        &paths.realm_db_path,
+                    )
+                    .expect("open the durable runtime store"),
+                );
+                paths.materialize_project_context();
+                let mut builder = FactoryAgentBuilder::new(factory(paths), Config::default());
+                builder.default_llm_client = Some(openai_test_client());
+                let store = Arc::new(
+                    SqliteSessionStore::open(&paths.realm_db_path)
+                        .expect("open co-tenant SQLite session store"),
+                );
+                builder.default_session_store = Some(Arc::new(StoreAdapter::new(store.clone())));
+                let store_dyn: Arc<dyn meerkat::SessionStore> = store;
+                let blob_store: Arc<dyn meerkat_core::BlobStore> =
+                    Arc::new(meerkat_store::MemoryBlobStore::default());
+                Arc::new(PersistentSessionService::new(
+                    builder,
+                    max_sessions,
+                    store_dyn,
+                    runtime_store,
+                    blob_store,
+                ))
+            }
+        };
+        FailingOnceSessionService::new(persistent_owner, None, None, 0, false)
+    }
+
+    /// Wake the seat while the session service cannot serve its create (its
+    /// store cannot serve the write now, a cause that clears on its own): the
+    /// wake is refused for a retry and the seat is not broken. The create is
+    /// refused before the session service does anything, so what the stores
+    /// hold of the seat's session afterwards is what the mob prepared for
+    /// the create and rolled back.
+    async fn first_wake_is_refused_for_a_retry(&self) {
+        self.sessions.fail_next_create_with(|| {
+            meerkat_core::service::SessionError::Store(Box::new(
+                meerkat_core::SessionStoreError::Internal(
+                    "injected: the session store cannot serve the write now".to_string(),
+                ),
+            ))
+        });
+        let refused =
+            tokio::time::timeout(SEAT_CREATE_STEP, self.handle.ensure_member_live(&self.seat))
+                .await
+                .expect("the seat's first wake answers")
+                .expect_err("the seat's first create is refused");
+        let entry = member_entry(&self.handle, self.seat.as_str()).await;
+        eprintln!(
+            "SEAT-CREATE [{:?}] the caller of the seat's first wake: {refused:?}; the seat \
+             afterwards: status {:?}, error {:?}",
+            self.stores, entry.status, entry.error
+        );
+        assert!(
+            matches!(
+                &refused,
+                meerkat_mob::MobError::MemberWakeRefused {
+                    refusal: meerkat_mob::MemberWakeRefusal::ResumeGateUnavailable,
+                    ..
+                }
+            ) && entry.status != MobMemberStatus::Broken,
+            "a seat's first create that could not be served now is refused for a retry and does \
+             not break the seat: the caller was answered {refused:?}, the seat is {:?} with \
+             error {:?}",
+            entry.status,
+            entry.error
+        );
+        // What the refused create left, as the session's owner reads it for a
+        // resume: no session document was committed (the store issued no
+        // session authority and holds no catalog entry), and the lifecycle
+        // row of the session's runtime stands, idle.
+        let left = MobSessionService::materialize_session_resume_verdict(
+            self.sessions.as_ref(),
+            &self.seat_session,
+        )
+        .await;
+        eprintln!(
+            "SEAT-CREATE [{:?}] what the stores hold of the seat's session after the refused \
+             create: {left:?}",
+            self.stores
+        );
+        let lifecycle_row_only = match &left {
+            Ok(meerkat_mob::SessionResumeVerdict::Rejected(rejection)) => rejection.kind
+                == meerkat_mob::ResumeRejectionKind::ContradictoryDurableAuthority
+                && rejection.runtime_state == Some(meerkat_runtime::RuntimeState::Idle)
+                && rejection
+                    .authority
+                    .observation
+                    .as_ref()
+                    .is_some_and(|observation| {
+                        observation.session_authority().is_none()
+                            && observation.catalog_entry().is_none()
+                            && matches!(
+                                observation.lifecycle(),
+                                meerkat_runtime::store::MachineLifecycleObservation::Decoded { .. }
+                            )
+                    }),
+            _ => false,
+        };
+        assert!(
+            lifecycle_row_only,
+            "the refused create leaves the lifecycle row of the session's runtime, idle, and no \
+             session document: {left:?}"
+        );
+    }
+
+    /// Wake the seat again and send it a turn: the wake creates the seat's
+    /// session and the turn completes.
+    async fn next_wake_creates_the_session(handle: &MobHandle, seat: &AgentIdentity, when: &str) {
+        let woken = tokio::time::timeout(SEAT_CREATE_STEP, handle.ensure_member_live(seat))
+            .await
+            .expect("the seat's next wake answers");
+        let entry = member_entry(handle, seat.as_str()).await;
+        eprintln!(
+            "SEAT-CREATE the seat's next wake {when}: {woken:?}; the seat afterwards: status \
+             {:?}, error {:?}",
+            entry.status, entry.error
+        );
+        assert!(
+            woken.is_ok() && entry.status != MobMemberStatus::Broken,
+            "the seat's next wake {when} creates its session: the caller was answered \
+             {woken:?}, the seat is {:?} with error {:?}",
+            entry.status,
+            entry.error
+        );
+        let turn = handle
+            .member(seat)
+            .await
+            .expect("member handle")
+            .start_turn(
+                "AFTER_THE_REFUSED_CREATE".to_string(),
+                HandlingMode::Queue,
+                meerkat_mob::MemberTurnOptions::default(),
+                None,
+            )
+            .await
+            .expect("a turn sent to the member once it is live is admitted");
+        tokio::time::timeout(SEAT_CREATE_STEP, turn.wait())
+            .await
+            .expect("the member's turn answers")
+            .expect("the member's turn completes");
+    }
+}
+
+/// A seat's first create that the session service could not serve, and the
+/// wake after it, on a persistent session service and a durable runtime
+/// store.
+///
+/// A member is seated: nothing is built for it, and its session is unborn.
+/// Its first wake prepares the session's runtime registration and asks the
+/// session service for the session, which answers that its store cannot
+/// serve the write now. That cause clears on its own, so the wake is refused
+/// for a retry and the seat stays dormant, not broken. The refused create is
+/// rolled back, which unregisters the registration the wake prepared. The
+/// seat's next wake creates the session under the seat's id, and a turn sent
+/// to the member completes: what the stores hold of the refused create does
+/// not stand in the way of the seat's first create.
+#[cfg(feature = "test-support")]
+async fn a_seat_whose_first_create_could_not_be_served_is_created_by_its_next_wake_over(
+    stores: SeatStores,
+) {
+    let mob = SeatOnDurableStores::new(stores).await;
+    mob.first_wake_is_refused_for_a_retry().await;
+    SeatOnDurableStores::next_wake_creates_the_session(&mob.handle, &mob.seat, "in the process")
+        .await;
+    mob.handle.shutdown().await.expect("shutdown mob");
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seat_whose_first_create_could_not_be_served_is_created_by_its_next_wake() {
+    a_seat_whose_first_create_could_not_be_served_is_created_by_its_next_wake_over(
+        SeatStores::WholeBlob,
+    )
+    .await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seat_whose_first_create_could_not_be_served_is_created_by_its_next_wake_head_canonical()
+{
+    a_seat_whose_first_create_could_not_be_served_is_created_by_its_next_wake_over(
+        SeatStores::HeadCanonical,
+    )
+    .await;
+}
+
+/// The same seat, woken again only after the process ended and the mob was
+/// started anew over the same stores: the start leaves the seat dormant, and
+/// its next wake creates the session.
+#[cfg(feature = "test-support")]
+async fn a_seat_whose_first_create_could_not_be_served_is_created_after_a_restart_over(
+    stores: SeatStores,
+) {
+    let mob = SeatOnDurableStores::new(stores).await;
+    mob.first_wake_is_refused_for_a_retry().await;
+    mob.handle
+        .shutdown()
+        .await
+        .expect("shutdown mob before restart");
+    let SeatOnDurableStores {
+        handle,
+        sessions,
+        seat,
+        paths,
+        _temp,
+        ..
+    } = mob;
+    drop(handle);
+    drop(sessions);
+
+    let restarted = MobBuilder::for_resume(
+        MobStorage::persistent(&paths.mob_db_path).expect("reopen mob storage"),
+    )
+    .with_session_service(SeatOnDurableStores::open_sessions(&paths, stores))
+    .with_default_llm_client(openai_test_client())
+    .notify_orchestrator_on_resume(false)
+    .resume()
+    .await
+    .expect("the mob starts again");
+    let entry = member_entry(&restarted, seat.as_str()).await;
+    eprintln!(
+        "SEAT-CREATE [{stores:?}] the seat after the restart: status {:?}, error {:?}",
+        entry.status, entry.error
+    );
+    SeatOnDurableStores::next_wake_creates_the_session(&restarted, &seat, "after a restart").await;
+    restarted.shutdown().await.expect("shutdown mob");
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seat_whose_first_create_could_not_be_served_is_created_after_a_restart() {
+    a_seat_whose_first_create_could_not_be_served_is_created_after_a_restart_over(
+        SeatStores::WholeBlob,
+    )
+    .await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seat_whose_first_create_could_not_be_served_is_created_after_a_restart_head_canonical() {
+    a_seat_whose_first_create_could_not_be_served_is_created_after_a_restart_over(
+        SeatStores::HeadCanonical,
+    )
+    .await;
+}
+
+/// A seat that an eager start could not build because every place under the
+/// session service's limit was taken, and the next start.
+///
+/// Two members are seated, and nothing is built for them. The mob is then
+/// started with every member built at start, on a session service that
+/// admits one session with live work. A member that is built and has not run
+/// holds a place, so the start builds one seat and records the other broken,
+/// with the limit as its reason. That refused create left what every failed
+/// first create leaves. The process ends, and the mob is started again on a
+/// service with places free: this start builds the seat the first one could
+/// not, and a turn sent to that member completes.
+#[cfg(feature = "test-support")]
+async fn a_seat_an_eager_start_past_the_session_limit_broke_is_built_by_the_next_start_over(
+    stores: SeatStores,
+) {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let paths = Paths::new(temp.path());
+    let seats = ["w-seat-1", "w-seat-2"].map(AgentIdentity::from);
+
+    // A first process seats both members and ends.
+    let seated = MobBuilder::new(
+        SeatOnDurableStores::definition(),
+        MobStorage::persistent(&paths.mob_db_path).expect("persistent mob storage"),
+    )
+    .with_session_service(SeatOnDurableStores::open_sessions(&paths, stores))
+    .with_default_llm_client(openai_test_client())
+    .create()
+    .await
+    .expect("create persistent mob");
+    let specs = seats
+        .iter()
+        .map(|seat| {
+            let mut spec = SpawnMemberSpec::new("worker", seat.clone());
+            spec.runtime_mode = Some(MobRuntimeMode::TurnDriven);
+            spec
+        })
+        .collect();
+    let outcomes = seated
+        .seat_dormant_members(specs)
+        .await
+        .expect("the seat batch answers");
+    assert!(
+        outcomes
+            .iter()
+            .all(|outcome| matches!(outcome, meerkat_mob::DormantSeatOutcome::Seated { .. })),
+        "both fresh specs are seated: {outcomes:?}"
+    );
+    seated.shutdown().await.expect("shutdown the seated mob");
+    drop(seated);
+
+    // A second process builds every member at its start, with one place.
+    let eager_start = |max_sessions: usize| {
+        MobBuilder::for_resume(
+            MobStorage::persistent(&paths.mob_db_path).expect("reopen mob storage"),
+        )
+        .with_session_service(SeatOnDurableStores::open_sessions_admitting(
+            &paths,
+            stores,
+            max_sessions,
+        ))
+        .with_default_llm_client(openai_test_client())
+        .with_member_restore_policy(meerkat_mob::MemberRestorePolicy::Eager)
+        .notify_orchestrator_on_resume(false)
+        .resume()
+    };
+    let past_the_limit = eager_start(1)
+        .await
+        .expect("the start past the limit completes");
+    let mut broken = Vec::new();
+    for seat in &seats {
+        let entry = member_entry(&past_the_limit, seat.as_str()).await;
+        eprintln!(
+            "SEAT-CREATE [{stores:?}] {seat} after the start past the limit: status {:?}, error \
+             {:?}",
+            entry.status, entry.error
+        );
+        if entry.status == MobMemberStatus::Broken {
+            broken.push((seat.clone(), entry.error));
+        }
+    }
+    assert!(
+        broken.len() == 1
+            && broken[0]
+                .1
+                .as_deref()
+                .is_some_and(|error| error.contains("Max sessions reached (1/1)")),
+        "a start past the limit builds one seat and records the other broken, with the limit \
+         as its reason: {broken:?}"
+    );
+    let refused = broken.remove(0).0;
+    past_the_limit
+        .shutdown()
+        .await
+        .expect("shutdown the mob past the limit");
+    drop(past_the_limit);
+
+    // A third process starts the same way with places free.
+    let with_places = eager_start(32)
+        .await
+        .expect("the start with places free completes");
+    let mut after = Vec::new();
+    for seat in &seats {
+        let entry = member_entry(&with_places, seat.as_str()).await;
+        eprintln!(
+            "SEAT-CREATE [{stores:?}] {seat} after the start with places free: status {:?}, \
+             error {:?}",
+            entry.status, entry.error
+        );
+        after.push((seat.clone(), entry.status, entry.error));
+    }
+    assert!(
+        after
+            .iter()
+            .all(|(_, status, _)| *status != MobMemberStatus::Broken),
+        "a start with places free builds the seat the start past the limit could not: {after:?}"
+    );
+    let turn = with_places
+        .member(&refused)
+        .await
+        .expect("member handle")
+        .start_turn(
+            "AFTER_THE_START_PAST_THE_LIMIT".to_string(),
+            HandlingMode::Queue,
+            meerkat_mob::MemberTurnOptions::default(),
+            None,
+        )
+        .await
+        .expect("a turn sent to the member the next start built is admitted");
+    tokio::time::timeout(SEAT_CREATE_STEP, turn.wait())
+        .await
+        .expect("the member's turn answers")
+        .expect("the member's turn completes");
+    with_places.shutdown().await.expect("shutdown mob");
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seat_an_eager_start_past_the_session_limit_broke_is_built_by_the_next_start() {
+    a_seat_an_eager_start_past_the_session_limit_broke_is_built_by_the_next_start_over(
+        SeatStores::WholeBlob,
+    )
+    .await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seat_an_eager_start_past_the_session_limit_broke_is_built_by_the_next_start_head_canonical()
+ {
+    a_seat_an_eager_start_past_the_session_limit_broke_is_built_by_the_next_start_over(
+        SeatStores::HeadCanonical,
+    )
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// The session limit, met by the turn of a member that is already live
+// ---------------------------------------------------------------------------
+
+/// The prompt of a turn [`HeldAtTheLimitClient`] holds.
+const HELD_AT_THE_LIMIT_PROMPT: &str = "HELD_AT_THE_LIMIT token-tau";
+
+/// A provider that holds every request for [`HELD_AT_THE_LIMIT_PROMPT`]
+/// until the row releases them, and answers every other request at once.
+struct HeldAtTheLimitClient {
+    /// Requests that reached the provider and were held.
+    entered: std::sync::atomic::AtomicUsize,
+    released: tokio::sync::watch::Sender<bool>,
+}
+
+impl HeldAtTheLimitClient {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entered: std::sync::atomic::AtomicUsize::new(0),
+            released: tokio::sync::watch::channel(false).0,
+        })
+    }
+
+    fn entered(&self) -> usize {
+        self.entered.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Answer every held request, and every later one at once.
+    fn release(&self) {
+        self.released.send_replace(true);
+    }
+}
+
+#[async_trait::async_trait]
+impl meerkat_client::LlmClient for HeldAtTheLimitClient {
+    fn project_replay_messages(
+        &self,
+        messages: &[meerkat_core::Message],
+    ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+        Ok(messages.to_vec())
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: &'a meerkat_client::LlmRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn futures::Stream<Item = Result<meerkat_client::LlmEvent, meerkat_client::LlmError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        use futures::StreamExt as _;
+        let events = vec![
+            meerkat_client::LlmEvent::TextDelta {
+                delta: "done".to_string(),
+                meta: None,
+            },
+            meerkat_client::LlmEvent::UsageUpdate {
+                usage: meerkat_core::TurnUsage::host_declared(
+                    meerkat_core::Provider::OpenAI,
+                    &request.model,
+                    meerkat_core::Usage::default(),
+                ),
+            },
+            meerkat_client::LlmEvent::Done {
+                outcome: meerkat_client::LlmDoneOutcome::success(meerkat_core::StopReason::EndTurn),
+            },
+        ];
+        let mentions_held_prompt = request.messages.iter().any(|message| {
+            !matches!(message, meerkat_core::Message::System(_))
+                && to_string(message).is_ok_and(|text| text.contains(HELD_AT_THE_LIMIT_PROMPT))
+        });
+        if mentions_held_prompt {
+            let mut released = self.released.subscribe();
+            return Box::pin(
+                futures::stream::once(async move {
+                    self.entered
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = released.wait_for(|released| *released).await;
+                })
+                .flat_map(move |()| futures::stream::iter(events.clone().into_iter().map(Ok))),
+            );
+        }
+        Box::pin(futures::stream::iter(events.into_iter().map(Ok)))
+    }
+
+    fn provider(&self) -> meerkat_core::Provider {
+        meerkat_core::Provider::OpenAI
+    }
+
+    async fn health_check(&self) -> Result<(), meerkat_client::LlmError> {
+        Ok(())
+    }
+}
+
+/// Wait, within `bound`, until `reached` answers true.
+async fn wait_at_the_limit(what: &str, bound: Duration, mut reached: impl FnMut() -> bool) {
+    let deadline = Instant::now() + bound;
+    while !reached() {
+        assert!(Instant::now() < deadline, "{what}");
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// What the sender of a turn is told when the turn of a member that is
+/// already live finds no place under the session limit.
+///
+/// Three members are built and run once, one after the other, on a service
+/// that admits two sessions with live work. Two of them then hold a turn
+/// each, so both places are taken, and the third is sent a turn of its own.
+/// That turn is admitted like any other. It is offered to the session
+/// service, finds no place each time, and ends: the sender that waits on it
+/// is answered an error that says the turn was abandoned and names the
+/// limit. The row prints each answer as it comes. The third member is not
+/// broken, the held turns complete once they are released, and a turn sent
+/// to the third member after the release completes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_members_turn_past_the_session_limit_is_admitted_and_fails_for_its_sender() {
+    const STEP: Duration = Duration::from_secs(30);
+    let temp = tempfile::tempdir().expect("temp dir");
+    let paths = Paths::new(temp.path());
+    let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> = Arc::new(
+        meerkat_runtime::store::SqliteRuntimeStore::new_whole_blob(&paths.realm_db_path)
+            .expect("open the durable runtime store"),
+    );
+    let client = HeldAtTheLimitClient::new();
+    let (service, _store) =
+        persistent_service_with_client_and_limit(&paths, runtime_store, client.clone(), 2);
+    let mut definition = mob_definition(MobRuntimeMode::TurnDriven);
+    definition.orchestrator = None;
+    definition.wiring = WiringRules {
+        auto_wire_orchestrator: false,
+        role_wiring: vec![],
+    };
+    let handle = MobBuilder::new(
+        definition,
+        MobStorage::persistent(&paths.mob_db_path).expect("persistent mob storage"),
+    )
+    .with_session_service(service.clone())
+    .with_default_llm_client(client.clone())
+    .create()
+    .await
+    .expect("create persistent mob");
+
+    // A member built and not yet run holds a place, so the three are built
+    // and run one after the other: each first turn ends before the next
+    // member is built.
+    let workers = ["w-1", "w-2", "w-3"].map(AgentIdentity::from);
+    for worker in &workers {
+        handle
+            .spawn_spec(SpawnMemberSpec::new("worker", worker.clone()))
+            .await
+            .unwrap_or_else(|error| panic!("spawn {worker}: {error}"));
+        let first = handle
+            .member(worker)
+            .await
+            .expect("member handle")
+            .start_turn(
+                format!("FIRST_TURN_AT_THE_LIMIT {worker}"),
+                HandlingMode::Queue,
+                meerkat_mob::MemberTurnOptions::default(),
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{worker}: its first turn is admitted: {error}"));
+        tokio::time::timeout(STEP, first.wait())
+            .await
+            .unwrap_or_else(|_| panic!("{worker}: its first turn answers"))
+            .unwrap_or_else(|error| panic!("{worker}: its first turn completes: {error}"));
+        wait_at_the_limit(
+            &format!("{worker}: its first turn never gave its place back"),
+            STEP,
+            || service.ensure_active_capacity_available().is_ok(),
+        )
+        .await;
+    }
+
+    // Two held turns take both places. The second is started only once the
+    // first holds its place and the other place reads free.
+    let mut held = Vec::new();
+    for (index, worker) in workers[..2].iter().enumerate() {
+        wait_at_the_limit("no place was free for a held turn", STEP, || {
+            service.ensure_active_capacity_available().is_ok()
+        })
+        .await;
+        let turn = handle
+            .member(worker)
+            .await
+            .expect("member handle")
+            .start_turn(
+                format!("{HELD_AT_THE_LIMIT_PROMPT} {worker}"),
+                HandlingMode::Queue,
+                meerkat_mob::MemberTurnOptions::default(),
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{worker}: its held turn is admitted: {error}"));
+        wait_at_the_limit(
+            &format!("{worker}: its held turn never reached the provider"),
+            STEP,
+            || client.entered() > index,
+        )
+        .await;
+        held.push((worker.clone(), turn));
+    }
+    let limit = service
+        .ensure_active_capacity_available()
+        .expect_err("two held turns take both places");
+    eprintln!(
+        "SESSION-LIMIT the service's probe with both places taken: {limit} (structured data \
+         {:?})",
+        limit.structured_data()
+    );
+
+    // The third member is live and idle, and its turn finds no place.
+    let third = &workers[2];
+    let sent_at = Instant::now();
+    let turn = handle
+        .member(third)
+        .await
+        .expect("member handle")
+        .start_turn(
+            format!("{HELD_AT_THE_LIMIT_PROMPT} {third}"),
+            HandlingMode::Queue,
+            meerkat_mob::MemberTurnOptions::default(),
+            None,
+        )
+        .await
+        .unwrap_or_else(|error| {
+            panic!("the turn of a live member is admitted while every place is taken: {error:?}")
+        });
+    eprintln!(
+        "SESSION-LIMIT the sender of a live member's turn past the limit: admitted after {:?}",
+        sent_at.elapsed()
+    );
+    let completion = tokio::time::timeout(Duration::from_secs(20), turn.wait())
+        .await
+        .expect("the sender of a turn that found no place is answered while the places are taken");
+    eprintln!(
+        "SESSION-LIMIT its completion came {:?} after the send: {completion:?}",
+        sent_at.elapsed()
+    );
+    let failure = match completion {
+        Err(failure) => failure.to_string(),
+        Ok(completed) => panic!("a turn that found no place does not complete: {completed:?}"),
+    };
+    assert!(
+        failure.contains("turn abandoned") && failure.contains("Max sessions reached (2/2)"),
+        "the sender is told that its turn was abandoned for the limit: {failure}"
+    );
+    let entry = member_entry(&handle, third.as_str()).await;
+    eprintln!(
+        "SESSION-LIMIT the third member afterwards: status {:?}, error {:?}",
+        entry.status, entry.error
+    );
+    assert_ne!(
+        entry.status,
+        MobMemberStatus::Broken,
+        "a live member whose turn found no place is not broken: {:?}",
+        entry.error
+    );
+
+    client.release();
+    for (worker, turn) in held {
+        tokio::time::timeout(STEP, turn.wait())
+            .await
+            .unwrap_or_else(|_| panic!("{worker}: its held turn answers once released"))
+            .unwrap_or_else(|error| panic!("{worker}: its held turn completes: {error}"));
+    }
+    wait_at_the_limit("no place came back after the release", STEP, || {
+        service.ensure_active_capacity_available().is_ok()
+    })
+    .await;
+    let later = handle
+        .member(third)
+        .await
+        .expect("member handle")
+        .start_turn(
+            format!("AFTER_THE_LIMIT {third}"),
+            HandlingMode::Queue,
+            meerkat_mob::MemberTurnOptions::default(),
+            None,
+        )
+        .await
+        .expect("a turn sent once places are free is admitted");
+    let later = tokio::time::timeout(STEP, later.wait())
+        .await
+        .expect("the later turn answers");
+    eprintln!("SESSION-LIMIT a turn sent to the third member after the release: {later:?}");
+    later.expect("a turn sent once places are free completes");
+    handle.shutdown().await.expect("shutdown mob");
+}
+
+// ---------------------------------------------------------------------------
+// The session limit, met by the first wake of a seat, on durable stores
+// ---------------------------------------------------------------------------
+
+/// A seat's first wake that meets the session limit, and the wake after it,
+/// on a persistent session service and a durable runtime store.
+///
+/// One member is built and holds a turn on a service that admits one session
+/// with live work, so the one place is taken. A second member is seated:
+/// nothing is built for it, and its session is unborn. A caller that wakes
+/// the seat is refused for a retry, and the seat is not broken. The refused
+/// create ran after the seat's runtime registration was prepared, and its
+/// rollback leaves durable rows for a session that has no body. Once the
+/// held turn is released the next wake creates the session under the seat's
+/// id, and a turn sent to the member completes: what the store holds of the
+/// refused create does not stand in the seat's way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seats_first_wake_past_the_session_limit_is_retried_and_its_next_wake_creates_the_session()
+ {
+    const STEP: Duration = Duration::from_secs(30);
+    let temp = tempfile::tempdir().expect("temp dir");
+    let paths = Paths::new(temp.path());
+    let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> = Arc::new(
+        meerkat_runtime::store::SqliteRuntimeStore::new_whole_blob(&paths.realm_db_path)
+            .expect("open the durable runtime store"),
+    );
+    let client = HeldAtTheLimitClient::new();
+    let (service, _store) =
+        persistent_service_with_client_and_limit(&paths, runtime_store, client.clone(), 1);
+    let mut definition = mob_definition(MobRuntimeMode::TurnDriven);
+    definition.orchestrator = None;
+    definition.wiring = WiringRules {
+        auto_wire_orchestrator: false,
+        role_wiring: vec![],
+    };
+    let handle = MobBuilder::new(
+        definition,
+        MobStorage::persistent(&paths.mob_db_path).expect("persistent mob storage"),
+    )
+    .with_session_service(service.clone())
+    .with_default_llm_client(client.clone())
+    .create()
+    .await
+    .expect("create persistent mob");
+
+    // The holder is built and runs once, so its place is free again.
+    let holder = AgentIdentity::from("w-holder");
+    handle
+        .spawn_spec(SpawnMemberSpec::new("worker", holder.clone()))
+        .await
+        .expect("spawn the holder");
+    let first = handle
+        .member(&holder)
+        .await
+        .expect("member handle")
+        .start_turn(
+            "FIRST_TURN_AT_THE_LIMIT w-holder".to_string(),
+            HandlingMode::Queue,
+            meerkat_mob::MemberTurnOptions::default(),
+            None,
+        )
+        .await
+        .expect("the holder's first turn is admitted");
+    tokio::time::timeout(STEP, first.wait())
+        .await
+        .expect("the holder's first turn answers")
+        .expect("the holder's first turn completes");
+    wait_at_the_limit(
+        "the holder's first turn never gave its place back",
+        STEP,
+        || service.ensure_active_capacity_available().is_ok(),
+    )
+    .await;
+
+    // The seat: nothing is built for it, so it takes no place.
+    let seat = AgentIdentity::from("w-seat");
+    let mut spec = SpawnMemberSpec::new("worker", seat.clone());
+    spec.runtime_mode = Some(MobRuntimeMode::TurnDriven);
+    let outcomes = handle
+        .seat_dormant_members(vec![spec])
+        .await
+        .expect("the seat batch answers");
+    let seat_session = match &outcomes[0] {
+        meerkat_mob::DormantSeatOutcome::Seated { session_id, .. } => session_id.clone(),
+        other => panic!("the fresh spec is seated: {other:?}"),
+    };
+
+    // The holder's held turn takes the one place.
+    let held = handle
+        .member(&holder)
+        .await
+        .expect("member handle")
+        .start_turn(
+            format!("{HELD_AT_THE_LIMIT_PROMPT} w-holder"),
+            HandlingMode::Queue,
+            meerkat_mob::MemberTurnOptions::default(),
+            None,
+        )
+        .await
+        .expect("the holder's held turn is admitted");
+    wait_at_the_limit("the held turn never reached the provider", STEP, || {
+        client.entered() > 0
+    })
+    .await;
+    service
+        .ensure_active_capacity_available()
+        .expect_err("the held turn takes the one place");
+
+    let refused = tokio::time::timeout(STEP, handle.ensure_member_live(&seat))
+        .await
+        .expect("the seat's first wake answers")
+        .expect_err("the seat's first wake meets the session limit");
+    let entry = member_entry(&handle, seat.as_str()).await;
+    eprintln!(
+        "SESSION-LIMIT the caller of a seat's first wake past the limit: {refused:?}; the seat \
+         afterwards: status {:?}, error {:?}",
+        entry.status, entry.error
+    );
+    assert!(
+        matches!(
+            &refused,
+            meerkat_mob::MobError::MemberWakeRefused {
+                refusal: meerkat_mob::MemberWakeRefusal::ResumeGateUnavailable,
+                ..
+            }
+        ) && entry.status != MobMemberStatus::Broken,
+        "a seat's first wake past the limit is refused for a retry and does not break the seat: \
+         the caller was answered {refused:?}, the seat is {:?} with error {:?}",
+        entry.status,
+        entry.error
+    );
+    let left =
+        MobSessionService::materialize_session_resume_verdict(service.as_ref(), &seat_session)
+            .await;
+    eprintln!(
+        "SESSION-LIMIT what the stores hold of the seat's session after the refused create: \
+         {left:?}"
+    );
+
+    client.release();
+    tokio::time::timeout(STEP, held.wait())
+        .await
+        .expect("the held turn answers once released")
+        .expect("the held turn completes");
+    wait_at_the_limit("no place came back after the release", STEP, || {
+        service.ensure_active_capacity_available().is_ok()
+    })
+    .await;
+
+    let woken = tokio::time::timeout(STEP, handle.ensure_member_live(&seat))
+        .await
+        .expect("the seat's next wake answers");
+    let entry = member_entry(&handle, seat.as_str()).await;
+    eprintln!(
+        "SESSION-LIMIT the seat's wake once a place is free: {woken:?}; the seat afterwards: \
+         status {:?}, error {:?}",
+        entry.status, entry.error
+    );
+    assert!(
+        woken.is_ok() && entry.status != MobMemberStatus::Broken,
+        "the wake after a place is free creates the seat's session: the caller was answered \
+         {woken:?}, the seat is {:?} with error {:?}",
+        entry.status,
+        entry.error
+    );
+    let turn = handle
+        .member(&seat)
+        .await
+        .expect("member handle")
+        .start_turn(
+            "AFTER_THE_LIMIT w-seat".to_string(),
+            HandlingMode::Queue,
+            meerkat_mob::MemberTurnOptions::default(),
+            None,
+        )
+        .await
+        .expect("a turn sent to the member once it is live is admitted");
+    tokio::time::timeout(STEP, turn.wait())
+        .await
+        .expect("the member's turn answers")
+        .expect("the member's turn completes");
+    handle.shutdown().await.expect("shutdown mob");
 }

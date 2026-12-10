@@ -374,6 +374,16 @@ An absent payload and an explicit JSON null are distinct. The deciding hook
 retains its truthful start, completion and denial events. Other hook points
 retain their current disposition while their local-refusal integration proceeds.
 
+A denial's payload is carried only when a store can read it back. A payload
+in which an object uses a key that begins with `$serde_json::private::`, a
+namespace the JSON layer keeps for itself, or whose arrays and objects nest
+more than 96 deep (`meerkat_core::MAX_JSON_NESTING`), is not carried, at any
+hook point: the `hook_denied` event and the error of a run the denial ends
+hold no payload, and the `hook_denied` tool feedback holds one fixed
+sentence in the payload's place that names the fault. The denial stands with
+its hook ID, reason code and message, and one warning is logged with the
+hook's ID, the point and the kind of fault.
+
 ## Configuration
 
 <Accordion title="Config file example (realm config.toml)">

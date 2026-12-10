@@ -8559,7 +8559,7 @@ impl MobMcpState {
                 .hosted
                 .write()
                 .await
-                .resolve_attempt(path, Err(quarantine));
+                .resolve_attempt(path, &attempt, Err(quarantine));
             drop(attempt);
         }
     }
@@ -8860,7 +8860,15 @@ impl MobMcpState {
     ) -> Result<StoreRestored, MobError> {
         let restored =
             meerkat_runtime::stack_relief::box_in_own_frame(|| self.restore_one_store(path)).await;
-        let answer = self.hosted.write().await.resolve_attempt(path, restored);
+        // Test seam: the load parks where it waits for the hosted set's
+        // lock, its store restored and its attempt not resolved yet.
+        #[cfg(test)]
+        self.park_at("load resolution").await;
+        let answer = self
+            .hosted
+            .write()
+            .await
+            .resolve_attempt(path, &attempt, restored);
         drop(attempt);
         // A mob loaded after the set's own restore gets the fork_off re-link
         // the restore gives every mob it loads.
@@ -10490,7 +10498,11 @@ impl MobMcpState {
                 hold.release.notified().await;
             }
         }
-        let answer = self.hosted.write().await.resolve_attempt(path, restored);
+        let answer = self
+            .hosted
+            .write()
+            .await
+            .resolve_attempt(path, &attempt, restored);
         drop(attempt);
         // A mob a re-attempt brought out of its quarantine gets the same
         // fork_off re-link as a mob a lookup loaded: without it the fork
@@ -13772,7 +13784,7 @@ impl MobMcpState {
                 && let hosted_set::LoadAdmission::Admitted { attempt: load, .. } =
                     hosted.admit_load_at(path)
             {
-                let quarantined = hosted.resolve_attempt(path, Err(quarantine));
+                let quarantined = hosted.resolve_attempt(path, &load, Err(quarantine));
                 drop(load);
                 if let Err(quarantined) = quarantined {
                     return quarantined;
@@ -25858,12 +25870,28 @@ mod tests {
         // one answer.
         let logged = |error: MobError, view: &DestroyMemberView| {
             let log = CapturedLog::default();
-            let subscriber = tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::WARN)
-                .with_ansi(false)
-                .with_writer(log.clone())
-                .finish();
-            let answered = tracing::subscriber::with_default(subscriber, || {
+            let subscriber = || {
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::WARN)
+                    .with_ansi(false)
+                    .with_writer(log.clone())
+                    .finish()
+            };
+            // Keep registration interested when another test thread without
+            // a subscriber reaches this callsite first.
+            let _callsite_anchor = tracing::Dispatch::new(subscriber());
+            let answered = tracing::subscriber::with_default(subscriber(), || {
+                // Register the real warning from an unsubscribed thread
+                // before this capture's call, as a parallel row can do.
+                std::thread::spawn(|| {
+                    let _ = destroy_refusal_for_caller(
+                        &MobId::from("unsubscribed-destroy"),
+                        MobError::Internal("another row's refusal".into()),
+                        &DestroyMemberView::of_agent(Vec::new(), BTreeSet::new()),
+                    );
+                })
+                .join()
+                .expect("the unsubscribed destroy refusal completes");
                 destroy_refusal_for_caller(&mob_id, error, view)
             });
             (answered, log.text())
@@ -38349,10 +38377,17 @@ mod tests {
             .await
             .expect("create explicit mob");
         let storage_path = destroy_test_storage_path(root.path(), &mob_id);
+        // The handle is taken through a command the mob's actor answered.
+        // The actor reads the store on its own while it starts (it scans the
+        // mob's identity intents, through the same read-only door) and takes
+        // no command before that scan returned. Were that scan the read that
+        // takes the park below, no command of the destroy would be answered,
+        // the hook would never be called a second time, and nothing would
+        // release the park.
         let events = state
-            .handle_for(&mob_id)
+            .admitted_handle_for(&mob_id, ControlScope::List)
             .await
-            .expect("mob handle")
+            .expect("mob handle, once the mob's actor answers")
             .events();
 
         // The next store read of the database parks with its connection
@@ -38393,9 +38428,15 @@ mod tests {
 
         // The released read may still be returning when the cleanup's bounded
         // retries end; the same caller's retry continues the cleanup then.
+        // Each destroy is bounded: one whose commands the mob's actor never
+        // takes would otherwise wait without end, since only the destroy's
+        // own cleanup calls the hook that releases the park.
         let deadline = Instant::now() + Duration::from_mins(1);
         let report = loop {
-            match state.mob_destroy(&mob_id).await {
+            let answered = tokio::time::timeout(HANG_GUARD, state.mob_destroy(&mob_id))
+                .await
+                .expect("the destroy answers while a store read of its mob is parked");
+            match answered {
                 Ok(report) => break report,
                 Err(MobMcpDestroyError::Incomplete { report }) if Instant::now() < deadline => {
                     assert!(
@@ -39881,12 +39922,29 @@ mod tests {
         let temporary = MobId::from("council--seats-nobody");
         let logged = |error: &MobError| {
             let log = CapturedLog::default();
-            let subscriber = tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::WARN)
-                .with_ansi(false)
-                .with_writer(log.clone())
-                .finish();
-            let detail = tracing::subscriber::with_default(subscriber, || {
+            let subscriber = || {
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::WARN)
+                    .with_ansi(false)
+                    .with_writer(log.clone())
+                    .finish()
+            };
+            // Keep registration interested when another test thread without
+            // a subscriber reaches this callsite first.
+            let _callsite_anchor = tracing::Dispatch::new(subscriber());
+            let detail = tracing::subscriber::with_default(subscriber(), || {
+                // Use the same warning on another thread while this capture
+                // is installed, without sharing its subscriber or its log.
+                std::thread::spawn(|| {
+                    let _ = creation_detail(
+                        &MobId::from("unsubscribed-council"),
+                        &MobError::ProvenanceUnavailable {
+                            mob_id: Some(MobId::from("another-row")),
+                        },
+                    );
+                })
+                .join()
+                .expect("the unsubscribed creation refusal completes");
                 creation_detail(&temporary, error)
             });
             (detail, log.text())
@@ -40610,13 +40668,18 @@ mod tests {
         // refusal answered whole writes nothing.
         let logged = |has_audience: bool, error: MobError| {
             let log = CapturedLog::default();
-            let subscriber = tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::WARN)
-                .with_ansi(false)
-                .with_writer(log.clone())
-                .finish();
+            let subscriber = || {
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::WARN)
+                    .with_ansi(false)
+                    .with_writer(log.clone())
+                    .finish()
+            };
+            // Keep registration interested when another test thread without
+            // a subscriber reaches this callsite first.
+            let _callsite_anchor = tracing::Dispatch::new(subscriber());
             let answered =
-                tracing::subscriber::with_default(subscriber, || answer(has_audience, error));
+                tracing::subscriber::with_default(subscriber(), || answer(has_audience, error));
             (answered, log.text())
         };
         let free_text = || MobError::Internal("restore of member other-worker failed".into());
@@ -46735,6 +46798,55 @@ mod tests {
                 .collect()
         }
 
+        /// Start a task and acknowledge its first pending poll. Poll without
+        /// Tokio's cooperative budget so an exhausted budget cannot stand in
+        /// for the wait the row is arranging.
+        async fn pending_task<T: Send + 'static>(
+            future: impl std::future::Future<Output = T> + Send + 'static,
+            what: &'static str,
+        ) -> tokio::task::JoinHandle<T> {
+            let (polled, pending) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                tokio::pin!(future);
+                let first = tokio::task::unconstrained(std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(std::future::Future::poll(future.as_mut(), cx))
+                }))
+                .await;
+                assert!(first.is_pending(), "{what} waits");
+                polled.send(()).expect("the row waits for the pending poll");
+                future.await
+            });
+            at_once(pending, "the task's first poll")
+                .await
+                .expect("the task reached its wait");
+            task
+        }
+
+        /// Finish the census, then observe a pending poll of each lookup
+        /// before serving the launch. A separate waiter below observes the
+        /// launch gate itself; a lookup can also wait on the set's locks.
+        async fn lookups_pending_before_launch(
+            state: &Arc<MobMcpState>,
+            mob_id: &MobId,
+            count: usize,
+        ) -> Vec<tokio::task::JoinHandle<Result<MobState, MobError>>> {
+            state.ensure_restored().await.expect("the census finishes");
+            assert_eq!(state.launch_serve_awaited().await.as_ref(), Some(mob_id));
+            let mut held = Vec::new();
+            for _ in 0..count {
+                let state = Arc::clone(state);
+                let mob_id = mob_id.clone();
+                held.push(
+                    pending_task(
+                        async move { state.mob_status(&mob_id).await },
+                        "a lookup before the launch's serve",
+                    )
+                    .await,
+                );
+            }
+            held
+        }
+
         /// Give the tasks time to run, then check that none has answered.
         async fn all_still_wait<T>(tasks: &[tokio::task::JoinHandle<T>], why: &str) {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -46766,9 +46878,16 @@ mod tests {
             );
         }
 
-        /// The answer of a task that must end now.
+        /// Wait for work the row started, with the library's hang guard.
+        async fn eventually<T>(call: impl std::future::Future<Output = T>, what: &str) -> T {
+            tokio::time::timeout(HANG_GUARD, call)
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for {what} to complete"))
+        }
+
+        /// The answer of a task whose work must complete.
         async fn answer_of<T>(task: tokio::task::JoinHandle<T>) -> T {
-            tokio::time::timeout(Duration::from_mins(1), task)
+            tokio::time::timeout(HANG_GUARD, task)
                 .await
                 .expect("the task ends")
                 .expect("the task")
@@ -49546,14 +49665,24 @@ mod tests {
                 MobRestorePolicy::Eager,
             );
             let launch = MobId::from(LAUNCH);
-            let held = lookups(&state, &launch, 4);
-            all_still_wait(
-                &held,
-                "a lookup of the default mob waits for the launch's serve",
-            )
-            .await;
+            let held = lookups_pending_before_launch(&state, &launch, 4).await;
+            // Observe the gate itself separately from a released lookup's
+            // store reload and actor status query.
+            let released = {
+                let state = Arc::clone(&state);
+                let launch = launch.clone();
+                pending_task(
+                    async move { state.hosted.await_launch_wait_end(&launch).await },
+                    "the launch gate before the serve",
+                )
+                .await
+            };
             still_awaits_its_serve(LAUNCH, &state, &composition).await;
 
+            assert!(
+                held.iter().all(|lookup| !lookup.is_finished()),
+                "all lookups stay held until the launch's first serve"
+            );
             composition
                 .panic_once
                 .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -49566,19 +49695,26 @@ mod tests {
                         .map(|served| served.created)
                 })
             };
-            let ended = tokio::time::timeout(Duration::from_mins(1), serve)
+            let ended = tokio::time::timeout(HANG_GUARD, serve)
                 .await
                 .expect("the serve ends");
             assert!(
-                !matches!(ended, Ok(Ok(_))),
-                "the serve whose build panicked served no mob: {ended:?}"
+                ended.as_ref().is_err_and(tokio::task::JoinError::is_panic),
+                "the serve ends with the composition's panic: {ended:?}"
             );
+            assert!(state.launch_serve_awaited().await.is_none());
+            eventually(released, "the registered launch waiter")
+                .await
+                .expect("the launch waiter was woken");
             // The lookups are released and read the set as it is. The load
             // the serve abandoned left its store without an outcome: a
             // lookup answers that store's typed quarantine, or the mob once
             // a lookup's own attempt has loaded it.
             for lookup in held {
-                match answer_of(lookup).await {
+                match eventually(lookup, "a lookup after the launch gate opened")
+                    .await
+                    .expect("the lookup task")
+                {
                     Ok(phase) => assert_eq!(phase, MobState::Running),
                     Err(answer) => assert_eq!(
                         quarantine_data(&answer)["kind"],
@@ -49623,12 +49759,18 @@ mod tests {
                 ))
                 .expect("the default mob is declared once")
                 .into_shared();
-            let held = lookups(&state, &launch, 4);
-            all_still_wait(
-                &held,
-                "a lookup of the default mob waits for the launch's serve",
-            )
-            .await;
+            let held = lookups_pending_before_launch(&state, &launch, 4).await;
+            // Observe the gate itself separately from a released lookup's
+            // store reload and actor status query.
+            let released = {
+                let state = Arc::clone(&state);
+                let launch = launch.clone();
+                pending_task(
+                    async move { state.hosted.await_launch_wait_end(&launch).await },
+                    "the launch gate before the serve",
+                )
+                .await
+            };
 
             // The serve is held before its body, and its caller goes away.
             let hold = Arc::new(InsertHold::default());
@@ -49646,27 +49788,25 @@ mod tests {
                     let _ = state.serve_default_mob(explicit_definition(LAUNCH)).await;
                 })
             };
-            tokio::time::timeout(Duration::from_secs(30), async {
-                while !hold.reached.load(std::sync::atomic::Ordering::SeqCst) {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("the serve reaches its body");
+            hold_reached(&hold, "the serve reaches its body").await;
             caller.abort();
             let _ = caller.await;
-            all_still_wait(
-                &held,
-                "the wait goes on while the serve, which nobody waits for any more, has not ended",
-            )
-            .await;
+            assert_eq!(state.launch_serve_awaited().await, Some(launch.clone()));
+            assert!(
+                !released.is_finished() && held.iter().all(|lookup| !lookup.is_finished()),
+                "the registered waiters stay held while the dropped caller's serve is parked"
+            );
 
             // The serve goes on without its caller and ends the wait.
             hold.release.notify_one();
+            eventually(released, "the registered launch waiter")
+                .await
+                .expect("the launch waiter was woken");
             for lookup in held {
                 assert_eq!(
-                    answer_of(lookup)
+                    eventually(lookup, "a lookup after the launch gate opened")
                         .await
+                        .expect("the lookup task")
                         .expect("a held lookup is served once the dropped serve has ended"),
                     MobState::Running
                 );
@@ -63548,6 +63688,612 @@ mod tests {
                 vec![mob_id],
                 "the id is managed once"
             );
+        }
+
+        /// The record of a store is resolved by the load or re-attempt it
+        /// admitted last, and by no other.
+        ///
+        /// Rows of the hosted set's own records. Every step is one call in
+        /// the row's own task, on a mob set over a temporary directory:
+        /// nothing races, and nothing waits on a clock. The late answer of
+        /// an earlier load is made by calling the resolution with that
+        /// load's own token after the record has moved on.
+        ///
+        /// The last row is the exception. It calls no resolution: the
+        /// state's own load and its own redefinition reach the first row's
+        /// order, each parked at a named point until the row lets it go on.
+        mod a_record_is_resolved_by_the_attempt_it_admitted {
+            use super::*;
+
+            /// One mob an earlier process left, dormant under a lazy state.
+            async fn a_dormant_mob(id: &str) -> (tempfile::TempDir, Arc<MobMcpState>, MobId) {
+                let svc = Arc::new(MockSessionSvc::new());
+                let root = tempfile::tempdir().expect("tempdir");
+                let mobs = mobs_of_an_earlier_process(&svc, root.path(), &[id]).await;
+                let state = lazy_state(&svc, root.path());
+                assert_eq!(inventory(&state).await.dormant, mobs);
+                let mob_id = mobs.into_iter().next().expect("the one mob");
+                (root, state, mob_id)
+            }
+
+            /// The record of the dormant mob `mob_id` admits its load: the
+            /// store's file and the load's token.
+            async fn an_admitted_load(
+                state: &MobMcpState,
+                mob_id: &MobId,
+            ) -> (std::path::PathBuf, Arc<hosted_set::AttemptToken>) {
+                let admission = state.hosted.write().await.admit_load_as_a_lookup(mob_id);
+                let hosted_set::LoadAdmission::Admitted { path, attempt } = admission else {
+                    panic!("the dormant store's record admits the load");
+                };
+                (path, attempt)
+            }
+
+            /// A load as it stands between the step that made its mob
+            /// managed and the resolution of its attempt: the record
+            /// admitted it, its restore ran and registered the mob, and it
+            /// has not resolved yet.
+            async fn a_load_that_made_its_mob_managed(
+                state: &MobMcpState,
+                mob_id: &MobId,
+            ) -> (std::path::PathBuf, Arc<hosted_set::AttemptToken>) {
+                let (path, attempt) = an_admitted_load(state, mob_id).await;
+                assert!(
+                    matches!(
+                        state.restore_one_store(&path).await,
+                        Ok(StoreRestored::Managed)
+                    ),
+                    "the restore makes the mob managed"
+                );
+                assert_eq!(
+                    managed_ids(&inventory(state).await),
+                    vec![mob_id.clone()],
+                    "the mob is managed before its load resolved"
+                );
+                (path, attempt)
+            }
+
+            /// The mob leaves the managed set: its idle unload is admitted
+            /// with no quiet time and its actor closes, so its record is
+            /// dormant.
+            async fn unload(state: &MobMcpState, mob_id: &MobId) {
+                assert_eq!(
+                    state.unload_idle_mobs().await,
+                    vec![mob_id.clone()],
+                    "the idle mob unloads"
+                );
+                assert_eq!(inventory(state).await.dormant, vec![mob_id.clone()]);
+            }
+
+            /// The step a load's or a re-attempt's task ends with: it
+            /// resolves the record of the store at `path` for its own
+            /// attempt.
+            async fn resolve(
+                state: &MobMcpState,
+                path: &std::path::Path,
+                attempt: &Arc<hosted_set::AttemptToken>,
+                restored: Result<StoreRestored, StoreQuarantine>,
+            ) -> Result<StoreRestored, MobError> {
+                state
+                    .hosted
+                    .write()
+                    .await
+                    .resolve_attempt(path, attempt, restored)
+            }
+
+            /// The fault of a restore that failed under `class`.
+            fn fault(class: meerkat_mob::MobQuarantineClass, why: &str) -> StoreQuarantine {
+                StoreQuarantine {
+                    mob_id: None,
+                    class,
+                    cause: MobError::Internal(why.to_string()),
+                }
+            }
+
+            /// The record of `mob_id` waits for its load, and nothing is
+            /// quarantined.
+            async fn its_load_is_in_flight(state: &MobMcpState, mob_id: &MobId, when: &str) {
+                let inventory = inventory(state).await;
+                assert!(
+                    inventory.quarantined.is_empty(),
+                    "{when}: nothing is quarantined: {:?}",
+                    inventory.quarantined
+                );
+                assert!(
+                    state.hosted.read().await.load_in_flight(mob_id),
+                    "{when}: the record waits for its load"
+                );
+                assert_eq!(
+                    inventory.dormant,
+                    vec![mob_id.clone()],
+                    "{when}: the mob is known and not loaded"
+                );
+            }
+
+            /// The mob `mob_id` is managed and handed out, and nothing is
+            /// quarantined.
+            async fn is_served(state: &MobMcpState, mob_id: &MobId, when: &str) {
+                if let Err(error) = state.handle_for(mob_id).await {
+                    panic!("{when}: the mob is served: {error}");
+                }
+                let inventory = inventory(state).await;
+                assert_eq!(
+                    managed_ids(&inventory),
+                    vec![mob_id.clone()],
+                    "{when}: the mob is managed"
+                );
+                assert!(
+                    inventory.quarantined.is_empty(),
+                    "{when}: nothing is quarantined: {:?}",
+                    inventory.quarantined
+                );
+            }
+
+            /// A load made its mob managed; the mob was unloaded and its
+            /// load admitted again; only then does the first load resolve
+            /// its attempt. The second load's record is left as it is, and
+            /// the second load completes it.
+            #[tokio::test]
+            async fn an_earlier_loads_answer_leaves_the_next_loads_record_as_it_is() {
+                let (_root, state, mob_id) = a_dormant_mob("answered-late").await;
+                let (path, first) = a_load_that_made_its_mob_managed(&state, &mob_id).await;
+                unload(&state, &mob_id).await;
+                let (_, second) = an_admitted_load(&state, &mob_id).await;
+
+                let answer = resolve(&state, &path, &first, Ok(StoreRestored::Managed)).await;
+                drop(first);
+
+                its_load_is_in_flight(&state, &mob_id, "after the first load's late answer").await;
+                assert!(
+                    matches!(answer, Ok(StoreRestored::Managed)),
+                    "the first load is answered what it did: {answer:?}"
+                );
+                assert!(
+                    matches!(
+                        state.run_admitted_load(&path, second).await,
+                        Ok(StoreRestored::Managed)
+                    ),
+                    "the second load makes the mob managed"
+                );
+                is_served(&state, &mob_id, "after the second load").await;
+            }
+
+            /// As above, and the record has moved on to a re-attempt: the
+            /// second load failed, the store is quarantined, and its
+            /// re-attempt is in flight when the first load resolves its
+            /// attempt. The re-attempt's record is left as it is, and the
+            /// re-attempt completes it.
+            #[tokio::test]
+            async fn an_earlier_loads_answer_leaves_a_later_re_attempts_record_as_it_is() {
+                let (_root, state, mob_id) = a_dormant_mob("answered-late-retry").await;
+                let (path, first) = a_load_that_made_its_mob_managed(&state, &mob_id).await;
+                unload(&state, &mob_id).await;
+                let (_, second) = an_admitted_load(&state, &mob_id).await;
+                let outage = meerkat_mob::MobQuarantineClass::StoreUnavailable;
+                resolve(
+                    &state,
+                    &path,
+                    &second,
+                    Err(fault(outage, "the second load met an outage")),
+                )
+                .await
+                .expect_err("the second load's own failure quarantines its store");
+                drop(second);
+                let admitted = state
+                    .hosted
+                    .write()
+                    .await
+                    .admit_retry(&mob_id, mob_store_dsl::MobStoreRetryTrigger::OnDemand)
+                    .expect("a store of the id is quarantined");
+                let Ok((retried, third)) = admitted else {
+                    panic!("the record admits a re-attempt of a store that could not serve");
+                };
+                assert_eq!(retried, path);
+                let before = quarantine_row(&state, &mob_id).await;
+                assert!(before.retrying, "the re-attempt is in flight");
+
+                let answer = resolve(&state, &path, &first, Ok(StoreRestored::Managed)).await;
+                drop(first);
+
+                let after = quarantine_row(&state, &mob_id).await;
+                assert!(
+                    after.retrying,
+                    "after the first load's late answer the re-attempt is still in flight"
+                );
+                assert_eq!(after.class, outage);
+                assert_eq!(
+                    after.attempts, before.attempts,
+                    "no re-attempt ended with the first load's late answer"
+                );
+                assert_eq!(
+                    after.cause.to_string(),
+                    before.cause.to_string(),
+                    "the quarantine keeps the second load's failure"
+                );
+                assert!(
+                    matches!(answer, Ok(StoreRestored::Managed)),
+                    "the first load is answered what it did: {answer:?}"
+                );
+                assert!(
+                    matches!(
+                        state.run_store_retry(&path, third).await,
+                        Ok(StoreRestored::Managed)
+                    ),
+                    "the re-attempt makes the mob managed"
+                );
+                is_served(&state, &mob_id, "after the re-attempt").await;
+            }
+
+            /// An earlier load that resolves its attempt as failed, after
+            /// the record has moved on to the next load, does not fail that
+            /// load. No order of the product is claimed in which a load that
+            /// made its mob managed then answers a failure: this is the
+            /// rule for the record, whatever the earlier load answers.
+            #[tokio::test]
+            async fn an_earlier_loads_failure_does_not_fail_the_next_load() {
+                let (_root, state, mob_id) = a_dormant_mob("failed-late").await;
+                let (path, first) = a_load_that_made_its_mob_managed(&state, &mob_id).await;
+                unload(&state, &mob_id).await;
+                let (_, second) = an_admitted_load(&state, &mob_id).await;
+
+                let answer = resolve(
+                    &state,
+                    &path,
+                    &first,
+                    Err(fault(
+                        meerkat_mob::MobQuarantineClass::ResumeRefused,
+                        "the first load failed late",
+                    )),
+                )
+                .await;
+                drop(first);
+
+                its_load_is_in_flight(&state, &mob_id, "after the first load's late failure").await;
+                assert!(
+                    matches!(&answer, Err(MobError::Internal(why)) if why == "the first load failed late"),
+                    "the first load is answered its own failure: {answer:?}"
+                );
+                assert!(
+                    matches!(
+                        state.run_admitted_load(&path, second).await,
+                        Ok(StoreRestored::Managed)
+                    ),
+                    "the second load makes the mob managed"
+                );
+                is_served(&state, &mob_id, "after the second load").await;
+            }
+
+            /// Two earlier loads answer late. Each made the mob managed and
+            /// was followed by an unload, and the record waits for a third
+            /// load when the second load answers, and then the first. Neither
+            /// answer changes the record, and the third load completes it.
+            #[tokio::test]
+            async fn two_earlier_loads_answering_late_leave_the_third_loads_record_as_it_is() {
+                let (_root, state, mob_id) = a_dormant_mob("answered-late-twice").await;
+                let (path, first) = a_load_that_made_its_mob_managed(&state, &mob_id).await;
+                unload(&state, &mob_id).await;
+                let (_, second) = a_load_that_made_its_mob_managed(&state, &mob_id).await;
+                unload(&state, &mob_id).await;
+                let (_, third) = an_admitted_load(&state, &mob_id).await;
+
+                let answer = resolve(&state, &path, &second, Ok(StoreRestored::Managed)).await;
+                drop(second);
+                its_load_is_in_flight(&state, &mob_id, "after the second load's answer").await;
+                assert!(
+                    matches!(answer, Ok(StoreRestored::Managed)),
+                    "the second load is answered what it did: {answer:?}"
+                );
+
+                let answer = resolve(&state, &path, &first, Ok(StoreRestored::Managed)).await;
+                drop(first);
+                its_load_is_in_flight(&state, &mob_id, "after the first load's late answer").await;
+                assert!(
+                    matches!(answer, Ok(StoreRestored::Managed)),
+                    "the first load is answered what it did: {answer:?}"
+                );
+
+                assert!(
+                    matches!(
+                        state.run_admitted_load(&path, third).await,
+                        Ok(StoreRestored::Managed)
+                    ),
+                    "the third load makes the mob managed"
+                );
+                is_served(&state, &mob_id, "after the third load").await;
+            }
+
+            /// An earlier load answers after the next load has completed the
+            /// record. The mob stays managed and served, whether the earlier
+            /// load answers that it made the mob managed or a failure. A
+            /// record that is managed took no resolution before the change
+            /// either: this row pins that it stays so.
+            #[tokio::test]
+            async fn an_earlier_loads_answer_after_the_next_load_completed_changes_nothing() {
+                let (_root, state, mob_id) = a_dormant_mob("answered-after").await;
+                let (path, first) = a_load_that_made_its_mob_managed(&state, &mob_id).await;
+                unload(&state, &mob_id).await;
+                let (_, second) = an_admitted_load(&state, &mob_id).await;
+                assert!(
+                    matches!(
+                        state.run_admitted_load(&path, second).await,
+                        Ok(StoreRestored::Managed)
+                    ),
+                    "the second load makes the mob managed"
+                );
+                is_served(&state, &mob_id, "after the second load").await;
+
+                let answer = resolve(&state, &path, &first, Ok(StoreRestored::Managed)).await;
+                assert!(
+                    matches!(answer, Ok(StoreRestored::Managed)),
+                    "the first load is answered what it did: {answer:?}"
+                );
+                is_served(&state, &mob_id, "after the first load's late answer").await;
+
+                let answer = resolve(
+                    &state,
+                    &path,
+                    &first,
+                    Err(fault(
+                        meerkat_mob::MobQuarantineClass::ResumeRefused,
+                        "the first load failed late",
+                    )),
+                )
+                .await;
+                drop(first);
+                assert!(
+                    matches!(&answer, Err(MobError::Internal(why)) if why == "the first load failed late"),
+                    "the first load is answered its own failure: {answer:?}"
+                );
+                is_served(&state, &mob_id, "after the first load's late failure").await;
+            }
+
+            /// The load a record admitted last resolves it: a load that
+            /// made its mob managed leaves it managed.
+            #[tokio::test]
+            async fn the_load_a_record_admitted_completes_it() {
+                let (_root, state, mob_id) = a_dormant_mob("completed").await;
+                let (path, load) = a_load_that_made_its_mob_managed(&state, &mob_id).await;
+
+                let answer = resolve(&state, &path, &load, Ok(StoreRestored::Managed)).await;
+                drop(load);
+
+                assert!(
+                    matches!(answer, Ok(StoreRestored::Managed)),
+                    "the load is answered that its mob is managed: {answer:?}"
+                );
+                is_served(&state, &mob_id, "after the load").await;
+            }
+
+            /// The load a record admitted last quarantines its store when
+            /// it fails, under the class it met; and one that answers that
+            /// its mob is managed without having made it so is quarantined
+            /// as a store that could not serve.
+            #[tokio::test]
+            async fn the_load_a_record_admitted_quarantines_its_store_when_it_fails() {
+                let (_root, state, mob_id) = a_dormant_mob("failed").await;
+                let (path, load) = an_admitted_load(&state, &mob_id).await;
+                let unreadable = meerkat_mob::MobQuarantineClass::StoreUnreadable;
+                let answer = resolve(
+                    &state,
+                    &path,
+                    &load,
+                    Err(fault(unreadable, "the store did not read")),
+                )
+                .await;
+                drop(load);
+                assert!(
+                    matches!(&answer, Err(MobError::MobQuarantined { class, .. }) if *class == unreadable),
+                    "the load is answered the quarantine: {answer:?}"
+                );
+                let row = quarantine_row(&state, &mob_id).await;
+                assert_eq!(row.class, unreadable);
+                assert!(!row.retrying);
+                assert!(
+                    row.cause.to_string().contains("the store did not read"),
+                    "the quarantine keeps the load's failure: {}",
+                    row.cause
+                );
+
+                let (_root, state, mob_id) = a_dormant_mob("never-registered").await;
+                let (path, load) = an_admitted_load(&state, &mob_id).await;
+                let answer = resolve(&state, &path, &load, Ok(StoreRestored::Managed)).await;
+                drop(load);
+                assert!(
+                    matches!(answer, Err(MobError::MobQuarantined { .. })),
+                    "a load that registered no mob is answered the quarantine: {answer:?}"
+                );
+                let row = quarantine_row(&state, &mob_id).await;
+                assert_eq!(row.class, meerkat_mob::MobQuarantineClass::StoreUnavailable);
+                assert!(
+                    row.cause
+                        .to_string()
+                        .contains("ended without registering its mob"),
+                    "the quarantine says why: {}",
+                    row.cause
+                );
+            }
+
+            /// A re-attempt after a load that failed resolves its record:
+            /// one that fails leaves the store quarantined with its own
+            /// failure and no re-attempt in flight, and one that restores
+            /// the store makes its mob managed.
+            #[tokio::test]
+            async fn a_re_attempt_after_a_failed_load_resolves_its_record() {
+                let (_root, state, mob_id) = a_dormant_mob("retried").await;
+                let outage = meerkat_mob::MobQuarantineClass::StoreUnavailable;
+                let (path, load) = an_admitted_load(&state, &mob_id).await;
+                resolve(
+                    &state,
+                    &path,
+                    &load,
+                    Err(fault(outage, "the load met an outage")),
+                )
+                .await
+                .expect_err("the load's failure quarantines its store");
+                drop(load);
+
+                let admitted = state
+                    .hosted
+                    .write()
+                    .await
+                    .admit_retry(&mob_id, mob_store_dsl::MobStoreRetryTrigger::OnDemand)
+                    .expect("a store of the id is quarantined");
+                let Ok((_, retry)) = admitted else {
+                    panic!("the record admits a re-attempt of a store that could not serve");
+                };
+                assert!(quarantine_row(&state, &mob_id).await.retrying);
+                resolve(
+                    &state,
+                    &path,
+                    &retry,
+                    Err(fault(outage, "the outage lasts")),
+                )
+                .await
+                .expect_err("the re-attempt's failure keeps its store quarantined");
+                drop(retry);
+                let row = quarantine_row(&state, &mob_id).await;
+                assert!(!row.retrying, "the failed re-attempt resolved its record");
+                assert_eq!(row.class, outage);
+                assert!(
+                    row.cause.to_string().contains("the outage lasts"),
+                    "the quarantine keeps the re-attempt's failure: {}",
+                    row.cause
+                );
+
+                let admitted = state
+                    .hosted
+                    .write()
+                    .await
+                    .admit_retry(&mob_id, mob_store_dsl::MobStoreRetryTrigger::OnDemand)
+                    .expect("the store is still quarantined");
+                let Ok((_, retry)) = admitted else {
+                    panic!("the record admits another re-attempt after one that failed");
+                };
+                assert!(
+                    matches!(
+                        state.run_store_retry(&path, retry).await,
+                        Ok(StoreRestored::Managed)
+                    ),
+                    "the re-attempt makes the mob managed"
+                );
+                is_served(&state, &mob_id, "after the re-attempt").await;
+            }
+
+            /// Park `state` the next time it reaches `point`.
+            fn park(state: &MobMcpState, point: &'static str) -> Arc<InsertHold> {
+                let hold = Arc::new(InsertHold::default());
+                state
+                    .test_holds
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(point, Arc::clone(&hold));
+                hold
+            }
+
+            /// The order of the first row as the state itself reaches it:
+            /// this row calls no resolution, and every step is a call the
+            /// state serves. A load of a stopped mob made the mob managed
+            /// and has not resolved its attempt (it is parked where it waits
+            /// for the hosted set's lock). A redefinition of the mob unloads
+            /// it with no quiet time, takes the next load and commits its
+            /// definition (it is parked before it runs that load). The first
+            /// load then resolves its attempt, and the redefinition runs its
+            /// load: the mob is redefined, managed and still stopped, and
+            /// nothing was quarantined on the way.
+            #[tokio::test]
+            async fn a_redefinition_behind_a_load_that_has_not_resolved_keeps_its_mob() {
+                let svc = Arc::new(MockSessionSvc::new());
+                let root = tempfile::tempdir().expect("tempdir");
+                // An earlier process created the mob, stopped it and ended.
+                let earlier = restored_state(&svc, root.path());
+                let mob_id = earlier
+                    .mob_create_definition(explicit_definition("redefined-behind-a-load"))
+                    .await
+                    .expect("create the mob of the earlier process");
+                earlier.mob_stop(&mob_id).await.expect("stop the mob");
+                earlier
+                    .handle_for(&mob_id)
+                    .await
+                    .expect("predecessor mob handle")
+                    .shutdown()
+                    .await
+                    .expect("retire the predecessor supervisor route");
+                drop(earlier);
+                let state = lazy_state(&svc, root.path());
+                assert_eq!(inventory(&state).await.dormant, vec![mob_id.clone()]);
+
+                // The first load, the one a lookup of the mob runs: it parks
+                // once its restore made the mob managed.
+                let first_hold = park(&state, "load resolution");
+                let first = {
+                    let state = Arc::clone(&state);
+                    let mob_id = mob_id.clone();
+                    tokio::spawn(async move {
+                        state
+                            .load_dormant_mob(&mob_id, mob_store_dsl::MobStoreLoadTrigger::Lookup)
+                            .await
+                    })
+                };
+                hold_reached(&first_hold, "the first load restores the store").await;
+                assert!(
+                    state.hosted.read().await.is_managed(&mob_id),
+                    "the mob is managed before its load resolved"
+                );
+
+                // The redefinition: the same definition with a second
+                // profile. It unloads the mob, takes the next load, commits,
+                // and parks before it runs that load.
+                let mut definition = explicit_definition("redefined-behind-a-load");
+                let worker = definition
+                    .profiles
+                    .get(&ProfileName::from("worker"))
+                    .cloned()
+                    .expect("the worker profile");
+                definition
+                    .profiles
+                    .insert(ProfileName::from("reviewer"), worker);
+                let second_hold = park(&state, "redefinition load");
+                let redefining = {
+                    let state = Arc::clone(&state);
+                    tokio::spawn(async move { state.mob_redefine(definition, 1, None).await })
+                };
+                hold_reached(&second_hold, "the redefinition commits and parks").await;
+                its_load_is_in_flight(&state, &mob_id, "before the first load's answer").await;
+
+                // The first load's late answer.
+                first_hold.release.notify_one();
+                tokio::time::timeout(HANG_GUARD, first)
+                    .await
+                    .expect("the first load ends")
+                    .expect("the first load's task")
+                    .expect("the first load is answered");
+                its_load_is_in_flight(&state, &mob_id, "after the first load's late answer").await;
+
+                second_hold.release.notify_one();
+                let redefined = tokio::time::timeout(HANG_GUARD, redefining)
+                    .await
+                    .expect("the redefinition finishes")
+                    .expect("the redefinition's task")
+                    .expect("the mob is redefined");
+                assert_eq!(redefined.committed.epoch, 2, "the store committed the next");
+                is_served(&state, &mob_id, "after the redefinition").await;
+                assert_eq!(
+                    state.mob_status(&mob_id).await.expect("its status"),
+                    MobState::Stopped,
+                    "the mob is still stopped"
+                );
+                assert_eq!(
+                    state
+                        .handle_for(&mob_id)
+                        .await
+                        .expect("the mob's handle")
+                        .definition()
+                        .profiles
+                        .len(),
+                    2,
+                    "the mob is loaded with the new definition"
+                );
+            }
         }
     }
 }

@@ -3944,20 +3944,23 @@ fn poll_events_sync(
 }
 
 /// The whole journal in one pass: its events and its records, each in
-/// cursor order. Every row must decode.
+/// cursor order. Every row must decode; the error of one that does not
+/// names its cursor.
 fn replay_journal_sync(path: &Path) -> Result<MobJournal, MobStoreError> {
     let conn = open_existing_read_connection(path)?;
     let mut stmt = conn
-        .prepare("SELECT event_json FROM mob_events ORDER BY cursor")
+        .prepare("SELECT cursor, event_json FROM mob_events ORDER BY cursor")
         .map_err(engine_error)?;
     let rows = stmt
-        .query_map([], |row| row.get::<_, Vec<u8>>(0))
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
         .map_err(engine_error)?;
     let mut events = Vec::new();
     let mut records = Vec::new();
     for row in rows {
-        let bytes = row.map_err(engine_error)?;
-        match decode_journal_row(&bytes)? {
+        let (cursor, bytes) = row.map_err(engine_error)?;
+        match decode_journal_row_at(cursor, &bytes)? {
             StoredJournalRow::Event(event) => events.push(event),
             StoredJournalRow::Record(record) => records.push(record),
         }
@@ -3971,11 +3974,33 @@ fn decode_journal_row(bytes: &[u8]) -> Result<StoredJournalRow, MobStoreError> {
         .map_err(|error| MobStoreError::Serialization(error.to_string()))
 }
 
+/// Decode the stored journal row at `cursor`, with a store read's error
+/// that names the row: the decode's own text first, as
+/// [`decode_journal_row`] answers it, and then the row's cursor. A read of
+/// the whole journal that one row stops says which row it was, so a start
+/// that fails on a journal, or keeps a mob aside for it, carries the row in
+/// its cause.
+fn decode_journal_row_at(cursor: i64, bytes: &[u8]) -> Result<StoredJournalRow, MobStoreError> {
+    decode_stored_journal_row(bytes).map_err(|error| {
+        MobStoreError::Serialization(format!("{error} (journal row at cursor {cursor})"))
+    })
+}
+
 /// Decode one stored journal row for a read that answers events: `None`
 /// for a host's record, which is in the journal and is not an event. A row
 /// that does not decode fails the read, as before.
 fn decode_event_row(bytes: &[u8]) -> Result<Option<MobEvent>, MobStoreError> {
     Ok(match decode_journal_row(bytes)? {
+        StoredJournalRow::Event(event) => Some(event),
+        StoredJournalRow::Record(_) => None,
+    })
+}
+
+/// [`decode_event_row`] for the row at `cursor`: a row that does not decode
+/// fails the read with an error that names its cursor
+/// ([`decode_journal_row_at`]).
+fn decode_event_row_at(cursor: i64, bytes: &[u8]) -> Result<Option<MobEvent>, MobStoreError> {
+    Ok(match decode_journal_row_at(cursor, bytes)? {
         StoredJournalRow::Event(event) => Some(event),
         StoredJournalRow::Record(_) => None,
     })
@@ -4013,7 +4038,7 @@ fn poll_events_from_connection(
         let read = rows.len();
         for (cursor, bytes) in rows {
             after = cursor;
-            if let Some(event) = decode_event_row(&bytes)? {
+            if let Some(event) = decode_event_row_at(cursor, &bytes)? {
                 result.push(event);
             }
         }
@@ -4042,6 +4067,25 @@ fn write_run_json(tx: &Transaction<'_>, key: &str, run: &MobRun) -> Result<(), M
     )
     .map_err(se)?;
     Ok(())
+}
+
+/// Which mob the stored run record under `run_key` belongs to, read without
+/// decoding the record: every other member of the document is skipped, not
+/// built. A record that does not say fails the read and is named. No run
+/// list can tell whose run it is then, and leaving it out could lose a run.
+fn stored_run_owner(run_key: &str, bytes: &[u8]) -> Result<MobId, MobStoreError> {
+    #[derive(serde::Deserialize)]
+    struct StoredRunOwner {
+        mob_id: MobId,
+    }
+    serde_json::from_slice::<StoredRunOwner>(bytes)
+        .map(|owner| owner.mob_id)
+        .map_err(|error| {
+            MobStoreError::Serialization(format!(
+                "run record '{run_key}' cannot be read, and neither can the mob it belongs \
+                 to: {error}"
+            ))
+        })
 }
 
 fn append_loop_iteration_ledger_if_absent(run: &mut MobRun, entry: LoopIterationLedgerEntry) {
@@ -6332,19 +6376,21 @@ fn query_member_binding_events(conn: &Connection) -> Result<Vec<MobEvent>, MobSt
 }
 
 /// Every journal row, in cursor order: the events and the host records.
-/// Every row must decode.
+/// Every row must decode; the error of one that does not names its cursor.
 fn query_journal(conn: &Connection) -> Result<MobJournal, MobStoreError> {
     let mut statement = conn
-        .prepare("SELECT event_json FROM mob_events ORDER BY cursor")
+        .prepare("SELECT cursor, event_json FROM mob_events ORDER BY cursor")
         .map_err(se)?;
     let rows = statement
-        .query_map([], |row| row.get::<_, Vec<u8>>(0))
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
         .map_err(se)?;
     let mut events = Vec::new();
     let mut records = Vec::new();
     for row in rows {
-        let bytes = row.map_err(se)?;
-        match decode_journal_row(&bytes)? {
+        let (cursor, bytes) = row.map_err(se)?;
+        match decode_journal_row_at(cursor, &bytes)? {
             StoredJournalRow::Event(event) => events.push(event),
             StoredJournalRow::Record(record) => records.push(record),
         }
@@ -6353,7 +6399,8 @@ fn query_journal(conn: &Connection) -> Result<MobJournal, MobStoreError> {
 }
 
 /// The journal events whose cursor is at least `from_cursor`, in cursor
-/// order, read through the cursor key; every row must decode.
+/// order, read through the cursor key; every row must decode, and the error
+/// of one that does not names its cursor.
 fn query_member_binding_events_from(
     conn: &Connection,
     from_cursor: u64,
@@ -6361,16 +6408,18 @@ fn query_member_binding_events_from(
     // A cursor past the SQLite key domain selects no row.
     let from_cursor = i64::try_from(from_cursor).unwrap_or(i64::MAX);
     let mut statement = conn
-        .prepare("SELECT event_json FROM mob_events WHERE cursor >= ?1 ORDER BY cursor")
+        .prepare("SELECT cursor, event_json FROM mob_events WHERE cursor >= ?1 ORDER BY cursor")
         .map_err(se)?;
     let rows = statement
-        .query_map(params![from_cursor], |row| row.get::<_, Vec<u8>>(0))
+        .query_map(params![from_cursor], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
         .map_err(se)?;
     let mut events = Vec::new();
     for row in rows {
-        let bytes = row.map_err(se)?;
+        let (cursor, bytes) = row.map_err(se)?;
         // A host's record is no member binding event.
-        if let Some(event) = decode_event_row(&bytes)? {
+        if let Some(event) = decode_event_row_at(cursor, &bytes)? {
             events.push(event);
         }
     }
@@ -12575,17 +12624,38 @@ impl MobRunStore for SqliteMobRunStore {
         let flow_id = flow_id.cloned();
         run_sqlite_task(self.observer_owner(), move || {
             let conn = open_existing_read_connection(&path)?;
+            // The run table has no mob column, so the list reads every row.
+            // It decodes only the records of the mob that asks: another
+            // mob's record, readable or not, is not this list's to read.
             let mut stmt = conn
-                .prepare("SELECT run_json FROM mob_runs")
+                .prepare("SELECT run_id, run_json FROM mob_runs")
                 .map_err(engine_error)?;
             let rows = stmt
-                .query_map([], |row| row.get::<_, Vec<u8>>(0))
+                .query_map([], |row| {
+                    let run_key = match row.get_ref(0)? {
+                        rusqlite::types::ValueRef::Text(text) => {
+                            String::from_utf8_lossy(text).into_owned()
+                        }
+                        // The store writes a text key. Any other value is
+                        // named as SQLite holds it, so that reading the key
+                        // fails no list.
+                        other => format!("{other:?}"),
+                    };
+                    Ok((run_key, row.get::<_, Vec<u8>>(1)?))
+                })
                 .map_err(engine_error)?;
             let mut runs = Vec::new();
             for row in rows {
-                let bytes = row.map_err(engine_error)?;
-                let run: MobRun = decode_json(&bytes)?;
-                if run.mob_id == mob_id && flow_id.as_ref().is_none_or(|fid| run.flow_id == *fid) {
+                let (run_key, bytes) = row.map_err(engine_error)?;
+                if stored_run_owner(&run_key, &bytes)? != mob_id {
+                    continue;
+                }
+                let run: MobRun = serde_json::from_slice(&bytes).map_err(|error| {
+                    MobStoreError::Serialization(format!(
+                        "run record '{run_key}' of mob '{mob_id}' cannot be read: {error}"
+                    ))
+                })?;
+                if flow_id.as_ref().is_none_or(|fid| run.flow_id == *fid) {
                     runs.push(run);
                 }
             }
@@ -18801,6 +18871,130 @@ mod tests {
         assert_eq!(stored.status, MobRunStatus::Running);
         assert!(stored.completed_at.is_none());
         assert_eq!(stored.flow_authority_inputs.len(), authority_input_count);
+    }
+
+    /// A clean run of `mob_id`, as the store's own writer takes it.
+    fn clean_run_of(mob_id: &MobId) -> MobRun {
+        MobRun::authority_backed_for_steps(
+            RunId::new(),
+            mob_id.clone(),
+            FlowId::from("flow-a"),
+            [crate::ids::StepId::from("step-1")],
+            MobRunStatus::Running,
+            serde_json::json!({"a": 1}),
+        )
+        .expect("authority-backed run")
+    }
+
+    /// Put `document` into the run table under `run_id`, past the store's own
+    /// writer: the way a record this build cannot read gets there.
+    fn plant_run_record(path: &std::path::Path, run_id: &RunId, document: &[u8]) {
+        Connection::open(path)
+            .unwrap()
+            .execute(
+                "INSERT INTO mob_runs (run_id, run_json) VALUES (?1, ?2)",
+                params![run_id.to_string(), document],
+            )
+            .unwrap();
+    }
+
+    /// The stored form of a run of `mob_id` whose status this build does not
+    /// know. The document is whole and says which mob the run belongs to; the
+    /// record as a whole cannot be read.
+    fn run_record_with_unknown_status(mob_id: &MobId) -> (RunId, Vec<u8>) {
+        let run = clean_run_of(mob_id);
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&encode_json(&run).unwrap()).unwrap();
+        document["status"] = serde_json::json!("a-status-this-build-does-not-know");
+        (run.run_id, serde_json::to_vec(&document).unwrap())
+    }
+
+    /// One run table holds the runs of two mobs, and one record of the first
+    /// mob cannot be read. The second mob's list answers its own run. The
+    /// first mob's list fails, as it did, and names the record.
+    #[tokio::test]
+    async fn a_run_record_that_cannot_be_read_fails_only_its_own_mobs_list() {
+        let (_dir, path) = temp_db_path();
+        let store = SqliteMobStores::open(&path).unwrap().run_store();
+        let orchard = MobId::from("orchard");
+        let harbor = MobId::from("harbor");
+
+        store.create_run(clean_run_of(&orchard)).await.unwrap();
+        let harbor_run = clean_run_of(&harbor);
+        let harbor_run_id = harbor_run.run_id.clone();
+        store.create_run(harbor_run).await.unwrap();
+        let (unreadable, document) = run_record_with_unknown_status(&orchard);
+        plant_run_record(&path, &unreadable, &document);
+
+        for flow in [None, Some(FlowId::from("flow-a"))] {
+            let listed = store
+                .list_runs(&harbor, flow.as_ref())
+                .await
+                .expect("a mob's list reads its own run records and no other mob's");
+            assert_eq!(
+                listed.iter().map(|run| &run.run_id).collect::<Vec<_>>(),
+                vec![&harbor_run_id],
+                "the other mob's list answers its one run"
+            );
+        }
+
+        // Every list of the mob the record belongs to fails, whichever flow
+        // it asks for: the record may be a run of that flow.
+        for flow in [
+            None,
+            Some(FlowId::from("flow-a")),
+            Some(FlowId::from("flow-b")),
+        ] {
+            let error = store
+                .list_runs(&orchard, flow.as_ref())
+                .await
+                .expect_err("a mob's list fails on a run record of its own that cannot be read");
+            assert!(
+                matches!(error, MobStoreError::Serialization(_)),
+                "{error:?}"
+            );
+            let text = error.to_string();
+            assert!(
+                text.contains(&unreadable.to_string()) && text.contains("orchard"),
+                "the failure names the run record and its mob: {text}"
+            );
+        }
+    }
+
+    /// A run record that does not say which mob it belongs to may be a run of
+    /// the mob that asks, so no list leaves it out: every list fails, as it
+    /// did, and names the record.
+    #[tokio::test]
+    async fn a_run_record_whose_mob_cannot_be_read_fails_every_list_and_is_named() {
+        let orchard = MobId::from("orchard");
+        let harbor = MobId::from("harbor");
+        let whole = encode_json(&clean_run_of(&orchard)).unwrap();
+        let cut_off = whole[..whole.len() / 2].to_vec();
+        let without_a_mob = serde_json::to_vec(&serde_json::json!({"flow_id": "flow-a"})).unwrap();
+
+        for (case, document) in [("cut off", cut_off), ("without a mob", without_a_mob)] {
+            let (_dir, path) = temp_db_path();
+            let store = SqliteMobStores::open(&path).unwrap().run_store();
+            store.create_run(clean_run_of(&orchard)).await.unwrap();
+            store.create_run(clean_run_of(&harbor)).await.unwrap();
+            let unattributed = RunId::new();
+            plant_run_record(&path, &unattributed, &document);
+
+            for mob in [&orchard, &harbor] {
+                let error = store
+                    .list_runs(mob, None)
+                    .await
+                    .expect_err("no list leaves out a run record that names no mob");
+                assert!(
+                    matches!(error, MobStoreError::Serialization(_)),
+                    "{case}: {error:?}"
+                );
+                assert!(
+                    error.to_string().contains(&unattributed.to_string()),
+                    "{case}: the failure names the run record: {error}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

@@ -1162,6 +1162,14 @@ absent. Close results use a boolean, unlike a read's `status: "closed"`.
 
 ## Tool reference
 
+A tool call whose arguments use an object key that begins with
+`$serde_json::private::`, a namespace the JSON layer keeps for itself, or
+nest arrays and objects more than 96 deep, is refused before its tool runs:
+the call fails with `-32602` (invalid params) and a message that names the
+namespace or the bound. The server's stdio loop refuses a JSON-RPC message
+that uses such a key anywhere, or that nests more than 96 deep, with
+`-32600`, under the message's own `id` when that can be read.
+
 ### meerkat_run
 
 Start a new Meerkat agent session with the given prompt.
@@ -1760,6 +1768,41 @@ server (`self_hosted.models`); removing one passes, except where a binding
 that stays would then name another server or none (a binding can name its
 server through the entry of its default model). Set up providers in the
 realm document, with `rkat auth`, or through JSON-RPC `config/patch`.
+The same refusal covers the skill resource declarations
+(`skills.resources`), which say which files of the host the skill resource
+tools read. Whether a write widens the section is judged by what a skill
+is served, not by the list of declarations: a write after which the
+realm's own section, or the one the realm composes along its parent chain,
+serves a skill a resource it is not served now is refused (a skill named
+for its own resources, a shared document added, one more skill for a
+shared document, another plugin root). A write that restates the section,
+writes the same grants in another order or takes a declaration away passes,
+as the removal of a launching entry does, with one exception: of two shared
+documents that give one skill one listed name for two files only the
+earlier one is served, so a write that takes the earlier one away, and with
+it brings the later one into force, is refused. A declaration follows its
+source id, so the tool also refuses a write that adds, changes or repoints
+the filesystem repository (`skills.repositories`) of a source id that a
+declaration in force names, in the realm's own document or in what it
+composes; it may take that repository away, and a repository whose source
+id no declaration names stays the tool's to add and change. The judgement
+sees the declarations of the realm it writes and of that realm's parents: a
+declaration in a child realm that names a repository this realm holds is
+not seen, so a write to the parent realm is judged by the parent's own
+declarations, and a child realm trusts its parents' writers for what it
+inherits. A `set` may
+state the section with both lists empty where the stored configuration has
+none. Declare skill resources, and move the repository of a declared
+source id, in the realm document, with `rkat config`, or through JSON-RPC
+`config/patch`; a session run through `meerkat_run` is served what is
+declared (see
+[Declaring resources in configuration](/guides/skills#declaring-resources-in-configuration)).
+While the document holds a declaration that is wrong without a look at the
+file system (one written by hand, for example), a `set` or `patch` that
+keeps it is refused with `-32602` and the `data` JSON-RPC carries for such
+a declaration (`type` `skill_resource_declaration_refused`, the
+configuration `key`, a `reason` code); take the declaration out of the
+document, with this tool or by hand.
 
 A `set` or `patch` that would change a host's own listener settings is
 refused the same way, with `data.type` `confinement_administration_required`,
@@ -1788,7 +1831,7 @@ Returns the runtime capability set with status resolved against config.
 
 ```json Response
 {
-  "contract_version": {"major": 0, "minor": 9, "patch": 21},
+  "contract_version": {"major": 0, "minor": 9, "patch": 22},
   "capabilities": [
     {
       "id": "sessions",
@@ -1855,7 +1898,7 @@ Return the curated model catalog with provider profiles, capability metadata, an
 
 ```json Response
 {
-  "contract_version": {"major": 0, "minor": 9, "patch": 21},
+  "contract_version": {"major": 0, "minor": 9, "patch": 22},
   "providers": [
     {
       "provider": "anthropic",

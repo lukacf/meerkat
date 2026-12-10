@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
 use tokio::io::BufReader;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{Notify, Semaphore, oneshot, watch};
 use tokio::task::JoinSet;
 use uuid::Uuid;
@@ -917,14 +917,162 @@ impl Drop for HostAcceptorHandle {
     }
 }
 
-/// Bind the host acceptor and start its accept loop.
+/// A reserved TCP address that refuses connections until its host is ready.
 ///
-/// The loop mirrors the member TCP listener: bind, resolve the real
-/// ephemeral `local_addr`, then one task per accepted connection — with the
-/// §21.2 pre-auth bounds applied before any envelope is read.
-pub async fn spawn_host_acceptor(
+/// Binding does not call listen: a peer cannot queue a frame that outlives
+/// its send deadline while the host is recovering. Dropping this value
+/// releases the address without ever making it reachable.
+pub struct BoundHostAcceptor {
+    socket: TcpSocket,
+    local_addr: SocketAddr,
+    advertised_address: String,
+    registry: Arc<HostAcceptorIdentityRegistry>,
+    pairing: Option<HostPairingConfig>,
+    bounds: HostAcceptorBounds,
+}
+
+impl BoundHostAcceptor {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn advertised_address(&self) -> &str {
+        &self.advertised_address
+    }
+
+    /// Begin listening and transfer the listener to its owned accept loop.
+    /// Call only after the registered identities' consumers are ready.
+    /// Existing registration/trust grace deadlines remain unchanged; starting
+    /// another acceptor does not grant a registry a new grace period.
+    pub fn start(self) -> Result<HostAcceptorHandle, HostAcceptorError> {
+        let Self {
+            socket,
+            local_addr,
+            advertised_address,
+            registry,
+            pairing,
+            bounds,
+        } = self;
+        // Tokio's current Mio listener uses the same backlog on supported
+        // desktop/server platforms. Connection admission remains separately
+        // bounded by HostAcceptorBounds::max_connections below.
+        let listener = socket.listen(128)?;
+        let semaphore = Arc::new(Semaphore::new(bounds.max_connections));
+        let overflow_dropped = Arc::new(AtomicU64::new(0));
+        let pairing_refused = Arc::new(AtomicU64::new(0));
+        let rate_limiter = Arc::new(PairingRateLimiter::new(bounds.pairing_rate));
+        let pairing = Arc::new(pairing);
+        let read_deadline = bounds.read_deadline;
+
+        let loop_advertised = advertised_address.clone();
+        let loop_overflow = overflow_dropped.clone();
+        let loop_pairing_refused = pairing_refused.clone();
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            loop {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = &mut shutdown_rx => break,
+                    joined = connections.join_next(), if !connections.is_empty() => {
+                        if let Some(Err(error)) = joined {
+                            tracing::warn!(%error, "mob host acceptor connection task failed");
+                        }
+                        continue;
+                    }
+                    accepted = listener.accept() => accepted,
+                };
+                let (stream, source) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        // Tokio listeners may surface transient accept errors.
+                        // Exiting here would leave the daemon and its published
+                        // binding descriptor alive while ingress had silently
+                        // stopped. Retry under a small backoff so a persistent
+                        // descriptor never claims a dead listener after one
+                        // recoverable kernel error.
+                        tracing::error!(
+                            %error,
+                            retry_delay_ms = HOST_ACCEPTOR_ACCEPT_RETRY_DELAY.as_millis(),
+                            "mob host acceptor failed to accept a connection; retrying"
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = &mut shutdown_rx => break,
+                            () = tokio::time::sleep(HOST_ACCEPTOR_ACCEPT_RETRY_DELAY) => {}
+                        }
+                        continue;
+                    }
+                };
+                // Connection cap is enforced here, before any read, so an
+                // over-cap connection costs nothing beyond the accept.
+                let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+                    loop_overflow.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        %source,
+                        "host acceptor connection cap reached; dropping connection"
+                    );
+                    continue;
+                };
+                let registry = registry.clone();
+                let pairing = pairing.clone();
+                let rate_limiter = rate_limiter.clone();
+                let advertised = loop_advertised.clone();
+                let pairing_refused = loop_pairing_refused.clone();
+                connections.spawn(async move {
+                    let _permit = permit;
+                    if let Err(err) = handle_host_connection(
+                        stream,
+                        source,
+                        &registry,
+                        pairing.as_ref().as_ref(),
+                        &rate_limiter,
+                        &pairing_refused,
+                        read_deadline,
+                        &advertised,
+                    )
+                    .await
+                    {
+                        tracing::debug!(
+                            %source,
+                            error = %err,
+                            "host acceptor connection ended with error"
+                        );
+                    }
+                });
+            }
+
+            // Stop kernel admission immediately. Keeping the listener alive
+            // while draining children would leave its backlog connectable even
+            // though no task polls `accept` anymore.
+            drop(listener);
+            // The listener is no longer polled. Retain ownership of accepted
+            // tasks and wait for their already-running, deadline-bounded
+            // exchanges so shutdown cannot return with a live pairing or demux
+            // task still holding transport/state references.
+            while let Some(joined) = connections.join_next().await {
+                if let Err(error) = joined {
+                    tracing::warn!(%error, "mob host acceptor connection task failed during shutdown");
+                }
+            }
+        });
+
+        Ok(HostAcceptorHandle {
+            local_addr,
+            advertised_address,
+            task: Some(task),
+            shutdown_tx: Some(shutdown_tx),
+            overflow_dropped,
+            pairing_refused,
+        })
+    }
+}
+
+/// Validate and reserve the host's address without listening for connections.
+/// The actual ephemeral address is available for descriptor publication.
+pub fn bind_host_acceptor(
     config: HostAcceptorConfig,
-) -> Result<HostAcceptorHandle, HostAcceptorError> {
+) -> Result<BoundHostAcceptor, HostAcceptorError> {
     let HostAcceptorConfig {
         listen_tcp,
         advertise_address,
@@ -957,8 +1105,17 @@ pub async fn spawn_host_acceptor(
             Err(reason) => Err(HostAcceptorError::InvalidAdvertiseAddress { address, reason }),
         })
         .transpose()?;
-    let listener = TcpListener::bind(listen_tcp).await?;
-    let local_addr = listener.local_addr()?;
+    let socket = if listen_tcp.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    // Match TcpListener::bind: Unix permits quick restart rebinding;
+    // Windows must not enable reuseaddr, which permits socket hijacking.
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true)?;
+    socket.bind(listen_tcp)?;
+    let local_addr = socket.local_addr()?;
     let advertised_address = match advertise_address {
         Some(address) => address,
         None => {
@@ -969,117 +1126,26 @@ pub async fn spawn_host_acceptor(
         }
     };
 
-    let semaphore = Arc::new(Semaphore::new(bounds.max_connections));
-    let overflow_dropped = Arc::new(AtomicU64::new(0));
-    let pairing_refused = Arc::new(AtomicU64::new(0));
-    let rate_limiter = Arc::new(PairingRateLimiter::new(bounds.pairing_rate));
-    let pairing = Arc::new(pairing);
-    let read_deadline = bounds.read_deadline;
-    // A connection kept open while trust rows are owed is cut by this same
-    // deadline, so a span never needs to outlast it.
-    registry.set_rows_owed_length(read_deadline);
-
-    let loop_advertised = advertised_address.clone();
-    let loop_overflow = overflow_dropped.clone();
-    let loop_pairing_refused = pairing_refused.clone();
-    let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
-    let task = tokio::spawn(async move {
-        let mut connections = JoinSet::new();
-        loop {
-            let accepted = tokio::select! {
-                biased;
-                _ = &mut shutdown_rx => break,
-                joined = connections.join_next(), if !connections.is_empty() => {
-                    if let Some(Err(error)) = joined {
-                        tracing::warn!(%error, "mob host acceptor connection task failed");
-                    }
-                    continue;
-                }
-                accepted = listener.accept() => accepted,
-            };
-            let (stream, source) = match accepted {
-                Ok(accepted) => accepted,
-                Err(error) => {
-                    // Tokio listeners may surface transient accept errors.
-                    // Exiting here would leave the daemon and its published
-                    // binding descriptor alive while ingress had silently
-                    // stopped. Retry under a small backoff so a persistent
-                    // descriptor never claims a dead listener after one
-                    // recoverable kernel error.
-                    tracing::error!(
-                        %error,
-                        retry_delay_ms = HOST_ACCEPTOR_ACCEPT_RETRY_DELAY.as_millis(),
-                        "mob host acceptor failed to accept a connection; retrying"
-                    );
-                    tokio::select! {
-                        biased;
-                        _ = &mut shutdown_rx => break,
-                        () = tokio::time::sleep(HOST_ACCEPTOR_ACCEPT_RETRY_DELAY) => {}
-                    }
-                    continue;
-                }
-            };
-            // Connection cap is enforced here, before any read, so an
-            // over-cap connection costs nothing beyond the accept.
-            let Ok(permit) = semaphore.clone().try_acquire_owned() else {
-                loop_overflow.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(
-                    %source,
-                    "host acceptor connection cap reached; dropping connection"
-                );
-                continue;
-            };
-            let registry = registry.clone();
-            let pairing = pairing.clone();
-            let rate_limiter = rate_limiter.clone();
-            let advertised = loop_advertised.clone();
-            let pairing_refused = loop_pairing_refused.clone();
-            connections.spawn(async move {
-                let _permit = permit;
-                if let Err(err) = handle_host_connection(
-                    stream,
-                    source,
-                    &registry,
-                    pairing.as_ref().as_ref(),
-                    &rate_limiter,
-                    &pairing_refused,
-                    read_deadline,
-                    &advertised,
-                )
-                .await
-                {
-                    tracing::debug!(
-                        %source,
-                        error = %err,
-                        "host acceptor connection ended with error"
-                    );
-                }
-            });
-        }
-
-        // Stop kernel admission immediately. Keeping the listener alive
-        // while draining children would leave its backlog connectable even
-        // though no task polls `accept` anymore.
-        drop(listener);
-        // The listener is no longer polled. Retain ownership of accepted
-        // tasks and wait for their already-running, deadline-bounded
-        // exchanges so shutdown cannot return with a live pairing or demux
-        // task still holding transport/state references.
-        while let Some(joined) = connections.join_next().await {
-            if let Err(error) = joined {
-                tracing::warn!(%error, "mob host acceptor connection task failed during shutdown");
-            }
-        }
-    });
-
-    Ok(HostAcceptorHandle {
+    // Member identities may be registered during recovery. Keep their
+    // existing grace bound aligned with the configured connection deadline.
+    registry.set_rows_owed_length(bounds.read_deadline);
+    Ok(BoundHostAcceptor {
+        socket,
         local_addr,
         advertised_address,
-        task: Some(task),
-        shutdown_tx: Some(shutdown_tx),
-        overflow_dropped,
-        pairing_refused,
+        registry,
+        pairing,
+        bounds,
     })
+}
+
+/// Bind and immediately serve an acceptor whose consumers are already ready.
+/// Hosts with asynchronous startup use bind_host_acceptor and start later.
+#[allow(clippy::unused_async)] // Preserve the existing public asynchronous API.
+pub async fn spawn_host_acceptor(
+    config: HostAcceptorConfig,
+) -> Result<HostAcceptorHandle, HostAcceptorError> {
+    bind_host_acceptor(config)?.start()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1430,6 +1496,120 @@ mod tests {
         bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         bytes.extend_from_slice(&payload);
         bytes
+    }
+
+    #[tokio::test]
+    async fn bound_host_acceptor_refuses_dials_until_started() {
+        let (registry, _owner) = registry_with_owner();
+        let bound = bind_host_acceptor(HostAcceptorConfig {
+            listen_tcp: "127.0.0.1:0".parse().expect("loopback address"),
+            advertise_address: None,
+            registry,
+            pairing: None,
+            bounds: HostAcceptorBounds::default(),
+        })
+        .expect("reserve host address");
+        let address = bound.local_addr();
+        assert_ne!(
+            address.port(),
+            0,
+            "the descriptor gets the actual reserved port"
+        );
+        let advertised = bound.advertised_address().to_string();
+        assert_eq!(advertised, format!("tcp://{address}"));
+
+        let (sender, _inbox) = sender_router(&Keypair::generate());
+        let recipient = Keypair::generate().public_key();
+        let peer = trust_recipient(&sender, "bound-host", &recipient, &advertised);
+        let connection = crate::router::ConnectionOfASend::default();
+        let sent = sender
+            .send_with_extras_observed(
+                peer,
+                uuid::Uuid::new_v4(),
+                test_message(),
+                None,
+                None,
+                crate::signed_extras::SignedKindExtras::default(),
+                &connection,
+            )
+            .await;
+        assert!(
+            matches!(sent, Err(crate::router::SendError::Io(ref error))
+            if error.kind() == std::io::ErrorKind::ConnectionRefused),
+            "a recovering host refuses the dial before any frame can leave: {sent:?}"
+        );
+        assert!(
+            !connection.was_made(),
+            "the typed request path can safely report not sent"
+        );
+
+        let acceptor = bound.start().expect("start serving the reserved address");
+        assert_eq!(acceptor.local_addr(), address);
+        assert_eq!(acceptor.advertised_address(), advertised);
+        let stream = TcpStream::connect(address)
+            .await
+            .expect("ready host accepts connections");
+        drop(stream);
+        acceptor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dropping_bound_host_acceptor_releases_its_address_without_listening() {
+        let (registry, _owner) = registry_with_owner();
+        let bound = bind_host_acceptor(HostAcceptorConfig {
+            listen_tcp: "127.0.0.1:0".parse().expect("loopback address"),
+            advertise_address: None,
+            registry,
+            pairing: None,
+            bounds: HostAcceptorBounds::default(),
+        })
+        .expect("reserve host address");
+        let address = bound.local_addr();
+        drop(bound);
+        let listener = tokio::net::TcpListener::bind(address)
+            .await
+            .expect("failed startup releases its port");
+        drop(listener);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn bound_host_acceptor_listen_collision_leaves_other_listener_alive() {
+        let (registry, _owner) = registry_with_owner();
+        let bound = bind_host_acceptor(HostAcceptorConfig {
+            listen_tcp: "127.0.0.1:0".parse().expect("loopback address"),
+            advertise_address: None,
+            registry,
+            pairing: None,
+            bounds: HostAcceptorBounds::default(),
+        })
+        .expect("reserve host address");
+        let address = bound.local_addr();
+        // Linux permits two reuse-enabled sockets to bind before either
+        // listens. Starting still has to report a competing listener.
+        let competitor = TcpSocket::new_v4().expect("competing socket");
+        competitor
+            .set_reuseaddr(true)
+            .expect("match existing reuse policy");
+        competitor.bind(address).expect("second bound socket");
+        let listener = competitor
+            .listen(128)
+            .expect("competing listener starts first");
+        match bound.start() {
+            Err(HostAcceptorError::Bind(error)) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+            }
+            Err(other) => panic!("wrong listen failure: {other}"),
+            Ok(acceptor) => {
+                acceptor.shutdown().await;
+                panic!("two acceptors cannot listen on the same address");
+            }
+        }
+        let client = TcpStream::connect(address)
+            .await
+            .expect("winner remains reachable");
+        let (server, _) = listener.accept().await.expect("winner still accepts");
+        drop((client, server, listener));
     }
 
     // ---- registry owner gate ----
@@ -2454,19 +2634,13 @@ mod tests {
         handle.shutdown().await;
     }
 
-    /// A sender that hangs up while its envelope is kept has read that its
-    /// message was not acknowledged. Here the sender hangs up and its row
-    /// lands at once, on a current-thread runtime: the host finds the close
-    /// at its look before the second admission, and the envelope is not
-    /// taken. On a runtime with several workers a close that reaches the
-    /// host just as the row lands can go unseen (the row below says when):
-    /// the envelope is then taken, and a sender that sends the message again
-    /// delivers it a second time.
-    /// The contrast, a sender that stays, is
-    /// `an_envelope_kept_while_its_row_is_owed_is_taken_once_the_row_lands`.
+    /// The host has observed EOF before the trust row is published. Closing
+    /// the sender locally does not establish that ordering: the I/O driver
+    /// may still report its close after the trust notification. The scripted
+    /// rows in `io_task::tests::kept_close_rows` cover both observations at
+    /// the final admission probe without depending on reactor scheduling.
     #[cfg(feature = "workspace-tests")]
-    #[tokio::test]
-    async fn a_kept_envelope_whose_sender_hung_up_is_not_taken_when_the_row_lands() {
+    async fn a_kept_envelope_is_not_taken_after_the_host_observes_the_sender_close() {
         let sender = Keypair::generate();
         let member = member_trusting_somebody_else();
         let (registry, owner) = registry_with_owner();
@@ -2479,126 +2653,35 @@ mod tests {
         let (_, frame) = signed_message_frame(&sender, member.keypair.public_key());
         let stream = connect_and_write(handle.local_addr(), &frame).await;
         wait_for_kept(&mut kept, 1).await;
-
-        // A runtime that takes an envelope the moment the inbox admits it.
-        let taken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let taker = {
-            let inbox = Arc::clone(&member.inbox);
-            let finalizer = Arc::clone(&member.runtime_finalizer);
-            let taken = Arc::clone(&taken);
-            tokio::spawn(async move {
-                let claimed = loop {
-                    if let Some(claimed) = inbox.try_claim_one_classified() {
-                        break claimed;
-                    }
-                    tokio::task::yield_now().await;
-                };
-                taken.store(true, Ordering::Release);
-                let claim = crate::runtime::comms_runtime::test_peer_ingress_queue_claim(claimed);
-                let _ = finalizer.finalize(claim).await;
-            })
-        };
-
-        // The sender hangs up, and only then its row lands.
-        drop(stream);
-        trust_sender(&member, &sender.public_key());
-        registry.trust_rows_changed();
-        wait_for_kept(&mut kept, 0).await;
-        assert!(
-            !taken.load(Ordering::Acquire),
-            "the envelope of a sender that had hung up was taken"
-        );
         assert!(member.inbox.test_classified_entries_snapshot().is_empty());
 
-        taker.abort();
+        drop(stream);
+        // Trust is still absent, the span stays open, and no runtime takes
+        // an entry. Only the host observing EOF can finish this connection.
+        wait_for_kept(&mut kept, 0).await;
+        assert!(registry.rows_owed(), "the trust span did not expire");
+        assert!(!member.inbox_sender.trusts_sender(&sender.public_key()));
+        assert!(member.inbox.test_classified_entries_snapshot().is_empty());
+
+        trust_sender(&member, &sender.public_key());
+        registry.trust_rows_changed();
         handle.shutdown().await;
+        assert!(
+            member.inbox.test_classified_entries_snapshot().is_empty(),
+            "a trust row cannot revive an envelope after the host observed EOF"
+        );
     }
 
-    /// The same rule on the kind of runtime a host daemon runs: several
-    /// worker threads, the I/O driver turned by whichever of them is idle.
-    /// The sender's hang up and the landing of its row follow each other
-    /// with nothing in between, for a fixed number of rounds, and in no
-    /// round is the envelope taken. The judge is the count of rounds in
-    /// which the inbox admitted the envelope; no pause decides anything.
-    ///
-    /// How hard this row bites, measured once: on this runtime the close is
-    /// usually reported before the landing wakes the connection, so only a
-    /// few rounds in a thousand reach the look that precedes the second
-    /// admission. With that look removed, 6 of 3,300 rounds took the
-    /// envelope (3 of 11 runs red); with the look kept and the yield before
-    /// it removed, 36 of 6,000 (14 of 20 runs red); as written, none of
-    /// 18,600. The two faulty forms were measured under different load and
-    /// their shares are not compared with each other: each shows that its
-    /// fault is seen, not how much the yield adds. One green run says
-    /// little; this row guards over many runs, and the row that is red
-    /// every time without the look is the current-thread one above.
-    ///
-    /// What no count here excludes: the look reads the readiness the I/O
-    /// driver has reported. When another worker thread is inside the
-    /// driver's turn at that instant, a close that has already arrived can
-    /// still be unreported, and the envelope is taken. That interleaving
-    /// did not show in any round, and a test cannot force it without a
-    /// pause.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_kept_envelope_is_not_taken_after_observed_close_on_a_current_thread_runtime() {
+        a_kept_envelope_is_not_taken_after_the_host_observes_the_sender_close().await;
+    }
+
     #[cfg(feature = "workspace-tests")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_kept_envelope_whose_sender_hung_up_is_not_taken_on_a_multi_thread_runtime() {
-        const ROUNDS: usize = 300;
-
-        let (registry, owner) = registry_with_owner();
-        let handle =
-            spawn_loopback_acceptor(registry.clone(), None, bounds_with_a_distant_deadline(8))
-                .await;
-        let mut kept = registry.parked_connections();
-        let mut taken_in_rounds = Vec::new();
-
-        for round in 0..ROUNDS {
-            let sender = Keypair::generate();
-            let member = member_trusting_somebody_else();
-            register_member_owing_rows(&registry, &owner, &member);
-            let (_, frame) = signed_message_frame(&sender, member.keypair.public_key());
-            let stream = connect_and_write(handle.local_addr(), &frame).await;
-            wait_for_kept(&mut kept, 1).await;
-
-            // The sender hangs up, and only then its row lands.
-            drop(stream);
-            trust_sender(&member, &sender.public_key());
-            registry.trust_rows_changed();
-
-            // A round ends in one of two facts: the inbox holds the envelope
-            // (taken; the acceptor then waits for a runtime), or the
-            // connection is no longer kept and the inbox is empty (refused).
-            let taken = tokio::time::timeout(Duration::from_mins(1), async {
-                loop {
-                    if !member.inbox.test_classified_entries_snapshot().is_empty() {
-                        break true;
-                    }
-                    if *kept.borrow_and_update() == 0 {
-                        break !member.inbox.test_classified_entries_snapshot().is_empty();
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("every round ends taken or refused");
-            if taken {
-                taken_in_rounds.push(round);
-                // Let the acceptor finish the admission it began.
-                if let Some(claimed) = member.inbox.try_claim_one_classified() {
-                    let claim =
-                        crate::runtime::comms_runtime::test_peer_ingress_queue_claim(claimed);
-                    let _ = member.runtime_finalizer.finalize(claim).await;
-                }
-            }
-            wait_for_kept(&mut kept, 0).await;
-        }
-
-        assert!(
-            taken_in_rounds.is_empty(),
-            "the envelope of a sender that had hung up was taken in {} of {ROUNDS} rounds: {taken_in_rounds:?}",
-            taken_in_rounds.len()
-        );
-
-        handle.shutdown().await;
+    async fn a_kept_envelope_is_not_taken_after_observed_close_on_a_multi_thread_runtime() {
+        a_kept_envelope_is_not_taken_after_the_host_observes_the_sender_close().await;
     }
 
     /// Only a refusal that judged nothing but the address and the sender's

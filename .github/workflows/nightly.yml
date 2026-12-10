@@ -51,7 +51,9 @@ name: Nightly
 #   audit             - daily cargo-deny advisory sweep
 #   meta-docs-lag     - docs/meta mirror vs main: fails while a main commit
 #                       that changed meta/docs after the mirrored one is not
-#                       mirrored (publication has stalled silently)
+#                       mirrored (publication has stalled silently); while
+#                       the publication workflow is disabled it reports the
+#                       lag as a notice and passes
 #   example-standalone - the standalone example workspaces 034 and 035
 #                       (their tests, then 035's script fixtures); no
 #                       other workflow builds them. It measures: each
@@ -81,16 +83,19 @@ name: Nightly
 #          e2e-fast (3-34) > sdk-host (3-52) > nushell-rows (not measured
 #          yet) > machine-verify-exclusivity (five groups, at most two at once) >
 #          machine-verify-exclusivity-aggregate
-#        machine-verify (40-50) > workspace-unit (117-173) > clippy-full
-#          (30-63) > dense-topology (24-70) > wasm-contract (4-26)
+#        machine-verify (51-74) > workspace-unit (about 215) > clippy-full
+#          (76-143) > dense-topology (24-70) > wasm-contract (4-26)
 # Minutes are the range over the 2026-11-01 to 11-07 runs, a job that ran
 # out of time counted at its limit and a run that lost its runner left
-# out; most jobs swing several-fold from night to night. machine-verify's,
-# workspace-unit's and the whole-domain audit's are estimates for their
-# current settings, and dense-topology's upper end is its limit. The
-# longest chain was feature-matrix > workspace-int (then one job of
-# 134-240 minutes, its upper end its limit), at up to about eight and a
-# half hours, and nightly took 4 h 46 min to 7 h 23 min. The
+# out; most jobs swing several-fold from night to night. machine-verify's
+# are the five nights from 2026-12-05 to 12-09 (its limit is 150);
+# workspace-unit's, clippy-full's and the whole-domain audit's are
+# estimates for their current settings (one and two Cargo jobs inside a
+# memory limit, see the two jobs), and dense-topology's upper end is its
+# limit. The longest chain was feature-matrix > workspace-int (then one job
+# of 134-240 minutes, its upper end its limit), at up to about eight and a
+# half hours, and nightly took 4 h 46 min to 7 h 23 min; by those estimates
+# the machine-verify chain is now up to about nine hours. The
 # integration-fast rows that replaced that job are not measured yet;
 # while they run, their chain holds up to four slots, so nightly holds up
 # to about thirteen. A new job joins the shortest chain; a new chain is a
@@ -157,16 +162,23 @@ jobs:
     needs: machine-verify
     if: ${{ !cancelled() && !inputs.graph_only }}
     runs-on: ubuntu-24.04
-    # At four Cargo jobs `make test-unit` took 60-79 minutes to compile and
-    # 27-31 to run its tests (2026-11-02 to 11-05). Two jobs compile for an
-    # estimated 1.5-1.8 times as long: 117-173 minutes in all.
-    timeout-minutes: 180
+    # At two Cargo jobs the job took 87 to 98 minutes on 2026-12-02, 12-03
+    # and 12-05 and 120 on 12-09, whose build took 74.5 minutes at 2.27 busy
+    # cores (169 core-minutes) and whose tests 44.6. One job compiles those
+    # core-minutes one after another: an estimated 170 minutes, about 215 in
+    # all, 95 more than that night. The limit leaves the estimate 85 minutes.
+    # (At four jobs `make test-unit` took 60-79 minutes to compile and 27-31
+    # to run its tests, 2026-11-02 to 11-05.)
+    timeout-minutes: 300
     env:
       RUSTC_WRAPPER: sccache
       # At four Cargo jobs the 16 GB runner lost this job mid-compile (exit
       # 143 after the log went silent, 2026-11-06 and 11-07), as it lost
-      # workspace-int below. Two jobs keep at most two rustc alive.
-      CARGO_BUILD_JOBS: "2"
+      # workspace-int below. At two jobs it lost it on five of the nine
+      # nights from 2026-12-02 to 12-10 (68 minutes in on 12-10), and the
+      # build that finished on 12-09 came down to 155 MiB of free memory
+      # with 5.9 GiB in swap. One job keeps one rustc alive.
+      CARGO_BUILD_JOBS: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -208,73 +220,41 @@ jobs:
         env:
           HOME: ${{ runner.temp }}/install-action-home-${{ github.job }}
 
-      # The runner's size and 12 GiB of swap before the build: the script of
-      # ci.yml's meerkat-meta unit rows (see main-unit there), with this
-      # job's file names. `make test-unit` compiles meerkat-mob's lib test,
-      # one rustc process that peaked at 15,970 to 16,298 MiB in four cold
-      # builds of ci.yml's mob unit rows on a host without a memory limit
-      # (the 0.9.15 and 0.9.16 trees): above this
-      # runner's memory, and CARGO_BUILD_JOBS cannot lower one process. Run
-      # 43976249019 lost this job at exit 143, 25 minutes into `make
-      # test-unit` (job 133831902555). Swap turns an OOM kill into a slower
-      # tail; it lowers no peak. Nothing here fails the job.
-      - name: Show the runner's size and add swap (workspace unit tests)
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -euo pipefail
-          show_resources() {
-            nproc
-            free -m
-            if [[ -d /mnt ]]; then
-              df -h / /mnt
-            else
-              df -h /
-            fi
-            swapon --show || true
-          }
-          show_resources
-          vmstat -t 30 >"${RUNNER_TEMP}/workspace-unit-vmstat.log" 2>&1 </dev/null &
-          swapfile=/workspace-unit-swapfile
-          need_gib=40
-          if mountpoint -q /mnt; then
-            mnt_avail_kib="$(df --output=avail -k /mnt | tail -n 1 | tr -d ' ')"
-            if ((mnt_avail_kib >= 20 * 1024 * 1024)); then
-              swapfile=/mnt/workspace-unit-swapfile
-              need_gib=20
-            fi
-          fi
-          avail_kib="$(df --output=avail -k "$(dirname "${swapfile}")" | tail -n 1 | tr -d ' ')"
-          if ((avail_kib < need_gib * 1024 * 1024)); then
-            echo "::warning title=Workspace unit swap::under ${need_gib} GiB free for ${swapfile}: no swap added"
-            exit 0
-          fi
-          echo "Adding 12 GiB of swap at ${swapfile}"
-          sudo fallocate -l 12GiB "${swapfile}"
-          sudo chmod 600 "${swapfile}"
-          sudo mkswap "${swapfile}"
-          sudo swapon "${swapfile}"
-          show_resources
-
       # meerkat-rpc's WebRTC router tests, which `live-webrtc` gates and this
       # lane compiles out, run on every Rust-changing main push instead:
       # ci.yml's "Main unit tests (rpc[openai-live])" row turns on every
       # meerkat-rpc feature (experimental-gpt-live implies openai-live, which
       # implies live-webrtc and mob).
+      #
+      # The lane runs through scripts/run-memory-limited, whose header gives
+      # the measurements: a hosted runner keeps its own processes in one
+      # control group with the job's, so a build that takes the machine's
+      # memory takes the runner with it, and a runner lost that way leaves no
+      # log. The script tops swap up to 16 GiB, moves the lane into a control
+      # group that may hold the machine's memory less 2 GiB, prints a memory
+      # reading every 60 seconds with the three largest processes (a rustc
+      # by crate name and type) and puts the extremes into the step summary.
+      # A build that outgrows the runner then pages inside its own limit, or
+      # loses a process and fails with its log. This lane outgrows the runner
+      # at any job count: `make test-unit` compiles meerkat-mob's lib test,
+      # one rustc process that peaked at 15,970 to 16,298 MiB in four cold
+      # builds of ci.yml's mob unit rows on a host without a memory limit
+      # (the 0.9.15 and 0.9.16 trees), and CARGO_BUILD_JOBS cannot lower one
+      # process. Before, the job added 12 GiB of swap of its own (15 with the
+      # image's) and set no limit: it then lost its runner as the comment at
+      # CARGO_BUILD_JOBS says, where without that swap run 43976249019 had
+      # ended at exit 143, 25 minutes into `make test-unit` (job
+      # 133831902555).
+      #
+      # sccache's server runs the compiles it can cache, so those are inside
+      # the control group only when the server was started inside it. A
+      # server that an earlier step left running is stopped first (the
+      # workflow's SCCACHE_IDLE_TIMEOUT keeps one for the whole job); the
+      # lane's first compile starts another.
       - name: Workspace unit tests
-        run: make test-unit
-
-      # After a lost runner no later step runs, not even this one; it prints
-      # for a job that ended by itself.
-      - name: Show memory after the workspace unit tests
-        if: ${{ always() }}
-        continue-on-error: true
-        shell: bash
         run: |
-          free -m
-          swapon --show || true
-          grep -E '^(pswpin|pswpout|oom_kill) ' /proc/vmstat || true
-          cat "${RUNNER_TEMP}/workspace-unit-vmstat.log" || true
+          sccache --stop-server >/dev/null 2>&1 || true
+          bash scripts/run-memory-limited "Workspace unit tests" make test-unit
 
   # The integration-fast tests of `make test-int`, as rows. Its one build of
   # every test harness of Core's workspace no longer fits a hosted runner's
@@ -772,7 +752,16 @@ jobs:
     needs: gcp-buildbuddy
     if: ${{ !cancelled() && !inputs.graph_only }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    # 150 minutes. The job took 51 to 74 minutes in the five nights before
+    # 2026-12-10 (51 and 74 at one commit: the runner's own swing) and was
+    # cut at 90 on 2026-12-10 in the 25th of its 82 runs: that night every
+    # machine took 1.3 to 1.9 times the night before's time, the ones whose
+    # generated model had not changed included, and at that pace the sweep
+    # needs about 104 minutes (13 of setup and the xtask build, 72 for the
+    # first 24 runs, about 19 for the rest), and about 117 with its longest
+    # run at the cap below. A limit of 120 left such a night three minutes;
+    # 150 leaves it half an hour and costs an ordinary night nothing.
+    timeout-minutes: 150
     env:
       RUSTC_WRAPPER: sccache
       # A dedicated runner has no Cargo lock contention, so keep xtask under
@@ -787,13 +776,19 @@ jobs:
       # in 846 s on one kind of hosted runner (2026-11-16) and was killed at
       # 900 s, 78 percent through, on a slower kind (2026-11-14 and
       # 2026-11-16: about 1180 s projected), so the machine had no complete
-      # bounded check on those nights. 1800 s is 1.5 times the slower kind's
-      # need. A run that reaches the cap still fails as TLC INCOMPLETE,
-      # never as a pass. The cap holds for every run of the sweep: with one
-      # run at the cap the job takes about 61 of its 90 minutes (setup and
-      # the xtask build 10, the other runs 21), so the checker reports it;
-      # with a second run at the cap the job's limit can come first.
-      TLC_RUN_CAP_SECS: "1800"
+      # bounded check on those nights. It then ran under a cap of 1800 s,
+      # and took 868 s on 2026-12-09 and 1622 s on 2026-12-10, on the slow
+      # runner the job's limit above describes: 90 percent of that cap, with
+      # its model unchanged between the two nights. 2400 s is 1.48 times
+      # that slowest run. A run that reaches the cap still fails as TLC
+      # INCOMPLETE, never as a pass. The cap holds for every run of the
+      # sweep: at the pace of 2026-12-10, with that run at the cap, the job
+      # takes about 117 of its 150 minutes, so the checker reports it; with
+      # a second run at the cap the job's limit can come first. The limit
+      # and the cap are sized for the models as they were that night: look
+      # at both again when a night's sweep takes more than 120 minutes or
+      # one run more than 2000 s.
+      TLC_RUN_CAP_SECS: "2400"
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -841,12 +836,13 @@ jobs:
 
       # Only the lane's machine-verify part, which no per-change lane runs:
       # the bounded adaptive witness, then `machine-verify --all`: 40 minutes
-      # with setup and the xtask build on 2026-11-16, and about 50 on the
-      # slower kind of runner (see TLC_RUN_CAP_SECS above). The lane's
-      # forty-nine audit shards run in ci.yml's tlc-audits job on every
-      # change scripts/machine-authority-changed matches. The whole lane in
-      # one 4-vCPU job needs an estimated 218-260 minutes, and it hit this
-      # job's 90-minute limit every night from 2026-11-04.
+      # with setup and the xtask build on 2026-11-16, 51 to 74 in early
+      # December, and about 104 by projection on the slow runner of
+      # 2026-12-10 (see the job's limit and TLC_RUN_CAP_SECS above). The
+      # lane's forty-nine audit shards run in ci.yml's tlc-audits job on
+      # every change scripts/machine-authority-changed matches. The whole
+      # lane in one 4-vCPU job needs an estimated 218-260 minutes, and it hit
+      # this job's limit, then 90 minutes, every night from 2026-11-04.
       - name: Adaptive witness and machine-verify --all sweep
         run: make machine-verify MACHINE_VERIFY_PART=machine-verify
 
@@ -929,6 +925,9 @@ jobs:
       # add 30 minutes for setup, then reserve at least 1.3x that whole figure
       # (rounded up to five minutes). SessionDocument includes 145 seconds
       # for the generic semantic and OOM controls; they run only in that group.
+      # Structural enum normalization adds two TLC cases (4.74 s measured locally).
+      # Reserve 10 more local seconds: (864.41 * 2.13 + 1800) * 1.3
+      # = 4733.55 seconds, within the unchanged 80-minute group budget.
       # Local model seconds: Meerkat 19.85, Mob 19.25, WorkGraph 889.06,
       # SessionDocument 709.41, remaining 25 machines 2012.59.
       # Mob reserves 100 more local seconds for its sampled-profile sweep
@@ -946,8 +945,24 @@ jobs:
       # Host-generation recovery adds both source orders and two defect controls.
       # Reserve 50 local seconds for four TLC runs: (594.25 * 2.13 + 1800)
       # * 1.3 = 3985.48 seconds, within the 70-minute Mob budget.
+      # Symbolic binding helpers add three TLC conformance runs and more
+      # checker work. Reserve 50 local seconds: (644.25 * 2.13 + 1800) * 1.3
+      # = 4123.93 seconds, within the 70-minute Mob budget.
+      # The kickoff phase invariant adds two TLC negative runs and an update
+      # induction audit. Reserve 25 local seconds: (669.25 * 2.13 + 1800) * 1.3
+      # = 4193.15 seconds, within the existing 70-minute Mob budget.
       # WorkGraph reserves 300 more local seconds for its 117-second claim
       # witness and 166-second controls, within the 100-minute group budget.
+      # Generic guard-prefix and permutation controls run here for scheduling.
+      # Both share the existing 90-second local allowance. Separately measured
+      # components: private nextest exporter test bodies total 55.716 s (rounded),
+      # the 38 prefix JVMs took 15.576474 s, and the 18 permutation JVMs took
+      # about 10.233 s across two retained segments, with no repeated sides.
+      # Their approximately 81.53 s leaves about 8.47 s for unmeasured parser and
+      # command costs. This is a planning allowance, not a measured combined run.
+      # Default CI scratch and cold/hosted whole-lane time are unmeasured; the
+      # existing 30-minute setup reserve is also an estimate. The projection is
+      # (1279.06 * 2.13 + 1800) * 1.3 = 5881.72 s, below the unchanged 100 minutes.
       # Meerkat reserves 100 additional local seconds for the context-deferral
       # witness and its real reachability/invariant controls.
       # The remaining group reserves another 10 local seconds for the
@@ -1044,6 +1059,7 @@ jobs:
         # Java ignores TMPDIR; runner.temp is available in step env, not job env.
         env:
           JAVA_TOOL_OPTIONS: ${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}
+          MEERKAT_GUARD_PREFIX_ARTIFACT_DIR: ${{ runner.temp }}/guard-prefix-failures-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}
         run: make machine-verify-exclusivity
 
       - name: Live context deferral witness controls
@@ -1070,6 +1086,14 @@ jobs:
           ./scripts/repo-cargo nextest run -p xtask --features machine-authority
           --lib mob_placed_completion_custody_ --no-tests=fail --test-threads=1
 
+      - name: Mob binding helper conformance controls
+        if: ${{ matrix.group == 'mob' }}
+        env:
+          JAVA_TOOL_OPTIONS: ${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}
+        run: >-
+          ./scripts/repo-cargo nextest run -p xtask --features machine-authority
+          --lib mob_binding_helpers_tlc_controls --no-tests=fail --test-threads=1
+
       - name: Placed-kickoff custody witness controls
         if: ${{ matrix.group == 'mob' }}
         env:
@@ -1093,6 +1117,15 @@ jobs:
         run: >-
           ./scripts/repo-cargo nextest run -p xtask --features machine-authority
           --lib detached_delivery_ --no-tests=fail --test-threads=1
+
+      - name: Retain failed optimized companion inputs
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: guard-prefix-failures-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}
+          path: ${{ runner.temp }}/guard-prefix-failures-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}/
+          if-no-files-found: ignore
+          retention-days: 7
 
   machine-verify-exclusivity-aggregate:
     name: Transition exclusivity TLC gate
@@ -1240,15 +1273,19 @@ jobs:
 
       # The rows take both binaries by name only; the switch fails a row
       # that would otherwise be skipped
-      # (scripts/ci-sdk-workgraph-audience-rows-selftest.mjs).
+      # (scripts/ci-sdk-workgraph-audience-rows-selftest.mjs). The suites'
+      # skill resources rows take the same rkat-rpc under a name of their own
+      # and have a switch of their own.
       - name: Python + TypeScript SDK tests
         env:
           MEERKAT_REQUIRE_WORKGRAPH_AUDIENCE_ROWS: "1"
+          MEERKAT_REQUIRE_SKILL_RESOURCES_ROWS: "1"
         run: |
           target_dir="$(./scripts/repo-cargo --print-env | sed -n 's/^CARGO_TARGET_DIR=//p')"
           [[ -n "${target_dir}" ]] || { echo "::error::the Cargo wrapper printed no target directory for the SDK suites' binaries"; exit 1; }
           export MEERKAT_WORKGRAPH_AUDIENCE_RPC="${target_dir}/debug/rkat-rpc"
           export MEERKAT_WORKGRAPH_AUDIENCE_SCENE="${target_dir}/debug/workgraph_audience_scene"
+          export MEERKAT_SKILL_RESOURCES_RPC="${MEERKAT_WORKGRAPH_AUDIENCE_RPC}"
           for binary in "${MEERKAT_WORKGRAPH_AUDIENCE_RPC}" "${MEERKAT_WORKGRAPH_AUDIENCE_SCENE}"; do
             [[ -x "${binary}" ]] || { echo "::error::the SDK suites' WorkGraph named audiences rows need ${binary}, which the build step did not leave"; exit 1; }
           done
@@ -1379,8 +1416,20 @@ jobs:
     needs: workspace-unit
     if: ${{ !cancelled() && !inputs.graph_only }}
     runs-on: ubuntu-24.04
+    # At Cargo's default of four jobs the job took 38.0 and 46.6 minutes on
+    # 2026-12-02 and 12-03 and 71.3 on 12-04, when a lint in one of the last
+    # targets failed it. Two jobs take up to twice that, 143 minutes, before
+    # any paging inside the memory limit of the step below; the limit leaves
+    # that 97 minutes.
+    timeout-minutes: 240
     env:
       RUSTC_WRAPPER: sccache
+      # At four jobs the 16 GB runner was shut down 8 to 10 minutes into
+      # `make lint` on 2026-12-05, 12-07, 12-09 and 12-10 (exit 143, while
+      # the workspace's large crates compiled four at a time) and was lost
+      # 53 to 54 minutes in on 12-06 and 12-08: six of the nine nights from
+      # 12-02 to 12-10. Two jobs keep at most two compilers alive.
+      CARGO_BUILD_JOBS: "2"
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -1414,8 +1463,16 @@ jobs:
           # pull-request lanes' sccache objects every night.
           cache-targets: "false"
 
+      # Through scripts/run-memory-limited, as the workspace unit lane above
+      # (its step comment says what the script does and why sccache's server
+      # is stopped first): two of this lane's compilers side by side can
+      # still need more than the runner's memory, and inside the limit they
+      # page, or one is killed and the step fails with its log, where the
+      # runner used to go with them.
       - name: Clippy (workspace, all features, all targets)
-        run: make lint
+        run: |
+          sccache --stop-server >/dev/null 2>&1 || true
+          bash scripts/run-memory-limited "Clippy" make lint
 
   feature-matrix:
     name: Feature matrix (lint + test)
@@ -1801,7 +1858,18 @@ jobs:
       # building its own copy of the heavy crates in its own target
       # directory, and the 16 GB runner lost the job every night from
       # 2026-10-05 (at about 70 minutes from 10-13, when the mob-family
-      # slots overlapped). Two slots of two jobs keep at most four alive.
+      # slots overlapped). Two slots of two jobs keep at most four alive,
+      # and still lost the runner on six of the nine nights from 2026-12-02
+      # to 12-10 (75 to 115 minutes in, 115 on three of them, about where
+      # the facade's build begins); the other three were a runner shut down
+      # 81.5 minutes in, a full disk and one pass.
+      # The step below now runs inside a memory limit, which is what keeps
+      # the runner. The slots stay at two: on 2026-12-03 the twelve crates
+      # from meerkat-tools on held both slots for 192 minutes and the 35
+      # before them for 101, so one slot needs 293 minutes only if four
+      # Cargo jobs build each crate twice as fast as two, 586 if no faster,
+      # and by an estimate of 1.3 to 1.5 times 390 to 450: past a hosted
+      # job's 360.
       MEERKAT_RELEASE_PACKAGING_JOBS: "2"
       CARGO_BUILD_JOBS: "2"
     steps:
@@ -1840,20 +1908,33 @@ jobs:
       - name: Check Rust release packaging
         # Without the workflow's CARGO_TARGET_DIR: the check then keeps its
         # per-crate package build directories under its own temporary
-        # directory and removes them before the link smoke. A
+        # directory, removes each crate's build output once its archive is
+        # written, and removes what is left before the link smoke. A
         # CARGO_TARGET_DIR is the caller's, and the check removes nothing
         # from it: run 46215863656 reached the smoke with 82655 MiB of those
         # directories on the disk and 2308 MiB free, and the smoke ended for
-        # lack of space. The temporary directory is on the same filesystem
-        # as the workspace (that run's readings), so the package builds keep
-        # the room they had. One more effect, on no build: the check's
-        # `cargo metadata` call through scripts/repo-cargo that names no
-        # target (scripts/crate-license-files.sh) now takes the wrapper's
-        # default one, an empty directory of this job under the runner's
-        # cache directory, which the wrapper creates.
+        # lack of space; run 47021155144 ended its last package build with
+        # "No space left on device", 84596 MiB in them and 366 MiB free. The
+        # temporary directory is on the same filesystem as the workspace
+        # (those runs' readings), so the package builds keep the room they
+        # had. One more effect, on no build: the check's `cargo metadata`
+        # call through scripts/repo-cargo that names no target
+        # (scripts/crate-license-files.sh) now takes the wrapper's default
+        # one, an empty directory of this job under the runner's cache
+        # directory, which the wrapper creates.
+        #
+        # Through scripts/run-memory-limited, as the workspace unit lane
+        # (its step comment says what the script does and why sccache's
+        # server is stopped first). The script's swap file takes up to
+        # 16 GiB of the disk the package builds use, which the per-crate
+        # removal more than gives back. A night whose two slots need more
+        # than the limit and the swap together loses one compiler: that
+        # crate's package build fails and the check names it, with the
+        # memory readings in the log and the summary.
         run: |
+          sccache --stop-server >/dev/null 2>&1 || true
           unset CARGO_TARGET_DIR
-          make check-rust-release-packaging
+          bash scripts/run-memory-limited "Release packaging" make check-rust-release-packaging
 
   audit:
     name: Security audit
@@ -1887,17 +1968,36 @@ jobs:
       # are meta/docs here), so the checkout needs all of it: a shallow
       # checkout cannot place the mirrored commit and fails as "lag unknown"
       # rather than report zero lag.
+      #
+      # Main's head, not the run's commit: the mirror follows main, and a
+      # run's own commit cannot hold the mirror that was made of it. On
+      # 2026-12-10 the mirror of 2626efda51 merged fourteen minutes after
+      # that night's run was started on it, and this job, checking the run's
+      # commit out two hours later, failed on a mirror that main already had.
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: main
           fetch-depth: 0
 
+      # While the publication workflow is disabled no push publishes the
+      # mirror, so a lag is that switch, not a publication that stalled: the
+      # check then prints the lag and "not checked: the publication workflow
+      # is disabled" as a notice and passes. This step reads the workflow's
+      # state (the workflow's `actions: read`) and switches nothing. Under
+      # `active`, under any other state and under a state it could not read
+      # (passed on as "unknown") the check holds as before.
       - name: Compare the mirrored commit with the main commits that changed meta/docs
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          state="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/publish-meta-docs.yml" --jq .state 2>/dev/null || true)"
+          echo "Publish Meta docs workflow state: ${state:-unknown}"
           python3 scripts/check-meta-docs-lag.py \
             --manifest docs/meta/_source.json \
-            --max-lag 0
+            --max-lag 0 \
+            --publication-state "${state:-unknown}"
 
   # Examples 034 and 035 are Cargo workspaces of their own: no workspace lane
   # compiles them, and ci.yml only checks their lock files. This job builds

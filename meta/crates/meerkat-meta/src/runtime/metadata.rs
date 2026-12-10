@@ -339,12 +339,16 @@ impl StoredMemberIdleRetireOverride {
 
 /// The visible tools of an identity's member as of its last build, which
 /// `meta/identity/resolved_tools` answers for a member Core holds Dormant
-/// without materializing it. Written from Core's report of each build, and
-/// from the member's live tools after a warm or after the publication that
-/// released a held build; a read never refreshes it. Kept in Meta's own record placements, which a
-/// rollback to an earlier Meta ignores: rows of the `meta_metadata` table
-/// (key `identity_tools/<identity>`) and, on a host store realm, a Meta
-/// document (`tools/...`).
+/// without materializing it. `meta/identity/warm` answers a member inside a
+/// run with the record the process that is asked remembers writing, never
+/// with one it reads from the store. Written from Core's report
+/// of each build, and from the member's live tools by a warm that finds the
+/// member idle and by the publication of a held build's tools, before that
+/// publication releases the build's hold; a read never refreshes it. Kept in
+/// Meta's own record placements, which a rollback to an earlier Meta
+/// ignores: rows of the `meta_metadata` table (key
+/// `identity_tools/<identity>`) and, on a host store realm, a Meta document
+/// (`tools/...`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IdentityToolRecord {
     pub mob_id: String,

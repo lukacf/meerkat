@@ -969,6 +969,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ExplicitResumeMemberOperationOwnerEnded`(agent_identity: AgentIdentity)
 
 ## Helpers
+- `mob_machine_placed_carrier_binding_active`(member_placement: Map<AgentIdentity, HostId>, current_binding_generations: Map<AgentIdentity, u64>, host_bind_phase: Map<HostId, HostBindPhase>, host_binding_generations: Map<HostId, u64>, agent_identity: AgentIdentity) -> `Bool`
+- `mob_machine_placed_carrier_binding_confirmed_revoked`(member_placement: Map<AgentIdentity, HostId>, current_binding_generations: Map<AgentIdentity, u64>, host_bind_phase: Map<HostId, HostBindPhase>, confirmed_revocations: Set<HostBindingGenerationTombstone>, agent_identity: AgentIdentity) -> `Bool`
 - `identity_reconcile_decision`(intent: IdentityAuthorityCondition, lease: IdentityLeaseCondition, replacement: IdentityReplacementCondition, external_binding_required: Bool, initial_delivery_required: Bool, session_creation_receipt: IdentityReceiptCondition, retirement_receipt: IdentityReceiptCondition, session: IdentitySessionCondition, runtime: IdentityResourceCondition, member: IdentityResourceCondition, external_binding_receipt: IdentityReceiptCondition, external_trust: IdentityExternalTrustCondition, external_ceremony: IdentityExternalCeremonyCondition, initial_delivery_receipt: IdentityReceiptCondition, initial_delivery: IdentityInitialDeliveryCondition, wiring: IdentityResourceCondition) -> `IdentityReconcileDecision`
 - `legacy_adoption_verdict`(is_entry: Bool, declared_entry: Bool, name_reserved: Bool, seated: Bool, observation_current: Bool, durable_identity_marker: Bool, own_identity_label: Bool, listed: Bool, intent_row: Bool, hosted: Bool, session_bound: Bool, retiring: Bool) -> `LegacyIdentityEntryAdoptionKind`
 - `identity_entry_verdict`(composition_authoritative: Bool, intent_managed: Bool, worker_holds_name: Bool, lifecycle_in_flight: Bool, seated: Bool, ever_created: Bool, placement: EntryPlacementKind, held_creation: Bool, profile_matches: Bool, migration_declared_from_current: Bool, session_memory_only: Bool, mode_matches: Bool, resume_role_moved: Bool, migration_declared_from_resume_role: Bool, preparation_required: Bool, record_only: Bool) -> `IdentityEntryVerdict`
@@ -1129,6 +1131,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `placed_completion_lifecycle_intent_matches_quiesce`
 - `placed_completion_lifecycle_intent_owns_no_adaptive_custody`
 - `placed_completion_custody_is_input_and_sequence_injective`
+- `kickoff_starting_excludes_pending_and_cancelled`
 - `placed_kickoff_custody_sets_are_disjoint`
 - `placed_kickoff_custody_is_identity_and_input_injective`
 - `retained_placed_kickoff_correlations_are_injective_and_live`
@@ -9795,6 +9798,27 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `placed_kickoff_custody_drained_for_host`
 - Emits: `HostRevoked`
 - To: `Running`
+
+### `RevokeHostNotRunningStopped`
+- From: `Stopped`
+- On: `RevokeHost`(host_id, binding_generation)
+- Guards:
+  - `host_tracked`
+  - `binding_generation_exact`
+  - `placed_kickoff_custody_drained_for_host`
+- Emits: `HostRevoked`
+- To: `Stopped`
+
+### `RevokeHostNotRunningCompleted`
+- From: `Completed`
+- On: `RevokeHost`(host_id, binding_generation)
+- Guards:
+  - `completed_only_under_destroy`
+  - `host_tracked`
+  - `binding_generation_exact`
+  - `placed_kickoff_custody_drained_for_host`
+- Emits: `HostRevoked`
+- To: `Completed`
 
 ### `RecoverOrdinaryHostBindRequestRunning`
 - From: `Running`

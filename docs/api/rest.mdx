@@ -1220,7 +1220,7 @@ Return the curated model catalog with provider profiles, capability metadata, an
 
 ```json Response (abbreviated)
 {
-  "contract_version": {"major": 0, "minor": 9, "patch": 21},
+  "contract_version": {"major": 0, "minor": 9, "patch": 22},
   "providers": [
     {
       "provider": "anthropic",
@@ -1254,7 +1254,7 @@ Returns runtime capabilities with status resolved against config.
 
 ```json Response (abbreviated)
 {
-  "contract_version": {"major": 0, "minor": 9, "patch": 21},
+  "contract_version": {"major": 0, "minor": 9, "patch": 22},
   "capabilities": [
     {
       "id": "sessions",
@@ -1331,6 +1331,35 @@ for example `removing [realm.global] would change the [governance] section a rea
   "details": { "type": "confinement_administration_required" }
 }
 ```
+
+A `PUT` or `PATCH` after which the document would hold a skill resource
+declaration (`skills.resources`) which is wrong without a look at the file
+system returns `400` with the same code, and nothing is written. The check
+reads the whole document the write would store, so the write need not state
+the declaration: while a document holds one (written by hand, for example),
+every `PUT` and `PATCH` is refused, whatever it changes, until a write takes
+the declaration out or it is taken out of the document by hand. `details`
+names the declaration and the reason, as the `data` of the same refusal does
+on JSON-RPC:
+
+```json
+{
+  "error": "Invalid config: skills.resources.shared_documents[1]: plugin root 'plugins/team' of a shared document is refused: it must be an absolute path (plugin_root_not_absolute)",
+  "code": "CONFIG_WRITE_REFUSED",
+  "details": {
+    "type": "skill_resource_declaration_refused",
+    "key": "skills.resources.shared_documents[1]",
+    "reason": "plugin_root_not_absolute"
+  }
+}
+```
+
+`key` is the configuration key of the first refused declaration; the index
+counts from zero in the list the write would store. `reason` is one of
+`no_skill`, `plugin_root_not_absolute`, `document_path_refused`,
+`listing_name_taken` and `too_many_shared_documents`. More reasons can be
+added: read an unknown one as a refusal of the named key. See
+[Declaring resources in configuration](/guides/skills#declaring-resources-in-configuration).
 
 ### GET /auth/profiles
 
@@ -1824,7 +1853,7 @@ envelope:
 
 | HTTP Status | Code | When |
 |-------------|------|------|
-| 400 | `BAD_REQUEST` | Invalid parameters, session ID mismatch, keep_alive without comms |
+| 400 | `BAD_REQUEST` | Invalid parameters, session ID mismatch, keep_alive without comms. Also a request body in which an object uses a key that begins with `$serde_json::private::`, a namespace the JSON layer keeps for itself, or whose arrays and objects nest more than 96 deep, counted from the body's own root: the request is refused before any route reads its body. A body longer than its route takes is answered by the route as too large, as before, and is read no further; where a host raises the body limit over the router, such a key or such nesting anywhere in a longer body ends the reading of the body with an error, and the request is answered `400` in plain text, its handler not run. On the two webhook routes the secret is asked for first, so a request without it is answered `401` with its body unread |
 | 400 | `CONFIG_WRITE_REFUSED` | A config write would administer `[governance]` or `[confinement]`; `details.type` names the section |
 | 401 | `UNAUTHORIZED` | Missing or invalid webhook secret |
 | 403 | `ORIGIN_NOT_ALLOWED` | The request carries an `Origin` that the realm's `[rest] allowed_origins` does not list, or a browser marks it `Sec-Fetch-Site: cross-site` and it carries no `Origin`. A client that sends no `Origin` header never meets it |

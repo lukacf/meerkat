@@ -139,11 +139,22 @@ with no build step. It is where an operation is actually run from.
 - **The runtime tells the model the truth about interrupted work.** A durable
   session commits twice per tool round. After `kill -9` in the middle of a
   tool batch the same run continues under the same run id. Every tool call
-  carries an idempotency key. A call that cannot safely be repeated, such as
-  a shell command that may already have run, is neither re-run silently nor
-  assumed finished: the model is told a restart interrupted it and the
-  outcome is uncertain, which hands the judgment to the party that can make
-  it. A deploy suspends a running turn and continues it.
+  carries an idempotency key, and a call of the interrupted round is made
+  again under the same key, so a tool whose effect must not happen twice
+  deduplicates on it. Three kinds of call are not made again, because no key
+  would make the repeat safe: a call whose process may have run, such as a
+  shell command; a message to another agent; and a detached job whose runner
+  cannot resume. The model is told that a restart interrupted them and that
+  their outcome is uncertain, which hands the judgment to the party that can
+  make it. Whether a process may have run is known from process custody
+  records, which Core keeps on Linux and macOS on a host whose agent factory
+  has a runtime root (the CLI, the RPC, REST and MCP servers, and Meerkat
+  Meta's HTTP and stdio gateways); a host without them (Windows, and a Rust
+  embedding that sets no runtime root, of which Meerkat Meta's library
+  runtime is one) makes an interrupted foreground shell command again. A
+  stdio gateway launched without a state directory keeps none either, and
+  continues no run after a restart. A deploy suspends a running turn and
+  continues it.
   `docs/guides/durable-runs.mdx`
 - **Standing members and teams.** An `AgentIdentity` survives restarts,
   redeploys and moves between hosts. Teams have role profiles, a wiring graph,
@@ -197,7 +208,8 @@ Follow one day through all four layers.
    answer this agent is allowed to see. *(Reach)*
 5. **A host dies in the middle of a tool batch.** The run continues under the
    same run id; the one shell command that may already have run is reported as
-   uncertain, not repeated. *(Run)*
+   uncertain, not repeated, because the host keeps process custody records.
+   *(Run)*
 6. **One finding calls for a change to a production setting.** The operation
    is held. *(Run)*
 7. **08:30, the on-call engineer opens the console.** "Needs you" shows the
@@ -239,8 +251,10 @@ parent's approval on their phone.
   whether their content is trusted.
 - The state of shared work is a ledger you read, not something you reconstruct
   from chat history.
-- A crash does not cost you the run, and you are told exactly which of your
-  calls has an uncertain outcome.
+- A crash does not cost you the run. A call that may already have run and
+  cannot safely be repeated is reported to you as uncertain (a shell command
+  where the host keeps process custody records); the other calls of the
+  interrupted round are made again under the same key.
 - What you may do is explicit, and a person's decision is a recorded fact.
 - If the work needs another standing colleague, you can ask for one.
 
@@ -860,8 +874,7 @@ release's product does not depend on (`require_ci_green`):
   a workflow whose `on:` names `pull_request_target` (GitHub blocks that
   event by default in a public repository with no Actions policy that allows
   it, so each run ends as a startup failure with no job; `pull_request` is
-  the event to use; the one workflow still started by it is the lint's one
-  named exception). That configuration may hold no ignore: the lint fails
+  the event to use). That configuration may hold no ignore: the lint fails
   on a `paths` or `ignore` entry in it, and a finding is settled in the
   workflow file. The events of `on:` and the configuration are read as
   lines, so each has one spelling and any other fails: an event as a plain
@@ -926,6 +939,19 @@ release's product does not depend on (`require_ci_green`):
   `CARGO_INCREMENTAL` says: without its dependency graph rustc numbers every
   task of that compilation afresh, and Clippy over that target passes a
   32-bit limit about an hour in (`assertion failed: value <= 0xFFFF_FF00`).
+  So the wrapper stays when a Clippy job is left without sccache (the
+  release could not be downloaded, or its server did not start): the setup
+  action empties `RUSTC_WRAPPER` only for a job whose wrapper is sccache
+  itself, and gives a job with a wrapper of its own a pass-through at
+  `SCCACHE_PATH` that runs each compiler command. The jobs that run the
+  planner's rows over its packages (`unit`, `integration`, `main-unit`,
+  `main-unit-rest`, `main-unit-archive-build`, `closure-check`) take the
+  same wrapper: it gives a build or a check of `meerkat-meta`'s library test
+  target rustc's dependency graph (`-C incremental`), without which that one
+  compilation passes the compiler's 32-bit task limit, and hands every other
+  crate to sccache unchanged. `meta-ci.yml`'s three unit part jobs (pull
+  requests only, hosted runners) keep sccache itself: that compilation with
+  the graph needs about 15 GiB.
 - `unit`: `nextest --lib --bins --profile ci-pr` (`fast` plus a 4-minute hung-test kill; a
   row names only the target kinds its packages have, so the binary-only
   rkat and surface-build-fixtures run `--bins`) for
@@ -1158,17 +1184,20 @@ release's product does not depend on (`require_ci_green`):
   and `wasm-timers` to the push (`example_web_wasm` false, named in
   `deferred_to_push`): the cold wasm build of the runtime's closure alone
   took about 20 minutes. On a push or dispatch `example-web` gets 100 minutes,
-  `integration` 110, `mcp-confinement-positive` 50 and `published-floor` 180
+  `integration` 150, `mcp-confinement-positive` 50 and `published-floor` 180
   (a pull request keeps 25, 30, 40 and 60), `feature-check` 120,
   `closure-check` 90 (120 for a
-  product's all-target part), `clippy` and
-  `closure-tests` 120 (a pull request's Clippy 90; a Clippy row that names
-  meerkat-meta and lints every target 300 on every event) and `main-unit`
+  product's all-target part), `rustdoc` 90, `clippy` 120 (a pull request's
+  Clippy 90; a Clippy row that names
+  meerkat-meta and lints every target 300 on every event), `closure-tests`
+  180 and `main-unit`
   300:
   caps sized from cold runs after a meerkat-core change or a release
-  version bump, which recompiles every workspace crate, and the published
+  version bump, which recompiles every workspace crate, the published
   floor's for the first push after a Core release, when no cache holds the
-  registry copies of the new version yet.
+  registry copies of the new version yet, and the rustdoc job's for a
+  product's row, which compiles the product's whole dependency graph
+  (55m57s on one push, cancelled at 60 minutes on the next).
 - `push: main` only (no budget): `main-unit` over the whole workspace (the
   unit lane's rows verbatim, then the rest of the workspace in packed
   shards; meerkat-mob's own lanes, its feature suites' included, are no rows
@@ -1213,8 +1242,10 @@ release's product does not depend on (`require_ci_green`):
   `product_evidence` lists each job of the attempt with its conclusion and
   product (the planner's `row_products` for matrix rows, a fixed table in
   `scripts/ci-product-evidence.mjs` for the other jobs, the gate's flagged
-  lanes and plan errors), so a release whose product depends on none of the
-  rows that did not succeed can still use a failed run, or one that
+  lanes and plan errors), and each row of the plan that the attempt's job
+  listing lacks as a row that did not run, so a release whose product
+  depends on none of the rows that did not succeed or did not run can still
+  use a failed run, or one that
   concluded cancelled at a row's time cap (see `require_ci_green` below). A
   release gate judges that evidence with the release commit's first parent's
   copy of the script, told the commit's changes against that parent (`git
@@ -1264,14 +1295,19 @@ actions in the digest-pinned `MEERKAT_BUILDBUDDY_CI_IMAGE` and the next run is
 warm. Every change of `MEERKAT_BUILDBUDDY_CI_IMAGE` starts that cache cold
 again: the image digest is part of the platform's action keys. The full
 nightly set is:
-`workspace-unit` (`make test-unit`), `workspace-int` (the integration-fast
+`workspace-unit` (`make test-unit` with one Cargo job, through
+`scripts/run-memory-limited`), `workspace-int` (the integration-fast
 tests of `make test-int` as rows, planned by `workspace-int-plan` and
 accounted for by `workspace-int-aggregate`),
 `e2e-fast`, `dense-topology` (`mob-dense-topology.yml`),
 `machine-verify` (bounded TLC, including every non-skipped composition
-witness with its completion proof), `machine-verify-deep` (`make
+witness with its completion proof, under a 2400 s per-run cap,
+`TLC_RUN_CAP_SECS`, and a 150-minute job limit; the manual job of
+`cargo.yml` has the same two values, and the xtask row
+`cargo_diagnostic_workflow_preserves_the_full_gate_set` holds them equal),
+`machine-verify-deep` (`make
 machine-verify-deep-compositions`: Deep TLC over the compositions that fit
-the 900 s per-run cap; a capped run fails as TLC INCOMPLETE; then the
+the 900 s per-run cap, xtask's default; a capped run fails as TLC INCOMPLETE; then the
 AuthMachine source-credential publication audit with `--whole-domain`, over
 the whole domains of the restore inputs its CI profile samples),
 `machine-verify-exclusivity` (`make machine-verify-exclusivity`, a lane apart
@@ -1288,11 +1324,17 @@ ignored real-shell rows against the one Nushell release
 row that needs Nushell and finds no `nu` fails; no gate reads its result),
 `gcp-buildbuddy`
 (`buildbuddy.yml` in `full-fresh` mode: the whole Bazel graph), plus the
-existing `lint` (clippy `--all-targets`), `lint-feature-matrix`,
+existing `lint` (clippy `--all-targets`, with two Cargo jobs, through
+`scripts/run-memory-limited`), `lint-feature-matrix`,
 `test-feature-matrix`, `test-minimal`, `test-surface-modularity`,
 `stack-budget-release`, `e2e-system`, `test-sdk-web`, `wasm-contract`,
-`check-rust-release-packaging`, the cargo-deny sweep, the Meta docs mirror
-lag check (`meta-docs-lag`), and two jobs no gate reads: `example-standalone`
+`check-rust-release-packaging` (through `scripts/run-memory-limited`, with
+`CARGO_TARGET_DIR` unset: the check then builds under a temporary directory
+of its own and removes each crate's build output once its archive is
+written; with a caller's `CARGO_TARGET_DIR` that removal does not run), the
+cargo-deny sweep, the Meta docs mirror
+lag check (`meta-docs-lag`: it reads main's tree, and while the publication
+workflow is disabled it reports the lag as a notice and passes), and two jobs no gate reads: `example-standalone`
 (the standalone example workspaces 034 and 035) and `meta-example-006` (Meta
 example pack 006's keyless script).
 
@@ -1343,7 +1385,13 @@ their lane passes; the trailing ones are added afterwards, add-only, with the
 complete manifest and the Homebrew formula.
 The Windows cross-build takes one Cargo job per 7 GiB of the runner's memory
 (two on a 16 GB hosted runner) and runs through `scripts/run-memory-limited`,
-as the published-floor builds of the Meta and Connect release workflows do:
+as the published-floor builds of the Meta and Connect release workflows and
+three nightly jobs do (`workspace-unit`, `lint` and
+`check-rust-release-packaging`, each after `sccache --stop-server`, so that
+no compile runs in a server outside the limit; the xtask row
+`nightly_memory_limited_lanes_stop_sccache_first_and_cannot_fail_softly`
+holds that line, and that none of the three steps or their jobs continues
+on error):
 the script tops swap up to 16 GiB, moves the build into a control group that
 may hold the machine's memory less 2 GiB, so that a build that outgrows the
 runner pages or fails with its log and does not take the runner with it, and
@@ -1449,6 +1497,7 @@ Installed via `make install-hooks`. Two stages:
 
 **On commit** (`pre-commit`):
 - `repo-cargo fmt --all`
+- `node scripts/fmt-included-sources.mjs` (rustfmt of the Rust sources a crate mounts with `include!`, which `cargo fmt` never visits: it goes from each crate's root through `mod` declarations only. The script names those sources and stops, before it formats anything, when a mounted source is missing from its list or a listed one is mounted no more. It runs when the commit touches a Rust source, the root `Cargo.toml` or the script; `make fmt` runs it too)
 - `node scripts/precommit-build-hook.mjs` (runs `scripts/generate-bazel-rust-builds.mjs` to regenerate Bazel rust build metadata when the staged changes, deletions included, touch Cargo metadata, a Rust source under `crates/` or `tests/`, or a generator input; about 5 s. It refuses the commit while a Rust file under `crates/` or `tests/` is not in the index, since the generator would read it from disk)
 - `scripts/sync-meerkat-dogma-skill-docs.sh` (syncs dogma docs into the skill)
 - `scripts/gpt-live-scrub-provider-stream check` (on a staged `tests/integration/fixtures/gpt_live_replay/*.jsonl`: a recorded gpt-live provider stream must be scrubbed of credentials, SDP, host details and voice audio)
@@ -1458,6 +1507,7 @@ duplicated is the authority; heavy lanes are CI's, below):
 - Secret detection (gitleaks)
 - Trailing whitespace, end-of-file, YAML/TOML validation, merge conflict check, large file check
 - `repo-cargo fmt --all -- --check`
+- `node scripts/fmt-included-sources.mjs --check` (the same check for the Rust sources mounted with `include!`, on a push that touches a Rust source, the root `Cargo.toml` or the script; `make fmt-check` runs it too, and `scripts/fmt-included-sources-selftest.mjs`, in `make ci-lanes-selftest`, holds the script's list check to its contract)
 - `scripts/sync-meerkat-dogma-skill-docs.sh --check` (verify-only, on every push: a skill copy of the dogma docs that differs from the canonical ones fails the push)
 - `scripts/pre-push-audit-generated-headers.sh`
 - `scripts/pre-push-bridge-no-responsestatus.sh` (thin wrapper over `xtask bridge-classifier`)
@@ -1478,7 +1528,7 @@ the deterministic gate's lib tests under
 the workspace's unified features, which only nightly's workspace unit lane runs:
 - `machine-codegen-drift` / `machine-codegen-verify`: `scripts/pre-push-machines.sh --codegen-only|--verify-only` (machine and protocol codegen under the clean-tree contract; the canonical TLC lane). CI: the `ratchets` job's `machine-check-drift`/`protocol-check-drift` and the `tlc-audits` shards on a machine-authority change; the `machine-verify --all` sweep nightly and on the release gate
 - `cargo-test`: `scripts/pre-push-unit.sh` (deterministic Cargo/nextest gate: when fresh execution is needed, runs workspace unit, integration-fast, HeadCanonical cold-restart, and `e2e-fast` lanes; serializes identical source evidence and retries a timed-out lane once. `MEERKAT_BUILDBUDDY` does not switch this hook's backend). CI: the pull request's unit lanes for the changed packages, the push's `main-unit` and `closure-tests` rows, nightly's workspace unit lane
-- `release-test-code-guards-contract`, `release-doctor-workflow-contract`, `release-find-prebuild-contract`, `release-standalone-gate-contract`, `macos-x86-release-binary-check-contract`, `release-sqlite-profile-check-contract`, `release-registration-check-contract`, `release-asset-provenance-contract`: CI's `Format + governance` job runs these on every pull request (the registration check's contract test as a section of `scripts/test-release-doctor-workflow-contract.sh`, not as a step of its own; another section of it runs `scripts/test_run_memory_limited.py`, the contract of `scripts/run-memory-limited`, through which the Windows cross-build and the published-floor builds of Meta and Connect run)
+- `release-test-code-guards-contract`, `release-doctor-workflow-contract`, `release-find-prebuild-contract`, `release-standalone-gate-contract`, `macos-x86-release-binary-check-contract`, `release-sqlite-profile-check-contract`, `release-registration-check-contract`, `release-asset-provenance-contract`: CI's `Format + governance` job runs these on every pull request (the registration check's contract test as a section of `scripts/test-release-doctor-workflow-contract.sh`, not as a step of its own; another section of it runs `scripts/test_run_memory_limited.py`, the contract of `scripts/run-memory-limited`, through which the Windows cross-build, the published-floor builds of Meta and Connect and three nightly jobs run)
 
 The manual deterministic gate's source-test cache uses a source fingerprint that excludes
 root `Cargo.lock` and `MODULE.bazel.lock`. On a lock-only cache hit, the current
@@ -1725,7 +1775,7 @@ despite the error is skipped as published.
 - **Never hand-maintain a second list of workspace crates** - `scripts/release-rust-crates.sh` is the one hand-ordered enumeration; the patch config derives from it and `make check-rust-release-config` fails when the documented order, count, or patch map disagrees
 - **Never write a bare crate count in this file that nothing derives** - `make check-rust-release-config` rejects any `N crates` / `N path deps` claim it cannot bind to a computed quantity. Register the new claim in `documented_count_claim_errors` (`scripts/check_rust_release_packaging.py`) alongside the artifact that owns the number, or write it as an approximation with a leading `~`. Release crate count and internal path-dep count are different facts with different owners; they are not interchangeable even when they happen to be equal
 - **Never size a thread stack in a host binary or bypass the budget with `#[tokio::main]`** - every Core host binary and meerkat-connect's main run through `meerkat_runtime::host_stack::run_host` on the one documented 8 MiB default budget (`HOST_WORKER_STACK_BUDGET`); `rkat-rpc` makes the same budget call itself (`HostStackBudget::from_env(..).run(..)`), so that it also reads its legacy variable `RKAT_RPC_WORKER_STACK_BYTES`. A deep frame is fixed with `meerkat_runtime::stack_relief`, not a bigger stack. The debug canary `rpc_dispatch_path_fits_debug_worker_stack_budget` (4 MiB) and nightly `make stack-budget-release` (1 MiB release) pin the numbers. Off that budget as the tree stands, which is a fact of the tree and no ground for another: Meta's two gateways and Connect's toolkit gateway build their own multi-thread runtime with a 16 MiB thread stack (`gateway_tokio_runtime` in `meta/crates/meerkat-meta/src/gateway_composition.rs`) and mark its threads themselves
-- **A host that builds its own multi-thread tokio runtime passes `meerkat_runtime::host_stack::mark_runtime_thread` as the builder's `on_thread_start`** - a thread that waits for a durable write of an operations registry hands its worker back to the runtime only where the runtime's threads carry that mark; `meerkat_runtime::host_stack::run_host`, the two internal runtimes (the runtime-loop serving runtime and the machine cleanup runtime) and Meta's gateways set it themselves, and without it each such wait keeps its worker and Meerkat logs one warning the first time that happens
+- **A host that builds its own multi-thread tokio runtime passes `meerkat_runtime::host_stack::mark_runtime_thread` as the builder's `on_thread_start`** - a thread that waits for a durable write of an operations registry hands its worker back to the runtime only where the runtime's threads carry that mark; `meerkat_runtime::host_stack::run_host`, the two internal runtimes (the runtime-loop serving runtime and the machine cleanup runtime) and Meta's gateways set it themselves (Connect's toolkit gateway too, through the builder of Meta's gateways), and without it each such wait keeps its worker and Meerkat logs one warning the first time that happens
 - **Use cargo-release for releases** - the configured `./scripts/repo-cargo release patch --execute` flow handles version projections, changelog stamping, schema/codegen refresh, BuildBuddy metadata, and parity verification through the release hook. Never manually bump versions or create tags; also satisfy the exact-tree CI and semver-readiness prerequisites above
 
 ## Testing with Multiple Providers

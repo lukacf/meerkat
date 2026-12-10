@@ -18,7 +18,8 @@
 //!   works, the other is listed broken with the refusal, and retiring it
 //!   leaves the first as it was;
 //! * at a restart the member whose endpoint is recorded holds the place
-//!   ahead of a declared member that was never built;
+//!   ahead of a declared member that was never built, after a gateway that
+//!   was stopped and after one that was killed;
 //! * a single member on a fixed address keeps its peer id and address across
 //!   a restart (the twin the refusal must not disturb).
 //!
@@ -584,6 +585,21 @@ impl Gateway {
             self.stderr_tail()
         );
     }
+
+    /// End this gateway as a host failure ends it: its process is killed
+    /// where it stands. No shutdown is asked of it, and nothing is written to
+    /// its stdin or closed on it before the process is gone, so nothing tells
+    /// the gateway to stop: its mob is not stopped and stays Running in its
+    /// journal.
+    fn kill_and_reap(mut self) {
+        self.child.kill().expect("kill the gateway");
+        let status = self.child.wait().expect("wait for the killed gateway");
+        assert!(
+            !status.success(),
+            "[{}] a killed rpc_gateway does not exit with success: {status}",
+            self.label
+        );
+    }
 }
 
 impl Drop for Gateway {
@@ -990,11 +1006,43 @@ fn a_roster_of_two_socket_members_starts_with_one_member_and_the_other_broken() 
     gateway.shutdown_and_reap();
 }
 
-/// At a restart the member whose endpoint is recorded is restored and holds
-/// the place again, whichever of the declared members it is, and the other
-/// stays broken with nothing of the holder in its reason.
-#[test]
-fn at_a_restart_the_member_with_the_recorded_endpoint_holds_the_place() {
+/// How a restart row ends its first gateway.
+#[derive(Clone, Copy)]
+enum FirstGatewayEnds {
+    /// With `meta/shutdown`: the mob is stopped, and the next start lifts it.
+    Stopped,
+    /// With a kill of its process ([`Gateway::kill_and_reap`]): the mob stays
+    /// Running in its journal, and the next start restores the members the
+    /// mob had, side by side.
+    Killed,
+}
+
+impl FirstGatewayEnds {
+    /// The labels of the row's first gateway and of the one started again.
+    fn labels(self) -> [&'static str; 2] {
+        match self {
+            Self::Stopped => ["recorded-1", "recorded-2"],
+            Self::Killed => ["killed-1", "killed-2"],
+        }
+    }
+
+    fn end(self, gateway: Gateway) {
+        match self {
+            Self::Stopped => gateway.shutdown_and_reap(),
+            Self::Killed => gateway.kill_and_reap(),
+        }
+    }
+}
+
+/// A roster of two members on a fixed port. The first gateway builds one
+/// member and refuses the other before its build; once both are listed so,
+/// and the built member's endpoint is answered, it ends as `ends` says. The
+/// gateway started again on the same state restores the member whose
+/// endpoint is recorded, whichever of the declared members it is, and that
+/// member holds the place again; the other stays broken with nothing of the
+/// holder in its reason.
+fn the_member_with_the_recorded_endpoint_holds_the_place(ends: FirstGatewayEnds) {
+    let [before, after] = ends.labels();
     on_a_fixed_port(|address| {
         let state = tempfile::tempdir().expect("state dir");
         let roster = ["alice", "zed"];
@@ -1002,7 +1050,7 @@ fn at_a_restart_the_member_with_the_recorded_endpoint_holds_the_place() {
             members.iter().filter(|(_, listed)| listed == state).count()
         };
 
-        let mut first = boot_with("recorded-1", state.path(), address, Some(&roster));
+        let mut first = boot_with(before, state.path(), address, Some(&roster));
         let asked: Vec<Value> = roster.iter().map(|identity| first.warm(identity)).collect();
         let members = first.members_once_on_a_fixed_port(
             &format!("one member is built and the other refused (asked: {asked:?})"),
@@ -1013,9 +1061,9 @@ fn at_a_restart_the_member_with_the_recorded_endpoint_holds_the_place() {
         let holder = the_one(&members, "active");
         let refused = the_one(&members, "broken");
         let holder_info = first.peer_info(&holder);
-        first.shutdown_and_reap();
+        ends.end(first);
 
-        let mut gateway = boot_with("recorded-2", state.path(), address, Some(&roster));
+        let mut gateway = boot_with(after, state.path(), address, Some(&roster));
         // The member that was not built is asked for first.
         let asked = [gateway.warm(&refused), gateway.warm(&holder)];
         gateway.members_once_on_a_fixed_port(
@@ -1043,6 +1091,23 @@ fn at_a_restart_the_member_with_the_recorded_endpoint_holds_the_place() {
         gateway.shutdown_and_reap();
         Ok(())
     });
+}
+
+/// At a restart the member whose endpoint is recorded is restored and holds
+/// the place again, whichever of the declared members it is, and the other
+/// stays broken with nothing of the holder in its reason.
+#[test]
+fn at_a_restart_the_member_with_the_recorded_endpoint_holds_the_place() {
+    the_member_with_the_recorded_endpoint_holds_the_place(FirstGatewayEnds::Stopped);
+}
+
+/// Twin: the first gateway is killed instead of stopped. The gateway started
+/// again finds its mob Running and restores the mob's members side by side;
+/// there too the member whose endpoint is recorded holds the place again and
+/// the member that was never built stays broken.
+#[test]
+fn after_a_kill_the_member_with_the_recorded_endpoint_holds_the_place() {
+    the_member_with_the_recorded_endpoint_holds_the_place(FirstGatewayEnds::Killed);
 }
 
 /// Twin: a single member on a fixed address, with no second member asked for.

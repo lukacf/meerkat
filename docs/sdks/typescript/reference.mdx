@@ -625,6 +625,16 @@ the complete payload as fields on the event. A missing event type or a malformed
 payload for a handwritten parser case is preserved as `MalformedEvent`
 (`type: "malformed_event"`).
 
+`@rkat/web` refuses the same case with the same code. `Session.pollEvents()`,
+`Session.subscribe()`, a member's `subscribe()`, `Mob.subscribeMemberEvents()`
+and `Mob.subscribeEvents()` throw its `MeerkatError` with code
+`UNKNOWN_EVENT_TYPE` for a `type` outside the inventory. Before 0.9.23 they
+threw a plain `Error` with the same message. `@rkat/web` hands every type of
+the inventory on as the generated event, so it has no `UnknownEvent` and no
+`MalformedEvent`. An event without a `type`, and a `skills_resolved` or
+`skill_resolution_failed` event whose payload fails its structural checks,
+still throw a plain `Error` without a code.
+
 The current inventory includes `server_tool_content`, all four
 `model_fallback_*` events, `transcript_rewrite_audit_receipt_committed`,
 `boundary_append_applied`, and `boundary_appends_discarded`. These currently
@@ -1180,7 +1190,7 @@ source UUID explicitly when multiple sources provide that name.
 
 ```typescript
 import { CONTRACT_VERSION } from "@rkat/sdk";
-console.log(CONTRACT_VERSION);  // "0.9.21"
+console.log(CONTRACT_VERSION);  // "0.9.22"
 ```
 
 - While the major version is `0`, minor versions must match exactly between SDK and server.

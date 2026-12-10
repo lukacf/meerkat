@@ -10,6 +10,8 @@
 // helper only they use is unused in that build alone. Every other build
 // keeps the lints: a build without `unit-split`, and a build with every
 // feature (Clippy's), which compiles every part.
+// Where a file's last test module is another part's, only items follow an
+// earlier one in that build alone: `clippy::items_after_test_module` there.
 #![cfg_attr(
     all(
         feature = "unit-split",
@@ -19,7 +21,7 @@
             feature = "unit-part-3"
         ))
     ),
-    allow(unused_imports, dead_code)
+    allow(unused_imports, dead_code, clippy::items_after_test_module)
 )]
 
 pub(crate) mod boxed_future;
@@ -86,6 +88,7 @@ pub mod governance;
 pub(crate) mod host_blob_stores;
 pub mod host_store;
 pub(crate) mod host_store_documents;
+pub(crate) mod host_tool_call;
 pub(crate) mod hosted_mob_state;
 pub mod http_auth;
 pub mod http_console;
@@ -124,6 +127,7 @@ pub(crate) mod private_owners;
 pub mod process;
 pub mod protocol;
 pub mod public_live_config;
+pub mod reserved_json_keys;
 pub mod rpc;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod rpc_gateway;
@@ -232,6 +236,11 @@ pub use console_aggregator::{
     SourceIngestionEffect, SourceIngestionState, SourceIngestionTransition, SqliteConsoleLogStore,
     stock_console_visibility_policy,
 };
+pub use console_aggregator::{
+    CONSOLE_LOG_PRUNED_FRAME_KIND, ConsoleLogPrune, ConsoleLogPruneMarker, ConsoleLogPruned,
+    ConsoleLogRetention, ConsoleLogRetentionError, ConsoleLogRetentionMode, ConsoleLogRetentionRun,
+    retention_keeps as console_log_retention_keeps,
+};
 pub use console_audit::ConsoleAuditLimits;
 pub use console_config::{
     ConsoleActionsUiConfig, ConsoleAgentBadgeConfig, ConsoleAgentListConfig,
@@ -294,7 +303,7 @@ pub use identity_first::{
     AgentMemoryOperatorScope, AgentMemoryPerTurnInjection, AgentMemoryProvider,
     AgentMemoryRecallFailurePolicy, AgentMemoryRecallRequest, AgentMemoryRecord,
     AgentMemoryRuntimeInjector, AgentMemorySelection, AuthoredWriteReceipt, MEMORY_TOOL_NAME,
-    NewAgentMemory,
+    NewAgentMemory, RecordReviewBy, ReviewByOutcome,
 };
 pub use live_contracts::{
     ActiveLiveChannelHandle, ExperimentalLiveChannelStatus, FeatureCapability,

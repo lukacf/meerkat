@@ -3447,6 +3447,46 @@ macro_rules! mob_catalog_machine_dsl {
             ExplicitResumeMemberOperationOwnerEnded { agent_identity: AgentIdentity },
         }
 
+        // The same symbolic definitions drive Rust, TLA and the guard
+        // checker. A missing host phase is not Bound; a retained tombstone
+        // can authorize cleanup in that state, but never active-carrier work.
+        helper mob_machine_placed_carrier_binding_active(
+            member_placement: Map<AgentIdentity, HostId>,
+            current_binding_generations: Map<AgentIdentity, u64>,
+            host_bind_phase: Map<HostId, Enum<HostBindPhase>>,
+            host_binding_generations: Map<HostId, u64>,
+            agent_identity: AgentIdentity
+        ) -> bool {
+            if member_placement.contains_key(agent_identity) {
+                host_bind_phase.get_copied(member_placement.get_cloned(agent_identity).get("value")) == Some(HostBindPhase::Bound)
+                && current_binding_generations.contains_key(agent_identity)
+                && current_binding_generations.get_copied(agent_identity).get("value") > 0
+                && host_binding_generations.get_copied(member_placement.get_cloned(agent_identity).get("value"))
+                    == current_binding_generations.get_copied(agent_identity)
+            } else {
+                false
+            }
+        }
+
+        helper mob_machine_placed_carrier_binding_confirmed_revoked(
+            member_placement: Map<AgentIdentity, HostId>,
+            current_binding_generations: Map<AgentIdentity, u64>,
+            host_bind_phase: Map<HostId, Enum<HostBindPhase>>,
+            confirmed_revocations: Set<HostBindingGenerationTombstone>,
+            agent_identity: AgentIdentity
+        ) -> bool {
+            if member_placement.contains_key(agent_identity) && current_binding_generations.contains_key(agent_identity) {
+                current_binding_generations.get_copied(agent_identity).get("value") > 0
+                && host_bind_phase.get_copied(member_placement.get_cloned(agent_identity).get("value")) != Some(HostBindPhase::Bound)
+                && confirmed_revocations.contains(mob_machine_host_binding_generation_tombstone(
+                    member_placement.get_cloned(agent_identity).get("value"),
+                    current_binding_generations.get_copied(agent_identity).get("value")
+                ))
+            } else {
+                false
+            }
+        }
+
         // One total, pure classifier over desired authority, lease ownership,
         // and fresh observed realization. The ordering is deliberately
         // resource-local: an unavailable later resource cannot stall an
@@ -5831,6 +5871,12 @@ macro_rules! mob_catalog_machine_dsl {
                         || left.generation != right.generation
                         || left.fence_token != right.fence_token
                         || left.input_id != right.input_id)))
+        }
+
+        invariant kickoff_starting_excludes_pending_and_cancelled {
+            for_all(identity in self.member_kickoff_starting,
+                self.member_kickoff_pending.contains(identity) == false
+                && self.member_kickoff_cancelled.contains(identity) == false)
         }
 
         invariant placed_kickoff_custody_sets_are_disjoint {
@@ -20568,6 +20614,115 @@ macro_rules! mob_catalog_machine_dsl {
                 self.host_live_endpoints.remove(host_id);
             }
             to Running
+            emit HostRevoked { host_id: host_id, binding_generation: binding_generation }
+        }
+
+        // The same revoke in a mob that is not running. A stopped or a
+        // completed mob keeps its bound hosts, and its destroy revokes every
+        // one of them before DestroyFromAny, which takes those phases. A
+        // stopped mob also takes a revoke of its own: an operator's, or the
+        // one its start takes up again. A completed mob takes one only once
+        // its destroy is admitted ("completed_only_under_destroy"): its
+        // history holds no revoke after the completion otherwise, and the
+        // shell refuses such a revoke before anything is written or sent.
+        // The shell applies this input after the host's own terminal
+        // receipt, so a phase that cannot take it leaves the revoke's
+        // outcome uncertain. The other guards, the update and the effect are
+        // RevokeHost's, written again because the published arm keeps its
+        // name; each arm stays in its phase. A change to RevokeHost is a
+        // change to both arms.
+        //
+        // The two arms are written out. One body for both phases with the
+        // destroy guard as `phase != Completed || destroy_admitted` reads
+        // right in the kernel and wrong in the lowered model: a phase term
+        // inside a disjunction is dropped there, and the model would then
+        // ask a stopped mob for an admitted destroy as well.
+        transition RevokeHostNotRunningStopped {
+            on input RevokeHost { host_id, binding_generation }
+            guard { self.lifecycle_phase == Phase::Stopped }
+            guard "host_tracked" {
+                self.host_bind_phase.contains_key(host_id) == true
+                || self.replacement_host_bind_endpoints.contains_key(host_id) == true
+            }
+            guard "binding_generation_exact" {
+                self.host_binding_generations.get_copied(host_id) == Some(binding_generation)
+                || self.replacement_host_binding_generations.get_copied(host_id) == Some(binding_generation)
+            }
+            guard "placed_kickoff_custody_drained_for_host" {
+                mob_machine_placed_kickoff_custody_absent_for_host(
+                    self.pending_placed_kickoff_outcomes,
+                    self.resolved_placed_kickoff_outcomes,
+                    host_id)
+            }
+            update {
+                self.confirmed_host_binding_revocations.insert(mob_machine_host_binding_generation_tombstone(host_id, binding_generation));
+                self.replacement_host_bind_endpoints.remove(host_id);
+                self.replacement_host_binding_generations.remove(host_id);
+                self.mob_hosts.remove(host_id);
+                self.host_public_keys.remove(host_id);
+                self.host_endpoints.remove(host_id);
+                self.host_authority_epochs.remove(host_id);
+                self.host_binding_generations.remove(host_id);
+                self.host_bind_phase.remove(host_id);
+                self.host_protocol_min.remove(host_id);
+                self.host_protocol_max.remove(host_id);
+                self.host_engine_versions.remove(host_id);
+                self.host_durable_sessions.remove(host_id);
+                self.host_autonomous_members.remove(host_id);
+                self.host_hard_cancel_member.remove(host_id);
+                self.host_tracked_input_cancel.remove(host_id);
+                self.host_memory_store.remove(host_id);
+                self.host_mcp.remove(host_id);
+                self.host_resolvable_providers.remove(host_id);
+                self.host_approval_forwarding.remove(host_id);
+                self.host_live_endpoints.remove(host_id);
+            }
+            to Stopped
+            emit HostRevoked { host_id: host_id, binding_generation: binding_generation }
+        }
+
+        transition RevokeHostNotRunningCompleted {
+            on input RevokeHost { host_id, binding_generation }
+            guard { self.lifecycle_phase == Phase::Completed }
+            guard "completed_only_under_destroy" { self.destroy_admitted == true }
+            guard "host_tracked" {
+                self.host_bind_phase.contains_key(host_id) == true
+                || self.replacement_host_bind_endpoints.contains_key(host_id) == true
+            }
+            guard "binding_generation_exact" {
+                self.host_binding_generations.get_copied(host_id) == Some(binding_generation)
+                || self.replacement_host_binding_generations.get_copied(host_id) == Some(binding_generation)
+            }
+            guard "placed_kickoff_custody_drained_for_host" {
+                mob_machine_placed_kickoff_custody_absent_for_host(
+                    self.pending_placed_kickoff_outcomes,
+                    self.resolved_placed_kickoff_outcomes,
+                    host_id)
+            }
+            update {
+                self.confirmed_host_binding_revocations.insert(mob_machine_host_binding_generation_tombstone(host_id, binding_generation));
+                self.replacement_host_bind_endpoints.remove(host_id);
+                self.replacement_host_binding_generations.remove(host_id);
+                self.mob_hosts.remove(host_id);
+                self.host_public_keys.remove(host_id);
+                self.host_endpoints.remove(host_id);
+                self.host_authority_epochs.remove(host_id);
+                self.host_binding_generations.remove(host_id);
+                self.host_bind_phase.remove(host_id);
+                self.host_protocol_min.remove(host_id);
+                self.host_protocol_max.remove(host_id);
+                self.host_engine_versions.remove(host_id);
+                self.host_durable_sessions.remove(host_id);
+                self.host_autonomous_members.remove(host_id);
+                self.host_hard_cancel_member.remove(host_id);
+                self.host_tracked_input_cancel.remove(host_id);
+                self.host_memory_store.remove(host_id);
+                self.host_mcp.remove(host_id);
+                self.host_resolvable_providers.remove(host_id);
+                self.host_approval_forwarding.remove(host_id);
+                self.host_live_endpoints.remove(host_id);
+            }
+            to Completed
             emit HostRevoked { host_id: host_id, binding_generation: binding_generation }
         }
 
@@ -42119,21 +42274,6 @@ macro_rules! mob_catalog_machine_dsl {
                 .all(|obligation| obligation.agent_identity != *agent_identity)
         }
 
-        fn mob_machine_placed_carrier_binding_active(
-            member_placement: &std::collections::BTreeMap<AgentIdentity, HostId>,
-            current_binding_generations: &std::collections::BTreeMap<AgentIdentity, u64>,
-            host_bind_phase: &std::collections::BTreeMap<HostId, HostBindPhase>,
-            host_binding_generations: &std::collections::BTreeMap<HostId, u64>,
-            agent_identity: &AgentIdentity,
-        ) -> bool {
-            let Some(host) = member_placement.get(agent_identity) else {
-                return false;
-            };
-            host_bind_phase.get(host) == Some(&HostBindPhase::Bound)
-                && current_binding_generations.get(agent_identity).is_some_and(|generation| {
-                    *generation > 0 && host_binding_generations.get(host) == Some(generation)
-                })
-        }
 
         fn mob_machine_host_binding_generation_tombstone(
             host_id: &HostId,
@@ -42145,26 +42285,6 @@ macro_rules! mob_catalog_machine_dsl {
             }
         }
 
-        fn mob_machine_placed_carrier_binding_confirmed_revoked(
-            member_placement: &std::collections::BTreeMap<AgentIdentity, HostId>,
-            current_binding_generations: &std::collections::BTreeMap<AgentIdentity, u64>,
-            host_bind_phase: &std::collections::BTreeMap<HostId, HostBindPhase>,
-            confirmed_revocations: &std::collections::BTreeSet<HostBindingGenerationTombstone>,
-            agent_identity: &AgentIdentity,
-        ) -> bool {
-            let Some(host) = member_placement.get(agent_identity) else {
-                return false;
-            };
-            let Some(generation) = current_binding_generations.get(agent_identity) else {
-                return false;
-            };
-            *generation > 0
-                && host_bind_phase.get(host) != Some(&HostBindPhase::Bound)
-                && confirmed_revocations.contains(&HostBindingGenerationTombstone {
-                    host_id: host.clone(),
-                    binding_generation: *generation,
-                })
-        }
 
         fn mob_machine_placed_cleanup_obligation(
             agent_identity: &AgentIdentity,
@@ -46416,3 +46536,11 @@ mod origin_custody_guard_tests {
         index > 0 && (chars[index - 1].is_alphanumeric() || chars[index - 1] == '_')
     }
 }
+
+#[cfg(test)]
+#[path = "mob_binding_helpers_tests.rs"]
+mod binding_helper_tests;
+
+#[cfg(test)]
+#[path = "kickoff_phase_recovery_tests.rs"]
+mod kickoff_phase_recovery_tests;

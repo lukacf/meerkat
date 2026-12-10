@@ -1196,6 +1196,15 @@ pub struct AgentBuildConfig {
     /// and rejects a deny name that no statically composed tool family
     /// provides. Recomputed by every build, never restored from metadata.
     pub declared_tool_restriction: Option<meerkat_core::ops::DeclaredToolRestriction>,
+    /// What the host of this build says about tool discovery: whether the
+    /// build's tools may wait behind the deferred tool catalog, and which of
+    /// them are sent with every request all the same. Set by host code only
+    /// (a mob's member build sets it from the member's profile): it has no
+    /// wire form, no tool sets it, and nothing a model writes reaches it.
+    /// The default states nothing, and a build then does what it did before
+    /// the field existed. Recomputed by every build, never restored from
+    /// metadata.
+    pub tool_discovery: meerkat_core::ToolDiscovery,
     /// Process-local authority awaited at the outermost actual dispatcher.
     /// It is not persisted; live delegation reconstructs it from generated
     /// operation admission when rematerialization is supported.
@@ -1478,6 +1487,7 @@ impl AgentBuildConfig {
             initial_tool_filter: None,
             tool_access_policy: None,
             declared_tool_restriction: None,
+            tool_discovery: meerkat_core::ToolDiscovery::default(),
             tool_dispatch_admission: None,
             grant_gated_tools: None,
             grant_gated_tools_where_mounted: None,
@@ -1630,6 +1640,7 @@ impl AgentBuildConfig {
         self.initial_tool_visibility_state = build.initial_tool_visibility_state.clone();
         self.tool_access_policy = build.tool_access_policy.clone();
         self.declared_tool_restriction = build.declared_tool_restriction.clone();
+        self.tool_discovery = build.tool_discovery.clone();
         self.tool_dispatch_admission = build.tool_dispatch_admission.clone();
         self.grant_gated_tools = build.grant_gated_tools.clone();
         self.grant_gated_tools_where_mounted = build.grant_gated_tools_where_mounted.clone();
@@ -1738,6 +1749,7 @@ impl AgentBuildConfig {
             initial_tool_visibility_state: self.initial_tool_visibility_state.clone(),
             tool_access_policy: self.tool_access_policy.clone(),
             declared_tool_restriction: self.declared_tool_restriction.clone(),
+            tool_discovery: self.tool_discovery.clone(),
             tool_dispatch_admission: self.tool_dispatch_admission.clone(),
             application_tool_policy: self.application_tool_policy.clone(),
             tool_consequence_policy_registry: self.tool_consequence_policy_registry.clone(),
@@ -5930,9 +5942,13 @@ impl AgentFactory {
         let custom_skill_source = self.skill_source.is_some();
         #[cfg(not(feature = "skills"))]
         let custom_skill_source = false;
+        // A configured repository, or a declared skill resource (a file of
+        // the host that a skill may read), needs the skill runtime the
+        // browser profile excludes.
         if build.skill_engine_override.is_some()
             || custom_skill_source
             || !config.skills.repositories.is_empty()
+            || !config.skills.resources.is_empty()
         {
             profile.require(Capability::RuntimeSkills)?;
         }
@@ -7008,7 +7024,9 @@ impl AgentFactory {
         config: &Config,
     ) -> Result<Option<Arc<meerkat_core::skills::SkillRuntime>>, BuildAgentError> {
         if let Some(profile) = self.browser_runtime_profile
-            && (self.skill_source.is_some() || !config.skills.repositories.is_empty())
+            && (self.skill_source.is_some()
+                || !config.skills.repositories.is_empty()
+                || !config.skills.resources.is_empty())
         {
             profile.require(meerkat_capabilities::RuntimeProfileCapability::RuntimeSkills)?;
         }
@@ -9349,6 +9367,10 @@ impl AgentFactory {
             // `host_tools` is one more part composed BESIDE the build's
             // tools, whatever the base is: it adds and takes none away.
             host_tools: _,
+            // `tool_discovery` decides how tools the build already has are
+            // offered (with every request, or behind the deferred catalog):
+            // it adds none and takes none away.
+            tool_discovery: _,
             mob_tool_authority_context: _,
             mob_tools: _,
             session_store_override: _,
@@ -11180,13 +11202,14 @@ impl AgentFactory {
                         brain_swap_realization_host_ready,
                         durable_shell_runtime,
                         self.shell_secret_slots_for(shell_secret_slot_grant),
+                        &build_config.tool_discovery,
                     )
                     .await?
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
                     // Fallback: empty tool dispatcher when no override is set on wasm32.
-                    Arc::new(EmptyToolDispatcher) as Arc<dyn AgentToolDispatcher>
+                    EmptyToolDispatcher::for_tool_discovery(&build_config.tool_discovery)
                 }
             };
         let mut tool_usage_instructions = String::new();
@@ -11507,6 +11530,7 @@ impl AgentFactory {
                 snapshot_context: meerkat_core::service::MobToolSnapshotContext::ParentOwned(
                     parent_tool_authority.clone(),
                 ),
+                tool_discovery: build_config.tool_discovery.clone(),
             };
             let mob_dispatcher = mob_factory
                 .build_mob_tools(mob_args)
@@ -11544,12 +11568,25 @@ impl AgentFactory {
             "tool composition: final dispatcher"
         );
 
+        // 9e. The host's tool discovery choice. A tool the choice keeps
+        // inline (every tool under mode `inline`, the pinned names
+        // otherwise) is sent with every request whatever source supplies
+        // it, so everything below reads the dispatcher with that tool's
+        // catalog entry as one that never waits: the deferred catalog's
+        // guidance and control tools, the declared deny list's check, the
+        // grant gate and the finished agent. A build whose host states
+        // neither keeps the dispatcher it has: no wrapper is on its path.
+        tools = crate::inline_by_choice::offered_by(tools, &build_config.tool_discovery);
+
         // The guidance is for the tools the finished construction shows: a
         // host that named the native tools it keeps is read through that set.
         let (compose_catalog_guidance, prompt_tool_defs) = {
             let kept = crate::kept_native_tools::as_kept_by(&tools, kept_native_tools.as_ref());
             (
-                CatalogControlDispatcher::should_compose_for(kept.as_ref()),
+                crate::inline_by_choice::composes_catalog_control_plane(
+                    &build_config.tool_discovery,
+                    kept.as_ref(),
+                ),
                 kept.tools(),
             )
         };
@@ -11803,7 +11840,9 @@ impl AgentFactory {
             skill_inventory_section;
 
         // 11a. Product guidance: a text the product owns, matched to this
-        // build by the tools it composed and never by a caller's word. A
+        // build by the tools it composed and the tools its own policy and
+        // its inherited ceiling show the model, and never by a caller's
+        // word. A
         // session this build creates reads it in its first prompt, as the
         // builtin skill it is, or, when that prompt is pinned to the
         // member's portable spec, at its first fresh run start on every
@@ -11831,7 +11870,41 @@ impl AgentFactory {
         };
         let mut product_guidance: Vec<meerkat_core::ProductGuidance> = Vec::new();
         if let Some(guidance) = meerkat_workgraph::work_order_product_guidance() {
-            let applicable = meerkat_workgraph::work_order_tools_composed(&prompt_tool_defs);
+            // The text tells an agent how to use the order tools, so it is
+            // for a build that mounts the tools it names and shows the model
+            // at least one order tool. Two filters of the build hide a name
+            // for good: the one its execution policy makes (a declared deny
+            // list, a launch deny list, the complement of an allow list),
+            // and the ceiling the session inherited from the session that
+            // spawned it, which this build is handed or finds stored in the
+            // session it continues, and which a later build only narrows.
+            // They are composed by the tool scope's own rule, so a build
+            // that shows the model none of the order tools at any run is not
+            // matched. A grant gate, a filter staged for the session and
+            // read-only intent are not read here: none of them is a fact of
+            // the build that hides a name for good.
+            let stored_ceiling = session
+                .tool_visibility_state()
+                .ok()
+                .flatten()
+                .map(|state| state.inherited_base_filter);
+            let build_filters: Vec<ToolFilter> = tool_execution_policy
+                .as_ref()
+                .map(meerkat_core::ToolExecutionPolicy::static_visibility_filter)
+                .into_iter()
+                .chain(
+                    initial_visibility_state
+                        .as_ref()
+                        .map(|handoff| handoff.filter().clone()),
+                )
+                .chain(stored_ceiling)
+                .collect();
+            let shown_by_build = meerkat_core::ToolScope::compose(&build_filters);
+            let shows_an_order_tool = meerkat_workgraph::work_order_tool_names()
+                .into_iter()
+                .any(|name| shown_by_build.allows(name));
+            let applicable = meerkat_workgraph::work_order_tools_composed(&prompt_tool_defs)
+                && shows_an_order_tool;
             let key = guidance.skill_key();
             let mut born_with = false;
             // A spec-pinned build keeps its first prompt a pure function of
@@ -12618,7 +12691,10 @@ impl AgentFactory {
 
         let mut hoisted_control_visibility_provider: Option<Arc<CatalogControlVisibilityProvider>> =
             None;
-        if CatalogControlDispatcher::should_compose_for(tools.as_ref()) {
+        if crate::inline_by_choice::composes_catalog_control_plane(
+            &build_config.tool_discovery,
+            tools.as_ref(),
+        ) {
             let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
             let control_dispatcher = Arc::new(CatalogControlDispatcher::new(
                 Arc::clone(&tools),
@@ -28894,6 +28970,34 @@ auth_profile = "openai_key"
         );
     }
 
+    /// A build's tool discovery choice survives the deferred-session round
+    /// trip through `SessionBuildOptions`. Every member of a mob takes this
+    /// hop: its build reaches the factory as the build options of a session
+    /// request. A mode and a pinned name come back as they went in, and a
+    /// build that states nothing comes back stating nothing.
+    #[test]
+    fn a_tool_discovery_choice_survives_the_session_build_options_round_trip() {
+        let mut stated =
+            meerkat_core::ToolDiscovery::with_mode(Some(meerkat_core::ToolDiscoveryMode::Deferred));
+        stated.inline.insert("orders_lookup");
+        for choice in [stated, meerkat_core::ToolDiscovery::default()] {
+            let mut build = AgentBuildConfig::new("claude-sonnet-4-5");
+            build.tool_discovery = choice.clone();
+            let options = build.to_session_build_options();
+            assert_eq!(
+                options.tool_discovery, choice,
+                "the build options carry the build's choice"
+            );
+
+            let mut rebuilt = AgentBuildConfig::new("claude-sonnet-4-5");
+            rebuilt.apply_session_build_options(&options);
+            assert_eq!(
+                rebuilt.tool_discovery, choice,
+                "a build made from the build options carries the choice they hold"
+            );
+        }
+    }
+
     #[test]
     fn resumed_self_hosted_binding_overrides_current_registry_server() {
         let temp = tempfile::tempdir().unwrap();
@@ -29129,6 +29233,7 @@ auth_profile = "openai_key"
                 false,
                 None,
                 meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                &meerkat_core::ToolDiscovery::default(),
             )
             .await
             .expect("dispatcher should build with blob store");
@@ -29193,6 +29298,7 @@ auth_profile = "openai_key"
                 false,
                 None,
                 meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                &meerkat_core::ToolDiscovery::default(),
             )
             .await
             .expect("dispatcher should build without blob store");
@@ -29254,6 +29360,7 @@ auth_profile = "openai_key"
                 false,
                 None,
                 meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                &meerkat_core::ToolDiscovery::default(),
             )
             .await
             .expect("shell-only builtin composition should succeed");
@@ -29321,6 +29428,7 @@ auth_profile = "openai_key"
                         true,
                         None,
                         meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                        &meerkat_core::ToolDiscovery::default(),
                     )
                     .await
                     .expect("the builtin composition should succeed");
@@ -29391,6 +29499,7 @@ auth_profile = "openai_key"
                 false,
                 None,
                 meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                &meerkat_core::ToolDiscovery::default(),
             )
             .await
             .expect("shell-only composition should succeed");
@@ -29469,6 +29578,7 @@ auth_profile = "openai_key"
                 false,
                 None,
                 meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                &meerkat_core::ToolDiscovery::default(),
             )
             .await
             .expect("shell-only composition should succeed");
@@ -29564,6 +29674,7 @@ auth_profile = "openai_key"
                 false,
                 Some(durable),
                 meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                &meerkat_core::ToolDiscovery::default(),
             )
             .await
             .expect("shell composition with a durable job runtime should succeed");
@@ -29665,6 +29776,7 @@ impl AgentFactory {
         brain_swap_realization_host_ready: bool,
         durable_shell_runtime: Option<meerkat_tools::builtin::shell::DurableShellJobRuntime>,
         shell_secret_slots: meerkat_tools::builtin::shell::ShellSecretSlots,
+        tool_discovery: &meerkat_core::ToolDiscovery,
     ) -> Result<Arc<dyn AgentToolDispatcher>, BuildAgentError> {
         let compose_image_generation =
             image_generation_visibility.resolve(false) && image_generation_machine.is_some();
@@ -29679,7 +29791,9 @@ impl AgentFactory {
             && !compose_web_search
         {
             // No builtins - return the external tools if provided, otherwise empty.
-            return Ok(external.unwrap_or_else(|| Arc::new(EmptyToolDispatcher)));
+            return Ok(
+                external.unwrap_or_else(|| EmptyToolDispatcher::for_tool_discovery(tool_discovery))
+            );
         }
 
         // Create a task store.
@@ -29755,6 +29869,27 @@ impl AgentFactory {
                 policy: ToolPolicyLayer::new().with_mode(ToolMode::AllowList),
                 ..Default::default()
             }
+        };
+        // The two read-only skill resource tools are off unless a policy
+        // enables them by name. Where this build composes the skill tool
+        // set (the builtin tools are on), a configuration that declares a
+        // skill resource (`[skills.resources]`) enables exactly those two;
+        // the skill discovery tools stay as the build had them. The rule
+        // reads the configuration alone: the tools are composed whether or
+        // not a declaration finds its skill source. A build without the
+        // builtin tools composes neither, and a configuration that declares
+        // nothing changes nothing here.
+        #[cfg(feature = "skills")]
+        let builtin_config = if effective_builtins && !config.skills.resources.is_empty() {
+            BuiltinToolConfig {
+                policy: builtin_config
+                    .policy
+                    .enable_tool(meerkat_tools::builtin::skills::SKILL_LIST_RESOURCES_TOOL_NAME)
+                    .enable_tool(meerkat_tools::builtin::skills::SKILL_READ_RESOURCE_TOOL_NAME),
+                ..builtin_config
+            }
+        } else {
+            builtin_config
         };
         let skill_engine = effective_builtins.then_some(skill_engine).flatten();
 

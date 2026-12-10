@@ -169,6 +169,7 @@ pub mod realtime_transcript_revision;
 pub mod realtime_transcript_sidecar;
 pub mod reasoning_effort;
 pub mod redact;
+mod reserved_json_key;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod resume_identity_cases;
@@ -201,9 +202,11 @@ pub mod structured_output;
 pub mod surface_metadata;
 pub mod time_compat;
 pub mod tool_application;
+mod tool_arguments_refusal;
 pub mod tool_bundle;
 pub mod tool_catalog;
 pub mod tool_consequence_policy;
+pub mod tool_discovery;
 pub mod tool_execution;
 pub mod tool_execution_policy;
 pub mod tool_grant;
@@ -588,6 +591,9 @@ pub use reasoning_effort::{
     UnknownReasoningEffortCause, direct_route_observation, resolve_reasoning_effort,
     supported_reasoning_levels,
 };
+pub use reserved_json_key::{
+    JsonEntryFault, JsonEntryWalk, MAX_JSON_NESTING, RESERVED_JSON_KEY_NAMESPACE,
+};
 pub use retry::{
     DEFAULT_STREAM_INACTIVITY_TIMEOUT, LlmRetryFailure, LlmRetryFailureKind, LlmRetryPlan,
     LlmRetrySchedule, MIN_MODEL_STREAM_INACTIVITY_TIMEOUT, RetryPolicy, select_retry_delay,
@@ -694,8 +700,8 @@ pub use session::{
     SystemRowPruneCommit, SystemRowPruneRefusal, SystemRowRef, effective_operator_instructions,
     materialize_operator_instruction_messages, validate_operator_instruction_messages,
 };
-// Product guidance: a compiled-in skill a build matches to its session by
-// its composed tools, and where the session stands with it.
+// Product guidance: a compiled-in skill a build matches to its session,
+// and where the session stands with it.
 pub use session::{
     GuidanceBuildRoad, GuidanceDeferReason, GuidanceRoad, GuidanceRunStartOutcome,
     GuidanceStateError, GuidanceUnavailableReason, ProductGuidance, SESSION_GUIDANCE_STATE_KEY,
@@ -747,6 +753,7 @@ pub use tool_application::{
     ToolApplicationIngress, ToolApplicationObservation, ToolApplicationObservationReader,
     ToolApplicationOperation, ToolApplicationRequest, ToolApplicationSettlement,
 };
+pub use tool_arguments_refusal::{RefusedToolArguments, ToolArgumentsRefusal};
 pub use tool_bundle::RegisteredToolBundleDispatcher;
 pub use tool_catalog::{
     ToolCallability, ToolCatalogCapabilities, ToolCatalogDeferredEligibility, ToolCatalogEntry,
@@ -767,6 +774,7 @@ pub use tool_consequence_policy::{
     ToolConsequenceObservationOutcome, ToolConsequenceObserver, ToolConsequencePolicyRegistry,
     ToolConsequencePolicySnapshot, ToolConsequenceRequest, ToolConsequenceVerdict,
 };
+pub use tool_discovery::{ToolDiscovery, ToolDiscoveryMode};
 pub use tool_execution::{
     BuiltinToolOperation, CatalogOperation, CoreDispatchDeadline, DeadlineChainError,
     DeadlineChainExtensionError, DetachedToolExecutionPolicy, EphemeralToolBindingFingerprint,

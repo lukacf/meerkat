@@ -566,6 +566,31 @@ An event may carry typed facts committed with the same mutation:
 
 These are ledger facts, not wake instructions. WorkGraph owns no timer.
 
+The facts of a write are derived from what its item is joined to. `item_ready`
+is decided by the edges that end at the item and the items they start from,
+its blockers and its children; a close also judges each parent of the item,
+by that parent's own children and blockers. The SQLite store reads those
+inside the write's transaction and decodes no other item or edge of the
+namespace. The key of each edge of the namespace is still passed over, once
+for each write and once more for each parent at a close: the edge table is
+keyed by an edge's kind and start, and the edges that end at an item are found
+by that pass. A write does not cost more with the finished items its namespace
+keeps, and a stored record that the build cannot decode fails a write only
+where the write is joined to it or would end the work of the namespace. What
+a write is joined to is read whole: a write of a parent reads each of its
+children, and the close of a child each child of its parent.
+`namespace_terminal` is asked only by a write that makes its own item
+terminal and is joined to no open item: a child closed under a parent that is
+still open does not ask. The store then reads the items of the namespace from
+the most recently updated back until it finds one that is not terminal: every
+item when the write ends the work of the namespace, and otherwise every item
+finished since the newest open one was last written. A record it cannot read
+is passed over; where no open item is found behind it the write fails,
+because the answer would stand on that record.
+Two writes are judged by what can be reached from the ends of a link and read
+their whole namespace: a new link, and an order step that makes an item under
+a parent. The Memory store reads what it holds.
+
 Snapshots are single-namespace atomic observations containing captured store
 time, event high-water mark, bounded items, included edges/attention bindings,
 and machine-derived `ready_item_ids`.
@@ -590,24 +615,44 @@ WorkGraph tools are wrapped in when the session is built
 another session do not wait for it, and neither do the other tools of the
 response. The time recorded for a WorkGraph call, and its deadline, run from
 the response's dispatch, so they include the call's wait for the WorkGraph
-calls before it. A call cut by its deadline lets the next one start while
-its write may still complete behind it. An agent that is handed the bare
-tool surface (`WorkGraphToolSurface`) without that adapter has the store
-work of a response's calls run at the same time.
+calls before it. A WorkGraph call that waits for its place keeps one of the
+places a round gives its calls at a time (`tools.max_concurrent`, ten by
+default): behind ten or more WorkGraph calls of one response, another tool
+of that response waits for a place too. A call that is cut by its deadline
+while a write of it is under way in the store keeps its place until that
+write has been made and told, so the session's next WorkGraph call is
+applied after it. A call cut at any other point lets the next one start at
+once. An agent that is handed the bare tool surface (`WorkGraphToolSurface`)
+without that adapter has the store work of a response's calls run at the
+same time.
 
 - A transaction is not interrupted. A caller that is dropped while its call
   runs (a tool call past its deadline, an aborted task) does not stop it:
   the transaction runs to its end on its blocking thread.
+- The notice a store gives its host's wait timer after a commit
+  (`WorkWaitTimer::wakes_may_be_owed`) is given on the blocking thread that
+  ran the write.
 - With no tokio runtime in its context, a call runs on the caller's thread.
+
+A work order input that stands on an answer of the host is committed inside
+the host's hold, and is handed over with it. On a host of mob members (the
+mob crate's work order host, a Meerkat Meta gateway) that is every offer,
+accept, decline, withdrawal, closure and sever between members or exchange
+counterparts. The store begins its write, and so waits for the file's write
+lock, before it asks the hold; the hold
+(`WorkOrderHostFacts::commit_while_current`) is asked once, on the blocking
+thread that runs the write. A hold must not lean on the calling task (a
+task-local value, a guard the task already holds) or on being on a worker
+thread of the runtime. A store
+is handed such a step through `WorkGraphStore::commit_order_step_held`,
+which takes a hold the caller owns. Its provided body calls
+`commit_order_step_while` on the caller's thread, so a store that wraps
+another and forwards the borrowed form answers as before.
 
 Some calls still run their store work on the caller's thread, the wait for
 the file's write lock included. Such a call can hold a runtime worker, and
 the other calls of its tool batch, for that long:
 
-- A work order input that stands on an answer of the host: its commit runs
-  inside the host's hold. On a host of mob members (the mob crate's work
-  order host, a Meerkat Meta gateway) that is every offer, accept, decline,
-  withdrawal, closure and sever between members or exchange counterparts.
 - A keyed create under an admission fence of the host.
 - The responsibility register's tools (`workgraph_register_*`): the
   register's store is not handed over.
@@ -625,6 +670,29 @@ transaction runs:
   claim is held and an order step is recorded although nobody read the
   answer. A tool call past its deadline is answered to the model as a
   timeout, whether or not its write was made by then.
+- The host is told of the write as of any other. A service write and its
+  notices are one unit: the notice to the commit observer for each item and
+  attention binding the write advanced, and for an order step the notice to
+  the host of each exchange that carries the order
+  (`WorkOrderHostFacts::exchange_order_moved`). When the caller is dropped,
+  the rest of the unit is moved to a task of its own on the runtime the
+  call began on, takes the store's answer there and gives the notices,
+  once, after the commit. It keeps the call's place among its session's
+  calls until then. Nothing is told for a write that was not made. A caller
+  dropped before its store write (while the call still reads, or asks its
+  host) leaves nothing running and writes nothing.
+- The same holds on every store. Where a store call can be dropped while it
+  waits without having begun its write (the Memory store waiting for its
+  own lock), the write of a cut call is now made and told, where it was not
+  made before.
+- A notice can be given after the caller is gone, and so after a host that
+  stopped by dropping its callers without waiting for their store work
+  owner. An observer is told identifiers and reads the rest from the store.
+- A unit that is dropped where nothing can run it on is dropped whole: one
+  that began with no tokio runtime in its context, or whose runtime is
+  shutting down. A transaction that had begun still runs to its end, and
+  nothing is told of it; the host's next start asks again, as after a
+  crash.
 - A repeat meets what the first write recorded. A write that names the
   revision it read (an update, a claim, a release, a close, added evidence)
   is refused as stale. An order step repeated under its input key writes
@@ -634,8 +702,9 @@ transaction runs:
 - The host can wait for the write. The store work of a task is counted by
   the store work owner the task chose
   (`meerkat_core::store_work::with_store_work_owner`) until the transaction
-  has returned, so a host that dropped the task awaits the owner's
-  `settled()` before it removes, restores or reopens the file.
+  has returned, and the rest of a write's unit is counted until its notices
+  are given, so a host that dropped the task awaits the owner's `settled()`
+  before it removes, restores or reopens the file.
 - When the runtime shuts down, a transaction that has begun runs to its end
   where the runtime waits for its blocking threads. A call whose work no
   blocking thread had begun is not run, and a caller still there is answered
@@ -820,7 +889,9 @@ an end where no host does.
 A wake's recipient is the wait's waiter, or the owner that held the item
 when the deadline passed. A host wakes three kinds of recipient:
 
-- **A session**: a session target, or an owner key of kind `session`.
+- **A session**: a session target, or an owner key of kind `session`. A
+  holder such a key names is woken as a mob member where the session is a
+  member's, as said below.
 - **A mob member named by its member owner key**: kind `agent`, id
   `mob/<mob_id>/agent/<agent_identity>`, where `<agent_identity>` is the
   member's id as its mob's roster holds it. The waiter of a member's own
@@ -847,7 +918,22 @@ In a mob's realm a holder is woken only when its key names a member of that
 mob: by its member owner key, or by a name alone that is the member's roster
 id or its name. A holder named by a member owner key is not woken in any
 other realm: the wait is told, and the wake ends as undeliverable seven days
-after the deadline. A holder that is a session is woken in every realm.
+after the deadline.
+
+A holder named by an owner key of kind `session` is a mob member where the
+host's own stored record of that session says the session is a member's. The
+record decides: the key, and who wrote it, do not. Such a holder is woken as
+that member and not as a session, by the rule of a member owner key: only in
+the realm of the member's own mob, by that mob's host, in the session the
+member is in when the wake arrives, which need not be the session the claim
+names. In any other realm, and where the mob's host wakes no member as a
+holder under that member's id, nobody is woken: the wait is told, and the
+wake ends as undeliverable seven days after the deadline. While the record
+cannot be read no member is woken and the session is not woken in a member's
+place: the wake stays owed and is asked for again, unless the session has
+ended, which ends the wake. A holder that is a session whose record names no
+member is woken as a session, in every realm, and so is every waiter that is
+a session.
 
 A holder named by a name alone is woken only if the host can name it within
 seven days after the deadline; a member named by its member owner key has no
@@ -873,10 +959,10 @@ delivered, so the woken member reads the item before it acts on it.
 
 A wake is a prompt: `Your wait on work item <id> ended: the item closed.`,
 `Your wait on work item <id> ended: its deadline passed and the item was
-still open then.`, or for the owner `A wait on work item <id>, which you
-held then, ended: <the same ending>.` A wait on a checklist reads `the
-checklist of work item <id>` in place of `work item <id>`. The ending is
-worded from the wake's reason and from what the wait waited for:
+still open then.`, or for the owner `A wait on work item <id>, which was
+held under your name then, ended: <the same ending>.` A wait on a checklist
+reads `the checklist of work item <id>` in place of `work item <id>`. The
+ending is worded from the wake's reason and from what the wait waited for:
 
 | Wait | `condition_met` | `item_closed_first` | `deadline_passed` |
 |------|-----------------|---------------------|-------------------|
@@ -886,8 +972,10 @@ worded from the wake's reason and from what the wait waited for:
 | `evidence` on a checklist | an entry gained evidence | no entry gained evidence before the item itself was closed | its deadline passed and no entry had gained evidence then |
 
 A deadline's ending is in the past tense: it says how the item stood when
-the deadline passed, and `which you held then` says who held it at that
-time. A wake can be delivered long after its deadline, and its words do not
+the deadline passed, and `which was held under your name then` says under
+whose name it was held at that time. The claim names the holder, so the
+words are true of a member seated under that name after the deadline too.
+A wake can be delivered long after its deadline, and its words do not
 change with what happened to the item since.
 
 `the item closed` is said only to a wait for the close of the item itself.
@@ -1011,7 +1099,15 @@ told nothing, and its wake stays owed. Who states it differs:
   the occurrences of other waits: answering can load a mob that is stored
   and not loaded, and a mob is not loaded again and again for a name it does
   not hold. A member seated under the name before the wake ends is woken by
-  the next of those occurrences.
+  the next of those occurrences. A mob host can say the same of the id of
+  a holder's member owner key, in the realm of the key's own mob
+  (`SurfaceScheduleMobHost::member_keyed`): asked inside the fired
+  occurrence, before the delivery, it states which member the id names
+  among the members it wakes as holders. Where it states none, the wait is
+  told and the wake is treated exactly as that of a name that names no
+  member. The stock mob hosts state nothing of a member owner key, and its
+  delivery decides as before; a host with a lane of its own for a mob can
+  state it.
 - **The time says it**: a name is resolved only while the wait's deadline
   plus seven days has not passed. From then on no mob host is asked whom a
   name names, in any pass, and the first pass ends the wake as
@@ -1297,10 +1393,36 @@ schedule on it or retarget one to it`.
 - **A store without hosting claims.** It stops none of `rkat-rpc`,
   `rkat-rest` and `rkat-mcp`: they deliver there; only the host of an `rkat`
   run refuses such a store, and states it.
+- **A deadline with a part below the millisecond.** The timer of a wait is
+  due at its deadline rounded down to the millisecond, and the wait counts
+  as due at its deadline rounded up, so a timer run that reads the clock
+  inside the deadline's own millisecond finds no wait due and completes: the
+  wait stays `waiting` with no wake owed, although it is stored and nothing
+  stalled, until its condition is met, or until a host starts or another
+  wait schedule of the same store runs and times it out. On one host this
+  left 2 of 300 such waits waiting on a release build with in-memory stores
+  and none of 300 over SQLite stores; no other host was measured. Until
+  this is repaired (it applies from 0.9.20), send `deadline_at` at
+  whole-millisecond precision, which is not affected, and read the item
+  when a wait still reads `waiting` after its `deadline_at`.
+- **A timer that runs before its wait is stored.** `workgraph_wait` arms
+  the wait's timer and then stores the wait, so a `deadline_at` only
+  milliseconds ahead, or a stall of the process between the two steps that
+  lasts past the deadline, lets the timer's one run complete first: the call
+  still returns its receipt, and the wait stays `waiting` with no wake owed
+  until its condition is met, or until a host starts or another wait
+  schedule of the same store runs and times it out, later than its
+  deadline. Until this is repaired (it applies from 0.9.20, the first
+  release with waits), open no wait with a deadline only milliseconds ahead
+  and read the item when a wait still reads `waiting` after its
+  `deadline_at`; where the timer was deleted before the wait was stored, a
+  host that binds an agent refuses the wait's wakes, as the limit of a timer
+  that is gone says below.
 - **A timer that is gone, on a host that binds an agent.** A caller's door
   deletes no timer, and the host's own pass deletes one only when its wait
-  owes no wake any more; a host's own call on its schedule service can
-  delete one earlier. A host
+  owes no wake any more or, for a timer that has run, when the store holds
+  no wait under its name (the limit above); a host's own call on its
+  schedule service can delete one earlier. A host
   whose session
   host binds an agent onto its scheduled sessions judges a session's wake by
   the wait's timer schedule; a wait whose timer was deleted has no schedule
@@ -2287,7 +2409,7 @@ operation.
 The Memory store and the SQLite store serve orders. A store that does not
 answers every order tool `capability_unavailable`.
 
-On main after 0.9.21, a SQLite list that names a party filters candidate
+In 0.9.22, a SQLite list that names a party filters candidate
 orders before decoding them. The decoded parties still decide which orders
 match; visibility and stored data are unchanged. An incompatible order
 that the filter excludes cannot break the list. Errors in candidate rows,
@@ -3457,7 +3579,27 @@ get, pending, accept, decline, close and list for orders, plus
 is not enough. A host callback with the same name as a missing native tool
 does not substitute for it.
 
-Version 5 of the skill (on main after 0.9.21) bounds repeated reads. An offerer reads its
+In 0.9.22 the model must also be shown at least one of the nine
+order tools. Two facts of the build are read for that:
+
+- **The build's own tool policy.** A profile's `tools.deny` or a launch's
+  deny list that names all nine, or an allow list that names none, leaves
+  the model none of them.
+- **The tool filter a spawned member inherits.** A spawner can hand a
+  member the set of tools it may be shown: an agent's `delegate` does, and
+  so does its `mob_spawn_member` with a `tooling` (at most the tools the
+  spawner was shown, less what the `tooling` leaves out). The member is
+  shown no tool outside that set for as long as its session lives. A set
+  without the nine leaves the model none of them, whatever the member's own
+  profile allows.
+
+A build that these leave none of the nine is not matched, and its session is
+told nothing: the text tells an agent how to use tools, and such an agent
+has none of them. A build that mounts the eight tools named above and shows
+the model at least one of the nine is matched as before, and its session is
+told as the rest of this section says.
+
+Version 5 of the skill (in 0.9.22) bounds repeated reads. An offerer reads its
 order again when it is told of it or asked about it. An acceptor reads the
 offers made to it (`workgraph_order_pending`) once when its turn begins and
 when a party tells it of an order. Neither read is made in a loop: an offer
@@ -3472,7 +3614,8 @@ the same occasions.
   one skill-context block, on a governed runtime too: that run is the
   session's birth.
 - **A session that already exists** (one an earlier release created, or one
-  whose tools did not include the order tools before) is given the text
+  whose tools did not include the order tools, or whose builds showed it
+  none of them, before) is given the text
   once, at its next fresh run: one typed skill-context block at the head of
   that run's input, announced by a `skills_resolved` event that names the
   skill. Its first prompt is not rewritten. Nothing is added inside a run,
@@ -3513,14 +3656,18 @@ Rust reports these statuses:
 | `unavailable` | `governed_host` | The session existed before the text was due and its runtime is governed |
 | `unavailable` | `skills_unavailable` | The build has no skill engine (skills are off) |
 | `unavailable` | `unresolved` | The skill engine did not resolve the text at the run start |
-| `not_applicable` | | The session was owed the text, never given it, and its latest build does not compose all the tools the text requires |
+| `not_applicable` | | The session was owed the text, never given it, and its latest build does not compose all the tools the text requires, or shows the model none of the order tools |
 
 A session whose builds never matched the guidance has no record.
 
 **Limits.** A governed runtime adds nothing to a turn of a session that
 already exists, because nobody authorized that content: such a session reads
 `unavailable` with `governed_host`, its turns and its policy are untouched,
-and it is not told about work orders by the product. The same holds for a
+and it is not told about work orders by the product. A session that was
+created while it was shown none of the order tools is such a session too:
+when a later build shows it the tools (a deny list that was lifted, for
+one), it has them and reads `unavailable` with `governed_host`, until it is
+created anew or its host gives it the text itself. The same holds for a
 text that came due later: after a compaction folded the block away, or
 after a host replaced the first prompt, the next fresh run on a governed
 runtime gives nothing and the session reads `unavailable` with
@@ -3529,9 +3676,14 @@ the governed runtime creates is given the text: in its first prompt, or at
 its first fresh run when its first prompt is pinned. A text that cannot be
 resolved never fails a build or a run: the run goes on without it and the
 session reads `unavailable`; the next build of the session owes it again.
-The match uses the tools the host kept in the construction. It does not
-predict later visibility or grant permission: a member whose tools are
-mounted but hidden or denied by policy can still be given the text.
+The match uses the tools the host kept in the construction, the build's own
+tool policy and the tool filter the session inherited, which are fixed for
+the build. It does not predict later visibility or grant permission: a
+member whose order tools are closed by a tool grant gate, hidden by a
+filter staged for its session, or refused by a read-only declaration can
+still be given the text. In 0.9.21 the match read neither the tool policy
+nor the inherited filter: a member that is shown none of the nine order
+tools is still given the text there.
 
 ## RPC
 
@@ -3616,8 +3768,12 @@ pass back as `cursor`. Every page also reports `anchor_event_seq`, the event
 ledger's high-water mark when the walk began (read before the first page's
 rows; a snapshot uses its own `event_high_water_mark`), and
 `changed_since_anchor`, true when the ledger has moved past it. Events
-results carry `truncated`, `next_after_seq` (the last returned `seq`, present
-exactly when `truncated` is true) and the ledger's `event_high_water_mark`. A
+results carry `truncated`, `next_after_seq` (present exactly when `truncated`
+is true) and the ledger's `event_high_water_mark`. `next_after_seq` is the
+last returned `seq`, but for a `workgraph_events` call with `exclude_own` or
+`labels`: such a call examines a bounded stretch of the feed, and where it
+ends there with its page not full, `next_after_seq` is the last event it
+examined and the page may hold fewer events than `limit`, or none. A
 result without these fields comes from an older server and may still have
 been cut.
 

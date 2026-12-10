@@ -730,6 +730,20 @@ API errors return standard HTTP status codes with a JSON body:
 | `503` | Console-send actor probe unhealthy, reload refused, or a governed send held |
 | `504` | Console-send admission or reload timed out, or a governed send's admission unresolved |
 
+A JSON request body is checked before any route reads it. A body in which an
+object uses a key that begins with `$serde_json::private::`, a namespace the
+JSON layer keeps for itself, or whose arrays and objects nest more than 96
+deep, counted from the body's own root, is refused with `400`: a JSON-RPC
+request as a JSON-RPC error `-32600` under its own `id`, any other body as
+`{"error": "reserved_json_key", "message": ...}` or
+`{"error": "json_nested_too_deep", "message": ...}`. Nothing of the body
+reaches a handler or is stored. The check stands in front of every route and
+of a route's own checks, and it reads a body under every content type the
+routes take as JSON (`application/json`, a `+json` suffix,
+`application/json+...`). The JSON part of `POST /console/rpc/multipart` is
+checked the same way before it is parsed. A body longer than its route
+takes is answered by the route as too large, as before.
+
 Structured `/console/send` admission failures carry `{error, message, data}`:
 `429` uses `admission_backlog_full`, `503` uses `actor_probe_unhealthy`,
 `reload_refused` or `governed_input_held` (every bind of the host's binder

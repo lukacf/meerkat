@@ -189,7 +189,7 @@ impl WorkGraphToolContract {
                 "Read a WorkGraph observability snapshot, most recently updated items first. A snapshot that ends early has `truncated: true` and a `next_cursor` to pass back as `cursor`."
             }
             Self::Events => {
-                "Read WorkGraph event history in sequence order. A result that ends early has `truncated: true` and a `next_after_seq` to pass back as `after_seq`. Each event names its `actor`, the caller that wrote it, when the host knew one. `exclude_own: true` leaves out the events you wrote yourself; `labels` keeps only the events of items that carried every named label before the event or after it, so the event that takes a label off an item is still in that label's feed."
+                "Read WorkGraph event history in sequence order. A result that ends early has `truncated: true` and a `next_after_seq` to pass back as `after_seq`. Each event names its `actor`, the caller that wrote it, when the host knew one. `exclude_own: true` leaves out the events you wrote yourself; `labels` keeps only the events of items that carried every named label before the event or after it, so the event that takes a label off an item is still in that label's feed. With either of the two, one call reads a bounded stretch of the history: its result can say `truncated: true` with fewer events than `limit`, or with none, so pass `next_after_seq` back as `after_seq` until `truncated` is false."
             }
             Self::Claim => {
                 with_receipt!("Claim a ready WorkGraph item with CAS revision checking.")

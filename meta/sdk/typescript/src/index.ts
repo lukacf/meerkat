@@ -203,6 +203,13 @@ export { textBlock, imageBlock, imageBlobBlock, toolContent, ToolResultContent }
 export type { ContentBlock } from "./tool-content.js";
 export { parseToolCallRequester } from "./tool-requester.js";
 export type { RequesterPrincipal, ToolCallRequester } from "./tool-requester.js";
+// One call of a host tool: its time limit, and its cut.
+export {
+  HOST_TOOL_CALL_CUT_REASONS,
+  HostToolCallCutError,
+  parseHostToolCallCut,
+} from "./host-tool-call.js";
+export type { HostToolCall, HostToolCallCut } from "./host-tool-call.js";
 
 export {
   parseForkBuildSource,
@@ -210,6 +217,7 @@ export {
   validateToolArtifactRef,
   type ForkBuildSource,
   type ToolArtifactRef,
+  type ToolDiscovery,
   type MobMemberBinding,
 } from "./models.js";
 // The members' native realm and auth binding (`runtime_options`).
@@ -266,11 +274,19 @@ export { CallbackDispatcher } from "./agent-builder.js";
 // -- Durable decisions ------------------------------------------------------
 
 export type {
+  DecisionApproverAudience,
   DecisionAttestation,
+  DecisionAudience,
+  DecisionCanonicalPart,
   DecisionDecideOptions,
   DecisionIngressDeclaration,
   DecisionListOptions,
+  DecisionPresentationLink,
+  DecisionPresentationOptions,
+  DecisionRenderingShown,
+  DecisionReviewerAudience,
 } from "./decisions.js";
+export { DecisionPresentation } from "./decisions.js";
 export {
   DECIDE_INSIDE_TOOL_CALLBACK_KIND,
   DecideInsideToolCallbackError,
@@ -314,6 +330,7 @@ export {
   type DecisionFieldName,
   type DecisionFieldReason,
   type DecisionFieldRefusal,
+  MOB_HOST_OUTCOME_UNCERTAIN_KIND,
   REALM_MCP_OUTCOME_UNKNOWN_KIND,
   REALM_MCP_REFUSED_KIND,
   REALM_MCP_REFUSAL_KINDS,
@@ -376,6 +393,7 @@ export {
   TranscriptRevisionConflictError,
   ToolGrantRequestRefusedError,
   DecisionFieldInvalidError,
+  MobHostOutcomeUncertainError,
   RealmMcpOutcomeUnknownError,
   RealmMcpRefusedError,
   RealmMcpUnavailableError,
@@ -621,6 +639,11 @@ export {
   parseMobRedefineResult,
   parseMobDestroyResult,
   parseMobStanding,
+  parseMobHostCapabilities,
+  parseMobHostStatus,
+  parseMobHosts,
+  parseMobBindHostResult,
+  parseMobRevokeHostResult,
   parseAnnouncementMember,
   parseAnnouncement,
   parseAnnounceResult,
@@ -658,6 +681,11 @@ export type {
   MobRedefineReceipt,
   MobRedefineResult,
   MobDestroyResult,
+  MobHostBindPhase,
+  MobHostCapabilities,
+  MobHostStatus,
+  MobBindHostResult,
+  MobRevokeHostResult,
   MobMembersStanding,
   MobStanding,
   MobStandingComposed,
@@ -1068,6 +1096,8 @@ export type {
   FetchLike,
   FetchLikeResponse,
   GatewayTransportFactory,
+  InitProgress,
+  InitProgressHandler,
   PersistentTransportOptions,
   PersistentTransportStdioSlot,
   TransportTermination,

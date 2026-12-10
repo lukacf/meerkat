@@ -201,6 +201,11 @@ struct RecordingPreparer {
     gate: tokio::sync::watch::Sender<bool>,
     /// Preparations that reached the gate.
     entered: tokio::sync::watch::Sender<usize>,
+    /// While set, every preparation that passed the gate waits for one step
+    /// ([`Self::let_one_preparation_go`]).
+    stepping: std::sync::atomic::AtomicBool,
+    /// One permit lets one stepped preparation go on.
+    steps: tokio::sync::Semaphore,
 }
 
 impl RecordingPreparer {
@@ -214,6 +219,8 @@ impl RecordingPreparer {
             management_reads: Mutex::new(Vec::new()),
             gate,
             entered,
+            stepping: std::sync::atomic::AtomicBool::new(false),
+            steps: tokio::sync::Semaphore::new(0),
         }
     }
 
@@ -246,6 +253,27 @@ impl RecordingPreparer {
 
     fn open_gate(&self) {
         self.gate.send_replace(true);
+    }
+
+    /// Hold every build preparation, once it is asked, until the test lets
+    /// it go with [`Self::let_one_preparation_go`].
+    fn step_preparations(&self) {
+        self.stepping.store(true, Ordering::SeqCst);
+    }
+
+    /// Let one held preparation go on.
+    fn let_one_preparation_go(&self) {
+        self.steps.add_permits(1);
+    }
+
+    /// Stop holding preparations. None is held when a row calls this.
+    fn stop_stepping(&self) {
+        self.stepping.store(false, Ordering::SeqCst);
+    }
+
+    /// How many preparations were asked so far.
+    fn entered_count(&self) -> usize {
+        *self.entered.borrow()
     }
 
     async fn wait_entered(&self, count: usize) {
@@ -289,6 +317,11 @@ impl MemberBuildPreparer for RecordingPreparer {
             if gate.changed().await.is_err() {
                 break;
             }
+        }
+        if self.stepping.load(Ordering::SeqCst)
+            && let Ok(step) = self.steps.acquire().await
+        {
+            step.forget();
         }
         let answer = *self.answer.lock().expect("preparer answer");
         match answer {
@@ -817,6 +850,18 @@ impl WakeFixture {
             identity.as_str(),
         )
         .expect("member comms name")
+    }
+
+    /// Whether `from`'s own comms runtime lists `to` among its peers: the
+    /// wire from `from` to `to` is realized on `from`'s side.
+    async fn lists_peer(&self, from: &AgentIdentity, to: &AgentIdentity) -> bool {
+        let name = self.comms_name(to);
+        self.comms(from)
+            .await
+            .peers()
+            .await
+            .iter()
+            .any(|entry| entry.name.as_str() == name)
     }
 
     /// A raw peer message from `from`'s own comms runtime to `to`, outside
@@ -3905,6 +3950,171 @@ async fn a_transient_edge_failure_at_a_wake_is_repaired_and_the_member_keeps_ser
     fixture.finish().await;
 }
 
+/// Write one operator instruction for every member at `revision`, and wait
+/// until the mob has recorded it in `member`'s stored session: the member's
+/// session is written by it, whether the member is dormant or being woken.
+async fn record_operator_instruction_in(
+    fixture: &WakeFixture,
+    member: &AgentIdentity,
+    revision: u64,
+) {
+    use crate::operator_instruction::{
+        OperatorInstructionStatusQuery, OperatorInstructionTarget, OperatorInstructionWrite,
+    };
+
+    let receipt = tokio::time::timeout(
+        WAIT,
+        fixture
+            .handle
+            .set_operator_instruction(OperatorInstructionWrite {
+                slot: meerkat_core::InstructionSlot {
+                    namespace: meerkat_core::InstructionNamespace::new("app.example")
+                        .expect("namespace"),
+                    key: meerkat_core::InstructionKey::new("tone").expect("key"),
+                },
+                revision: meerkat_core::InstructionRevision::new(revision).expect("revision"),
+                body: format!("Answer formally (revision {revision})."),
+                content_sha256: None,
+                target: OperatorInstructionTarget::Mob,
+            }),
+    )
+    .await
+    .expect("the instruction write answers")
+    .expect("the instruction write commits");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let recorded = fixture
+                .handle
+                .operator_instruction_status(OperatorInstructionStatusQuery {
+                    agent_identity: Some(member.clone()),
+                    ..Default::default()
+                })
+                .await
+                .expect("the status read answers")
+                .members
+                .into_iter()
+                .find(|status| &status.agent_identity == member)
+                .and_then(|status| status.delivery.recorded_generation);
+            if recorded == Some(receipt.generation) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the mob records the instruction in the member's stored session");
+}
+
+/// A member whose stored session is written under every resume verdict of
+/// its wake is refused for a retry, not broken, and the mob's wiring toward
+/// it stands. Here the mob records an operator instruction in the member's
+/// session each time the host's build preparation is asked, which is after
+/// the wake's verdict and before its provision. The wake ends with the
+/// retryable refusal and the member is dormant. Its peer then wakes with no
+/// edge repair owed toward it, and the peer's own message over the wire they
+/// share wakes the member, now that its session rests, and reaches it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_refused_for_a_session_written_at_every_verdict_keeps_its_wiring() {
+    let fixture = WakeFixture::new("wake-written-session-wiring").await;
+    let member = fixture.spawn("written-session-member").await;
+    let peer = fixture.spawn("written-session-peer").await;
+    fixture.wire(&member, &peer).await;
+    fixture.release(&peer).await;
+    fixture.release(&member).await;
+    let edge = mob_dsl::WiringEdge::new(
+        mob_dsl::AgentIdentity::from_domain(&member),
+        mob_dsl::AgentIdentity::from_domain(&peer),
+    );
+
+    fixture.preparer.step_preparations();
+    let asked_before = fixture.preparer.entered_count();
+    let waking = {
+        let handle = fixture.handle.clone();
+        let member = member.clone();
+        tokio::spawn(async move { handle.ensure_member_live(&member).await })
+    };
+    let mut written = 0_usize;
+    let woken = loop {
+        let held = tokio::time::timeout(WAIT, async {
+            loop {
+                if waking.is_finished() {
+                    return false;
+                }
+                if fixture.preparer.entered_count() > asked_before + written {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the wake answers or asks for another build preparation");
+        if !held {
+            break waking.await.expect("the wake's task ends");
+        }
+        assert!(
+            written < 16,
+            "the wake takes a bounded number of verdicts: {written} so far"
+        );
+        written += 1;
+        // The session is written under the verdict this build stands on.
+        record_operator_instruction_in(&fixture, &member, written as u64).await;
+        fixture.preparer.let_one_preparation_go();
+    };
+    fixture.preparer.stop_stepping();
+    let residency_after_the_wake = fixture.residency(&member);
+
+    let peer_woken = fixture.ensure_live(&peer).await;
+    let edge_owed = fixture
+        .handle
+        .machine_state_watch_rx
+        .borrow()
+        .owed_edge_repairs
+        .contains(&edge);
+    let peer_lists_the_member = match &peer_woken {
+        Ok(()) => fixture.lists_peer(&peer, &member).await,
+        Err(_) => false,
+    };
+    let body = token("written-session-peer-message");
+    let sent = if peer_lists_the_member {
+        Some(fixture.raw_peer_send(&peer, &member, &body).await)
+    } else {
+        None
+    };
+    let delivered = match &sent {
+        Some(Ok(SendReceipt::PeerMessageSent { .. })) => {
+            Some(fixture.delivered_count(&member, &body).await)
+        }
+        _ => None,
+    };
+    let residency_after_the_message = fixture.residency(&member);
+
+    assert!(
+        matches!(
+            &woken,
+            Err(MobError::MemberWakeRefused {
+                refusal: crate::MemberWakeRefusal::ResumeGateUnavailable,
+                ..
+            })
+        ) && residency_after_the_wake == Some(mob_dsl::MemberMaterializationPhase::Dormant)
+            && (2..=8).contains(&written)
+            && peer_woken.is_ok()
+            && !edge_owed
+            && peer_lists_the_member
+            && delivered == Some(1)
+            && residency_after_the_message == Some(mob_dsl::MemberMaterializationPhase::Live),
+        "a member whose session was written under every verdict of its wake lost its wiring: \
+         the wake answered {woken:?} after {written} written verdict(s) (the retryable refusal \
+         after a bounded number, more than one, expected) and left the member \
+         {residency_after_the_wake:?} (Dormant expected); its peer's wake answered \
+         {peer_woken:?}; an edge repair toward the member is owed: {edge_owed} (false \
+         expected); the woken peer lists the member among its peers: {peer_lists_the_member} \
+         (true expected); the peer's message over the wire answered {sent:?} (none: not sent \
+         for want of a route) and reached the member {delivered:?} time(s) (once expected), \
+         which is then {residency_after_the_message:?} (Live expected)"
+    );
+    fixture.finish().await;
+}
+
 /// A member woken among Dormant neighbours realizes its own side of each
 /// edge to them (each Dormant end realizes its side at its own wake), so
 /// every edge is reported realized: the member owes no edge repair, no
@@ -4332,21 +4542,32 @@ async fn kickoff_notices_to_a_dormant_peer_wake_it_once() {
     fixture.finish().await;
 }
 
-/// How long an actor command may wait while a kickoff notice is being
-/// delivered to a peer that is not live. The actor's own inline step budget
-/// is 2 s; a notice awaited on the actor held it for the sender's whole send
-/// budget (30 s).
-const ACTOR_ANSWER_BOUND: Duration = Duration::from_secs(5);
+/// How long an actor command may take to answer while a kickoff notice is
+/// being delivered to a peer that is not live; a stop and a destroy, which
+/// do more than one actor step, are held to it too. The bound has two things
+/// to tell apart. An actor that is free answers within its own inline step
+/// budget (2 s), and on a loaded host its answers have taken up to eight and
+/// a half seconds with nothing held (a stop; a destroy, which retires the
+/// active members and clears the mob's persisted storage before it answers).
+/// A notice awaited on the actor holds it for as long as the notice's send
+/// lasts: the sender's whole send budget (30 s) where the peer cannot be
+/// woken, and until the row lets the send go where the row holds it, which
+/// these rows do only after they have measured. The bound stands between
+/// the two, clear of both: no wait can be put in its place, because what
+/// these rows assert is the time itself.
+const ACTOR_ANSWER_BOUND: Duration = Duration::from_secs(20);
 /// The longest a row waits for one actor command before it reports the
 /// actor as held.
 const ACTOR_HELD_CAP: Duration = Duration::from_mins(2);
-/// How long a destroy may take in a row that holds a kickoff notice's send.
-/// A destroy is more than one actor step: it retires the active members and
-/// clears the mob's persisted storage before it answers, and on a loaded
-/// host that alone has taken six seconds. The bound only has to tell a
-/// destroy that went on from one that sat out the held notice's send, which
-/// lasts the sender's whole send budget (30 s), so it stands clear of both.
-const DESTROY_NOT_HELD_BOUND: Duration = Duration::from_secs(20);
+/// How long a row waits for a kickoff notice it expects to arrive, or for a
+/// notice's send to start. The wait ends as soon as the fact is there. It is
+/// shorter than the sender's send budget (30 s), so that a notice which was
+/// sent only after an earlier notice of the same member and peer had run
+/// that budget out still fails its row. And it is longer than the five
+/// seconds these waits had, which a loaded host does not always meet with
+/// nothing wrong: a started notice that joined its peer's wake was still
+/// absent 5.3 s after the peer was live.
+const NOTICE_WAIT: Duration = Duration::from_secs(20);
 
 /// A mob whose workers are wired to each other by role at their spawn, so a
 /// new worker's kickoff notices go to every worker seated before it.
@@ -4473,12 +4694,13 @@ async fn kickoff_notices_received(
 }
 
 /// The notices every pair of `peers` and `members` holds, once each pair
-/// holds its started notice or `wait` ended.
+/// holds its started notice or [`NOTICE_WAIT`] ended. The wait ends as soon
+/// as they do. A notice that held the actor shows in the actor's answer
+/// time, which the rows measure for themselves.
 async fn kickoff_notices_settled(
     fixture: &WakeFixture,
     peers: &[AgentIdentity],
     members: &[AgentIdentity],
-    wait: Duration,
 ) -> Vec<Vec<String>> {
     let read = || async {
         let mut received = Vec::new();
@@ -4489,7 +4711,7 @@ async fn kickoff_notices_settled(
         }
         received
     };
-    let _ = tokio::time::timeout(wait, async {
+    let _ = tokio::time::timeout(NOTICE_WAIT, async {
         loop {
             let received = read().await;
             if received
@@ -4550,17 +4772,10 @@ async fn a_kickoff_notice_to_a_waking_peer_leaves_the_actor_free() {
     fixture
         .wait_residency(&peer, Some(mob_dsl::MemberMaterializationPhase::Live))
         .await;
-    // The started notice is waited for as long as any other step of these
-    // rows ([`WAIT`]), not for [`STEP`]: its delivery joins the peer's wake,
-    // and on a loaded host that has taken more than five seconds. The wait
-    // ends as soon as the notice is there; a notice that is lost never
-    // arrives, and one that held the actor shows in the actor's answer time
-    // measured above.
     let received = kickoff_notices_settled(
         &fixture,
         std::slice::from_ref(&peer),
         std::slice::from_ref(&member),
-        WAIT,
     )
     .await;
     assert!(
@@ -4640,7 +4855,7 @@ async fn kickoffs_resolving_together_notify_waking_peers_once_without_holding_th
             "a peer's own wake did not finish: {woken:?}"
         );
     }
-    let received = kickoff_notices_settled(&fixture, &peers, &members, STEP * 2).await;
+    let received = kickoff_notices_settled(&fixture, &peers, &members).await;
     let started_once = vec!["mob.kickoff_started".to_string()];
     assert!(
         slowest_answer < ACTOR_ANSWER_BOUND
@@ -4907,7 +5122,6 @@ async fn a_members_later_kickoff_notice_waits_for_its_earlier_one_to_the_same_pe
         &fixture,
         std::slice::from_ref(&peer),
         std::slice::from_ref(&member),
-        STEP,
     )
     .await;
     assert!(
@@ -5009,9 +5223,10 @@ fn kickoff_notice_records(
         .collect()
 }
 
-/// Wait (up to [`STEP`]) until `done` holds; whether it did.
+/// Wait (up to [`NOTICE_WAIT`]) until `done` holds; whether it did. The
+/// wait ends as soon as it does.
 async fn reached(done: impl Fn() -> bool) -> bool {
-    tokio::time::timeout(STEP, async {
+    tokio::time::timeout(NOTICE_WAIT, async {
         while !done() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -5021,15 +5236,16 @@ async fn reached(done: impl Fn() -> bool) -> bool {
 }
 
 /// The kickoff notices of `from` in `peer`'s transcript once it holds
-/// `count` of them or [`STEP`] ended, read again after a pause in which a
-/// further copy would land.
+/// `count` of them or [`NOTICE_WAIT`] ended, read again after a pause in
+/// which a further copy would land. The wait ends as soon as the count is
+/// there.
 async fn kickoff_notice_kinds_settled(
     fixture: &WakeFixture,
     peer: &AgentIdentity,
     from: &AgentIdentity,
     count: usize,
 ) -> Vec<String> {
-    let _ = tokio::time::timeout(STEP, async {
+    let _ = tokio::time::timeout(NOTICE_WAIT, async {
         while kickoff_notice_kinds(fixture, peer, from).await.len() < count {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -5070,7 +5286,6 @@ async fn a_kickoff_notice_to_a_live_peer_does_not_wait_for_the_members_notice_to
         &fixture,
         std::slice::from_ref(&live),
         std::slice::from_ref(&member),
-        STEP,
     )
     .await;
     let held_residency = fixture.residency(&held);
@@ -5084,7 +5299,6 @@ async fn a_kickoff_notice_to_a_live_peer_does_not_wait_for_the_members_notice_to
         &fixture,
         std::slice::from_ref(&held),
         std::slice::from_ref(&member),
-        STEP,
     )
     .await;
     assert!(
@@ -5338,8 +5552,7 @@ async fn a_kickoff_notice_whose_preparation_fails_for_one_peer_is_recorded_and_t
     let member = spawn_kickoff_member(&fixture, "notice-prep-member").await;
     wait_kickoff_started(&fixture, &member).await;
     let served = [first, last];
-    let received =
-        kickoff_notices_settled(&fixture, &served, std::slice::from_ref(&member), STEP).await;
+    let received = kickoff_notices_settled(&fixture, &served, std::slice::from_ref(&member)).await;
     let failing_received = kickoff_notices_received(&fixture, &failing, &member).await;
     let records: Vec<CapturedFields> = ["mob.kickoff_starting", "mob.kickoff_started"]
         .into_iter()
@@ -5391,8 +5604,7 @@ async fn a_kickoff_notice_whose_send_to_a_live_peer_fails_is_recorded_and_the_ot
     let member = spawn_kickoff_member(&fixture, "notice-send-member").await;
     wait_kickoff_started(&fixture, &member).await;
     let served = [first, last];
-    let received =
-        kickoff_notices_settled(&fixture, &served, std::slice::from_ref(&member), STEP).await;
+    let received = kickoff_notices_settled(&fixture, &served, std::slice::from_ref(&member)).await;
     let failing_received = kickoff_notices_received(&fixture, &failing, &member).await;
     let records: Vec<CapturedFields> = ["mob.kickoff_starting", "mob.kickoff_started"]
         .into_iter()
@@ -5739,7 +5951,7 @@ async fn a_stop_with_a_kickoff_in_flight_does_not_wait_for_the_notice_it_emits_a
             && held_at_stop == (1, 0)
             && recorded_at_stop == 0
             && destroyed == Ok(true)
-            && destroy_answered_after < DESTROY_NOT_HELD_BOUND
+            && destroy_answered_after < ACTOR_ANSWER_BOUND
             && sent_after_destroy == 0,
         "a stop with a kickoff in flight waited for the notice it emitted, or the notice \
          outlived a destroy: {pending_before_stop} cancelled notice(s) before the stop (0 \
@@ -5748,8 +5960,8 @@ async fn a_stop_with_a_kickoff_in_flight_does_not_wait_for_the_notice_it_emits_a
          {stop_answered_after:?} after the member's run ended (bound {ACTOR_ANSWER_BOUND:?}) \
          with the notice (arrived, sent) {held_at_stop:?} ((1, 0) expected) and \
          {recorded_at_stop} record(s) of it (0 expected); the destroy answered {destroyed:?} \
-         after {destroy_answered_after:?} (bound {DESTROY_NOT_HELD_BOUND:?}); \
-         {sent_after_destroy} send(s) of the notice went on after the destroy (0 expected)"
+         after {destroy_answered_after:?} (the same bound); {sent_after_destroy} send(s) of \
+         the notice went on after the destroy (0 expected)"
     );
     assert!(
         records.len() == 1

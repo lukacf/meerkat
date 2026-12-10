@@ -644,6 +644,42 @@ async fn a_hosted_mobs_admission_holds_the_hosts_sidecar_and_session_fallback() 
     shut_down(&host, &[&second_id]).await;
 }
 
+/// How long [`another_process_takes_the_admission_lock`] waits for the
+/// lock: as long as an admission of the host waits for it.
+const WAIT_FOR_THE_ADMISSION_LOCK: Duration = Duration::from_secs(30);
+
+/// The admission lock of the state directory `state_dir`, held as another
+/// process on that directory holds it: a write transaction open on the lock
+/// file. Dropping the connection gives the lock back.
+///
+/// The host may hold the lock when this is asked, and that is in order. The
+/// entry of a mob the set built is made by a task of the host's own, not by
+/// the create a row awaits, and its start takes the admission once the lock
+/// file exists, which the first admission of the state directory makes. An
+/// admission gives the lock back from a task of the runtime. So the lock is
+/// taken here on a blocking thread, where waiting for it leaves the
+/// runtime's one thread to that task: taken on the runtime's thread, the
+/// wait would keep the holder from ever letting go, and end as a busy
+/// answer. A lock the host does not give back within the wait fails the
+/// row here.
+async fn another_process_takes_the_admission_lock(
+    state_dir: &std::path::Path,
+) -> rusqlite::Connection {
+    let sidecar = crate::workgraph_admission::workgraph_admission_sidecar_path(state_dir);
+    tokio::task::spawn_blocking(move || {
+        let connection = rusqlite::Connection::open(&sidecar).expect("the lock file opens");
+        connection
+            .busy_timeout(WAIT_FOR_THE_ADMISSION_LOCK)
+            .expect("the wait for the lock is set");
+        connection
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("another process takes the admission lock");
+        connection
+    })
+    .await
+    .expect("the task that takes the lock ends")
+}
+
 /// While another process on the state directory holds the admission lock, a
 /// goal request waits for it, for the second mob as for the launch mob, and
 /// both are served once the lock is free.
@@ -659,11 +695,7 @@ async fn a_host_method_on_a_hosted_mob_waits_for_the_cross_process_lock_as_on_th
     )
     .await;
     assert!(served(&first), "the launch mob's first goal: {first}");
-    let sidecar = crate::workgraph_admission::workgraph_admission_sidecar_path(temp.path());
-    let another_process = rusqlite::Connection::open(&sidecar).expect("the lock file opens");
-    another_process
-        .execute_batch("BEGIN IMMEDIATE")
-        .expect("another process takes the admission lock");
+    let another_process = another_process_takes_the_admission_lock(temp.path()).await;
 
     let goal = |title: &'static str, named: Option<&MobId>| {
         stdio(

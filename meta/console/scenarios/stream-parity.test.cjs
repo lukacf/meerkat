@@ -1,7 +1,7 @@
 "use strict";
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
-const { assertCapturedSource } = require("./stream-parity.cjs");
+const { assertCapturedSource, assertSavedTurnOnEveryRouter } = require("./stream-parity.cjs");
 
 const source = "First  line\nSecond line  \n";
 function capturedFrames() {
@@ -54,4 +54,30 @@ test("the owner's log keeps the first delta row, and the live completion carries
   const changed = structuredClone(owner); changed[0].payload.delta = "Second line  \n";
   assert.throws(() => assertCapturedSource(changed, source, "owner", { compacted: true }), /kept delta row begins the source/);
   assert.throws(() => assertCapturedSource(owner.filter(frame => frame.id !== "text"), source, "owner", { compacted: true }), /live text completion/);
+});
+
+// One router's frames of a turn while its saved frames arrive: the live
+// terminal, then the saved frames it has received, each a cursor and a kind.
+function routerFrames(...saved) {
+  return [
+    { cursor: "console:354", kind: "interaction_complete", source: { kind: "console_event" } },
+    ...saved.map(([cursor, kind]) => ({ cursor, kind, source: { kind: "session_history" } })),
+  ];
+}
+const savedPrompt = ["console:356", "user_input"], savedAnswer = ["console:357", "text_complete"];
+
+test("the freeze waits until every router holds the turn's saved prompt and answer", () => {
+  // One router is ahead of the others in the saved frames: no freeze yet, and
+  // the first router that lacks one is named with what it holds.
+  assert.throws(() => assertSavedTurnOnEveryRouter([routerFrames(), routerFrames(savedPrompt, savedAnswer), routerFrames()]),
+    /router 0 holds no saved user_input of the turn \(saved frames it holds: none\)/);
+  assert.throws(() => assertSavedTurnOnEveryRouter([routerFrames(savedPrompt, savedAnswer), routerFrames(savedPrompt, savedAnswer), routerFrames(savedPrompt)]),
+    /router 2 holds no saved text_complete of the turn \(saved frames it holds: console:356 user_input\)/);
+  assert.doesNotThrow(() => assertSavedTurnOnEveryRouter([0, 1, 2].map(() => routerFrames(savedPrompt, savedAnswer))));
+});
+
+test("the freeze refuses a router that holds other saved frames of the turn", () => {
+  const other = routerFrames(["console:358", "user_input"], ["console:359", "text_complete"]);
+  assert.throws(() => assertSavedTurnOnEveryRouter([routerFrames(savedPrompt, savedAnswer), other, routerFrames(savedPrompt, savedAnswer)]),
+    /router 1 holds other saved frames of the turn than router 0 \(console:358 user_input, console:359 text_complete against console:356 user_input, console:357 text_complete\)/);
 });

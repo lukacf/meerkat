@@ -4,6 +4,8 @@ mod before_activation;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod boot_obligation_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod candidate_identity_reconcile_rows;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod council_source_restriction_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod create_refusal_rows;
@@ -53,6 +55,10 @@ mod member_wake_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod operation_owner_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod operator_discovery_handover;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod operator_discovery_resume;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod owed_lifecycle_intent;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod parallel_resume_restore;
@@ -63,6 +69,12 @@ mod poisoned_scope_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod profile_web_search_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod readiness_bound_rows;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod released_member_wake;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod remote_turn_and_unreadable_record_restart;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod respawn_abandonment_replay_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod retryable_restore_rows;
@@ -70,6 +82,8 @@ mod retryable_restore_rows;
 mod rewind_fork_seam_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod rotation_intent_rows;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod run_record_isolation;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod seat_build_inputs;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
@@ -90,6 +104,8 @@ mod store_owned_identity_rows;
 /// before and after that session's end, as this tree behaves today.
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod survivor_dispatch_doors_today;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod tool_discovery_carry_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod unborn_seat_wake;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
@@ -1908,6 +1924,8 @@ struct CreateSessionRecord {
     /// The build's mob operator authority, once the member build hook has
     /// run.
     mob_tool_authority_context: Option<meerkat_core::service::MobToolAuthorityContext>,
+    /// The build's tool discovery choice.
+    tool_discovery: meerkat_core::ToolDiscovery,
 }
 
 /// A host's member build hook: it edits a create request before the session
@@ -2003,6 +2021,47 @@ fn test_resume_authority_from_atomic_snapshot(
     Ok(SessionResumeAuthority {
         observation: Some(observation),
     })
+}
+
+/// The refusal a session service gives a create past its session limit, as
+/// the service's own registry makes it: a registry of one place, taken once
+/// and asked again.
+fn session_limit_refusal() -> SessionError {
+    let registry = meerkat_session::staged_registry::StagedSessionRegistry::bounded(1);
+    let _taken = registry
+        .reserve_capacity()
+        .expect("the registry's one place is free");
+    match registry.reserve_capacity() {
+        Err(refusal) => refusal,
+        Ok(_) => panic!("a full registry refuses the next place"),
+    }
+}
+
+/// The rejection a persistent owner issues for a session that is archived
+/// while its runtime is running: archived and not revivable yet, a refusal
+/// the owner issues as one that may change once the runtime rests. It is not
+/// a changed durable authority.
+fn archived_not_revivable_while_running(
+    session_id: &SessionId,
+    authority: SessionResumeAuthority,
+) -> super::session_service::SessionResumeRejection {
+    let runtime_state = Some(meerkat_runtime::RuntimeState::Running);
+    super::session_service::SessionResumeRejection {
+        session_id: session_id.clone(),
+        lifecycle: super::session_service::SessionResumeLifecycle::Archived {
+            revivable: false,
+            runtime_state,
+            head_revision: authority.head_revision(),
+        },
+        authority: Box::new(authority),
+        kind: super::session_service::ResumeRejectionKind::ArchivedNotRevivable,
+        detail: format!(
+            "durable session '{session_id}' is archived and not revivable from runtime state \
+             running; the transcript is intact and preserved"
+        ),
+        runtime_state,
+        terminality: super::session_service::ResumeVerdictTerminality::TransientRetryable,
+    }
 }
 
 struct AtomicInFlightGuard<'a>(&'a AtomicU64);
@@ -2259,6 +2318,16 @@ struct MockSessionService {
     /// resume preparation seam.
     prepared_resume_sessions: RwLock<HashMap<SessionId, Session>>,
     resume_prepare_calls: AtomicU64,
+    /// How many more resume body loads of each session a store-only write
+    /// commits during ([`Self::write_during_next_resume_loads_of`]).
+    resume_load_writes_remaining: std::sync::Mutex<HashMap<SessionId, u64>>,
+    /// How many more resume verdicts of each session a store-only write
+    /// commits right after ([`Self::write_after_next_resume_verdicts_of`]).
+    resume_verdict_writes_remaining: std::sync::Mutex<HashMap<SessionId, u64>>,
+    /// Sessions whose resume verdict is answered as archived and not
+    /// revivable yet
+    /// ([`Self::answer_resume_verdicts_as_archived_not_revivable`]).
+    resume_verdicts_archived_not_revivable: std::sync::Mutex<HashSet<SessionId>>,
     keep_alive_notifiers: RwLock<HashMap<SessionId, Arc<tokio::sync::Notify>>>,
     /// Sessions whose keep-alive turn has entered its wait: the runtime has
     /// the turn's run current (see [`Self::wait_keep_alive_turn_entered`]).
@@ -2383,6 +2452,11 @@ struct MockSessionService {
     /// the process-scoped claim, so `has_live_session` reads false at the
     /// recovery re-check.
     create_identity_already_active_no_live_sessions: RwLock<HashSet<SessionId>>,
+    /// Sessions whose removed-actor join a row holds
+    /// ([`Self::hold_removed_actor_exit`]): the join of such a session waits
+    /// until the row lets it go, as the join of a session actor that is still
+    /// ending does on a service that keeps session actor tasks.
+    held_removed_actor_exits: std::sync::Mutex<HashMap<SessionId, Arc<tokio::sync::Semaphore>>>,
     fail_start_turn: std::sync::atomic::AtomicBool,
     /// Upcoming `start_turn` calls that fail like `fail_start_turn`; each
     /// failing call consumes one.
@@ -2773,6 +2847,9 @@ impl MockSessionService {
             next_persisted_session_revision: AtomicU64::new(1),
             prepared_resume_sessions: RwLock::new(HashMap::new()),
             resume_prepare_calls: AtomicU64::new(0),
+            resume_load_writes_remaining: std::sync::Mutex::new(HashMap::new()),
+            resume_verdict_writes_remaining: std::sync::Mutex::new(HashMap::new()),
+            resume_verdicts_archived_not_revivable: std::sync::Mutex::new(HashSet::new()),
             keep_alive_notifiers: RwLock::new(HashMap::new()),
             keep_alive_turns_entered: tokio::sync::watch::Sender::new(HashSet::new()),
             session_comms_names: RwLock::new(HashMap::new()),
@@ -2820,6 +2897,7 @@ impl MockSessionService {
             create_fail_provider_auth: RwLock::new(HashMap::new()),
             create_fail_attempts: RwLock::new(HashMap::new()),
             create_identity_already_active_no_live_sessions: RwLock::new(HashSet::new()),
+            held_removed_actor_exits: std::sync::Mutex::new(HashMap::new()),
             fail_start_turn: std::sync::atomic::AtomicBool::new(false),
             fail_start_turns_remaining: AtomicU64::new(0),
             fail_inject: std::sync::atomic::AtomicBool::new(false),
@@ -3410,6 +3488,12 @@ impl MockSessionService {
     async fn fail_session_mints_with(&self, make: fn() -> SessionError) {
         *self.create_mint_fail_error.write().await = Some(make);
     }
+
+    /// Let creates that mint a new session succeed again
+    /// ([`Self::fail_session_mints_with`]).
+    async fn stop_failing_session_mints(&self) {
+        *self.create_mint_fail_error.write().await = None;
+    }
     /// as the facade reports a provider credential its build could not get:
     /// the typed provider-auth session error of `kind`.
     async fn set_create_session_provider_auth_failure(
@@ -3463,6 +3547,29 @@ impl MockSessionService {
             .write()
             .await
             .remove(session_id);
+    }
+
+    /// Hold the join of `session_id`'s removed session actor until
+    /// [`Self::release_removed_actor_exit`]: a caller that waits for the
+    /// actor to end waits as it does behind one that is still ending.
+    fn hold_removed_actor_exit(&self, session_id: &SessionId) {
+        self.held_removed_actor_exits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.clone(), Arc::new(tokio::sync::Semaphore::new(0)));
+    }
+
+    /// Let the held join of `session_id` go, for its waiters and for every
+    /// later one.
+    fn release_removed_actor_exit(&self, session_id: &SessionId) {
+        if let Some(held) = self
+            .held_removed_actor_exits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id)
+        {
+            held.close();
+        }
     }
 
     async fn clear_archive_failure(&self, session_id: &SessionId) {
@@ -4043,6 +4150,65 @@ impl MockSessionService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(session_id.clone(), count);
+    }
+
+    /// Commit a store-only write of `session_id` during each of its next
+    /// `count` resume body loads, as a persistent owner's store-only write
+    /// of a dormant session does (an operator-instruction record, say): the
+    /// store issues the session a new revision, so the observations that
+    /// bracket the load differ. `0` ends it.
+    fn write_during_next_resume_loads_of(&self, session_id: &SessionId, count: u64) {
+        self.resume_load_writes_remaining
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.clone(), count);
+    }
+
+    /// Commit a store-only write of `session_id` right after each of its
+    /// next `count` resume verdicts, as
+    /// [`Self::write_during_next_resume_loads_of`] does during a load: the
+    /// session's revision moves between the verdict and the provision that
+    /// checks it again. `0` ends it.
+    fn write_after_next_resume_verdicts_of(&self, session_id: &SessionId, count: u64) {
+        self.resume_verdict_writes_remaining
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.clone(), count);
+    }
+
+    /// Answer every resume verdict of `session_id` as a persistent owner
+    /// answers a session that is archived while its runtime is not at rest
+    /// ([`archived_not_revivable_while_running`]).
+    fn answer_resume_verdicts_as_archived_not_revivable(&self, session_id: &SessionId) {
+        self.resume_verdicts_archived_not_revivable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.clone());
+    }
+
+    /// Take one of the store-only writes `remaining` still owes `session_id`
+    /// and commit it: the session's document stands and its revision moves.
+    async fn commit_owed_resume_write(
+        &self,
+        remaining: &std::sync::Mutex<HashMap<SessionId, u64>>,
+        session_id: &SessionId,
+    ) {
+        let owed = {
+            let mut remaining = remaining
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match remaining.get_mut(session_id) {
+                Some(count) if *count > 0 => {
+                    *count -= 1;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if owed {
+            let _authority_guard = self.resume_authority_gate.lock().await;
+            self.issue_persisted_session_revision(session_id).await;
+        }
     }
 
     fn fail_next_session_read_as_absent(&self) {
@@ -5090,6 +5256,11 @@ impl MockSessionService {
                     .build
                     .as_ref()
                     .and_then(|build| build.mob_tool_authority_context.clone()),
+                tool_discovery: req
+                    .build
+                    .as_ref()
+                    .map(|build| build.tool_discovery.clone())
+                    .unwrap_or_default(),
             });
 
         let mcp_server_names: Vec<String> = req
@@ -6258,6 +6429,22 @@ impl MobSessionService for MockSessionService {
         Some(meerkat_session::RemovedActorExitsRead::default())
     }
 
+    /// Returns at once, as on a service with no removed actor, unless a row
+    /// holds the join of `session_id` ([`Self::hold_removed_actor_exit`]):
+    /// then it waits until the row lets it go.
+    async fn await_removed_actor_exit(&self, session_id: &SessionId) {
+        let held = self
+            .held_removed_actor_exits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .cloned();
+        if let Some(held) = held {
+            // Never granted: the wait ends when the row closes the hold.
+            let _ = held.acquire().await;
+        }
+    }
+
     /// Records the snapshot in the session's committed document (and in its
     /// live copy, when it has one), as the persistent owner does. It never
     /// creates or materializes a session.
@@ -6738,10 +6925,25 @@ impl MobSessionService for MockSessionService {
                 .insert(session_id.clone(), prepared);
             self.issue_persisted_session_revision(session_id).await;
         }
-        super::session_service::materialize_nonpersistent_session_resume_verdict_unchecked(
-            self, session_id,
-        )
-        .await
+        let archived_not_revivable = self
+            .resume_verdicts_archived_not_revivable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(session_id);
+        if archived_not_revivable {
+            let authority = self.observe_session_resume_authority(session_id).await?;
+            return Ok(super::session_service::SessionResumeVerdict::Rejected(
+                archived_not_revivable_while_running(session_id, authority),
+            ));
+        }
+        let verdict =
+            super::session_service::materialize_nonpersistent_session_resume_verdict_unchecked(
+                self, session_id,
+            )
+            .await;
+        self.commit_owed_resume_write(&self.resume_verdict_writes_remaining, session_id)
+            .await;
+        verdict
     }
 
     async fn observe_session_resume_authority(
@@ -6807,13 +7009,16 @@ impl MobSessionService for MockSessionService {
         &self,
         session_id: &SessionId,
     ) -> Result<ResumeSessionLoad, SessionError> {
-        if let Some(session) = self.load_persisted_session(session_id).await? {
-            return Ok(ResumeSessionLoad::Active(Box::new(session)));
-        }
-        if let Some(session) = self.load_revivable_retired_session(session_id).await? {
-            return Ok(ResumeSessionLoad::Revivable(Box::new(session)));
-        }
-        Ok(ResumeSessionLoad::Absent)
+        let load = if let Some(session) = self.load_persisted_session(session_id).await? {
+            ResumeSessionLoad::Active(Box::new(session))
+        } else if let Some(session) = self.load_revivable_retired_session(session_id).await? {
+            ResumeSessionLoad::Revivable(Box::new(session))
+        } else {
+            ResumeSessionLoad::Absent
+        };
+        self.commit_owed_resume_write(&self.resume_load_writes_remaining, session_id)
+            .await;
+        Ok(load)
     }
 
     async fn fork_persisted_session(
@@ -8899,6 +9104,8 @@ struct FaultInjectedRuntimeMetadataStore {
     fail_reread_after_lost_supervisor_completion: AtomicBool,
     conflict_compare_supervisor_countdown: AtomicUsize,
     fail_put_host_authority: AtomicBool,
+    fail_load_host_authority: AtomicBool,
+    fail_compare_and_put_host_authority: AtomicBool,
     fail_list_overlays: AtomicBool,
     fail_upsert_overlay_countdown: AtomicUsize,
     fail_delete_overlay: AtomicBool,
@@ -8916,6 +9123,8 @@ impl FaultInjectedRuntimeMetadataStore {
             fail_reread_after_lost_supervisor_completion: AtomicBool::new(false),
             conflict_compare_supervisor_countdown: AtomicUsize::new(0),
             fail_put_host_authority: AtomicBool::new(false),
+            fail_load_host_authority: AtomicBool::new(false),
+            fail_compare_and_put_host_authority: AtomicBool::new(false),
             fail_list_overlays: AtomicBool::new(false),
             fail_upsert_overlay_countdown: AtomicUsize::new(0),
             fail_delete_overlay: AtomicBool::new(false),
@@ -8984,6 +9193,18 @@ impl FaultInjectedRuntimeMetadataStore {
 
     fn fail_next_put_host_authority(&self) {
         self.fail_put_host_authority.store(true, Ordering::Relaxed);
+    }
+
+    /// Fail every read of a host authority record while `fail` is set.
+    fn set_fail_load_host_authority(&self, fail: bool) {
+        self.fail_load_host_authority.store(fail, Ordering::Relaxed);
+    }
+
+    /// Fail the next compare-and-put of a host authority record: the write
+    /// of a host facts refresh over a record the store already holds.
+    fn fail_next_compare_and_put_host_authority(&self) {
+        self.fail_compare_and_put_host_authority
+            .store(true, Ordering::Relaxed);
     }
 
     fn maybe_fail_supervisor_write(&self) -> Result<(), MobStoreError> {
@@ -9353,6 +9574,11 @@ impl MobRuntimeMetadataStore for FaultInjectedRuntimeMetadataStore {
         mob_id: &MobId,
         host_id: &str,
     ) -> Result<Option<crate::store::MobHostAuthorityRecord>, MobStoreError> {
+        if self.fail_load_host_authority.load(Ordering::Relaxed) {
+            return Err(MobStoreError::ReadFailed(
+                "fault-injected host authority read failure".to_string(),
+            ));
+        }
         self.inner.load_mob_host_authority(mob_id, host_id).await
     }
 
@@ -9397,6 +9623,14 @@ impl MobRuntimeMetadataStore for FaultInjectedRuntimeMetadataStore {
         record: &crate::store::MobHostAuthorityRecord,
         authority: &crate::store::MobHostAuthorityPersistenceAuthority,
     ) -> Result<bool, MobStoreError> {
+        if self
+            .fail_compare_and_put_host_authority
+            .swap(false, Ordering::Relaxed)
+        {
+            return Err(MobStoreError::WriteFailed(
+                "fault-injected host authority compare-and-put failure".to_string(),
+            ));
+        }
         self.inner
             .compare_and_put_mob_host_authority(mob_id, expected, record, authority)
             .await
@@ -9616,6 +9850,7 @@ fn sample_definition() -> MobDefinition {
                 web_search: None,
                 read_only: false,
                 deny: Vec::new(),
+                discovery: Default::default(),
                 mcp: vec![],
                 mcp_servers: vec![],
                 rust_bundles: vec![],
@@ -26151,6 +26386,85 @@ async fn test_bind_send_failure_rolls_back_provisioner_recipient_trust() {
     );
 }
 
+/// The same over TCP, where the failure is the dial. A spawn of an external
+/// member at an address at which nothing listens sent the member nothing: it
+/// fails as the send that made no connection, not as an uncertain cleanup.
+/// The recipient trust it installed is rolled back, nothing stays pending,
+/// the mob keeps running, and the reservation of the member's peer id is
+/// released, so the same spawn can be made again.
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn test_external_member_spawn_at_an_address_nothing_listens_on_rolls_back_and_keeps_the_mob()
+{
+    let _serial = lock_real_comms_tests();
+    let mut definition = with_unique_mob_id(
+        sample_definition_with_external_backend(),
+        "bind-member-no-connection",
+    );
+    // A member at a TCP address is told the supervisor's routable address.
+    let (supervisor_port, _supervisor_port_reservation) = reserve_fixed_loopback_port();
+    definition
+        .backend
+        .external
+        .as_mut()
+        .expect("external backend")
+        .supervisor_bridge = Some(crate::definition::SupervisorBridgeEndpointConfig {
+        bind_address: Some(format!("0.0.0.0:{supervisor_port}")),
+        advertised_address: Some(format!("tcp://127.0.0.1:{supervisor_port}")),
+    });
+    let (handle, _service) = create_test_mob(definition).await;
+
+    // A well-formed external binding at a loopback port that is reserved and
+    // never listened on: a dial to it is refused.
+    let (member_port, _member_port_reservation) = reserve_fixed_loopback_port();
+    let member_keypair = meerkat_comms::Keypair::generate();
+    let member_peer_id = member_keypair.public_key().to_peer_id().to_string();
+    let member_binding = || crate::RuntimeBinding::External {
+        peer_id: member_peer_id.clone(),
+        address: format!("tcp://127.0.0.1:{member_port}"),
+        bootstrap_token: Some("unreachable-member-bootstrap-token".to_string().into()),
+        pubkey: *member_keypair.public_key().as_bytes(),
+    };
+
+    for attempt in ["first", "repeated"] {
+        let error = handle
+            .spawn_with_binding(
+                ProfileName::from("worker"),
+                AgentIdentity::from("w-unreachable"),
+                None,
+                member_binding(),
+            )
+            .await
+            .expect_err("a spawn whose bind reaches nobody cannot succeed");
+        assert!(
+            !error
+                .without_shared_lifecycle_wrapper()
+                .external_member_cleanup_is_uncertain(),
+            "the {attempt} spawn sent the member nothing, so nothing about it is uncertain: \
+             {error}",
+        );
+        assert!(
+            error.to_string().contains("no connection was made"),
+            "the {attempt} spawn fails as the send that made no connection: {error}",
+        );
+        assert!(
+            !supervisor_bridge_trusted_peer_ids(&handle)
+                .await
+                .contains(&member_peer_id),
+            "the {attempt} spawn rolls back the recipient trust it installed",
+        );
+        assert!(
+            pending_recipient_trust_snapshot(&handle).is_empty(),
+            "the {attempt} spawn leaves nothing pending",
+        );
+        let status = handle.status().await;
+        assert!(
+            matches!(status, Ok(MobState::Running)),
+            "the mob keeps running after the {attempt} spawn, got {status:?}",
+        );
+    }
+}
+
 /// A BindMember reply that becomes undecodable after the remote mutation is
 /// not rollback proof. The exact PeerId reservation and recipient trust stay
 /// quarantined, the machine-owned obligation remains open, and the actor
@@ -29604,6 +29918,7 @@ async fn a_mounted_rust_bundle_carries_its_identity_into_a_witnessed_ceiling() {
     )]);
     let composed = super::tools::compose_external_tools_for_profile(
         &profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(&profile),
         &bundles,
         handle.clone(),
         None,
@@ -29719,6 +30034,7 @@ async fn a_rust_bundle_keeps_a_tools_explicit_owner() {
     )]);
     let composed = super::tools::compose_external_tools_for_profile(
         &profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(&profile),
         &bundles,
         handle.clone(),
         None,
@@ -29885,6 +30201,7 @@ async fn a_live_rust_bundle_attributes_tools_it_adds_later() {
     )]);
     let composed = super::tools::compose_external_tools_for_profile(
         &profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(&profile),
         &bundles,
         handle.clone(),
         None,
@@ -30132,6 +30449,7 @@ async fn profile_tools_mcp_allowlist_scopes_default_external_tools() {
 
     let composed = super::tools::compose_external_tools_for_profile(
         &profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(&profile),
         &BTreeMap::new(),
         handle.clone(),
         Some(host_mcp_dispatcher),
@@ -30210,6 +30528,7 @@ async fn profile_tools_mcp_empty_passes_all_default_external_tools() {
 
     let composed = super::tools::compose_external_tools_for_profile(
         &profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(&profile),
         &BTreeMap::new(),
         handle.clone(),
         Some(host_mcp_dispatcher),
@@ -30251,6 +30570,7 @@ async fn profile_tools_mob_true_grants_operator_dispatcher_without_persisted_aut
 
     let dispatcher = super::tools::compose_external_tools_for_profile(
         profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -30299,6 +30619,7 @@ async fn profile_tools_mob_false_keeps_operator_dispatcher_off() {
 
     let dispatcher = super::tools::compose_external_tools_for_profile(
         profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -30352,6 +30673,7 @@ async fn profile_tools_mob_true_rejects_deserialized_operator_authority_projecti
 
     let dispatcher = super::tools::compose_external_tools_for_profile(
         profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -30380,6 +30702,7 @@ async fn test_visible_mob_operator_reads_still_require_exact_scope() {
         .unwrap();
     let dispatcher = super::tools::compose_external_tools_for_profile(
         profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -30429,6 +30752,7 @@ async fn test_visible_mob_operator_tools_deny_before_arg_validation_when_scope_m
         .unwrap();
     let dispatcher = super::tools::compose_external_tools_for_profile(
         profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -30477,6 +30801,7 @@ async fn test_coarse_spawn_tool_admission_is_machine_routed() {
     // empty-specs spawn_many_members. ---
     let denied_dispatcher = super::tools::compose_external_tools_for_profile(
         profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -30526,6 +30851,7 @@ async fn test_coarse_spawn_tool_admission_is_machine_routed() {
     // empty-specs spawn_many_members then admits and yields an empty batch. ---
     let allowed_dispatcher = super::tools::compose_external_tools_for_profile(
         profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -30604,6 +30930,7 @@ async fn forker_without_manage_scope_observes_and_retires_only_its_own_children(
         .clone();
     let composed = super::tools::compose_external_tools_for_profile(
         &profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(&profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -30722,6 +31049,7 @@ async fn forker_force_cancels_only_running_members_it_owns() {
         .clone();
     let composed = super::tools::compose_external_tools_for_profile(
         &profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(&profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -30824,6 +31152,7 @@ async fn owned_member_tool_dispatcher(
         .clone();
     let composed = super::tools::compose_external_tools_for_profile(
         &profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(&profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -33348,6 +33677,7 @@ async fn test_visible_mob_operator_tools_emit_identity_native_member_payloads() 
         .unwrap();
     let dispatcher = super::tools::compose_external_tools_for_profile(
         profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -69574,6 +69904,151 @@ async fn test_plain_text_step_output_can_skip_json_parsing() {
     );
 }
 
+/// A member that answers a JSON step with text in which an object uses a
+/// key that begins with `$serde_json::private::` gets the step's output
+/// fault, the one malformed JSON gets: the run fails, the fault names the
+/// namespace, and the run record holds no value with such a key and reads
+/// back.
+#[tokio::test]
+async fn a_json_step_output_with_a_key_the_json_layer_reserves_is_the_steps_output_fault() {
+    // The dollar sign as a `u` escape, built here so that this file holds no
+    // such escape itself.
+    let escaped_dollar = ["\\", "u", "0024"].concat();
+    for (case, answer) in [
+        (
+            "the key behind another key",
+            r#"{"item":"private-notes","$serde_json::private::RawValue":"{}"}"#.to_string(),
+        ),
+        (
+            "the key behind another key, its first character written as an escape",
+            format!(
+                r#"{{"item":"private-notes","{escaped_dollar}serde_json::private::RawValue":"{{}}"}}"#
+            ),
+        ),
+        (
+            "the key behind another key inside an array",
+            r#"{"items":[1,{"item":"private-notes","$serde_json::private::RawValue":"x"}]}"#
+                .to_string(),
+        ),
+        (
+            "another key of the namespace inside a code fence",
+            "```json\n{\"item\":\"private-notes\",\"$serde_json::private::Other\":1}\n```"
+                .to_string(),
+        ),
+        // The JSON layer reads an object whose one key is its own key for
+        // raw values as the JSON that key's string holds: the text is the
+        // fault, not that JSON.
+        (
+            "the key alone, its string JSON",
+            r#"{"$serde_json::private::RawValue":"{\"approved\":true}"}"#.to_string(),
+        ),
+        (
+            "the key alone in a nested object, inside a code fence",
+            "```json\n{\"verdict\":{\"$serde_json::private::RawValue\":\"{\\\"approved\\\":true}\"}}\n```"
+                .to_string(),
+        ),
+        (
+            "the key first with another key",
+            r#"{"$serde_json::private::RawValue":"{}","item":"private-notes"}"#.to_string(),
+        ),
+    ] {
+        // A mob of its own for each case: a mob's name is held for as long
+        // as the mob lives.
+        let (handle, service) = create_test_mob(with_unique_mob_id(
+            sample_definition_with_single_step_flow(500, 8),
+            "reserved-key-output",
+        ))
+        .await;
+        handle
+            .spawn(
+                ProfileName::from("worker"),
+                AgentIdentity::from("w-1"),
+                None,
+            )
+            .await
+            .expect("spawn worker");
+        service.set_flow_turn_completed_result(&answer).await;
+
+        let run_id = handle
+            .run_flow(FlowId::from("demo"), serde_json::json!({}))
+            .await
+            .expect("run flow");
+        let terminal = wait_for_run_terminal(&handle, &run_id, Duration::from_secs(3)).await;
+        assert_eq!(
+            terminal.status,
+            MobRunStatus::Failed,
+            "{case}: the step has an output fault; its ledger holds {:?}",
+            terminal.step_ledger
+        );
+        assert!(
+            terminal.failure_ledger.iter().any(|entry| {
+                entry.reason.contains("malformed JSON output")
+                    && entry
+                        .reason
+                        .contains("a key that begins with `$serde_json::private::`")
+            }),
+            "{case}: the step's output fault names the namespace: {:?}",
+            terminal.failure_ledger
+        );
+
+        let written = serde_json::to_string(&terminal).expect("the run record is written");
+        let read_back: serde_json::Value = serde_json::from_str(&written)
+            .unwrap_or_else(|error| panic!("{case}: the run record reads back: {error}"));
+        assert!(
+            meerkat_core::ToolArgumentsRefusal::of_value(&read_back).is_none(),
+            "{case}: the run record holds no value with such a key: {written}"
+        );
+        let _: crate::run::MobRun = serde_json::from_str(&written)
+            .unwrap_or_else(|error| panic!("{case}: the run record decodes: {error}"));
+    }
+}
+
+/// A JSON step output that only resembles such a key is taken as before:
+/// shorter prefixes of the namespace, another case, and the key's text
+/// inside a string value.
+#[tokio::test]
+async fn a_json_step_output_that_only_resembles_a_reserved_key_is_taken() {
+    for answer in [
+        r#"{"$serde_json":1,"$serde_json::private":2,"$serde_json::private:":3}"#,
+        r#"{"$SERDE_JSON::PRIVATE::RawValue":4}"#,
+        r#"{"text":"$serde_json::private::RawValue","list":["$serde_json::private::"]}"#,
+    ] {
+        // A mob of its own for each case: a mob's name is held for as long
+        // as the mob lives.
+        let (handle, service) = create_test_mob(with_unique_mob_id(
+            sample_definition_with_single_step_flow(500, 8),
+            "resembling-output",
+        ))
+        .await;
+        handle
+            .spawn(
+                ProfileName::from("worker"),
+                AgentIdentity::from("w-1"),
+                None,
+            )
+            .await
+            .expect("spawn worker");
+        service.set_flow_turn_completed_result(answer).await;
+
+        let run_id = handle
+            .run_flow(FlowId::from("demo"), serde_json::json!({}))
+            .await
+            .expect("run flow");
+        let terminal = wait_for_run_terminal(&handle, &run_id, Duration::from_secs(3)).await;
+        assert_eq!(terminal.status, MobRunStatus::Completed, "{answer}");
+        let value: serde_json::Value = serde_json::from_str(answer).expect("the answer is JSON");
+        assert!(
+            terminal.step_ledger.iter().any(|entry| {
+                entry.step_id == "start"
+                    && entry.status == StepRunStatus::Completed
+                    && entry.output == Some(serde_json::json!({ "w-1": value }))
+            }),
+            "{answer}: the output is kept as the member wrote it: {:?}",
+            terminal.step_ledger
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_spawn_rejects_reserved_flow_member_prefix() {
     let (handle, _service) = create_test_mob(sample_definition()).await;
@@ -87639,8 +88114,17 @@ async fn test_revival_failure_is_typed_terminal_without_retry_loop() {
         .await
         .expect("discard live session");
     // The durable snapshot is present (revival is authorized), but the
-    // re-materialization fails.
-    service.set_create_session_failure(&bridge_session_id).await;
+    // re-materialization fails, and with a store failure that does not
+    // clear on its own: the store cannot decode what it holds. (A store that
+    // cannot serve the build now ends the revival for a retry instead, and
+    // the member stays dormant: see `retryable_restore_rows`.)
+    service
+        .set_create_session_failure_error(&bridge_session_id, || {
+            SessionError::Store(Box::new(meerkat_core::SessionStoreError::Serialization(
+                "mock create_session failure".to_string(),
+            )))
+        })
+        .await;
 
     let error = handle
         .member(&AgentIdentity::from("w-1"))
@@ -88059,9 +88543,14 @@ async fn a_lift_whose_member_preparation_fails_with_structured_data_keeps_it() {
 /// "Session identity already active" comms-claim error AND there is no live
 /// session (the discard already removed it), because a not-yet-dropped prior
 /// runtime still holds the process-scoped identity claim. The mob shell must
-/// surface the typed terminal `MemberRestoreFailed` (member Broken) — NOT
-/// silently treat it as idempotent success, which is what the
-/// `has_live_session` re-check guards.
+/// not treat that as idempotent success, which is what the `has_live_session`
+/// re-check guards. It is not a failed restore either: the holder gives the
+/// identity back when it is dropped. The revival ends for a retry
+/// (`ResumeGateUnavailable`), the member is Dormant and never Broken, no
+/// revival obligation is left open, and once the identity is free the
+/// member's next delivery brings it back. This row pinned the terminal
+/// `MemberRestoreFailed` (member Broken) for this case until the restore
+/// learned to end it for a retry.
 ///
 /// This is the exact (already-active ∧ has_live_session=false) branch that no
 /// prior test could reach: the idempotent-success test leaves the session live
@@ -88070,9 +88559,9 @@ async fn a_lift_whose_member_preparation_fails_with_structured_data_keeps_it() {
 /// fidelity gap is why the original failure shipped uncaught. The runtime-layer
 /// drain-task join (`detach_drops_drain_task_runtime_clone_so_identity_claim_is_released`)
 /// removes the race at its source; this pins the mob shell's recovery decision
-/// boundary as the fail-closed backstop.
+/// boundary behind it.
 #[tokio::test]
-async fn test_revival_already_active_without_live_session_is_typed_terminal() {
+async fn test_revival_already_active_without_live_session_ends_for_a_retry() {
     let mut definition = sample_definition();
     definition
         .profiles
@@ -88118,49 +88607,67 @@ async fn test_revival_already_active_without_live_session_is_typed_terminal() {
         .internal_turn(ContentInput::from("come back online".to_string()))
         .await
         .expect_err(
-            "already-active with no live session must surface the typed terminal restore failure, \
-             not idempotent success",
+            "already-active with no live session must end the revival for a retry, not as \
+             idempotent success",
         );
-    match error {
-        MobError::MemberRestoreFailed {
-            member_id,
-            session_id,
-            reason,
-            ..
-        } => {
-            assert_eq!(member_id, AgentIdentity::from("w-1"));
-            assert_eq!(session_id, Some(bridge_session_id.clone()));
-            assert!(
-                is_failed_revival_reason(&reason, &bridge_session_id),
-                "failure reason must carry the typed revival outcome: {reason}"
-            );
-            assert!(
-                reason.contains("Session identity already active"),
-                "failure reason must carry the underlying comms-claim cause: {reason}"
-            );
-        }
-        other => panic!("expected MemberRestoreFailed, got {other:?}"),
-    }
+    assert!(
+        matches!(
+            &error,
+            MobError::MemberWakeRefused {
+                member_id,
+                refusal: crate::MemberWakeRefusal::ResumeGateUnavailable,
+            } if member_id == &AgentIdentity::from("w-1")
+        ),
+        "an identity still held with no live session ends the revival for a retry: {error:?}"
+    );
 
-    // Machine state: terminal Broken, revival obligation resolved (no dangling
-    // pending revival, no retry loop).
+    // Machine state: not Broken, no restore failure recorded, and the revival
+    // obligation resolved (no dangling pending revival).
+    let machine_identity =
+        crate::machines::mob_machine::AgentIdentity::from_domain(&AgentIdentity::from("w-1"));
     let machine_state = handle
         .query_machine_state()
         .await
         .expect("query MobMachine state");
-    let machine_identity =
-        crate::machines::mob_machine::AgentIdentity::from_domain(&AgentIdentity::from("w-1"));
     let lifecycle = machine_state.member_lifecycle_for_identity(&machine_identity);
-    assert_eq!(
+    assert_ne!(
         lifecycle.status,
         crate::machines::mob_machine::MobMemberLifecycleStatus::Broken,
-        "already-active-with-no-live-session revival must resolve into Broken: {lifecycle:?}"
+        "already-active-with-no-live-session revival must not break the member: {lifecycle:?}"
+    );
+    assert!(
+        !machine_state
+            .member_restore_failures
+            .contains_key(&machine_identity),
+        "a revival that ended for a retry records no restore failure"
     );
     assert!(
         !machine_state
             .member_wake_attempts
             .contains_key(&machine_identity),
-        "failed revival must resolve the machine-owned revival obligation"
+        "a revival that ended for a retry must resolve the machine-owned revival obligation"
+    );
+
+    // The holder drops the identity: the member's next delivery brings it
+    // back on its session.
+    service
+        .create_identity_already_active_no_live_sessions
+        .write()
+        .await
+        .remove(&bridge_session_id);
+    handle
+        .member(&AgentIdentity::from("w-1"))
+        .await
+        .expect("member handle")
+        .internal_turn(ContentInput::from("come back online".to_string()))
+        .await
+        .expect("once the identity is free the member's next delivery brings it back");
+    assert!(
+        service
+            .has_live_session(&bridge_session_id)
+            .await
+            .expect("has_live_session"),
+        "the member is live again on its session"
     );
 }
 
@@ -99735,6 +100242,10 @@ fn summarize_mob_runtime_error(error: &MobError) -> String {
         MobError::MobQuarantined { class, .. } => format!("mob_quarantined:{class}"),
         MobError::SpawnMemberAdmissionDenied { .. } => "spawn_member_admission_denied".to_string(),
         MobError::BridgeRequestTimedOut { .. } => "bridge_request_timed_out".to_string(),
+        MobError::HostUnreachable { .. } => "host_unreachable".to_string(),
+        MobError::HostCommandOutcomeUncertain { command, .. } => {
+            format!("host_command_outcome_uncertain:{}", command.as_str())
+        }
         MobError::ForkSourceUnavailable { .. } => "fork_source_unavailable".to_string(),
         MobError::ResumeSessionBoundToAnotherMember { .. } => {
             "resume_session_bound_to_another_member".to_string()
@@ -104791,6 +105302,9 @@ struct HostDaemonStub {
         Arc<RwLock<Option<super::bridge_protocol::BridgeRejectionCause>>>,
     reject_rebinds: Arc<AtomicBool>,
     bind_peer_id_override: Arc<RwLock<Option<String>>>,
+    /// The release name the stub declares in its capability record from now
+    /// on, in place of [`host_stub_capabilities`]' own.
+    declared_engine_version: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl HostDaemonStub {
@@ -104808,6 +105322,16 @@ impl HostDaemonStub {
             delegated_supervisor: None,
             live_endpoint: None,
         }
+    }
+
+    /// Declare another capability record from now on: the same host under
+    /// the same binding, as after an upgrade (the record holds the host's
+    /// release name).
+    fn declare_engine_version(&self, engine_version: &str) {
+        *self
+            .declared_engine_version
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(engine_version.to_string());
     }
 }
 
@@ -104832,6 +105356,22 @@ fn host_stub_capabilities() -> super::bridge_protocol::BridgeCapabilities {
     }
 }
 
+/// The stub's capability record as it declares it now: its own, under the
+/// release name a test told it to declare if one did.
+fn declared_host_stub_capabilities(
+    declared_engine_version: &std::sync::Mutex<Option<String>>,
+) -> super::bridge_protocol::BridgeCapabilities {
+    let mut capabilities = host_stub_capabilities();
+    if let Some(engine_version) = declared_engine_version
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+    {
+        capabilities.engine_version = engine_version;
+    }
+    capabilities
+}
+
 async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> HostDaemonStub {
     let stub_name = format!("host-daemon-stub/{label}/{}", Uuid::new_v4().simple());
     let runtime =
@@ -104851,6 +105391,8 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
     let ambiguous_next_bind_rejection = Arc::new(RwLock::new(None));
     let reject_rebinds = Arc::new(AtomicBool::new(false));
     let bind_peer_id_override: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
+    let declared_engine_version: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
 
     let responder_runtime = runtime.clone();
     let responder_address = address.clone();
@@ -104864,6 +105406,7 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
     let responder_ambiguous_next_bind_rejection = ambiguous_next_bind_rejection.clone();
     let responder_reject_rebinds = reject_rebinds.clone();
     let responder_bind_peer_id_override = bind_peer_id_override.clone();
+    let responder_declared_engine_version = declared_engine_version.clone();
     let task = tokio::spawn(async move {
         // Recorded (supervisor peer id, epoch) per mob: the host DSL binding
         // facts in miniature, driving the rebind ladder below.
@@ -104945,7 +105488,9 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
                                     host_peer_id,
                                     address: responder_address.clone(),
                                     binding_generation: payload.binding_generation,
-                                    capabilities: host_stub_capabilities(),
+                                    capabilities: declared_host_stub_capabilities(
+                                        &responder_declared_engine_version,
+                                    ),
                                     live_endpoint: responder_live_endpoint.clone(),
                                 },
                             ))
@@ -104988,7 +105533,9 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
                                         super::bridge_protocol::BridgeHostReboundResponse {
                                             host_peer_id: responder_peer_id.clone(),
                                             binding_generation: payload.binding_generation,
-                                            capabilities: host_stub_capabilities(),
+                                            capabilities: declared_host_stub_capabilities(
+                                        &responder_declared_engine_version,
+                                    ),
                                             live_endpoint: responder_live_endpoint.clone(),
                                         },
                                     )
@@ -105001,7 +105548,9 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
                                         super::bridge_protocol::BridgeHostReboundResponse {
                                             host_peer_id: responder_peer_id.clone(),
                                             binding_generation: payload.binding_generation,
-                                            capabilities: host_stub_capabilities(),
+                                            capabilities: declared_host_stub_capabilities(
+                                        &responder_declared_engine_version,
+                                    ),
                                             live_endpoint: responder_live_endpoint.clone(),
                                         },
                                     )
@@ -105091,7 +105640,9 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
                             super::bridge_protocol::BridgeHostStatusResponse {
                                 runtime_incarnation: responder_runtime_incarnation,
                                 members: Vec::new(),
-                                capabilities: host_stub_capabilities(),
+                                capabilities: declared_host_stub_capabilities(
+                                    &responder_declared_engine_version,
+                                ),
                             },
                         ))
                         .expect("serialize host status reply")
@@ -105145,6 +105696,7 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
         ambiguous_next_bind_rejection,
         reject_rebinds,
         bind_peer_id_override,
+        declared_engine_version,
     }
 }
 
@@ -105464,22 +106016,25 @@ async fn test_bind_host_surfaces_typed_rejection_and_retries() {
     assert_eq!(report.host_id, stub.peer_id.to_string());
 }
 
-/// `AlreadyBound` and `Internal` do not certify non-acceptance: both can be
-/// returned after the exact binding became durable (lost prior ACK or
-/// post-persist supervisor-trust installation failure). The controller must
-/// retain its trust/pending obligation and fail-stop for cold exact replay.
+/// `Internal` does not certify non-acceptance: it can be returned after the
+/// exact binding became durable (a durable write the host could not prove, or
+/// a post-persist supervisor-trust installation failure). `Unavailable` is no
+/// answer of a host of this tree to a bind, so it proves nothing either. The
+/// controller must retain its trust/pending obligation and fail-stop for cold
+/// exact replay. `AlreadyBound` on a first bind is a definite refusal, pinned
+/// by `test_bind_host_already_bound_on_a_first_bind_is_refused_and_the_mob_keeps_running`.
 #[tokio::test]
 async fn test_bind_host_ambiguous_rejections_quarantine_instead_of_rolling_back() {
     let _serial = lock_real_comms_tests();
 
     for (label, cause) in [
         (
-            "already-bound",
-            super::bridge_protocol::BridgeRejectionCause::AlreadyBound,
-        ),
-        (
             "internal",
             super::bridge_protocol::BridgeRejectionCause::Internal,
+        ),
+        (
+            "unavailable",
+            super::bridge_protocol::BridgeRejectionCause::Unavailable,
         ),
     ] {
         let (handle, mob_id, runtime_metadata) =
@@ -105539,6 +106094,163 @@ async fn test_bind_host_ambiguous_rejections_quarantine_instead_of_rolling_back(
         );
         assert!(stub.revoke_requests.read().await.is_empty());
     }
+}
+
+/// A first bind that the host answers `AlreadyBound` bound nothing. The host
+/// holds a binding for this mob id that is not this request's (another
+/// supervisor's, for one), and its machine answers so without changing
+/// anything. With no earlier attempt of the bind unfinished, that is a
+/// definite refusal: the host's own typed cause, the trust this attempt
+/// installed rolled back, nothing left pending and the mob running.
+///
+/// The entry it leaves requested keeps its generation, so a retry after the
+/// host's binding ended is refused as stale and the mob still runs. Clearing
+/// the entry keeps the generation it used, and the bind after that asks the
+/// next one.
+#[tokio::test]
+async fn test_bind_host_already_bound_on_a_first_bind_is_refused_and_the_mob_keeps_running() {
+    let _serial = lock_real_comms_tests();
+    let (handle, mob_id, runtime_metadata) =
+        create_host_ceremony_mob("bind-host-already-bound").await;
+    let stub = spawn_host_daemon_stub("already-bound", None).await;
+    let host_id = host_dsl::HostId::from(stub.peer_id.to_string());
+
+    *stub.ambiguous_next_bind_rejection.write().await =
+        Some(super::bridge_protocol::BridgeRejectionCause::AlreadyBound);
+    let error = handle
+        .bind_host(stub.bind_request())
+        .await
+        .expect_err("a host that is bound for this mob id by another supervisor refuses the bind");
+    assert_eq!(
+        error.bridge_rejection_cause(),
+        Some(super::bridge_protocol::BridgeRejectionCause::AlreadyBound),
+        "a first bind answered AlreadyBound is the host's own typed refusal, not an uncertain \
+         outcome: {error}",
+    );
+    let state = handle
+        .query_machine_state()
+        .await
+        .expect("the mob's actor still answers after the refusal");
+    assert_eq!(
+        state.host_bind_phase.get(&host_id).copied(),
+        Some(host_dsl::HostBindPhase::Requested),
+        "the refused bind leaves its entry requested",
+    );
+    assert!(
+        runtime_metadata
+            .list_mob_host_authorities(&mob_id)
+            .await
+            .expect("load host authority records")
+            .is_empty(),
+        "a refused bind persists no host authority record",
+    );
+    assert!(
+        !supervisor_bridge_trusted_peer_ids(&handle)
+            .await
+            .contains(&stub.peer_id.to_string()),
+        "the refused bind rolls back the recipient trust it installed",
+    );
+    assert!(
+        pending_recipient_trust_snapshot(&handle).is_empty(),
+        "the refused bind leaves nothing pending",
+    );
+
+    // The host's binding has ended. The retry asks the generation the host
+    // has already seen for this mob id and is refused as stale; the mob
+    // still runs.
+    *stub.ambiguous_next_bind_rejection.write().await =
+        Some(super::bridge_protocol::BridgeRejectionCause::StaleFence);
+    let stale = handle
+        .bind_host(stub.bind_request())
+        .await
+        .expect_err("a bind at a generation the host has already seen is refused");
+    assert_eq!(
+        stale.bridge_rejection_cause(),
+        Some(super::bridge_protocol::BridgeRejectionCause::StaleFence),
+        "the retry reached the host and was refused typed: {stale}",
+    );
+    {
+        let binds = stub.bind_requests.read().await;
+        assert_eq!(
+            binds
+                .iter()
+                .map(|bind| bind.binding_generation)
+                .collect::<Vec<_>>(),
+            vec![1, 1],
+            "both binds went out, at the generation the entry reserved",
+        );
+    }
+
+    // Clearing the entry keeps the generation it used: the next bind asks
+    // the one after it, which the host has not seen.
+    handle
+        .revoke_host(&stub.peer_id.to_string())
+        .await
+        .expect("an entry that bound nothing clears locally");
+    assert!(
+        stub.revoke_requests.read().await.is_empty(),
+        "nothing is sent to a host that was never bound",
+    );
+    let report = handle
+        .bind_host(stub.bind_request())
+        .await
+        .expect("the bind after the cleared entry commits");
+    assert_eq!(report.host_id, stub.peer_id.to_string());
+    assert_eq!(
+        stub.bind_requests
+            .read()
+            .await
+            .last()
+            .map(|bind| bind.binding_generation),
+        Some(2),
+        "the bind after the cleared entry asks the next generation",
+    );
+}
+
+/// The reply of a bind whose outcome stays uncertain says so in its data:
+/// which command, for which host, and that the mob's actor stopped. It has no
+/// wire code of its own and keeps the class and the words it had.
+#[tokio::test]
+async fn test_bind_host_uncertain_outcome_reply_names_the_command_and_the_stop() {
+    let _serial = lock_real_comms_tests();
+    let (handle, _mob_id, _runtime_metadata) =
+        create_host_ceremony_mob("bind-host-uncertain-kind").await;
+    let stub = spawn_host_daemon_stub("uncertain-kind", None).await;
+    *stub.ambiguous_next_bind_rejection.write().await =
+        Some(super::bridge_protocol::BridgeRejectionCause::Internal);
+
+    let error = handle
+        .bind_host(stub.bind_request())
+        .await
+        .expect_err("an Internal answer does not settle whether the host bound");
+    let Some(data) = error.structured_data() else {
+        panic!("the reply of an uncertain bind carries its kind as data: {error}");
+    };
+    assert_eq!(data["kind"], "mob_host_command_outcome_uncertain");
+    assert_eq!(data["command"], "bind_host");
+    assert_eq!(data["host_id"], stub.peer_id.to_string());
+    assert_eq!(data["actor_stopped"], true);
+    assert!(
+        error.wire_detail().is_none() && error.wire_error_code().is_none(),
+        "an uncertain outcome has no wire code of its own: {error}",
+    );
+    assert_eq!(
+        error.failure_class(),
+        crate::error::MobFailureClass::Internal,
+        "an uncertain outcome keeps the class it had",
+    );
+    let text = error.to_string();
+    assert!(
+        text.contains("BindHost outcome for host")
+            && text.contains("is uncertain after request send")
+            && text.contains("injected ambiguous bind rejection"),
+        "the reply keeps its words and its cause: {text}",
+    );
+    assert!(
+        handle.bind_host(stub.bind_request()).await.is_err(),
+        "the mob's actor stopped: no second bind is taken",
+    );
+    assert_eq!(stub.bind_requests.read().await.len(), 1);
 }
 
 /// W4.3: `revoke_host` clears every machine host fact, deletes the durable
@@ -109426,6 +110138,7 @@ mod member_history;
 mod member_instruction_gates;
 /// A member's recorded progress, read without the actor, and the lane limits.
 mod member_recorded_progress;
+mod operator_catalog_discovery;
 /// Operator-instruction target records on a dormant member's session over a
 /// host-store realm: recorded store-only, without a wake.
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]

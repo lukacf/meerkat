@@ -1246,8 +1246,15 @@ jobs:
     # restore's last_refresh and refresh_attempt, which nothing reads (797 s
     # of it locally). The auth CI profile samples them now: audits-s takes
     # 396 s locally (that audit 87 s), about 1100 s at that push's 2.77x.
-    # 30 leaves headroom.
-    timeout-minutes: 30
+    # 30 left headroom for those. On main push 48390316746 the limit then
+    # cancelled audits-az without a verdict: its one audit, the peer message
+    # supersede audit, passed in 8m46s one push earlier (48358054084) and
+    # generated four to eight times the states in every profile after the
+    # machine models began to keep the meaning of their phase guards
+    # (6,659,279 states where it had 806,951 in its largest configuration,
+    # 11m42s where it had 73 s), so the whole audit needs about 35 minutes.
+    # 60 holds that with room; the other 52 shards ended inside 15 minutes.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -1257,6 +1264,15 @@ jobs:
       # the runner.
       TLC_WORKERS: "4"
       JAVA_TOOL_OPTIONS: -Xmx8g
+      # One TLC run of an audit may take 30 minutes here. The audits' own
+      # default is 900 s (specs/machines/meerkat_machine/tlc_run_cap.sh), and
+      # the peer message supersede audit's largest control needs 12 to 15
+      # minutes on a push runner since that audit's state space grew: it had
+      # run 668 s without ending when main push 48390316746's shard was
+      # cancelled. A run that reaches the cap still fails as TLC INCOMPLETE,
+      # never as a pass. The Bazel graph's shard targets and a local run of
+      # the lane keep the default.
+      TLC_RUN_CAP_SECS: "1800"
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -1347,6 +1363,12 @@ jobs:
       # --no-deps, every crate but the lane's own packages) to sccache as the
       # plain rustc invocation clippy-driver would run; the lane's packages
       # still go through clippy-driver.
+      # The wrapper is needed for more than the cache: it gives the lint of
+      # meerkat-meta's library test target its dependency graph, without
+      # which the compiler aborts (see the script). So the sccache action
+      # leaves it in place when the job has to run without sccache, and
+      # points SCCACHE_PATH at a pass-through; the lanes self-test holds
+      # both Clippy jobs to this wrapper.
       RUSTC_WRAPPER: ${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper
     steps:
       - name: Checkout
@@ -1535,11 +1557,16 @@ jobs:
             ' "${vmstat_log}"
             # Memory in use at each sample: the runner's memory less what is
             # free, in buffers and in the page cache, plus what is in swap.
-            # A peak above 14 GiB is a warning on the job, never a failure:
-            # a compile of meerkat-meta grows with the crate (for the unit
-            # rows, UNIT_SPLIT_PACKAGES in scripts/ci-cargo-lanes.mjs holds
-            # the measured figures and the part count to raise), and a row
-            # that reaches the runner's memory is lost without a log.
+            # A peak above 14 GiB is a warning on the job, never a failure,
+            # on a runner with less than 48 GiB: a compile of meerkat-meta
+            # grows with the crate (for the unit rows, UNIT_SPLIT_PACKAGES
+            # in scripts/ci-cargo-lanes.mjs holds the measured figures and
+            # the part count to raise), and a row that reaches the runner's
+            # memory is lost without a log. 14 GiB is a figure for a hosted
+            # runner's 15 GiB. From 48 GiB on the row builds with eight jobs
+            # and holds more by design (19.51 GiB when the build of a part 1
+            # unit row was measured with eight), so there the line is
+            # printed without a warning.
             awk -v total="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)" '
               $1 ~ /^[0-9]+$/ {
                 used = total - $4 - $5 - $6 + $3
@@ -1548,7 +1575,7 @@ jobs:
               END {
                 if (total + 0 == 0 || peak + 0 == 0) exit
                 printf "Most memory in use: %.2f GiB of %.2f GiB (free, buffers and cache left out, swap added).\n", peak / 1048576, total / 1048576
-                if (peak > 14 * 1048576) {
+                if (peak > 14 * 1048576 && total < 48 * 1048576) {
                   printf "::warning title=Meta row memory::%.2f GiB in use at the peak, above 14 GiB on a runner of %.2f GiB: a compile of meerkat-meta grows with the crate; for a unit row add a part (UNIT_SPLIT_PACKAGES) before a row is lost\n", peak / 1048576, total / 1048576
                 }
               }
@@ -1734,11 +1761,16 @@ jobs:
             ' "${vmstat_log}"
             # Memory in use at each sample: the runner's memory less what is
             # free, in buffers and in the page cache, plus what is in swap.
-            # A peak above 14 GiB is a warning on the job, never a failure:
-            # a compile of meerkat-meta grows with the crate (for the unit
-            # rows, UNIT_SPLIT_PACKAGES in scripts/ci-cargo-lanes.mjs holds
-            # the measured figures and the part count to raise), and a row
-            # that reaches the runner's memory is lost without a log.
+            # A peak above 14 GiB is a warning on the job, never a failure,
+            # on a runner with less than 48 GiB: a compile of meerkat-meta
+            # grows with the crate (for the unit rows, UNIT_SPLIT_PACKAGES
+            # in scripts/ci-cargo-lanes.mjs holds the measured figures and
+            # the part count to raise), and a row that reaches the runner's
+            # memory is lost without a log. 14 GiB is a figure for a hosted
+            # runner's 15 GiB. From 48 GiB on the row builds with eight jobs
+            # and holds more by design (19.51 GiB when the build of a part 1
+            # unit row was measured with eight), so there the line is
+            # printed without a warning.
             awk -v total="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)" '
               $1 ~ /^[0-9]+$/ {
                 used = total - $4 - $5 - $6 + $3
@@ -1747,7 +1779,7 @@ jobs:
               END {
                 if (total + 0 == 0 || peak + 0 == 0) exit
                 printf "Most memory in use: %.2f GiB of %.2f GiB (free, buffers and cache left out, swap added).\n", peak / 1048576, total / 1048576
-                if (peak > 14 * 1048576) {
+                if (peak > 14 * 1048576 && total < 48 * 1048576) {
                   printf "::warning title=Meta row memory::%.2f GiB in use at the peak, above 14 GiB on a runner of %.2f GiB: a compile of meerkat-meta grows with the crate; for a unit row add a part (UNIT_SPLIT_PACKAGES) before a row is lost\n", peak / 1048576, total / 1048576
                 }
               }
@@ -1781,7 +1813,10 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.unit_shard_matrix) }}
     env:
-      RUSTC_WRAPPER: sccache
+      # sccache, with rustc's dependency graph for meerkat-meta's library test
+      # target: without it a build or a check of that target passes the
+      # compiler's 32-bit task limit (scripts/ci-clippy-sccache-wrapper).
+      RUSTC_WRAPPER: ${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -1994,11 +2029,16 @@ jobs:
             ' "${vmstat_log}"
             # Memory in use at each sample: the runner's memory less what is
             # free, in buffers and in the page cache, plus what is in swap.
-            # A peak above 14 GiB is a warning on the job, never a failure:
-            # a compile of meerkat-meta grows with the crate (for the unit
-            # rows, UNIT_SPLIT_PACKAGES in scripts/ci-cargo-lanes.mjs holds
-            # the measured figures and the part count to raise), and a row
-            # that reaches the runner's memory is lost without a log.
+            # A peak above 14 GiB is a warning on the job, never a failure,
+            # on a runner with less than 48 GiB: a compile of meerkat-meta
+            # grows with the crate (for the unit rows, UNIT_SPLIT_PACKAGES
+            # in scripts/ci-cargo-lanes.mjs holds the measured figures and
+            # the part count to raise), and a row that reaches the runner's
+            # memory is lost without a log. 14 GiB is a figure for a hosted
+            # runner's 15 GiB. From 48 GiB on the row builds with eight jobs
+            # and holds more by design (19.51 GiB when the build of a part 1
+            # unit row was measured with eight), so there the line is
+            # printed without a warning.
             awk -v total="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)" '
               $1 ~ /^[0-9]+$/ {
                 used = total - $4 - $5 - $6 + $3
@@ -2007,7 +2047,7 @@ jobs:
               END {
                 if (total + 0 == 0 || peak + 0 == 0) exit
                 printf "Most memory in use: %.2f GiB of %.2f GiB (free, buffers and cache left out, swap added).\n", peak / 1048576, total / 1048576
-                if (peak > 14 * 1048576) {
+                if (peak > 14 * 1048576 && total < 48 * 1048576) {
                   printf "::warning title=Meta row memory::%.2f GiB in use at the peak, above 14 GiB on a runner of %.2f GiB: a compile of meerkat-meta grows with the crate; for a unit row add a part (UNIT_SPLIT_PACKAGES) before a row is lost\n", peak / 1048576, total / 1048576
                 }
               }
@@ -2320,15 +2360,20 @@ jobs:
     # then 37m44s and 40m28s on main pushes 42497143053 and 42463179911.
     # On the 0.9.14 release branch push the connect-console-composition row
     # built cold for 69m03s and was cancelled at the 70 minutes a push had
-    # then; it passed only in a rerun.
-    # A push or dispatch gets 110 minutes; a pull request runs only the suites
+    # then; it passed only in a rerun. On main push 48319089466 its build
+    # took 109m29s, its tests passed, and the 110 minutes a push had then
+    # ended the job in the same second.
+    # A push or dispatch gets 150 minutes; a pull request runs only the suites
     # outside the chain and keeps 30.
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 30 || 110 }}
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 30 || 150 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.integration_matrix) }}
     env:
-      RUSTC_WRAPPER: sccache
+      # sccache, with rustc's dependency graph for meerkat-meta's library test
+      # target: without it a build or a check of that target passes the
+      # compiler's 32-bit task limit (scripts/ci-clippy-sccache-wrapper).
+      RUSTC_WRAPPER: ${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -2515,11 +2560,16 @@ jobs:
             ' "${vmstat_log}"
             # Memory in use at each sample: the runner's memory less what is
             # free, in buffers and in the page cache, plus what is in swap.
-            # A peak above 14 GiB is a warning on the job, never a failure:
-            # a compile of meerkat-meta grows with the crate (for the unit
-            # rows, UNIT_SPLIT_PACKAGES in scripts/ci-cargo-lanes.mjs holds
-            # the measured figures and the part count to raise), and a row
-            # that reaches the runner's memory is lost without a log.
+            # A peak above 14 GiB is a warning on the job, never a failure,
+            # on a runner with less than 48 GiB: a compile of meerkat-meta
+            # grows with the crate (for the unit rows, UNIT_SPLIT_PACKAGES
+            # in scripts/ci-cargo-lanes.mjs holds the measured figures and
+            # the part count to raise), and a row that reaches the runner's
+            # memory is lost without a log. 14 GiB is a figure for a hosted
+            # runner's 15 GiB. From 48 GiB on the row builds with eight jobs
+            # and holds more by design (19.51 GiB when the build of a part 1
+            # unit row was measured with eight), so there the line is
+            # printed without a warning.
             awk -v total="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)" '
               $1 ~ /^[0-9]+$/ {
                 used = total - $4 - $5 - $6 + $3
@@ -2528,7 +2578,7 @@ jobs:
               END {
                 if (total + 0 == 0 || peak + 0 == 0) exit
                 printf "Most memory in use: %.2f GiB of %.2f GiB (free, buffers and cache left out, swap added).\n", peak / 1048576, total / 1048576
-                if (peak > 14 * 1048576) {
+                if (peak > 14 * 1048576 && total < 48 * 1048576) {
                   printf "::warning title=Meta row memory::%.2f GiB in use at the peak, above 14 GiB on a runner of %.2f GiB: a compile of meerkat-meta grows with the crate; for a unit row add a part (UNIT_SPLIT_PACKAGES) before a row is lost\n", peak / 1048576, total / 1048576
                 }
               }
@@ -2577,10 +2627,12 @@ jobs:
     # for about 22 min before its tests run; Connect's rows build longer:
     # tests connect 1/2 took 54m17s on main push 42497143053, and both
     # Connect rows were cancelled at the old 60 minutes on release-branch
-    # push 42321043843. The nested-Cargo canaries'
+    # push 42321043843. On main pushes 48281723968 and 48319089466 the two
+    # Connect rows took 107 to 115 minutes of the 120 a row had then, so a
+    # row gets 180. The nested-Cargo canaries'
     # binary has rows of its own, one count partition per canary, so the
     # canaries run side by side on separate runners instead of one at a time.
-    timeout-minutes: 120
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.closure_test_matrix) }}
@@ -2704,7 +2756,7 @@ jobs:
     # a copy of that job, which scripts/ci-cargo-lanes-selftest.mjs checks.
     if: ${{ needs.changes.result == 'success' && needs.changes.outputs.closure_test_rest_count != '0' }}
     runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
-    timeout-minutes: 120
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.closure_test_rest_matrix) }}
@@ -2839,7 +2891,10 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.main_unit_shard_matrix) }}
     env:
-      RUSTC_WRAPPER: sccache
+      # sccache, with rustc's dependency graph for meerkat-meta's library test
+      # target: without it a build or a check of that target passes the
+      # compiler's 32-bit task limit (scripts/ci-clippy-sccache-wrapper).
+      RUSTC_WRAPPER: ${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -3101,11 +3156,16 @@ jobs:
             ' "${vmstat_log}"
             # Memory in use at each sample: the runner's memory less what is
             # free, in buffers and in the page cache, plus what is in swap.
-            # A peak above 14 GiB is a warning on the job, never a failure:
-            # a compile of meerkat-meta grows with the crate (for the unit
-            # rows, UNIT_SPLIT_PACKAGES in scripts/ci-cargo-lanes.mjs holds
-            # the measured figures and the part count to raise), and a row
-            # that reaches the runner's memory is lost without a log.
+            # A peak above 14 GiB is a warning on the job, never a failure,
+            # on a runner with less than 48 GiB: a compile of meerkat-meta
+            # grows with the crate (for the unit rows, UNIT_SPLIT_PACKAGES
+            # in scripts/ci-cargo-lanes.mjs holds the measured figures and
+            # the part count to raise), and a row that reaches the runner's
+            # memory is lost without a log. 14 GiB is a figure for a hosted
+            # runner's 15 GiB. From 48 GiB on the row builds with eight jobs
+            # and holds more by design (19.51 GiB when the build of a part 1
+            # unit row was measured with eight), so there the line is
+            # printed without a warning.
             awk -v total="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)" '
               $1 ~ /^[0-9]+$/ {
                 used = total - $4 - $5 - $6 + $3
@@ -3114,7 +3174,7 @@ jobs:
               END {
                 if (total + 0 == 0 || peak + 0 == 0) exit
                 printf "Most memory in use: %.2f GiB of %.2f GiB (free, buffers and cache left out, swap added).\n", peak / 1048576, total / 1048576
-                if (peak > 14 * 1048576) {
+                if (peak > 14 * 1048576 && total < 48 * 1048576) {
                   printf "::warning title=Meta row memory::%.2f GiB in use at the peak, above 14 GiB on a runner of %.2f GiB: a compile of meerkat-meta grows with the crate; for a unit row add a part (UNIT_SPLIT_PACKAGES) before a row is lost\n", peak / 1048576, total / 1048576
                 }
               }
@@ -3148,7 +3208,10 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.main_unit_rest_shard_matrix) }}
     env:
-      RUSTC_WRAPPER: sccache
+      # sccache, with rustc's dependency graph for meerkat-meta's library test
+      # target: without it a build or a check of that target passes the
+      # compiler's 32-bit task limit (scripts/ci-clippy-sccache-wrapper).
+      RUSTC_WRAPPER: ${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -3345,11 +3408,16 @@ jobs:
             ' "${vmstat_log}"
             # Memory in use at each sample: the runner's memory less what is
             # free, in buffers and in the page cache, plus what is in swap.
-            # A peak above 14 GiB is a warning on the job, never a failure:
-            # a compile of meerkat-meta grows with the crate (for the unit
-            # rows, UNIT_SPLIT_PACKAGES in scripts/ci-cargo-lanes.mjs holds
-            # the measured figures and the part count to raise), and a row
-            # that reaches the runner's memory is lost without a log.
+            # A peak above 14 GiB is a warning on the job, never a failure,
+            # on a runner with less than 48 GiB: a compile of meerkat-meta
+            # grows with the crate (for the unit rows, UNIT_SPLIT_PACKAGES
+            # in scripts/ci-cargo-lanes.mjs holds the measured figures and
+            # the part count to raise), and a row that reaches the runner's
+            # memory is lost without a log. 14 GiB is a figure for a hosted
+            # runner's 15 GiB. From 48 GiB on the row builds with eight jobs
+            # and holds more by design (19.51 GiB when the build of a part 1
+            # unit row was measured with eight), so there the line is
+            # printed without a warning.
             awk -v total="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)" '
               $1 ~ /^[0-9]+$/ {
                 used = total - $4 - $5 - $6 + $3
@@ -3358,7 +3426,7 @@ jobs:
               END {
                 if (total + 0 == 0 || peak + 0 == 0) exit
                 printf "Most memory in use: %.2f GiB of %.2f GiB (free, buffers and cache left out, swap added).\n", peak / 1048576, total / 1048576
-                if (peak > 14 * 1048576) {
+                if (peak > 14 * 1048576 && total < 48 * 1048576) {
                   printf "::warning title=Meta row memory::%.2f GiB in use at the peak, above 14 GiB on a runner of %.2f GiB: a compile of meerkat-meta grows with the crate; for a unit row add a part (UNIT_SPLIT_PACKAGES) before a row is lost\n", peak / 1048576, total / 1048576
                 }
               }
@@ -3393,7 +3461,10 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.main_archive_build_matrix) }}
     env:
-      RUSTC_WRAPPER: sccache
+      # sccache, with rustc's dependency graph for meerkat-meta's library test
+      # target: without it a build or a check of that target passes the
+      # compiler's 32-bit task limit (scripts/ci-clippy-sccache-wrapper).
+      RUSTC_WRAPPER: ${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -3623,7 +3694,10 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.closure_check_matrix) }}
     env:
-      RUSTC_WRAPPER: sccache
+      # sccache, with rustc's dependency graph for meerkat-meta's library test
+      # target: without it a build or a check of that target passes the
+      # compiler's 32-bit task limit (scripts/ci-clippy-sccache-wrapper).
+      RUSTC_WRAPPER: ${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -3757,8 +3831,13 @@ jobs:
     if: ${{ needs.changes.outputs.rustdoc == 'true' }}
     runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # A product's row compiles the product's whole dependency graph under
-    # its own features, as the closure check's part does (60 minutes).
-    timeout-minutes: 60
+    # its own features, as the closure check's part does, and that graph
+    # grows with the products: `Rustdoc (connect 1/2, 5 crates, all
+    # features)` took 55m57s on one main push and was cancelled at 60
+    # minutes on the next, with no finding printed. 90 minutes: room for
+    # such a row, and a hung row still fails. The job runs on a push or a
+    # dispatch only.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       # One entry per row and leg (rustdoc_matrix in the plan's output).
@@ -4117,16 +4196,20 @@ jobs:
       # the rows' own: the client's MEERKAT_BIN_PATH is never set here, since
       # every row that gives the client no binary would then start this one
       # (scripts/ci-sdk-workgraph-audience-rows-selftest.mjs holds every lane
-      # that runs the suites to these two steps).
+      # that runs the suites to these two steps). The suites' skill resources
+      # rows take the same rkat-rpc under a name of their own and have a
+      # switch of their own.
       - name: Python + TypeScript SDK tests
         if: ${{ github.event_name == 'push' }}
         env:
           MEERKAT_REQUIRE_WORKGRAPH_AUDIENCE_ROWS: "1"
+          MEERKAT_REQUIRE_SKILL_RESOURCES_ROWS: "1"
         run: |
           target_dir="$(./scripts/repo-cargo --print-env | sed -n 's/^CARGO_TARGET_DIR=//p')"
           [[ -n "${target_dir}" ]] || { echo "::error::the Cargo wrapper printed no target directory for the SDK suites' binaries"; exit 1; }
           export MEERKAT_WORKGRAPH_AUDIENCE_RPC="${target_dir}/debug/rkat-rpc"
           export MEERKAT_WORKGRAPH_AUDIENCE_SCENE="${target_dir}/debug/workgraph_audience_scene"
+          export MEERKAT_SKILL_RESOURCES_RPC="${MEERKAT_WORKGRAPH_AUDIENCE_RPC}"
           for binary in "${MEERKAT_WORKGRAPH_AUDIENCE_RPC}" "${MEERKAT_WORKGRAPH_AUDIENCE_SCENE}"; do
             [[ -x "${binary}" ]] || { echo "::error::the SDK suites' WorkGraph named audiences rows need ${binary}, which the build step did not leave"; exit 1; }
           done
@@ -5797,9 +5880,10 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       # Which product each job of this attempt belongs to and how it
-      # concluded, with the lanes the lane check flagged and its plan-level
-      # errors. A failure to record it leaves the evidence out, which keeps
-      # every release on the whole-run requirement.
+      # concluded, and each row of the plan that the attempt's job listing
+      # lacks as a row that did not run, with the lanes the lane check flagged
+      # and its plan-level errors. A failure to record it leaves the evidence
+      # out, which keeps every release on the whole-run requirement.
       - name: Record each job's product
         if: ${{ !cancelled() && github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) }}
         id: product_evidence
@@ -5810,21 +5894,6 @@ jobs:
           ROW_PRODUCTS: ${{ needs.changes.outputs.row_products }}
           FAILED_LANES: ${{ steps.lanes.outputs.failed_lanes }}
           PLAN_ERRORS: ${{ steps.lanes.outputs.plan_errors }}
-          # The plan's row count per lane job: a lane wave it did not run is
-          # listed, skipped, under its job's unexpanded matrix name.
-          WAVE_COUNTS: >-
-            {"clippy": "${{ needs.changes.outputs.shard_first_count }}",
-            "clippy-rest": "${{ needs.changes.outputs.shard_rest_count }}",
-            "unit": "${{ needs.changes.outputs.unit_shard_count }}",
-            "main-unit": "${{ needs.changes.outputs.main_unit_first_count }}",
-            "main-unit-rest": "${{ needs.changes.outputs.main_unit_rest_count }}",
-            "main-unit-archive-build": "${{ needs.changes.outputs.main_archive_build_count }}",
-            "main-unit-archive-run": "${{ needs.changes.outputs.main_archive_run_count }}",
-            "integration": "${{ needs.changes.outputs.integration_count }}",
-            "closure-tests": "${{ needs.changes.outputs.closure_test_first_count }}",
-            "closure-tests-rest": "${{ needs.changes.outputs.closure_test_rest_count }}",
-            "feature-check": "${{ needs.changes.outputs.feature_check_first_count }}",
-            "feature-check-rest": "${{ needs.changes.outputs.feature_check_rest_count }}"}
           # As the budget step: a server error listing the jobs is retried.
           API_RETRY_DELAYS: 5 10 20
         run: |

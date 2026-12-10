@@ -2318,6 +2318,157 @@ mod tests {
         );
     }
 
+    /// The session's level on a Gemini 4 Hydrogen target. `xhigh` is the one
+    /// level of the model's catalog row that the provider documents for some
+    /// backends only. A target served on the Gemini API or on Vertex AI
+    /// accepts it: the switch keeps the neutral level, and the probe is
+    /// handed the Gemini tag's request-local level and no neutral one. A
+    /// target served on Code Assist, or on the Copilot Chat Completions
+    /// route (even where the account's entry states the level), is skipped
+    /// with `reasoning_effort_unsupported` and never probed: a fallback
+    /// cannot carry the level there.
+    #[test]
+    fn xhigh_follows_a_hydrogen_target_only_where_the_provider_documents_it() {
+        use meerkat_core::lifecycle::run_primitive::{
+            GeminiProviderTag, GeminiResolvedThinkingLevel, ProviderTag,
+        };
+        use meerkat_core::provider_matrix::GoogleBackendKind;
+        use meerkat_core::{
+            AccountLevelStatement, ModelApi, ReasoningBackend, ReasoningRouteObservation,
+        };
+
+        const MODEL: &str = "gemini-4-hydrogen";
+        let hydrogen =
+            |backend: GoogleBackendKind, api: ModelApi, account: AccountLevelStatement| {
+                let probed = Probed::default();
+                let mut target = candidate(
+                    Provider::Gemini,
+                    MODEL,
+                    Some(1_048_576),
+                    Some(65_536),
+                    Arc::default(),
+                );
+                // The model's own catalog row, as a session on it holds.
+                target.target_profile = meerkat_core::ModelRegistry::from_config(
+                    &meerkat_core::Config::default(),
+                    meerkat_models::canonical(),
+                )
+                .expect("the catalog registry")
+                .profile_witness_for_provider(Provider::Gemini, MODEL)
+                .expect("the catalog profile of the model");
+                target.identity.provider_params = Some(level_only(EffortLevel::Xhigh));
+                target.request_policy.provider_params = Some(level_only(EffortLevel::Xhigh));
+                target.client = Arc::new(RouteClient {
+                    model: MODEL.to_string(),
+                    route: Some(ReasoningRouteObservation {
+                        backend: ReasoningBackend::Google(backend),
+                        api,
+                        account,
+                        operator_levels: None,
+                    }),
+                    default_tag: None,
+                    probed: Arc::clone(&probed),
+                });
+                (target, probed)
+            };
+        let chain = |target: ModelFallbackCandidate| {
+            let mut primary = candidate(
+                Provider::Gemini,
+                "primary",
+                Some(1_000_000),
+                Some(8192),
+                Arc::default(),
+            );
+            primary.identity.provider_params = Some(level_only(EffortLevel::Xhigh));
+            primary.request_policy.provider_params = Some(level_only(EffortLevel::Xhigh));
+            ModelFallbackClient::new(vec![primary, target], Default::default(), Vec::new(), None)
+                .unwrap()
+        };
+
+        for backend in [GoogleBackendKind::GoogleGenAi, GoogleBackendKind::VertexAi] {
+            let (target, probed) = hydrogen(
+                backend,
+                ModelApi::GenerateContent,
+                AccountLevelStatement::NotApplicable,
+            );
+            let switch = chain(target)
+                .prepare_model_fallback(&retryable_error(Provider::Gemini), &request(&[]))
+                .unwrap_or_else(|skipped| {
+                    panic!(
+                        "{backend:?}: the target accepts xhigh, skipped for {:?}",
+                        skipped
+                            .iter()
+                            .map(|target| reason_name(target.reason))
+                            .collect::<Vec<_>>()
+                    )
+                });
+            assert_eq!(switch.new_identity.model, MODEL, "{backend:?}");
+            assert_eq!(
+                switch.request_policy.provider_params,
+                Some(level_only(EffortLevel::Xhigh)),
+                "{backend:?}: the switch keeps the neutral level"
+            );
+            let probed = probed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            assert_eq!(probed.len(), 1, "{backend:?}: one probe of the target");
+            let probe = probed[0].as_ref().expect("the probe carries params");
+            assert_eq!(
+                probe.reasoning_effort, None,
+                "{backend:?}: the probe is not handed the unresolved level"
+            );
+            assert_eq!(
+                probe.provider_tag,
+                Some(ProviderTag::Gemini(GeminiProviderTag {
+                    resolved_thinking_level: Some(GeminiResolvedThinkingLevel::Xhigh),
+                    ..Default::default()
+                })),
+                "{backend:?}: the probe carries the level as the request-local level"
+            );
+        }
+
+        for (label, backend, api, account) in [
+            (
+                "code assist",
+                GoogleBackendKind::GoogleCodeAssist,
+                ModelApi::GenerateContent,
+                AccountLevelStatement::NotApplicable,
+            ),
+            (
+                "copilot chat completions",
+                GoogleBackendKind::Copilot,
+                ModelApi::ChatCompletions,
+                AccountLevelStatement::Stated(vec![
+                    EffortLevel::Low,
+                    EffortLevel::Medium,
+                    EffortLevel::High,
+                    EffortLevel::Xhigh,
+                ]),
+            ),
+        ] {
+            let (target, probed) = hydrogen(backend, api, account);
+            let skipped = chain(target)
+                .prepare_model_fallback(&retryable_error(Provider::Gemini), &request(&[]))
+                .expect_err("the route does not take xhigh for the model");
+            assert_eq!(
+                skipped
+                    .iter()
+                    .map(|target| (target.identity.model.as_str(), reason_name(target.reason)))
+                    .collect::<Vec<_>>(),
+                vec![(MODEL, "reasoning_effort_unsupported".to_string())],
+                "{label}"
+            );
+            assert!(
+                probed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty(),
+                "{label}: a target skipped for the level is not probed"
+            );
+        }
+    }
+
     /// A session without a level is untouched: no judgement (a target whose
     /// client reports no route is taken as before), and the switch's
     /// identity, policy and probe carry no level and no effort field.

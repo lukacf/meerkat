@@ -147,6 +147,12 @@ import {
   workGraphMayRelease,
   workGraphConflictRefreshRequest,
 } from "./lib/workgraph-actions";
+import {
+  WORKGRAPH_COUNT_AGE_MS,
+  readWorkGraphActivity, readWorkGraphPanel, workGraphItemReadRefused,
+  type WorkGraphPanelRead, type WorkGraphPanelReadMemory,
+} from "./lib/workgraph-read";
+import { createWorkGraphRefreshSchedule, type WorkGraphRefreshCause, type WorkGraphRefreshSchedule } from "./lib/workgraph-refresh";
 import { createConsoleId } from "./lib/id";
 import {
   createConsoleTopologyMutationRequest,
@@ -235,7 +241,6 @@ import type {
   MemoryQuarantineVerdict,
   WorkGraphEventsResult,
   WorkGraphSnapshotResult,
-  WorkGraphWireEvent,
 } from "./types";
 import {
   type IdentityLogCore,
@@ -272,14 +277,13 @@ import type { ConsoleHealthSnapshot, WorkGraphWireItem } from "./types";
 import { SchedulesSection } from "./panels/SchedulesSection";
 import { SchedulesPanel } from "./panels/SchedulesPanel";
 import { WorkOrdersPanel, type WorkOrderActKeys } from "./panels/WorkOrdersPanel";
+import { createWorkOrderItemTitles, type WorkOrderItemTitles } from "./lib/work-order-item-titles";
 import {
   NO_CONSOLE_WORK_ORDERS,
   consoleWorkOrderDoor,
   consoleWorkOrdersApi,
   consoleWorkOrdersOffer,
-  workOrderHeldItems,
   workOrderItemTitles,
-  workOrderMembers,
   workOrderOwnerTitle,
   workOrderTeamItems,
   workOrderTeamOption,
@@ -297,9 +301,6 @@ import {
   WORKGRAPH_SNAPSHOT_LIMIT,
   WorkGraphPanel,
   createWorkGraphRefreshSequencer,
-  workGraphEventsNewestFirst,
-  workGraphEventsParams,
-  workGraphSnapshotCut,
   type WorkGraphPanelData,
 } from "./panels/WorkGraphPanel";
 import { RoutingPanel, deliverySummaries } from "./panels/RoutingPanel";
@@ -612,10 +613,12 @@ function normalizeConsoleInspectView(
   } as IdentityInspectViewState;
 }
 
-/** The open work items an agent owns or has claimed, from the WorkGraph
- * snapshot the console last read (empty until WorkGraph is read): owner keys
- * name the agent by identity or end in it ("mob/<mob>/agent/<identity>"). */
-function agentWorkItems(
+/** The open work items an agent owns or has claimed, from the work items
+ * the console last read (empty until WorkGraph is read): owner keys name the
+ * agent by identity or end in it ("mob/<mob>/agent/<identity>"). The app
+ * reads the working set by default, so every open item is among them.
+ * Exported for its row. */
+export function agentWorkItems(
   items: readonly WorkGraphWireItem[] | undefined,
   identity: string,
   agent: ConsoleAgent | undefined,
@@ -1027,6 +1030,11 @@ function emptyWorkGraphPanelData(): WorkGraphPanelData {
     attention: [],
     events: [],
     capturedAt: null,
+    // The working set is what the app reads until a person asks for
+    // finished items, and the ledger's events are read on request.
+    finishedHeld: false,
+    finishedCounts: null,
+    activity: { state: "unread", cut: false, readAt: null },
     unavailable: false,
     denied: false,
     error: null,
@@ -1520,6 +1528,18 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   });
   const [memoryData, setMemoryData] = React.useState<MemoryPanelData>(emptyMemoryPanelData);
   const [workGraphData, setWorkGraphData] = React.useState<WorkGraphPanelData>(emptyWorkGraphPanelData);
+  // What the WorkGraph reads remember between two of them: which panes asked
+  // for finished items, whether the newest read asked for their rows, the
+  // item each pane has open, the ids the last read held, the counts of
+  // finished items with the working set they were read beside, and the
+  // ledger's event mark of the last read.
+  const workGraphFinishedWishesRef = React.useRef(new Map<string, boolean>());
+  const workGraphFinishedAskedRef = React.useRef(false);
+  const workGraphKeptItemsRef = React.useRef(new Map<string, string>());
+  const workGraphHeldIdsRef = React.useRef<ReadonlySet<string>>(new Set());
+  const workGraphReadMemoryRef = React.useRef<WorkGraphPanelReadMemory | null>(null);
+  const workGraphEventMarkRef = React.useRef<number | null | undefined>(undefined);
+  const workGraphActivityAskedRef = React.useRef(false);
   React.useEffect(() => {
     // Never display a previous repository's cached data under a new scope,
     // including when that new scope fails to load or disappears.
@@ -1528,6 +1548,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     memoryDetailRequestRef.current += 1;
     setMemoryData(emptyMemoryPanelData());
     setWorkGraphData(emptyWorkGraphPanelData());
+    workGraphFinishedAskedRef.current = false;
+    workGraphHeldIdsRef.current = new Set();
+    workGraphReadMemoryRef.current = null;
+    workGraphEventMarkRef.current = undefined;
+    workGraphActivityAskedRef.current = false;
   }, [panelRuntimeKey]);
   const [topologyQueryResult, setTopologyQueryResult] = React.useState<unknown>(null);
   const [topologyCapabilities, setTopologyCapabilities] =
@@ -4063,10 +4088,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   }, []);
   // The keys of the unanswered acts, one store per signed-in caller and
   // per team: a key kept for one person's act is never sent as another's,
-  // and an act on one team's order never reuses another team's key.
-  const workOrderKeys = React.useRef<{ principal: string | undefined; byTeam: Map<string, WorkOrderActKeys> }>({ principal: undefined, byTeam: new Map() });
+  // and an act on one team's order never reuses another team's key. The
+  // titles the panel read of the items of a team's orders are kept the
+  // same way, for the session of the page: what the gateway answered one
+  // caller about an item is never shown to another.
+  const workOrderKeys = React.useRef<{ principal: string | undefined; byTeam: Map<string, WorkOrderActKeys>; titlesByTeam: Map<string, WorkOrderItemTitles> }>({ principal: undefined, byTeam: new Map(), titlesByTeam: new Map() });
   if (workOrderKeys.current.principal !== workGraphClaimant) {
-    workOrderKeys.current = { principal: workGraphClaimant, byTeam: new Map() };
+    workOrderKeys.current = { principal: workGraphClaimant, byTeam: new Map(), titlesByTeam: new Map() };
   }
   const workOrderKeysOf = (teamKey: string): WorkOrderActKeys => {
     let keys = workOrderKeys.current.byTeam.get(teamKey);
@@ -4075,6 +4103,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       workOrderKeys.current.byTeam.set(teamKey, keys);
     }
     return keys;
+  };
+  const workOrderReadTitlesOf = (teamKey: string): WorkOrderItemTitles => {
+    let titles = workOrderKeys.current.titlesByTeam.get(teamKey);
+    if (!titles) {
+      titles = createWorkOrderItemTitles();
+      workOrderKeys.current.titlesByTeam.set(teamKey, titles);
+    }
+    return titles;
   };
   // Signing out: this browser forgets what this user queued and drafted
   // here, the console's other tabs leave at once, then the browser goes to
@@ -4735,74 +4771,168 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, experience?.memory?.can_review_quarantine, experience?.memory?.available]);
 
-  // Overlapping refreshes (debounced live signals, manual refresh, post-
-  // mutation re-reads) can resolve out of order — sequence them so a stale
-  // snapshot never overwrites a fresher one.
+  // Overlapping refreshes (signals, a person's refresh, the read after their
+  // own change) can resolve out of order: sequence them so a stale snapshot
+  // never overwrites a fresher one.
   const workGraphRefreshSequencerRef = React.useRef(createWorkGraphRefreshSequencer());
-  const refreshWorkGraphData = React.useCallback(() => panelRefreshFlight(`workgraph:${panelRuntimeKey}`, async () => {
+  // What a signal owes is started by the refresh schedule (one in flight,
+  // one owed, a floor between two); every refresh tells it when it ended.
+  const workGraphSignalRefreshRef = React.useRef<(cause: WorkGraphRefreshCause) => Promise<void>>(async () => {});
+  const workGraphRefreshScheduleRef = React.useRef<WorkGraphRefreshSchedule | null>(null);
+  if (!workGraphRefreshScheduleRef.current) {
+    workGraphRefreshScheduleRef.current = createWorkGraphRefreshSchedule({
+      refresh: (cause) => workGraphSignalRefreshRef.current(cause),
+    });
+  }
+  /// The ledger's events, read when a person asks for the activity or opens
+  /// an item: never with the items, and never on a signal.
+  const readWorkGraphActivityData = React.useCallback(() => panelRefreshFlight(`workgraph-activity:${panelRuntimeKey}`, async () => {
+    if (emptyPanelRegistry) return;
+    const workGraphTarget = controlWorkbenchTarget("workgraph");
+    workGraphActivityAskedRef.current = true;
+    setWorkGraphData((current) => ({
+      ...current,
+      activity: { state: "reading", cut: current.activity?.cut ?? false, readAt: current.activity?.readAt ?? null },
+    }));
+    try {
+      const activity = await readWorkGraphActivity(
+        async (params) => (await executeHeadlessCommand(
+          CONSOLE_COMMAND_NAMES.workgraphEvents,
+          workGraphTarget,
+          params,
+        )) as WorkGraphEventsResult | null,
+        { highWaterMark: workGraphEventMarkRef.current, limit: WORKGRAPH_EVENTS_LIMIT },
+      );
+      if (panelRuntimeKeyRef.current !== panelRuntimeKey) return;
+      setWorkGraphData((current) => ({
+        ...current,
+        events: activity.events,
+        activity: { state: "read", cut: activity.cut, readAt: Date.now(), fromStart: activity.fromStart },
+      }));
+    } catch {
+      if (panelRuntimeKeyRef.current !== panelRuntimeKey) return;
+      // The events are optional beside the items: a refused or failed read
+      // leaves what was read before, and says that this read failed.
+      setWorkGraphData((current) => ({
+        ...current,
+        activity: { state: "failed", cut: current.activity?.cut ?? false, readAt: current.activity?.readAt ?? null },
+      }));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry]);
+  /// `by` says what the refresh is for. A person's ("person": the refresh
+  /// button, a change they made, a panel they opened, a change of layout)
+  /// counts the finished items anew and reads the activity again when it
+  /// was asked for. One that is owed ("owed": a signal that the ledger
+  /// changed, a pane's wish for finished rows, an item a pane opened that is
+  /// not held) reads what it needs: the working set, the counts only when
+  /// an item joined or left it, and no activity. `ledgerSignal` says that an
+  /// owed refresh answers a signal about the ledger itself: it then counts
+  /// again as well when the last count is a minute old, for the item that
+  /// was created and finished between two reads.
+  const refreshWorkGraphData = React.useCallback((by: "person" | "owed" = "person", ledgerSignal = false) => panelRefreshFlight(`workgraph:${panelRuntimeKey}`, async () => {
     if (emptyPanelRegistry) return;
     const workGraphTarget = controlWorkbenchTarget("workgraph");
     const isCurrent = workGraphRefreshSequencerRef.current.begin();
+    const startedAt = Date.now();
+    // Whether this read asks for the finished rows: while it stands, a pane
+    // that wishes for them is not read for again.
+    const finished = [...workGraphFinishedWishesRef.current.values()].some(Boolean);
+    workGraphFinishedAskedRef.current = finished;
     try {
-      let snapshot: WorkGraphSnapshotResult | null = null;
+      let read: WorkGraphPanelRead | null = null;
       let denied = false;
       try {
-        // The panel is the operator inspection surface: completed/cancelled/
-        // failed items must stay visible (outline rows, graph status
-        // classes), so opt into terminal rows - the default snapshot is the
-        // live working set and would drop them on the first refresh. Ask for
-        // the server's maximum: the default of 100 cuts a larger graph
-        // sooner. A cut keeps the most recently updated items, and the
-        // server reports it (total_items, truncated).
-        snapshot = (await executeHeadlessCommand(
-          CONSOLE_COMMAND_NAMES.workgraphSnapshot,
-          workGraphTarget,
-          { include_terminal: true, limit: WORKGRAPH_SNAPSHOT_LIMIT },
-        )) as WorkGraphSnapshotResult | null;
+        // The default read is the working set: the snapshot leaves finished
+        // rows out unless asked, so the panel is sent the open, in progress
+        // and blocked items (up to the server's maximum; its default of 100
+        // cuts a larger graph sooner) and the runtime counts the finished
+        // ones. Once a person asks for finished items their rows are read:
+        // one page of every status, and the working set on its own when
+        // that page was cut. An item a person has open is kept among the
+        // items: when the read does not hold it (it finished, or a link
+        // named a finished item) it is read by its id, so no finished row
+        // is read for it. The ledger's events are not read here.
+        read = await readWorkGraphPanel(
+          async (params) => (await executeHeadlessCommand(
+            CONSOLE_COMMAND_NAMES.workgraphSnapshot,
+            workGraphTarget,
+            params,
+          )) as WorkGraphSnapshotResult | null,
+          {
+            limit: WORKGRAPH_SNAPSHOT_LIMIT,
+            finished,
+            counts: by === "owed" ? "changed" : "always",
+            countsOlderThanMs: by === "owed" && ledgerSignal ? WORKGRAPH_COUNT_AGE_MS : null,
+            previous: workGraphReadMemoryRef.current,
+            keep: [...workGraphKeptItemsRef.current.values()],
+            readItem: async (id) => {
+              try {
+                const answer = (await executeHeadlessCommand(
+                  CONSOLE_COMMAND_NAMES.workgraphGet,
+                  workGraphTarget,
+                  { id },
+                )) as { item?: WorkGraphWireItem } | null;
+                return answer?.item ?? null;
+              } catch (err) {
+                // The WorkGraph's refusal of the item is the runtime's word
+                // that this caller is given no such item. Any other failure,
+                // answered or not (the WorkGraph unavailable, a gateway
+                // fault), says nothing about the item: the read failed.
+                if (workGraphItemReadRefused(err)) return null;
+                throw err;
+              }
+            },
+          },
+        );
       } catch (err) {
+        // The finished rows were not read: a wish for them reads again.
+        if (isCurrent()) workGraphFinishedAskedRef.current = false;
         // Access denied renders as "no access", never an empty graph.
         if (jsonRpcErrorCode(err) !== -32030) throw err;
         denied = true;
       }
-      let events: WorkGraphWireEvent[] = [];
-      if (!denied) {
-        try {
-          // Page the tail from the snapshot's high-water mark: upstream
-          // returns events ASCENDING truncated to limit, so a bare {limit}
-          // query would freeze on the oldest window forever.
-          const eventsResult = (await executeHeadlessCommand(
-            CONSOLE_COMMAND_NAMES.workgraphEvents,
-            workGraphTarget,
-            workGraphEventsParams(snapshot?.event_high_water_mark, WORKGRAPH_EVENTS_LIMIT),
-          )) as WorkGraphEventsResult | null;
-          events = workGraphEventsNewestFirst(eventsResult?.events || []);
-        } catch (err) {
-          // The events tail is optional; a denied ledger leaves it empty.
-          if (jsonRpcErrorCode(err) !== -32030) throw err;
-        }
-      }
       if (!isCurrent() || panelRuntimeKeyRef.current !== panelRuntimeKey) return;
+      const ledger = read?.ledger ?? null;
+      workGraphReadMemoryRef.current = read?.memory ?? null;
+      workGraphHeldIdsRef.current = new Set(
+        (ledger?.items ?? []).map((item) => item.id).filter((id): id is string => typeof id === "string" && id !== ""),
+      );
+      workGraphEventMarkRef.current = ledger?.eventHighWaterMark;
       setWorkGraphDataRuntimeKey(panelRuntimeKey);
-      const items = snapshot?.items || [];
-      const cut = workGraphSnapshotCut(snapshot, items.length);
-      setWorkGraphData({
-        items,
-        edges: snapshot?.edges || [],
-        attention: snapshot?.attention || [],
-        events,
-        capturedAt: snapshot?.captured_at || null,
+      setWorkGraphData((current) => ({
+        items: ledger?.items ?? [],
+        edges: ledger?.edges ?? [],
+        attention: ledger?.attention ?? [],
+        // The events stay as a person's request read them.
+        events: denied ? [] : current.events,
+        activity: denied ? { state: "unread", cut: false, readAt: null } : current.activity,
+        capturedAt: ledger?.capturedAt ?? null,
         // The server's readiness (open, unblocked, children done, time
         // window open); absent on older runtimes, where the panel derives it.
-        readyItemIds: Array.isArray(snapshot?.ready_item_ids) ? snapshot.ready_item_ids : null,
-        // The server says whether it cut the page and how many items match;
+        readyItemIds: ledger?.readyItemIds ?? null,
+        // The server says whether it cut the read and how many items match;
         // only a runtime that predates those fields leaves the console to
         // guess from a full page.
-        truncated: cut.truncated,
-        total: cut.total,
+        truncated: ledger?.truncated ?? false,
+        total: ledger?.total ?? null,
+        liveTotal: ledger?.liveTotal ?? null,
+        liveComplete: ledger?.liveComplete ?? true,
+        // Whether the items include finished ones, and otherwise how many
+        // finished items the runtime counted.
+        finishedHeld: ledger?.finishedHeld ?? false,
+        finishedCounts: read?.finishedCounts ?? null,
+        // Items a pane has open that the runtime did not give by id: the
+        // pane closes them.
+        unreadableItemIds: [...(read?.memory.unreadable ?? [])],
         unavailable: false,
         denied,
         error: null,
-      });
+      }));
+      // A person who asked for the activity before sees it as of their refresh.
+      if (by === "person" && !denied && workGraphActivityAskedRef.current) {
+        void readWorkGraphActivityData().catch(() => {});
+      }
     } catch (err) {
       if (!isCurrent() || panelRuntimeKeyRef.current !== panelRuntimeKey) return;
       setWorkGraphDataRuntimeKey(panelRuntimeKey);
@@ -4817,9 +4947,36 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         return;
       }
       setWorkGraphData((current) => ({ ...current, error: errorMessage(err) }));
+    } finally {
+      workGraphRefreshScheduleRef.current?.ended(Date.now() - startedAt);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry]);
+  }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, readWorkGraphActivityData]);
+  workGraphSignalRefreshRef.current = (cause) => refreshWorkGraphData("owed", cause.ledger);
+  /// A pane says whether a person asked it for finished items (all of them,
+  /// or a goal's). A wish that appears is read for, unless the newest read
+  /// already asked for the finished rows: another pane wished first, or the
+  /// dock built this pane anew. A wish that goes reads nothing: the next
+  /// refresh asks for less by itself, and until then the rows that are held
+  /// are hidden by the pane. A pane that closes says false.
+  const setWorkGraphWantsFinished = React.useCallback((want: boolean, pane: string) => {
+    const wishes = workGraphFinishedWishesRef.current;
+    if (!want) {
+      wishes.delete(pane);
+      return;
+    }
+    wishes.set(pane, true);
+    if (!workGraphFinishedAskedRef.current) void refreshWorkGraphData("owed").catch(() => {});
+  }, [refreshWorkGraphData]);
+  /// A pane says which item a person has open in it. The reads keep that
+  /// item among the items; one they do not hold yet (a link named it) is
+  /// read now, by its id.
+  const setWorkGraphKeptItem = React.useCallback((itemId: string | null, pane: string) => {
+    const kept = workGraphKeptItemsRef.current;
+    if (itemId) kept.set(pane, itemId);
+    else kept.delete(pane);
+    if (itemId && !workGraphHeldIdsRef.current.has(itemId)) void refreshWorkGraphData("owed").catch(() => {});
+  }, [refreshWorkGraphData]);
 
   /// Filtered/paged panel/records query for the Records filter bar, the
   /// keyset load-more, and the lattice page-walk. Resolves null STRICTLY on
@@ -5216,7 +5373,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     setRoutingRead({ ...emptyRoutingRead(), scope: accessScope });
   }, [accessScope]);
 
-  const refreshPanelData = React.useCallback(async ({ access = true }: { access?: boolean } = {}) => {
+  const refreshPanelData = React.useCallback(async ({ access = true, afterEvents = false, workGraph = "person" }: { access?: boolean; afterEvents?: boolean; workGraph?: "person" | "owed" } = {}) => {
     const openPanels = visiblePanelTargets;
     const inspects = openPanels.filter(
       (t): t is Extract<MetaDockTarget, { kind: "identity-inspect" }> =>
@@ -5236,7 +5393,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     if (access && openPanels.some((t) => t.kind === "access")) refreshes.push(refreshAccessData("background"));
     if (openPanels.some((t) => t.kind === "memory")) refreshes.push(refreshMemoryData());
-    if (openPanels.some((t) => t.kind === "workgraph")) refreshes.push(refreshWorkGraphData());
+    if (openPanels.some((t) => t.kind === "workgraph")) {
+      // After events that are not about the ledger (a turn started, a tool
+      // ran) the WorkGraph is not read at once: such events come many times
+      // a second, and the ledger may not have changed at all. They owe the
+      // panel a refresh through its schedule, at most every fifteen seconds.
+      if (afterEvents) workGraphRefreshScheduleRef.current?.signal("activity");
+      else refreshes.push(refreshWorkGraphData(workGraph));
+    }
     if (openPanels.some((t) => t.kind === "topology")) refreshes.push(refreshTopologyData());
     if (
       hasMobControlSurface &&
@@ -5252,9 +5416,32 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   refreshPanelDataRef.current = refreshPanelData;
   // Refresh visible panels when their layout or access owner changes.
   const visiblePanelKey = JSON.stringify(visiblePanelTargets);
+  // What the last such refresh was made for. When only the layout changed
+  // since, and the WorkGraph panel was on screen before and stays there,
+  // its refresh is an owed one: signals kept it current, so the finished
+  // items are counted again only when an item joined or left the working
+  // set. A panel that is docked anew, another reader or another runtime
+  // counts them anew.
+  const canAdministerAccess = experience?.access?.can_administer;
+  const workGraphOnScreen = visiblePanelTargets.some((target) => target.kind === "workgraph");
+  const panelRefreshMadeForRef = React.useRef<{
+    accessScope: string; panelRuntimeKey: string; emptyPanelRegistry: boolean; canAdminister: unknown; workGraphOnScreen: boolean;
+  } | null>(null);
   React.useEffect(() => {
-    void refreshPanelDataRef.current().catch(() => {});
-  }, [visiblePanelKey, accessScope, panelRuntimeKey, emptyPanelRegistry, experience?.access?.can_administer]);
+    const before = panelRefreshMadeForRef.current;
+    const layoutOnly = before !== null
+      && before.accessScope === accessScope
+      && before.panelRuntimeKey === panelRuntimeKey
+      && before.emptyPanelRegistry === emptyPanelRegistry
+      && before.canAdminister === canAdministerAccess;
+    panelRefreshMadeForRef.current = {
+      accessScope, panelRuntimeKey, emptyPanelRegistry, canAdminister: canAdministerAccess, workGraphOnScreen,
+    };
+    void refreshPanelDataRef.current({
+      workGraph: layoutOnly && before.workGraphOnScreen && workGraphOnScreen ? "owed" : "person",
+    }).catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visiblePanelKey, accessScope, panelRuntimeKey, emptyPanelRegistry, canAdministerAccess]);
 
   const scheduleExperienceRefresh = React.useCallback(() => {
     if (experienceTimerRef.current !== null) return;
@@ -5265,7 +5452,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       // and each panel kind coalesce separately, so a slow panel (topology
       // on a loaded server) never holds back the others.
       void panelRefreshFlight("experience-events", () => loadExperience().then(() => {}, () => {}));
-      void refreshPanelDataRef.current({ access: false }).catch(() => {});
+      void refreshPanelDataRef.current({ access: false, afterEvents: true }).catch(() => {});
     }, 150);
   }, [loadExperience, panelRefreshFlight]);
 
@@ -5490,14 +5677,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     return target && target.kind === "agent-chat" ? [target.identity || target.memberId] : [];
   });
   const memoryRefreshTimerRef = React.useRef<number | null>(null);
-  // WorkGraph panel mirrors the memory freshness pattern: live workgraph
-  // signals (workgraph.* frames or workgraph_* tool completions) trigger one
-  // debounced snapshot re-read, only while a WorkGraph panel is docked.
-  const refreshWorkGraphDataRef = React.useRef(refreshWorkGraphData);
-  refreshWorkGraphDataRef.current = refreshWorkGraphData;
+  // The WorkGraph panel is refreshed by its schedule while it is docked:
+  // live workgraph signals (workgraph.* frames or workgraph_* tool
+  // completions) owe it a refresh, and so, less often, does other activity.
   const workGraphPanelDockedRef = React.useRef(false);
   workGraphPanelDockedRef.current = visiblePanelTargets.some((target) => target.kind === "workgraph");
-  const workGraphRefreshTimerRef = React.useRef<number | null>(null);
   // One timeline scope per console controller: the frame keys this console
   // has accepted and the activity ledger its frames feed. The keys outlive
   // the subscription, which starts again whenever the storage namespace
@@ -5650,15 +5834,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           void refreshMemoryDataRef.current().catch(() => {});
         }, 250);
       }
-      if (
-        isWorkGraphSignalFrame(frame) &&
-        workGraphPanelDockedRef.current &&
-        workGraphRefreshTimerRef.current === null
-      ) {
-        workGraphRefreshTimerRef.current = window.setTimeout(() => {
-          workGraphRefreshTimerRef.current = null;
-          void refreshWorkGraphDataRef.current().catch(() => {});
-        }, 250);
+      if (isWorkGraphSignalFrame(frame) && workGraphPanelDockedRef.current) {
+        // The ledger changed: the schedule owes the docked panel a refresh
+        // (one in flight, one owed, a floor between two).
+        workGraphRefreshScheduleRef.current?.signal("ledger");
       }
     };
 
@@ -5718,8 +5897,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         window.clearTimeout(experienceTimerRef.current);
       if (memoryRefreshTimerRef.current !== null)
         window.clearTimeout(memoryRefreshTimerRef.current);
-      if (workGraphRefreshTimerRef.current !== null)
-        window.clearTimeout(workGraphRefreshTimerRef.current);
+      workGraphRefreshScheduleRef.current?.stop();
     };
   }, []);
 
@@ -8043,6 +8221,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           data={workGraphData}
           canManage={canManageWorkGraph}
           onRefresh={() => void refreshWorkGraphData()}
+          onWantFinished={setWorkGraphWantsFinished}
+          onKeepItem={setWorkGraphKeptItem}
+          onReadActivity={() => void readWorkGraphActivityData().catch(() => {})}
           onClaim={workGraphPanelHandlers.onClaim}
           onClose={workGraphPanelHandlers.onClose}
           canRelease={(item) => workGraphMayRelease(item, { principal: workGraphClaimant, canAdminister: workGraphAdmin })}
@@ -8069,12 +8250,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // Work orders: only where the gateway serves them to this caller. A
     // pane kept from an earlier visit shows nothing of them otherwise.
     if (target.kind === "workorders" && workOrdersShown) {
-      const door = consoleWorkOrderDoor({
-        readOnly: consoleReadOnly,
-        offer: workOrdersOffer,
-        accessEnforced: experience ? accessEnforcing : undefined,
-        callerCanAdminister: caller?.canAdminister,
-      });
+      const door = consoleWorkOrderDoor({ readOnly: consoleReadOnly, offer: workOrdersOffer });
       const team = workOrderTeam;
       // A shared console whose registry lists no team runtime has no team
       // to ask.
@@ -8104,33 +8280,34 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         />
       ) : null;
       return (
-        <PanelShell className="work-orders-panel" testId="work-orders-panel">
-          <PanelHeader title="Work orders" actions={teamControl} />
-          <PanelBody>
-            {teamsNote ? <p className="work-orders__line work-orders__line--quiet" data-testid="work-orders-team-note">{teamsNote}</p> : null}
-            <WorkOrdersTeamMount asleep={team.standing === "asleep" && !waking} onNotTheChoice={forgetWorkOrderTeamChoice}>
-            <WorkOrdersPanel
-              // One panel per team: its lists, its drafts and what it said are that team's.
-              key={team.key}
-              api={consoleWorkOrdersApi({
-                door,
-                offer: workOrdersOffer,
-                run: waking ? workOrderRunTelling(executeWorkOrderCommand, (answered) => workOrderWakeAnswered(waking, answered)) : executeWorkOrderCommand,
-                team,
-              })}
-              // The members a team's order door can name are the agents
-              // behind that team's door, each as that door knows it.
-              members={workOrderMembers(agents, agentDisplayTitle, memberDoorForRequest, team.mobId)}
-              heldItems={workOrderHeldItems(teamItems, workGraphClaimant)}
-              // An owner's key names its mob: the roster reads it as the
-              // member of that mob, whichever team is shown.
-              memberTitle={(ownerId) => workOrderOwnerTitle(ownerId, agentDirectory)}
-              itemTitle={workOrderItemTitles(teamItems)}
-              actKeys={workOrderKeysOf(team.key)}
-            />
-            </WorkOrdersTeamMount>
-          </PanelBody>
-        </PanelShell>
+        <WorkOrdersTeamMount
+          asleep={team.standing === "asleep" && !waking}
+          onNotTheChoice={forgetWorkOrderTeamChoice}
+          // Nothing of a team that is not the person's choice is shown: the frame alone, which reads nothing.
+          fallback={(
+            <PanelShell className="work-orders-panel" testId="work-orders-panel">
+              <PanelHeader title="Work orders" actions={teamControl} />
+            </PanelShell>
+          )}
+        >
+          <WorkOrdersPanel
+            // One panel per team: its list, its drafts and what it said are that team's.
+            key={team.key}
+            api={consoleWorkOrdersApi({
+              door,
+              run: waking ? workOrderRunTelling(executeWorkOrderCommand, (answered) => workOrderWakeAnswered(waking, answered)) : executeWorkOrderCommand,
+              team,
+            })}
+            // An owner's key names its mob: the roster reads it as the
+            // member of that mob, whichever team is shown.
+            memberTitle={(ownerId) => workOrderOwnerTitle(ownerId, agentDirectory)}
+            itemTitle={workOrderItemTitles(teamItems)}
+            readTitles={workOrderReadTitlesOf(team.key)}
+            actKeys={workOrderKeysOf(team.key)}
+            teamControl={teamControl}
+            teamNote={teamsNote}
+          />
+        </WorkOrdersTeamMount>
       );
     }
     if (target.kind === "schedules")

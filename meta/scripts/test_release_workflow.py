@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -2147,8 +2148,9 @@ class MetaReleaseJobGraphTests(unittest.TestCase):
         "Re-resolve the packaged Meta crates against crates.io without building",
         "Package the Meta crates without a patch",
         "Reuse the candidate's floor record only if everything it binds still holds",
-        "Wait until every Core crate is on crates.io at the declared version",
+        "Wait until the Core crates Meta depends on are on crates.io at the declared version",
         "Build the packaged Meta crates against published Core",
+        "Compare the wait's crates with the crates the floor check resolved",
         "Bind the floor record",
     )
 
@@ -2178,14 +2180,17 @@ class MetaReleaseJobGraphTests(unittest.TestCase):
     def test_a_candidate_builds_and_binds_only_when_cores_crates_are_published(self):
         published = self.floor_steps("candidate", published="true")
         self.assertEqual(published, ["Check once whether every Core crate is on crates.io",
-                                     "Build the packaged Meta crates against published Core", "Bind the floor record"])
+                                     "Build the packaged Meta crates against published Core",
+                                     "Compare the wait's crates with the crates the floor check resolved",
+                                     "Bind the floor record"])
         self.assertEqual(self.floor_steps("candidate", published="false"),
                          ["Check once whether every Core crate is on crates.io"])
 
     def test_a_promotion_builds_unless_the_record_holds(self):
         full = ["Read the accepted candidate's floor record",
-                "Wait until every Core crate is on crates.io at the declared version",
-                "Build the packaged Meta crates against published Core"]
+                "Wait until the Core crates Meta depends on are on crates.io at the declared version",
+                "Build the packaged Meta crates against published Core",
+                "Compare the wait's crates with the crates the floor check resolved"]
         checks = ["Re-resolve the packaged Meta crates against crates.io without building",
                   "Package the Meta crates without a patch",
                   "Reuse the candidate's floor record only if everything it binds still holds"]
@@ -2858,7 +2863,7 @@ class MetaCiGateTests(unittest.TestCase):
                   for name, product in failed.items()),
                 *extra]
         return {"schema_version": 4, "validation_result": "failure", "plan": {"mode": "workspace"},
-                "product_evidence": {"version": 1, "plan_errors": 0, "failed_lanes": ["Main unit tests"], "jobs": jobs}}
+                "product_evidence": {"version": 2, "plan_errors": 0, "failed_lanes": ["Main unit tests"], "jobs": jobs}}
 
     def test_a_run_that_concluded_cancelled_counts_through_its_attestation(self):
         """A row that reaches its time cap is cancelled, and GitHub concludes
@@ -2887,6 +2892,26 @@ class MetaCiGateTests(unittest.TestCase):
         self.assertIn("concluded cancelled", result["warnings"][0])
         self.assertIn("connect[console]", result["warnings"][0])
         self.assertIn("Its gate ran and attested it; the attestation records no cancelled row", result["warnings"][0])
+        # A lane job listed without its rows is no row. GitHub lists it under
+        # its name with the matrix expression still in it when its rows were
+        # never made, and the record names the rows it stood for one by one
+        # as rows that did not run. It ran nothing and reached no time limit,
+        # so the warning does not name it among the rows cancelled.
+        wave = ({"name": "Main unit tests (${{ matrix.name }})", "conclusion": "cancelled", "product": None,
+                 "downstream": False},
+                {"name": "Main unit tests (connect[host])", "conclusion": "not_run", "product": "connect",
+                 "downstream": False})
+        for case, conclusion, ends in (
+                ("no row cancelled", "failure", "the attestation records no cancelled row"),
+                ("a Connect row at its cap", "cancelled",
+                 "cancelled in the attestation, as a row at its time limit is: Main unit tests (connect[console])")):
+            with self.subTest(case=case):
+                result = self.gate([[capped]], attestations=((42, 1, self.scoped(connect, conclusion, extra=wave)),),
+                                   reader=True)
+                self.accepted(result)
+                self.assertEqual(len(result["warnings"]), 1)
+                self.assertTrue(result["warnings"][0].endswith(f". Its gate ran and attested it; {ends}"),
+                                result["warnings"][0])
         for case, failed in (("a Meta row at its cap", {"Main unit tests (meta)": "meta"}),
                              ("a Core row at its cap", {"Clippy (core)": "core"})):
             with self.subTest(case=case):
@@ -2913,10 +2938,13 @@ class MetaCiGateTests(unittest.TestCase):
         # A job Meta depends on that had not concluded when the gate listed
         # the jobs, and a wave that never ran because the row it needs did
         # not succeed: GitHub lists it once, skipped, under its unexpanded
-        # matrix name, which names no row and no product.
+        # matrix name, which names no row, and the record holds each row the
+        # plan gave the wave as one that did not run.
         pending = {"name": "Clippy (core)", "conclusion": "pending", "product": "core", "downstream": False}
-        wave = {"name": "Main unit tests (${{ matrix.name }})", "conclusion": "skipped", "product": None,
-                "downstream": False}
+        wave = ({"name": "Main unit tests (${{ matrix.name }})", "conclusion": "skipped", "product": None,
+                 "downstream": False},
+                {"name": "Main unit tests (core 1/2)", "conclusion": "not_run", "product": "core",
+                 "downstream": False})
         bare = {key: value for key, value in self.scoped(connect).items() if key != "product_evidence"}
         for case, options, reason in (
                 ("the parent's copy refuses", {"attestations": good, "parent_reader": "refusing"}, "this copy refuses"),
@@ -2935,8 +2963,8 @@ class MetaCiGateTests(unittest.TestCase):
                  {"attestations": ((42, 1, self.scoped(connect, extra=(pending,))),)},
                  "meta depends on job Clippy (core) (pending)"),
                 ("a wave skipped behind the row that did not succeed",
-                 {"attestations": ((42, 1, self.scoped(connect, extra=(wave,))),)},
-                 "meta depends on job Main unit tests (${{ matrix.name }}) (skipped)"),
+                 {"attestations": ((42, 1, self.scoped(connect, extra=wave)),)},
+                 "meta depends on job Main unit tests (core 1/2) (not_run)"),
                 ("an attestation of another attempt only", {"attestations": ((42, 2, self.scoped(connect)),)},
                  "the attempt has no exact-tree attestation"),
                 ("no attestation", {}, "the attempt has no exact-tree attestation")):
@@ -3418,7 +3446,7 @@ class MetaCiGateTests(unittest.TestCase):
             ("a record that is a list", [good], shape + "(it is not a JSON object)"),
             # A part missing is the judge's own verdict, as before.
             ("no product evidence", {key: value for key, value in good.items() if key != "product_evidence"},
-             "no product evidence of version 1"))
+             "no product evidence of version 2"))
         for case, record, reason in cases:
             with self.subTest(case=case):
                 result = self.gate([[red], [rerun], [{**self.CI, "run_attempt": 2}]],
@@ -3632,23 +3660,292 @@ class MetaCiGateTests(unittest.TestCase):
                         self.assertLessEqual(changed, set(listed or []), f"the changes of {name}: {listed}")
 
 
-def run_floor_wait(crates, index, *, version="0.8.31", appear_after=None):
-    """Run floor_check's wait step, verbatim, with stub curl, date and sleep
-    and the real jq. `index` maps a crate name to the versions its sparse
-    index file lists (absent: the file does not exist); `appear_after` maps
-    a crate to the fake second from which `version` joins them. Returns the
-    process result, the index paths read, and the sleeps."""
-    script = step_script("Wait until every Core crate is on crates.io at the declared version", "floor_check",
-                         META_RELEASE_WORKFLOW)
+READINGS_START = "Start the build memory readings"
+READINGS_REPORT = "Report the build memory readings"
+# A stand-in for either sampler. `run` prints a reading at once and then one
+# every tenth of a second until it is killed, as the samplers do every minute.
+SAMPLER_STAND_IN = """#!/usr/bin/env bash
+name="$(basename "$0")"
+case "$1" in
+  run)
+    while true; do
+      echo "memory reading by ${name} for $2 every $4 s"
+      sleep 0.1
+    done
+    ;;
+  once) echo "last reading by ${name} for $2" ;;
+  summary) echo "### $2: summary by ${name}" ;;
+esac
+"""
+# The same stand-in, ignoring the four signals that ask a process to end and
+# that it may ignore.
+SAMPLER_THAT_IGNORES_STOPS = SAMPLER_STAND_IN.replace("\n", "\ntrap '' TERM INT HUP QUIT\n", 1)
+
+
+def process_runs(pid):
+    """Whether a process is running: one that was killed and not yet
+    collected by its parent still has a number, and is not running."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def command_of(pid):
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode().strip()
+    except OSError:
+        return ""
+
+
+def end_leg_processes(root):
+    """End whatever a leg's steps left running: every process whose working
+    directory is the leg's own. The directory's name is made for one row, so
+    no other process stands there, and none is ended by a number that an
+    earlier process once had."""
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            directory = os.readlink(entry / "cwd")
+        except OSError:
+            continue
+        if directory.removesuffix(" (deleted)") == str(root):
+            try:
+                os.kill(int(entry.name), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+@contextmanager
+def readings_leg(samplers=("sample-build-memory", "sample-build-memory-macos"), stand_in=SAMPLER_STAND_IN):
+    """A build leg's directory: the checkout's samplers as stand-ins, the
+    runner's temp directory and its step summary. Whatever a step left
+    running there is ended with the fixture."""
     with fixture_directory() as root:
-        bin_dir, scripts = root / "bin", root / "scripts"
+        (root / "scripts").mkdir()
+        (root / "temp").mkdir()
+        (root / "summary.md").write_text("")
+        for name in samplers:
+            (root / "scripts" / name).write_text(stand_in)
+        try:
+            yield root
+        finally:
+            end_leg_processes(root)
+
+
+def run_readings_step(step, root, runner_os, target="x86_64-unknown-linux-gnu"):
+    """Run one of the two readings steps of a build leg, verbatim. The
+    step's streams are pipes that close with it, so a step that left
+    something holding them does not return: the row then ends what the step
+    started and fails."""
+    script = step_script(step, "build_binaries", META_RELEASE_WORKFLOW)
+    process = subprocess.Popen(
+        ["bash", "-c", script], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        env={**os.environ, "RUNNER_OS": runner_os, "RUNNER_TEMP": str(root / "temp"),
+             "GITHUB_STEP_SUMMARY": str(root / "summary.md"), "TARGET": target},
+    )
+    try:
+        stdout, stderr = process.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        end_leg_processes(root)
+        process.communicate()
+        raise AssertionError(f"the step `{step}` did not return: something it started holds its streams") from None
+    return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
+
+
+def started_sampler(root):
+    return int((root / "temp" / "gateway-memory.pid").read_text())
+
+
+def wait_until(condition, seconds=10):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.05)
+    return condition()
+
+
+class MetaBuildMemoryReadingsTests(unittest.TestCase):
+    """The gateway build legs read the build's memory beside the build step:
+    one step starts a sampler and returns, the build step is as it was, and
+    the step after it stops the sampler and prints what it read. Neither can
+    fail a leg, and the Windows leg is not read."""
+
+    LEGS = (("Linux", "sample-build-memory", "x86_64-unknown-linux-gnu"),
+            ("macOS", "sample-build-memory-macos", "aarch64-apple-darwin"))
+
+    def test_the_readings_stand_around_the_build_step_and_cannot_fail_a_leg(self):
+        block = job_block("build_binaries", META_RELEASE_WORKFLOW)
+        # Nothing stands between the build and either step: a step between
+        # the build and the report could fail, and the readings of a failed
+        # build would then follow that failure or never be printed.
+        names = re.findall(r"^      - name: (.+)$", block, re.M)
+        at = names.index("Build gateway binaries")
+        self.assertEqual(names[at - 1:at + 2], [READINGS_START, "Build gateway binaries", READINGS_REPORT])
+        build = step_block("Build gateway binaries", "build_binaries", META_RELEASE_WORKFLOW)
+        # Neither step can fail the leg, and neither can hold it past its
+        # own limit: a step that the runner ends at its limit has failed.
+        for step, condition, minutes in ((READINGS_START, "runner.os != 'Windows'", "2"),
+                                         (READINGS_REPORT, "always() && runner.os != 'Windows'", "5")):
+            with self.subTest(step=step):
+                text = step_block(step, "build_binaries", META_RELEASE_WORKFLOW)
+                self.assertEqual(scalar(text, "if", "        "), condition)
+                self.assertEqual(scalar(text, "continue-on-error", "        "), "true")
+                self.assertEqual(scalar(text, "timeout-minutes", "        "), minutes)
+                self.assertEqual(scalar(text, "TARGET", "          "), "${{ matrix.target }}")
+                # GitHub substitutes nothing into either script.
+                self.assertNotIn("${{", step_script(step, "build_binaries", META_RELEASE_WORKFLOW))
+        # The build step neither knows of the readings nor may fail softly.
+        for text in ("sample-build-memory", "gateway-memory", "continue-on-error"):
+            self.assertNotIn(text, build)
+        # No other step of the workflow touches the readings.
+        workflow = META_RELEASE_WORKFLOW.read_text()
+        both = (step_block(READINGS_START, "build_binaries", META_RELEASE_WORKFLOW)
+                + step_block(READINGS_REPORT, "build_binaries", META_RELEASE_WORKFLOW))
+        self.assertEqual(workflow.count("gateway-memory"), both.count("gateway-memory"))
+
+    def test_the_start_step_leaves_the_legs_own_sampler_running_and_returns(self):
+        for runner_os, sampler, target in self.LEGS:
+            with self.subTest(runner_os=runner_os), readings_leg() as root:
+                result = run_readings_step(READINGS_START, root, runner_os, target)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"scripts/{sampler} reads the memory every 60 seconds", result.stdout)
+                pid = started_sampler(root)
+                # The number is the sampler's own once the shell that was
+                # given it has become nohup and then the sampler.
+                command = f"bash scripts/{sampler} run Gateway build {target} {root}/temp/gateway-memory.samples 60"
+                wait_until(lambda: command_of(pid) == command)
+                self.assertEqual(command_of(pid), command)
+                self.assertTrue(process_runs(pid))
+                reading = f"memory reading by {sampler} for Gateway build {target} every 60 s\n"
+                log = root / "temp" / "gateway-memory.log"
+                self.assertTrue(wait_until(lambda: log.exists() and log.read_text().count(reading) >= 2))
+
+    def test_the_report_step_stops_the_sampler_and_prints_and_summarises_its_readings(self):
+        for runner_os, sampler, target in self.LEGS:
+            with self.subTest(runner_os=runner_os), readings_leg() as root:
+                run_readings_step(READINGS_START, root, runner_os, target)
+                pid = started_sampler(root)
+                log = root / "temp" / "gateway-memory.log"
+                self.assertTrue(wait_until(lambda: log.exists() and "memory reading by" in log.read_text()))
+                result = run_readings_step(READINGS_REPORT, root, runner_os, target)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(wait_until(lambda: not process_runs(pid)), "the sampler still runs")
+                lines = result.stdout.splitlines()
+                self.assertEqual(lines[0], f"memory reading by {sampler} for Gateway build {target} every 60 s")
+                # The reading for the moment the build ended comes last.
+                self.assertEqual(lines[-1], f"last reading by {sampler} for Gateway build {target}")
+                self.assertEqual((root / "summary.md").read_text(),
+                                 f"### Gateway build {target}: summary by {sampler}\n")
+                # Nothing was read after the sampler was stopped.
+                self.assertEqual(log.read_text(), result.stdout)
+
+    def test_the_report_step_stops_a_sampler_that_ignores_what_it_may(self):
+        """The stop is one a process cannot refuse. A sampler that went on
+        after a signal it may ignore would read on beside the leg's later
+        steps and be left running when the leg has ended."""
+        with readings_leg(stand_in=SAMPLER_THAT_IGNORES_STOPS) as root:
+            run_readings_step(READINGS_START, root, "Linux")
+            pid = started_sampler(root)
+            log = root / "temp" / "gateway-memory.log"
+
+            def readings():
+                return log.read_text().count("memory reading by") if log.exists() else 0
+
+            self.assertTrue(wait_until(lambda: readings() >= 1))
+            # The stand-in does ignore them: asked to end by each, it reads on.
+            for ignored in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
+                os.kill(pid, ignored)
+                taken = readings()
+                self.assertTrue(wait_until(lambda: readings() >= taken + 2), f"no reading after {ignored.name}")
+                self.assertTrue(process_runs(pid), f"the stand-in ended at {ignored.name}")
+            result = run_readings_step(READINGS_REPORT, root, "Linux")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(wait_until(lambda: not process_runs(pid)), "the sampler still runs")
+
+    def test_the_report_step_stops_nothing_but_the_sampler(self):
+        """The sampler's number is an hour old when the build ends: the
+        process that holds it then may be any other. It is ended only when
+        its command line is the one the start step ran: not a process that
+        names the sampler among its arguments, and not a sampler started
+        for another target."""
+        with readings_leg() as root:
+            samples = root / "temp" / "gateway-memory.samples"
+            others = {
+                "another process": ["sleep", "30"],
+                # (Two commands, so that bash stays and does not become sleep.)
+                "a process that names the sampler": ["bash", "-c", "sleep 30; true", "scripts/sample-build-memory",
+                                                     "run"],
+                "another target's sampler": ["bash", "scripts/sample-build-memory", "run",
+                                             "Gateway build aarch64-unknown-linux-gnu", str(samples), "60"],
+            }
+            for label, command in others.items():
+                with self.subTest(holder=label):
+                    other = subprocess.Popen(command, cwd=root, stdout=subprocess.DEVNULL)
+                    try:
+                        self.assertTrue(wait_until(lambda: command_of(other.pid) == " ".join(command)))
+                        (root / "temp" / "gateway-memory.pid").write_text(f"{other.pid}\n")
+                        result = run_readings_step(READINGS_REPORT, root, "Linux")
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIsNone(other.poll(), f"the report step ended {label}")
+                    finally:
+                        other.kill()
+                        other.wait(timeout=10)
+
+    def test_the_report_step_fails_nothing_when_no_sampler_was_started(self):
+        for pid_text in (None, "", "not a number\n", "1 2\n"):
+            with self.subTest(pid=pid_text), readings_leg() as root:
+                if pid_text is not None:
+                    (root / "temp" / "gateway-memory.pid").write_text(pid_text)
+                result = run_readings_step(READINGS_REPORT, root, "Linux")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "last reading by sample-build-memory for Gateway build "
+                                                "x86_64-unknown-linux-gnu\n")
+
+    def test_a_checkout_without_the_sampler_reads_nothing_and_fails_nothing(self):
+        """A leg builds the release commit's checkout: a commit from before
+        the macOS sampler has no such script."""
+        with readings_leg(samplers=("sample-build-memory",)) as root:
+            started = run_readings_step(READINGS_START, root, "macOS", "aarch64-apple-darwin")
+            self.assertEqual(started.returncode, 0, started.stderr)
+            self.assertTrue(wait_until(lambda: not process_runs(started_sampler(root))))
+            reported = run_readings_step(READINGS_REPORT, root, "macOS", "aarch64-apple-darwin")
+            self.assertEqual(reported.returncode, 0, reported.stderr)
+            self.assertIn("scripts/sample-build-memory-macos", reported.stdout)
+            self.assertEqual((root / "summary.md").read_text(), "")
+
+
+def run_floor_wait(crates, index, *, version="0.8.31", appear_after=None, needs=None):
+    """Run floor_check's wait step, verbatim, with stub curl, date and sleep,
+    a stand-in for the workflow's copy of the floor script and the real jq.
+    `index` maps a crate name to the versions its sparse index file lists
+    (absent: the file does not exist); `appear_after` maps a crate to the
+    fake second from which `version` joins them; `needs` is what the
+    dependency tree names (None: it cannot be read). Returns the process
+    result, the index paths read, and the sleeps."""
+    script = step_script("Wait until the Core crates Meta depends on are on crates.io at the declared version",
+                         "floor_check", META_RELEASE_WORKFLOW)
+    with fixture_directory() as root:
+        bin_dir, scripts, tools = root / "bin", root / "scripts", root / ".release-tools" / "scripts"
         bin_dir.mkdir()
         scripts.mkdir()
+        tools.mkdir(parents=True)
         state = root / "state.json"
         state.write_text(json.dumps({"now": 1000, "reads": [], "sleeps": []}))
         listing = scripts / "release-rust-crates.sh"
         listing.write_text("#!/usr/bin/env bash\n" + "".join(f"echo {name}\n" for name in crates))
         listing.chmod(0o755)
+        (tools / "published_crates_standalone.py").write_text(
+            "import json, os, sys\n"
+            "assert sys.argv[1:] == ['floor-needs', '--product', 'meta', '--root', os.getcwd()], sys.argv\n"
+            "needs = json.loads(os.environ['FLOOR_NEEDS'])\n"
+            "if needs is None:\n"
+            "    print('published_crates_standalone: `tree --locked` fails: no lock', file=sys.stderr)\n"
+            "    sys.exit(2)\n"
+            "print('\\n'.join(needs))\n"
+        )
         stub = (
             f"#!{sys.executable}\n"
             "import json, os, sys\n"
@@ -3687,26 +3984,80 @@ def run_floor_wait(crates, index, *, version="0.8.31", appear_after=None):
             ["bash", "-c", script], cwd=root, capture_output=True, text=True,
             env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FLOOR_STATE": str(state),
                  "FLOOR_INDEX": json.dumps(index), "FLOOR_AFTER": json.dumps(appear_after or {}),
-                 "CORE_VERSION": version},
+                 "FLOOR_NEEDS": json.dumps(needs), "CORE_VERSION": version},
         )
         recorded = json.loads(state.read_text())
         return result, recorded["reads"], recorded["sleeps"]
 
 
 class MetaFloorWaitTests(unittest.TestCase):
-    """floor_check waits for every crate scripts/release-rust-crates.sh lists,
-    at the declared version, before it resolves against crates.io: Core
-    publishes by dependency level, meerkat-core early."""
+    """floor_check waits, before it resolves against crates.io, for the Core
+    crates Meta's own crates depend on, at the declared version: the crates
+    the dependency tree of the checkout names, in the order of
+    scripts/release-rust-crates.sh. Core publishes by dependency level,
+    meerkat-core early and its servers and CLI last. A tree that cannot be
+    read, or names no listed crate, waits for every listed crate."""
 
     CRATES = ["meerkat-sqlite", "meerkat-core", "meerkat-mob", "rkat"]
+    # What the tree names, sorted as the floor script prints it: not rkat.
+    NEEDS = ["meerkat-core", "meerkat-mob", "meerkat-sqlite"]
 
     def published(self, *, but=()):
         return {name: (["0.8.30"] if name in but else ["0.8.30", "0.8.31"]) for name in self.CRATES}
 
+    def test_only_the_crates_meta_depends_on_are_awaited(self):
+        """rkat, the last crate Core publishes, is not yet in the index."""
+        result, reads, sleeps = run_floor_wait(self.CRATES, self.published(but={"rkat"}), needs=self.NEEDS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(reads, ["me/er/meerkat-sqlite", "me/er/meerkat-core", "me/er/meerkat-mob"])
+        self.assertEqual(sleeps, [])
+        self.assertIn("Meta's crates depend on 3 of the 4 crates Core publishes: "
+                      "meerkat-sqlite meerkat-core meerkat-mob", result.stdout)
+        self.assertIn("every awaited Core crate (3 of 4) is on crates.io at 0.8.31", result.stdout)
+        self.assertNotIn("::warning", result.stdout)
+
+    def test_a_crate_meta_depends_on_is_awaited_until_it_is_published(self):
+        result, reads, sleeps = run_floor_wait(self.CRATES, self.published(but={"meerkat-mob", "rkat"}),
+                                               appear_after={"meerkat-mob": 1060}, needs=self.NEEDS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sleeps, [30, 30])
+        self.assertEqual(reads[3:], ["me/er/meerkat-mob", "me/er/meerkat-mob"])
+        self.assertIn("waiting for 1 of the 3 awaited Core crates at 0.8.31 in the crates.io index: meerkat-mob",
+                      result.stdout)
+
+    def test_a_crate_meta_depends_on_that_never_appears_fails_the_wait(self):
+        """The count is of the crates the wait reads (3), not of the crates
+        Core publishes (4)."""
+        result, _, sleeps = run_floor_wait(self.CRATES, self.published(but={"meerkat-mob"}), needs=self.NEEDS)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual((len(sleeps), sum(sleeps)), (120, 3600))
+        self.assertIn("1 of the 3 awaited Core crates are not on crates.io at 0.8.31 after 60 minutes (meerkat-mob)",
+                      result.stderr)
+
+    def test_a_named_crate_core_does_not_publish_is_not_awaited(self):
+        """The tree may name an in-repo crate outside Core's publish list (a
+        development dependency by path alone): it is in no index."""
+        result, reads, _ = run_floor_wait(self.CRATES, self.published(), needs=["meerkat-core", "meerkat-test-rows"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(reads, ["me/er/meerkat-core"])
+        self.assertIn("every awaited Core crate (1 of 4) is on crates.io at 0.8.31", result.stdout)
+
+    def test_a_tree_that_cannot_be_read_waits_for_every_crate(self):
+        for needs in (None, [], ["meerkat-test-rows"]):
+            with self.subTest(needs=needs):
+                result, reads, sleeps = run_floor_wait(self.CRATES, self.published(), needs=needs)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("::warning title=Floor wait::the Core crates Meta depends on could not be read",
+                              result.stdout)
+                self.assertEqual(reads,
+                                 ["me/er/meerkat-sqlite", "me/er/meerkat-core", "me/er/meerkat-mob", "rk/at/rkat"])
+                self.assertEqual(sleeps, [])
+                self.assertIn("every awaited Core crate (4 of 4) is on crates.io at 0.8.31", result.stdout)
+
     def test_every_crate_at_the_version_ends_the_wait_at_once(self):
         result, reads, sleeps = run_floor_wait(self.CRATES, self.published())
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("every Core crate (4) is on crates.io at 0.8.31", result.stdout)
+        self.assertIn("every awaited Core crate (4 of 4) is on crates.io at 0.8.31", result.stdout)
         self.assertEqual(reads, ["me/er/meerkat-sqlite", "me/er/meerkat-core", "me/er/meerkat-mob", "rk/at/rkat"])
         self.assertEqual(sleeps, [])
 
@@ -3716,21 +4067,22 @@ class MetaFloorWaitTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(sleeps, [30, 30])
         self.assertEqual(reads[4:], ["rk/at/rkat", "rk/at/rkat"])
-        self.assertIn("waiting for 1 of 4 Core crates at 0.8.31 in the crates.io index: rkat", result.stdout)
+        self.assertIn("waiting for 1 of the 4 awaited Core crates at 0.8.31 in the crates.io index: rkat",
+                      result.stdout)
 
     def test_meerkat_core_alone_is_not_enough(self):
         """The old wait looked only for meerkat-core, the fifth crate Core publishes."""
         result, _, sleeps = run_floor_wait(self.CRATES, {"meerkat-core": ["0.8.31"]})
         self.assertEqual(result.returncode, 1)
         self.assertEqual(len(sleeps), 120)
-        self.assertIn("3 of 4 Core crates are not on crates.io at 0.8.31 after 60 minutes "
+        self.assertIn("3 of the 4 awaited Core crates are not on crates.io at 0.8.31 after 60 minutes "
                       "(meerkat-sqlite meerkat-mob rkat)", result.stderr)
 
     def test_the_wait_is_bounded(self):
         result, _, sleeps = run_floor_wait(self.CRATES, self.published(but={"meerkat-mob"}))
         self.assertEqual(result.returncode, 1)
         self.assertEqual((len(sleeps), sum(sleeps)), (120, 3600))
-        self.assertIn("1 of 4 Core crates are not on crates.io at 0.8.31 after 60 minutes (meerkat-mob)",
+        self.assertIn("1 of the 4 awaited Core crates are not on crates.io at 0.8.31 after 60 minutes (meerkat-mob)",
                       result.stderr)
 
     def test_an_empty_crate_list_fails(self):
@@ -3744,6 +4096,87 @@ class MetaFloorWaitTests(unittest.TestCase):
         result, reads, _ = run_floor_wait(names, {name.lower(): ["0.8.31"] for name in names})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(reads, ["1/a", "2/ab", "3/a/abc", "ab/cd/abcd"])
+
+
+def run_floor_compare(status, verdict):
+    """Run floor_check's comparison step, verbatim, with a stand-in for the
+    workflow's copy of the floor script that prints `verdict` and exits with
+    `status`. Returns the process result and the step summary's text."""
+    script = step_script("Compare the wait's crates with the crates the floor check resolved", "floor_check",
+                         META_RELEASE_WORKFLOW)
+    with fixture_directory() as root:
+        tools, temp = root / ".release-tools" / "scripts", root / "temp"
+        tools.mkdir(parents=True)
+        temp.mkdir()
+        summary = root / "summary.md"
+        summary.write_text("")
+        (tools / "published_crates_standalone.py").write_text(
+            "import os, sys\n"
+            "report = os.path.join(os.environ['RUNNER_TEMP'], 'meta-floor', 'floor.json')\n"
+            "assert sys.argv[1:] == ['floor-needs', '--product', 'meta', '--root', os.getcwd(),\n"
+            "                        '--covers-report', report], sys.argv\n"
+            "print(os.environ['FLOOR_VERDICT'], file=sys.stderr if os.environ['FLOOR_STATUS'] == '2' else sys.stdout)\n"
+            "sys.exit(int(os.environ['FLOOR_STATUS']))\n"
+        )
+        result = subprocess.run(
+            ["bash", "-c", script], cwd=root, capture_output=True, text=True,
+            env={**os.environ, "RUNNER_TEMP": str(temp), "GITHUB_STEP_SUMMARY": str(summary),
+                 "FLOOR_STATUS": str(status), "FLOOR_VERDICT": verdict},
+        )
+        return result, summary.read_text()
+
+
+class MetaFloorCompareTests(unittest.TestCase):
+    """After the floor build, floor_check compares the crates the wait read
+    from the dependency tree with the crates the build's resolution lists.
+    A tree that names them all is the script's own lines and nothing else,
+    also when it names more. A crate the resolution lists and the tree does
+    not name, or a tree that cannot be read, is a warning and a step
+    summary, never a failure: the build has resolved and compiled by then."""
+
+    def test_the_same_crates_are_one_line(self):
+        verdict = "meta: the dependency tree names the 38 crates the floor resolution lists"
+        result, summary = run_floor_compare(0, verdict)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, verdict + "\n")
+        self.assertEqual(summary, "")
+
+    def test_a_tree_that_names_more_is_printed_and_warns_nothing(self):
+        verdict = ("meta: the dependency tree names the 38 crates the floor resolution lists, and 1 it does not list\n"
+                   "  only the dependency tree names: meerkat-live")
+        result, summary = run_floor_compare(0, verdict)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, verdict + "\n")
+        self.assertNotIn("::warning", result.stdout)
+        self.assertEqual(summary, "")
+
+    def test_a_crate_the_tree_does_not_name_warns_and_fails_nothing(self):
+        verdict = ("meta: the floor resolution lists crates the dependency tree does not name\n"
+                   "  only the floor resolution lists: meerkat-atif")
+        result, summary = run_floor_compare(1, verdict)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("only the floor resolution lists: meerkat-atif", result.stdout)
+        self.assertIn("::warning title=Floor wait::", result.stdout)
+        self.assertIn("only the floor resolution lists: meerkat-atif", summary)
+
+    def test_a_tree_that_cannot_be_read_warns_and_fails_nothing(self):
+        verdict = "published_crates_standalone: `tree --locked` fails: no lock"
+        result, summary = run_floor_compare(2, verdict)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("::warning title=Floor wait::", result.stdout)
+        self.assertIn(verdict, summary)
+
+    def test_the_step_runs_where_the_build_ran_and_holds_no_secret(self):
+        block = step_block("Compare the wait's crates with the crates the floor check resolved", "floor_check",
+                           META_RELEASE_WORKFLOW)
+        build = step_block("Build the packaged Meta crates against published Core", "floor_check",
+                           META_RELEASE_WORKFLOW)
+        condition = "(needs.resolve_release.outputs.mode == 'candidate' &&"
+        self.assertIn(condition, block)
+        self.assertIn(condition, build)
+        self.assertNotIn("exit 1", block)
+        self.assertNotIn("secrets.", block)
+        self.assertNotIn("GH_TOKEN", block)
 
 
 # The packer of one release binary: the archive depends on the binary's bytes,

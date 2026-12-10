@@ -265,6 +265,17 @@ impl<T: AgentToolDispatcher + ?Sized + 'static> AppExecution<T> {
         context: crate::ToolDispatchContext,
         pending: &mut ToolApplicationExecutionOutcome,
     ) -> Result<ToolDispatchOutcome, AgentError> {
+        // An application's call whose arguments use a key the JSON layer
+        // reserves for itself is refused here, before anything is handed
+        // the call: no hook sees such arguments, and the dispatch below
+        // would refuse them too.
+        if let Some(refused) = crate::RefusedToolArguments::of_value(&call.id, &call.args) {
+            refused.log();
+            return Err(AgentError::tool(ToolError::invalid_arguments(
+                &call.name,
+                refused.refusal().to_string(),
+            )));
+        }
         let provenance = self
             .scope
             .app_visible_tools_result()
@@ -373,6 +384,16 @@ pub(super) async fn dispatch_host_tool_call<T: AgentToolDispatcher + ?Sized + 's
     timeout_policy: ToolDispatchTimeoutPolicy,
     dispatch_context: crate::ToolDispatchContext,
 ) -> Result<ToolDispatchOutcome, AgentError> {
+    // Arguments that use a key the JSON layer reserves for itself are
+    // refused where they enter, for every caller of this dispatch (a call
+    // the host dispatches outside a round, and an application's call): the
+    // call is answered with an invalid-arguments tool error and its tool
+    // does not run.
+    if let Some(refused) = crate::RefusedToolArguments::of_value(&call.id, &call.args) {
+        refused.log();
+        let error = ToolError::invalid_arguments(call.name.as_str(), refused.refusal().to_string());
+        return Ok(crate::ops::terminal_tool_outcome_for_error(call.id, error));
+    }
     let args = to_raw_value(&call.args).map_err(|err| {
         AgentError::InternalError(format!(
             "failed to serialize external tool-call arguments: {err}"
@@ -465,6 +486,27 @@ pub(super) async fn dispatch_host_tool_call<T: AgentToolDispatcher + ?Sized + 's
             outcome.clear_terminal_cause();
             if outcome.result.tool_use_id.is_empty() {
                 outcome.result.tool_use_id = call.id;
+            }
+            // A result whose structured data a session cannot keep is not
+            // handed on, for every caller of this dispatch: the tool has
+            // run, and its call is answered with a tool error that says so.
+            // The assistant blocks the outcome appends are held to the same
+            // check, and with a fault in one they are dropped from it. What
+            // the tool did, the work it started and its other session
+            // effects stand.
+            if let Some(unkept) = crate::reserved_json_key::UnkeptToolResult::of_outcome(
+                &outcome.result,
+                &mut outcome.session_effects,
+            ) {
+                let tool_use_id = outcome.result.tool_use_id.clone();
+                let settlement_failures = std::mem::take(&mut outcome.result.settlement_failures);
+                outcome.result = crate::ops::terminal_tool_outcome_for_error(
+                    tool_use_id,
+                    unkept
+                        .into_tool_error()
+                        .with_settlement_failures(settlement_failures),
+                )
+                .result;
             }
             Ok(outcome)
         }

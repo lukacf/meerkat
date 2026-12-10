@@ -1,0 +1,1438 @@
+{
+  "version": 1,
+  "schema": "WorkRulingLifecycleMachine",
+  "ci": {
+    "requested_profile": "ci",
+    "admission_profile": "ci",
+    "disposition": "optimized",
+    "model_sha256": "6467f4dcf221e9cb09de6fde7ba6173465ab6ba0b01828d70b2e5ac59caae9ae",
+    "config_sha256": "155e32ad5e4ea112d1549febfd184593cc9668d8890d655b01672b8931113426",
+    "incoming_companion_sha256": "e75895bd1aacef8a6b9c7cf79304a0d4a0b2782e8a46e4d6098e387885d76adf",
+    "output_companion_sha256": "859ba93e4993986cc2789267e6d7d0a31d0cb7336b95c3e00052df81ddd548f3",
+    "admitted_transitions": {
+      "AnswerNoPartAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerNoPartProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerNoPartRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerNoPartSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerUnboundAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerUnboundProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerUnboundRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerUnboundSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "ProposeNoPartAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeNoPartProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeNoPartRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeNoPartSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeUnboundAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeUnboundProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeUnboundRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeUnboundSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "RuleExceptionOutside": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleFirst": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleGrantNotKnown": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNeedsGrant": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoHost": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoPartAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoPartProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoPartRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoPartSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoProposal": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNotGranted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNotOpenRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNotOpenSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleOutsideScope": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleReplacedNotOperative": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleReplacementTooNarrow": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleReplacing": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleStaleAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleStaleProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleStaleRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleStaleSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleUnboundAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleUnboundProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleUnboundRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleUnboundSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:WorkRulingActorRelationValues": "{\"Unbound\", \"Responsible\", \"Decider\", \"Consulted\", \"Informed\", \"Neither\"}",
+      "cfg:WorkRulingGrantAnswerValues": "{\"NotAsked\", \"Granted\", \"NotGranted\", \"NotKnown\"}",
+      "cfg:WorkRulingReplacedValues": "{\"Nothing\", \"Operative\", \"NotOperative\"}"
+    },
+    "binding_orders": {
+      "AnswerNoPartAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerNoPartProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerNoPartRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerNoPartSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerUnboundAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerUnboundProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerUnboundRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerUnboundSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "ProposeNoPartAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeNoPartProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeNoPartRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeNoPartSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeUnboundAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeUnboundProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeUnboundRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeUnboundSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "RuleExceptionOutside": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleFirst": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "grant",
+        "replacement_covers"
+      ],
+      "RuleGrantNotKnown": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "replacement_covers",
+        "grant"
+      ],
+      "RuleNeedsGrant": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "replacement_covers",
+        "grant"
+      ],
+      "RuleNoHost": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "replacement_covers",
+        "grant"
+      ],
+      "RuleNoPartAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNoPartProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNoPartRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNoPartSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNoProposal": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNotGranted": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "replacement_covers",
+        "grant"
+      ],
+      "RuleNotOpenRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNotOpenSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleOutsideScope": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleReplacedNotOperative": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleReplacementTooNarrow": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleReplacing": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "grant"
+      ],
+      "RuleStaleAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleStaleProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleStaleRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleStaleSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleUnboundAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleUnboundProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleUnboundRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleUnboundSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ]
+    }
+  },
+  "deep": {
+    "requested_profile": "deep",
+    "admission_profile": "deep",
+    "disposition": "optimized",
+    "model_sha256": "6467f4dcf221e9cb09de6fde7ba6173465ab6ba0b01828d70b2e5ac59caae9ae",
+    "config_sha256": "13323857577e1d6387e6c777311a20929bfef1fec78fc387a64609d51b22a39c",
+    "incoming_companion_sha256": "e75895bd1aacef8a6b9c7cf79304a0d4a0b2782e8a46e4d6098e387885d76adf",
+    "output_companion_sha256": "859ba93e4993986cc2789267e6d7d0a31d0cb7336b95c3e00052df81ddd548f3",
+    "admitted_transitions": {
+      "AnswerNoPartAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerNoPartProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerNoPartRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerNoPartSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerUnboundAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerUnboundProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerUnboundRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerUnboundSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "ProposeNoPartAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeNoPartProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeNoPartRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeNoPartSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeUnboundAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeUnboundProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeUnboundRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeUnboundSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "RuleExceptionOutside": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleFirst": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleGrantNotKnown": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNeedsGrant": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoHost": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoPartAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoPartProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoPartRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoPartSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoProposal": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNotGranted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNotOpenRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNotOpenSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleOutsideScope": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleReplacedNotOperative": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleReplacementTooNarrow": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleReplacing": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleStaleAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleStaleProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleStaleRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleStaleSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleUnboundAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleUnboundProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleUnboundRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleUnboundSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:WorkRulingActorRelationValues": "{\"Unbound\", \"Responsible\", \"Decider\", \"Consulted\", \"Informed\", \"Neither\"}",
+      "cfg:WorkRulingGrantAnswerValues": "{\"NotAsked\", \"Granted\", \"NotGranted\", \"NotKnown\"}",
+      "cfg:WorkRulingReplacedValues": "{\"Nothing\", \"Operative\", \"NotOperative\"}"
+    },
+    "binding_orders": {
+      "AnswerNoPartAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerNoPartProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerNoPartRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerNoPartSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerUnboundAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerUnboundProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerUnboundRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerUnboundSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "ProposeNoPartAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeNoPartProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeNoPartRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeNoPartSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeUnboundAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeUnboundProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeUnboundRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeUnboundSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "RuleExceptionOutside": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleFirst": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "grant",
+        "replacement_covers"
+      ],
+      "RuleGrantNotKnown": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "replacement_covers",
+        "grant"
+      ],
+      "RuleNeedsGrant": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "replacement_covers",
+        "grant"
+      ],
+      "RuleNoHost": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "replacement_covers",
+        "grant"
+      ],
+      "RuleNoPartAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNoPartProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNoPartRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNoPartSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNoProposal": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNotGranted": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "replacement_covers",
+        "grant"
+      ],
+      "RuleNotOpenRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNotOpenSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleOutsideScope": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleReplacedNotOperative": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleReplacementTooNarrow": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleReplacing": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "grant"
+      ],
+      "RuleStaleAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleStaleProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleStaleRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleStaleSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleUnboundAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleUnboundProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleUnboundRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleUnboundSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ]
+    }
+  }
+}

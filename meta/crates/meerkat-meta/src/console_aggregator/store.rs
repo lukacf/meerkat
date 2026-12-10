@@ -6,10 +6,14 @@ use std::sync::{Arc, Mutex};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
+use super::retention::{
+    CONSOLE_LOG_PRUNED_FRAME_KIND, ConsoleLogPrune, ConsoleLogPruned, SEND_RECORD_FRAME_KIND, Walk,
+    WalkedFrame, marker_payload, retention_keeps, retention_keeps_kind, walk_old_end,
+};
 use super::types::{
-    AppendDisposition, AppendOutcome, ConsoleCursor, ConsoleDeltaCompaction, ConsoleFrame,
-    ConsoleFrameSource, ConsoleFrameSourceKind, ConsoleFrameStatus, ConsoleTimelineMode,
-    ConsoleTimelinePage, ConsoleTimelineQuery, ConsoleTimelineWindowPage,
+    AppendDisposition, AppendOutcome, ConsoleCursor, ConsoleDeltaCompaction, ConsoleDeltaKind,
+    ConsoleFrame, ConsoleFrameSource, ConsoleFrameSourceKind, ConsoleFrameStatus,
+    ConsoleTimelineMode, ConsoleTimelinePage, ConsoleTimelineQuery, ConsoleTimelineWindowPage,
     ConsoleTimelineWindowQuery, NewConsoleFrame, streamed_block_payload,
 };
 use super::{OperationServesTheDefaultMobAlone, SendState, SendTransition};
@@ -286,6 +290,21 @@ fn timeline_page_sql(
     sql.push_str(&next_param.to_string());
     sql
 }
+
+/// The frames of one member (`?1` its identity, `?2` its mob) at or below a
+/// cursor (`?3`), counted: the member's index answers it without reading a
+/// frame (`idx_console_frames_mob_identity_cursor` on a log with the mob
+/// column, `idx_console_frames_identity_cursor` on one without). The
+/// statement names the frame's mob column by [`with_member_sql`]'s
+/// placeholder.
+const MEMBER_FRAMES_THROUGH: &str = "SELECT COUNT(*) FROM console_frames
+     WHERE identity = ?1 AND {mob} = ?2 AND cursor_seq <= ?3";
+
+/// [`MEMBER_FRAMES_THROUGH`] without the member's streamed delta rows (`?4`
+/// and `?5`, the two delta kinds): each of the member's rows is read for
+/// its kind.
+const MEMBER_FRAMES_THROUGH_WITHOUT_DELTAS: &str = "SELECT COUNT(*) FROM console_frames
+     WHERE identity = ?1 AND {mob} = ?2 AND cursor_seq <= ?3 AND kind NOT IN (?4, ?5)";
 
 /// One member's newest activity time: a walk of the member's own frames,
 /// newest first, that stops at the first acting frame, never a scan of the
@@ -650,9 +669,51 @@ pub trait ConsoleLogStore: Send + Sync {
     /// An opaque witness that existing frame provenance and cursor positions
     /// have not been replaced or removed. Appending rows may preserve it, and
     /// so may removing superseded delta rows
-    /// ([`Self::compact_message_deltas`]): no prefix reuse depends on them.
+    /// ([`Self::compact_message_deltas`]): no prefix reuse depends on a
+    /// delta row. A removal of frames by age
+    /// ([`Self::remove_frames_older_than`]) replaces it, at every step that
+    /// removes a frame: a session-history pass keeps a reading of a member's
+    /// frames between two passes (the last snapshot of each kind among it),
+    /// and a reading that outlived the frames it names would answer for
+    /// frames that are gone. So every member's next pass after such a step
+    /// reads that member's frames once from the first that is left.
     /// Stores without this guarantee return None, disabling prefix reuse.
+    ///
+    /// A store may move it more often than frames went: a SQLite log moves
+    /// it at every commit of another connection, whatever that commit
+    /// stored. A reader that finds it moved asks
+    /// [`Self::member_frames_through`] whether the frames it read stand.
     async fn history_prefix_revision(&self) -> ConsoleLogResult<Option<String>> {
+        Ok(None)
+    }
+
+    /// How many frames of one member the log holds at or below `through`:
+    /// the member `identity` of the mob `mob_id` (none: the host's default
+    /// mob), with its streamed delta rows or, when `with_streamed_deltas`
+    /// is false, without them (the rows [`Self::compact_message_deltas`]
+    /// may remove).
+    ///
+    /// It is asked by a reader that read those frames while
+    /// [`Self::history_prefix_revision`] answered `since` and finds another
+    /// revision now. The log gives a new frame a cursor above every cursor
+    /// it gave before, so no frame appears at or below `through`: a count
+    /// that is still the reader's own says none went, and the reader keeps
+    /// its place and reads only behind it.
+    ///
+    /// None when the store cannot vouch for that: it does not count by
+    /// member, or frames were removed or cursors given out again through it
+    /// since `since` (its frames were cleared, a mob's frames were removed,
+    /// or a step of a removal by age removed frames).
+    /// The reader then reads the member's frames from the first, as it does
+    /// for a store that keeps this default.
+    async fn member_frames_through(
+        &self,
+        _since: &str,
+        _mob_id: Option<&meerkat_mob::MobId>,
+        _identity: &str,
+        _through: &ConsoleCursor,
+        _with_streamed_deltas: bool,
+    ) -> ConsoleLogResult<Option<u64>> {
         Ok(None)
     }
 
@@ -694,6 +755,56 @@ pub trait ConsoleLogStore: Send + Sync {
         Err(boxed_error(
             "console log store must implement remove_frames_of_mob to remove one mob's frames",
         ))
+    }
+
+    /// One step of a retention run ([`ConsoleLogPrune`]): walk the log from
+    /// its old end, after the step's cursor, in the order the frames were
+    /// stored; step over each frame retention keeps
+    /// ([`retention_keeps`](super::retention_keeps)) and each frame stamped
+    /// later than the run's time; remove each other frame that is older
+    /// than the cutoff, at most the step's limit; and stop at the first
+    /// such frame that is not older. The frames of every mob the log holds
+    /// are walked. No cursor is given out again.
+    ///
+    /// The newest frame of each mob beside the default one is kept too,
+    /// whatever its kind and age: the end of that mob's cursors does not
+    /// move back, so a reader of that mob who holds the cursor of a removed
+    /// frame is answered. (The default mob's end is the run's record.)
+    ///
+    /// A step with a record ([`ConsoleLogPrune::marker`]) removes, and in
+    /// the same transaction adds what it removed to the run's one record, a
+    /// frame of the default mob under the record's key: written by the
+    /// first step that removes a frame, updated by each later step of the
+    /// run. A step that removed a frame replaces the prefix witness
+    /// ([`Self::history_prefix_revision`]) before any other reader of the
+    /// log comes in. A step without a record is a census: it removes
+    /// nothing, replaces nothing and answers what a removal would take.
+    ///
+    /// The answer ([`ConsoleLogPruned`]) says how many frames went, by kind,
+    /// whether the step ended on its limit, the cursor the walk ended at
+    /// (the next step of the run walks on after it) and the cursor the next
+    /// run walks on after.
+    ///
+    /// The provided form refuses: a store that cannot remove frames by age
+    /// says so ([`Self::supports_removal_by_age`]), and a console declares
+    /// no retention over it
+    /// ([`MetaConsoleAggregator::declare_log_retention`](super::MetaConsoleAggregator::declare_log_retention)).
+    async fn remove_frames_older_than(
+        &self,
+        prune: &ConsoleLogPrune,
+    ) -> ConsoleLogResult<ConsoleLogPruned> {
+        let _ = prune;
+        Err(boxed_error(
+            "this console log store does not remove frames by age",
+        ))
+    }
+
+    /// Whether this store implements [`Self::remove_frames_older_than`]: a
+    /// console whose host declares a retention is not built over a store
+    /// that answers `false`. By default `false`; a store that implements
+    /// the removal answers `true`, and a wrapper forwards both.
+    fn supports_removal_by_age(&self) -> bool {
+        false
     }
 
     async fn clear_frames(&self) -> ConsoleLogResult<()>;
@@ -1378,6 +1489,111 @@ impl ConsoleLogStore for InMemoryConsoleLogStore {
         Ok(removable.len() as u64)
     }
 
+    fn supports_removal_by_age(&self) -> bool {
+        true
+    }
+
+    async fn remove_frames_older_than(
+        &self,
+        prune: &ConsoleLogPrune,
+    ) -> ConsoleLogResult<ConsoleLogPruned> {
+        let after = prune.after.as_ref().map(cursor_seq).transpose()?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| boxed_error("console log lock poisoned"))?;
+        // The newest frame of each mob beside the default one stays: the
+        // end of that mob's cursors does not move back.
+        let mut newest_of_the_other_mobs: BTreeMap<&str, u64> = BTreeMap::new();
+        for (seq, frame) in &state.frames {
+            if let Some(mob) = self.default_mob.stored(frame.mob_id.as_ref()) {
+                newest_of_the_other_mobs.insert(mob, *seq);
+            }
+        }
+        let ends: BTreeSet<u64> = newest_of_the_other_mobs.into_values().collect();
+        let walk = walk_old_end(
+            state
+                .frames
+                .range((
+                    after.map_or(Bound::Unbounded, Bound::Excluded),
+                    Bound::Unbounded,
+                ))
+                .map(|(seq, frame)| WalkedFrame {
+                    seq: *seq,
+                    timestamp_ms: frame.timestamp_ms,
+                    kind: frame.kind.as_str(),
+                    kept: ends.contains(seq) || retention_keeps(frame),
+                }),
+            prune,
+        );
+        let mut pruned = walk.pruned(prune);
+        let Some(marker) = &prune.marker else {
+            return Ok(pruned);
+        };
+        for (seq, _) in &walk.remove {
+            remove_in_memory_frame(&mut state, *seq);
+        }
+        // Frames went: no reading of a member's frames made before this step
+        // stands ([`ConsoleLogStore::history_prefix_revision`]). Replaced
+        // under the lock the removal was made under, so no reader sees the
+        // log without them under the witness it had.
+        if !walk.remove.is_empty() {
+            state.prefix_revision = uuid::Uuid::new_v4();
+        }
+        // The run's one record: written by the first step that removes a
+        // frame, and updated by every later step of the run.
+        if let Some(seq) = state.dedupe_to_seq.get(&marker.dedupe_key).copied() {
+            if let Some(record) = state.frames.get_mut(&seq) {
+                record.payload =
+                    marker_payload(Some(&record.payload), prune, marker.retention_ms, &walk);
+                record.frame_version = record.frame_version.saturating_add(1);
+                record.updated_at_ms = Some(current_time_ms());
+                pruned.marker = Some(record.clone());
+            }
+        } else if !walk.remove.is_empty() {
+            let seq = state.next_seq;
+            state.next_seq = state.next_seq.saturating_add(1);
+            let id = stable_frame_id(&marker.dedupe_key);
+            let record = ConsoleFrame {
+                id: id.clone(),
+                cursor: ConsoleCursor::from_seq(seq),
+                dedupe_key: marker.dedupe_key.clone(),
+                timestamp_ms: marker.timestamp_ms,
+                runtime_key: marker.runtime_key.clone(),
+                identity: crate::console_contracts::CONSOLE_GAP_IDENTITY.to_string(),
+                mob_id: None,
+                conversation_id: None,
+                session_id: None,
+                kind: CONSOLE_LOG_PRUNED_FRAME_KIND.to_string(),
+                status: ConsoleFrameStatus::Completed,
+                frame_version: 1,
+                updated_at_ms: None,
+                payload: marker_payload(None, prune, marker.retention_ms, &walk),
+                source: ConsoleFrameSource {
+                    member_provenance: None,
+                    kind: ConsoleFrameSourceKind::Synthetic,
+                    source_cursor: None,
+                },
+                source_event_id: None,
+                interaction_id: None,
+                turn_id: None,
+                run_id: None,
+                parent_frame_id: None,
+                caused_by_frame_id: None,
+            };
+            state.dedupe_to_seq.insert(record.dedupe_key.clone(), seq);
+            state.id_to_seq.insert(id, seq);
+            state
+                .identity_to_seqs
+                .entry(record.identity.clone())
+                .or_default()
+                .insert(seq);
+            state.frames.insert(seq, record.clone());
+            pruned.marker = Some(record);
+        }
+        Ok(pruned)
+    }
+
     async fn latest_cursor(&self) -> ConsoleLogResult<Option<ConsoleCursor>> {
         let state = self
             .state
@@ -1397,6 +1613,42 @@ impl ConsoleLogStore for InMemoryConsoleLogStore {
             .lock()
             .map_err(|_| boxed_error("console log lock poisoned"))?;
         Ok(Some(state.prefix_revision.to_string()))
+    }
+
+    async fn member_frames_through(
+        &self,
+        since: &str,
+        mob_id: Option<&meerkat_mob::MobId>,
+        identity: &str,
+        through: &ConsoleCursor,
+        with_streamed_deltas: bool,
+    ) -> ConsoleLogResult<Option<u64>> {
+        let through = cursor_seq(through)?;
+        let mob = self.default_mob.stored(mob_id);
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| boxed_error("console log lock poisoned"))?;
+        // This log's revision moves only when its frames are cleared, after
+        // which cursors are given out again, when a mob's frames are
+        // removed, or when a step of a removal by age removed frames: no
+        // count stands across any of them.
+        if since != state.prefix_revision.to_string() {
+            return Ok(None);
+        }
+        let Some(seqs) = state.identity_to_seqs.get(identity) else {
+            return Ok(Some(0));
+        };
+        let frames = seqs
+            .range(..=through)
+            .filter_map(|seq| state.frames.get(seq))
+            .filter(|frame| {
+                frame_is_of_mob(frame, mob)
+                    && (with_streamed_deltas
+                        || ConsoleDeltaKind::of_delta_frame_kind(&frame.kind).is_none())
+            })
+            .count();
+        Ok(Some(frames as u64))
     }
 
     async fn clear_frames(&self) -> ConsoleLogResult<()> {
@@ -1567,14 +1819,29 @@ where
 /// tokio runtime is handed to a blocking thread, and the caller awaits it:
 /// a caller that reads page after page holds no worker of the runtime while
 /// a page is read. With no runtime in the context of the call the page is
-/// read on the caller's thread. A caller that is dropped while its page is
-/// read does not stop the read, which ends after that one page and changes
-/// nothing. A panic inside the read is the caller's. Every other operation
-/// runs on the caller's thread.
+/// read on the caller's thread. A caller that is dropped while its read
+/// still waits for the connection leaves nothing to read. A caller that is
+/// dropped while its page is read does not stop the read, which ends after
+/// that one page and changes nothing. A panic inside the read is the
+/// caller's. The count of a member's frames
+/// ([`ConsoleLogStore::member_frames_through`]) is handed over the same
+/// way: it waits for the same connection, and its count without the
+/// streamed delta rows reads each of the member's rows. So are the read of
+/// a send's record and the read of members' last activity.
+///
+/// A step of a retention run
+/// ([`ConsoleLogStore::remove_frames_older_than`]) is handed to a blocking
+/// thread in the same way: it waits for the connection and then reads and
+/// removes up to a thousand rows. A step that is running when its caller is
+/// dropped runs to its end and commits what it removed with the run's
+/// record. Every other operation runs on the caller's thread.
 pub struct SqliteConsoleLogStore {
     conn: Arc<Mutex<Connection>>,
     watermarks: Arc<Mutex<HashMap<(String, String), String>>>,
-    prefix_revision: Mutex<uuid::Uuid>,
+    /// Shared with the work a blocking thread runs for this store: a
+    /// retention step replaces it while it holds the connection, and the
+    /// count of a member's frames reads it there.
+    prefix_revision: Arc<Mutex<uuid::Uuid>>,
     /// Database file path; `:memory:` for in-memory stores (where the
     /// per-operation fence guard degrades to a no-op).
     db_path: PathBuf,
@@ -2011,18 +2278,29 @@ mod carried_by_the_rows {
 /// Blocking in place is not used: tokio refuses it, with a panic, on a
 /// current-thread runtime and in a local task whose set is driven from
 /// outside the workers.
+///
+/// The work can ask whether its caller still waits for it
+/// ([`Caller::left`]). Work that reads for its caller alone asks when its
+/// turn comes, and does nothing for a caller that left while it waited.
+/// Work that changes the log decides for itself what a caller that left
+/// means.
 async fn on_a_blocking_thread<T, W>(work: W) -> ConsoleLogResult<T>
 where
     T: Send + 'static,
-    W: FnOnce() -> ConsoleLogResult<T> + Send + 'static,
+    W: FnOnce(&Caller) -> ConsoleLogResult<T> + Send + 'static,
 {
+    let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let caller = Caller(Arc::clone(&gone));
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        return work();
+        return work(&caller);
     };
+    // Dropped with this future, whether it is dropped while the work is
+    // still out or ends with the work's answer.
+    let _awaits = Awaits(gone);
     let armed = carried_by_the_rows::take();
     let handed = runtime.spawn_blocking(move || {
         armed.arm();
-        let answer = work();
+        let answer = work(&caller);
         (answer, carried_by_the_rows::take())
     });
     match handed.await {
@@ -2042,6 +2320,42 @@ where
     }
 }
 
+/// The caller of work handed to a blocking thread
+/// ([`on_a_blocking_thread`]), as the work sees it.
+struct Caller(Arc<std::sync::atomic::AtomicBool>);
+
+impl Caller {
+    /// Whether the caller went away before the work answered: its future
+    /// was dropped, so nobody takes the answer. With no runtime in the
+    /// context of the call the work runs inside the caller's poll, and the
+    /// caller is there.
+    fn left(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Refuse to read for a caller that left ([`Self::left`]). A read asks
+    /// once it holds the connection: it then runs no statement for nobody,
+    /// and gives the connection to the next in turn.
+    fn still_waits(&self) -> ConsoleLogResult<()> {
+        if self.left() {
+            return Err(boxed_error(
+                "the console log was not read: the caller went away before the read's turn",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The caller's own end of a [`Caller`]. It is dropped with the caller's
+/// future and tells the work that the caller left.
+struct Awaits(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Awaits {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Move the log behind `conn` to schema version 4, if it is not there: the
 /// log is about to store a frame of a member of another mob.
 fn ensure_mob_keyed(conn: &mut Connection) -> ConsoleLogResult<()> {
@@ -2058,6 +2372,42 @@ fn ensure_mob_keyed(conn: &mut Connection) -> ConsoleLogResult<()> {
 /// default mob's.
 const NEWEST_OF_THE_DEFAULT_MOB: &str =
     "SELECT cursor_seq FROM console_frames WHERE {mob} = '' ORDER BY cursor_seq DESC LIMIT 1";
+
+/// The cursor of the newest frame of each mob the log behind `conn` holds
+/// beside the default mob: the frames a retention step keeps so that the
+/// end of each such mob's cursors does not move back. A log without the mob
+/// column holds no frame of another mob. Each mob is found by a seek of the
+/// index of one mob's frames in cursor order, so the cost follows the
+/// number of mobs and not the number of frames.
+///
+/// The statement names the mob column outright, so it is prepared only
+/// once the log is seen to have it; a caller holds the log in a
+/// transaction, and a log never loses the column.
+fn newest_of_the_other_mobs(conn: &Connection) -> ConsoleLogResult<BTreeSet<u64>> {
+    if !mob_keyed(conn) {
+        return Ok(BTreeSet::new());
+    }
+    let mut statement = conn
+        .prepare_cached(
+            "WITH RECURSIVE other_mobs(mob) AS (
+                 SELECT MIN(mob_id) FROM console_frames WHERE mob_id > ''
+                 UNION ALL
+                 SELECT (SELECT MIN(mob_id) FROM console_frames
+                         WHERE mob_id > other_mobs.mob)
+                 FROM other_mobs WHERE other_mobs.mob IS NOT NULL
+             )
+             SELECT (SELECT MAX(cursor_seq) FROM console_frames
+                     WHERE mob_id = other_mobs.mob)
+             FROM other_mobs WHERE other_mobs.mob IS NOT NULL",
+        )
+        .map_err(into_boxed)?;
+    let ends = statement
+        .query_map([], |row| row.get::<_, Option<i64>>(0))
+        .map_err(into_boxed)?
+        .collect::<rusqlite::Result<Vec<Option<i64>>>>()
+        .map_err(into_boxed)?;
+    Ok(ends.into_iter().flatten().map(|seq| seq as u64).collect())
+}
 
 /// The frame's mob column as a statement names it on a log without the
 /// column: the empty mob, the value every frame of such a log has, written
@@ -2143,7 +2493,7 @@ impl SqliteConsoleLogStore {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             watermarks: Arc::new(Mutex::new(watermarks)),
-            prefix_revision: Mutex::new(uuid::Uuid::new_v4()),
+            prefix_revision: Arc::new(Mutex::new(uuid::Uuid::new_v4())),
             db_path,
             dedupe_durability,
             default_mob: BoundDefaultMob::default(),
@@ -2167,8 +2517,12 @@ impl SqliteConsoleLogStore {
 impl SqliteConsoleLogStore {
     /// The newest activity time of each of `identities`, members of the mob
     /// `mob_id` names (none for the host's default mob): see
-    /// [`ConsoleLogStore::latest_activity_times`].
-    fn member_activity_times(
+    /// [`ConsoleLogStore::latest_activity_times`]. The walks run on a
+    /// blocking thread ([`on_a_blocking_thread`],
+    /// [`Self::read_member_activity_times`]): a roster's read is one walk
+    /// per identity, and a walk passes every newer frame of its member that
+    /// records no activity.
+    async fn member_activity_times(
         &self,
         mob_id: Option<&str>,
         identities: &[String],
@@ -2176,22 +2530,44 @@ impl SqliteConsoleLogStore {
         if identities.is_empty() {
             return Ok(HashMap::new());
         }
+        let mob = mob_column(mob_id).to_string();
+        let identities = identities.to_vec();
+        let conn = Arc::clone(&self.conn);
+        let db_path = self.db_path.clone();
+        on_a_blocking_thread(move |caller| {
+            Self::read_member_activity_times(&conn, &db_path, &mob, &identities, caller)
+        })
+        .await
+    }
+
+    /// The newest activity time of each of `identities` among the frames of
+    /// the mob whose `mob_id` column is `mob` (empty: the default mob), in
+    /// the log behind `conn`, whose file is `db_path`. The whole read runs
+    /// on the thread that calls this.
+    fn read_member_activity_times(
+        conn: &Mutex<Connection>,
+        db_path: &Path,
+        mob: &str,
+        identities: &[String],
+        caller: &Caller,
+    ) -> ConsoleLogResult<HashMap<String, u64>> {
         let sql = latest_activity_sql();
-        let _fence = self.operation_fence()?;
+        let _fence = Self::fence_of(db_path)?;
         let mut times = HashMap::with_capacity(identities.len());
         for identity in identities {
             // The connection is held for one identity at a time, so frame
             // appends interleave with a large roster's read instead of
-            // waiting for all of it.
+            // waiting for all of it. A caller that left is not read for:
+            // the walk of the next identity is not made.
             let timestamp: Option<i64> = {
-                let conn = self
-                    .conn
+                let conn = conn
                     .lock()
                     .map_err(|_| boxed_error("console log lock poisoned"))?;
+                caller.still_waits()?;
                 refuse_a_later_version(&conn)?;
                 with_member_sql(&conn, &sql, |sql| {
                     conn.prepare_cached(sql)?
-                        .query_row(params![identity, mob_column(mob_id)], |row| row.get(0))
+                        .query_row(params![identity, mob], |row| row.get(0))
                         .optional()
                 })
                 .map_err(into_boxed)?
@@ -2217,9 +2593,14 @@ impl SqliteConsoleLogStore {
     /// connection and then reads and decodes up to a thousand rows; and a
     /// caller that reads page after page, as a session history pass reads a
     /// member's frames, is suspended at every page. A caller that is dropped
-    /// while its page is read leaves a read of one page, which changes
-    /// nothing. Only the page reads are handed over: the store's other
-    /// operations run on the caller's thread.
+    /// while its read still waits for the connection leaves nothing to
+    /// read: the read answers without a statement when its turn comes. A
+    /// caller dropped after that leaves a read of one page, which changes
+    /// nothing. The count of a member's frames
+    /// ([`ConsoleLogStore::member_frames_through`]) is handed over the same
+    /// way, as are the read of a send's record, the read of members' last
+    /// activity and a step of a retention run ([`Self::remove_step`]): the
+    /// store's other operations run on the caller's thread.
     async fn windowed_frames(
         &self,
         query: ConsoleTimelineWindowQuery,
@@ -2233,7 +2614,10 @@ impl SqliteConsoleLogStore {
         let mob = mob_column(self.default_mob.stored(query.mob_id.as_ref())).to_string();
         let conn = Arc::clone(&self.conn);
         let db_path = self.db_path.clone();
-        on_a_blocking_thread(move || Self::read_window_page(&conn, &db_path, &mob, &query)).await
+        on_a_blocking_thread(move |caller| {
+            Self::read_window_page(&conn, &db_path, &mob, &query, caller)
+        })
+        .await
     }
 
     /// One page of the log behind `conn`, whose file is `db_path`: the
@@ -2241,12 +2625,14 @@ impl SqliteConsoleLogStore {
     /// `mob` (empty: the default mob), and the newest cursor among them.
     /// The whole read runs on the thread that calls this: the fence, the
     /// wait for the connection, the look at the log's version, the page's
-    /// statement and the newest matching cursor.
+    /// statement and the newest matching cursor. A read whose `caller` left
+    /// while it waited for the connection runs no statement.
     fn read_window_page(
         conn: &Mutex<Connection>,
         db_path: &Path,
         mob: &str,
         query: &ConsoleTimelineWindowQuery,
+        caller: &Caller,
     ) -> ConsoleLogResult<ConsoleTimelineWindowPage> {
         let after_seq = query.after.as_ref().map(cursor_seq_i64).transpose()?;
         let before_seq = query.before.as_ref().map(cursor_seq_i64).transpose()?;
@@ -2256,6 +2642,7 @@ impl SqliteConsoleLogStore {
         let conn = conn
             .lock()
             .map_err(|_| boxed_error("console log lock poisoned"))?;
+        caller.still_waits()?;
         refuse_a_later_version(&conn)?;
         let sql = timeline_page_sql(
             query.identity.is_some(),
@@ -2306,6 +2693,183 @@ impl SqliteConsoleLogStore {
             latest_cursor,
             exhausted,
         })
+    }
+
+    /// One step of a retention run over the log behind `conn`, whose file
+    /// is `db_path` ([`ConsoleLogStore::remove_frames_older_than`]). The
+    /// whole step runs on the thread that calls this: the fence, the wait
+    /// for the connection, the look at the log's version, the walk, the
+    /// removals, the run's record and the new prefix witness.
+    ///
+    /// A step that removes takes the log's write lock before it reads, and
+    /// waits for it as any write does: what it walks is then what it
+    /// removes from, whatever another connection commits meanwhile. A
+    /// transaction that read first and wrote afterwards would be refused
+    /// as soon as another connection held that lock or had committed since
+    /// the read. A census only reads.
+    ///
+    /// A step that removed a frame replaces `prefix_revision` after its
+    /// commit and before it gives the connection back, so no reader of the
+    /// log sees it without those frames under the witness it had.
+    fn remove_step(
+        conn: &Mutex<Connection>,
+        db_path: &Path,
+        prefix_revision: &Mutex<uuid::Uuid>,
+        prune: &ConsoleLogPrune,
+    ) -> ConsoleLogResult<ConsoleLogPruned> {
+        let after = prune
+            .after
+            .as_ref()
+            .map(cursor_seq_i64)
+            .transpose()?
+            .unwrap_or(0);
+        let _fence = Self::fence_of(db_path)?;
+        let mut conn = conn
+            .lock()
+            .map_err(|_| boxed_error("console log lock poisoned"))?;
+        refuse_a_later_version(&conn)?;
+        let tx = if prune.marker.is_some() {
+            conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        } else {
+            conn.transaction()
+        }
+        .map_err(into_boxed)?;
+        // The newest frame of each mob beside the default one stays: the
+        // end of that mob's cursors does not move back.
+        let ends = newest_of_the_other_mobs(&tx)?;
+        // The walk reads a frame's cursor, time and kind, which a row holds
+        // before its payload, and what wrote the frame only where the kind
+        // is the send record's, the one kind decided by it (that column
+        // lies behind the payload in the row). It reads rows until the walk
+        // ends and none after: the limit is one row past the most a step
+        // walks, the row that says whether the log goes on. The frames of
+        // every mob are walked: the statement names no mob.
+        let mut walk = Walk::default();
+        {
+            let mut statement = tx
+                .prepare_cached(
+                    "SELECT cursor_seq, timestamp_ms, kind,
+                            CASE WHEN kind = ?3 THEN source_kind END
+                     FROM console_frames WHERE cursor_seq > ?1
+                     ORDER BY cursor_seq ASC LIMIT ?2",
+                )
+                .map_err(into_boxed)?;
+            let mut rows = statement
+                .query(params![
+                    after,
+                    prune.walk_limit().saturating_add(1) as i64,
+                    SEND_RECORD_FRAME_KIND
+                ])
+                .map_err(into_boxed)?;
+            while let Some(row) = rows.next().map_err(into_boxed)? {
+                let seq = row.get::<_, i64>(0).map_err(into_boxed)? as u64;
+                let timestamp_ms = row.get::<_, i64>(1).map_err(into_boxed)? as u64;
+                let kind = row.get::<_, String>(2).map_err(into_boxed)?;
+                let source = row.get::<_, Option<String>>(3).map_err(into_boxed)?;
+                let kept = ends.contains(&seq)
+                    || retention_keeps_kind(
+                        &kind,
+                        source
+                            .as_deref()
+                            .map(ConsoleFrameSourceKind::from_str)
+                            .as_ref(),
+                    );
+                let frame = WalkedFrame {
+                    seq,
+                    timestamp_ms,
+                    kind: &kind,
+                    kept,
+                };
+                if !walk.look(&frame, prune) {
+                    break;
+                }
+            }
+        }
+        let mut pruned = walk.pruned(prune);
+        let Some(marker) = &prune.marker else {
+            // A census: the transaction read, and ends with nothing written.
+            return Ok(pruned);
+        };
+        {
+            // The cursor sequence is the table's own and is not touched: no
+            // cursor is given out again. The member records the removed
+            // frames named stay: one is shared by every frame of a member,
+            // and finding the ones no frame names would read the whole log.
+            let mut remove = tx
+                .prepare_cached("DELETE FROM console_frames WHERE cursor_seq = ?1")
+                .map_err(into_boxed)?;
+            for (seq, _) in &walk.remove {
+                remove.execute(params![*seq as i64]).map_err(into_boxed)?;
+            }
+        }
+        // The run's one record: written by the first step that removes a
+        // frame, and updated by every later step of the run, in the
+        // transaction that removes.
+        let earlier = tx
+            .query_row(
+                "SELECT payload_json FROM console_frames WHERE dedupe_key = ?1",
+                params![marker.dedupe_key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(into_boxed)?;
+        let recorded = match earlier {
+            Some(earlier) => {
+                let earlier: serde_json::Value =
+                    serde_json::from_str(&earlier).map_err(into_boxed)?;
+                let payload = marker_payload(Some(&earlier), prune, marker.retention_ms, &walk);
+                tx.execute(
+                    "UPDATE console_frames SET payload_json = ?1, frame_version = frame_version + 1, updated_at_ms = ?2 WHERE dedupe_key = ?3",
+                    params![
+                        serde_json::to_string(&payload).map_err(into_boxed)?,
+                        current_time_ms() as i64,
+                        marker.dedupe_key
+                    ],
+                )
+                .map_err(into_boxed)?;
+                true
+            }
+            None if !walk.remove.is_empty() => {
+                let payload = marker_payload(None, prune, marker.retention_ms, &walk);
+                // The statement names no mob column: on a log that has one
+                // the column's default is the empty mob, the default mob's.
+                tx.execute(
+                    "INSERT INTO console_frames (
+                        id, dedupe_key, timestamp_ms, runtime_key, identity,
+                        conversation_id, session_id, kind, status, frame_version, updated_at_ms, payload_json,
+                        source_kind, source_cursor, source_event_id, interaction_id,
+                        parent_frame_id, caused_by_frame_id, turn_id, run_id, member_provenance_id, update_marker_shares_provenance
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, ?6, ?7, 1, NULL, ?8, ?9, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0)",
+                    params![
+                        stable_frame_id(&marker.dedupe_key),
+                        marker.dedupe_key,
+                        marker.timestamp_ms as i64,
+                        marker.runtime_key,
+                        crate::console_contracts::CONSOLE_GAP_IDENTITY,
+                        CONSOLE_LOG_PRUNED_FRAME_KIND,
+                        ConsoleFrameStatus::Completed.as_str(),
+                        serde_json::to_string(&payload).map_err(into_boxed)?,
+                        ConsoleFrameSourceKind::Synthetic.as_str(),
+                    ],
+                )
+                .map_err(into_boxed)?;
+                true
+            }
+            None => false,
+        };
+        tx.commit().map_err(into_boxed)?;
+        // Frames went: no reading of a member's frames made before this step
+        // stands. Replaced while the step still holds the connection.
+        if !walk.remove.is_empty() {
+            *prefix_revision
+                .lock()
+                .map_err(|_| boxed_error("console prefix revision lock poisoned"))? =
+                uuid::Uuid::new_v4();
+        }
+        if recorded {
+            pruned.marker = select_frame_by_dedupe(&conn, "", &marker.dedupe_key)?;
+        }
+        Ok(pruned)
     }
 }
 
@@ -2705,31 +3269,40 @@ impl ConsoleLogStore for SqliteConsoleLogStore {
         mob_id: Option<&meerkat_mob::MobId>,
         interaction_id: &str,
     ) -> ConsoleLogResult<Option<ConsoleFrame>> {
-        let mob = mob_column(self.default_mob.stored(mob_id));
-        let _fence = self.operation_fence()?;
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| boxed_error("console log lock poisoned"))?;
-        refuse_a_later_version(&conn)?;
-        // Newest first, down the rowid: a recent send is found after the
-        // rows written since it, without reading older ones.
-        let frames = query_sql_frames(
-            &conn,
-            "SELECT cursor_seq, id, dedupe_key, timestamp_ms, runtime_key, identity,
-                    conversation_id, session_id, kind, status, frame_version, updated_at_ms, payload_json,
-                    source_kind, source_cursor, source_event_id, interaction_id,
-                    parent_frame_id, caused_by_frame_id, turn_id, run_id, COALESCE(member_provenance_json,
-                    (SELECT payload_json FROM console_member_provenance WHERE id = member_provenance_id)), member_provenance_id, update_marker_shares_provenance, {mob}
-             FROM console_frames
-             WHERE kind = 'user_input' AND source_kind = 'send' AND interaction_id = ?1
-               AND {mob} = ?2
-             ORDER BY cursor_seq DESC LIMIT 1",
-            params![interaction_id, mob],
-        )?;
-        Ok(frames
-            .into_iter()
-            .find(|frame| is_send_record_of(frame, interaction_id)))
+        // The read is handed to a blocking thread: no index names an
+        // interaction, so where no send record names this one the read
+        // passes every frame of the mob.
+        let mob = mob_column(self.default_mob.stored(mob_id)).to_string();
+        let interaction_id = interaction_id.to_string();
+        let conn = Arc::clone(&self.conn);
+        let db_path = self.db_path.clone();
+        on_a_blocking_thread(move |caller| {
+            let _fence = Self::fence_of(&db_path)?;
+            let conn = conn
+                .lock()
+                .map_err(|_| boxed_error("console log lock poisoned"))?;
+            caller.still_waits()?;
+            refuse_a_later_version(&conn)?;
+            // Newest first, down the rowid: a recent send is found after the
+            // rows written since it, without reading older ones.
+            let frames = query_sql_frames(
+                &conn,
+                "SELECT cursor_seq, id, dedupe_key, timestamp_ms, runtime_key, identity,
+                        conversation_id, session_id, kind, status, frame_version, updated_at_ms, payload_json,
+                        source_kind, source_cursor, source_event_id, interaction_id,
+                        parent_frame_id, caused_by_frame_id, turn_id, run_id, COALESCE(member_provenance_json,
+                        (SELECT payload_json FROM console_member_provenance WHERE id = member_provenance_id)), member_provenance_id, update_marker_shares_provenance, {mob}
+                 FROM console_frames
+                 WHERE kind = 'user_input' AND source_kind = 'send' AND interaction_id = ?1
+                   AND {mob} = ?2
+                 ORDER BY cursor_seq DESC LIMIT 1",
+                params![interaction_id, mob],
+            )?;
+            Ok(frames
+                .into_iter()
+                .find(|frame| is_send_record_of(frame, &interaction_id)))
+        })
+        .await
     }
 
     async fn unsettled_send_frames(
@@ -2787,7 +3360,7 @@ impl ConsoleLogStore for SqliteConsoleLogStore {
         &self,
         identities: &[String],
     ) -> ConsoleLogResult<HashMap<String, u64>> {
-        self.member_activity_times(None, identities)
+        self.member_activity_times(None, identities).await
     }
 
     async fn latest_activity_times_in_mob(
@@ -2796,6 +3369,7 @@ impl ConsoleLogStore for SqliteConsoleLogStore {
         identities: &[String],
     ) -> ConsoleLogResult<HashMap<String, u64>> {
         self.member_activity_times(self.default_mob.stored_id(Some(mob_id)), identities)
+            .await
     }
 
     async fn latest_cursor(&self) -> ConsoleLogResult<Option<ConsoleCursor>> {
@@ -2830,6 +3404,78 @@ impl ConsoleLogStore for SqliteConsoleLogStore {
             .lock()
             .map_err(|_| boxed_error("console prefix revision lock poisoned"))?;
         Ok(Some(format!("{local_revision}:{external_revision}")))
+    }
+
+    async fn member_frames_through(
+        &self,
+        since: &str,
+        mob_id: Option<&meerkat_mob::MobId>,
+        identity: &str,
+        through: &ConsoleCursor,
+        with_streamed_deltas: bool,
+    ) -> ConsoleLogResult<Option<u64>> {
+        let through = cursor_seq_i64(through)?;
+        // A store is told its default mob once, before it serves, so the
+        // mob is read where the call is made.
+        let mob = mob_column(self.default_mob.stored(mob_id)).to_string();
+        let conn = Arc::clone(&self.conn);
+        let own_revision = Arc::clone(&self.prefix_revision);
+        let db_path = self.db_path.clone();
+        let since = since.to_string();
+        let identity = identity.to_string();
+        // The count waits for the log's one connection, and the count
+        // without the delta rows reads each of the member's rows, as many
+        // as a read of every page of them: it is handed to a blocking
+        // thread, as a page read is. Like a page read it counts for its
+        // caller alone: a count whose caller left while it waited for the
+        // connection runs no statement.
+        on_a_blocking_thread(move |caller| {
+            let _fence = Self::fence_of(&db_path)?;
+            let conn = conn
+                .lock()
+                .map_err(|_| boxed_error("console log lock poisoned"))?;
+            caller.still_waits()?;
+            refuse_a_later_version(&conn)?;
+            // The revision is this store's own id and the file's data
+            // version ([`Self::history_prefix_revision`]). The own id moves
+            // when this store clears its frames, after which cursors are
+            // given out again, removes a mob's, or removes frames by age in
+            // a step of a retention run: no count stands across any of
+            // them. The data version moves at a commit of another
+            // connection, and the counts below are what tells whether
+            // that commit took a frame.
+            {
+                let own = own_revision
+                    .lock()
+                    .map_err(|_| boxed_error("console prefix revision lock poisoned"))?;
+                if since.split_once(':').map(|(own_then, _)| own_then)
+                    != Some(own.to_string().as_str())
+                {
+                    return Ok(None);
+                }
+            }
+            let frames: rusqlite::Result<i64> = if with_streamed_deltas {
+                with_member_sql(&conn, MEMBER_FRAMES_THROUGH, |sql| {
+                    conn.prepare_cached(sql)?
+                        .query_row(params![identity, mob, through], |row| row.get(0))
+                })
+            } else {
+                with_member_sql(&conn, MEMBER_FRAMES_THROUGH_WITHOUT_DELTAS, |sql| {
+                    conn.prepare_cached(sql)?.query_row(
+                        params![
+                            identity,
+                            mob,
+                            through,
+                            ConsoleDeltaKind::Text.delta_frame_kind(),
+                            ConsoleDeltaKind::Reasoning.delta_frame_kind(),
+                        ],
+                        |row| row.get(0),
+                    )
+                })
+            };
+            Ok(u64::try_from(frames.map_err(into_boxed)?).ok())
+        })
+        .await
     }
 
     async fn compact_message_deltas(
@@ -2933,6 +3579,31 @@ impl ConsoleLogStore for SqliteConsoleLogStore {
                 uuid::Uuid::new_v4();
         }
         Ok(removed as u64)
+    }
+
+    fn supports_removal_by_age(&self) -> bool {
+        true
+    }
+
+    async fn remove_frames_older_than(
+        &self,
+        prune: &ConsoleLogPrune,
+    ) -> ConsoleLogResult<ConsoleLogPruned> {
+        // A step waits for the log's one connection and then reads and
+        // removes up to a thousand rows on it: work for a blocking thread,
+        // as a page read is. The step replaces the prefix witness itself,
+        // while it holds the connection.
+        let conn = Arc::clone(&self.conn);
+        let db_path = self.db_path.clone();
+        let prefix_revision = Arc::clone(&self.prefix_revision);
+        let prune = prune.clone();
+        // The step asks nothing of its caller: a caller that left while the
+        // step waited or ran does not stop it, and a removal is whole or
+        // not made.
+        on_a_blocking_thread(move |_caller| {
+            Self::remove_step(&conn, &db_path, &prefix_revision, &prune)
+        })
+        .await
     }
 
     async fn clear_frames(&self) -> ConsoleLogResult<()> {
@@ -5945,6 +6616,164 @@ mod tests {
             !plan.contains("temp b-tree"),
             "the index order must serve the read without a sort; plan was: {plan}"
         );
+    }
+
+    /// The count of a member's frames up to a cursor is answered by the
+    /// member's index alone, on a log with the mob column and on one
+    /// without: no frame is read for it. The count without the streamed
+    /// delta rows seeks the same index and reads the member's frames for
+    /// their kind.
+    #[test]
+    fn the_count_of_a_members_frames_seeks_the_members_index() {
+        for (keyed, index) in [
+            (true, "idx_console_frames_mob_identity_cursor"),
+            (false, "idx_console_frames_identity_cursor"),
+        ] {
+            let mut conn = Connection::open_in_memory().expect("sqlite");
+            let tx = conn.transaction().expect("transaction");
+            if keyed {
+                initialize_v4_console_schema(&tx).expect("the schema of version 4");
+            } else {
+                initialize_v3_console_schema(&tx).expect("the schema of version 3");
+            }
+            tx.commit().expect("commit");
+            let plan_of = |sql: &str, values: &[&dyn rusqlite::ToSql]| {
+                conn.prepare(&format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    render_member_sql(sql, keyed)
+                ))
+                .expect("prepare query plan")
+                .query_map(values, |row| row.get::<_, String>(3))
+                .expect("run query plan")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("collect query plan")
+                .join("\n")
+                .to_lowercase()
+            };
+            let plan = plan_of(MEMBER_FRAMES_THROUGH, &[&"alice", &"", &5_i64]);
+            assert!(
+                plan.contains(&format!("covering index {index}")),
+                "the count must be answered by the member's index alone; plan was: {plan}"
+            );
+            let plan = plan_of(
+                MEMBER_FRAMES_THROUGH_WITHOUT_DELTAS,
+                &[&"alice", &"", &5_i64, &"text_delta", &"reasoning_delta"],
+            );
+            assert!(
+                plan.contains(index),
+                "the count without delta rows must seek the member's index; plan was: {plan}"
+            );
+        }
+    }
+
+    /// What [`ConsoleLogStore::member_frames_through`] answers: the member's
+    /// frames at or below the cursor, of that member's mob alone, with the
+    /// streamed delta rows or without; the same after another connection's
+    /// commit moved the revision; and nothing once the store's own frames
+    /// were cleared or a mob's frames removed through it, for the revision
+    /// read before.
+    #[tokio::test]
+    async fn the_count_of_a_members_frames_stands_while_the_store_removed_none() {
+        async fn through(
+            store: &dyn ConsoleLogStore,
+            since: &str,
+            mob: Option<&str>,
+            cursor: u64,
+            with_streamed_deltas: bool,
+        ) -> Option<u64> {
+            store
+                .member_frames_through(
+                    since,
+                    mob.map(meerkat_mob::MobId::from).as_ref(),
+                    "alice",
+                    &ConsoleCursor::from_seq(cursor),
+                    with_streamed_deltas,
+                )
+                .await
+                .expect("count")
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("console.sqlite");
+        let sqlite = SqliteConsoleLogStore::open(&path).expect("open");
+        let memory = InMemoryConsoleLogStore::new();
+        for store in [&sqlite as &dyn ConsoleLogStore, &memory] {
+            for at in 1..=3 {
+                // The store rows' sample frame is a streamed delta row:
+                // these three are rows of another kind.
+                let mut frame = member_keyed_frame(&format!("own-{at}"), None, at);
+                frame.kind = "run_started".to_string();
+                store.append_if_absent(frame).await.expect("append");
+            }
+            let mut delta = member_keyed_frame("own-delta", None, 4);
+            delta.kind = ConsoleDeltaKind::Text.delta_frame_kind().to_string();
+            delta.source.kind = ConsoleFrameSourceKind::ConsoleEvent;
+            store.append_if_absent(delta).await.expect("append");
+            store
+                .append_if_absent(member_keyed_frame("second-1", Some("second"), 5))
+                .await
+                .expect("append");
+            let since = store
+                .history_prefix_revision()
+                .await
+                .expect("revision")
+                .expect("a revision");
+            assert_eq!(through(store, &since, None, 2, true).await, Some(2));
+            assert_eq!(through(store, &since, None, 5, true).await, Some(4));
+            assert_eq!(through(store, &since, None, 5, false).await, Some(3));
+            assert_eq!(
+                through(store, &since, Some("second"), 5, true).await,
+                Some(1)
+            );
+        }
+
+        // A commit of another connection moves the SQLite log's revision
+        // and takes no frame: the count stands for the revision read before.
+        let since = sqlite
+            .history_prefix_revision()
+            .await
+            .expect("revision")
+            .expect("a revision");
+        SqliteConsoleLogStore::open(&path)
+            .expect("a second connection")
+            .append_if_absent(member_keyed_frame("own-5", None, 6))
+            .await
+            .expect("append");
+        assert_ne!(
+            sqlite.history_prefix_revision().await.expect("revision"),
+            Some(since.clone()),
+            "precondition: the other connection's commit moved the revision"
+        );
+        assert_eq!(through(&sqlite, &since, None, 5, true).await, Some(4));
+        assert_eq!(through(&sqlite, &since, None, 6, true).await, Some(5));
+
+        for store in [&sqlite as &dyn ConsoleLogStore, &memory] {
+            let since = store
+                .history_prefix_revision()
+                .await
+                .expect("revision")
+                .expect("a revision");
+            store
+                .remove_frames_of_mob(&meerkat_mob::MobId::from("second"))
+                .await
+                .expect("remove a mob's frames");
+            assert_eq!(
+                through(store, &since, None, 5, true).await,
+                None,
+                "no count stands across a removal through the store"
+            );
+            let since = store
+                .history_prefix_revision()
+                .await
+                .expect("revision")
+                .expect("a revision");
+            assert_eq!(through(store, &since, None, 5, true).await, Some(4));
+            store.clear_frames().await.expect("clear");
+            assert_eq!(
+                through(store, &since, None, 5, true).await,
+                None,
+                "no count stands across a clear: cursors are given out again"
+            );
+        }
     }
 
     /// On a log at schema version 4 the last-activity walk reads a member

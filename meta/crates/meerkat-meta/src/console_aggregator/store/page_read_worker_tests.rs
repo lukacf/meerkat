@@ -617,6 +617,41 @@ async fn on_a_runtime_a_page_is_read_off_its_callers_thread() -> ConsoleLogResul
     Ok(())
 }
 
+/// The count of a member's frames up to a cursor
+/// ([`ConsoleLogStore::member_frames_through`]) waits for the log's one
+/// connection as a page read does, and its count without the streamed delta
+/// rows reads each of the member's rows: on a runtime both run on a thread
+/// that is not their caller's.
+#[tokio::test]
+async fn on_a_runtime_a_members_frames_are_counted_off_the_callers_thread() -> ConsoleLogResult<()>
+{
+    let store = SqliteConsoleLogStore::in_memory()?;
+    let stored = store.append_if_absent(member_frame("counted")).await?.frame;
+    let since = store
+        .history_prefix_revision()
+        .await?
+        .ok_or("the log answers no revision")?;
+    let caller = std::thread::current().id();
+    for (with_streamed_deltas, frames) in [(true, 1), (false, 0)] {
+        let read_on = note_the_reading_thread();
+        let counted = store
+            .member_frames_through(&since, None, MEMBER, &stored.cursor, with_streamed_deltas)
+            .await?;
+        assert_eq!(
+            counted,
+            Some(frames),
+            "the member's one frame is a streamed delta row"
+        );
+        assert_ne!(
+            reading_thread(&read_on)?,
+            caller,
+            "the count ran on its caller's thread (streamed deltas counted: \
+             {with_streamed_deltas})"
+        );
+    }
+    Ok(())
+}
+
 /// With no runtime in the context of the call there is no other thread to
 /// hand the page to: the read runs where it is called, and answers.
 #[test]
@@ -748,6 +783,236 @@ async fn a_page_read_whose_caller_left_runs_to_its_end_and_changes_nothing() -> 
         ),
         before
     );
+    Ok(())
+}
+
+/// Start `read` while another thread holds the store's connection, let its
+/// caller go away before the read's turn comes, give the connection back
+/// and wait until the read left behind has ended. Answers whether that read
+/// looked at the log.
+async fn looked_at_the_log_for_a_caller_that_left<T>(
+    store: &SqliteConsoleLogStore,
+    read: impl Future<Output = ConsoleLogResult<T>>,
+) -> ConsoleLogResult<bool> {
+    let conn = Arc::clone(&store.conn);
+    let (holds, held) = mpsc::channel();
+    let (let_go, go) = mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let connection = conn.lock();
+        let _ = holds.send(());
+        // A read that runs inside its caller's poll waits for the connection
+        // on the row's own thread, which then cannot let the connection go:
+        // this bound does, and the row fails on that poll's answer.
+        let _ = go.recv_timeout(Duration::from_secs(30));
+        drop(connection);
+    });
+    held.recv_timeout(Duration::from_secs(30))
+        .map_err(|_| "the connection was not taken")?;
+
+    let read_on = note_the_reading_thread();
+    let mut read = Box::pin(read);
+    let answered = futures::poll!(read.as_mut()).is_ready();
+    drop(read);
+    let _ = let_go.send(());
+    holder
+        .join()
+        .map_err(|_| "the thread that held the connection panicked")?;
+    if answered {
+        return Err("the read ran inside its caller's poll: its caller cannot leave it".into());
+    }
+
+    // The read left behind takes its turn and ends: the store's own handle
+    // on the connection is then the only one.
+    let ends_by = Instant::now() + Duration::from_secs(30);
+    while Arc::strong_count(&store.conn) > 1 {
+        if Instant::now() >= ends_by {
+            return Err("the read left behind did not end".into());
+        }
+        tokio::time::sleep(TICK).await;
+    }
+    Ok(read_on
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some())
+}
+
+/// A caller that goes away while its read still waits for the connection
+/// leaves nothing to read: when the read's turn comes it runs no statement
+/// for a caller that is gone, and ends. So a read that timed out and is
+/// asked again costs its place in the queue, and no page.
+#[tokio::test]
+async fn a_read_whose_caller_left_before_its_turn_reads_nothing() -> ConsoleLogResult<()> {
+    let store = SqliteConsoleLogStore::in_memory()?;
+    store.append_if_absent(member_frame("page-only")).await?;
+    for read in PageRead::ALL {
+        assert!(
+            !looked_at_the_log_for_a_caller_that_left(&store, read.of(&store)).await?,
+            "{read:?} read its page for a caller that had left"
+        );
+    }
+    for read in LongRead::ALL {
+        assert!(
+            !looked_at_the_log_for_a_caller_that_left(&store, read.of(&store)).await?,
+            "{read:?} read the log for a caller that had left"
+        );
+    }
+    assert_eq!(PageRead::Frames.of(&store).await?.len(), 1);
+    Ok(())
+}
+
+/// The count of a member's frames
+/// ([`ConsoleLogStore::member_frames_through`]) is a read for its caller
+/// alone as well: a count whose caller left while it waited for the
+/// connection runs no statement, with the streamed delta rows and without
+/// them.
+#[tokio::test]
+async fn a_count_whose_caller_left_before_its_turn_counts_nothing() -> ConsoleLogResult<()> {
+    let store = SqliteConsoleLogStore::in_memory()?;
+    let stored = store.append_if_absent(member_frame("counted")).await?.frame;
+    let since = store
+        .history_prefix_revision()
+        .await?
+        .ok_or("the log answers no revision")?;
+    for with_streamed_deltas in [true, false] {
+        let count =
+            store.member_frames_through(&since, None, MEMBER, &stored.cursor, with_streamed_deltas);
+        assert!(
+            !looked_at_the_log_for_a_caller_that_left(&store, count).await?,
+            "the count read the log for a caller that had left (streamed deltas counted: \
+             {with_streamed_deltas})"
+        );
+    }
+    assert_eq!(
+        store
+            .member_frames_through(&since, None, MEMBER, &stored.cursor, true)
+            .await?,
+        Some(1),
+        "a count whose caller waits answers"
+    );
+    Ok(())
+}
+
+/// The two other reads of the store that are handed to a blocking thread:
+/// the send record of an interaction, which passes every frame of its mob
+/// when no send names the interaction, and the last activity of members, a
+/// walk for each of them.
+#[derive(Debug, Clone, Copy)]
+enum LongRead {
+    SendRecord,
+    LastActivity,
+}
+
+impl LongRead {
+    const ALL: [Self; 2] = [Self::SendRecord, Self::LastActivity];
+
+    /// The read over a log of [`member_frame`]s: how many answers it has.
+    async fn of(self, store: &SqliteConsoleLogStore) -> ConsoleLogResult<usize> {
+        Ok(match self {
+            Self::SendRecord => usize::from(
+                store
+                    .send_frame_by_interaction("page-interaction")
+                    .await?
+                    .is_some(),
+            ),
+            Self::LastActivity => store
+                .latest_activity_times(&[MEMBER.to_string()])
+                .await?
+                .len(),
+        })
+    }
+
+    /// What [`Self::of`] answers over a log that holds a frame of
+    /// [`MEMBER`]: no send names the interaction, and the member acted.
+    fn answers(self) -> usize {
+        match self {
+            Self::SendRecord => 0,
+            Self::LastActivity => 1,
+        }
+    }
+}
+
+/// On a runtime, the read of an interaction's send record and the read of
+/// members' last activity run their statements on a thread that is not the
+/// one their caller runs on, as a page read does.
+#[tokio::test]
+async fn on_a_runtime_the_long_reads_run_off_their_callers_thread() -> ConsoleLogResult<()> {
+    let store = SqliteConsoleLogStore::in_memory()?;
+    store.append_if_absent(member_frame("page-only")).await?;
+    let caller = std::thread::current().id();
+    for read in LongRead::ALL {
+        let read_on = note_the_reading_thread();
+        assert_eq!(read.of(&store).await?, read.answers(), "{read:?}");
+        assert_ne!(
+            reading_thread(&read_on)?,
+            caller,
+            "{read:?} read the log on its caller's thread"
+        );
+    }
+    Ok(())
+}
+
+/// With no runtime in the context of the call they run where they are
+/// called, and answer.
+#[test]
+fn without_a_runtime_the_long_reads_run_on_their_callers_thread() -> ConsoleLogResult<()> {
+    let store = SqliteConsoleLogStore::in_memory()?;
+    futures::executor::block_on(store.append_if_absent(member_frame("page-only")))?;
+    let caller = std::thread::current().id();
+    for read in LongRead::ALL {
+        let read_on = note_the_reading_thread();
+        assert_eq!(
+            futures::executor::block_on(read.of(&store))?,
+            read.answers(),
+            "{read:?}"
+        );
+        assert_eq!(
+            reading_thread(&read_on)?,
+            caller,
+            "{read:?} left its caller's thread with no runtime to hand the read to"
+        );
+    }
+    Ok(())
+}
+
+/// In the context of a runtime that has shut down they answer the error and
+/// never look at the log.
+#[test]
+fn the_long_reads_on_a_runtime_that_shut_down_answer_an_error_and_read_nothing()
+-> ConsoleLogResult<()> {
+    let store = SqliteConsoleLogStore::in_memory()?;
+    futures::executor::block_on(store.append_if_absent(member_frame("page-only")))?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let handle = runtime.handle().clone();
+    runtime.shutdown_background();
+    let in_the_runtime = handle.enter();
+    for read in LongRead::ALL {
+        let read_on = note_the_reading_thread();
+        let Err(refused) = futures::executor::block_on(read.of(&store)) else {
+            return Err(format!("{read:?} answered on a runtime that had shut down").into());
+        };
+        assert!(
+            refused.to_string().contains("was not run"),
+            "{read:?}: {refused}"
+        );
+        assert!(
+            read_on
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none(),
+            "{read:?} looked at the log"
+        );
+    }
+    drop(in_the_runtime);
+    for read in LongRead::ALL {
+        assert_eq!(
+            futures::executor::block_on(read.of(&store))?,
+            read.answers(),
+            "{read:?}"
+        );
+    }
     Ok(())
 }
 

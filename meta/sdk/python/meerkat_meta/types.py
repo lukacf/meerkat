@@ -1475,6 +1475,41 @@ def _optional_record_id(data: dict[str, Any], context: str) -> str | None:
     return record_id
 
 
+def _optional_review_by_ms(data: dict[str, Any], context: str) -> int | None:
+    """The optional `review_by_ms` of an agent memory answer: the record's
+    review-by time in milliseconds since the Unix epoch."""
+    review_by_ms = data.get("review_by_ms")
+    if review_by_ms is None:
+        return None
+    if (
+        isinstance(review_by_ms, bool)
+        or not isinstance(review_by_ms, int)
+        or review_by_ms < 0
+    ):
+        raise ValueError(f"{context}.review_by_ms must be a non-negative integer")
+    return review_by_ms
+
+
+def _optional_review_by_not_stored(data: dict[str, Any], context: str) -> str | None:
+    """The optional `review_by_not_stored` of an agent memory answer: why a
+    review-by time the call named was not stored."""
+    reason = data.get("review_by_not_stored")
+    if reason is not None and not isinstance(reason, str):
+        raise ValueError(f"{context}.review_by_not_stored must be a string")
+    return reason
+
+
+def _optional_review_by_not_stored_kind(
+    data: dict[str, Any], context: str
+) -> str | None:
+    """The optional `review_by_not_stored_kind` of an agent memory answer:
+    the reason of `review_by_not_stored` as a token."""
+    kind = data.get("review_by_not_stored_kind")
+    if kind is not None and not isinstance(kind, str):
+        raise ValueError(f"{context}.review_by_not_stored_kind must be a string")
+    return kind
+
+
 @dataclass(frozen=True)
 class AgentMemoryRecord:
     """Identity-scoped durable agent memory record."""
@@ -1487,6 +1522,19 @@ class AgentMemoryRecord:
     # The record's id: it stays the same across updates, while `memory_id`
     # names one version. Absent with a provider that keeps no record ids.
     record_id: str | None = None
+    # The record's review-by time, in milliseconds since the Unix epoch: the
+    # time after which it is due for a second look. `None` for a record that
+    # holds none.
+    review_by_ms: int | None = None
+    # Why the review-by time a remember named was not stored. The record was
+    # written all the same. `None` when the time was stored or none was named.
+    review_by_not_stored: str | None = None
+    # The same reason as a token: `held` (the write gate holds what the
+    # author writes), `storage_of_a_later_version` (the realm's storage of
+    # the times is of a later version than the gateway knows),
+    # `not_supported` (the memory provider keeps no times), `refused` or
+    # `failed`. A token of a gateway newer than this SDK is kept as it is.
+    review_by_not_stored_kind: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AgentMemoryRecord:
@@ -1514,6 +1562,13 @@ class AgentMemoryRecord:
             created_at_ms=created_at_ms,
             updated_at_ms=updated_at_ms,
             record_id=_optional_record_id(data, "agent_memory_record"),
+            review_by_ms=_optional_review_by_ms(data, "agent_memory_record"),
+            review_by_not_stored=_optional_review_by_not_stored(
+                data, "agent_memory_record"
+            ),
+            review_by_not_stored_kind=_optional_review_by_not_stored_kind(
+                data, "agent_memory_record"
+            ),
         )
 
 
@@ -1837,6 +1892,17 @@ class AgentMemoryUpdateResult:
     # The record's id, which the update leaves as it was. Absent with a
     # provider that keeps no record ids.
     record_id: str | None = None
+    # The record's review-by time after an update that set or moved it, in
+    # milliseconds since the Unix epoch. `None` after an update that cleared
+    # it, and after one that named no time, which leaves the record's time
+    # as it was.
+    review_by_ms: int | None = None
+    # Why the review-by change an update named was not stored. The update
+    # stands all the same. `None` when the change was stored or none was
+    # named.
+    review_by_not_stored: str | None = None
+    # The same reason as a token (see `AgentMemoryRecord`).
+    review_by_not_stored_kind: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AgentMemoryUpdateResult:
@@ -1852,6 +1918,13 @@ class AgentMemoryUpdateResult:
             memory_id=memory_id,
             supersedes=supersedes,
             record_id=_optional_record_id(data, "agent_memory_update_result"),
+            review_by_ms=_optional_review_by_ms(data, "agent_memory_update_result"),
+            review_by_not_stored=_optional_review_by_not_stored(
+                data, "agent_memory_update_result"
+            ),
+            review_by_not_stored_kind=_optional_review_by_not_stored_kind(
+                data, "agent_memory_update_result"
+            ),
         )
 
 
@@ -1866,6 +1939,9 @@ class AgentMemoryRecordMeta:
     rank: int | None
     # The record's id: `id` names the record's active version.
     record_id: str | None = None
+    # The record's review-by time, in milliseconds since the Unix epoch.
+    # `None` for a record that holds none.
+    review_by_ms: int | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AgentMemoryRecordMeta:
@@ -1889,6 +1965,7 @@ class AgentMemoryRecordMeta:
             age_days=age_days,
             rank=rank,
             record_id=_optional_record_id(data, "agent_memory_record_meta"),
+            review_by_ms=_optional_review_by_ms(data, "agent_memory_record_meta"),
         )
 
 
@@ -5460,4 +5537,248 @@ class MobDestroyResult:
             destroy_report=_hosting_report(
                 answer.get("destroy_report"), "MobDestroyResult.destroy_report"
             ),
+        )
+
+
+# -- A mob's member hosts (``meta/mob_hosts/*``) -----------------------------
+
+# The bind phases this SDK knows: a host whose bind is open or failed
+# (``requested``: nothing is committed for it) and a bound host. The mob may
+# gain phases; a word this SDK does not know is kept as it came.
+MOB_HOST_BIND_PHASE_REQUESTED = "requested"
+MOB_HOST_BIND_PHASE_BOUND = "bound"
+
+
+def _host_answer(data: Any, owner: str) -> dict[str, Any]:
+    """An answer of a member host call, or a part of one, as an object.
+
+    The request left and the gateway acted on it, so an answer that cannot
+    be read is a ``ContractMismatchError``, never a ``TypeError`` (that is
+    for the caller's arguments, refused before anything is sent).
+    """
+    if not isinstance(data, dict):
+        raise ContractMismatchError(f"{owner} must be an object, got {type(data).__name__}")
+    return data
+
+
+def _host_text(data: dict[str, Any], name: str, owner: str) -> str:
+    value = data.get(name)
+    if not isinstance(value, str) or value == "":
+        raise ContractMismatchError(f"{owner}.{name} must be a non-empty string")
+    return value
+
+
+def _host_string(data: dict[str, Any], name: str, owner: str) -> str:
+    """A member that is a string and may be empty: the wire states no more
+    of it (a host's engine version, for one)."""
+    value = data.get(name)
+    if not isinstance(value, str):
+        raise ContractMismatchError(f"{owner}.{name} must be a string")
+    return value
+
+
+def _host_optional_text(data: dict[str, Any], name: str, owner: str) -> str | None:
+    value = data.get(name)
+    if value is not None and not isinstance(value, str):
+        raise ContractMismatchError(f"{owner}.{name} must be a string")
+    return value
+
+
+def _host_count(data: dict[str, Any], name: str, owner: str) -> int:
+    value = data.get(name)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ContractMismatchError(f"{owner}.{name} must be a non-negative integer")
+    return value
+
+
+def _host_optional_count(data: dict[str, Any], name: str, owner: str) -> int | None:
+    if data.get(name) is None:
+        return None
+    return _host_count(data, name, owner)
+
+
+def _host_flag(data: dict[str, Any], name: str, owner: str) -> bool:
+    value = data.get(name)
+    if not isinstance(value, bool):
+        raise ContractMismatchError(f"{owner}.{name} must be a boolean")
+    return value
+
+
+@dataclass(frozen=True)
+class MobHostCapabilities:
+    """What a bound member host declared it can do, as the mob recorded it
+    at the bind.
+
+    ``resolvable_providers`` names the providers the host can build a
+    member for; the vocabulary is open, and a name this SDK does not know
+    is kept. ``live_endpoint`` is the host's live base URL, and ``None``
+    for a host that serves no live channel. ``tracked_input_cancel`` is
+    false for a host that did not state it.
+    """
+
+    protocol_min: int
+    protocol_max: int
+    engine_version: str
+    durable_sessions: bool
+    autonomous_members: bool
+    hard_cancel_member: bool
+    memory_store: bool
+    mcp: bool
+    approval_forwarding: bool
+    tracked_input_cancel: bool = False
+    resolvable_providers: tuple[str, ...] = ()
+    live_endpoint: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: Any, owner: str = "MobHostCapabilities") -> MobHostCapabilities:
+        answer = _host_answer(data, owner)
+        providers = answer.get("resolvable_providers", [])
+        if not isinstance(providers, list) or not all(
+            isinstance(provider, str) for provider in providers
+        ):
+            raise ContractMismatchError(
+                f"{owner}.resolvable_providers must be a list of strings"
+            )
+        return cls(
+            protocol_min=_host_count(answer, "protocol_min", owner),
+            protocol_max=_host_count(answer, "protocol_max", owner),
+            engine_version=_host_string(answer, "engine_version", owner),
+            durable_sessions=_host_flag(answer, "durable_sessions", owner),
+            autonomous_members=_host_flag(answer, "autonomous_members", owner),
+            hard_cancel_member=_host_flag(answer, "hard_cancel_member", owner),
+            memory_store=_host_flag(answer, "memory_store", owner),
+            mcp=_host_flag(answer, "mcp", owner),
+            approval_forwarding=_host_flag(answer, "approval_forwarding", owner),
+            tracked_input_cancel=(
+                False
+                if answer.get("tracked_input_cancel") is None
+                else _host_flag(answer, "tracked_input_cancel", owner)
+            ),
+            resolvable_providers=tuple(providers),
+            live_endpoint=_host_optional_text(answer, "live_endpoint", owner),
+        )
+
+
+@dataclass(frozen=True)
+class MobHostStatus:
+    """One member host a mob tracks, as ``meta/mob_hosts/list`` answers it.
+
+    ``host_id`` is the host's id: the value a bind answers, a revoke takes
+    and an agent's ``placement`` names. ``bind_phase`` is ``"bound"`` or
+    ``"requested"`` (a bind that is open, was refused or is unfinished: the
+    mob committed nothing for the host. A revoke clears the entry of a
+    refused bind; an unfinished bind, one whose outcome is not known, is
+    settled by binding again); a word this SDK does not know is kept as it
+    came.
+
+    ``endpoint``, ``authority_epoch`` and ``capabilities`` are the facts a
+    bind commits. They are ``None`` for a host that is not bound: nothing
+    is known of them, which is not an empty endpoint or a host without
+    capabilities.
+
+    ``control_reachability`` (``"reachable"``, ``"stale"``,
+    ``"unreachable"`` or ``"unknown"``), ``last_seen_ms`` and
+    ``freshness_reason`` are what this gateway observed of the host since
+    it started; ``None`` until it has observed the host once. They are an
+    observation, never a fact of the binding.
+
+    ``materialized_member_count`` counts the members the mob placed on the
+    host.
+    """
+
+    host_id: str
+    bind_phase: str
+    materialized_member_count: int
+    endpoint: str | None = None
+    authority_epoch: int | None = None
+    capabilities: MobHostCapabilities | None = None
+    control_reachability: str | None = None
+    last_seen_ms: int | None = None
+    freshness_reason: str | None = None
+
+    @property
+    def bound(self) -> bool:
+        """Whether the mob holds a committed binding of the host."""
+        return self.bind_phase == MOB_HOST_BIND_PHASE_BOUND
+
+    @classmethod
+    def from_dict(cls, data: Any, owner: str = "MobHostStatus") -> MobHostStatus:
+        answer = _host_answer(data, owner)
+        capabilities = answer.get("capabilities")
+        return cls(
+            host_id=_host_text(answer, "host_id", owner),
+            bind_phase=_host_text(answer, "bind_phase", owner),
+            materialized_member_count=_host_count(answer, "materialized_member_count", owner),
+            endpoint=_host_optional_text(answer, "endpoint", owner),
+            authority_epoch=_host_optional_count(answer, "authority_epoch", owner),
+            capabilities=(
+                None
+                if capabilities is None
+                else MobHostCapabilities.from_dict(capabilities, f"{owner}.capabilities")
+            ),
+            control_reachability=_host_optional_text(answer, "control_reachability", owner),
+            last_seen_ms=_host_optional_count(answer, "last_seen_ms", owner),
+            freshness_reason=_host_optional_text(answer, "freshness_reason", owner),
+        )
+
+
+def mob_hosts_from_dict(data: Any) -> list[MobHostStatus]:
+    """The hosts of a ``meta/mob_hosts/list`` answer, in the order it gave
+    them. An answer without its ``hosts`` is not read as a mob without
+    hosts."""
+    answer = _host_answer(data, "meta/mob_hosts/list")
+    hosts = answer.get("hosts")
+    if not isinstance(hosts, list):
+        raise ContractMismatchError("meta/mob_hosts/list.hosts must be a list")
+    return [
+        MobHostStatus.from_dict(host, f"meta/mob_hosts/list.hosts[{index}]")
+        for index, host in enumerate(hosts)
+    ]
+
+
+@dataclass(frozen=True)
+class MobBindHostResult:
+    """What ``meta/mob_hosts/bind`` answers for a committed bind: the host's
+    id (the ``placement`` of an agent to be placed on it), the capabilities
+    it declared and the authority epoch the mob recorded for the binding."""
+
+    host_id: str
+    capabilities: MobHostCapabilities
+    authority_epoch: int
+
+    @classmethod
+    def from_dict(cls, data: Any) -> MobBindHostResult:
+        owner = "MobBindHostResult"
+        answer = _host_answer(data, owner)
+        return cls(
+            host_id=_host_text(answer, "host_id", owner),
+            capabilities=MobHostCapabilities.from_dict(
+                answer.get("capabilities"), f"{owner}.capabilities"
+            ),
+            authority_epoch=_host_count(answer, "authority_epoch", owner),
+        )
+
+
+@dataclass(frozen=True)
+class MobRevokeHostResult:
+    """What ``meta/mob_hosts/revoke`` answers: the id of the revoked host
+    and the members that were placed on it, whose materializations the
+    revoke ended. Their placement stays recorded: the mob does not move
+    them to another host."""
+
+    host_id: str
+    released_members: tuple[str, ...]
+
+    @classmethod
+    def from_dict(cls, data: Any) -> MobRevokeHostResult:
+        owner = "MobRevokeHostResult"
+        answer = _host_answer(data, owner)
+        released = answer.get("released_members")
+        if not isinstance(released, list) or not all(
+            isinstance(member, str) for member in released
+        ):
+            raise ContractMismatchError(f"{owner}.released_members must be a list of strings")
+        return cls(
+            host_id=_host_text(answer, "host_id", owner),
+            released_members=tuple(released),
         )

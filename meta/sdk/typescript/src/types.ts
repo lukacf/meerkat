@@ -6,11 +6,12 @@
  */
 
 // Type-only import (erased at runtime — no module cycle).
-import type { ToolArtifactRef, ToolHandler } from "./models.js";
+import type { ToolArtifactRef, ToolDiscovery, ToolHandler } from "./models.js";
 import {
   parseToolArtifactRef,
   toolArtifactRefToWire,
   validateToolArtifactRef,
+  validateToolDiscovery,
 } from "./models.js";
 // errors.ts imports nothing, so this runtime import adds no cycle.
 import { ContractMismatchError } from "./errors.js";
@@ -572,6 +573,25 @@ export interface AgentMemoryRecord {
    * names one version. Absent with a provider that keeps no record ids.
    */
   readonly recordId?: string;
+  /**
+   * The record's review-by time, in milliseconds since the Unix epoch: the
+   * time after which it is due for a second look. Absent for a record that
+   * holds none.
+   */
+  readonly reviewByMs?: number;
+  /**
+   * Why the review-by time a remember named was not stored. The record was
+   * written all the same. Absent when the time was stored or none was named.
+   */
+  readonly reviewByNotStored?: string;
+  /**
+   * The same reason as a token: `held` (the write gate holds what the
+   * author writes), `storage_of_a_later_version` (the realm's storage of the
+   * times is of a later version than the gateway knows), `not_supported`
+   * (the memory provider keeps no times), `refused` or `failed`. A token of
+   * a gateway newer than this SDK is kept as it is.
+   */
+  readonly reviewByNotStoredKind?: string;
 }
 
 export interface AgentMemoryForgetResult {
@@ -597,6 +617,55 @@ function recordIdMember(
   return { recordId };
 }
 
+/**
+ * The optional `review_by_ms` of an agent memory answer: `undefined` when
+ * the answer names none, `null` when it says the record holds no time now,
+ * and the time otherwise.
+ */
+function reviewByMsOf(
+  d: Record<string, unknown>,
+  context: string,
+): number | null | undefined {
+  const reviewByMs = d.review_by_ms;
+  if (reviewByMs === undefined || reviewByMs === null) return reviewByMs;
+  if (typeof reviewByMs !== "number" || !Number.isInteger(reviewByMs) || reviewByMs < 0) {
+    throw new Error(`${context}.review_by_ms must be a non-negative integer`);
+  }
+  return reviewByMs;
+}
+
+/**
+ * The optional `review_by_not_stored` and `review_by_not_stored_kind` of an
+ * agent memory answer, as `reviewByNotStored` and `reviewByNotStoredKind`
+ * members.
+ */
+function reviewByNotStoredMember(
+  d: Record<string, unknown>,
+  context: string,
+): { readonly reviewByNotStored?: string; readonly reviewByNotStoredKind?: string } {
+  const reason = d.review_by_not_stored;
+  if (reason !== undefined && reason !== null && typeof reason !== "string") {
+    throw new Error(`${context}.review_by_not_stored must be a string`);
+  }
+  const kind = d.review_by_not_stored_kind;
+  if (kind !== undefined && kind !== null && typeof kind !== "string") {
+    throw new Error(`${context}.review_by_not_stored_kind must be a string`);
+  }
+  return {
+    ...(typeof reason === "string" ? { reviewByNotStored: reason } : {}),
+    ...(typeof kind === "string" ? { reviewByNotStoredKind: kind } : {}),
+  };
+}
+
+/** The review-by time a record holds, as a `reviewByMs` member. */
+function heldReviewByMember(
+  d: Record<string, unknown>,
+  context: string,
+): { readonly reviewByMs?: number } {
+  const reviewByMs = reviewByMsOf(d, context);
+  return reviewByMs === undefined || reviewByMs === null ? {} : { reviewByMs };
+}
+
 export interface AgentMemoryRecallResult {
   readonly records: readonly AgentMemoryRecord[];
 }
@@ -620,6 +689,8 @@ export function parseAgentMemoryRecord(raw: unknown): AgentMemoryRecord {
     createdAtMs,
     updatedAtMs,
     ...recordIdMember(d, "agent_memory_record"),
+    ...heldReviewByMember(d, "agent_memory_record"),
+    ...reviewByNotStoredMember(d, "agent_memory_record"),
   };
 }
 
@@ -909,6 +980,21 @@ export interface AgentMemoryUpdateResult {
    * provider that keeps no record ids.
    */
   readonly recordId?: string;
+  /**
+   * The record's review-by time after an update that named one, in
+   * milliseconds since the Unix epoch: the time it set or moved, or `null`
+   * once it cleared the time. Absent after an update that named no time,
+   * which leaves the record's time as it was.
+   */
+  readonly reviewByMs?: number | null;
+  /**
+   * Why the review-by change an update named was not stored. The update
+   * stands all the same. Absent when the change was stored or none was
+   * named.
+   */
+  readonly reviewByNotStored?: string;
+  /** The same reason as a token (see `AgentMemoryRecord`). */
+  readonly reviewByNotStoredKind?: string;
 }
 
 /** Manifest row: record metadata without the body (an index, not a dump). */
@@ -921,6 +1007,11 @@ export interface AgentMemoryRecordMeta {
   readonly rank: number | null;
   /** The record's id: `id` names the record's active version. */
   readonly recordId?: string;
+  /**
+   * The record's review-by time, in milliseconds since the Unix epoch.
+   * Absent for a record that holds none.
+   */
+  readonly reviewByMs?: number;
 }
 
 export interface AgentMemoryManifestResult {
@@ -929,10 +1020,13 @@ export interface AgentMemoryManifestResult {
 
 export function parseAgentMemoryUpdateResult(raw: unknown): AgentMemoryUpdateResult {
   const d = asRecord(raw);
+  const reviewByMs = reviewByMsOf(d, "agent_memory_update_result");
   return {
     memoryId: requiredStringField(d, "memory_id", "agent_memory_update_result"),
     supersedes: requiredStringField(d, "supersedes", "agent_memory_update_result"),
     ...recordIdMember(d, "agent_memory_update_result"),
+    ...(reviewByMs === undefined ? {} : { reviewByMs }),
+    ...reviewByNotStoredMember(d, "agent_memory_update_result"),
   };
 }
 
@@ -958,6 +1052,7 @@ export function parseAgentMemoryRecordMeta(raw: unknown): AgentMemoryRecordMeta 
     ageDays,
     rank,
     ...recordIdMember(d, "agent_memory_record_meta"),
+    ...heldReviewByMember(d, "agent_memory_record_meta"),
   };
 }
 
@@ -3697,6 +3792,12 @@ export interface ExternalToolDef {
   readonly inputSchema: Record<string, unknown>;
   /** Installed artifact this handler came from; verified by the gateway. */
   readonly artifact?: ToolArtifactRef;
+  /**
+   * Whether the tool may wait behind the member's deferred tool catalog
+   * (`"deferred"`) or is sent with every request (`"inline"`). Absent: unsaid,
+   * and the gateway sends the tool with every request.
+   */
+  readonly discovery?: ToolDiscovery;
 }
 
 export function parseExternalToolDef(raw: unknown): ExternalToolDef {
@@ -3706,9 +3807,13 @@ export function parseExternalToolDef(raw: unknown): ExternalToolDef {
     description: String(d.description ?? ""),
     inputSchema: asRecord(d.input_schema),
   };
-  return d.artifact !== undefined && d.artifact !== null
-    ? { ...tool, artifact: parseToolArtifactRef(d.artifact) }
-    : tool;
+  const withArtifact: ExternalToolDef =
+    d.artifact !== undefined && d.artifact !== null
+      ? { ...tool, artifact: parseToolArtifactRef(d.artifact) }
+      : tool;
+  return d.discovery !== undefined && d.discovery !== null
+    ? { ...withArtifact, discovery: d.discovery as ToolDiscovery }
+    : withArtifact;
 }
 
 export function externalToolDefToDict(
@@ -3720,6 +3825,7 @@ export function externalToolDefToDict(
     input_schema: tool.inputSchema,
   };
   if (tool.artifact !== undefined) out.artifact = toolArtifactRefToWire(tool.artifact);
+  if (tool.discovery !== undefined) out.discovery = validateToolDiscovery(tool.discovery);
   return out;
 }
 
@@ -3796,6 +3902,12 @@ export interface AgentBuildDraftToolOptions {
   inputSchema?: Record<string, unknown>;
   /** Installed artifact this handler came from; verified by the gateway. */
   artifact?: ToolArtifactRef;
+  /**
+   * `"deferred"` lets the tool wait behind the member's deferred tool
+   * catalog; without it the tool is sent with every request, as before. Only
+   * the options form takes it.
+   */
+  discovery?: ToolDiscovery;
 }
 
 export interface AgentBuildDraft {
@@ -3888,6 +4000,7 @@ export function parseAgentBuildDraft(raw: unknown): AgentBuildDraft {
       const description = options.description ?? "";
       const inputSchema = options.inputSchema ?? { type: "object" };
       const artifact = options.artifact;
+      const discovery = options.discovery;
       if (typeof name !== "string") {
         throw new TypeError(
           `tool name must be a string, got ${typeof name}: ${String(name)}`,
@@ -3899,13 +4012,19 @@ export function parseAgentBuildDraft(raw: unknown): AgentBuildDraft {
         );
       }
       // Build and validate the replacement first: a refused registration
-      // leaves the previous definition, artifact and handler untouched.
-      const replacement: ExternalToolDef =
+      // leaves the previous definition, artifact, discovery and handler
+      // untouched.
+      const described: ExternalToolDef =
         artifact !== undefined
           ? { name, description, inputSchema, artifact: validateToolArtifactRef(artifact) }
           : { name, description, inputSchema };
+      const replacement: ExternalToolDef =
+        discovery !== undefined
+          ? { ...described, discovery: validateToolDiscovery(discovery) }
+          : described;
       // Registering a name again replaces its definition wholesale: a
-      // registration without an artifact never inherits the previous one's.
+      // registration without an artifact never inherits the previous one's,
+      // nor its discovery.
       const existing = externalTools.findIndex((tool) => tool.name === name);
       if (existing >= 0) externalTools.splice(existing, 1);
       externalTools.push(replacement);
@@ -7651,5 +7770,257 @@ export function parseMobDestroyResult(raw: unknown): MobDestroyResult {
   return {
     mobId: answer.mob_id,
     destroyReport: hostingReport(answer.destroy_report, "MobDestroyResult.destroy_report"),
+  };
+}
+
+// -- A mob's member hosts (`meta/mob_hosts/*`) --------------------------------
+
+/**
+ * The bind phases this SDK knows: a host whose bind is open or failed
+ * (`requested`: nothing is committed for it) and a bound host. The mob may
+ * gain phases; a word this SDK does not know is kept as it came.
+ */
+export type MobHostBindPhase = "requested" | "bound";
+
+/**
+ * What a bound member host declared it can do, as the mob recorded it at the
+ * bind.
+ *
+ * `resolvableProviders` names the providers the host can build a member for;
+ * the vocabulary is open, and a name this SDK does not know is kept.
+ * `liveEndpoint` is the host's live base URL, and `null` for a host that
+ * serves no live channel. `trackedInputCancel` is false for a host that did
+ * not state it.
+ */
+export interface MobHostCapabilities {
+  readonly protocolMin: number;
+  readonly protocolMax: number;
+  readonly engineVersion: string;
+  readonly durableSessions: boolean;
+  readonly autonomousMembers: boolean;
+  readonly hardCancelMember: boolean;
+  readonly trackedInputCancel: boolean;
+  readonly memoryStore: boolean;
+  readonly mcp: boolean;
+  readonly approvalForwarding: boolean;
+  readonly resolvableProviders: readonly string[];
+  readonly liveEndpoint: string | null;
+}
+
+/**
+ * One member host a mob tracks, as `meta/mob_hosts/list` answers it.
+ *
+ * `hostId` is the host's id: the value a bind answers, a revoke takes and an
+ * agent's `placement` names. `bindPhase` is `"bound"` or `"requested"` (a
+ * bind that is open, was refused or is unfinished: the mob committed nothing
+ * for the host. A revoke clears the entry of a refused bind; an unfinished
+ * bind, one whose outcome is not known, is settled by binding again); a word
+ * this SDK does not know is kept as it came, and `bound` says whether the mob
+ * holds a committed binding.
+ *
+ * `endpoint`, `authorityEpoch` and `capabilities` are the facts a bind
+ * commits. They are `null` for a host that is not bound: nothing is known of
+ * them, which is not an empty endpoint or a host without capabilities.
+ *
+ * `controlReachability` (`"reachable"`, `"stale"`, `"unreachable"` or
+ * `"unknown"`), `lastSeenMs` and `freshnessReason` are what this gateway
+ * observed of the host since it started; `null` until it has observed the
+ * host once. They are an observation, never a fact of the binding.
+ *
+ * `materializedMemberCount` counts the members the mob placed on the host.
+ */
+export interface MobHostStatus {
+  readonly hostId: string;
+  readonly bindPhase: MobHostBindPhase | (string & {});
+  readonly bound: boolean;
+  readonly materializedMemberCount: number;
+  readonly endpoint: string | null;
+  readonly authorityEpoch: number | null;
+  readonly capabilities: MobHostCapabilities | null;
+  readonly controlReachability: string | null;
+  readonly lastSeenMs: number | null;
+  readonly freshnessReason: string | null;
+}
+
+/**
+ * What `meta/mob_hosts/bind` answers for a committed bind: the host's id (the
+ * `placement` of an agent to be placed on it), the capabilities it declared
+ * and the authority epoch the mob recorded for the binding.
+ */
+export interface MobBindHostResult {
+  readonly hostId: string;
+  readonly capabilities: MobHostCapabilities;
+  readonly authorityEpoch: number;
+}
+
+/**
+ * What `meta/mob_hosts/revoke` answers: the id of the revoked host and the
+ * members that were placed on it, whose materializations the revoke ended.
+ * Their placement stays recorded: the mob does not move them to another host.
+ */
+export interface MobRevokeHostResult {
+  readonly hostId: string;
+  readonly releasedMembers: readonly string[];
+}
+
+/**
+ * An answer of a member host call, or a part of one, as an object. The
+ * request left and the gateway acted on it, so an answer that cannot be read
+ * is a `ContractMismatchError`, never a `TypeError` (that is for the caller's
+ * arguments, refused before anything is sent).
+ */
+function hostAnswer(raw: unknown, owner: string): Record<string, unknown> {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new ContractMismatchError(`${owner} must be an object`);
+  }
+  return raw as Record<string, unknown>;
+}
+
+function hostText(answer: Record<string, unknown>, name: string, owner: string): string {
+  const value = answer[name];
+  if (typeof value !== "string" || value === "") {
+    throw new ContractMismatchError(`${owner}.${name} must be a non-empty string`);
+  }
+  return value;
+}
+
+/**
+ * A member that is a string and may be empty: the wire states no more of it
+ * (a host's engine version, for one).
+ */
+function hostString(answer: Record<string, unknown>, name: string, owner: string): string {
+  const value = answer[name];
+  if (typeof value !== "string") {
+    throw new ContractMismatchError(`${owner}.${name} must be a string`);
+  }
+  return value;
+}
+
+function hostOptionalText(
+  answer: Record<string, unknown>,
+  name: string,
+  owner: string,
+): string | null {
+  const value = answer[name];
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") {
+    throw new ContractMismatchError(`${owner}.${name} must be a string`);
+  }
+  return value;
+}
+
+function hostCount(answer: Record<string, unknown>, name: string, owner: string): number {
+  const value = answer[name];
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new ContractMismatchError(`${owner}.${name} must be a non-negative integer`);
+  }
+  return value;
+}
+
+function hostOptionalCount(
+  answer: Record<string, unknown>,
+  name: string,
+  owner: string,
+): number | null {
+  const value = answer[name];
+  if (value === undefined || value === null) return null;
+  return hostCount(answer, name, owner);
+}
+
+function hostFlag(answer: Record<string, unknown>, name: string, owner: string): boolean {
+  const value = answer[name];
+  if (typeof value !== "boolean") {
+    throw new ContractMismatchError(`${owner}.${name} must be a boolean`);
+  }
+  return value;
+}
+
+/** Read a host's declared capabilities. Throws `ContractMismatchError` without a part. */
+export function parseMobHostCapabilities(
+  raw: unknown,
+  owner = "MobHostCapabilities",
+): MobHostCapabilities {
+  const answer = hostAnswer(raw, owner);
+  const providers = answer.resolvable_providers ?? [];
+  if (!Array.isArray(providers) || !providers.every((name) => typeof name === "string")) {
+    throw new ContractMismatchError(`${owner}.resolvable_providers must be a list of strings`);
+  }
+  return {
+    protocolMin: hostCount(answer, "protocol_min", owner),
+    protocolMax: hostCount(answer, "protocol_max", owner),
+    engineVersion: hostString(answer, "engine_version", owner),
+    durableSessions: hostFlag(answer, "durable_sessions", owner),
+    autonomousMembers: hostFlag(answer, "autonomous_members", owner),
+    hardCancelMember: hostFlag(answer, "hard_cancel_member", owner),
+    trackedInputCancel:
+      answer.tracked_input_cancel === undefined || answer.tracked_input_cancel === null
+        ? false
+        : hostFlag(answer, "tracked_input_cancel", owner),
+    memoryStore: hostFlag(answer, "memory_store", owner),
+    mcp: hostFlag(answer, "mcp", owner),
+    approvalForwarding: hostFlag(answer, "approval_forwarding", owner),
+    resolvableProviders: [...(providers as string[])],
+    liveEndpoint: hostOptionalText(answer, "live_endpoint", owner),
+  };
+}
+
+/** Read one tracked host. Throws `ContractMismatchError` without its id, phase or count. */
+export function parseMobHostStatus(raw: unknown, owner = "MobHostStatus"): MobHostStatus {
+  const answer = hostAnswer(raw, owner);
+  const bindPhase = hostText(answer, "bind_phase", owner);
+  const capabilities = answer.capabilities;
+  return {
+    hostId: hostText(answer, "host_id", owner),
+    bindPhase,
+    bound: bindPhase === "bound",
+    materializedMemberCount: hostCount(answer, "materialized_member_count", owner),
+    endpoint: hostOptionalText(answer, "endpoint", owner),
+    authorityEpoch: hostOptionalCount(answer, "authority_epoch", owner),
+    capabilities:
+      capabilities === undefined || capabilities === null
+        ? null
+        : parseMobHostCapabilities(capabilities, `${owner}.capabilities`),
+    controlReachability: hostOptionalText(answer, "control_reachability", owner),
+    lastSeenMs: hostOptionalCount(answer, "last_seen_ms", owner),
+    freshnessReason: hostOptionalText(answer, "freshness_reason", owner),
+  };
+}
+
+/**
+ * The hosts of a `meta/mob_hosts/list` answer, in the order it gave them. An
+ * answer without its `hosts` is not read as a mob without hosts.
+ */
+export function parseMobHosts(raw: unknown): MobHostStatus[] {
+  const answer = hostAnswer(raw, "meta/mob_hosts/list");
+  if (!Array.isArray(answer.hosts)) {
+    throw new ContractMismatchError("meta/mob_hosts/list.hosts must be a list");
+  }
+  return answer.hosts.map((host, index) =>
+    parseMobHostStatus(host, `meta/mob_hosts/list.hosts[${index}]`),
+  );
+}
+
+/** Read a `meta/mob_hosts/bind` answer. Throws `ContractMismatchError` without its parts. */
+export function parseMobBindHostResult(raw: unknown): MobBindHostResult {
+  const owner = "MobBindHostResult";
+  const answer = hostAnswer(raw, owner);
+  return {
+    hostId: hostText(answer, "host_id", owner),
+    capabilities: parseMobHostCapabilities(answer.capabilities, `${owner}.capabilities`),
+    authorityEpoch: hostCount(answer, "authority_epoch", owner),
+  };
+}
+
+/** Read a `meta/mob_hosts/revoke` answer. Throws `ContractMismatchError` without its parts. */
+export function parseMobRevokeHostResult(raw: unknown): MobRevokeHostResult {
+  const owner = "MobRevokeHostResult";
+  const answer = hostAnswer(raw, owner);
+  const released = answer.released_members;
+  if (!Array.isArray(released) || !released.every((member) => typeof member === "string")) {
+    throw new ContractMismatchError(`${owner}.released_members must be a list of strings`);
+  }
+  return {
+    hostId: hostText(answer, "host_id", owner),
+    releasedMembers: [...(released as string[])],
   };
 }

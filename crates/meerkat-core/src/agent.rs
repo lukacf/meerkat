@@ -37,6 +37,8 @@ mod operator_instruction_run_start_tests;
 #[cfg(all(test, feature = "workspace-tests"))]
 mod operator_instruction_turn_tests;
 pub(crate) mod reasoning_preference;
+#[cfg(all(test, feature = "workspace-tests"))]
+mod refusal_warning_capture;
 pub(crate) mod request_reasoning_effort;
 #[cfg(all(test, feature = "workspace-tests"))]
 mod request_reasoning_effort_tests;
@@ -762,6 +764,51 @@ impl StickyModelFallbackActivationProof {
     }
 }
 
+/// Settle the tool-use blocks of an assistant message whose arguments are
+/// refused where they enter the session: the blocks of a fresh response, and
+/// the staged blocks of a round its run resumes.
+///
+/// A block whose call is already in `refused`, and every block whose
+/// arguments use a key the JSON layer reserves for itself or nest deeper
+/// than a session keeps, keeps its id and name with an empty argument
+/// object, so nothing refused is stored, replayed or dispatched. A call
+/// found here is added to `refused` under its id, and one warning is logged
+/// for it: the fact and the size of its arguments.
+///
+/// Provider tool content of the same message that has such a fault cannot be
+/// refused: the provider has run its tool. It is kept as its JSON text
+/// ([`crate::JsonEntryFault::keep_provider_tool_content_as_text`]), with one
+/// warning, so the message is stored and read back as it is.
+pub(crate) fn settle_refused_tool_use_blocks(
+    blocks: &mut [AssistantBlock],
+    refused: &mut std::collections::BTreeMap<String, crate::ToolArgumentsRefusal>,
+) -> Result<(), serde_json::Error> {
+    for block in blocks {
+        let (id, args) = match block {
+            AssistantBlock::ToolUse { id, args, .. } => (id, args),
+            AssistantBlock::ServerToolContent { kind, content, .. } => {
+                if let Some((fault, content_bytes)) =
+                    crate::JsonEntryFault::keep_provider_tool_content_as_text(content)?
+                {
+                    fault.warn_provider_tool_content_kept_as_text(kind, content_bytes);
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        if !refused.contains_key(id.as_str()) {
+            let Some(found) = crate::RefusedToolArguments::of_raw_json(id.as_str(), args) else {
+                continue;
+            };
+            found.log();
+            let (tool_use_id, refusal) = found.into_parts();
+            refused.insert(tool_use_id, refusal);
+        }
+        *args = serde_json::value::RawValue::from_string("{}".to_string())?;
+    }
+    Ok(())
+}
+
 /// Result of streaming from the LLM
 pub struct LlmStreamResult {
     blocks: Vec<AssistantBlock>,
@@ -769,6 +816,7 @@ pub struct LlmStreamResult {
     usage: Usage,
     cache_breakpoint_claims: Vec<crate::ProviderCacheBreakpointClaim>,
     stop_detail: Option<Box<crate::types::ProviderStopDetail>>,
+    refused_tool_arguments: Vec<crate::RefusedToolArguments>,
 }
 
 impl LlmStreamResult {
@@ -779,7 +827,53 @@ impl LlmStreamResult {
             usage,
             cache_breakpoint_claims: Vec::new(),
             stop_detail: None,
+            refused_tool_arguments: Vec::new(),
         }
+    }
+
+    /// Report the tool calls of this response whose arguments were refused
+    /// where they entered: the client could not carry them into the call's
+    /// block. The agent loop answers each with an invalid-arguments tool
+    /// error in place of dispatching it. A consumer that ignores the report
+    /// gets, for such a call, a block whose arguments are not an object and
+    /// cannot be dispatched.
+    pub fn with_refused_tool_arguments(
+        mut self,
+        refused_tool_arguments: Vec<crate::RefusedToolArguments>,
+    ) -> Self {
+        self.refused_tool_arguments = refused_tool_arguments;
+        self
+    }
+
+    /// The tool calls of this response reported as refused
+    /// ([`Self::with_refused_tool_arguments`]). A consumer that ignores them
+    /// gets, for each, a block whose arguments are not an object and cannot
+    /// be dispatched.
+    pub fn refused_tool_arguments(&self) -> &[crate::RefusedToolArguments] {
+        &self.refused_tool_arguments
+    }
+
+    /// Settle the tool calls of this response whose arguments are refused
+    /// where they enter the session: the calls reported with the response
+    /// ([`Self::with_refused_tool_arguments`]), and every call whose
+    /// arguments use a key the JSON layer reserves for itself.
+    ///
+    /// Each refused call stays in the response under its id and name with an
+    /// empty argument object, so nothing refused is stored, replayed or
+    /// dispatched, and one warning is logged for it: the fact and the size
+    /// of its arguments. The refusals are returned by call id.
+    pub(crate) fn settle_refused_tool_arguments(
+        &mut self,
+    ) -> Result<std::collections::BTreeMap<String, crate::ToolArgumentsRefusal>, serde_json::Error>
+    {
+        let mut refused = std::collections::BTreeMap::new();
+        for reported in std::mem::take(&mut self.refused_tool_arguments) {
+            reported.log();
+            let (tool_use_id, refusal) = reported.into_parts();
+            refused.insert(tool_use_id, refusal);
+        }
+        settle_refused_tool_use_blocks(&mut self.blocks, &mut refused)?;
+        Ok(refused)
     }
 
     /// The provider's own account of why it stopped, carried to the caller
@@ -1873,9 +1967,11 @@ impl ToolDispatchContext {
     /// When the dispatcher of this call started the timer its deadline
     /// counts from: the agent loop sets it for every call it dispatches,
     /// before the call's plan is resolved and before the call waits for a
-    /// dispatch slot. A tool that owns its wait reads it to end before that
-    /// deadline, whatever time the call spent before it reached the tool.
-    /// `None` when the dispatcher did not say.
+    /// dispatch slot. It is one instant for all the calls the loop
+    /// dispatches together (the tool calls of one answer of the model). A
+    /// tool that owns its wait reads it to end before that deadline,
+    /// whatever time the call spent before it reached the tool. `None` when
+    /// the dispatcher did not say.
     pub const fn dispatch_started(&self) -> Option<crate::time_compat::Instant> {
         self.dispatch_started
     }
@@ -6057,10 +6153,10 @@ where
     /// Skill references to resolve and inject for the next turn.
     /// Set by surfaces before calling `run()`, consumed on run start.
     pub pending_skill_references: Option<Vec<crate::skills::SkillKey>>,
-    /// The product guidance this agent's build matched to its session by
-    /// its composed tools (`agent::guidance_run_start`): what a fresh run
-    /// start gives the session while the session's guidance state says it
-    /// is due. Empty for a build that matched none.
+    /// The product guidance this agent's build matched to its session
+    /// (`agent::guidance_run_start`): what a fresh run start gives the
+    /// session while the session's guidance state says it is due. Empty
+    /// for a build that matched none.
     pub(crate) product_guidance: Vec<crate::ProductGuidance>,
     /// What this agent's build says of the run-start road, stated to the
     /// session's document authority at every run start.

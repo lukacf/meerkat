@@ -3385,6 +3385,10 @@ comms = true
         harness.teardown().await;
     }
 
+    /// The words of an answer given while the call's temporary threshold
+    /// may be on the member, as the reference documents them.
+    const THRESHOLD_MAY_REMAIN: &str = "the temporary threshold may still be on the member";
+
     /// A host customizer that refuses every build.
     struct RefusesBuilds;
 
@@ -4384,7 +4388,12 @@ comms = true
     /// at its admission for that entry. Nothing proves the maintenance
     /// input ended for good on the captured session, so a rebuild, the
     /// second call's included, could act under work that still runs or runs
-    /// again.
+    /// again. Both answers are given while the threshold is on the member,
+    /// and both end with the words that say so.
+    ///
+    /// RED when either answer names no threshold: the seat reads 256 after
+    /// an answer that says only that the profile was not restored, and
+    /// after a busy answer that says only that a floor remains unsettled.
     #[tokio::test(flavor = "multi_thread")]
     async fn compact_member_restores_nothing_on_each_terminal_that_is_not_definite() {
         let classes: [SubstitutedClass; 6] = [
@@ -4448,6 +4457,9 @@ comms = true
                     data["kind"].as_str(),
                     data["completion_type"].as_str(),
                     data["stage"].as_str(),
+                    call.response["error"]["message"]
+                        .as_str()
+                        .is_some_and(|message| message.ends_with(THRESHOLD_MAY_REMAIN)),
                     call.registry,
                     call.seat,
                     second["data"]["kind"].as_str(),
@@ -4458,14 +4470,20 @@ comms = true
                     Some("compact_member_completion_failed"),
                     Some(class),
                     Some("terminal"),
+                    true,
                     Some(256),
                     Some(256),
                     Some("compact_member_busy"),
                     Some("admission"),
-                    Some("a prior compaction floor remains unsettled"),
+                    Some(
+                        "a prior compaction floor remains unsettled; the temporary threshold may \
+                         still be on the member"
+                    ),
                 ),
-                "(kind, completion type, stage, the registry's floor, the seat's threshold, the \
-                 second call's kind, stage and message): {:#}; the second call: {:#}",
+                "(kind, completion type, stage, whether the answer ends with the words that the \
+                 threshold may still be on the member, the registry's floor, the seat's \
+                 threshold, the second call's kind, stage and message): {:#}; the second call: \
+                 {:#}",
                 call.response,
                 call.second
             );
@@ -5176,6 +5194,15 @@ comms = true
             .expect("caller task");
         assert_eq!(response["error"]["data"]["kind"], "compact_member_timeout");
         assert_eq!(response["error"]["data"]["stage"], "terminal_pending");
+        // The early answer is the only one the caller gets, and it is given
+        // while the threshold is on the member: it says so.
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.ends_with(THRESHOLD_MAY_REMAIN)),
+            "the pending answer ends with the words that the threshold may still be on the \
+             member: {response:#}"
+        );
         assert!(response["result"].is_null());
         assert!(harness.floors.get(&harness.identity).is_some());
         assert!(harness.in_call.load(Ordering::SeqCst));
@@ -5900,8 +5927,17 @@ comms = true
             .await
             .expect("bounded admission response")
             .expect("response");
+        let early = response.error.expect("error");
+        // The early answer is the only one the caller gets, and it is given
+        // while the threshold is on the member: it says so.
+        assert!(
+            early.message.ends_with(THRESHOLD_MAY_REMAIN),
+            "the pending answer ends with the words that the threshold may still be on the \
+             member: {}",
+            early.message
+        );
         assert_eq!(
-            response.error.expect("error").data.expect("data")["kind"],
+            early.data.expect("data")["kind"],
             "compact_member_admission_pending"
         );
         assert!(!owner.is_finished());
@@ -6043,10 +6079,16 @@ comms = true
             .await
             .expect("bounded read error response")
             .expect("response");
-        assert_eq!(
-            response.error.expect("error").data.expect("data")["stage"],
-            "terminal_pending"
+        let early = response.error.expect("error");
+        // The early answer is the only one the caller gets, and it is given
+        // while the threshold is on the member: it says so.
+        assert!(
+            early.message.ends_with(THRESHOLD_MAY_REMAIN),
+            "the pending answer ends with the words that the threshold may still be on the \
+             member: {}",
+            early.message
         );
+        assert_eq!(early.data.expect("data")["stage"], "terminal_pending");
         assert!(harness.floors.get(&harness.identity).is_some());
         assert!(
             !owner.is_finished(),

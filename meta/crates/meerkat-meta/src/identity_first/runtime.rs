@@ -9299,14 +9299,15 @@ impl IdentityRuntime {
         identity: &AgentIdentity,
         expected_alias: Option<&str>,
         expected_spec_digest: Option<&str>,
-        _bind: DeliveryBind,
+        bind: DeliveryBind,
     ) -> Result<(), IdentityRuntimeError> {
         self.ensure_registered(identity).await?;
         // A compaction floor that a maintenance call left on the member's
         // seat, and whose removal the verb's registry still owes, is taken
         // off first when the member holds no work. The delivery goes on
-        // whatever becomes of that.
-        if self.owes_floor_removal_at_delivery(identity) {
+        // whatever becomes of that. One delivery tries once, at its first
+        // bind: a later bind of it asks the host for nothing more.
+        if bind == DeliveryBind::First && self.owes_floor_removal_at_delivery(identity) {
             Box::pin(self.try_owed_floor_removal_at_delivery(identity)).await;
         }
         if self.core_live_member(identity).await?.is_some()
@@ -12555,8 +12556,14 @@ impl IdentityRuntime {
             }
             // A target Core does not hold yet (or whose first-boot row is
             // still to carry out) is seated first, and woken below before its
-            // binding is read.
-            self.seat_for_admission(identity, expected_alias, None, DeliveryBind::First)
+            // binding is read. The door is asked again at every bind; an owed
+            // floor removal is tried at the first alone.
+            let bind = if binds == 0 {
+                DeliveryBind::First
+            } else {
+                DeliveryBind::Again
+            };
+            self.seat_for_admission(identity, expected_alias, None, bind)
                 .await?;
             let lifecycle_guard = self.lifecycle_lock_for(identity).await.lock_owned().await;
             if let Some(expected_alias) = expected_alias {
@@ -16255,8 +16262,9 @@ impl IdentityRuntime {
                 floors.settle_owed_removal(identity);
                 tracing::info!(
                     %identity,
-                    "the compaction floor an earlier maintenance call left on the member's seat \
-                     was taken off at a delivery; no seat of the member carries it"
+                    "the removal of the compaction floor an earlier maintenance call left on the \
+                     member's seat is settled at a delivery: it was taken off, or Core holds no \
+                     member for the identity; no seat of the member carries it"
                 );
             }
             Ok(Some(created::LeftAtDelivery::HoldsWork)) => tracing::debug!(

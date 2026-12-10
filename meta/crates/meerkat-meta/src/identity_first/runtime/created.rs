@@ -520,7 +520,10 @@ impl IdentityRuntime {
             // The member's work, read again now that the host has composed
             // the seat's build and before anything is recorded or asked of
             // Core: the step ends a run in flight, and a delivery asked for
-            // none of that.
+            // none of that. A member left here keeps its seat and its
+            // session; what the compose did stays done, as for a step Core
+            // refuses: the composed build's customizer tools are published
+            // to the identity's dispatcher.
             if let Some(left) = self.work_holding_a_floor_removal(identity, live).await {
                 self.forget_lifecycle_build(identity);
                 return Ok(EndedForSuccessor::left_at_delivery(left));

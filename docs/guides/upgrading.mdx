@@ -74,11 +74,19 @@ one more turn does not convert archived sessions. See the
 
 ### Meta gateway options and retained data
 
-Remove `runtime_options.console_log.retention_ms` **and its `console_log`
-option** before starting the older `rpc_gateway`: it rejects the unknown
+Remove the entire `runtime_options.console_log` option (not just its
+`retention_ms` field) before starting the older `rpc_gateway`: it rejects the unknown
 option. The older `meta_gateway` ignores the retention setting and keeps new
 frames. Downgrading does not bring removed frames back. Memory review-by
 times are not shown by 0.9.21; that is not evidence that they were deleted.
+
+### Deployments with remote member hosts
+
+When returning to 0.9.21, downgrade member hosts before the controller or
+change both together. A 0.9.21 controller paired with a 0.9.22 member host
+can end a stopped or completed mob's actor after five seconds. Let an
+unfinished host revocation complete on 0.9.22 first. If a host was already
+revoked and rebound, do not assume the older controller can resume that mob.
 
 ### Shared plugin Markdown on Unix
 
@@ -95,6 +103,10 @@ Once such an event is written, 0.9.21 and earlier cannot replay that store.
 Do not roll it back to a pre-fix reader or share it with a mix of old and
 fixed readers. For a rollback, use a backup from before the event was written.
 Merely opening a store with the new build does not trigger this incompatibility.
+
+For the full list of behavior changes and limits, read the tagged
+[Core changelog](https://github.com/lukacf/meerkat/blob/v0.9.22/CHANGELOG.md)
+and [Meta changelog](https://github.com/lukacf/meerkat/blob/meta-v0.9.22/meta/CHANGELOG.md).
 
 ## Upgrading to 0.9.21
 

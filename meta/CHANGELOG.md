@@ -124,6 +124,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   when the package is built, selects nothing, and is worked out again from
   the package's pins and from Forge's code at every start. The release
   script prints it when it checks a package.
+- Python and TypeScript SDKs: the handler of a host tool reads the dedupe
+  key of its call. In Python a handler that declares a `call` parameter
+  reads `call.dedupe_key`, a `ToolCallDedupeKey` (`run_id`, `round`,
+  `call_id`, `call_digest`): two keys of one call are equal and hash alike.
+  In TypeScript the handler's third argument has `call.dedupeKey`, a
+  `ToolCallDedupeKey` (`runId`, `round`, `callId`, `callDigest`). The key is
+  absent (`None` in Python, no member in TypeScript) for a call made outside
+  a run's tool round, under a gateway that sends none, and where the key
+  that arrived is not complete; an absent key never fails a call. Both SDKs
+  export `ToolCallDedupeKey`, with `ToolCallDedupeKey.from_wire` in Python
+  and `parseToolCallDedupeKey` in TypeScript for a host that reads the wire
+  object itself. A handler that does not take the call is served as before.
 - Forge: `meta-forge`, a terminal command beside `start.sh` in the Forge
   folder, drives a running Forge from the same computer, over SSH too: talk
   to the guide, accept a plan, install an agent team on this computer and
@@ -258,6 +270,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   so a kind Core adds fails the Console's tests until the list has it.
   Notice blocks of type `tool_process_interrupted` and `fork_boundary` were
   and are shown, as dividers.
+- The event log's last flush runs inside `UnifiedRuntime::shutdown`. A batch
+  the log still held at a clean stop was written only when the runtime was
+  dropped, after `shutdown()` had returned. A host that closed its store's
+  client between the two lost the batch, and the `event_log_flush_failure`
+  line it got promised a retry that nothing could make; a host whose
+  executor ended right after the drop lost the batch with no line at all.
+  Shutdown now closes the log's intake when it closes the event router, the
+  log sends the store what it holds in one last flush, and shutdown waits
+  for that flush until the end of its event drain window (`drain_timeout`,
+  30 seconds by default and on the stock gateways): a store that answers
+  within what is left of the window has the batch when the call returns,
+  and the published shutdown horizon is unchanged. The window is the one
+  the event drains already share, and it starts before the mob's own stop
+  and teardown: a shutdown whose teardown uses it up gives the last flush
+  no wait. A last flush still running when shutdown stops waiting is
+  reported with the number of events the store has not taken (`event log
+  flush did not end within the shutdown's event drain window; N events not
+  yet in the store, lost if the process exits before the store answers`)
+  and left running; a log that holds no event is not reported. A stop over
+  a store that never answers therefore takes the rest of the window where
+  it returned without waiting. A refused last flush is not retried, and its
+  line says so and how many events are lost: `event log flush failed:
+  <error>; N events lost: this was the log's last flush and there is no
+  retry`. The line of every other refused flush now says how many events
+  wait for the retry it promises (`N events kept for retry; will retry in
+  ...`). The log's first flush tick comes one flush interval after the log
+  starts, like every later one. It was due at the start, so events the log
+  was handed before its flush task first ran were written at once, whatever
+  the interval was; where the store refused that write at the start and the
+  runtime stopped next, the line of that flush promised a retry ahead of
+  the last flush's line. The shutdown report is as it was: the line carries
+  the outcome of the last flush. A runtime that is dropped without a
+  shutdown is as before: its last flush runs only if the executor lives
+  long enough.
 
 - A member whose own profile puts an identity tool behind a grant is no
   longer left broken by the start that follows a kill of the gateway
@@ -373,6 +419,80 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - A limit: a candidate does not find out whether the document store can
     be opened. A store that cannot be opened, or one a later release must
     step, meets the authoritative launch, not the candidate.
+- `meta/compact_member` no longer leaves its temporary threshold on a
+  member without saying so. The call's first rebuild seats the member with
+  the temporary threshold. Through 0.9.22 a call that failed after that
+  seat could end with the threshold still on the member's seat and an
+  answer that named none, and the member then compacted at its next run and
+  again every third model request, across a gateway restart too (the known
+  issue in the Upgrade notes of 0.9.22 describes it for a first rebuild
+  whose wake fails). Now every failure the verb answers once that seat was
+  asked for either leaves no seat of the member with the threshold or ends
+  its message with "the temporary threshold may still be on the member".
+  Taken off: a first rebuild that fails after its seat
+  (`compact_member_rebuild_failed` at stage `floor_install`) has the member
+  seated once more on the same session without the threshold, or, where the
+  same-session step does not serve the member, retires it and seats it
+  again at once without the threshold; and a maintenance turn that is
+  refused for certain at its admission is followed by the restoring
+  rebuild, so that the call answers `compact_member_admission_failed` at
+  stage `profile_restored` (through 0.9.22: stage `dispatch`, with nothing
+  restored).
+  Said: a first rebuild whose removal was refused, or whose step that seats
+  the member with the threshold started and did not finish (both
+  `compact_member_rebuild_failed` at stage `floor_install`); a restoring
+  rebuild whose step did not answer that it was carried out
+  (`compact_member_rebuild_failed` at stage `profile_restore`, whose
+  message now tells that apart from a step that did take the threshold off
+  before the rebuild failed, and from a member that another incarnation
+  replaced); a call superseded by a successor on the same session
+  (`compact_member_superseded`); a terminal that is not definite
+  (`compact_member_completion_failed` at stage `terminal`); the three
+  answers given while the operation goes on (stage `terminal_pending`, and
+  `compact_member_admission_pending`); and the busy answer of a later call
+  that finds an earlier call's threshold.
+  Where a call was entitled to take the threshold off and could not, or was
+  superseded on the same session, the next `meta/compact_member` for the
+  identity takes it off before anything else. Through 0.9.22, after a
+  failed restoring rebuild the next call was refused `compact_member_busy`
+  until the gateway restarted, and in the other cases it was taken with the
+  threshold still on the seat and no record of it. After a terminal that is
+  not definite, later calls still answer `compact_member_busy` until the
+  gateway restarts.
+  Kinds and data are unchanged; messages grow, and the stage of a restored
+  admission failure is new. Taking the threshold off costs one more seat of
+  the member: its generation advances, a run it has in flight is ended as a
+  respawn ends it, and for an agent the host's configuration declares the
+  host's `customize_build` is asked for that seat. The host is asked before
+  anything is retired: a host that refuses the build keeps the member on
+  its seat with the threshold, the answer says so, and the removal is owed.
+  While it is owed the member compacts every third model request, and a
+  turn on a short conversation can fail with "compaction is irreducible at
+  the configured retention".
+  Taking the threshold off can leave a member without a seat in two ways.
+  A member that is retired with no build composed for a successor (an agent
+  placed on another host, a member that holds no session, a member whose
+  session is kept in memory only, a composition whose session bridge does
+  not say whether a session outlives its member) is left without one when
+  the host refuses to compose its seat after the retire. A member the
+  same-session step does not serve is left without one when Meerkat refuses
+  the seat after the retire. It holds no seat until its next
+  delivery wakes it. For that time a compaction call for the identity fails
+  with nothing seated, a session kept in a store reads archived, and a
+  gateway restart ends the mobs the session owns, as a restart between the
+  retire and the wake of any rebuild of such a member does (read from the
+  source; not run). The threshold is off, the answer is the plain failure
+  and the gateway logs a warning.
+  Not changed: an owed removal is tried again only by the next
+  `meta/compact_member` for the identity, not at the member's next
+  delivery, and a gateway restart forgets that it is owed; a gateway that
+  stops while the threshold is on the seat leaves it there with no record,
+  and nothing at a start takes it off; no RPC method reads whether a seat
+  carries the threshold, or how an operation ended after an early answer
+  (the gateway's log has it); and a member that an earlier release left
+  with the threshold keeps it through the upgrade. The
+  `meta/compact_member` section of the RPC reference lists the answers and
+  what clears the threshold.
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   member's session is judged as that member (see Changed). The gateway reads
   whose member's session it is from its stored record of the session, and
@@ -387,6 +507,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   its pause, unless the session has ended, which ends the wake as before. A
   waiter is woken as before, whoever it is.
 
+- A host tool call carries its dedupe key. Meerkat makes a dedupe key for
+  every tool call of a run's tool round (the run, the round, the call's id,
+  and a digest of the tool's name and the call's arguments) and hands it to
+  every kind of tool, but the gateway's `callback/call_tool` request did not
+  carry it. A run that is resumed after a restart sends the calls of a round
+  whose results were not committed to the host again, and the host had
+  nothing to tell such a request from a new call, so a tool whose effect
+  must not happen twice could not skip it. The request now carries
+  `dedupe_key`, the same at the first sending of a call and at every later
+  one, for a tool of the session builder and of the agent customizer alike.
+  A call made outside a run's tool round has no key, and its request has no
+  `dedupe_key` member. A host tool that runs as a detached job gets none
+  either: the gateway deduplicates the job's submission in the job store.
+  A host that checks the request's params against a closed set of names
+  must allow `dedupe_key`. Delivery stays at least once: the key lets a tool
+  deduplicate, and the call is still sent again.
 - Python and TypeScript SDKs: an init deadline (`init_deadline(seconds)`,
   `initDeadline(ms)`) no longer fails an init that the gateway settled while
   the host's event loop was busy. The deadline is noticed on the host's

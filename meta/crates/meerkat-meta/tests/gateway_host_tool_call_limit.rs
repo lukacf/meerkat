@@ -40,7 +40,10 @@
 //!   the first. It gets the slot when the first is cut, and its own time is
 //!   used up by then: it is not sent to the host. Behind a call cut at the
 //!   gateway's limit (two more rows that wait the real limit) and behind a
-//!   call cut at an operator's tool timeout.
+//!   call cut at an operator's tool timeout;
+//! - a call that is in flight when the gateway is killed is sent to the host
+//!   again by the start that resumes the member's run. Both requests carry
+//!   the call's dedupe key, and it is the same key.
 
 #![allow(
     clippy::expect_used,
@@ -1339,6 +1342,150 @@ fn a_session_builder_call_queued_behind_an_operator_cut_is_not_sent() {
 fn an_agent_customizer_call_queued_behind_an_operator_cut_is_not_sent() {
     a_call_queued_behind_a_cut_at_the_operators_tool_timeout_is_not_sent(
         "customizer-queued-operator",
+        Registration::AgentCustomizer,
+    );
+}
+
+/// What is wrong with the `dedupe_key` of a `callback/call_tool` request,
+/// each fault in a few words; nothing when it is the key Core makes for the
+/// call: the run, the round, the call's id, and Core's digest of the tool's
+/// name and the call's arguments.
+fn dedupe_key_faults(params: &Value) -> Vec<String> {
+    let Some(key) = params.get("dedupe_key") else {
+        return vec!["the request carries no `dedupe_key`".to_string()];
+    };
+    let mut faults = Vec::new();
+    if key["run_id"].as_str().is_none_or(str::is_empty) {
+        faults.push("`run_id` is no string".to_string());
+    }
+    if key["round"].as_u64().is_none() {
+        faults.push("`round` is no whole number".to_string());
+    }
+    if key["call_id"].as_str().is_none_or(str::is_empty) {
+        faults.push("`call_id` is no string".to_string());
+    }
+    let arguments = serde_json::value::RawValue::from_string(params["arguments"].to_string())
+        .expect("the request's arguments are JSON");
+    let digest = meerkat_core::tool_call_digest(HOST_TOOL, &arguments)
+        .expect("Core digests the tool's name and the call's arguments");
+    if key["call_digest"] != json!(digest) {
+        faults.push(format!(
+            "`call_digest` is not Core's digest of the tool and its arguments, {digest}"
+        ));
+    }
+    faults
+}
+
+/// A call of the host's tool is in flight when the gateway is killed: the
+/// row of both registrations. The start after the kill resumes the member's
+/// run and sends the call to the host again, because delivery is at least
+/// once. Both requests carry the call's dedupe key, and it is the same key:
+/// the host can tell that the second request is the first call sent again,
+/// and a tool whose effect must not happen twice can skip it.
+fn a_call_in_flight_at_a_kill_is_sent_again_under_the_same_dedupe_key(
+    killed: &'static str,
+    resumed: &'static str,
+    registration: Registration,
+) {
+    let scratch = scratch("");
+    let mut findings = Findings::default();
+
+    // The launch that is killed: the member calls the host's tool and the
+    // host does not answer.
+    let mut old = Host::boot(killed, registration, None, &scratch);
+    old.send_tool_calling_turn();
+    let called = old.serve_until(Duration::from_mins(2), |host| !host.tool_calls.is_empty());
+    assert!(
+        called,
+        "[{killed}] the host's tool was not called within two minutes\n{}",
+        old.stderr_tail()
+    );
+    let first = old.tool_calls[0].1["params"].clone();
+    // Dropping the host kills its gateway process, with the call in flight.
+    drop(old);
+
+    // The start after the kill: the host answers its tool from now on.
+    let mut new = Host::boot(resumed, registration, Some(HOST_ANSWER), &scratch);
+    let sent_again = new.serve_until(Duration::from_mins(2), |host| !host.tool_calls.is_empty());
+    assert!(
+        sent_again,
+        "[{resumed}] the call was not sent again within two minutes of the start after the \
+         kill\n{}",
+        new.stderr_tail()
+    );
+    let again = new.tool_calls[0].1["params"].clone();
+
+    let faults = dedupe_key_faults(&first);
+    findings.expect(faults.is_empty(), || {
+        format!(
+            "the first request does not carry its call's dedupe key ({}): {first}",
+            faults.join("; ")
+        )
+    });
+    let faults = dedupe_key_faults(&again);
+    findings.expect(faults.is_empty(), || {
+        format!(
+            "the request sent again does not carry its call's dedupe key ({}): {again}",
+            faults.join("; ")
+        )
+    });
+    findings.expect(
+        first.get("dedupe_key").is_some() && first.get("dedupe_key") == again.get("dedupe_key"),
+        || {
+            format!(
+                "the request sent again does not carry the first request's dedupe key: first \
+                 {}, again {}",
+                first.get("dedupe_key").unwrap_or(&Value::Null),
+                again.get("dedupe_key").unwrap_or(&Value::Null)
+            )
+        },
+    );
+
+    // The run goes on with the host's answer to the call sent again.
+    let log = Arc::clone(&scratch.log);
+    let answered = new.serve_until(Duration::from_mins(1), |_| {
+        tool_answers_given_to_the_model(&log)
+            .iter()
+            .any(|answer| answer.contains(HOST_ANSWER))
+    });
+    findings.expect(answered, || {
+        format!(
+            "the member's model was not given the host's answer to the call sent again: {:?}",
+            tool_answers_given_to_the_model(&scratch.log)
+        )
+    });
+    // A later turn of the member ends: the run that was resumed is over by
+    // then, and it sent the host the one call.
+    let ticket = new.send_tracked_turn("answer in one word".to_string());
+    let ended = new.turn_end(&ticket);
+    findings.expect(ended == json!("completed"), || {
+        format!("a turn after the resumed run ended {ended}, not completed")
+    });
+    findings.expect(new.tool_calls.len() == 1, || {
+        format!(
+            "the start after the kill sent the host {} calls of the tool, not one",
+            new.tool_calls.len()
+        )
+    });
+
+    new.shutdown_and_reap();
+    findings.assert_none(&new);
+}
+
+#[test]
+fn a_session_builder_call_in_flight_at_a_kill_is_sent_again_under_the_same_dedupe_key() {
+    a_call_in_flight_at_a_kill_is_sent_again_under_the_same_dedupe_key(
+        "builder-killed",
+        "builder-resumed",
+        Registration::SessionBuilder,
+    );
+}
+
+#[test]
+fn an_agent_customizer_call_in_flight_at_a_kill_is_sent_again_under_the_same_dedupe_key() {
+    a_call_in_flight_at_a_kill_is_sent_again_under_the_same_dedupe_key(
+        "customizer-killed",
+        "customizer-resumed",
         Registration::AgentCustomizer,
     );
 }

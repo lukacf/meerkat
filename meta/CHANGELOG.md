@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Breaking
+
+- `meerkat_meta::COMPACTION_POLICY_KEYS` is a slice, `&[&str]` (it was a
+  `[&str; 5]`), and names the new key `near_notice` (see Added). Rust code
+  that writes the array type, takes the constant where an array is expected
+  or destructures it no longer compiles until it reads a `&[&str]`, and a
+  loop over the constant by value now yields `&&str` where it yielded
+  `&str`; `iter()`, `contains`, `len` and indexing read as before. A key
+  added later changes the list and not the constant's type.
+
 ### Added
 
 - The gateway writes a line for each member its start leaves broken, with
@@ -35,6 +45,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and everything that depends on the held decision stay with the gateway,
   which answers as before. A mapping is still accepted in both places and
   is sent as it is.
+- Python and TypeScript SDKs: a host can name the root of the members'
+  comms key pairs. `MetaBuilder.session_identity_config_root(path)` (Python)
+  and `MetaBuilder.sessionIdentityConfigRoot(path)` (TypeScript) send
+  `runtime_options.session_identity_config_root`, which the gateway already
+  takes and the Rust builder already sets. With it the gateway keeps each
+  member session's key pair under `<path>/.rkat/session_comms_identity` and
+  looks nowhere else; without it the key pairs stay under the per-user
+  default of the account that runs the gateway, as before. Until now a host
+  on either SDK could send the key only from a hand-built `meta/init`
+  payload. It matters for a state directory that moves to another machine:
+  a restored member's comms endpoint must match the one its state recorded,
+  and a start that does not find the key pairs brings every restored member
+  up broken. The option's row in the configuration reference is new as
+  well. An empty path is refused by both builders before anything is sent.
 - Python and TypeScript SDKs: a host can observe the gateway's startup
   phases while `connect()` waits. `MetaBuilder.on_init_progress(handler)`
   (Python) and `MetaBuilder.onInitProgress(handler)` (TypeScript) call the
@@ -58,6 +82,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Nothing changes on the wire or in the gateway, which has sent these
   notifications since Meta 0.9.0; an older gateway that answers `meta/init`
   once never calls the handler.
+
+- **A host can switch Meerkat's near-compaction notice off for its
+  members.** A member whose context nears a compaction is told once, by a
+  system notice that names `memory_handover`. A host that asks its agents
+  for the handover itself can now declare `near_notice: false` in its
+  compaction policy: `runtime_options.compaction` of `rpc_gateway`, the
+  `compaction` key of `meta_gateway`, and
+  `UnifiedRuntimeBuilder::compaction` for a Rust host. No notice is given
+  then, and nothing else changes: members are offered `memory_handover` as
+  before, a recorded handover is carried through every compaction, and the
+  policy's other keys mean what they meant. A host that states the key in
+  the Meerkat host config its gateway starts from (`[compaction]
+  near_notice`, through `meerkat_config_path`, which the SDK builders set
+  with `meerkat_config` and `meerkatConfig`) is heard as well. Where both
+  are given, the switch is kept from the host config when the policy does
+  not state it; every other key is the policy's, as before (a policy
+  replaces the host config's `[compaction]` section, an empty policy
+  included, so a policy that states only `near_notice` resets the other
+  keys too). A policy that does not state the key, on a host config that
+  does not either, behaves as before. The key takes effect for the members
+  built after the gateway starts with it. It needs Meerkat Core of this
+  release. (#3507)
+
 - Forge: the terminal command drives only the server of its own folder's
   build. Forge's local `/api/capabilities` answer gains `guide_runtime`, the
   runtime selected for Forge's own setup team: its Meta and Core versions
@@ -104,7 +151,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   unpacked over one does not start and leaves its state as it is. To move
   to 0.9.22, install the new package as a new team. Custom applications
   keep their own runtime selection, and the published Forge 0.3.1 package
-  is as it was.
+  is as it was: a Forge package is cut from a commit whose Meta SDK is
+  unchanged since the guide's Meta release, and none is cut with this
+  change.
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   member's session is judged as that member (see Fixed), which changes what
   a gateway answers for such a holder. A shared member named so in the realm
@@ -209,6 +258,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   carries. It reads the same in the activity rail, the logs, the Today story
   and the transcript. A reason the Console does not know still shows the row
   and the skill.
+- Forge: installing a package's gateway and maintenance tool no longer
+  holds them in memory. The package's installer kept each downloaded
+  archive whole, asked the decompressor for its whole size limit at once (1
+  GiB and more for a Meta package, whatever the size of the binary) and
+  held both unpacked binaries until both were verified. Measured with two
+  binaries of 24 MiB each, an install held 1,120 MiB at its peak for a Meta
+  package and 608 MiB for a 0.8 package; it now holds 4.6 MiB, the same for
+  binaries of 200 MiB. Each archive goes to a file as it is received, with
+  its SHA-256 and its size limit kept as it goes; each binary goes from
+  there to a second file the same way; and the files are renamed into place
+  once every binary is verified. They are staged in a folder of the
+  install's own in the package's private `.bin`, so `.bin` needs room for
+  both binaries and one archive at once, beside what is installed. An
+  install that fails, or is asked to end (SIGTERM, SIGHUP), removes its
+  folder. The folder of an install that was killed is removed by the next
+  install in that package before it stages anything; an install that still
+  runs is never touched, so two at once both succeed. A request to end that
+  the caller had ignored, as under `nohup`, stays ignored. Once an install
+  is done, `.bin` holds what it installed and nothing else. Every check is
+  as it was, and the receipts are unchanged.
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   member's session is judged as that member (see Changed). The gateway reads
   whose member's session it is from its stored record of the session, and
@@ -235,37 +304,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Known issues
 
-- Since 0.9.15 by the code, and confirmed by runs on the published 0.9.21
-  and 0.9.22 gateways: the start that follows a kill of the gateway process
-  leaves a member broken when the member's own profile puts an identity
-  tool behind a grant and the member was in a run when the process was
-  killed. Such a profile names, as a tool of its `tools.grant_gated`, one
-  of `identity_create`, `identity_update`, `identity_archive`,
-  `identity_unarchive`, `identity_remove`, `identity_list`, `identity_get`
-  and `identity_directory`. A model turn is enough for the run: no tool
-  call need be in flight. The start names the member in `broken_members`
-  (the result of `meta/init`, and `meta/status`), `meta/status_identity`
-  gives its state as `broken`, and the start's warning that it left members
-  broken counts and names it, without the reason. The member's `error`
-  reads `failed to restore durable session '<id>': session error: agent
-  error: scoped tool grant gate refused: 'identity_archive' is
-  grant-gated, ...`, with a gated identity tool as the name. While that
-  process runs, `meta/send` to the member is refused with the same text. To
-  bring the member back, stop the gateway normally (`meta/shutdown`) and
-  start it again within fifteen minutes, the time a normal stop keeps a
-  turn for. That start lists no broken member and resumes the run the
-  member was in, with nothing sent to the member. A later start lists no
-  broken member either, but ends the run instead of resuming it (run at
-  sixteen minutes): the member is built at its next message, and its model
-  is told that the run was interrupted and its input not queued again. Do
-  not reload the member before the stop: `meta/reload_member` is refused
-  with the same text and ends the run in the same way. Do not retire,
-  respawn or reset the member either. A member without a grant gate is not
-  affected, and neither is a start that follows a normal stop. The 0.9.22
-  notes do not name this. The repair is planned.
-- A gate that names a tool of the host's agent customizer is affected more
-  widely: a member in a run at any stop, a normal one included, is broken
-  at the next start and at the starts after it. Its `error` in
+- A member whose own profile puts a tool of the host's agent customizer
+  behind a grant (the profile names the tool in its `tools.grant_gated`),
+  and that is in a run at a stop of the gateway, a normal stop included, is
+  broken at the next start and at the starts after it. Its `error` in
   `broken_members` ends `scoped tool grant gate refused: '<tool>' is
   grant-gated, but no tool source of this build provides it`. Until it is
   repaired, either give the tool from the host's session builder
@@ -276,7 +318,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   goes on, but the tool is open while the entry is out; declare the entry
   again at a start that finds the member idle. A normal stop and start
   alone does not help. This stands on runs of a gateway built from the
-  0.9.22 tag, after a normal stop. The repair is planned.
+  0.9.22 tag, after a normal stop. A gate that names an identity tool is
+  repaired: see the entry under Fixed on a member whose own profile puts an
+  identity tool behind a grant. The repair of this one is planned.
+
+### Upgrade notes
+
+- Hosts that declare `near_notice` in a compaction policy and later go back
+  to 0.9.22. A 0.9.22 gateway that is handed
+  `runtime_options.compaction.near_notice` (or the key in `meta_gateway`'s
+  `compaction`) refuses to start, naming the unsupported field: remove the
+  key from the policy before the rollback. A 0.9.22 gateway ignores the key
+  in the Meerkat host config, and its members are told again.
 
 ## [0.9.22] - 2026-12-10
 

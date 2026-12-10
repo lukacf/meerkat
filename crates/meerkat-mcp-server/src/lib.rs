@@ -7719,6 +7719,7 @@ mod tests {
     use meerkat::Session;
 
     pub(crate) mod committed_reads_tests;
+    mod compaction_near_notice_config_tests;
     mod copilot_sign_in_at_the_door_tests;
     mod live_turn_failure_tests;
     mod schedule_stored_session_rows;
@@ -16899,6 +16900,9 @@ mod tests {
             max_summary_tokens: _,
             min_turns_between_compactions: _,
             history_retained_rewrites: _,
+            // A switch: whether a session is told that a compaction is
+            // near. It names no program and feeds no launch.
+            near_notice: _,
         } = config.compaction;
         // Model names and capabilities.
         let ModelDefaults {

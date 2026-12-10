@@ -31,7 +31,11 @@
 // sdks/typescript/tests/skill_resources_session.test.js) drive the same
 // rkat-rpc with a scripted model and need no fixture. They take the binary
 // by a name of their own and are skipped where it is not named, so the same
-// suites step names it to them and sets their switch.
+// suites step names it to them and sets their switch. The near-compaction
+// switch's rows (sdks/python/tests/test_compaction_near_notice_session.py
+// and sdks/typescript/tests/compaction_near_notice_session.test.js) are
+// rows of the same kind and take the binary by the same name, under the
+// same switch.
 //
 // Every job of every workflow that runs an SDK suite is either one of those
 // or named below as a job that runs the suites without the rows, with its
@@ -61,12 +65,14 @@ const ROW_FILES = [
   "sdks/typescript/tests/workgraph_named_audiences_record_reader.test.js",
 ];
 // The skill resources rows: the same rkat-rpc under their own name, and
-// their own switch.
+// their own switch. The near-compaction switch's rows read both names too.
 const SKILL_RPC = "MEERKAT_SKILL_RESOURCES_RPC";
 const SKILL_REQUIRE = "MEERKAT_REQUIRE_SKILL_RESOURCES_ROWS";
 const SKILL_ROW_FILES = [
   "sdks/python/tests/test_skill_resources_session.py",
   "sdks/typescript/tests/skill_resources_session.test.js",
+  "sdks/python/tests/test_compaction_near_notice_session.py",
+  "sdks/typescript/tests/compaction_near_notice_session.test.js",
 ];
 // Every switch that turns a skipped row into a failure.
 const SWITCHES = [REQUIRE, SKILL_REQUIRE];
@@ -264,8 +270,8 @@ for (const file of ROW_FILES) {
     assert.ok(!text.includes(`"${name}"`), `${file} takes no binary from ${name}`);
   }
 }
-// The skill resources rows read their own two names, never the client's own
-// and never the audiences rows'.
+// The skill resources rows and the near-compaction switch's rows read these
+// two names, never the client's own and never the audiences rows'.
 for (const file of SKILL_ROW_FILES) {
   const text = readFileSync(resolve(root, file), "utf8");
   for (const name of [SKILL_RPC, SKILL_REQUIRE]) {

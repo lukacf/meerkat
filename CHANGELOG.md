@@ -116,6 +116,18 @@ them.
   reason for a name the session already holds a load of from another source
   (see Fixed). The enum is in no wire schema and in no SDK type.
 
+- **Rust hosts that write `CompactionRuntimeConfig` in full, or match it
+  field by field:** `meerkat_core::config::CompactionRuntimeConfig` gains
+  the public field `near_notice`, an `Option<bool>`: the `near_notice` key
+  of the `[compaction]` section (see Added). A struct literal that names
+  every field no longer compiles until it names the new one
+  (`near_notice: None` states nothing) or ends in `..Default::default()`,
+  and a pattern that names every field needs the new one or `..`. The field
+  is left out of a serialized configuration that states nothing, so a
+  stored document and a `config get` answer keep their bytes until the key
+  is written. `CompactionConfig`, the compactor's own configuration, and the
+  `Compactor` trait are unchanged.
+
 - Behaviour-only (not measured by the gate), Rust API of `meerkat-runtime`:
   `EphemeralRuntimeDriver::drain_events` and
   `PersistentRuntimeDriver::drain_events` keep their signatures and return
@@ -182,6 +194,58 @@ them.
   and `GoogleBackendKind::documents_extended_thinking_levels` are new in
   `meerkat-core` (see Breaking for the tag's new field).
 
+- **A host can switch the near-compaction notice off and keep the handover
+  tool.** A session whose context nears a compaction is told once, by a
+  system notice that names `memory_handover`. A host that asks its agents
+  for the handover itself, for example with a prepare step of its own
+  before a compaction it requests, had two choices: the tool with the
+  notice, or neither. The `[compaction]` section of the realm configuration
+  now takes `near_notice`, a boolean. With `near_notice = false` no notice
+  is given, and nothing else changes: the session is offered
+  `memory_handover` as before, a call records the handover, every
+  compaction carries it, and compaction triggers as before. A configuration
+  that does not state the key behaves as before.
+  - Every surface that writes configuration takes the key and hands it
+    back: `rkat config set`, `patch` and `get`; `config/set`, `config/patch`
+    and `config/get` over JSON-RPC; `PUT /config`, `PATCH /config` and
+    `GET /config` over REST; the MCP server's `meerkat_config` tool; and the
+    configuration methods of the Python and TypeScript SDKs (`patch_config`,
+    `set_config` and `get_config`; `patchConfig`, `setConfig` and
+    `getConfig`), which carry the mapping as given. A whole-document write
+    (a `set`, `PUT /config`) replaces the document, as for every key: one
+    that leaves `near_notice` out holds no switch afterwards.
+  - Rust: a host states the key on the `Config` its factory is built with
+    (`CompactionRuntimeConfig::near_notice`, `Some(false)` for off). New
+    beside the field: `CompactionRuntimeConfig::tells_near_compaction()`,
+    `CompactionRuntimeConfig::near_notice_over()`, and
+    `AgentBuilder::compaction_near_notice(bool)`, by which the factory hands
+    the choice to the agent it builds.
+  - This key is inherited by itself down a realm chain; the section's other
+    keys are replaced together, as before. A child realm that states
+    `near_notice` wins. A child that does not state it keeps its parent's
+    choice, also when it states other keys of `[compaction]`. A child that
+    states only `near_notice` keeps its parent's other compaction keys.
+    `near_notice = true` states the default, for a child under a parent
+    that switched the notice off.
+  - It takes effect when a session's agent is built. A session whose agent
+    is already built when the key is written keeps its choice until its
+    agent is built again.
+  - It is the host's choice. An agent cannot set it, a mob profile has no
+    such key, and a mobpack's deployment policy does not carry it.
+
+  See "Compaction settings" in `docs/concepts/configuration.mdx` and "The
+  notice that a compaction is near" in `docs/guides/memory.mdx`. (#3507)
+
+- `PersistentSessionService::session_summary(id)` answers what `list`
+  answers for one session, read from that session's own entry of the
+  session catalog: `None` where the listing leaves the session out (no
+  entry, archived, its runtime retired or destroyed). A caller that asks
+  about one session should ask it and not list: over a host store `list`
+  waits for every save in flight in the realm, and `session_summary` does
+  not wait for a save of the session. It is a method of the persistent
+  service's own type. The `SessionService` trait, the ephemeral service and
+  every wire shape are unchanged.
+
 - `meerkat-auth-core` can say how far a failed refresh request got.
   `exchange_refresh_token_with_progress` sends the same request as
   `exchange_refresh_token` and returns the same error inside a
@@ -209,6 +273,13 @@ them.
   finite-routing state is refused and valid recovery remains accepted.
 
 ### Changed
+
+- The private TLC exclusivity renderer now selects one in-domain representative
+  for each payload binding proved unused by the complete generated transition
+  and competing guards. Unproved domains retain full enumeration. Distinct states,
+  the successor relation, and the presence of evaluation errors are preserved;
+  generated-state counts may shrink, and the first error among invalid tuples
+  may be reported in a different order.
 
 - The Ci transition-exclusivity audit limits MeerkatMachine's empty pair
   domains to 81 and neither-seen pairs to 6, using the completed Ci census.
@@ -355,6 +426,10 @@ them.
   four. The request sent to the model, the measures a
   `Compactor` is given and the observations a host reads are the same byte
   for byte, and no public type or signature changes.
+  Measured on a transcript of about 16,000 rows (92 MB), a turn with one
+  model call took 327 ms where it took 472 ms, and a turn with five model
+  calls and four tool rounds 1509 ms where it took 2017 ms (medians on one
+  shared build machine under load).
 
 - `meerkat-runtime`: mark the recovery fault-injection types
   `RecoveryCandidateObservation` and `RecoveryCandidateHook` with `#[doc(hidden)]`.
@@ -392,6 +467,52 @@ them.
   the first of these. The removal of a registration by an archive is the
   case in which no registration follows: a delivery routed while the
   archive held its recovered registration is applied at that next pass.
+
+- Over a host store, a read of a session no longer waits for a save of
+  that session. A save changes Core's memory of the session first and holds
+  the session until the host has answered, and until now every read of the
+  session waited for that answer. What a reader can rely on now:
+  1. A read is never told a state the host did not hold.
+  2. While a save's call is outstanding, the session's status answers at
+     once the state before that save, and from the moment the host has
+     answered the save's batch, that save's state. The status is the
+     session's entry as `list` gives it (`session_summary(id)`, see Added)
+     and the lifecycle record its runtime reads. That holds for every kind
+     of save and in every state of the session, also for a session that has
+     not been loaded since the process started and for one whose stored
+     document is damaged. A status read answers its state or the error it
+     meets.
+  3. A read built from the session's document does the same once the
+     document is in memory: `read(id)`, which JSON-RPC's `session/read`
+     makes, `read_history`, the transcript revisions and the instruction
+     activation records. When a save is the session's first use in the
+     process it loads the document from the host before it sends its batch,
+     and such a read waits for that load and not for the batch.
+  4. Once a save's call has returned successfully, every read that begins
+     after it answers that save's state or a later one. After a save that
+     failed, or whose outcome is unknown, every read of the session answers
+     the session's typed refusal until the realm is reopened, a read that
+     was waiting for the session at that moment included.
+  5. After a crash the host holds the state the last read reported or a
+     later one, never an older one.
+
+  What these reads report is the last committed state, so it can be one
+  save behind the session. Still waiting for saves in flight: `list(query)`
+  and every other read that answers for every session of the realm, a read
+  with an argument of its own (one input's state, one receipt), and every
+  call that changes the session. In memory this costs about 1.3 KB for the
+  status of each session a read or a call has named since the open, nothing
+  for a session nothing has asked about, about 0.8 KB for an id that names
+  no session once a read or a call names it, and about 4 KB in the status's
+  place once the session's document is in memory, whatever the document's
+  length. While a save of a new document is outstanding, the previous
+  document stays in memory beside the new one until the batch settled: a
+  whole document of 64 KiB or more was kept for that time already, and a
+  whole document under 64 KiB and a segmented document are now kept too.
+  The figures were measured on the in-memory test host in an unoptimised
+  build. The session contracts reference (read and list) states the five
+  points, and the host store reference (Reads While A Save Is In Flight)
+  says what Core keeps to answer this way.
 
 - Turns on a GitHub Copilot device sign-in keep running while the sign-in's
   own renewal gets no answer. When the renewal request timed out or failed
@@ -679,6 +800,22 @@ them.
   that wait is timed out when a host starts or another wait schedule of
   the store runs (the entry under Known issues).
 
+- JSON-RPC no longer lists every session of the realm to answer for one.
+  `session/read`, and the lookup of a session's owner that the router makes
+  before a session-scoped method, listed the whole session catalog and
+  picked one entry out of it: one `session/read` on a SQLite realm of 10,
+  100 and 1,000 sessions read 21, 201 and 2,001 catalog rows, and reads 3
+  at each of those sizes now. Over a host store the listing waits for every
+  save in flight in the realm and refuses while any session's scope
+  refuses. So a read of one session waited for another session's save, and
+  a read of a healthy session answered an error (`failed to list
+  runtime-owned session catalog`) while another session's save had failed.
+  Both now read the one session's catalog entry (`session_summary`, see
+  Added): a session is read while another session's save is outstanding,
+  and beside a session that refuses. `session/list` lists as before, and
+  still waits and refuses that way. The row counts were taken in an
+  unoptimised build with a counter that is not in the product.
+
 - A session that had loaded a tool from the catalog (`tool_catalog_load`) is
   built again on a runtime registration that outlived its session's task.
   Up to 0.9.22 that build was refused (`failed to install tool visibility
@@ -744,6 +881,17 @@ them.
   the other source's tool as usual.
 
 ### Upgrade notes
+
+- Hosts that state `[compaction] near_notice` and later go back to 0.9.22.
+  A 0.9.22 process ignores the key: its sessions are told again when a
+  compaction is near. A configuration patch it makes (`rkat config patch`,
+  `config/patch`, `PATCH /config`, the MCP tool's patch) keeps the key in
+  the document, because a patch edits the document as stored. A
+  whole-document write it makes (`rkat config set`, `config/set`,
+  `PUT /config`) writes the document back without the key. After returning
+  to this release, read the realm's configuration and state the key again
+  if it is gone. Nothing a session stores depends on the key, so sessions
+  resume either way.
 
 - Rolling back with `xhigh` on Gemini 4 Hydrogen. A session, a mob profile
   or a member spec that holds `gemini-4-hydrogen` with `reasoning_effort`

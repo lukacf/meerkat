@@ -4068,6 +4068,7 @@ impl Agent<dyn AgentLlmClient, dyn AgentToolDispatcher, dyn AgentSessionStore> {
             admitted_hook_topology: crate::hooks::HookMandatoryTopology::none(),
             post_commit_hooks,
             compactor: None,
+            tells_compaction_is_near: self.tells_compaction_is_near,
             compaction_curator: None,
             last_input_tokens: self.last_input_tokens,
             run_usage_baseline: crate::types::Usage::default(),

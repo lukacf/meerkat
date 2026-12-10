@@ -338,7 +338,10 @@ impl Config {
     /// - Scalar/option fields: last non-default wins.
     /// - Structured sections (`provider`, `providers`, `store`, `comms`, `compaction`, etc.):
     ///   whole-section replace when incoming value is non-default, except
-    ///   `mob_host`, whose optional startup facts inherit field by field.
+    ///   `mob_host`, whose optional startup facts inherit field by field,
+    ///   and `compaction.near_notice`, which is inherited on its own: an
+    ///   incoming section that states it wins, and one that does not leaves
+    ///   it as it was.
     /// - Hook entries: append/extend.
     ///
     /// JSON merge-patch semantics are handled separately by `ConfigStore::patch`.
@@ -461,9 +464,21 @@ impl Config {
         if other.mob_host.pairing_password.is_some() {
             self.mob_host.pairing_password = other.mob_host.pairing_password;
         }
-        if other.compaction != CompactionRuntimeConfig::default() {
-            self.compaction = other.compaction;
+        // The section's keys replace as a whole, as before, and the
+        // near-compaction switch is inherited on its own: a layer that
+        // states it wins, a layer that does not keeps the choice made below
+        // it, whatever else either says in the section. So tuning another
+        // key does not hand the notice back to a host that switched it off,
+        // and stating the switch alone resets no other key.
+        let near_notice = other.compaction.near_notice_over(&self.compaction);
+        let incoming = CompactionRuntimeConfig {
+            near_notice: None,
+            ..other.compaction
+        };
+        if incoming != CompactionRuntimeConfig::default() {
+            self.compaction = incoming;
         }
+        self.compaction.near_notice = near_notice;
         // Per-field child-wins so a child tightens one limit while inheriting
         // the rest of the caps.
         if other.limits.budget.is_some() {
@@ -2313,6 +2328,44 @@ pub struct CompactionRuntimeConfig {
     /// go, so the document stays bounded however long the session runs.
     /// Fork, rewind and restore targets older than the window are refused.
     pub history_retained_rewrites: usize,
+    /// Whether a session is told that a compaction is near (the document
+    /// key `near_notice`, a boolean). `None` is a document that states
+    /// nothing: the session is told. `Some(false)` is a host that asks for
+    /// the handover itself: no notice is given, while the handover tool
+    /// stays mounted and a recorded handover is carried through a
+    /// compaction as before. `Some(true)` states the default, which a
+    /// child realm needs to say over a parent that switched the notice
+    /// off. Read it with [`Self::tells_near_compaction`].
+    ///
+    /// This key is inherited by itself; the section's other keys are
+    /// replaced together ([`Self::near_notice_over`]). A child realm that
+    /// states it wins, and one that does not keeps its parent's choice,
+    /// whatever else either states in the section. A child that states only
+    /// this key keeps its parent's other keys.
+    ///
+    /// The agent factory reads the key when it builds a session's agent, so
+    /// a session built before a write keeps the choice it was built with
+    /// until it is built again.
+    pub near_notice: Option<bool>,
+}
+
+impl CompactionRuntimeConfig {
+    /// Whether a session built from this configuration is told that a
+    /// compaction is near: the stated [`Self::near_notice`], or the default
+    /// (told) where the document states nothing.
+    #[must_use]
+    pub fn tells_near_compaction(&self) -> bool {
+        self.near_notice.unwrap_or(true)
+    }
+
+    /// The near-compaction switch of this section layered over `below`'s:
+    /// the one this section states, or else `below`'s. Every layering of
+    /// the section composes the switch with this, so a layer that tunes
+    /// other keys does not undo a choice made below it.
+    #[must_use]
+    pub fn near_notice_over(&self, below: &Self) -> Option<bool> {
+        self.near_notice.or(below.near_notice)
+    }
 }
 
 impl Default for CompactionRuntimeConfig {
@@ -2325,6 +2378,7 @@ impl Default for CompactionRuntimeConfig {
             max_summary_tokens: 4096,
             min_turns_between_compactions: 3,
             history_retained_rewrites: crate::TranscriptHistoryRetention::DEFAULT_RETAINED_REWRITES,
+            near_notice: None,
         }
     }
 }
@@ -2349,6 +2403,11 @@ impl Serialize for CompactionRuntimeConfig {
         if include_retention {
             len += 1;
         }
+        // A stated switch is written back, the default included: the
+        // statement is what a later read and a child realm go by.
+        if self.near_notice.is_some() {
+            len += 1;
+        }
 
         let mut state = serializer.serialize_struct("CompactionRuntimeConfig", len)?;
         if include_threshold {
@@ -2365,6 +2424,9 @@ impl Serialize for CompactionRuntimeConfig {
         )?;
         if include_retention {
             state.serialize_field("history_retained_rewrites", &self.history_retained_rewrites)?;
+        }
+        if let Some(near_notice) = self.near_notice {
+            state.serialize_field("near_notice", &near_notice)?;
         }
         state.end()
     }
@@ -2383,6 +2445,7 @@ impl<'de> Deserialize<'de> for CompactionRuntimeConfig {
             max_summary_tokens: Option<u32>,
             min_turns_between_compactions: Option<u32>,
             history_retained_rewrites: Option<usize>,
+            near_notice: Option<bool>,
         }
 
         let seed = Seed::deserialize(deserializer)?;
@@ -2405,10 +2468,15 @@ impl<'de> Deserialize<'de> for CompactionRuntimeConfig {
             history_retained_rewrites: seed
                 .history_retained_rewrites
                 .unwrap_or(defaults.history_retained_rewrites),
+            near_notice: seed.near_notice,
         })
     }
 }
 
+/// The compactor's own configuration. The near-compaction switch
+/// ([`CompactionRuntimeConfig::near_notice`]) is not part of it: whether a
+/// session is told is the agent's (`AgentBuilder::compaction_near_notice`),
+/// and how close a compaction is stays the compactor's measure.
 impl From<CompactionRuntimeConfig> for crate::CompactionConfig {
     fn from(value: CompactionRuntimeConfig) -> Self {
         Self {
@@ -6550,6 +6618,173 @@ max_request_bytes = 9000000
             reserialized.contains("max_request_bytes = 9000000"),
             "explicit request-byte cap must survive persistence: {reserialized}"
         );
+    }
+
+    /// The near-compaction switch a config document states under
+    /// `[compaction]`, as the document is written back: `None` when the
+    /// written document holds no such key.
+    fn written_near_notice(config: &Config) -> Option<bool> {
+        serde_json::to_value(config).expect("config should serialize")["compaction"]["near_notice"]
+            .as_bool()
+    }
+
+    /// The `[compaction]` key that switches the near-compaction notice is
+    /// read, written back and read again, in a TOML document and in the JSON
+    /// a configuration method carries. A document that states nothing is
+    /// written without the key. One that states the default keeps the key:
+    /// the statement is what a child realm overrides its parent with.
+    #[test]
+    fn test_compaction_near_notice_survives_a_write_and_is_absent_by_default() {
+        let toml = toml::to_string_pretty(&Config::default()).expect("config should serialize");
+        assert!(
+            !toml.contains("near_notice"),
+            "a default config should not persist the notice switch: {toml}"
+        );
+        assert_eq!(written_near_notice(&Config::default()), None);
+
+        for stated in [false, true] {
+            let config: Config = toml::from_str(&format!("[compaction]\nnear_notice = {stated}\n"))
+                .expect("config should parse");
+            let reserialized = toml::to_string_pretty(&config).expect("config should serialize");
+            assert!(
+                reserialized.contains(&format!("near_notice = {stated}")),
+                "a stated notice switch must survive persistence: {reserialized}"
+            );
+            let reread: Config = toml::from_str(&reserialized).expect("the written config parses");
+            assert_eq!(
+                written_near_notice(&reread),
+                Some(stated),
+                "the switch is read back from the written document"
+            );
+
+            let patched: Config = serde_json::from_value(serde_json::json!({
+                "compaction": { "near_notice": stated },
+            }))
+            .expect("the JSON form parses");
+            assert_eq!(
+                written_near_notice(&patched),
+                Some(stated),
+                "the JSON form hands the switch back"
+            );
+        }
+    }
+
+    /// A child document inherits its parent's notice switch when it states
+    /// no compaction section, keeps it when it states another key of the
+    /// section and not the switch, and overrides it when it states the
+    /// switch, in either direction. The documents are folded root first, as
+    /// a realm's chain is.
+    #[test]
+    fn test_compaction_near_notice_is_inherited_and_overridden_by_statement() {
+        let fold = |documents: &[&str]| -> Config {
+            let mut config = Config::default();
+            for document in documents {
+                config
+                    .merge_toml_str(document)
+                    .expect("the document should merge");
+            }
+            config
+        };
+        let off = "[compaction]\nnear_notice = false\n";
+        let on = "[compaction]\nnear_notice = true\n";
+        let no_compaction_section = "max_tokens = 1000\n";
+        let another_compaction_key = "[compaction]\nrecent_turn_budget = 6\n";
+
+        assert_eq!(
+            written_near_notice(&fold(&[off, no_compaction_section])),
+            Some(false),
+            "a child that states no compaction section inherits its parent's switch"
+        );
+        // The section's other keys are replaced as a whole by a child that
+        // states any of them. The switch is a host's standing choice: a
+        // child that tunes another key and says nothing of the notice keeps
+        // it.
+        let tuned = fold(&[off, another_compaction_key]);
+        assert_eq!(
+            written_near_notice(&tuned),
+            Some(false),
+            "a child that states another compaction key and not the switch keeps its parent's"
+        );
+        assert_eq!(
+            serde_json::to_value(&tuned).expect("config should serialize")["compaction"]["recent_turn_budget"],
+            6,
+            "and its own key is the child's"
+        );
+        assert_eq!(
+            written_near_notice(&fold(&[off, on])),
+            Some(true),
+            "a child that states the notice on overrides a parent that switched it off"
+        );
+        assert_eq!(
+            written_near_notice(&fold(&[on, off])),
+            Some(false),
+            "a child that switches the notice off overrides a parent that states it on"
+        );
+    }
+
+    /// The switch is inherited on its own. A child document that states the
+    /// switch and no other key of the section takes the switch and keeps
+    /// its parent's other compaction keys, which a child that states one of
+    /// them replaces as a whole.
+    #[test]
+    fn test_compaction_near_notice_stated_alone_resets_no_other_key() {
+        let mut config = Config::default();
+        config
+            .merge_toml_str("[compaction]\nrecent_turn_budget = 6\nmax_summary_tokens = 2048\n")
+            .expect("the parent document should merge");
+        config
+            .merge_toml_str("[compaction]\nnear_notice = false\n")
+            .expect("the child document should merge");
+
+        assert_eq!(
+            written_near_notice(&config),
+            Some(false),
+            "the child's switch is taken"
+        );
+        assert_eq!(
+            config.compaction.recent_turn_budget, 6,
+            "a child that states the switch alone keeps its parent's other keys"
+        );
+        assert_eq!(config.compaction.max_summary_tokens, 2048);
+    }
+
+    /// The mixed case: a child document that states the switch and another
+    /// key of the section, over a parent that states the switch the other
+    /// way and tunes a key the child does not state. The child's switch is
+    /// taken, in either direction; its own key is the child's; and the
+    /// section's other keys are replaced together, so the key the parent
+    /// tuned is back at its default.
+    #[test]
+    fn test_compaction_near_notice_stated_with_another_key_takes_both_and_replaces_the_rest() {
+        for (parents, childs) in [(false, true), (true, false)] {
+            let mut config = Config::default();
+            config
+                .merge_toml_str(&format!(
+                    "[compaction]\nnear_notice = {parents}\nrecent_turn_budget = 6\n"
+                ))
+                .expect("the parent document should merge");
+            assert_eq!(config.compaction.recent_turn_budget, 6);
+            config
+                .merge_toml_str(&format!(
+                    "[compaction]\nnear_notice = {childs}\nmax_summary_tokens = 2048\n"
+                ))
+                .expect("the child document should merge");
+
+            assert_eq!(
+                written_near_notice(&config),
+                Some(childs),
+                "the child's switch is taken over its parent's ({parents})"
+            );
+            assert_eq!(
+                config.compaction.max_summary_tokens, 2048,
+                "the child's own key is the child's"
+            );
+            assert_eq!(
+                config.compaction.recent_turn_budget,
+                CompactionRuntimeConfig::default().recent_turn_budget,
+                "a key the parent tuned and the child does not state is back at its default"
+            );
+        }
     }
 
     #[test]

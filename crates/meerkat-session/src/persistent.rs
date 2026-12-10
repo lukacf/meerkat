@@ -66242,6 +66242,11 @@ mod tests {
     /// answer them after a run and from a second service over the same
     /// stores. A build that names none keeps the document's, and a fork
     /// child starts without its source's.
+    ///
+    /// The module's builder writes a build's initial metadata entries into
+    /// the session it builds, as the agent factory does, so these rows hold
+    /// the service's half. The factory's own write is held by the rows of
+    /// the surfaces that build through it (JSON-RPC, REST, MCP, the CLI).
     mod session_labels_service {
         use super::*;
         use meerkat_core::service::SessionServiceTranscriptEditExt;
@@ -66331,8 +66336,8 @@ mod tests {
 
         /// The labels the list answers for `id`, or `None` when the list
         /// under `filter` does not return the session.
-        async fn listed_labels(
-            service: &Service,
+        async fn listed_labels<B: SessionAgentBuilder + 'static>(
+            service: &PersistentSessionService<B>,
             id: &SessionId,
             filter: Option<&BTreeMap<String, String>>,
         ) -> Option<BTreeMap<String, String>> {
@@ -66788,6 +66793,174 @@ mod tests {
                 head_canonical_stores(&directory),
             )
             .await;
+        }
+
+        /// A build that names an empty set of labels names none: the session
+        /// keeps the labels its document holds. No call of the service
+        /// clears a session's labels.
+        async fn an_empty_set_at_a_resume_keeps_the_documents_labels(stores: Stores) {
+            let service = service_over(&stores);
+            let named = labels(&[("env", "test"), ("team", "infra")]);
+            let id = service
+                .create_session(create_with(Some(&named)))
+                .await
+                .expect("create a session with labels")
+                .session_id;
+            committed_content_turn(&service, stores.1.as_ref(), &id, "What is on the calendar?")
+                .await;
+            service
+                .discard_live_session(&id)
+                .await
+                .expect("stop the live session");
+
+            let stored = service
+                .load_authoritative_session(&id)
+                .await
+                .expect("load the stored session")
+                .expect("the session is stored");
+            let mut resume = resume_request(stored);
+            resume.labels = Some(BTreeMap::new());
+            service
+                .create_session(resume)
+                .await
+                .expect("resume the session under an empty set of labels");
+            assert_answers(&service, &id, &named, "resumed under an empty set").await;
+            committed_content_turn(&service, stores.1.as_ref(), &id, "And tomorrow?").await;
+            assert_answers(&service, &id, &named, "after a run of the resumed session").await;
+        }
+
+        #[tokio::test]
+        async fn an_empty_set_at_a_resume_keeps_the_documents_labels_whole_blob() {
+            an_empty_set_at_a_resume_keeps_the_documents_labels(whole_blob_stores()).await;
+        }
+
+        #[tokio::test]
+        async fn an_empty_set_at_a_resume_keeps_the_documents_labels_head_canonical() {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            an_empty_set_at_a_resume_keeps_the_documents_labels(head_canonical_stores(&directory))
+                .await;
+        }
+
+        /// A build may carry an entry of its own under the labels key. Under
+        /// a create that names no labels it is the session's labels: the
+        /// builder writes it into the document, and the list, a filtered
+        /// list and the read answer it before and after a run.
+        async fn a_builds_own_entry_under_the_labels_key_is_the_sessions_labels(stores: Stores) {
+            let service = service_over(&stores);
+            let named = labels(&[("env", "test"), ("team", "infra")]);
+            let mut req = create_with(None);
+            req.build
+                .get_or_insert_with(Default::default)
+                .initial_metadata_entries
+                .insert(
+                    SESSION_LABELS_KEY.to_string(),
+                    serde_json::to_value(&named).expect("labels as a metadata entry"),
+                );
+            let id = service
+                .create_session(req)
+                .await
+                .expect("create a session whose build carries the entry")
+                .session_id;
+            assert_answers(&service, &id, &named, "created, before any run").await;
+            committed_content_turn(&service, stores.1.as_ref(), &id, "What is on the calendar?")
+                .await;
+            assert_answers(&service, &id, &named, "after a run").await;
+        }
+
+        #[tokio::test]
+        async fn a_builds_own_entry_under_the_labels_key_is_the_sessions_labels_whole_blob() {
+            a_builds_own_entry_under_the_labels_key_is_the_sessions_labels(whole_blob_stores())
+                .await;
+        }
+
+        #[tokio::test]
+        async fn a_builds_own_entry_under_the_labels_key_is_the_sessions_labels_head_canonical() {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            a_builds_own_entry_under_the_labels_key_is_the_sessions_labels(head_canonical_stores(
+                &directory,
+            ))
+            .await;
+        }
+
+        /// Every durable fork entry point commits a child without its
+        /// source's labels: the service's own forks (at a message, with a
+        /// replacement) and the forks made of a mob member's session (to a
+        /// target, at a turn boundary, under a planned identity). The source
+        /// keeps its labels. The source's document is given its labels
+        /// directly, so the row holds the fork alone.
+        #[tokio::test]
+        async fn every_fork_entry_commits_a_child_without_its_sources_labels() {
+            let (service, _store, runtime_store, source_id) = transcript_edit_fixture().await;
+            seed_fork_source_execution(
+                &service,
+                &runtime_store,
+                &source_id,
+                Some(populated_fork_source_build_state()),
+            )
+            .await;
+            let named = labels(&[("env", "test"), ("team", "infra")]);
+            let source = service
+                .load_authoritative_session_base(&source_id)
+                .await
+                .expect("load the source")
+                .expect("the source is stored");
+            let source = mutate_test_session(source, "labels", |source| {
+                source.set_metadata(
+                    SESSION_LABELS_KEY,
+                    serde_json::to_value(&named).expect("labels as a metadata entry"),
+                );
+            });
+            runtime_store
+                .commit_session_snapshot(
+                    &PersistentSessionService::<DummyBuilder>::runtime_id_for_session(&source_id),
+                    meerkat_runtime::store::SerializedSessionSnapshot {
+                        session_snapshot: serde_json::to_vec(&source)
+                            .expect("serialize the source")
+                            .into(),
+                    },
+                )
+                .await
+                .expect("commit the source with its labels");
+            let one_label = labels(&[("env", "test")]);
+            assert_eq!(
+                listed_labels(&service, &source_id, Some(&one_label))
+                    .await
+                    .as_ref(),
+                Some(&named),
+                "the source is listed under its labels before any fork"
+            );
+
+            for entry in ForkEntry::ALL {
+                let child = fork_through(&service, &source_id, entry)
+                    .await
+                    .unwrap_or_else(|error| panic!("{entry:?} forks: {error}"));
+                let stored_child = service
+                    .load_authoritative_session_base(&child)
+                    .await
+                    .expect("load the child")
+                    .expect("the child is committed");
+                assert!(
+                    !stored_child.metadata().contains_key(SESSION_LABELS_KEY),
+                    "{entry:?}: the child's document holds no labels"
+                );
+                assert_eq!(
+                    listed_labels(&service, &child, None).await,
+                    Some(BTreeMap::new()),
+                    "{entry:?}: the child is listed without its source's labels"
+                );
+                assert_eq!(
+                    listed_labels(&service, &child, Some(&one_label)).await,
+                    None,
+                    "{entry:?}: a filter on the source's labels does not return the child"
+                );
+                assert_eq!(
+                    listed_labels(&service, &source_id, Some(&one_label))
+                        .await
+                        .as_ref(),
+                    Some(&named),
+                    "{entry:?}: the source keeps its labels"
+                );
+            }
         }
 
         /// A create that names no labels, or an empty set, writes no labels

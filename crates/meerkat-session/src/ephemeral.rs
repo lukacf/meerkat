@@ -9669,11 +9669,19 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
             .build
             .as_ref()
             .and_then(|build| build.resume_session.as_ref());
-        // A session built from a stored document under no labels of its
-        // create keeps the document's, and its live read answers them.
-        let labels = match named_labels {
-            Some(named) => named,
-            None => resumed_session
+        // Under a create that names no labels the session's are what its
+        // build gives its document: the build's own entry under the labels
+        // key when it carries one, and otherwise the labels of the stored
+        // document it builds from. The live read answers the same.
+        let builds_own_entry = req.build.as_ref().and_then(|build| {
+            build
+                .initial_metadata_entries
+                .get(crate::SESSION_LABELS_KEY)
+        });
+        let labels = match (named_labels, builds_own_entry) {
+            (Some(named), _) => named,
+            (None, Some(entry)) => crate::labels_from_entry(entry),
+            (None, None) => resumed_session
                 .map(|session| crate::labels_from_metadata(session.metadata()))
                 .unwrap_or_default(),
         };

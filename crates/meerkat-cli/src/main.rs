@@ -36407,6 +36407,54 @@ default_model = "gemma"
         }
     }
 
+    /// `--label` on `run`, with and without `--resume`: each occurrence is
+    /// one `key=value` pair, split at its first `=`, and a value without
+    /// `=` is refused by the parser.
+    #[test]
+    fn test_run_parses_its_label_flags() {
+        let parsed = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args.iter().copied()).expect("run should parse");
+            match cli.command.expect("test invocation parses a subcommand") {
+                Commands::Run { resume, labels, .. } => (resume, labels),
+                _ => unreachable!("expected run command"),
+            }
+        };
+        let pair = |key: &str, value: &str| (key.to_string(), value.to_string());
+
+        assert_eq!(
+            parsed(&[
+                "rkat",
+                "run",
+                "Reply briefly.",
+                "--label",
+                "env=dev",
+                "--label",
+                "expr=a=b",
+            ]),
+            (None, vec![pair("env", "dev"), pair("expr", "a=b")])
+        );
+        assert_eq!(
+            parsed(&[
+                "rkat",
+                "run",
+                "Reply briefly.",
+                "--resume",
+                "last",
+                "--label",
+                "tier=gold",
+            ]),
+            (Some("last".to_string()), vec![pair("tier", "gold")])
+        );
+        assert_eq!(
+            parsed(&["rkat", "run", "Reply briefly.", "--resume", "last"]),
+            (Some("last".to_string()), Vec::new())
+        );
+        assert!(
+            Cli::try_parse_from(["rkat", "run", "Reply briefly.", "--label", "env"]).is_err(),
+            "a label without `=` is refused"
+        );
+    }
+
     #[test]
     fn test_canonical_commands_parse() {
         let session_cli =

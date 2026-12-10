@@ -272,7 +272,8 @@ them.
      every build of a mob member writes the member's labels, and a session
      continued after a restart over JSON-RPC (`turn/start`), REST
      (`POST /sessions/{id}/messages`) or MCP (`meerkat_resume`), which name
-     none, keeps its own.
+     none, keeps its own. No call clears a session's labels: an empty set
+     is not a request to remove them.
   3. A fork child starts without labels: `session/fork_at`,
      `session/fork_replace` and a mob member's rewind copy the transcript
      and not the labels of the session they fork. The child of a member is
@@ -281,7 +282,9 @@ them.
      the source's.
   4. REST's `GET /sessions` reads its `label` query, once or repeated
      (`?label=env%3Dprod&label=team%3Dinfra`). Since 0.4.1 a request that
-     carried a `label` pair answered 400 before the filter was read.
+     carried a `label` pair answered 400 before the filter was read. The
+     list returns the sessions that carry every pair, so a key named with
+     two different values answers 400.
 
   A session created with labels by 0.8.11 through 0.9.22 has none stored,
   and this change cannot bring them back: the list answers none for it and

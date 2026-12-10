@@ -341,7 +341,9 @@ async fn attention_bound_to_a_member_goes_to_the_newest_session_with_its_labels(
         ("agent_identity".to_string(), "planner".to_string()),
     ]);
     let older = fixture.session_with_labels(&member).await;
-    // The two sessions are told apart by when they were created.
+    // The two sessions are told apart by when they were created. Every
+    // store keeps a session's creation time to the millisecond or finer (the
+    // SQLite catalog in milliseconds), so 50 ms apart is two times.
     tokio::time::sleep(Duration::from_millis(50)).await;
     let newer = fixture.session_with_labels(&member).await;
 

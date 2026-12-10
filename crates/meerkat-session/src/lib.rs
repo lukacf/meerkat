@@ -68,17 +68,30 @@ pub use staged_registry::{AdmissionOutcome, MaterializationStatus, StagedSession
 /// labels gives the session those in place of the ones it had; a build that
 /// names none leaves the document's as they are. A fork child starts without
 /// its source's.
+///
+/// A build may carry an entry of its own under this key among its initial
+/// metadata entries. The labels a create names take that entry's place.
+/// Under a create that names none the build's entry stands: the builder
+/// writes it into the document, and the session's live read answers it.
 pub const SESSION_LABELS_KEY: &str = "session_labels";
 
 /// The labels `metadata` holds under [`SESSION_LABELS_KEY`]: none when the
-/// key is absent, and none, with a warning in the log, when its value is not
-/// a map of strings.
+/// key is absent, and otherwise what [`labels_from_entry`] reads of its
+/// value.
 pub(crate) fn labels_from_metadata(
     metadata: &serde_json::Map<String, serde_json::Value>,
 ) -> std::collections::BTreeMap<String, String> {
-    let Some(value) = metadata.get(SESSION_LABELS_KEY) else {
-        return std::collections::BTreeMap::new();
-    };
+    metadata
+        .get(SESSION_LABELS_KEY)
+        .map(labels_from_entry)
+        .unwrap_or_default()
+}
+
+/// The labels a value stored under [`SESSION_LABELS_KEY`] holds: none, with
+/// a warning in the log, when it is not a map of strings.
+pub(crate) fn labels_from_entry(
+    value: &serde_json::Value,
+) -> std::collections::BTreeMap<String, String> {
     match serde_json::from_value(value.clone()) {
         Ok(labels) => labels,
         Err(error) => {

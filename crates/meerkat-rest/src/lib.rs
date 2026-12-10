@@ -6917,7 +6917,10 @@ async fn create_session_inner(
 
 /// Parse repeatable `label` query params into a `BTreeMap`.
 ///
-/// Each param is expected as `key=value`. Returns an error for params without `=`.
+/// Each param is `key=value`, split at its first `=`: a value may hold `=`
+/// and may be empty. A param without `=` is refused. The filter returns the
+/// sessions that carry every pair, so a key named with two different values
+/// can match none and is refused too; the same pair named twice is one pair.
 fn parse_label_filters(
     raw: Option<Vec<String>>,
 ) -> Result<Option<BTreeMap<String, String>>, String> {
@@ -6925,12 +6928,22 @@ fn parse_label_filters(
         Some(l) if !l.is_empty() => l,
         _ => return Ok(None),
     };
-    let mut map = BTreeMap::new();
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
     for s in labels {
         let (k, v) = s
             .split_once('=')
             .ok_or_else(|| format!("malformed label filter, expected key=value: {s}"))?;
-        map.insert(k.to_string(), v.to_string());
+        match map.get(k) {
+            Some(first) if first.as_str() != v => {
+                return Err(format!(
+                    "malformed label filter, `{k}` is named with two values: {first} and {v}"
+                ));
+            }
+            Some(_) => {}
+            None => {
+                map.insert(k.to_string(), v.to_string());
+            }
+        }
     }
     Ok(if map.is_empty() { None } else { Some(map) })
 }
@@ -21005,10 +21018,24 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
 
         let temp = TempDir::new().unwrap();
         let labels = json!({"env": "test", "team": "infra"});
+        // Both hosts are loaded in one named realm, so the second reads what
+        // the first stored.
+        let mut bootstrap = RuntimeBootstrap::default();
+        bootstrap.realm.selection = RealmSelection::Explicit {
+            realm_id: "session-labels".to_string(),
+        };
+        bootstrap.realm.state_root = Some(temp.path().join("realms"));
+        bootstrap.context.context_root = Some(temp.path().to_path_buf());
+        bootstrap.context.user_config_root = Some(temp.path().join("user"));
 
-        let mut first = AppState::load_from(temp.path().to_path_buf())
-            .await
-            .unwrap();
+        let mut first = AppState::load_from_with_bootstrap(
+            temp.path().to_path_buf(),
+            bootstrap.clone(),
+            false,
+            test_credential_store(temp.path()),
+        )
+        .await
+        .unwrap();
         first.llm_client_override = Some(Arc::new(MockLlmClient));
         let app = router(first.clone());
         let (status, created) = rest_post(
@@ -21027,9 +21054,14 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
         unregister_runtime_sessions_for_shutdown(&first).await;
         drop(first);
 
-        let mut second = AppState::load_from(temp.path().to_path_buf())
-            .await
-            .unwrap();
+        let mut second = AppState::load_from_with_bootstrap(
+            temp.path().to_path_buf(),
+            bootstrap,
+            false,
+            test_credential_store(temp.path()),
+        )
+        .await
+        .unwrap();
         second.llm_client_override = Some(Arc::new(MockLlmClient));
         let app = router(second.clone());
         assert_answers(&app, &session_id, &labels, "a host loaded again").await;
@@ -21098,6 +21130,86 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
                     "{uri}: the refusal names the malformed filter: {text}"
                 );
             }
+        }
+    }
+
+    /// The values a `label` pair may take. A pair is split at its first `=`,
+    /// so a value may hold `=`; a value may be empty; an empty key names a
+    /// label with an empty key. The same pair named twice is one pair. The
+    /// list returns the sessions that carry every pair, so a key named with
+    /// two different values can match none and answers 400.
+    #[tokio::test]
+    async fn test_list_sessions_label_filter_edge_values() {
+        let temp = TempDir::new().unwrap();
+        let mut state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        state.llm_client_override = Some(Arc::new(MockLlmClient));
+        let app = router(state.clone());
+
+        let mut created = Vec::new();
+        for (name, labels) in [
+            ("expression", json!({"env": "test", "expr": "a=b"})),
+            ("blank", json!({"env": "test", "blank": ""})),
+            ("plain", json!({"env": "test"})),
+        ] {
+            let (status, answer) = rest_post(
+                &app,
+                "/sessions",
+                json!({"prompt": "Reply briefly.", "labels": labels}),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "the create of {name} failed: {answer}"
+            );
+            created.push((name, answer["session_id"].as_str().unwrap().to_string()));
+        }
+        // The names of the created sessions a list returns, in name order.
+        let returned = |payload: &Value| {
+            let mut names: Vec<&str> = created
+                .iter()
+                .filter(|(_, id)| {
+                    payload["sessions"].as_array().is_some_and(|sessions| {
+                        sessions
+                            .iter()
+                            .any(|session| session["session_id"] == id.as_str())
+                    })
+                })
+                .map(|(name, _)| *name)
+                .collect();
+            names.sort_unstable();
+            names
+        };
+
+        for (query, expected) in [
+            ("label=expr%3Da%3Db", vec!["expression"]),
+            ("label=blank%3D", vec!["blank"]),
+            ("label=%3Dv", vec![]),
+            (
+                "label=env%3Dtest&label=env%3Dtest",
+                vec!["blank", "expression", "plain"],
+            ),
+            ("label=env%3Dtest&label=expr%3Da%3Db", vec!["expression"]),
+        ] {
+            let (status, payload) = rest_request(&app, "GET", &format!("/sessions?{query}")).await;
+            assert_eq!(status, StatusCode::OK, "{query}: {payload}");
+            assert_eq!(returned(&payload), expected, "{query}: {payload}");
+        }
+
+        for query in [
+            "label=env%3Dtest&label=env%3Dprod",
+            "label=env%3Dprod&label=expr%3Da%3Db&label=env%3Dtest",
+        ] {
+            let (status, payload) = rest_request(&app, "GET", &format!("/sessions?{query}")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {payload}");
+            assert!(
+                payload
+                    .to_string()
+                    .contains("`env` is named with two values"),
+                "{query}: the refusal names the key: {payload}"
+            );
         }
     }
 

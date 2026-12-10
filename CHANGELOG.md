@@ -712,8 +712,10 @@ them.
   transcript's revision and message count of every session whose document it
   has verified, apart from the documents it keeps and outside their bounds,
   so such a read loads no document unless the session's committed document
-  has changed since. SQLite and JSONL realms were not affected: their
-  runtime store answers the comparison itself.
+  has changed since. A session the service forgets (a discard, an archive)
+  no longer leaves its committed document among the 64 the service keeps.
+  SQLite and JSONL realms were not affected: their runtime store answers the
+  comparison itself.
 
 - WorkGraph waits: at a wait's deadline, a holder that its claim names by
   the session owner key of a mob member's session is woken as that member,

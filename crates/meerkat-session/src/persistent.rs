@@ -7120,6 +7120,13 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .shift_remove(session_id);
     }
 
+    /// The service forgets a session (a discard, an archive, a live session
+    /// lost to a failed commit): nothing it kept of the session's committed
+    /// document stays, neither the document nor its transcript facts.
+    fn forget_whole_blob_session_state(&self, session_id: &SessionId) {
+        self.forget_whole_blob_body(session_id);
+    }
+
     fn forget_whole_blob_body(&self, session_id: &SessionId) {
         self.forget_whole_blob_transcript_facts(session_id);
         self.whole_blob_bodies
@@ -11743,7 +11750,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         if discarded {
             self.checkpointer_gates.lock().await.remove(id);
             self.live_checkpointers.lock().await.remove(id);
-            self.forget_whole_blob_transcript_facts(id);
+            self.forget_whole_blob_session_state(id);
             self.note_live_authority_advanced(id);
         }
         Ok(discarded)
@@ -11776,7 +11783,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         }
         self.checkpointer_gates.lock().await.remove(id);
         self.live_checkpointers.lock().await.remove(id);
-        self.forget_whole_blob_transcript_facts(id);
+        self.forget_whole_blob_session_state(id);
         self.note_live_authority_advanced(id);
         Ok(())
     }
@@ -12091,7 +12098,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .await;
         self.checkpointer_gates.lock().await.remove(id);
         self.live_checkpointers.lock().await.remove(id);
-        self.forget_whole_blob_transcript_facts(id);
+        self.forget_whole_blob_session_state(id);
     }
 
     pub async fn dispatch_external_tool_call(
@@ -20468,7 +20475,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             drop(gate_guard.take());
             self.checkpointer_gates.lock().await.remove(id);
             self.live_checkpointers.lock().await.remove(id);
-            self.forget_whole_blob_transcript_facts(id);
+            self.forget_whole_blob_session_state(id);
 
             match (&live_result, write_document || retire_runtime) {
                 // At least one side had the session - success. A realized machine
@@ -21221,7 +21228,7 @@ impl<B: SessionAgentBuilder + 'static> SessionService for PersistentSessionServi
                         // materialization and these actor-owned sidecars.
                         self.checkpointer_gates.lock().await.remove(&id);
                         self.live_checkpointers.lock().await.remove(&id);
-                        self.forget_whole_blob_transcript_facts(&id);
+                        self.forget_whole_blob_session_state(&id);
                         self.note_live_authority_advanced(&id);
                     }
                     return Err(error.with_settlement_failures(failures));
@@ -40865,6 +40872,51 @@ mod tests {
             view.state.message_count,
             committed.messages().len(),
             "the read answers the document that was committed when it came"
+        );
+    }
+
+    /// The service forgets a session: its committed document is no longer
+    /// kept either, and a later read of the session loads it from the store.
+    #[tokio::test]
+    async fn the_document_of_a_forgotten_session_is_not_kept() {
+        let service = Arc::new(PersistentSessionService::new(
+            DummyBuilder,
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::new(InMemoryRuntimeStore::new()),
+            memory_blob_store(),
+        ));
+        let seed = service
+            .save_normalized_session(recoverable_store_row())
+            .await
+            .unwrap();
+        let id = seed.id().clone();
+        service.create_session(resume_request(seed)).await.unwrap();
+        service
+            .live_session_authority_with(&id, LiveAuthorityObservation::Published)
+            .await
+            .expect("the question answers");
+        assert!(
+            service.cached_whole_blob_body(&id).is_some(),
+            "a question that read the committed document kept it"
+        );
+
+        service
+            .discard_live_session(&id)
+            .await
+            .expect("the service forgets the session");
+        assert!(
+            service.cached_whole_blob_body(&id).is_none(),
+            "a forgotten session's document is not kept"
+        );
+
+        let view = SessionService::read(service.as_ref(), &id)
+            .await
+            .expect("the session is read from the store");
+        assert_eq!(view.state.session_id, id);
+        assert!(
+            service.cached_whole_blob_body(&id).is_some(),
+            "the read loaded the document from the store"
         );
     }
 

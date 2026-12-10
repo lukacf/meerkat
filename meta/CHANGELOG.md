@@ -116,6 +116,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     the host gives the item to both, and otherwise only that a wait on the
     item ended.
 
+- Grant gates and identity tools: a member whose profile both denies an
+  identity tool and puts it behind a grant (`tools.deny` and
+  `tools.grant_gated` name the same identity tool) is now built, and the
+  deny wins (the tool is not offered and a call of it is refused
+  `access_denied`), where its build was refused before (`'<tool>' is
+  grant-gated, but the build's tool policy refuses it`). A member whose
+  profile gates an identity tool on a launch that offers no identity tool
+  is built now too, where its build was refused before (`... but no tool
+  source of this build provides it`): no identity tool is offered and a
+  call of the name is answered `tool_not_found`. Both come with the change
+  under Fixed for a member whose own profile puts an identity tool behind a
+  grant.
 - Python and TypeScript SDKs: the declared type of
   `DecisionAttestation.presentation` is the typed `DecisionPresentation` or
   the mapping (Python `DecisionPresentation | dict[str, Any] | None`,

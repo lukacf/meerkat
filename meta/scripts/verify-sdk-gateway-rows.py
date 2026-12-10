@@ -28,7 +28,9 @@ other:
   file as well;
 - a named case exists: a Python case is a test function of its file, a
   TypeScript case is a test title in one of the check's files, and every
-  named file holds at least one named case.
+  named file holds at least one named case. A case of a parametrized Python
+  test carries its parameter in brackets, as its test id does
+  (``test_x[first]``); the function is what is looked up, not the parameter.
 
 A file is judged by its text, not by what it runs: the JSON file's class
 ``no_gateway_row`` is for a file that names the variable and starts no
@@ -227,8 +229,10 @@ def check(meta: Path) -> tuple[list[str], str]:
             continue
         text = (tests / file).read_text(encoding="utf-8")
         for case in cases:
-            if not re.search(rf"^\s*(?:async\s+)?def {re.escape(case)}\(", text, flags=re.M):
-                problems.append(f"python: {file} defines no test {case}, which _GATEWAY_CASES names")
+            # The case of a parametrized test names its parameter in brackets.
+            function = case.split("[", 1)[0]
+            if not re.search(rf"^\s*(?:async\s+)?def {re.escape(function)}\(", text, flags=re.M):
+                problems.append(f"python: {file} defines no test {function}, which _GATEWAY_CASES names")
     parts.append(_summary("python", readers, cases_of, sum(len(cases) for cases in cases_of.values()), listed["python"]))
 
     tests = meta / TYPESCRIPT_TESTS
@@ -278,7 +282,10 @@ def _base() -> dict:
     reader = 'import os\n_GATEWAY_BIN = os.environ.get("META_GATEWAY_BIN", "")\n\n\ndef {name}():\n    pass\n'
     return {
         "python": {
-            "test_named_real_gateway.py": reader.format(name="test_one"),
+            "test_named_real_gateway.py": (
+                reader.format(name="test_one")
+                + '\n\n@pytest.mark.parametrize("kind", ["first", "second"])\ndef test_each(kind):\n    pass\n'
+            ),
             "test_listed_real_gateway.py": reader.format(name="test_two"),
             # Reaches the gateway by another module's name for the variable.
             "test_through_import.py": (
@@ -287,7 +294,7 @@ def _base() -> dict:
             "live/test_deep.py": reader.format(name="test_four"),
             "test_plain.py": "def test_five():\n    pass\n",
         },
-        "cases": {"test_named_real_gateway.py": ("test_one",)},
+        "cases": {"test_named_real_gateway.py": ("test_one", "test_each[first]", "test_each[second]")},
         "typescript": {
             "named-real-gateway.test.ts": (
                 'const gateway = process.env.META_RPC_GATEWAY_BIN;\nit("does the thing", { skip: !gateway }, () => {});\n'
@@ -379,6 +386,9 @@ def _defects() -> list[tuple[str, callable, str]]:
     def case_not_defined(spec):
         spec["cases"] = {"test_named_real_gateway.py": ("test_one", "test_renamed_away")}
 
+    def parametrized_case_not_defined(spec):
+        spec["cases"] = {"test_named_real_gateway.py": ("test_one", "test_each_gone[first]")}
+
     def no_case(spec):
         spec["cases"] = {"test_named_real_gateway.py": ()}
 
@@ -439,6 +449,8 @@ def _defects() -> list[tuple[str, callable, str]]:
         ("an entry has another key", extra_key, "must hold exactly `class` and `reason`"),
         ("a Python named case is not a test of its file", case_not_defined,
          "python: test_named_real_gateway.py defines no test test_renamed_away"),
+        ("a parametrized Python named case whose function is not a test of its file", parametrized_case_not_defined,
+         "python: test_named_real_gateway.py defines no test test_each_gone, which"),
         ("a Python named file has no case", no_case, "python: test_named_real_gateway.py is in _GATEWAY_CASES with no case"),
         ("a Python named file does not exist", named_file_gone,
          "python: test_absent_real_gateway.py is named (_GATEWAY_CASES in sdk/python/tests/conftest.py) and does not exist"),
@@ -471,7 +483,7 @@ def selftest() -> int:
         if problems:
             failures.append(f"the consistent tree drew {len(problems)} report(s): {problems}")
         expected = (
-            "Meta SDK gateway rows: python: 4 test files reach a gateway, 1 named with 1 cases, 3 listed "
+            "Meta SDK gateway rows: python: 4 test files reach a gateway, 1 named with 3 cases, 3 listed "
             "(1 own_runner, 2 not_named_yet); typescript: 3 test files reach a gateway, 1 named with 1 cases, "
             "2 listed (1 no_gateway_row, 1 not_named_yet)"
         )

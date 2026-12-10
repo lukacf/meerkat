@@ -728,9 +728,26 @@ async def test_the_steps_of_the_previous_versions_start_suspend_the_updates_own_
 
 
 # The three rows below judge the allowances by what becomes of the update, not
-# by a count of looks, so a slow host cannot hide a change of the code: each
-# start would end in readiness, at a time that only a wrong wait lasts to, or
-# that only the right one does.
+# by a count of looks: each start would end in readiness, at a time that only a
+# wrong wait lasts to, or that only the right one does. The first two also
+# hold when the update ended, on the row's own loop clock: a wrong wait that
+# ends in the same words, later, is told apart too.
+
+def timed_starts(manager, monkeypatch):
+    """The loop and its clock at each start, read before the fixture's start runs.
+
+    The fixture arms its timers inside its start, so none of them can fire
+    before that reading plus the timer's own delay.
+    """
+    loop, began, start = asyncio.get_running_loop(), [], manager.start
+
+    async def timed_start(definition):
+        began.append(loop.time())
+        return await start(definition)
+
+    monkeypatch.setattr(manager, "start", timed_start)
+    return loop, began
+
 
 async def test_the_allowance_of_the_previous_versions_start_is_a_cap(background, monkeypatch, unflushed_writes):
     service, directory, target, old, private, identity, manager, _ = background
@@ -740,42 +757,55 @@ async def test_the_allowance_of_the_previous_versions_start_is_a_cap(background,
     # The candidate reports nothing. The previous version reports steps for
     # 4.5 s and would then be ready. Its start limit and its whole allowance
     # end 2.8 s after its start, so it is not waited for. A wait without a cap
-    # on that allowance is still there at 4.5 s and puts it back; so is one
-    # that never counts the allowance as used, and suspends for it again at
-    # every look the start limit has left.
+    # on that allowance stays suspended for as long as steps are reported; so
+    # does one that never counts the allowance as used, and suspends for it
+    # again at every look the start limit has left.
     manager.steps_end_after = 4.5
     manager.behaviors = ["ack-only", "following-then-ready"]
+    loop, began = timed_starts(manager, monkeypatch)
     with pytest.raises(RuntimeError, match="needs recovery"):
         await asyncio.wait_for(services.update_background(directory, manager, "update", update_id=identity), 60)
+    ended = loop.time()
     result = read_receipt(directory)
     assert result["update"]["status"] == "recovery-needed" and result["build_id"] == old["build_id"]
     assert manager.starts == [service.implementation.identity, old["build_id"]]
     assert manager.stops == [service.implementation.identity, old["build_id"]]
     assert (target / ".env").read_bytes() == private
+    # The previous version was given up while it still reported steps. A wait
+    # that stays suspended can end only after they end, and what it finds
+    # then, with its start limit long past, can be this same outcome.
+    assert ended < began[1] + manager.steps_end_after
 
 
 async def test_pending_admission_after_steps_is_waited_for_by_the_shared_allowance_once(
         background, monkeypatch, unflushed_writes):
     service, directory, target, old, private, identity, manager, _ = background
-    monkeypatch.setattr(services, "SERVICE_START_TIMEOUT", .6)
+    # A start limit of several looks: with a shorter one, a wait that does not
+    # settle is told apart only while one look is quicker than what the limit
+    # leaves.
+    monkeypatch.setattr(services, "SERVICE_START_TIMEOUT", 2)
     monkeypatch.setattr(services, "SERVICE_PENDING_MAX_WAIT", 3.2)
-    monkeypatch.setattr(services, "SERVICE_UPDATE_TIMEOUT", 10)
+    monkeypatch.setattr(services, "SERVICE_UPDATE_TIMEOUT", 14)
     # The candidate reports nothing and leaves the shared allowance whole. The
     # previous version reports steps for 0.2 s; then the admission of its
-    # agents is pending, and would end in readiness 5.5 s after its start. The
-    # wait ends 4.0 s after the start: the steps' 0.2 s, the shared allowance
-    # and the start limit. A wait that goes on with what the steps had left of
-    # their own allowance when pending admission takes over lasts 7.0 s, and
-    # puts the previous version back.
+    # agents is pending, and would end in readiness 7.5 s after its start. The
+    # wait ends 5.4 s after the start: the steps' 0.2 s, the shared allowance
+    # and the start limit. A wait that does not settle the steps' allowance
+    # when pending admission takes over suspends for the shared allowance a
+    # second time, is still there at 7.5 s and puts the previous version back.
     manager.steps_end_after = .2
-    manager.admission_ends_after = 5.3
+    manager.admission_ends_after = 7.3
     manager.behaviors = ["ack-only", "following-then-pending"]
+    loop, began = timed_starts(manager, monkeypatch)
     with pytest.raises(RuntimeError, match="needs recovery"):
         await asyncio.wait_for(services.update_background(directory, manager, "update", update_id=identity), 60)
+    ended = loop.time()
     result = read_receipt(directory)
     assert result["update"]["status"] == "recovery-needed" and result["build_id"] == old["build_id"]
     assert manager.starts == [service.implementation.identity, old["build_id"]]
     assert manager.stops == [service.implementation.identity, old["build_id"]]
+    # The previous version was given up before its admission could end.
+    assert ended < began[1] + manager.steps_end_after + manager.admission_ends_after
 
 
 async def test_pending_admission_after_steps_still_suspends_the_updates_own_budget(

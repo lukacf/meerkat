@@ -2458,6 +2458,15 @@ def test_status_shows_the_step_only_of_the_units_own_supervisor_before_readiness
     module.write_private(operations.health_path, starting)
     operations.current = 'inactive'
     assert 'startup' not in operations.status()
+    # Nor is a record shown for a main process the manager names by no
+    # number: there is no process to follow, and the status is still an answer.
+    operations.current = 'active'
+    inspect = operations.inspect
+    with monkeypatch.context() as patch:
+        patch.setattr(operations, 'inspect', lambda receipt: {**inspect(receipt), 'MainPID': 'none'})
+        unnumbered = operations.status()
+    assert unnumbered['status'] == 'active' and unnumbered['ready'] is False and 'startup' not in unnumbered
+    assert operations.status()['startup'] == {'steps': 2, 'step': 'Starting the agent runtime.'}
     # Verified readiness shows no step, with a record or without one.
     operations.current = 'active'
     for record in (starting['startup'], None):

@@ -78,6 +78,9 @@ async def test_the_agents_key_pair_is_kept_under_the_root_the_builder_names(tmp_
         assert admitted.turn_ticket, admitted.turn_unavailable
 
     kept = _key_pairs(root / ".rkat" / "session_comms_identity")
-    assert len(kept) == 1, sorted(str(pair) for pair in kept)
+    assert len(kept) == 1, (
+        "key pair directories under the root the builder named: "
+        f"{sorted(str(pair) for pair in kept) or 'none'}"
+    )
     assert sorted(entry.name for entry in next(iter(kept)).iterdir()) == ["identity.key", "identity.pub"]
     assert _under_the_process_homes() == elsewhere, "the gateway kept a key pair outside the root it was given"

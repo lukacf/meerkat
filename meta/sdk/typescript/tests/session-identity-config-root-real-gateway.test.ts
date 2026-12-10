@@ -12,7 +12,7 @@
  */
 import { it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -54,12 +54,13 @@ external_addressable = true
       .build();
     await runtime.shutdown();
 
-    const kept = readdirSync(join(root, ".rkat", "session_comms_identity"));
-    assert.equal(kept.length, 1, kept.join(", "));
-    assert.deepEqual(
-      readdirSync(join(root, ".rkat", "session_comms_identity", kept[0])).sort(),
-      ["identity.key", "identity.pub"],
+    const keyPairs = join(root, ".rkat", "session_comms_identity");
+    const kept = existsSync(keyPairs) ? readdirSync(keyPairs) : [];
+    assert.equal(
+      kept.length, 1,
+      `key pair directories under the root the builder named: ${kept.join(", ") || "none"}`,
     );
+    assert.deepEqual(readdirSync(join(keyPairs, kept[0])).sort(), ["identity.key", "identity.pub"]);
     // Where a gateway without a root keeps the key pairs, on every platform.
     for (const home of ["home", "xdg_state_home", "localappdata"]) {
       assert.deepEqual(readdirSync(join(dir, home)), [], home);

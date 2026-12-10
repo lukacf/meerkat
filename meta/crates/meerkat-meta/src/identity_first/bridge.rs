@@ -17188,7 +17188,11 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    /// The clock is paused: it moves only while the first hop waits its
+    /// budget out, so the two further hops take no time however late the
+    /// row's thread runs, and a hop that armed the deadline again would
+    /// move the clock by a whole budget.
+    #[tokio::test(start_paused = true)]
     async fn serialized_round_trips_share_one_budget() {
         // The delivery path makes three or four serialized round trips; a
         // per-call timeout would cost a full budget each and make the

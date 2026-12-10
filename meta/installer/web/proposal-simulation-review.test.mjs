@@ -274,7 +274,7 @@ test('mounted saved multiline advisory normalizes atomically and keeps the previ
 
 async function acceptedCorrection(ui){
   await ui.generate();await ui.first(ui.instances[0]);
-  await ui.until(()=>ui.reviewPosts.length===1);await ui.generate();
+  await ui.until(()=>ui.reviewPosts.length===1);await ui.until(()=>[...ui.timers.values()].some(timer=>timer.delay===650));await ui.generate();
   const corrected=ui.instances.at(-1);await ui.first(corrected);
   await ui.until(()=>ui.text().includes('Sampled animation looks clear'));
   return {corrected,parent:structuredClone(ui.posts[0]),correction:structuredClone(ui.posts[1])};

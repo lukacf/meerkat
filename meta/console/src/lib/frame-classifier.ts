@@ -11,6 +11,7 @@ import { agentDisplayName, type AgentDirectory } from "../../../packages/console
 import { humanizeEnum } from "../../../packages/console-components/src/panel-kit/format";
 import { memberKickoffNotice, memberKickoffPhaseLabel } from "../../../packages/console-core/src/member-kickoff";
 import { memberReferenceKeys } from "../../../packages/console-core/src/member-ref";
+import { skillResolutionFailureWords } from "../../../packages/console-core/src/skill-resolution-failure";
 import { stripPeerTransportScaffold } from "./adapters";
 import { describeFailure, summarizeFailureData } from "./failure-summary";
 import { isOpenLoopNudge, quarantineVerdictWords } from "./memory-event-words";
@@ -1012,7 +1013,20 @@ function classifySystem(frame: ConsoleFrame, data: Data, who: FrameSegment): Par
       snippet: snippetOf(textValue(data.message) || textOf(data.reason)),
     };
   }
-  if (event === "skill_resolution_failed" || event === "model_fallback_target_failed" || event === "operation_observation_failed") {
+  if (event === "skill_resolution_failed") {
+    // Which skill, and why: the event's reason is typed and carries no
+    // sentence, so the words are made from its fields, as the transcript's are.
+    const failure = skillResolutionFailureWords(data);
+    return {
+      family: "system",
+      tone: "warn",
+      title: humanizeEnum(event),
+      verb: failure.verb,
+      segments: [who, ` ${failure.verb}`],
+      snippet: snippetOf(failure.reason),
+    };
+  }
+  if (event === "model_fallback_target_failed" || event === "operation_observation_failed") {
     return {
       family: "system",
       tone: "warn",

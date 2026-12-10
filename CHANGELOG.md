@@ -35,6 +35,34 @@ them.
 
 ## [Unreleased]
 
+### Breaking
+
+- **Rust hosts that write `GeminiProviderTag` in full, or match it field by
+  field:** `meerkat_core::lifecycle::run_primitive::GeminiProviderTag` gains
+  the public field `resolved_thinking_level`, an
+  `Option<GeminiResolvedThinkingLevel>`: the request-local thinking level
+  that the provider-neutral `reasoning_effort` writes on one request's own
+  copy of the tag for `xhigh` on Gemini 4 Hydrogen (see Added). A struct
+  literal that names every field no longer compiles until it names the new
+  one (`resolved_thinking_level: None`) or ends in `..Default::default()`,
+  and a pattern that names every field needs the new one or `..`; a literal
+  or a pattern that already ends that way is unaffected. Nothing serialized
+  changes: the field is never written to a wire form, a stored form or a
+  schema, a serialized tag that names it is refused as an unknown field, and
+  `GeminiThinkingLevel` keeps its four values. A custom LLM client that
+  reports a generateContent route on the Gemini API or on Vertex AI is
+  handed the level in this field and is the one to send it as
+  `thinkingLevel`; a client that reports no route is never handed it.
+
+- **Rust hosts matching `ToolCatalogLoadRejectedReason` exhaustively:**
+  `meerkat_core::ToolCatalogLoadRejectedReason` gains `HeldByAnotherSource`,
+  after the last variant already published, `TemporarilyUnavailable`. No
+  published variant moves. A match over this enum needs one more arm, or a
+  wildcard; the word reaches the model only through the tool's answer, as
+  `held_by_another_source` in a resolution of `tool_catalog_load`. It is the
+  reason for a name the session already holds a load of from another source
+  (see Fixed). The enum is in no wire schema and in no SDK type.
+
 ### Added
 
 - One controller restart is exercised with two recoveries at once: a turn
@@ -45,6 +73,48 @@ them.
   written, and that, once the member host records again, the member's
   refused run is reported once and no remote turn outcome is owed. Tests
   only; no product line changes.
+
+- Gemini 4 Hydrogen takes the `xhigh` reasoning effort. Google documents
+  four thinking levels for `gemini-4-hydrogen`: low, medium, high (its
+  default) and xhigh. A session, a turn or a mob profile that sets the
+  provider-neutral `reasoning_effort` to `xhigh` on that model is now sent
+  with `thinkingLevel: "xhigh"` on the Gemini API and on Vertex AI, and the
+  run reports the level as it reports any other. For Vertex AI the level is
+  documented for the model on Google Cloud's model page, while the API
+  reference's list of the field's values does not name it, and it is not
+  confirmed by a live request. If Google Cloud does not take the value, it
+  answers the request with an HTTP 400, which ends the turn as a provider
+  error that is not retried (`llm_failure`, `-32010` on JSON-RPC, with the
+  reason `llm_provider_error`, `provider_error_kind` `invalid_request` and
+  Google's message); choosing `high` avoids it. The level is chosen with
+  `reasoning_effort` only, on every surface that takes that setting (CLI,
+  JSON-RPC, REST, MCP, the Python, TypeScript and Web SDKs, mob profiles);
+  `models/catalog` lists it among the model's `reasoning_effort_levels`.
+  The Gemini `provider_tag` is not a way to choose it: its `thinking_level`
+  keeps the values `minimal`, `low`, `medium` and `high`, a tag that names
+  `xhigh` is still rejected when it is read, and the model's parameter
+  schema lists no `xhigh` for the tag. On the Code Assist backend, for
+  which Google publishes no thinking levels, `xhigh` on the model stays
+  refused as `unsupported_level` with `low`, `medium` and `high`. On GitHub
+  Copilot the level is never sent: the refusal's reason and list come from
+  the account's entry for the model, as for every level on that route
+  (`unsupported_level` with the levels the entry states among `low`,
+  `medium` and `high`; `supported_levels_unknown` or
+  `supported_levels_unavailable` when the entry states none or the
+  account's list is not loaded). A model fallback of a session at `xhigh`
+  skips a `gemini-4-hydrogen` target on either of those two routes. A turn
+  reasoning preference of `xhigh` is applied on the Gemini API and on
+  Vertex AI and recorded as not applied elsewhere. A turn that prefers
+  `xhigh` and falls back to `gemini-4-hydrogen` sends the retry itself
+  without it; the requests that follow on the target, in the same turn and
+  in later ones, are judged on the target's own route.
+  Nothing changes for a session that names no level (it sends no
+  thinking config, and the model thinks at its default) or for any other
+  Gemini model: `gemini-4-neon`, for which Google also documents `xhigh`,
+  keeps `low`, `medium` and `high`. For Rust hosts,
+  `GeminiResolvedThinkingLevel`, `GeminiThinkingLevel::from_effort_level`
+  and `GoogleBackendKind::documents_extended_thinking_levels` are new in
+  `meerkat-core` (see Breaking for the tag's new field).
 
 - `meerkat-auth-core` can say how far a failed refresh request got.
   `exchange_refresh_token_with_progress` sends the same request as
@@ -58,6 +128,17 @@ them.
   distinct-ID terminal history and verify rejection of malformed stored
   rotation receipts.
 
+- Python SDK: `MeerkatClient.present_decision` takes the generated
+  `DecisionPresentationRequest` of `meerkat.generated.types` beside the
+  mapping it took before, as the TypeScript client's `presentDecision`
+  already takes the generated type. The typed value is sent as the same
+  request a mapping sends, its `WireCanonicalPart` parts and its
+  `WirePresentationLink` as objects, with `link` and `max_part_bytes` left
+  out when they are `None`. Before this a typed value raised `TypeError`
+  when the request was encoded, because the client put the value itself
+  into the request. A mapping is sent as it is, as before. The client
+  checks neither form: the server answers for both.
+
 - RPC and Mob recovery controls verify that invalid host-constructed
   finite-routing state is refused and valid recovery remains accepted.
 
@@ -66,6 +147,32 @@ them.
 - The Ci transition-exclusivity audit limits MeerkatMachine's empty pair
   domains to 81 and neither-seen pairs to 6, using the completed Ci census.
   Deep limits remain unchanged.
+
+- Canonical TLC exclusivity checks evaluate proved guard prefixes before
+  unrelated bindings and order independent inputs by first guard use. The
+  compiler stays private to `xtask`; digest manifests and drift checks guard
+  the rescheduled companion, and failed checks retain exact inputs for
+  reproduction.
+
+- `meerkat-runtime`: mark the recovery fault-injection types
+  `RecoveryCandidateObservation` and `RecoveryCandidateHook` with `#[doc(hidden)]`.
+  These internal test-support helpers were introduced on main by #3526 and are
+  absent from published 0.9.22. Rust accessibility, fields, method signatures
+  and callback behavior are unchanged.
+
+- Web SDK (`@rkat/web`): an event whose `type` is outside the generated
+  inventory is refused with the SDK's `MeerkatError` and the code
+  `UNKNOWN_EVENT_TYPE`, the code the Python and TypeScript SDKs give the
+  same case. `Session.pollEvents()`, `Session.subscribe()`, a member's
+  `subscribe()`, `Mob.subscribeMemberEvents()` and `Mob.subscribeEvents()`
+  threw a plain `Error` for it, so a caller could tell it from another
+  refused frame only by the message text. The message is unchanged and the
+  value is still an `Error`. Its `name` is `MeerkatError` where it was
+  `Error`, so its string form starts with `MeerkatError:`. The read is
+  refused as before: the call still throws and returns no event. An event
+  without a `type`, and a `skills_resolved` or `skill_resolution_failed`
+  event whose payload fails its structural checks, still throw a plain
+  `Error` without a code.
 
 - A failed turn says in its typed reason when a sign-in has to be made
   again. When a turn's provider request fails on authentication and
@@ -113,6 +220,199 @@ them.
   field names with different payload types, including terminal-operation
   receipts. Distinct variant markers prevent TLC comparison errors without
   dropping samples; Rust kernels and stored formats are unchanged.
+
+- A token endpoint that answers a refused grant with a success status and
+  an OAuth `error` member is read as the refusal it carries. Such an answer
+  used to count as one that could not be decoded, so a refused refresh was
+  tried again at every use and never asked for a new sign-in. It is now a
+  token endpoint error with its status and code: a code the credential
+  lifecycle lists as permanent (`invalid_grant`, for one) requires a new
+  sign-in, and any other code is held as temporary, as the same code under
+  an error status is. This holds for every OAuth token request
+  (authorization code and refresh) of every provider. Only the code is kept
+  of such an answer.
+
+- On a GPT Live voice channel, a typed message no longer makes the previous
+  spoken request run again when the voice model then hands off with nothing
+  spoken. The voice model can create a delegation when the user has said
+  nothing since its previous delegation; the request handed to the member is
+  then that delegation's spoken request again, which is right while the
+  conversation is still about that request, and was also done when the user's
+  turn since then had been typed in the text chat. The member then did the
+  earlier spoken work a second time and the voice read its result out. A typed
+  turn now ends that: a delegation created after a typed turn is refused when
+  the user has spoken nothing since the previous delegation, like one on a
+  channel that has heard no request (nothing runs for it and the call
+  continues), and a request spoken after the typed turn runs once, as before.
+  Earlier releases with the public GPT Live channel are affected. Not covered,
+  so the earlier spoken request can still run again there: a reply that a
+  peer's message drove and that reached the voice as spoken commentary,
+  followed by a delegation with nothing spoken; a delegation created while a
+  typed turn is still running and none of its rows has been handed to the
+  voice channel yet (a row held behind the model's speech already counts); and
+  a delegation with nothing spoken where no turn was typed at all. Not covered
+  either: words the user spoke after the previous delegation and before a
+  typed turn are still handed to the member, as a request, by a delegation
+  created after the typed turn, whether the voice model had answered them
+  itself or they had joined the earlier request as the rest of its sentence.
+  In the other direction, when a typed turn's reply row arrives after the user
+  has spoken a newer request and that request's delegation was created, a
+  later delegation with nothing spoken is refused instead of running the newer
+  request again: nothing runs twice, and the user has to ask again. A refused
+  delegation gets no answer on the voice channel; how the voice model carries
+  on after one is not established.
+
+- On a GPT Live voice channel, words the user speaks later in a call no longer
+  count as the rest of an earlier request. When the voice model delegates what
+  the user has just said without having spoken since those words (the usual
+  shape of a delegation), the next thing the user said was treated as the rest
+  of that request if the voice model answered those words itself instead of
+  delegating them; if the job started for the earlier request was still
+  running or waiting to start, those words were also passed to it as part of
+  its request. There was no time limit, and a text turn in between changed
+  nothing, so the job could act on words that were not meant for it. Now only
+  the rest of the same sentence continues a request: words that begin more
+  than 1.6 s after the user's previous word ended, measured on the positions
+  the provider gives for the user's words, are a new turn. The voice model
+  answers that turn or delegates it as a request of its own, and none of it
+  reaches the earlier job. Words within that pause still join the request,
+  which is what carries on a request that was delegated at a pause in
+  mid-sentence. A transcript fragment without words (the transcriber can
+  deliver a lone space) is no word: it neither ends the sentence nor counts as
+  the user's previous word. A delegation that is refused for want of a request
+  now also ends an earlier request's continuation, as an accepted one does.
+  Earlier releases are affected. Not covered: words the user begins within
+  that pause of a delegated request still join that request, also when they
+  were meant as a new one, since a new request begun that quickly cannot be
+  told from the rest of the sentence; if a provider stream reported positions
+  that do not advance, the earlier behaviour would remain; when the user
+  pauses in the middle of a request for more than 1.6 s as those positions
+  measure it, or the provider's transcript drops more than 1.6 s of the user's
+  words there, the rest is a new turn, and the user may have to say it again;
+  a word of the delegated sentence that the provider delivers out of order,
+  after the first word of something the user said more than 1.6 s later, is
+  part of that later turn and does not join the request (no recording shows
+  that order); and words of the same sentence that are still in an unfinished
+  turn when the user speaks again after such a pause (the voice model said
+  nothing in between) do not join the request either, because a turn joins a
+  request whole or not at all.
+
+- A session that had loaded a tool from the catalog (`tool_catalog_load`) is
+  built again on a runtime registration that outlived its session's task.
+  Up to 0.9.22 that build was refused (`failed to install tool visibility
+  authority catalog`, the generated authority rejecting
+  `ReplaceDeferredToolAuthorityCatalog`) whenever the loaded tool was not
+  among the tools that could wait at the new build: a tool no dispatcher of
+  the build carried, such as one its server no longer listed or had not
+  listed yet; a tool the build held inline; a same-name tool of another
+  source. In 0.9.22 that includes a member built under `mode = "inline"` or
+  a pin of that tool (`[profiles.<name>.tools.discovery]`), the limit its
+  notes and the mobs guide name. The session could not be built again in
+  that process and built only after a restart. The same refusal, of
+  `ReplaceFilterToolAuthorityCatalog`, met a build whose session held a tool
+  filter or an inherited tool ceiling that names a tool the build did not
+  mount. The first step of a build now extends both authority catalogs from
+  what the registration holds before it replaces them, and takes the
+  registration's names first, as each model-call boundary already did. The
+  restore of the stored tool visibility, which follows that step, now takes
+  the loads the registration holds before the tools the build mounts. A
+  name the registration holds keeps the identity it was witnessed with, so
+  the build is not refused for it and a same-name tool of another source
+  does not take its place: that tool is not offered to the session and is
+  never the loaded one. A loaded tool the build holds inline is sent with
+  every request. One that no tool of the build carries is not offered, and
+  is offered again without a second load once a boundary mounts it. Only
+  recovery paths leave such a registration (a session task that ended by a
+  fault, a failed hot-swap rollback, a restore over a registration without
+  an owner), and the build step and the guard are in the source since
+  0.9.0. Three refusals of this kind remain. A registration kept after its
+  session's task ended by a fault inside a turn that carried an allow list
+  of tools (`allowed_tools`), or after a turn that could not clear its
+  list, still holds that list, and a build whose tools lack one of its
+  names is refused, the generated authority rejecting
+  `ReplaceFilterToolAuthorityCatalog`, until the process is restarted or a
+  build mounts every tool of the list. A cold start is as it was: a new
+  registration holds no load, and a stored session does not outrank the
+  tools a build mounts, so a session whose loaded tool is now carried by
+  another source that waits behind the catalog cannot be built at a cold
+  start (`failed to restore canonical tool visibility state`, the
+  generated authority rejecting `ReplaceVisibilityState`) until the first
+  source carries the name again or that tool is inline, pinned or gone.
+  And a session whose applied deny list names a tool of one source is
+  refused in the same way at a build in which another source carries that
+  name, on a kept registration and at a cold start, as before.
+
+- A run no longer fails when the model asks `tool_catalog_load` for a name
+  the session holds a load of from another source. 0.9.22 has this defect:
+  after a live change of the mounted tools that put a same-name tool of
+  another source behind the catalog in place of one the session had
+  loaded, the load accepted the name and the run failed (`failed to record
+  requested deferred tool authorities`, the generated authority rejecting
+  `RequestDeferredTools`). The load now refuses that name itself with
+  `held_by_another_source` (see Breaking), judges the other names of the
+  same load as before and asks the generated authority only for the names
+  it accepted, and the run goes on. A session built again on a kept
+  registration, which the entry above now builds, gets the same answer.
+  What stays is a limit: a name a session loaded stays bound to the source
+  it was loaded from for the session's life. A same-name tool of another
+  source that waits behind the catalog is not offered to that session and
+  cannot be loaded by it (at a cold start it refuses the session's build,
+  as the entry above says), and on `held_by_another_source` the model
+  should not retry the name. A session that had not loaded the name loads
+  the other source's tool as usual.
+
+### Upgrade notes
+
+- Rolling back with `xhigh` on Gemini 4 Hydrogen. A session, a mob profile
+  or a member spec that holds `gemini-4-hydrogen` with `reasoning_effort`
+  `xhigh` is a form the releases before this one read and refuse: on
+  Google's own routes they answer `unsupported_level` with `supported`
+  `low`, `medium` and `high` when such a session is created or resumed and
+  when such a member is built. Nothing stored changes shape, and nothing
+  needs converting: where a rollback must stay possible, set the level of
+  those sessions and profiles to `high`, or clear it, before rolling back.
+
+### Known issues
+
+- Since 0.9.20, a WorkGraph wait with a near-zero timeout or a process stall
+  between timer arming and wait insertion can return successfully yet miss
+  its deadline wake. `workgraph_wait` arms the wait's timer, a one-off
+  schedule of the host due at `deadline_at`, and then stores the wait. A
+  timer that becomes due before the wait is stored can run first: its run
+  reads the due waits of the store, finds no such wait and completes, and a
+  timer has one run. The call still returns a valid receipt, and the wait
+  stays `waiting` with no wake owed. A `deadline_at` only milliseconds
+  ahead is enough for this, and so is a stall of the process between the
+  two steps that lasts past the deadline. A second cause has the same
+  result with the wait stored and no stall: a `deadline_at` with a part
+  below the millisecond. The timer is due at the deadline rounded down to
+  the millisecond, and the wait counts as due at the deadline rounded up.
+  A timer run that reads the clock inside the deadline's own millisecond
+  finds no wait due and completes, and the wait stays `waiting` with no
+  wake owed. A `deadline_at` given to the second or to the millisecond has
+  no such part and is not affected; a caller that sends the present time
+  plus a timeout at a finer precision usually sends one. Measured on one
+  host, with 300 such waits a second ahead in each run: on a release build
+  with in-memory stores 2 of 300 waits were left waiting, about 1 in 150;
+  on the same build over SQLite stores none of 300, the run reading its
+  clock about ten milliseconds after the due time there. No other host was
+  measured. In both cases the wait is not lost for good. A write of its
+  item that meets its condition ends it as before. A host also observes
+  every due wait of the store when it starts and at every run of any wait
+  schedule (another wait's timer, or a carrier), so the wait is timed out
+  then, later than its deadline, and owes its wakes from then on. A host
+  that binds an agent judges a wake by its wait's timer schedule, and a
+  host deletes a timer that has run while the store holds no wait under its
+  name: where the timer was deleted before the wait was stored, such a host
+  refuses the wait's wakes and they stay owed (the limit "A timer that is
+  gone, on a host that binds an agent" of the WorkGraph reference). No
+  stock host binds an agent. Until this is repaired, do not open a wait
+  whose `deadline_at` is only milliseconds ahead, send `deadline_at` at
+  whole-millisecond precision, and treat a wait that still reads `waiting`
+  after its `deadline_at` (`workgraph_wait_status`, `workgraph/waits`,
+  `rkat workgraph waits`) as one whose deadline wake may have been missed:
+  read the item itself. The 0.9.22 notes name neither cause, although both
+  apply to 0.9.20, 0.9.21 and 0.9.22. The repair is planned.
 
 ## [0.9.22] - 2026-12-10
 

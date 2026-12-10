@@ -68,11 +68,10 @@
 # 2026) unless an Actions policy of the repository or its owner allows it;
 # this repository has none, so such a workflow ends every run as a startup
 # failure with no job and no stated reason. `pull_request` is the event to
-# use. One workflow of the tree is still started by that event and does not
-# start: `blocked_event_known` below names it, the lint reports it as a note,
+# use. No workflow of the tree is started by that event. Should one have to
+# be (with an Actions policy that allows the event for that file, say),
+# `blocked_event_known` below names it: the lint then reports it as a note,
 # and the exception fails once that workflow no longer names the event.
-# Should a policy ever allow the event for a workflow file, that file is
-# named the same way, with the policy.
 #
 # Two more checks read lines, not YAML, each as a closed list of forms: the
 # events of `on:` and the configuration. Each reads one spelling of what it
@@ -471,10 +470,11 @@ report_uses_expressions() {
 }
 
 # The event GitHub starts no workflow for here, and the one workflow of the
-# tree that is known to be started by it (see the header). The second line
-# is read by scripts/test-install-actionlint.sh: it stays one assignment.
+# tree that is known to be started by it, when there is one (see the
+# header). The second line is read by scripts/test-install-actionlint.sh: it
+# stays one assignment.
 blocked_event="pull_request_target"
-blocked_event_known=".github/workflows/renovate-bazel-lock.yml"
+blocked_event_known=""
 blocked_reason="starts no workflow here: GitHub blocks it by default in a public repository with no Actions policy that allows it, so each run ends as a startup failure with no job"
 unread_on="\`on:\` is written in a form this check does not read: each event is a plain name [unread-on]"
 known_names_event=false

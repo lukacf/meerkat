@@ -1616,6 +1616,48 @@ read as an operator.
 
 The right column shows user-meaningful signals: requests, assistant replies, peer messages, image events, relevant tool activity, and alert levels. Low-level transport envelopes, scaffold prompts, raw checksum tokens, and raw tool metadata are filtered out before reaching the user-facing view.
 
+**A member's kickoff.** A member's kickoff is the first turn its mob runs
+for it when it is spawned; it needs no first message ([Create and
+spawn](https://docs.rkat.ai/guides/mobs#create-and-spawn) says which members
+have one). The gateway writes one frame for each phase the mob records of it
+(`member_kickoff_updated`), under the member's own name.
+The rail, Today and the logs read that frame: "Kickoff started", and
+"Kickoff failed" as a warning with the reason the record gives. They show
+it whether or not a wired peer was told of the kickoff: a member wired to
+nobody shows here too. Where a
+peer's notice of the same phase is held too, the two are one line, read
+from the member's record. Two limits of that fold: the same phase of a
+member that was started twice within one minute is one line, and a notice
+stamped in the minute after its record's stands beside it. In the member's
+own conversation the kickoff's status row appears when the conversation's
+history is loaded; a frame that arrives while the conversation is open is
+not added to it.
+
+The frame is read by the people who may view the member: it carries the
+member as the gateway's own roster names it for that kickoff. A record the
+gateway reads after the member was respawned or replaced, a record of a
+member the roster no longer holds, the pending record of a spawn that fails
+before its member is on the roster, a record that names no kickoff
+objective, and a record of a member with no session in the gateway's process
+are stored without that, and only an administrator reads them where the
+console identifies people.
+
+The frames are written by the gateway's reader of each mob's journal: the
+mob the launch runs and each mob the host serves beside it. A member of a
+mob that a member's own tool created has no such reader: its kickoff shows
+only through the notices its wired peers receive, as before.
+
+A reader that has a stored place in its mob's journal reads on from it, so
+a restart loses no kickoff, and a kickoff the mob recorded before that place
+has no frame: a gateway that ran an earlier release writes frames for the
+kickoffs recorded from its first start on this one. A reader with no place
+(a mob's first start) and a reader whose stored place lies past the
+journal's end (the mob was destroyed and created again under its id) begin
+1,024 events before the journal's end and write the frame of each kickoff
+record among them, each once: a kickoff recorded before the reader began is
+not lost to it. A kickoff that lies further back than that in a journal such
+a reader meets has no frame.
+
 ### WorkGraph panel - Outline and Graph views
 
 The WorkGraph panel (sidebar nav entry, visible when the runtime wires a

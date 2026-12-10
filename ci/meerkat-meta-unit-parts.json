@@ -316,6 +316,7 @@
       "unified_runtime::lifecycle::event_log_intake_tests",
       "unified_runtime::lifecycle::remote_host_task_tests",
       "unified_runtime::lifecycle_projection_off_tests",
+      "unified_runtime::member_kickoff_frame_tests",
       "unified_runtime::mob_door_access_tests",
       "unified_runtime::mob_entries::creator_store_read_tests",
       "unified_runtime::mob_entry::tests",

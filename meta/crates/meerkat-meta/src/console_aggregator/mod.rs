@@ -15687,6 +15687,9 @@ pub(crate) mod tests {
         scripted_application_reads:
             Arc<std::sync::Mutex<std::collections::VecDeque<ScriptedApplicationRead>>>,
         refused_event_sessions: Arc<std::sync::Mutex<BTreeSet<String>>>,
+        /// The gate every later creation of a session waits at
+        /// ([`Self::hold_session_creations`]).
+        held_creations: Arc<std::sync::Mutex<Option<Arc<HistoryReadGate>>>>,
     }
 
     #[derive(Clone)]
@@ -15748,6 +15751,34 @@ pub(crate) mod tests {
                     std::collections::VecDeque::new(),
                 )),
                 refused_event_sessions: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
+                held_creations: Arc::new(std::sync::Mutex::new(None)),
+            }
+        }
+
+        /// Hold every later creation of a session until the returned gate is
+        /// released. A spawn whose session is being created stays in flight
+        /// in its mob meanwhile, with nothing of it in the mob's journal
+        /// yet. One release lets every held creation go on, and every later
+        /// one.
+        pub(super) fn hold_session_creations(&self) -> Arc<HistoryReadGate> {
+            let gate = HistoryReadGate::new();
+            *self.held_creations.lock().expect("held creations lock") = Some(gate.clone());
+            gate
+        }
+
+        /// Wait where the creations of sessions are held
+        /// ([`Self::hold_session_creations`]).
+        async fn creation_allowed(&self) {
+            let gate = self
+                .held_creations
+                .lock()
+                .expect("held creations lock")
+                .clone();
+            if let Some(gate) = gate {
+                gate.entered.add_permits(1);
+                // The permit goes back: the one release opens the gate for
+                // every creation that waits and every one that follows.
+                drop(gate.release.acquire().await.expect("release gate open"));
             }
         }
 
@@ -15862,6 +15893,7 @@ pub(crate) mod tests {
             &self,
             req: meerkat_core::CreateSessionRequest,
         ) -> Result<RunResult, SessionError> {
+            self.creation_allowed().await;
             self.inner.create_session(req).await
         }
 
@@ -16268,6 +16300,7 @@ pub(crate) mod tests {
             &self,
             req: meerkat_core::service::CreateSessionRequest,
         ) -> Result<meerkat_core::RunResult, SessionError> {
+            self.creation_allowed().await;
             self.inner
                 .create_session_under_runtime_turn_boundary(req)
                 .await
@@ -16282,6 +16315,7 @@ pub(crate) mod tests {
             resume_preparation: Option<meerkat_mob::SessionResumePreparationReceipt>,
             actor_witness_slot: &meerkat_session::LiveSessionActorWitnessSlot,
         ) -> Result<meerkat_core::RunResult, SessionError> {
+            self.creation_allowed().await;
             self.inner
                 .create_session_with_actor_witness_under_runtime_turn_boundary(
                     req,
@@ -16296,6 +16330,7 @@ pub(crate) mod tests {
             req: meerkat_core::service::CreateSessionRequest,
             authorization: meerkat_runtime::ArchivedSessionActorMaterializationAuthorization,
         ) -> Result<meerkat_core::RunResult, SessionError> {
+            self.creation_allowed().await;
             self.inner
                 .create_session_with_machine_archived_resume_authority(req, authorization)
                 .await
@@ -16306,6 +16341,7 @@ pub(crate) mod tests {
             req: meerkat_core::service::CreateSessionRequest,
             authorization: meerkat_runtime::ArchivedSessionActorMaterializationAuthorization,
         ) -> Result<meerkat_core::RunResult, SessionError> {
+            self.creation_allowed().await;
             self.inner
                 .create_session_with_machine_archived_resume_authority_under_runtime_turn_boundary(
                     req,
@@ -16321,6 +16357,7 @@ pub(crate) mod tests {
             resume_preparation: meerkat_mob::SessionResumePreparationReceipt,
             actor_witness_slot: &meerkat_session::LiveSessionActorWitnessSlot,
         ) -> Result<meerkat_core::RunResult, SessionError> {
+            self.creation_allowed().await;
             self.inner
                 .create_session_with_machine_archived_resume_authority_and_actor_witness_under_runtime_turn_boundary(
                     req,
@@ -24277,8 +24314,9 @@ comms = true
             identity_namespace: "stress".to_string(),
             visibility_policy: Arc::new(AllowAllConsoleVisibilityPolicy),
         });
-        // Registration replays the (empty) event log, then backfills every
-        // member's session history; its first read now waits on the gate.
+        // Registration replays the event log, which holds the members'
+        // kickoff records and nothing else, then backfills every member's
+        // session history; its first read now waits on the gate.
         held_read.wait_until_entered().await;
 
         let console_events = runtime.console_events();
@@ -24300,7 +24338,7 @@ comms = true
         let mut observed = 0;
         while observed < LIVE_EVENT_COUNT && Instant::now() < hang_guard {
             tokio::time::sleep(Duration::from_millis(25)).await;
-            observed = count_console_event_frames(&aggregator, "stress/agent-0").await;
+            observed = count_burst_frames(&aggregator, "stress/agent-0").await;
         }
         assert_eq!(
             observed, LIVE_EVENT_COUNT,
@@ -24324,16 +24362,17 @@ comms = true
             "the released read finishes"
         );
         assert_eq!(
-            count_console_event_frames(&aggregator, "stress/agent-0").await,
+            count_burst_frames(&aggregator, "stress/agent-0").await,
             LIVE_EVENT_COUNT
         );
         let _ = runtime.mob_handle().stop().await;
     }
 
-    async fn count_console_event_frames(
-        aggregator: &MetaConsoleAggregator,
-        identity: &str,
-    ) -> usize {
+    /// The frames of the burst the log holds under `identity`: its
+    /// `text_delta` Console events. The member's kickoff records are
+    /// Console events of the same member too (three for its spawn) and
+    /// no part of the burst, so the count is of the burst's own kind.
+    async fn count_burst_frames(aggregator: &MetaConsoleAggregator, identity: &str) -> usize {
         let mut after = None;
         let mut count = 0;
         loop {
@@ -24352,7 +24391,10 @@ comms = true
             count += page
                 .frames
                 .iter()
-                .filter(|frame| frame.source.kind == ConsoleFrameSourceKind::ConsoleEvent)
+                .filter(|frame| {
+                    frame.source.kind == ConsoleFrameSourceKind::ConsoleEvent
+                        && frame.kind == "text_delta"
+                })
                 .count();
             after = page.next_cursor;
             if after.is_none() {

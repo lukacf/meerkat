@@ -1013,13 +1013,14 @@ async fn a_start_walks_on_from_the_cursor_the_newest_record_holds() -> TestResul
     );
 
     // A record whose cursor lies past the log's newest frame says nothing
-    // about this log.
+    // about this log. It names this release's rule, so nothing but its
+    // cursor sets it aside.
     store.clear_frames().await?;
     store
         .append_if_absent(NewConsoleFrame {
             identity: crate::console_contracts::CONSOLE_GAP_IDENTITY.to_string(),
             conversation_id: None,
-            payload: json!({ "walked_through": reached, "keep_rule": 1 }),
+            payload: json!({ "walked_through": reached, "keep_rule": 2 }),
             ..frame(
                 "console-log-pruned:of-another-log",
                 CONSOLE_LOG_PRUNED_FRAME_KIND,

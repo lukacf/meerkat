@@ -13717,6 +13717,71 @@ mod tests {
                 .expect("the shutdown returns")
                 .expect("the shutdown's task ends");
         }
+
+        /// A request that waited takes the session of a failed first build
+        /// over only after the cleanup of the request that sent that turn:
+        /// the cleanup retires the failed turn's runtime with every input
+        /// queued on it. Here that cleanup is held before it starts: the
+        /// session is staged again with its capacity, and the waiting
+        /// request, asking again at every interval, does not take it and
+        /// is not answered. Once the cleanup has run, the first request is
+        /// answered its refusal and the waiting request, by a build of its
+        /// own, the same.
+        #[tokio::test]
+        async fn a_waiting_turn_start_takes_a_failed_builds_session_over_after_its_cleanup() {
+            let (router, _notifications) = only_high_router().await;
+            let session_id = deferred_create(
+                &router,
+                serde_json::json!({
+                    "prompt": "seed",
+                    "initial_turn": "deferred",
+                    "reasoning_effort": "low",
+                }),
+            )
+            .await;
+            let sid = meerkat_core::SessionId::parse(&session_id).expect("session id parses");
+            let pause = router.runtime.pause_first_turns_before_promotion();
+            let cleanup = router.runtime.pause_next_completion_cleanup();
+            let first = turn(&router, &session_id, "first prompt");
+            tokio::time::timeout(FAILURE_BOUND, pause.reached())
+                .await
+                .expect("the first turn reaches the pause before its build");
+
+            let mut second = turn(&router, &session_id, "second prompt");
+            assert_waits_for_the_build(&mut second, "a second turn/start").await;
+            pause.release();
+
+            tokio::time::timeout(FAILURE_BOUND, cleanup.reached())
+                .await
+                .expect("the first request reaches the pause before its cleanup");
+            assert!(
+                router.runtime.pending_session_exists(&sid).await,
+                "the refused build staged the session again"
+            );
+            // The waiting request asks again at every interval, and each
+            // time finds a session staged with its capacity on which the
+            // first request's hold still stands.
+            let early = tokio::time::timeout(WATCHED, &mut second).await;
+            assert!(
+                early.is_err(),
+                "the waiting request takes the session over only after the first request's \
+                 cleanup; it was answered while that cleanup was held: {early:?}"
+            );
+            assert!(
+                !first.is_finished(),
+                "the first request is answered after its cleanup"
+            );
+            cleanup.release();
+
+            let first = answer_of(first, "the first turn").await;
+            assert_refused_for_its_level(&first, "low", "the first turn");
+            let second = answer_of(second, "the second turn").await;
+            assert_refused_for_its_level(&second, "low", "the second turn");
+            assert!(
+                router.runtime.pending_session_exists(&sid).await,
+                "the session is staged again after both refused builds"
+            );
+        }
     }
 
     /// A `session/create` whose reasoning effort level the model's route

@@ -718,9 +718,11 @@ struct PendingPromotionPreTurnHook {
 /// input was admitted and before the staged promotion builds the session
 /// (see [`SessionRuntime::pause_first_turns_before_promotion`]), a
 /// request that waits for such a turn's build, before it asks again (see
-/// [`SessionRuntime::pause_waits_for_first_turn_build`]), or a create whose
+/// [`SessionRuntime::pause_waits_for_first_turn_build`]), a create whose
 /// first turn was refused for its level, before it removes its session
-/// (see [`SessionRuntime::pause_refused_creates_before_removal`]).
+/// (see [`SessionRuntime::pause_refused_creates_before_removal`]), or the
+/// cleanup after an admitted input's completion, before it starts (see
+/// [`SessionRuntime::pause_next_completion_cleanup`]).
 #[cfg(test)]
 pub(crate) struct PrePromotionPause {
     slot: Arc<StdMutex<Option<Arc<PendingPromotionPreTurnHook>>>>,
@@ -729,7 +731,8 @@ pub(crate) struct PrePromotionPause {
 
 #[cfg(test)]
 impl PrePromotionPause {
-    /// Resolves once a turn, a request or a create waits at the pause.
+    /// Resolves once a turn, a request, a create or a cleanup waits at the
+    /// pause.
     pub(crate) async fn reached(&self) {
         loop {
             // A `notify_waiters` after this future exists wakes it, polled
@@ -3517,6 +3520,10 @@ pub struct SessionRuntime {
     /// removes its session.
     #[cfg(test)]
     refused_create_removal_hook: Arc<StdMutex<Option<Arc<PendingPromotionPreTurnHook>>>>,
+    /// Holds the next cleanup after an admitted input's completion before
+    /// it starts.
+    #[cfg(test)]
+    completion_cleanup_hook: Arc<StdMutex<Option<Arc<PendingPromotionPreTurnHook>>>>,
     #[cfg(test)]
     pending_promotion_pre_turn_hook: Arc<StdMutex<Option<Arc<PendingPromotionPreTurnHook>>>>,
     #[cfg(test)]
@@ -4818,6 +4825,8 @@ impl SessionRuntime {
             #[cfg(test)]
             refused_create_removal_hook: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
+            completion_cleanup_hook: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
             pending_promotion_pre_turn_hook: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             runtime_routed_pre_promotion_hook: Arc::new(StdMutex::new(None)),
@@ -5054,6 +5063,8 @@ impl SessionRuntime {
             first_turn_build_wait_hook: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             refused_create_removal_hook: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            completion_cleanup_hook: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             pending_promotion_pre_turn_hook: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
@@ -6381,6 +6392,8 @@ impl SessionRuntime {
         let takeover_hold = StagedTakeoverHold::new(&self.staged_takeover_holds, &session_id);
         tokio::spawn(async move {
             let completion = handle.try_wait_with_cleanup_observation().await;
+            #[cfg(test)]
+            runtime.wait_completion_cleanup_hook().await;
             match completion {
                 Ok((release, cleanup_observation)) => {
                     let cleanup_result = runtime
@@ -16205,6 +16218,42 @@ impl SessionRuntime {
     #[cfg(test)]
     pub(crate) async fn wait_refused_create_removal_hook(&self) {
         Self::wait_pending_promotion_pre_turn_hook(&self.refused_create_removal_hook).await;
+    }
+
+    /// Holds the next cleanup after an admitted input's completion, before
+    /// it starts, until the returned pause is released. The first cleanup to
+    /// come takes the pause with it: cleanups that come while it is held,
+    /// and later, pass.
+    #[cfg(test)]
+    pub(crate) fn pause_next_completion_cleanup(&self) -> PrePromotionPause {
+        let hook = Arc::new(PendingPromotionPreTurnHook::default());
+        *self
+            .completion_cleanup_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&hook));
+        PrePromotionPause {
+            slot: Arc::clone(&self.completion_cleanup_hook),
+            hook,
+        }
+    }
+
+    /// Where the cleanup after an admitted input's completion waits at the
+    /// pause of [`Self::pause_next_completion_cleanup`].
+    #[cfg(test)]
+    async fn wait_completion_cleanup_hook(&self) {
+        let hook = self
+            .completion_cleanup_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(hook) = hook else {
+            return;
+        };
+        let released = hook.release.notified();
+        hook.reached_flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        hook.reached.notify_waiters();
+        released.await;
     }
 
     /// How many `keep_alive` creates wait for a session's first build.

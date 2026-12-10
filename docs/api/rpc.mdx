@@ -1790,7 +1790,10 @@ the build fails, it becomes the session's first turn and is answered by a
 build of its own. When the session is gone by then (archived, for
 example), it is answered `-32001`. A build that has not ended after 30
 seconds answers it `-32002` (`SESSION_BUSY`) without `data`, which is
-retryable.
+retryable. The same holds for a `turn/start` sent to the session of a
+`session/create` that runs its first turn, read off `session/list` while
+that turn builds it: a create refused before its build leaves no session,
+and the waiting request is then answered `-32001`.
 
 Since 0.9.5, `"session_events": false` asks that the turn's events not be
 written as `session/event` notifications. A caller that reads them from a

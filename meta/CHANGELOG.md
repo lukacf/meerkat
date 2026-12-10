@@ -60,6 +60,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Forge: a start that Forge runs follows the steps the application reports
+  (an application built by this Forge reports them, and Forge shows them)
+  and ends after 240 seconds without a step or 1,200 seconds in all, where
+  every start had 240 seconds in all; an application that reports no step,
+  and a package started from a terminal by its own commands, keep that one
+  limit. From `Starting the agent runtime.` to `The agent runtime is ready.`
+  only the 1,200 seconds apply, because a restart that restores agents
+  which were in the middle of a run is silent for the length of the restore
+  (in one measurement with a debug gateway on one computer about 25 seconds
+  for six agents with about 800 MB of stored state, about 160 seconds on
+  one processor core), at the price that a gateway which hangs there
+  without exiting is noticed only when the 1,200 seconds end; see "A start
+  runs out of time" in Forge's troubleshooting page.
 - Python and TypeScript SDKs: the declared type of
   `DecisionAttestation.presentation` is the typed `DecisionPresentation` or
   the mapping (Python `DecisionPresentation | dict[str, Any] | None`,

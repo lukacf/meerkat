@@ -131,6 +131,10 @@ _GATEWAY_CASES = {
     "test_question_opens_while_host_is_connected_real_gateway.py": (
         "test_a_question_an_agent_asks_while_the_host_is_connected_is_noticed_read_and_answered",
     ),
+    "test_run_homes.py": (
+        "test_a_gateway_started_as_most_files_start_it_keeps_its_key_pair_under_the_runs_homes",
+        "test_a_run_started_under_other_homes_leaves_them_empty",
+    ),
     "test_schedule_fire_bootstrap_real_gateway.py": (
         "test_stored_schedule_completes_before_public_build_returns",
     ),
@@ -173,6 +177,17 @@ def pytest_configure(config):
         if not binary.strip() or not Path(binary).is_file() or not os.access(binary, os.X_OK):
             raise pytest.UsageError("--require-gateway-cases needs META_GATEWAY_BIN to name an executable file")
         config.pluginmanager.register(_GatewayCaseReceipt(config.rootpath))
+    # Before a test module is imported: the run gets homes of its own, so
+    # that no gateway of a row writes under the caller's (run_homes).
+    from . import run_homes
+
+    run_homes.enter()
+
+
+def pytest_unconfigure(config):
+    from . import run_homes
+
+    run_homes.leave()
 
 
 def pytest_terminal_summary(terminalreporter):

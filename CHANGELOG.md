@@ -244,9 +244,6 @@ them.
   into the request. A mapping is sent as it is, as before. The client
   checks neither form: the server answers for both.
 
-- RPC and Mob recovery controls verify that invalid host-constructed
-  finite-routing state is refused and valid recovery remains accepted.
-
 - **A host can spawn a mob member whose kickoff tells no peer.** Every phase
   of a member's kickoff is sent to its wired peers as a lifecycle notice,
   and each notice costs the receiving peer a model turn. A host that starts
@@ -297,6 +294,9 @@ them.
 
   See "Spawning a member whose kickoff tells no peer" in
   `docs/guides/comms.mdx`. (#3508)
+
+- RPC and Mob recovery controls verify that invalid host-constructed
+  finite-routing state is refused and valid recovery remains accepted.
 
 ### Changed
 

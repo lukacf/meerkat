@@ -105,24 +105,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   built after the gateway starts with it. It needs Meerkat Core of this
   release. (#3507)
 
-- Forge: the terminal command drives only the server of its own folder's
-  build. Forge's local `/api/capabilities` answer gains `guide_runtime`, the
-  runtime selected for Forge's own setup team: its Meta and Core versions
-  and, for a selected gateway file, the file's digest; `null` without a
-  selection; never a path. The browser pages do not read it. `meta-forge
-  version` shows the Forge release, the agent team runtime and the guide
-  runtime of its folder and of the server. Every other command that drives
-  the server stops with exit code 80 and names both sides when one of the
-  three differs. A server that does not report its guide runtime is served,
-  and the command says so on standard error.
-- Forge: `meta-forge`, a terminal command beside `start.sh` in the Forge
-  folder, drives a running Forge from the same computer, over SSH too: talk
-  to the guide, accept a plan, install an agent team on this computer and
-  operate it, with text, JSON or JSON Lines output, typed exit codes and
-  digests for approvals. It never takes or shows a secret value. It is in
-  Forge's source tree and in Forge packages built from it; a package built
-  earlier does not have it.
-
 - A host can spawn a member whose kickoff tells no peer, through the stdio
   gateway and both SDKs. The member form of `meta/spawn_member` (`profile`,
   `meerkat_id` and `initial_message`) reads one typed member,
@@ -158,6 +140,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     takes it.
 
   See `meta/spawn_member` in `docs/api/rpc.mdx`. (#3508)
+
+- Forge: the terminal command drives only the server of its own folder's
+  build. Forge's local `/api/capabilities` answer gains `guide_runtime`, the
+  runtime selected for Forge's own setup team: its Meta and Core versions
+  and, for a selected gateway file, the file's digest; `null` without a
+  selection; never a path. The browser pages do not read it. `meta-forge
+  version` shows the Forge release, the agent team runtime and the guide
+  runtime of its folder and of the server. Every other command that drives
+  the server stops with exit code 80 and names both sides when one of the
+  three differs. A server that does not report its guide runtime is served,
+  and the command says so on standard error.
+- Forge: `meta-forge`, a terminal command beside `start.sh` in the Forge
+  folder, drives a running Forge from the same computer, over SSH too: talk
+  to the guide, accept a plan, install an agent team on this computer and
+  operate it, with text, JSON or JSON Lines output, typed exit codes and
+  digests for approvals. It never takes or shows a secret value. It is in
+  Forge's source tree and in Forge packages built from it; a package built
+  earlier does not have it.
 
 ### Changed
 
@@ -360,13 +360,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Upgrade notes
 
-- Hosts that declare `near_notice` in a compaction policy and later go back
-  to 0.9.22. A 0.9.22 gateway that is handed
-  `runtime_options.compaction.near_notice` (or the key in `meta_gateway`'s
-  `compaction`) refuses to start, naming the unsupported field: remove the
-  key from the policy before the rollback. A 0.9.22 gateway ignores the key
-  in the Meerkat host config, and its members are told again.
-
 - Hosts that state `kickoff_notices` on `meta/spawn_member` to a 0.9.22
   gateway, or go back to one. A 0.9.22 gateway does not read the member:
   the request is served, the member is spawned, and its kickoff notices are
@@ -374,6 +367,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   notices were sent. A member row that a newer gateway wrote with the
   choice is read by 0.9.22 as an ordinary member row, and that member's
   notices are sent again (see the Core changelog). (#3508)
+
+- Hosts that declare `near_notice` in a compaction policy and later go back
+  to 0.9.22. A 0.9.22 gateway that is handed
+  `runtime_options.compaction.near_notice` (or the key in `meta_gateway`'s
+  `compaction`) refuses to start, naming the unsupported field: remove the
+  key from the policy before the rollback. A 0.9.22 gateway ignores the key
+  in the Meerkat host config, and its members are told again.
 
 ## [0.9.22] - 2026-12-10
 

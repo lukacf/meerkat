@@ -74,9 +74,9 @@ async fn driver_at_wait_deadline(
     assert_eq!(
         armed.trigger,
         meerkat::TriggerSpec::Once {
-            due_at_utc: opened.deadline_at,
+            due_at_utc: opened.due_at(),
         },
-        "the real timer was armed for the wait's admitted deadline"
+        "the real timer was armed for the instant the admitted wait counts as due"
     );
     // The wait machine rounds deadlines up to a whole millisecond and
     // observations down, so observe beyond that boundary, not inside it.

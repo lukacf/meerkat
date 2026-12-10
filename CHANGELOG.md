@@ -596,6 +596,13 @@ them.
   resolved kickoff custody for the host blocks revocation, regardless of
   binding generation.
 
+- `meerkat-machine-kernels` with `test-oracle`: the public oracle now
+  evaluates the peer projection and host/peer comparison used by
+  `RecoverCommittedPlacedSpawnRunning`, fixing an unknown-helper error for
+  valid placed-member recovery. Duplicate member peers and host IDs used
+  as member peers remain refused; production transitions and stored formats
+  are unchanged.
+
 - A session whose unregister is still running is no longer logged as a
   fault. Where many sessions were stopped at once on a busy host, some logged
   `WARN runtime-loop exit teardown did not complete; the registration is

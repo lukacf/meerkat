@@ -494,6 +494,9 @@ Quote tilde aliases so the shell does not expand them.
 
 Resume supports the same stdin model as `run`, plus per-turn tool overlays and provider params.
 
+`--label <KEY=VALUE>` on a resume replaces the session's stored labels with the
+labels named (the whole set, not a merge). A resume without `--label` keeps them.
+
 Self-hosted aliases work the same way:
 
 ```bash

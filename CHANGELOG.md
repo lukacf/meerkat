@@ -156,6 +156,10 @@ them.
   absent from published 0.9.22. Rust accessibility, fields, method signatures
   and callback behavior are unchanged.
 
+- A WorkGraph attention target that names a stored session of a mob member
+  is classified by the labels the session's document holds, as a live
+  session's is: it names the member the session was built for.
+
 - Web SDK (`@rkat/web`): an event whose `type` is outside the generated
   inventory is refused with the SDK's `MeerkatError` and the code
   `UNKNOWN_EVENT_TYPE`, the code the Python and TypeScript SDKs give the
@@ -244,6 +248,53 @@ them.
   turn when the user speaks again after such a pause (the voice model said
   nothing in between) do not join the request either, because a turn joins a
   request whole or not at all.
+
+- A session's labels stay with the session on a persistent session service.
+  Since 0.8.11 the labels a create names (`labels` on `session/create`,
+  `POST /sessions` and `meerkat_run`, `--label` on `rkat run`) were kept on
+  the session's live handle and never written into its document. The list
+  answered none for the session once it was stored (over JSON-RPC from its
+  first turn on), a list filtered by a label did not return it, and after a
+  restart its read answered none either. One reader inside the platform
+  was affected with them: WorkGraph attention bound to a mob member goes to
+  the newest session listed under the member's `mob_id` and
+  `agent_identity` labels, and with no session listed, each of two live
+  sessions of one member took it for its own.
+  The session service now hands the labels a create names to the session's
+  build, and the document holds them before its first save. What holds now:
+  1. The list, a list filtered by a label and a read answer a session's
+     labels before and after its runs and after a restart, on both store
+     profiles and through the host store interface.
+  2. A later build of the session that names labels replaces the stored
+     labels: the whole set, not a merge. A build that names none, or an
+     empty set, keeps them. So `rkat run --resume` with `--label` replaces
+     the session's stored labels and a resume without the flag keeps them,
+     every build of a mob member writes the member's labels, and a session
+     continued after a restart over JSON-RPC (`turn/start`), REST
+     (`POST /sessions/{id}/messages`) or MCP (`meerkat_resume`), which name
+     none, keeps its own.
+  3. A fork child starts without labels: `session/fork_at`,
+     `session/fork_replace` and a mob member's rewind copy the transcript
+     and not the labels of the session they fork. The child of a member is
+     given its own labels by the build that first seats it, and until then
+     the newest session listed under the source member's labels is still
+     the source's.
+  4. REST's `GET /sessions` reads its `label` query, once or repeated
+     (`?label=env%3Dprod&label=team%3Dinfra`). Since 0.4.1 a request that
+     carried a `label` pair answered 400 before the filter was read.
+
+  A session created with labels by 0.8.11 through 0.9.22 has none stored,
+  and this change cannot bring them back: the list answers none for it and
+  a label filter does not return it until a build names labels for it
+  again. A mob member's next build does, and so does `rkat run --resume`
+  with `--label`. A session continued over JSON-RPC, REST or MCP stays
+  without labels, and a host that needs the label there creates the session
+  again. A session created by 0.8.10 or earlier kept its labels. A host's
+  own `SessionAgentBuilder` writes the build's initial metadata entries
+  into the session it builds, as the stock factory does, or its sessions
+  keep their labels on the live handle only. No wire type, schema or SDK
+  changes; `docs/reference/session-contracts.mdx` (Labels) states the
+  rules.
 
 - A session that had loaded a tool from the catalog (`tool_catalog_load`) is
   built again on a runtime registration that outlived its session's task.

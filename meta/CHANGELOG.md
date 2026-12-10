@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Python and TypeScript SDKs: a typed `DecisionPresentation` for what a host
+  showed of a durable decision. `MobHandle.decisions_present` /
+  `decisionsPresent` and the `presentation` of a `DecisionAttestation` take
+  it beside the mapping they took before. It is built from named members
+  (the audience, the subject digest, the parts shown, the channel and
+  message references, the time, and the optional part size and link) and is
+  checked when it is built, before anything is sent. A member of the wrong
+  type, an integer outside the range the request carries, a digest that is
+  not `sha256:` and 64 lowercase hex digits, an empty approver id, reviewer,
+  channel reference, message reference or link reference, and a part size
+  of 0 are refused there, in a message that begins with the member at
+  fault. `DecisionPresentation.from_rendering` / `fromRendering` builds the
+  presentation of a rendering that was shown whole from the answer of
+  `decisions_rendering` / `decisionsRendering`, carrying its digest, its
+  part size and its parts over as they are. The remaining rules of a text
+  and everything that depends on the held decision stay with the gateway,
+  which answers as before. A mapping is still accepted in both places and
+  is sent as it is.
 - Forge: `meta-forge`, a terminal command beside `start.sh` in the Forge
   folder, drives a running Forge from the same computer, over SSH too: talk
   to the guide, accept a plan, install an agent team on this computer and
@@ -16,6 +34,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   digests for approvals. It never takes or shows a secret value. It is in
   Forge's source tree and in Forge packages built from it; a package built
   earlier does not have it.
+
+### Changed
+
+- Python and TypeScript SDKs: the declared type of
+  `DecisionAttestation.presentation` is the typed `DecisionPresentation` or
+  the mapping (Python `DecisionPresentation | dict[str, Any] | None`,
+  TypeScript `DecisionPresentation | Record<string, unknown>`). Passing a
+  mapping is unchanged, and nothing changes at run time. Code that reads
+  `presentation` back from a `DecisionAttestation` it built narrows the type
+  first (`isinstance(presentation, DecisionPresentation)` in Python,
+  `presentation instanceof DecisionPresentation` in TypeScript): without
+  that a type checker reports the read of a mapping member.
 
 ### Fixed
 

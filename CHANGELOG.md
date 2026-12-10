@@ -61,6 +61,17 @@ them.
   distinct-ID terminal history and verify rejection of malformed stored
   rotation receipts.
 
+- Python SDK: `MeerkatClient.present_decision` takes the generated
+  `DecisionPresentationRequest` of `meerkat.generated.types` beside the
+  mapping it took before, as the TypeScript client's `presentDecision`
+  already takes the generated type. The typed value is sent as the same
+  request a mapping sends, its `WireCanonicalPart` parts and its
+  `WirePresentationLink` as objects, with `link` and `max_part_bytes` left
+  out when they are `None`. Before this a typed value raised `TypeError`
+  when the request was encoded, because the client put the value itself
+  into the request. A mapping is sent as it is, as before. The client
+  checks neither form: the server answers for both.
+
 - RPC and Mob recovery controls verify that invalid host-constructed
   finite-routing state is refused and valid recovery remains accepted.
 
@@ -143,6 +154,35 @@ them.
   as the entry above says), and on `held_by_another_source` the model
   should not retry the name. A session that had not loaded the name loads
   the other source's tool as usual.
+
+### Known issues
+
+- Since 0.9.20, a WorkGraph wait with a near-zero timeout or a process stall
+  between timer arming and wait insertion can return successfully yet miss
+  its deadline wake. `workgraph_wait` arms the wait's timer, a one-off
+  schedule of the host due at `deadline_at`, and then stores the wait. A
+  timer that becomes due before the wait is stored can run first: its run
+  reads the due waits of the store, finds no such wait and completes, and a
+  timer has one run. The call still returns a valid receipt, and the wait
+  stays `waiting` with no wake owed. A `deadline_at` only milliseconds
+  ahead is enough for this, and so is a stall of the process between the
+  two steps that lasts past the deadline. The wait is not lost for good. A
+  write of its item that meets its condition ends it as before. A host also
+  observes every due wait of the store when it starts and at every run of
+  any wait schedule (another wait's timer, or a carrier), so the wait is
+  timed out then, later than its deadline, and owes its wakes from then on.
+  A host that binds an agent judges a wake by its wait's timer schedule,
+  and a host deletes a timer that has run while the store holds no wait
+  under its name: where the timer was deleted before the wait was stored,
+  such a host refuses the wait's wakes and they stay owed (the limit "A
+  timer that is gone, on a host that binds an agent" of the WorkGraph
+  reference). No stock host binds an agent. Until this is repaired, do not
+  open a wait whose `deadline_at` is only milliseconds ahead, and treat a
+  wait that still reads `waiting` after its `deadline_at`
+  (`workgraph_wait_status`, `workgraph/waits`, `rkat workgraph waits`) as
+  one whose deadline wake may have been missed: read the item itself. The
+  0.9.22 notes do not name this issue, although it applies to 0.9.20,
+  0.9.21 and 0.9.22. Its repair is planned.
 
 ## [0.9.22] - 2026-12-10
 

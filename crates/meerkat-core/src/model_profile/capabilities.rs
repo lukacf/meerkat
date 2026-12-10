@@ -453,35 +453,48 @@ impl ModelCapabilities {
     /// never a provider 400 (Gemini answers "Thinking level MINIMAL is not
     /// supported for this model" for `minimal` on a model that refuses it).
     ///
-    /// Covers the level the Gemini lowering sends: the nested
-    /// `thinking.thinking_level`, else the flat `thinking_level`. A
-    /// thinking-level row refuses a level outside its `effort_levels`; a row
-    /// that records no levels accepts every level.
+    /// Covers the level the Gemini lowering sends: the tag's request-local
+    /// `resolved_thinking_level`, else the nested `thinking.thinking_level`,
+    /// else the flat `thinking_level`. A thinking-level row refuses a level
+    /// outside its `effort_levels`; a row that records no levels accepts
+    /// every level. The accepted levels a refusal lists are the ones the
+    /// refused field can name: a refused `thinking_level` lists no level the
+    /// Gemini thinking level has no value for.
     pub fn gemini_provider_tag_rejection(
         &self,
         tag: &crate::lifecycle::run_primitive::GeminiProviderTag,
     ) -> Option<String> {
-        let level = tag
-            .thinking
-            .as_ref()
-            .and_then(|thinking| thinking.thinking_level)
-            .or(tag.thinking_level)?;
+        use crate::lifecycle::run_primitive::GeminiThinkingLevel;
+
+        let (level, wire, request_local) = match tag.resolved_thinking_level {
+            Some(level) => (level.as_effort_level(), level.as_str(), true),
+            None => {
+                let level = tag
+                    .thinking
+                    .as_ref()
+                    .and_then(|thinking| thinking.thinking_level)
+                    .or(tag.thinking_level)?;
+                (level.as_effort_level(), level.as_str(), false)
+            }
+        };
         if self.thinking != ThinkingSupport::GeminiThinkingLevel
             || self.effort_levels.is_empty()
-            || self.effort_levels.contains(&level.as_effort_level())
+            || self.effort_levels.contains(&level)
         {
             return None;
         }
         let accepted = self
             .effort_levels
             .iter()
-            .map(|level| level.as_wire_str())
+            .filter(|stated| {
+                request_local || GeminiThinkingLevel::from_effort_level(**stated).is_some()
+            })
+            .map(|stated| stated.as_wire_str())
             .collect::<Vec<_>>()
             .join(", ");
         Some(format!(
-            "Gemini model '{}' does not accept thinking level '{}'; accepted: [{accepted}]",
+            "Gemini model '{}' does not accept thinking level '{wire}'; accepted: [{accepted}]",
             self.id,
-            level.as_str()
         ))
     }
 }
@@ -766,7 +779,8 @@ mod tests {
     #[test]
     fn gemini_rows_refuse_only_the_thinking_levels_they_do_not_record() {
         use crate::lifecycle::run_primitive::{
-            GeminiProviderTag, GeminiThinkingConfig, GeminiThinkingLevel,
+            GeminiProviderTag, GeminiResolvedThinkingLevel, GeminiThinkingConfig,
+            GeminiThinkingLevel,
         };
         use crate::model_profile::test_catalog::{TEST_CATALOG, VIDEO_MODEL};
         let unrecorded = *TEST_CATALOG
@@ -823,6 +837,51 @@ mod tests {
                 .gemini_provider_tag_rejection(&flat(GeminiThinkingLevel::Minimal))
                 .is_none()
         );
+
+        // The request-local level is the one sent when the tag carries it,
+        // so it is the one judged: a row that records `xhigh` accepts it, and
+        // a row that does not refuses it and lists what it records.
+        let resolved = |tag: GeminiProviderTag| GeminiProviderTag {
+            resolved_thinking_level: Some(GeminiResolvedThinkingLevel::Xhigh),
+            ..tag
+        };
+        let low_to_xhigh = ModelCapabilities {
+            effort_levels: &[
+                EffortLevel::Low,
+                EffortLevel::Medium,
+                EffortLevel::High,
+                EffortLevel::Xhigh,
+            ],
+            ..unrecorded
+        };
+        assert!(
+            low_to_xhigh
+                .gemini_provider_tag_rejection(&resolved(GeminiProviderTag::default()))
+                .is_none()
+        );
+        assert!(
+            low_to_xhigh
+                .gemini_provider_tag_rejection(&resolved(flat(GeminiThinkingLevel::Minimal)))
+                .is_none(),
+            "the request-local level wins over a thinking level on the same copy"
+        );
+        let refusal = low_to_high
+            .gemini_provider_tag_rejection(&resolved(GeminiProviderTag::default()))
+            .expect("xhigh is outside the row");
+        assert!(refusal.contains("'xhigh'"), "{refusal}");
+        assert!(refusal.contains("[low, medium, high]"), "{refusal}");
+        assert!(
+            unrecorded
+                .gemini_provider_tag_rejection(&resolved(GeminiProviderTag::default()))
+                .is_none()
+        );
+        // A refused thinking level lists the levels a thinking level can
+        // name: the row's `xhigh` is not one of them.
+        let refusal = low_to_xhigh
+            .gemini_provider_tag_rejection(&flat(GeminiThinkingLevel::Minimal))
+            .expect("minimal is outside the row");
+        assert!(refusal.contains("'minimal'"), "{refusal}");
+        assert!(refusal.contains("[low, medium, high]"), "{refusal}");
     }
 
     #[test]

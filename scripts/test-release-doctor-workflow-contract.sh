@@ -1364,6 +1364,67 @@ elif name == "archive-shape-workflow-env-value-alias":
         "  CARGO_TERM_COLOR: always\n"
         "  MEERKAT_RELEASE_NOTE: *note\n",
     )
+elif name == "prebuild-lookup-sparse-checkout-in-another-case":
+    # Equivalent: the runner takes an input's name in any case, so this is
+    # the same sparse checkout of the same three files.
+    replace_once(
+        "          fetch-depth: 0\n"
+        "          sparse-checkout: |\n"
+        "            scripts/release-find-prebuild\n",
+        "          fetch-depth: 0\n"
+        "          Sparse-Checkout: |\n"
+        "            scripts/release-find-prebuild\n",
+    )
+elif name == "archive-shape-publisher-job-env":
+    # A job-level `env` on a publisher, at the column the parser reads, with
+    # a name no other rule refuses.
+    replace_once(
+        "\n  publish_critical_release_assets:\n",
+        "\n  publish_critical_release_assets:\n"
+        "    env:\n"
+        "      GH_PAGER: cat\n",
+    )
+elif name == "archive-shape-publisher-with-a-service":
+    replace_once(
+        "\n  publish_critical_release_assets:\n",
+        "\n  publish_critical_release_assets:\n"
+        "    services:\n"
+        "      registry:\n"
+        "        image: ghcr.io/someone/registry@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+    )
+elif name == "archive-shape-publisher-with-a-matrix":
+    replace_once(
+        "\n  publish_critical_release_assets:\n",
+        "\n  publish_critical_release_assets:\n"
+        "    strategy:\n"
+        "      matrix:\n"
+        "        attempt: [1, 2]\n",
+    )
+elif name == "archive-shape-publisher-on-a-label-that-starts-like-an-image":
+    # A label of the repository's own choosing that starts like the name of
+    # an image GitHub hosts.
+    replace_once(
+        "        publish_critical_release_assets,\n"
+        "        release_prebuild,\n"
+        "      ]\n"
+        "    runs-on: ubuntu-24.04\n",
+        "        publish_critical_release_assets,\n"
+        "        release_prebuild,\n"
+        "      ]\n"
+        "    runs-on: ubuntu-24.04-release-pool\n",
+    )
+elif name == "archive-shape-job-calls-a-workflow-outside-the-workflows-directory":
+    # GitHub takes a reusable workflow of the repository from its workflows
+    # directory; the check holds that form.
+    replace_once(
+        "\n  update_homebrew:\n",
+        "\n  publish_elsewhere:\n"
+        "    permissions:\n"
+        "      contents: write\n"
+        "    uses: ./tools/upload.yml\n"
+        "    secrets: inherit\n"
+        "\n  update_homebrew:\n",
+    )
 elif name == "archive-shape-read-or-true-hosted":
     # The matrix build job reads the archive and goes on whatever the read
     # said.
@@ -3064,6 +3125,10 @@ expect_pass archive-shape-upload-files-in-upper-case "${TEST_ROOT}/archive-shape
 mutate archive-shape-upload-input-named-twice "${TEST_ROOT}/archive-shape-upload-input-named-twice.yml"
 expect_fail_named archive-shape-upload-input-named-twice "${TEST_ROOT}/archive-shape-upload-input-named-twice.yml" \
   "${UNREAD} (an input under \`with\` is named once, and the runner takes its name in any case): \`Files: release-artifacts/**/*.tar.gz\`" archive-shape
+# A block input is found under its name in any case as well: the prebuild
+# lookup's sparse checkout in another case is the same checkout.
+mutate prebuild-lookup-sparse-checkout-in-another-case "${TEST_ROOT}/prebuild-lookup-sparse-checkout-in-another-case.yml"
+expect_pass prebuild-lookup-sparse-checkout-in-another-case "${TEST_ROOT}/prebuild-lookup-sparse-checkout-in-another-case.yml" prebuild
 
 # Rules of the check that no other fixture holds. Each change below is refused
 # by the rule its needle names.
@@ -3094,6 +3159,22 @@ expect_fail_named archive-shape-workflow-env-after-the-jobs "${TEST_ROOT}/archiv
 mutate archive-shape-workflow-env-value-alias "${TEST_ROOT}/archive-shape-workflow-env-value-alias.yml"
 expect_fail_named archive-shape-workflow-env-value-alias "${TEST_ROOT}/archive-shape-workflow-env-value-alias.yml" \
   "${UNREAD} (a YAML alias or anchor as its value): \`MEERKAT_RELEASE_NOTE: *note\`" archive-shape
+JOB_KEYS="a publisher's job keys are \`name\`, \`needs\`, \`if\`, \`runs-on\`, \`permissions\`, \`steps\`, \`timeout-minutes\`, \`concurrency\`, \`environment\`, \`outputs\`"
+mutate archive-shape-publisher-job-env "${TEST_ROOT}/archive-shape-publisher-job-env.yml"
+expect_fail_named archive-shape-publisher-job-env "${TEST_ROOT}/archive-shape-publisher-job-env.yml" \
+  "job \`publish_critical_release_assets\` sets \`env\`; ${JOB_KEYS}" archive-shape
+mutate archive-shape-publisher-with-a-service "${TEST_ROOT}/archive-shape-publisher-with-a-service.yml"
+expect_fail_named archive-shape-publisher-with-a-service "${TEST_ROOT}/archive-shape-publisher-with-a-service.yml" \
+  "job \`publish_critical_release_assets\` sets \`services\`; ${JOB_KEYS}" archive-shape
+mutate archive-shape-publisher-with-a-matrix "${TEST_ROOT}/archive-shape-publisher-with-a-matrix.yml"
+expect_fail_named archive-shape-publisher-with-a-matrix "${TEST_ROOT}/archive-shape-publisher-with-a-matrix.yml" \
+  "job \`publish_critical_release_assets\` sets \`strategy\`; ${JOB_KEYS}" archive-shape
+mutate archive-shape-publisher-on-a-label-that-starts-like-an-image "${TEST_ROOT}/archive-shape-publisher-on-a-label-that-starts-like-an-image.yml"
+expect_fail_named archive-shape-publisher-on-a-label-that-starts-like-an-image "${TEST_ROOT}/archive-shape-publisher-on-a-label-that-starts-like-an-image.yml" \
+  "job \`publish_github_release\` runs on \`ubuntu-24.04-release-pool\`; a publisher's read of the archives runs on an Ubuntu image GitHub hosts" archive-shape
+mutate archive-shape-job-calls-a-workflow-outside-the-workflows-directory "${TEST_ROOT}/archive-shape-job-calls-a-workflow-outside-the-workflows-directory.yml"
+expect_fail_named archive-shape-job-calls-a-workflow-outside-the-workflows-directory "${TEST_ROOT}/archive-shape-job-calls-a-workflow-outside-the-workflows-directory.yml" \
+  "job \`publish_elsewhere\` calls the workflow \`./tools/upload.yml\`; a job of the release workflow calls only a workflow of this repository (\`./.github/workflows/\`)" archive-shape
 mutate_tree archive-shape-windows-action-steps-quoted "${TEST_ROOT}/archive-shape-windows-action-steps-quoted"
 expect_tree_fail_named archive-shape-windows-action-steps-quoted "${TEST_ROOT}/archive-shape-windows-action-steps-quoted" \
   "\`.github/actions/build-windows-cross/action.yml\` has no \`steps:\` list at column 2 for the contract checks to read" archive-shape

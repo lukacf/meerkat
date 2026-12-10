@@ -1587,6 +1587,53 @@ elif name == "archive-shape-trailing-publisher-upload-step-env":
         "        env:\n"
         "          NODE_OPTIONS: --require=./prepared-release-artifacts/preload.cjs\n",
     )
+elif name == "archive-shape-publisher-read-step-command-after-a-comment":
+    # A backslash at the end of a comment line joins nothing: the line after
+    # it is a command of the step.
+    replace_once(
+        "          set -euo pipefail\n" + CRITICAL_READ,
+        "          set -euo pipefail\n"
+        "          # the build jobs read each archive already \\\n"
+        "          exit 0\n" + CRITICAL_READ,
+    )
+elif name == "archive-shape-gh-upload-after-a-comment-that-ends-in-a-backslash":
+    # The same before a `gh release upload`, in a step the check holds by
+    # name: the line is a command, and the rule that names it reads it.
+    replace_once(
+        "          set -euo pipefail\n"
+        '          tag_commit="$(git rev-parse "${RELEASE_TAG}^{commit}")"\n'
+        '          prebuilt="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${PREBUILD_RUN_ID}" --jq .head_sha)"\n',
+        "          set -euo pipefail\n"
+        "          # the note goes up with the archives \\\n"
+        '          gh release upload "${RELEASE_TAG}" critical-release-artifacts/*.tar.gz\n'
+        '          tag_commit="$(git rev-parse "${RELEASE_TAG}^{commit}")"\n'
+        '          prebuilt="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${PREBUILD_RUN_ID}" --jq .head_sha)"\n',
+    )
+elif name == "archive-shape-publisher-read-after-a-comment-that-ends-in-a-backslash":
+    # Equivalent: the comment is a comment, and the step is the strict mode
+    # line and the read.
+    replace_once(
+        "          set -euo pipefail\n" + CRITICAL_READ,
+        "          # the archives are read here, right before the upload \\\n"
+        "          set -euo pipefail\n" + CRITICAL_READ,
+    )
+elif name == "archive-shape-publisher-read-with-a-comment-line-inside-it":
+    # A line that starts with `#` after a continued line is the rest of that
+    # line, as bash takes it: the read's line is then another command than
+    # the read, and the archives' line a command of its own.
+    replace_once(
+        CRITICAL_READ,
+        "          python3 scripts/check-release-archive-shape \\\n"
+        "          # the critical archives\n"
+        "          critical-release-artifacts/*.tar.gz\n",
+    )
+elif name == "archive-shape-hosted-read-after-a-comment-that-ends-in-a-backslash":
+    # Equivalent in a packing step: the comment joins nothing, and the read
+    # after it is the bare command.
+    replace_once(
+        HOSTED_READ,
+        "            # read with the SDKs' own reader, before the stamp \\\n" + HOSTED_READ,
+    )
 elif name == "archive-shape-read-or-true-hosted":
     # The matrix build job reads the archive and goes on whatever the read
     # said.
@@ -3397,6 +3444,28 @@ expect_fail_named archive-shape-publisher-download-step-env "${TEST_ROOT}/archiv
 mutate archive-shape-trailing-publisher-upload-step-env "${TEST_ROOT}/archive-shape-trailing-publisher-upload-step-env.yml"
 expect_fail_named archive-shape-trailing-publisher-upload-step-env "${TEST_ROOT}/archive-shape-trailing-publisher-upload-step-env.yml" \
   "job \`publish_github_release\` step \`Publish release archives\` sets \`env\`; ${ACTION_STEP_KEYS}" archive-shape
+# A comment in a step's script ends at its line's end. Bash joins nothing to a
+# comment line that ends in a backslash, so the line after it is a command:
+# of a publisher's read step, which is then no longer the strict mode line
+# and the read, and of the rule that names `gh release upload`. Such a
+# comment before the strict mode line leaves the step as it was.
+mutate archive-shape-publisher-read-step-command-after-a-comment "${TEST_ROOT}/archive-shape-publisher-read-step-command-after-a-comment.yml"
+expect_fail_named archive-shape-publisher-read-step-command-after-a-comment "${TEST_ROOT}/archive-shape-publisher-read-step-command-after-a-comment.yml" \
+  "job \`publish_critical_release_assets\` step \`Publish Linux and macOS arm64 release assets\` uploads release archives, and the step before it is not the read of them" archive-shape
+mutate archive-shape-gh-upload-after-a-comment-that-ends-in-a-backslash "${TEST_ROOT}/archive-shape-gh-upload-after-a-comment-that-ends-in-a-backslash.yml"
+expect_fail_named archive-shape-gh-upload-after-a-comment-that-ends-in-a-backslash "${TEST_ROOT}/archive-shape-gh-upload-after-a-comment-that-ends-in-a-backslash.yml" \
+  "job \`publish_critical_release_assets\` step \`Describe the prebuilt commit of an earlier commit's prebuild\` uploads with \`gh release upload\`" archive-shape
+mutate archive-shape-publisher-read-after-a-comment-that-ends-in-a-backslash "${TEST_ROOT}/archive-shape-publisher-read-after-a-comment-that-ends-in-a-backslash.yml"
+expect_pass archive-shape-publisher-read-after-a-comment-that-ends-in-a-backslash "${TEST_ROOT}/archive-shape-publisher-read-after-a-comment-that-ends-in-a-backslash.yml" archive-shape
+# A line that starts with `#` is stepped over only where a command can start:
+# after a continued line it is the rest of that line, as bash takes it.
+mutate archive-shape-publisher-read-with-a-comment-line-inside-it "${TEST_ROOT}/archive-shape-publisher-read-with-a-comment-line-inside-it.yml"
+expect_fail_named archive-shape-publisher-read-with-a-comment-line-inside-it "${TEST_ROOT}/archive-shape-publisher-read-with-a-comment-line-inside-it.yml" \
+  "job \`publish_critical_release_assets\` step \`Publish Linux and macOS arm64 release assets\` uploads release archives, and the step before it is not the read of them" archive-shape
+# The same in a packing step, where the read's line is held as the bare
+# command: a comment that ends in a backslash right before it joins nothing.
+mutate archive-shape-hosted-read-after-a-comment-that-ends-in-a-backslash "${TEST_ROOT}/archive-shape-hosted-read-after-a-comment-that-ends-in-a-backslash.yml"
+expect_pass archive-shape-hosted-read-after-a-comment-that-ends-in-a-backslash "${TEST_ROOT}/archive-shape-hosted-read-after-a-comment-that-ends-in-a-backslash.yml" archive-shape
 mutate_tree archive-shape-windows-action-steps-quoted "${TEST_ROOT}/archive-shape-windows-action-steps-quoted"
 expect_tree_fail_named archive-shape-windows-action-steps-quoted "${TEST_ROOT}/archive-shape-windows-action-steps-quoted" \
   "\`.github/actions/build-windows-cross/action.yml\` has no \`steps:\` list at column 2 for the contract checks to read" archive-shape

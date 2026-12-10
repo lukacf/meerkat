@@ -1211,9 +1211,12 @@ checkout: the published `meerkat-meta` 0.9.18 archive omits the `tests/`
 directory and the test-only source files named in its package manifest.
 
 In the release workflows of Meta and Connect the release-mode build runs
-through `scripts/run-memory-limited`: it tops swap up to 16 GiB, runs the
-build in a control group that may hold the runner's memory less 2 GiB, so
-that a build that outgrows a hosted runner pages or fails with its log and
+through `scripts/run-memory-limited`. So do the Windows cross-build of the
+release binaries and three nightly lanes, each of which can need more memory
+than a hosted runner has: the workspace unit lane, clippy across all targets
+and the release packaging dry-run. The script tops swap up to 16 GiB, runs
+the build in a control group that may hold the runner's memory less 2 GiB,
+so that a build that outgrows a hosted runner pages or fails with its log and
 does not take the runner with it, and prints a memory reading into the
 step's log every 60 seconds and once more when the build has ended
 (`scripts/sample-build-memory`). Where the swap cannot be topped up it sets

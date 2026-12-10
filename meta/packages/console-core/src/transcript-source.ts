@@ -14,6 +14,7 @@ import type {
   ConversationRuntimeEvent,
   ConversationTimelineEntry,
 } from "./conversation";
+import { skillResolutionFailureSentence } from "./skill-resolution-failure";
 
 export type ConversationEntrySourceKind =
   | "assistant"
@@ -248,6 +249,11 @@ export function runtimeEventText(
 ): string {
   if (event.peer) {
     return describeRuntimeEvent(event, null, options).sentence || "";
+  }
+  // A skill that did not resolve: its reason is a typed object, which the
+  // scalar fields below would not read. The line names the skill and why.
+  if (event.eventType === "skill_resolution_failed") {
+    return skillResolutionFailureSentence(event.payload);
   }
   const record = recordOf(event.payload);
   // Named scalar fields only (the same set the frame summarizer reads);

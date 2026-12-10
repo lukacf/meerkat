@@ -432,6 +432,11 @@ pub enum ToolCatalogLoadRejectedReason {
     AlreadyRequested,
     NotFilterable,
     TemporarilyUnavailable,
+    /// The session already holds a load of this name from another source
+    /// than the one that carries the name now. A loaded name stays bound to
+    /// the source it was loaded from for the session's life, so the name
+    /// cannot be loaded in this session, and a retry answers the same.
+    HeldByAnotherSource,
 }
 
 /// Structured result for one requested catalog name.

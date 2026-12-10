@@ -4303,3 +4303,459 @@ fn meerkat_rotation_replay_after_a_revoke_has_one_arm_and_keeps_the_released_ans
         failures.join("\n")
     );
 }
+
+mod placed_recovery_oracle_rows {
+    use super::*;
+    use meerkat_machine_schema::catalog::dsl::mob_machine as native;
+
+    fn endpoint(peer: &str) -> native::MemberPeerEndpoint {
+        native::MemberPeerEndpoint::new(
+            native::PeerName(format!("mob/worker/{peer}")),
+            native::PeerId(peer.to_owned()),
+            native::PeerAddress("tcp://placed-member.test:4200".into()),
+            native::PeerSigningKey([3; 32]),
+        )
+    }
+
+    fn endpoint_value(peer: &str) -> KernelValue {
+        // PeerSigningKey is opaque text in this oracle's existing metadata.
+        // These rows compare identity/routing semantics, not key serialization.
+        KernelValue::Named {
+            type_name: NamedTypeId::parse("MemberPeerEndpoint").expect("endpoint type"),
+            value: Box::new(KernelValue::Map(BTreeMap::from([
+                (
+                    KernelValue::String("name".into()),
+                    named_string("PeerName", &format!("mob/worker/{peer}")),
+                ),
+                (
+                    KernelValue::String("peer_id".into()),
+                    named_string("PeerId", peer),
+                ),
+                (
+                    KernelValue::String("address".into()),
+                    named_string("PeerAddress", "tcp://placed-member.test:4200"),
+                ),
+                (
+                    KernelValue::String("signing_key".into()),
+                    named_string("PeerSigningKey", "member-key"),
+                ),
+                (
+                    KernelValue::String("transport".into()),
+                    named_string("PeerTransportKind", "Tcp"),
+                ),
+            ]))),
+        }
+    }
+
+    fn setup() -> (
+        native::MobMachineAuthority,
+        GeneratedMachineKernel,
+        KernelState,
+    ) {
+        let mut authority = native::MobMachineAuthority::new();
+        let kernel = GeneratedMachineKernel::new(mob_machine());
+        let mut state = kernel.initial_state().expect("initial Mob state");
+        let signals = [
+            (
+                native::MobMachineSignal::RecoverOwnerBridgeSession {
+                    bridge_session_id: native::SessionId("owner-session".into()),
+                    destroy_on_owner_archive: false,
+                    implicit_delegation_mob: false,
+                },
+                KernelSignal {
+                    variant: signal("RecoverOwnerBridgeSession"),
+                    fields: BTreeMap::from([
+                        (
+                            field("bridge_session_id"),
+                            named_string("SessionId", "owner-session"),
+                        ),
+                        (field("destroy_on_owner_archive"), KernelValue::Bool(false)),
+                        (field("implicit_delegation_mob"), KernelValue::Bool(false)),
+                    ]),
+                },
+            ),
+            (
+                native::MobMachineSignal::RecoverHostBinding {
+                    host_id: native::HostId("placed-host".into()),
+                    pubkey: native::PeerSigningKey([8; 32]),
+                    endpoint: native::PeerAddress("tcp://placed-host.test:4100".into()),
+                    epoch: 1,
+                    binding_generation: 1,
+                    protocol_min: 4,
+                    protocol_max: 4,
+                    engine_version: "recovery-test".into(),
+                    durable_sessions: true,
+                    autonomous_members: true,
+                    hard_cancel_member: true,
+                    tracked_input_cancel: true,
+                    memory_store: true,
+                    mcp: true,
+                    resolvable_providers: std::collections::BTreeSet::from(["anthropic".into()]),
+                    approval_forwarding: false,
+                    live_endpoint: None,
+                },
+                KernelSignal {
+                    variant: signal("RecoverHostBinding"),
+                    fields: BTreeMap::from([
+                        (field("host_id"), named_string("HostId", "placed-host")),
+                        (field("pubkey"), named_string("PeerSigningKey", "host-key")),
+                        (
+                            field("endpoint"),
+                            named_string("PeerAddress", "tcp://placed-host.test:4100"),
+                        ),
+                        (field("epoch"), KernelValue::U64(1)),
+                        (field("binding_generation"), KernelValue::U64(1)),
+                        (field("protocol_min"), KernelValue::U64(4)),
+                        (field("protocol_max"), KernelValue::U64(4)),
+                        (
+                            field("engine_version"),
+                            KernelValue::String("recovery-test".into()),
+                        ),
+                        (field("durable_sessions"), KernelValue::Bool(true)),
+                        (field("autonomous_members"), KernelValue::Bool(true)),
+                        (field("hard_cancel_member"), KernelValue::Bool(true)),
+                        (field("tracked_input_cancel"), KernelValue::Bool(true)),
+                        (field("memory_store"), KernelValue::Bool(true)),
+                        (field("mcp"), KernelValue::Bool(true)),
+                        (
+                            field("resolvable_providers"),
+                            KernelValue::Set(std::collections::BTreeSet::from([
+                                KernelValue::String("anthropic".into()),
+                            ])),
+                        ),
+                        (field("approval_forwarding"), KernelValue::Bool(false)),
+                        (field("live_endpoint"), KernelValue::None),
+                    ]),
+                },
+            ),
+        ];
+        for (typed, interpreted) in signals {
+            assert!(
+                authority
+                    .apply_signal(typed)
+                    .expect("production setup")
+                    .effects()
+                    .is_empty()
+            );
+            let outcome = kernel
+                .transition_signal(&state, &interpreted)
+                .expect("oracle setup");
+            assert!(outcome.effects.is_empty());
+            state = outcome.next_state;
+        }
+        (authority, kernel, state)
+    }
+
+    fn recovery(name: &str, peer: &str, fence: u64) -> (native::MobMachineSignal, KernelSignal) {
+        (
+            native::MobMachineSignal::RecoverCommittedPlacedSpawn {
+                spawn_id: native::PlacedSpawnId(format!("spawn-{name}")),
+                agent_identity: native::AgentIdentity::from(name),
+                agent_runtime_id: native::AgentRuntimeId(format!("{name}:0")),
+                generation: native::Generation(0),
+                fence_token: native::FenceToken(fence),
+                host_id: native::HostId("placed-host".into()),
+                host_binding_generation: 1,
+                member_session_id: native::SessionId(format!("session-{name}")),
+                member_peer_endpoint: endpoint(peer),
+                profile_name: "worker".into(),
+                runtime_mode: native::SpawnPolicyRuntimeMode::TurnDriven,
+                external_addressable: false,
+                provision_operation_id: format!("operation-{name}"),
+                operation_owner_session_id: native::SessionId("owner-session".into()),
+            },
+            KernelSignal {
+                variant: signal("RecoverCommittedPlacedSpawn"),
+                fields: BTreeMap::from([
+                    (
+                        field("spawn_id"),
+                        named_string("PlacedSpawnId", &format!("spawn-{name}")),
+                    ),
+                    (field("agent_identity"), named_string("AgentIdentity", name)),
+                    (
+                        field("agent_runtime_id"),
+                        named_string("AgentRuntimeId", &format!("{name}:0")),
+                    ),
+                    (field("generation"), named_u64("Generation", 0)),
+                    (field("fence_token"), named_u64("FenceToken", fence)),
+                    (field("host_id"), named_string("HostId", "placed-host")),
+                    (field("host_binding_generation"), KernelValue::U64(1)),
+                    (
+                        field("member_session_id"),
+                        named_string("SessionId", &format!("session-{name}")),
+                    ),
+                    (field("member_peer_endpoint"), endpoint_value(peer)),
+                    (field("profile_name"), KernelValue::String("worker".into())),
+                    (
+                        field("runtime_mode"),
+                        named_variant("SpawnPolicyRuntimeMode", "TurnDriven"),
+                    ),
+                    (field("external_addressable"), KernelValue::Bool(false)),
+                    (
+                        field("provision_operation_id"),
+                        KernelValue::String(format!("operation-{name}")),
+                    ),
+                    (
+                        field("operation_owner_session_id"),
+                        named_string("SessionId", "owner-session"),
+                    ),
+                ]),
+            },
+        )
+    }
+
+    fn seat(
+        authority: &mut native::MobMachineAuthority,
+        kernel: &GeneratedMachineKernel,
+        state: &mut KernelState,
+        name: &str,
+        peer: &str,
+        fence: u64,
+    ) {
+        let (typed, interpreted) = recovery(name, peer, fence);
+        let mut expected = authority.state().clone();
+        let mut expected_oracle = state.clone();
+        let identity = native::AgentIdentity::from(name);
+        let runtime = native::AgentRuntimeId(format!("{name}:0"));
+        expected.live_runtime_ids.insert(runtime.clone());
+        expected
+            .runtime_fence_tokens
+            .insert(runtime.clone(), native::FenceToken(fence));
+        expected
+            .identity_to_runtime
+            .insert(identity.clone(), runtime.clone());
+        expected
+            .identity_runtime_generations
+            .insert(identity.clone(), native::Generation(0));
+        expected
+            .identity_runtime_fence_tokens
+            .insert(identity.clone(), native::FenceToken(fence));
+        expected
+            .member_profile_names
+            .insert(identity.clone(), "worker".into());
+        expected
+            .member_runtime_modes
+            .insert(identity.clone(), native::SpawnPolicyRuntimeMode::TurnDriven);
+        expected.member_session_bindings.insert(
+            identity.clone(),
+            native::SessionId(format!("session-{name}")),
+        );
+        expected
+            .member_peer_ids
+            .insert(identity.clone(), native::PeerId(peer.into()));
+        expected
+            .member_peer_endpoints
+            .insert(identity.clone(), endpoint(peer));
+        expected
+            .member_placement
+            .insert(identity.clone(), native::HostId("placed-host".into()));
+        expected.current_placed_spawn_ids.insert(
+            identity.clone(),
+            native::PlacedSpawnId(format!("spawn-{name}")),
+        );
+        expected
+            .current_placed_spawn_host_binding_generations
+            .insert(identity.clone(), 1);
+        expected
+            .current_placed_spawn_provision_operation_ids
+            .insert(identity.clone(), format!("operation-{name}"));
+        expected
+            .current_placed_spawn_operation_owner_session_ids
+            .insert(identity.clone(), native::SessionId("owner-session".into()));
+        expected
+            .member_state_markers
+            .insert(runtime.clone(), native::MobMemberState::Active);
+        expected
+            .member_materialization
+            .insert(identity, native::MemberMaterializationPhase::Live);
+        expected.topology_epoch += 1;
+
+        let runtime_value = named_string("AgentRuntimeId", &format!("{name}:0"));
+        let identity_value = named_string("AgentIdentity", name);
+        let KernelValue::Set(live) = expected_oracle
+            .fields
+            .get_mut(&field("live_runtime_ids"))
+            .expect("live field")
+        else {
+            panic!("live set")
+        };
+        live.insert(runtime_value.clone());
+        for (map, key, value) in [
+            (
+                "runtime_fence_tokens",
+                runtime_value.clone(),
+                named_u64("FenceToken", fence),
+            ),
+            (
+                "identity_to_runtime",
+                identity_value.clone(),
+                runtime_value.clone(),
+            ),
+            (
+                "identity_runtime_generations",
+                identity_value.clone(),
+                named_u64("Generation", 0),
+            ),
+            (
+                "identity_runtime_fence_tokens",
+                identity_value.clone(),
+                named_u64("FenceToken", fence),
+            ),
+            (
+                "member_profile_names",
+                identity_value.clone(),
+                KernelValue::String("worker".into()),
+            ),
+            (
+                "member_runtime_modes",
+                identity_value.clone(),
+                named_variant("SpawnPolicyRuntimeMode", "TurnDriven"),
+            ),
+            (
+                "member_session_bindings",
+                identity_value.clone(),
+                named_string("SessionId", &format!("session-{name}")),
+            ),
+            (
+                "member_peer_ids",
+                identity_value.clone(),
+                named_string("PeerId", peer),
+            ),
+            (
+                "member_peer_endpoints",
+                identity_value.clone(),
+                endpoint_value(peer),
+            ),
+            (
+                "member_placement",
+                identity_value.clone(),
+                named_string("HostId", "placed-host"),
+            ),
+            (
+                "current_placed_spawn_ids",
+                identity_value.clone(),
+                named_string("PlacedSpawnId", &format!("spawn-{name}")),
+            ),
+            (
+                "current_placed_spawn_host_binding_generations",
+                identity_value.clone(),
+                KernelValue::U64(1),
+            ),
+            (
+                "current_placed_spawn_provision_operation_ids",
+                identity_value.clone(),
+                KernelValue::String(format!("operation-{name}")),
+            ),
+            (
+                "current_placed_spawn_operation_owner_session_ids",
+                identity_value.clone(),
+                named_string("SessionId", "owner-session"),
+            ),
+            (
+                "member_state_markers",
+                runtime_value,
+                named_variant("MobMemberState", "Active"),
+            ),
+            (
+                "member_materialization",
+                identity_value,
+                named_variant("MemberMaterializationPhase", "Live"),
+            ),
+        ] {
+            let KernelValue::Map(values) = expected_oracle
+                .fields
+                .get_mut(&field(map))
+                .expect("map field")
+            else {
+                panic!("expected map {map}")
+            };
+            values.insert(key, value);
+        }
+        let KernelValue::U64(epoch) = expected_oracle
+            .fields
+            .get_mut(&field("topology_epoch"))
+            .expect("topology epoch")
+        else {
+            panic!("u64 epoch")
+        };
+        *epoch += 1;
+        let actual = authority
+            .apply_signal(typed)
+            .expect("production recovers distinct peer");
+        assert!(actual.effects().is_empty());
+        assert_eq!(authority.state(), &expected);
+        let actual = kernel
+            .transition_signal(state, &interpreted)
+            .expect("public oracle recovers the same member");
+        assert_eq!(
+            actual.transition,
+            transition("RecoverCommittedPlacedSpawnRunning")
+        );
+        assert!(actual.effects.is_empty());
+        assert_eq!(actual.next_state, expected_oracle);
+        *state = actual.next_state;
+    }
+
+    #[test]
+    fn mob_placed_recovery_matches_production_for_distinct_peers() {
+        let (mut authority, kernel, mut state) = setup();
+        seat(&mut authority, &kernel, &mut state, "first", "peer-a", 51);
+        // The second recovery executes both nonempty ownership quantifiers.
+        seat(&mut authority, &kernel, &mut state, "second", "peer-b", 52);
+    }
+
+    #[test]
+    fn mob_placed_recovery_refuses_member_and_host_peer_collisions() {
+        let (mut authority, kernel, mut state) = setup();
+        seat(&mut authority, &kernel, &mut state, "first", "peer-a", 51);
+        for peer in ["peer-a", "placed-host"] {
+            let (typed, interpreted) = recovery("second", peer, 52);
+            let before = authority.state().clone();
+            let before_oracle = state.clone();
+            assert!(matches!(
+                authority.apply_signal(typed),
+                Err(native::MobMachineTransitionError::GuardRejected { .. })
+            ));
+            assert_eq!(authority.state(), &before);
+            assert!(matches!(
+                kernel.transition_signal(&state, &interpreted),
+                Err(TransitionRefusal::NoMatchingTransition { .. })
+            ));
+            assert_eq!(state, before_oracle);
+        }
+
+        // Synthetic malformed public payloads are validation controls, not
+        // production-reachable states or claims about recovery reachability.
+        for wrong in ["missing transport", "nested foreign peer"] {
+            let (_, mut interpreted) = recovery("second", "peer-b", 52);
+            let KernelValue::Named { value, .. } = interpreted
+                .fields
+                .get_mut(&field("member_peer_endpoint"))
+                .expect("endpoint")
+            else {
+                panic!("named endpoint")
+            };
+            let KernelValue::Map(fields) = value.as_mut() else {
+                panic!("endpoint record")
+            };
+            if wrong == "missing transport" {
+                fields.remove(&KernelValue::String("transport".into()));
+            } else {
+                fields.insert(
+                    KernelValue::String("peer_id".into()),
+                    KernelValue::Named {
+                        type_name: NamedTypeId::parse("PeerId").expect("peer type"),
+                        value: Box::new(named_string("HostId", "peer-b")),
+                    },
+                );
+            }
+            assert!(
+                matches!(
+                    kernel.transition_signal(&state, &interpreted),
+                    Err(TransitionRefusal::InvalidSignalPayload { .. })
+                ),
+                "{wrong}"
+            );
+        }
+    }
+}

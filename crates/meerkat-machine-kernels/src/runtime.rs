@@ -37,6 +37,8 @@ pub const KERNEL_NATIVE_HELPERS: &[(&str, usize)] = &[
     ("meerkat_machine_run_contributor_count", 3),
     ("meerkat_machine_run_contributor_limit", 0),
     ("mob_machine_external_peer_identity_absent", 2),
+    ("mob_machine_member_peer_endpoint_peer_id", 1),
+    ("mob_machine_host_id_matches_peer_id", 2),
     ("mob_machine_identity_has_session_binding", 2),
     ("mob_machine_next_respawn_generation", 2),
     ("mob_machine_next_minted_generation", 3),
@@ -46,6 +48,7 @@ pub const KERNEL_NATIVE_HELPERS: &[(&str, usize)] = &[
     ("mob_machine_members_to_retire", 5),
     ("mob_machine_fresh_rotation_sessions", 2),
     ("mob_machine_placed_cleanup_absent_for_identity", 2),
+    ("mob_machine_placed_kickoff_custody_absent_for_host", 3),
     ("mob_machine_placed_cleanup_obligation", 7),
     ("mob_machine_host_binding_generation_tombstone", 2),
     ("mob_machine_instruction_widest_snapshot_slots", 2),
@@ -126,16 +129,6 @@ pub const KERNEL_UNIMPLEMENTED_NATIVE_HELPERS: &[(&str, &str)] = &[
         "peer id projection in the WireExternalPeer and UnwireExternalPeer trust effects",
     ),
     (
-        "mob_machine_member_peer_endpoint_peer_id",
-        "peer id projection in the AuthorizeMemberPeerRebind, AuthorizeMemberPeerOverlay and \
-         remote CommitSpawnMembership guards, behind identity checks the audit's projected \
-         pre-state fails first",
-    ),
-    (
-        "mob_machine_host_id_matches_peer_id",
-        "remote CommitSpawnMembership guard; the Mob parity probes place no member",
-    ),
-    (
         "mob_machine_member_peer_overlay",
         "AuthorizeMemberPeerOverlay effect payload, behind identity_present",
     ),
@@ -175,10 +168,6 @@ pub const KERNEL_UNIMPLEMENTED_NATIVE_HELPERS: &[(&str, &str)] = &[
     ),
     (
         "mob_machine_placed_kickoff_custody_absent_for_identity",
-        PLACED_CUSTODY_GAP,
-    ),
-    (
-        "mob_machine_placed_kickoff_custody_absent_for_host",
         PLACED_CUSTODY_GAP,
     ),
     (
@@ -1694,6 +1683,12 @@ impl GeneratedMachineKernel {
             "mob_machine_external_peer_identity_absent" => {
                 self.eval_mob_machine_external_peer_identity_absent(args, transition_name)
             }
+            "mob_machine_member_peer_endpoint_peer_id" => {
+                self.eval_mob_machine_member_peer_endpoint_peer_id(args, transition_name)
+            }
+            "mob_machine_host_id_matches_peer_id" => {
+                self.eval_mob_machine_host_id_matches_peer_id(args, transition_name)
+            }
             "mob_machine_identity_has_session_binding" => {
                 let [KernelValue::Map(bindings), identity] = args.as_slice() else {
                     return Err(self.eval_error(
@@ -1723,6 +1718,9 @@ impl GeneratedMachineKernel {
             }
             "mob_machine_fresh_rotation_sessions" => {
                 self.eval_mob_machine_fresh_rotation_sessions(args, transition_name)
+            }
+            "mob_machine_placed_kickoff_custody_absent_for_host" => {
+                self.eval_mob_machine_placed_kickoff_custody_absent_for_host(args, transition_name)
             }
             "mob_machine_placed_cleanup_absent_for_identity" => {
                 self.eval_mob_machine_placed_cleanup_absent_for_identity(args, transition_name)
@@ -2631,6 +2629,56 @@ impl GeneratedMachineKernel {
         ))
     }
 
+    /// Revoke a host only after both kickoff custody sets release it. The
+    /// production predicate compares host identities, regardless of the
+    /// obligation's member or binding generation.
+    fn eval_mob_machine_placed_kickoff_custody_absent_for_host(
+        &self,
+        args: Vec<KernelValue>,
+        transition_name: &TransitionId,
+    ) -> Result<KernelValue, TransitionRefusal> {
+        let [pending, resolved, host_id]: [KernelValue; 3] = args.try_into().map_err(|_| {
+            self.eval_error(
+                transition_name,
+                "mob_machine_placed_kickoff_custody_absent_for_host expects three args",
+            )
+        })?;
+        let pending = pending
+            .into_set()
+            .map_err(|error| self.eval_error(transition_name, error))?;
+        let resolved = resolved
+            .into_set()
+            .map_err(|error| self.eval_error(transition_name, error))?;
+        let host_id = named_or_bare_string_leaf(&host_id, "HostId").ok_or_else(|| {
+            self.eval_error(
+                transition_name,
+                "mob_machine_placed_kickoff_custody_absent_for_host expected HostId",
+            )
+        })?;
+        for obligation in pending.iter().chain(&resolved) {
+            if let KernelValue::Named { type_name, .. } = obligation
+                && type_name.as_str() != "PlacedKickoffObligation"
+            {
+                return Err(self.eval_error(
+                    transition_name,
+                    "mob_machine_placed_kickoff_custody_absent_for_host expected PlacedKickoffObligation",
+                ));
+            }
+            let obligation_host = type_path_field(obligation, "host_id")
+                .and_then(|host| named_or_bare_string_leaf(host, "HostId"))
+                .ok_or_else(|| {
+                    self.eval_error(
+                        transition_name,
+                        "mob_machine_placed_kickoff_custody_absent_for_host expected an obligation with HostId",
+                    )
+                })?;
+            if obligation_host == host_id {
+                return Ok(KernelValue::Bool(false));
+            }
+        }
+        Ok(KernelValue::Bool(true))
+    }
+
     fn eval_mob_machine_placed_cleanup_absent_for_identity(
         &self,
         args: Vec<KernelValue>,
@@ -2708,6 +2756,75 @@ impl GeneratedMachineKernel {
                 (string_key("expected_phase"), expected_phase),
             ]))),
         })
+    }
+
+    /// Project the peer identity held by the complete member endpoint. This
+    /// preserves the field's representation, just as production clones it.
+    fn eval_mob_machine_member_peer_endpoint_peer_id(
+        &self,
+        args: Vec<KernelValue>,
+        transition_name: &TransitionId,
+    ) -> Result<KernelValue, TransitionRefusal> {
+        let [endpoint]: [KernelValue; 1] = args.try_into().map_err(|_| {
+            self.eval_error(
+                transition_name,
+                "mob_machine_member_peer_endpoint_peer_id expects one arg",
+            )
+        })?;
+        let endpoint_type = NamedTypeId::parse("MemberPeerEndpoint")
+            .map_err(|error| self.eval_error(transition_name, error.to_string()))?;
+        if !self.value_matches_type(&endpoint, &TypeRef::Named(endpoint_type)) {
+            return Err(self.eval_error(
+                transition_name,
+                "mob_machine_member_peer_endpoint_peer_id expected MemberPeerEndpoint",
+            ));
+        }
+        type_path_field(&endpoint, "peer_id")
+            .cloned()
+            .ok_or_else(|| {
+                self.eval_error(
+                    transition_name,
+                    "mob_machine_member_peer_endpoint_peer_id expected a peer_id field",
+                )
+            })
+    }
+
+    /// Host and peer ids are distinct nominal types, but this production
+    /// predicate compares their underlying text to prevent routing collisions.
+    fn eval_mob_machine_host_id_matches_peer_id(
+        &self,
+        args: Vec<KernelValue>,
+        transition_name: &TransitionId,
+    ) -> Result<KernelValue, TransitionRefusal> {
+        let [host_id, peer_id]: [KernelValue; 2] = args.try_into().map_err(|_| {
+            self.eval_error(
+                transition_name,
+                "mob_machine_host_id_matches_peer_id expects two args",
+            )
+        })?;
+        for (value, type_name) in [(&host_id, "HostId"), (&peer_id, "PeerId")] {
+            let named_type = NamedTypeId::parse(type_name)
+                .map_err(|error| self.eval_error(transition_name, error.to_string()))?;
+            if !self.value_matches_type(value, &TypeRef::Named(named_type)) {
+                return Err(self.eval_error(
+                    transition_name,
+                    format!("mob_machine_host_id_matches_peer_id expected {type_name}"),
+                ));
+            }
+        }
+        let host_id = named_or_bare_string_leaf(&host_id, "HostId").ok_or_else(|| {
+            self.eval_error(
+                transition_name,
+                "mob_machine_host_id_matches_peer_id expected HostId text",
+            )
+        })?;
+        let peer_id = named_or_bare_string_leaf(&peer_id, "PeerId").ok_or_else(|| {
+            self.eval_error(
+                transition_name,
+                "mob_machine_host_id_matches_peer_id expected PeerId text",
+            )
+        })?;
+        Ok(KernelValue::Bool(host_id == peer_id))
     }
 
     fn eval_mob_machine_external_peer_identity_absent(
@@ -6239,6 +6356,248 @@ mod tests {
             option_some(named_u64("Generation", 10))
         );
         assert_eq!(mint(None, Some(u64::MAX)), KernelValue::None);
+    }
+
+    // These controls call the helper directly. Public transitions validate
+    // malformed state records before dispatch and cannot cover these refusals.
+    #[test]
+    fn mob_revoke_host_native_helper_rejects_non_kickoff_obligation_tags() {
+        let kernel = GeneratedMachineKernel::new(mob_machine());
+        let transition = transition_id("RevokeHost");
+        let evaluate = |type_name: &str, custody_index: usize| {
+            let obligation = KernelValue::Named {
+                type_name: named_type_id(type_name),
+                value: Box::new(KernelValue::Map(BTreeMap::from([(
+                    KernelValue::String("host_id".into()),
+                    named_string("HostId", "host-a"),
+                )]))),
+            };
+            let mut args = vec![
+                KernelValue::Set(BTreeSet::new()),
+                KernelValue::Set(BTreeSet::new()),
+                named_string("HostId", "host-a"),
+            ];
+            args[custody_index] = KernelValue::Set(BTreeSet::from([obligation]));
+            kernel.eval_native_helper(
+                "mob_machine_placed_kickoff_custody_absent_for_host",
+                args,
+                &transition,
+            )
+        };
+
+        for custody_index in 0..2 {
+            assert_eq!(
+                evaluate("PlacedKickoffObligation", custody_index)
+                    .expect("a correctly tagged obligation reaches the host comparison"),
+                KernelValue::Bool(false)
+            );
+            let refusal = evaluate("PlacedCleanupObligation", custody_index)
+                .expect_err("the same record with another nominal tag must be refused");
+            assert!(matches!(
+                refusal,
+                TransitionRefusal::EvaluationError { reason, .. }
+                    if reason == "mob_machine_placed_kickoff_custody_absent_for_host expected PlacedKickoffObligation"
+            ));
+        }
+    }
+
+    #[test]
+    fn mob_revoke_host_native_helper_rejects_non_host_identity_tags() {
+        let kernel = GeneratedMachineKernel::new(mob_machine());
+        let transition = transition_id("RevokeHost");
+        let evaluate = |obligation_host: KernelValue, target_host: KernelValue| {
+            let obligation = KernelValue::Named {
+                type_name: named_type_id("PlacedKickoffObligation"),
+                value: Box::new(KernelValue::Map(BTreeMap::from([(
+                    KernelValue::String("host_id".into()),
+                    obligation_host,
+                )]))),
+            };
+            kernel.eval_native_helper(
+                "mob_machine_placed_kickoff_custody_absent_for_host",
+                vec![
+                    KernelValue::Set(BTreeSet::from([obligation])),
+                    KernelValue::Set(BTreeSet::new()),
+                    target_host,
+                ],
+                &transition,
+            )
+        };
+
+        for host in [
+            named_string("HostId", "host-a"),
+            KernelValue::String("host-a".into()),
+        ] {
+            assert_eq!(
+                evaluate(host.clone(), named_string("HostId", "host-a"))
+                    .expect("a HostId or its natural string representation is accepted"),
+                KernelValue::Bool(false)
+            );
+            assert_eq!(
+                evaluate(named_string("HostId", "host-a"), host)
+                    .expect("the target accepts the same HostId representations"),
+                KernelValue::Bool(false)
+            );
+        }
+        let refusal = evaluate(
+            named_string("AgentIdentity", "host-a"),
+            named_string("HostId", "host-a"),
+        )
+        .expect_err("a different nominal tag is not an obligation HostId");
+        assert!(matches!(
+            refusal,
+            TransitionRefusal::EvaluationError { reason, .. }
+                if reason == "mob_machine_placed_kickoff_custody_absent_for_host expected an obligation with HostId"
+        ));
+        let refusal = evaluate(
+            named_string("HostId", "host-a"),
+            named_string("AgentIdentity", "host-a"),
+        )
+        .expect_err("a different nominal tag is not a target HostId");
+        assert!(matches!(
+            refusal,
+            TransitionRefusal::EvaluationError { reason, .. }
+                if reason == "mob_machine_placed_kickoff_custody_absent_for_host expected HostId"
+        ));
+    }
+
+    // Call these helpers directly: transition_signal rejects malformed payloads
+    // before native-helper dispatch, so those public rows cannot cover this seam.
+    #[test]
+    fn mob_member_peer_endpoint_native_helper_rejects_incomplete_record() {
+        let kernel = GeneratedMachineKernel::new(mob_machine());
+        let transition = transition_id("member_endpoint_type_probe");
+        let evaluate = |fields: BTreeMap<KernelValue, KernelValue>| {
+            kernel.eval_native_helper(
+                "mob_machine_member_peer_endpoint_peer_id",
+                vec![KernelValue::Named {
+                    type_name: named_type_id("MemberPeerEndpoint"),
+                    value: Box::new(KernelValue::Map(fields)),
+                }],
+                &transition,
+            )
+        };
+        let mut fields = BTreeMap::from([
+            (
+                KernelValue::String("name".into()),
+                named_string("PeerName", "mob/worker/peer-a"),
+            ),
+            (
+                KernelValue::String("peer_id".into()),
+                named_string("PeerId", "peer-a"),
+            ),
+            (
+                KernelValue::String("address".into()),
+                named_string("PeerAddress", "tcp://member.test:4200"),
+            ),
+            (
+                KernelValue::String("signing_key".into()),
+                named_string("PeerSigningKey", "member-key"),
+            ),
+            (
+                KernelValue::String("transport".into()),
+                named_string("PeerTransportKind", "Tcp"),
+            ),
+        ]);
+        assert_eq!(
+            evaluate(fields.clone()).expect("a complete endpoint projects its peer identity"),
+            named_string("PeerId", "peer-a")
+        );
+
+        fields
+            .remove(&KernelValue::String("transport".into()))
+            .expect("the control removes only the transport field");
+        assert_eq!(
+            fields.get(&KernelValue::String("peer_id".into())),
+            Some(&named_string("PeerId", "peer-a"))
+        );
+        let refusal = evaluate(fields)
+            .expect_err("a readable peer_id does not make an incomplete endpoint valid");
+        assert!(matches!(
+            refusal,
+            TransitionRefusal::EvaluationError { reason, .. }
+                if reason == "mob_machine_member_peer_endpoint_peer_id expected MemberPeerEndpoint"
+        ));
+    }
+
+    #[test]
+    fn mob_host_peer_native_helper_rejects_peer_id_in_host_slot() {
+        let kernel = GeneratedMachineKernel::new(mob_machine());
+        let transition = transition_id("host_peer_host_type_probe");
+        let evaluate = |host| {
+            kernel.eval_native_helper(
+                "mob_machine_host_id_matches_peer_id",
+                vec![host, named_string("PeerId", "same-id")],
+                &transition,
+            )
+        };
+        assert_eq!(
+            evaluate(named_string("HostId", "same-id"))
+                .expect("correct nominal types compare their equal text"),
+            KernelValue::Bool(true)
+        );
+        assert_eq!(
+            evaluate(named_string("HostId", "different-id"))
+                .expect("correct nominal types also admit unequal text"),
+            KernelValue::Bool(false)
+        );
+        let refusal = evaluate(named_string("PeerId", "same-id"))
+            .expect_err("equal text does not make a PeerId a HostId");
+        // Either declared-type validation or strict leaf extraction can enforce
+        // this contract. The two independent refusal layers are both legitimate.
+        assert!(matches!(
+            refusal,
+            TransitionRefusal::EvaluationError { reason, .. }
+                if reason == "mob_machine_host_id_matches_peer_id expected HostId"
+                    || reason == "mob_machine_host_id_matches_peer_id expected HostId text"
+        ));
+        // A correct outer tag must not hide a different nominal inner value.
+        assert!(matches!(
+            evaluate(KernelValue::Named {
+                type_name: named_type_id("HostId"),
+                value: Box::new(named_string("PeerId", "same-id")),
+            }),
+            Err(TransitionRefusal::EvaluationError { .. })
+        ));
+    }
+
+    #[test]
+    fn mob_host_peer_native_helper_rejects_host_id_in_peer_slot() {
+        let kernel = GeneratedMachineKernel::new(mob_machine());
+        let transition = transition_id("host_peer_peer_type_probe");
+        let evaluate = |peer| {
+            kernel.eval_native_helper(
+                "mob_machine_host_id_matches_peer_id",
+                vec![named_string("HostId", "same-id"), peer],
+                &transition,
+            )
+        };
+        assert_eq!(
+            evaluate(named_string("PeerId", "same-id"))
+                .expect("correct nominal types compare their equal text"),
+            KernelValue::Bool(true)
+        );
+        assert_eq!(
+            evaluate(named_string("PeerId", "different-id"))
+                .expect("correct nominal types also admit unequal text"),
+            KernelValue::Bool(false)
+        );
+        let refusal = evaluate(named_string("HostId", "same-id"))
+            .expect_err("equal text does not make a HostId a PeerId");
+        assert!(matches!(
+            refusal,
+            TransitionRefusal::EvaluationError { reason, .. }
+                if reason == "mob_machine_host_id_matches_peer_id expected PeerId"
+                    || reason == "mob_machine_host_id_matches_peer_id expected PeerId text"
+        ));
+        // A correct outer tag must not hide a different nominal inner value.
+        assert!(matches!(
+            evaluate(KernelValue::Named {
+                type_name: named_type_id("PeerId"),
+                value: Box::new(named_string("HostId", "same-id")),
+            }),
+            Err(TransitionRefusal::EvaluationError { .. })
+        ));
     }
 
     /// Every helper `KERNEL_NATIVE_HELPERS` lists has a dispatch arm that

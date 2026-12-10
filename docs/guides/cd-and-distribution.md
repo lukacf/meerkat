@@ -99,8 +99,36 @@ instead: they all name one release (the one the version constant among them
 names), and none names a release newer than the version in the tree; either
 fails the check. A selected release older than the version in the tree is a
 warning line with the number of pins and the release, and the check still
-passes, so a version bump does not fail on records it cannot move. A pin in a
+passes, while it is no older than the release before that version: a version
+bump does not fail on records it cannot move. A selected release older than
+the release before the version in the tree fails the check. The inputs are
+therefore refreshed from each release once it is published
+(`meta/installer/RELEASING.md` describes the refresh for a Meta release).
+After a version bump that leaves them a second release behind, the check
+fails where it runs. Core's release hook and Meta's
+(`meta/scripts/release-hook.sh`) run it and stop at once, before a release
+commit is made. Meta's bump script (`meta/scripts/bump-sdk-versions.sh`), run
+by itself, goes on past a finding; such a bump then fails the format and
+governance job of its pull request, and no tag follows until the refresh has
+landed. The
+release before a version is the newest release below it that the product's own
+`CHANGELOG.md` stamps (`## [X.Y.Z] - YYYY-MM-DD`); neither the network nor a
+tag is read, and where the changelog stamps none an older input fails the
+check. Forge has no changelog of its own, so its older inputs stay a warning.
+A release that is cut without the refresh says so in an allow entry held `at`
+its version, with its reason. A pin in a
 file beside them that the list does not name follows the ordinary rule.
+
+A run of Meta's release hook that stops on the check stages nothing and leaves
+the files its bump wrote modified. The bump has by then moved the pins that
+other products' manifests hold on Meta's packages, and the bump of a second
+run finds them moved and names none. The stopped run therefore keeps the
+names of those manifests, each with the version, in
+`meta/.release-hook-moved-pins`, a file Git ignores, beside the hook's
+sentinel. Put right what the check lists and run the hook again for the same
+version: that run stages the kept manifests with its own files and removes the
+file. A name kept for another version is passed over, so the file of a release
+that was given up changes nothing in a later one and can be deleted.
 
 ## Release Checks
 
@@ -309,6 +337,108 @@ so the check fails the rebuilt binaries; on the GitHub-hosted backend the
 rebuilt binaries are built with Cargo and are not linked that way. Whether
 the check then passes there is not established.
 
+Every archive is read back before it leaves the job that packs it, and
+again right before a publisher uploads it. A
+published archive is never replaced, and the Python and TypeScript SDK
+packages of its version pin its digest; the SDKs install only from an archive
+that holds the one binary at its root and nothing else (see
+[SDK Bootstrap](#sdk-bootstrap)). An archive with a second member or an
+extension header would therefore be published and could never be installed by
+an SDK of its version. Four things keep that from happening, in this order:
+
+- The two jobs whose packing step can run on a macOS runner (the
+  GitHub-hosted backend's matrix job and its Intel macOS job) pack through
+  `scripts/release-pack-archive`: plain ustar, which has no room for a pax or
+  GNU extension header, and no AppleDouble member, which the macOS tar
+  otherwise writes beside a file that carries an extended attribute. The
+  BuildBuddy lanes pack on Linux, and the Windows archives are zipped on
+  Linux inside the cross-build action.
+- Each build job runs `scripts/check-release-archive-shape` on every archive
+  in the step that packs it, before the archive is stamped with its source
+  commit, attested or uploaded. The script reads the archive with the SDKs'
+  own reader and fails the job on anything but the one binary the asset is
+  named for, and on an `rkat-rpc` archive larger than the 256 MiB the SDKs
+  download at most. The Windows archives are read back inside the action.
+- Each publisher runs the same script on every archive in the step right
+  before the one that uploads them: `publish_critical_release_assets` on the
+  twelve critical archives, `publish_github_release` on the complete set. A
+  build job reads what its own run packs. A publisher also uploads archives
+  of another run: a [prebuild's](#pre-tag-prebuild), or with
+  `ASSETS_RUN_ID` an earlier run's, which can be from before the build jobs
+  read their archives. For such a run's archives this is the only read
+  before they are public.
+- The digest stamp refuses to pin an archive that reader refuses (below).
+
+Each build job runs both scripts from its checkout of the workflow's own
+commit, which lists them and the reader, so an asset recovery of an earlier
+tag packs and checks the same way; a publisher runs the check from its own
+checkout of that commit, so a recovery run from `main` reads an earlier
+tag's archives with `main`'s check. `make release-doctor` checks these lines
+(check `archive-shape`): in every place, that the read can fail its job (its
+line is the bare command, its step starts with `set -euo pipefail`, and
+neither the step nor its job sets `continue-on-error`); for a publisher,
+that the step right before each upload of archives is that read and nothing
+else, under no condition. The stamp's self-test runs each job's commands in
+a directory that holds exactly what the job checks out, and each publisher's
+read over a set of archives. What the macOS tar
+packs is shown only on a macOS runner: `sdk-installer-rows.yml` packs a file
+that carries an extended attribute there and reads it back, and reports what
+the plain command packed.
+
+The check reads the workflow by lines, so it refuses a line it cannot read: a
+quoted key, a space before a key's colon, a flow mapping, an alias, or a step
+whose dash is followed by more than one space, in `release.yml` and in the
+Windows action's steps. YAML reads `"if": false` as `if: false`; a check that
+stepped over that line would pass a read the runner skips. It also holds what
+else could put an unread archive on a release or change what the read runs:
+
+- an upload's condition and patterns are read as the runner and the release
+  action read them (a status function's name in any case, `files` split on
+  commas as well as on line ends), and the condition names none of the four
+  status functions: `success()` too, negated or compared, runs the upload
+  after a failed read;
+- a file reaches a release through the release action, or through the semver
+  baseline's `gh release upload`; the workflow runs no other `gh release`
+  subcommand but `download`, `view` and `list`, and a publisher uses no
+  action but its checkout, the artifact download and the release action;
+- every checkout before a publisher's read counts, and the one there is
+  takes only the options that leave it this repository's tree at the
+  workflow's own commit;
+- a publisher's steps before its read are the ones the check holds by name:
+  a step added there is refused until its name is added to the check, in the
+  change that adds the step;
+- neither a job that packs or publishes, nor the workflow above its jobs, nor
+  the action names `BASH_ENV` or a `PYTHON*` variable, and no step of a
+  publisher names `GITHUB_ENV` or `GITHUB_PATH` or sets `PATH`;
+- no archive is written again after its read, in any of tar's spellings or
+  by `zip`.
+
+A pass says no more than that. A packing step that is skipped packs nothing,
+so no unread archive leaves it. Inside a packing step the check holds the
+read's line and the step's strict mode, not the shell around the read (a
+`set +e`, a condition or a subshell around it, a file copied over the
+archive after it). The list of a publisher's step names sees a step that is
+added, renamed or removed, not an edit inside one of them. The publisher's
+read is the one held whole: its step is
+the strict mode line and the read, and nothing else. The release action's
+patterns also match dot-named files, which the shell's do not; the step
+before each publisher's read fills its directory with exactly the expected
+names.
+
+A tag without a [prebuild](#pre-tag-prebuild) builds its binaries while its
+crates publish, and crate publication does not wait for them: when a build
+job refuses an archive at its packing step, the crates of that version can
+already be public (and the `@rkat/web` package), while the release has no
+binaries yet, or only the critical archives without a manifest when the
+refusing job is a trailing one, and the Python and TypeScript SDK packages,
+which wait for the manifest, are unpublished. The version is not reused and
+its tag is not moved: repair the cause forward on `main` (a cause in the
+release's own tree is repaired in the next version), publish the tag's
+archives and manifest with an asset recovery (`VERSION=vX.Y.Z make
+release-assets` builds the tag's tree again and packs and reads it with
+`main`'s workflow and scripts), then the SDK packages with a package
+recovery (`VERSION=vX.Y.Z make release-packages`).
+
 ## Homebrew Tap
 
 The featured CLI install path is the Homebrew tap:
@@ -356,7 +486,16 @@ archives against it, verifies each archive's build attestation
 `--deny-self-hosted-runners` and `--format json`, requiring a verified
 subject that names the exact asset, version included, with the archive's
 sha256; up to three attempts per archive), takes the digest of the binary
-inside each verified archive, and stamps both SDKs. It refuses an incomplete
+inside each verified archive, and stamps both SDKs. It reads each archive
+through `scripts/check-release-archive-shape`, the check the build jobs run,
+which uses the SDKs' own reader (`sdks/python/meerkat/_release_archive.py`),
+so it refuses exactly what an SDK would refuse after downloading it: an
+archive that holds anything but the one `rkat-rpc` binary at its root (a
+second or nested member, a link, an extension header), or a binary over the
+SDKs' 1 GiB cap. By then the archive is published, so this refusal is the
+last of the four defences described under
+[Binary Artifacts](#binary-artifacts), not the first. It also refuses an
+incomplete
 manifest, an archive that does not re-hash, carries no attestation that
 passes or exceeds the SDKs' 256 MiB download cap, and SDK packages of
 another version; nothing is stamped then and neither package publishes.
@@ -668,6 +807,17 @@ head, which never reaches `main` before the tag.
   `CI-Plan: workspace` to plan the whole workspace.
 - There is no pre-tag prebuild (`make release-prebuild` runs on `main` only),
   so the tag run builds every binary.
+- The branch starts from a tag whose published release inputs name the
+  release before the tag's: they move only after a publication (see
+  [In-repo products](#in-repo-products)). A version bump of that product on
+  the branch therefore leaves them a second release behind, and the pin check
+  fails where it runs: at once in the product's release hook, Core's or
+  Meta's, and in CI's format and governance job, so that no tag follows. Merge
+  the refresh of the inputs from the tag's release into the branch first, as
+  `main` takes it, or hold them for the maintenance version with an allow
+  entry `at` it. A branch cut from a tag that is older than this rule carries
+  that tag's copy of the check, which warns and passes, and of Meta's release
+  hook, which does not run it.
 - Recovery dispatches run as for any release: the default `main` ref
   carries these rules and accepts such a tag
   (`VERSION=vX.Y.Z make release-assets`, and likewise `release-packages`

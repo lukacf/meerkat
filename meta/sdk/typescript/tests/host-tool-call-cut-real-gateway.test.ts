@@ -39,6 +39,7 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -386,6 +387,20 @@ async function aTurnThatCallsTheHostTool(options: {
 
 const REGISTRATIONS: Registration[] = ["a session builder", "an agent customizer"];
 
+/**
+ * Core's digest of one tool call: the lowercase hex SHA-256 of its domain
+ * prefix, the tool's name and the call's canonical arguments, each followed
+ * by a zero byte but the last.
+ */
+function coreCallDigest(tool: string, canonicalArguments: string): string {
+  return createHash("sha256")
+    .update("meerkat.tool_call_digest.v1\0", "utf-8")
+    .update(tool, "utf-8")
+    .update("\0", "utf-8")
+    .update(canonicalArguments, "utf-8")
+    .digest("hex");
+}
+
 describe("a host tool call that outlasts a time bound on a real gateway", { skip }, () => {
   for (const registration of REGISTRATIONS) {
     it(
@@ -452,6 +467,33 @@ describe("a host tool call that outlasts a time bound on a real gateway", { skip
         assert.deepEqual(tool.ended, ["answered"]);
         assert.equal(call.signal.aborted, false);
         assert.deepEqual(toolResults, ["the slow work is done"]);
+      },
+    );
+
+    it(
+      `hands the dedupe key of a run's call to ${registration}'s tool`,
+      { timeout: 180_000 },
+      async () => {
+        // A call an agent's run makes carries the call's dedupe key, and the
+        // handler reads it typed on its call: the run, the round, the call's
+        // id as the model gave it, and Core's digest of the tool and its
+        // arguments. A run that is resumed after a restart sends the call
+        // again under the same key, so a tool whose effect must not happen
+        // twice deduplicates on it.
+        const tool = new HostTool(0);
+        await aTurnThatCallsTheHostTool({ registration, tool, operatorConfig: "" });
+        assert.equal(tool.calls.length, 1);
+        const call = tool.calls[0];
+        assert.ok(call, "the handler was not given the call");
+        const key = call.dedupeKey;
+        assert.ok(
+          key,
+          "the call carries no dedupe key (a gateway built from an older tree sends none)",
+        );
+        assert.ok(key.runId.length > 0, JSON.stringify(key));
+        assert.ok(Number.isInteger(key.round) && key.round >= 0, JSON.stringify(key));
+        assert.equal(key.callId, "call-one");
+        assert.equal(key.callDigest, coreCallDigest(TOOL, "{}"));
       },
     );
   }

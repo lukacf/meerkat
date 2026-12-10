@@ -1323,8 +1323,7 @@ where
         self.config.provider_native_tools = next_provider_native_tools;
         self.auth_credential_identity = next_auth_credential_identity;
         self.session = next_session;
-        self.tool_application_observations
-            .refresh(self.session.messages());
+        self.tool_application_observations.refresh(&self.session);
         self.active_model_profile = Some(target_profile);
         self.operator_instruction_lowering = Some(next_operator_instruction_lowering);
         Ok(())
@@ -1619,7 +1618,7 @@ where
     /// Publish the canonical transcript between native actor commands.
     pub fn publish_idle_tool_application_observations(&self) {
         self.tool_application_observations
-            .publish_idle(self.session.messages());
+            .publish_idle(&self.session);
     }
 
     /// Consume the latest successful provisional write for `run_id`.
@@ -2059,18 +2058,41 @@ where
         }
     }
 
+    /// The request of the model call at this boundary and, when a compaction
+    /// check is parked at it, the measures that check reads: both come from
+    /// one model boundary projection of the session.
     pub(crate) fn llm_messages_for_boundary(
         &self,
         include_turn_request_context: bool,
-    ) -> Result<Vec<Message>, AgentError> {
+    ) -> Result<
+        (
+            Vec<Message>,
+            Option<Box<super::compact::ComposedBoundaryMeasures>>,
+        ),
+        AgentError,
+    > {
         self.session
             .validate_instruction_activation_turn_readiness()
             .map_err(AgentError::InstructionActivation)?;
+        // A parked check reads the model boundary projection the request is
+        // composed from, so the projection is measured for it here, before
+        // the request-only steps below write into the rows.
+        let check_reads_the_boundary =
+            self.pending_compaction_boundary_index.is_some() && self.compactor.is_some();
         // Operator-instruction rows a fork copied that this model cannot
         // lower where they stand are left out of its request.
-        let mut messages = self
-            .session
-            .messages_for_model_request(self.operator_instruction_lowering())?;
+        let (mut messages, boundary_measures) =
+            self.session.messages_for_model_request_reading_boundary(
+                self.operator_instruction_lowering(),
+                |boundary| {
+                    check_reads_the_boundary.then(|| {
+                        Box::new(super::compact::ComposedBoundaryMeasures::of(
+                            &self.session,
+                            boundary,
+                        ))
+                    })
+                },
+            )?;
         if let Some(instructions) = self.output_schema_request_instructions() {
             crate::structured_output::project_output_schema_instructions(
                 &mut messages,
@@ -2084,7 +2106,7 @@ where
                 include_turn_request_context,
             );
         }
-        Ok(messages)
+        Ok((messages, boundary_measures))
     }
     /// Synchronize actor-owned control state before the service/runtime owns the
     /// terminal durable boundary.
@@ -2643,6 +2665,12 @@ where
         let saved_pending_compaction_request_pressure =
             self.pending_compaction_request_pressure.take();
         let saved_pending_compaction_request_budget = self.pending_compaction_request_budget.take();
+        // The measures a composition took for the parked check
+        // (`composed_boundary_measures`) are not saved with these three.
+        // This run has no compactor, so each of its compositions measures
+        // nothing and leaves none. Measures an earlier run left there, when
+        // this run composes nothing, serve a later check only while the
+        // session restored below still projects their boundary.
         let saved_post_compaction_pressure_check = self.post_compaction_pressure_check.take();
         let saved_compaction_transaction = self.compaction_transaction.take();
         let saved_in_flight_compaction_stage = self.in_flight_compaction_stage.take();
@@ -4040,6 +4068,7 @@ impl Agent<dyn AgentLlmClient, dyn AgentToolDispatcher, dyn AgentSessionStore> {
             admitted_hook_topology: crate::hooks::HookMandatoryTopology::none(),
             post_commit_hooks,
             compactor: None,
+            tells_compaction_is_near: self.tells_compaction_is_near,
             compaction_curator: None,
             last_input_tokens: self.last_input_tokens,
             run_usage_baseline: crate::types::Usage::default(),
@@ -4051,6 +4080,7 @@ impl Agent<dyn AgentLlmClient, dyn AgentToolDispatcher, dyn AgentSessionStore> {
             pending_compaction_boundary_index: None,
             pending_compaction_request_pressure: None,
             pending_compaction_request_budget: None,
+            composed_boundary_measures: None,
             post_compaction_pressure_check: None,
             memory_store: None,
             compaction_commit_coordinator: None,

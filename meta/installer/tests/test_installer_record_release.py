@@ -11,7 +11,9 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tarfile
+import types
 
 import pytest
 
@@ -29,10 +31,21 @@ WHEEL = f"meerkat_meta-{VERSION}-py3-none-any.whl"
 WHEEL_URL = f"https://files.pythonhosted.org/packages/aa/bb/{'e' * 60}/{WHEEL}"
 REPOSITORY = Path(__file__).resolve().parents[3]
 WORKFLOW = REPOSITORY / ".github/workflows/meta-installer-record.yml"
+TOOLS = ("meta-gateway", "meta-repair", "meta-rpc-gateway")
+# What a release lists: three tools for three targets in checksums.sha256, and the Intel macOS and
+# the Windows builds in checksums-trailing.sha256. A package installs the two gateways for four targets.
+CORE_TARGETS = ("aarch64-apple-darwin", "aarch64-unknown-linux-gnu", TARGET)
+GATEWAY_ARCHIVES = sorted(f"{tool}-{VERSION}-{target}.tar.gz" for tool in ("meta-gateway", "meta-rpc-gateway")
+                          for target in (*CORE_TARGETS, "x86_64-apple-darwin"))
 
 
 def sha256(content):
     return hashlib.sha256(content).hexdigest()
+
+
+def listed_only(name):
+    """The digest a release lists for an archive that is never downloaded here."""
+    return sha256(f"the bytes of {name}".encode())
 
 
 def tar_gz(members):
@@ -66,10 +79,14 @@ class Release:
         self.pins = {"version": VERSION, "wheel_sha256": sha256(self.wheel)}
         self.commits = {"meta": COMMIT, "core": COMMIT}
         self.files = {RELEASE + name: content for name, content in self.archives.items()}
-        self.files[RELEASE + "checksums.sha256"] = "".join(
-            f"{sha256(content)}  {name}\n" for name, content in sorted(self.archives.items())).encode()
-        self.files[RELEASE + "checksums-trailing.sha256"] = (f"{'a' * 64}  meta-gateway-{VERSION}-x86_64-apple-darwin"
-                                                             ".tar.gz\n").encode()
+        # The archives of the other targets and tools are listed by the release and never downloaded here.
+        self.core_rows = {name: listed_only(name) for name in (
+            f"{tool}-{VERSION}-{target}.tar.gz" for tool in TOOLS for target in CORE_TARGETS)
+            if name not in self.archives}
+        self.trailing_rows = {name: listed_only(name) for name in (
+            f"{tool}-{VERSION}-x86_64-{build}" for tool in TOOLS
+            for build in ("apple-darwin.tar.gz", "pc-windows-msvc.zip"))}
+        self.publish_checksums()
         self.files[RELEASE + "index.json"] = json.dumps(
             {"version": VERSION, "tag": TAG, "artifacts": sorted(self.archives), "checksums": "checksums.sha256",
              "tier": "core"}, indent=2).encode()
@@ -79,13 +96,34 @@ class Release:
         self.index(sha256(self.wheel))
         self.files[WHEEL_URL] = self.wheel
 
-    def index(self, digest, *, yanked=False, url=WHEEL_URL):
+    def publish_checksums(self):
+        """The release's two checksum manifests, from its archives and the rows it only lists."""
+        core = {**self.core_rows, **{name: sha256(content) for name, content in self.archives.items()}}
+        self.files[RELEASE + "checksums.sha256"] = "".join(
+            f"{digest}  {name}\n" for name, digest in sorted(core.items())).encode()
+        self.files[RELEASE + "checksums-trailing.sha256"] = "".join(
+            f"{digest}  {name}\n" for name, digest in sorted(self.trailing_rows.items())).encode()
+
+    def gateway_archives(self):
+        """The eight gateway rows a package can ask for, as the release lists them."""
+        rows = {**self.core_rows, **self.trailing_rows,
+                **{name: sha256(content) for name, content in self.archives.items()}}
+        return {name: rows[name] for name in GATEWAY_ARCHIVES}
+
+    def index(self, digest, *, yanked=False, url=WHEEL_URL, wheels=1):
+        wheel = {"filename": WHEEL, "packagetype": "bdist_wheel", "url": url, "size": len(self.wheel),
+                 "digests": {"sha256": digest}, "yanked": yanked}
         self.files[INDEX] = json.dumps({"info": {"name": "meerkat-meta", "version": VERSION}, "urls": [
-            {"filename": WHEEL, "packagetype": "bdist_wheel", "url": url, "size": len(self.wheel),
-             "digests": {"sha256": digest}, "yanked": yanked},
+            *[wheel] * wheels,
             {"filename": f"meerkat_meta-{VERSION}.tar.gz", "packagetype": "sdist",
              "url": "https://files.pythonhosted.org/packages/cc/dd/x/meerkat_meta-9.9.9.tar.gz", "size": 3,
              "digests": {"sha256": "b" * 64}, "yanked": False}]}).encode()
+
+    def list_artifacts(self, names):
+        """Publish another list of artifacts in index.json."""
+        index = json.loads(self.files[RELEASE + "index.json"])
+        index["artifacts"] = names
+        self.files[RELEASE + "index.json"] = json.dumps(index, indent=2).encode()
 
     def archive(self, binary):
         return f"{'meta-rpc-gateway' if binary == 'rpc_gateway' else 'meta-gateway'}-{VERSION}-{TARGET}.tar.gz"
@@ -96,8 +134,7 @@ class Release:
         self.archives[name] = content
         self.files[RELEASE + name] = content
         if listed:
-            self.files[RELEASE + "checksums.sha256"] = "".join(
-                f"{sha256(item)}  {key}\n" for key, item in sorted(self.archives.items())).encode()
+            self.publish_checksums()
 
     def open_url(self, url):
         self.events.append(("open", url))
@@ -174,6 +211,7 @@ def files_of(folder):
 
 FIXTURE = f"installer/tests/fixtures/meta_release_{VERSION.replace('.', '_')}"
 CATALOG = f"installer/launchkit/meta_model_catalog_{VERSION.replace('.', '_')}.json"
+GATEWAYS = f"installer/launchkit/meta_gateway_archives_{VERSION.replace('.', '_')}.json"
 CASES = ("boot-apply", "boot-dry", "boot-dry2", "empty-dry", "predecessor-dry")
 
 
@@ -181,7 +219,7 @@ def test_a_recording_writes_the_catalog_the_fixture_and_the_guide_rows(tmp_path)
     release = Release()
     output = record(tmp_path, release)
     assert files_of(output) == sorted([
-        "RECORD.json", "guide-pins.json", CATALOG, f"{FIXTURE}/SOURCE.json",
+        "RECORD.json", "guide-pins.json", CATALOG, GATEWAYS, f"{FIXTURE}/SOURCE.json",
         *(f"{FIXTURE}/{name}" for name in ("checksums.sha256", "checksums-trailing.sha256", "index.json",
                                            "index-trailing.json")),
         *(f"{FIXTURE}/storage-reports/{case}.json" for case in CASES)])
@@ -235,6 +273,84 @@ def test_a_recording_writes_the_catalog_the_fixture_and_the_guide_rows(tmp_path)
         assert (entry["bytes"], entry["sha256"]) == (len(content), sha256(content)), name
 
 
+def test_a_recording_writes_the_gateway_archives_of_every_target_a_package_installs(tmp_path):
+    from launchkit import public_meta_runtime
+
+    release = Release()
+    output = record(tmp_path, release)
+    text = (output / GATEWAYS).read_text()
+    value = json.loads(text)
+    # Written like the catalog, its keys in this order and its rows sorted by name.
+    assert text == json.dumps(value, indent=2, ensure_ascii=True) + "\n"
+    assert list(value) == ["format", "version", "source", "archives"]
+    assert list(value["source"]) == ["release", "manifests"]
+    assert list(value["archives"]) == GATEWAY_ARCHIVES and len(GATEWAY_ARCHIVES) == 8
+    assert value == {
+        "format": "forge-public-meta-gateway-archives-v1", "version": VERSION,
+        "source": {"release": RELEASE.rstrip("/"), "manifests": ["checksums.sha256", "checksums-trailing.sha256"]},
+        "archives": release.gateway_archives()}
+    # The place the runtime module names for the release's assets.
+    assert value["source"]["release"] == public_meta_runtime.release_url(VERSION)
+    # The two archives of the recorded target were downloaded and checked; the other six are the
+    # release's own rows, and no archive of another target was asked for.
+    for binary in ("rpc_gateway", "meta_gateway"):
+        assert value["archives"][release.archive(binary)] == sha256(release.archives[release.archive(binary)])
+    opened = [event[1] for event in release.events if event[0] == "open"]
+    assert [url for url in opened if url.endswith((".tar.gz", ".zip"))] == [
+        RELEASE + release.archive("rpc_gateway"), RELEASE + release.archive("meta_gateway")]
+    # Neither a Windows build nor another tool is recorded: no package installs them.
+    assert not any("windows" in name or "meta-repair" in name for name in value["archives"])
+    assert json.loads((output / "RECORD.json").read_text())["files"][GATEWAYS]["tree"] == "absent"
+
+
+def test_a_checksum_row_in_binary_mode_names_its_archive(tmp_path):
+    release = Release()
+    name = f"meta-gateway-{VERSION}-x86_64-apple-darwin.tar.gz"
+    trailing = release.files[RELEASE + "checksums-trailing.sha256"].decode()
+    assert f"  {name}\n" in trailing
+    release.files[RELEASE + "checksums-trailing.sha256"] = trailing.replace(f"  {name}\n", f" *{name}\n").encode()
+    output = record(tmp_path, release)
+    assert json.loads((output / GATEWAYS).read_text())["archives"] == release.gateway_archives()
+
+
+@pytest.mark.parametrize("case", [
+    "not-listed", "listed-in-both-manifests", "listed-twice-in-one-manifest", "digest-in-capitals",
+    "digest-one-digit-short", "the-recorded-target-also-in-the-trailing-manifest"])
+def test_a_gateway_archive_without_exactly_one_row_refuses_the_recording_before_anything_runs(tmp_path, case):
+    release = Release()
+    name = f"meta-rpc-gateway-{VERSION}-aarch64-apple-darwin.tar.gz"
+    if case == "not-listed":
+        del release.core_rows[name]
+    elif case == "listed-in-both-manifests":
+        release.trailing_rows[name] = release.core_rows[name]
+    elif case == "digest-in-capitals":
+        release.core_rows[name] = "A" * 64
+    elif case == "digest-one-digit-short":
+        release.core_rows[name] = release.core_rows[name][:-1]
+    elif case == "the-recorded-target-also-in-the-trailing-manifest":
+        recorded = release.archive("meta_gateway")
+        release.trailing_rows[recorded] = sha256(release.archives[recorded])
+    release.publish_checksums()
+    if case == "listed-twice-in-one-manifest":
+        release.files[RELEASE + "checksums.sha256"] += f"{release.core_rows[name]}  {name}\n".encode()
+    message = refused(tmp_path, release)
+    assert "in exactly one row" in message and "Nothing was run" in message, message
+
+
+@pytest.mark.parametrize("held, state", [("the same bytes", "same"), ("other bytes", "differs")])
+def test_the_record_says_whether_the_tree_already_holds_the_gateway_archives(tmp_path, held, state):
+    release = Release()
+    installer = tree(tmp_path / "installer")
+    content = json.dumps({
+        "format": "forge-public-meta-gateway-archives-v1", "version": VERSION,
+        "source": {"release": RELEASE.rstrip("/"), "manifests": ["checksums.sha256", "checksums-trailing.sha256"]},
+        "archives": release.gateway_archives()}, indent=2, ensure_ascii=True) + "\n"
+    (installer / "launchkit" / Path(GATEWAYS).name).write_text(content if state == "same" else content + "\n")
+    output = record(tmp_path, release)
+    assert json.loads((output / "RECORD.json").read_text())["files"][GATEWAYS]["tree"] == state
+    assert (output / GATEWAYS).read_text() == content
+
+
 def test_nothing_runs_before_every_download_has_passed(tmp_path):
     release = Release()
     record(tmp_path, release)
@@ -260,7 +376,8 @@ def refused(tmp_path, release, **changes):
     "archive-not-the-listed-bytes", "archive-listed-twice", "archive-not-listed", "two-members", "another-member-name",
     "member-is-a-link", "wheel-not-the-pinned-bytes", "index-lists-another-digest", "wheel-yanked",
     "wheel-kept-elsewhere", "index-names-another-tag", "a-manifest-is-missing", "tags-name-two-commits",
-    "tag-names-no-commit"])
+    "tag-names-no-commit", "archive-not-in-the-index", "archive-in-the-index-twice", "index-lists-no-artifacts",
+    "index-records-two-wheels"])
 def test_a_download_that_fails_its_check_refuses_the_recording_before_anything_runs(tmp_path, case):
     release = Release()
     name = release.archive("meta_gateway")
@@ -271,6 +388,14 @@ def test_a_download_that_fails_its_check_refuses_the_recording_before_anything_r
     elif case == "archive-not-listed":
         release.files[RELEASE + "checksums.sha256"] = release.files[RELEASE + "checksums.sha256"].replace(
             name.encode(), b"another-name.tar.gz")
+    elif case == "archive-not-in-the-index":
+        release.list_artifacts([item for item in sorted(release.archives) if item != name])
+    elif case == "archive-in-the-index-twice":
+        release.list_artifacts(sorted(release.archives) + [name])
+    elif case == "index-lists-no-artifacts":
+        release.list_artifacts({item: True for item in release.archives})
+    elif case == "index-records-two-wheels":
+        release.index(sha256(release.wheel), wheels=2)
     elif case == "two-members":
         release.replace_archive("meta_gateway", tar_gz([("meta_gateway", "file", b"one"), ("extra", "file", b"two")]))
     elif case == "another-member-name":
@@ -298,6 +423,9 @@ def test_a_download_that_fails_its_check_refuses_the_recording_before_anything_r
         release.commits["meta"] = ""
     message = refused(tmp_path, release)
     assert "Nothing was run" in message, message
+    if case in ("archive-listed-twice", "archive-not-listed"):
+        # The manifest's rows are judged before the archive they name is asked for.
+        assert ("open", RELEASE + name) not in release.events and "checksums.sha256 must name" in message
 
 
 def test_the_recording_runs_on_a_hosted_runner_only(tmp_path):
@@ -334,6 +462,171 @@ def test_only_this_repositorys_release_and_the_index_are_read(tmp_path):
     assert opened == [] and not (tmp_path / "file").exists()
 
 
+def test_a_redirect_that_leaves_https_is_refused(tmp_path):
+    class Response(io.BytesIO):
+        def __init__(self, landed):
+            super().__init__(b"content")
+            self.landed = landed
+
+        def geturl(self):
+            return self.landed
+
+    asked = []
+
+    def landing(place):
+        def opener(request, timeout):
+            asked.append((request.full_url, timeout))
+            return responses[place]
+        return opener
+
+    url = RELEASE + "index.json"
+    kept, plain, local = (f"{scheme}objects.example.test/index.json" for scheme in ("https://", "http://", "file:///"))
+    responses = {place: Response(place) for place in (kept, plain, local)}
+    assert recorder.open_https(url, landing(kept)) is responses[kept] and not responses[kept].closed
+    for place in (plain, local):
+        with pytest.raises(OSError, match="redirected off https"):
+            recorder.open_https(url, landing(place))
+        assert responses[place].closed, "the response of a refused redirect is closed"
+    assert asked == [(url, 60)] * 3
+    # Through a download, such a redirect refuses the recording and leaves no file.
+    responses[plain] = Response(plain)
+    with pytest.raises(recorder.Refused, match="could not be downloaded"):
+        recorder.download(url, tmp_path / "file", 100, lambda place: recorder.open_https(place, landing(plain)))
+    assert not (tmp_path / "file").exists()
+    assert recorder.download(url, tmp_path / "file", 100, lambda place: recorder.open_https(
+        place, landing(kept))) == (7, sha256(b"content"))
+
+
+def test_the_installed_binaries_are_the_ones_checked_first(tmp_path):
+    release = Release()
+    team = tmp_path / "team"
+    (team / ".bin").mkdir(parents=True)
+    checked = {binary: {"sha256": sha256(content)} for binary, content in release.binaries.items()}
+    for binary, content in release.binaries.items():
+        (team / ".bin" / binary).write_bytes(content)
+    recorder.require_installed_binaries(team, checked)
+    for other in (b"another build of meta_gateway\n", None):
+        (team / ".bin/meta_gateway").unlink()
+        if other is not None:
+            (team / ".bin/meta_gateway").write_bytes(other)
+        with pytest.raises(recorder.Refused, match=r"installed another \.bin/meta_gateway than"):
+            recorder.require_installed_binaries(team, checked)
+
+
+def live_helpers(monkeypatch, installed, calls, *, migrates=True):
+    """Stand-ins for the live rows' helpers the first start uses: nothing is compiled, installed or started."""
+    live = types.ModuleType("installer_live_agent_team")
+
+    def export(team):
+        calls.append("export")
+        (team / ".bin").mkdir(parents=True)
+
+    def run(team, logs, name, command, timeout):
+        calls.append((name, command))
+        if name == "team-install":
+            for binary, content in installed.items():
+                (team / ".bin" / binary).write_bytes(content)
+        else:
+            # The start runs behind the shim, with the release's tool beside it.
+            assert (team / ".bin/meta_gateway").read_text() == recorder.SHIM
+            assert (team / ".bin/meta_gateway").stat().st_mode & 0o777 == 0o700
+            assert (team / ".bin/meta_gateway.release").read_bytes() == installed["meta_gateway"]
+            if migrates:
+                (team / ".mobkit/state-before-apply").mkdir(parents=True)
+
+    live.export, live.run = export, run
+    live.use_placeholder_key = lambda team: calls.append("placeholder-key")
+    monkeypatch.setitem(sys.modules, "installer_live_agent_team", live)
+
+
+def test_the_team_is_not_started_with_other_binaries_than_the_ones_checked(tmp_path, monkeypatch):
+    release = Release()
+    inputs = {"binaries": {binary: {"sha256": sha256(content)} for binary, content in release.binaries.items()}}
+    install = ("team-install", ["bash", "install.sh", "--non-interactive"])
+    start = ("team-first-start", ["bash", "start.sh", "--list-flows"])
+    # install.sh installed another meta_gateway: the recording stops before the team's first start.
+    calls = []
+    live_helpers(monkeypatch, {**release.binaries, "meta_gateway": b"another build of meta_gateway\n"}, calls)
+    with pytest.raises(recorder.Refused, match=r"installed another \.bin/meta_gateway than"):
+        recorder.HostedSteps().boot(inputs, tmp_path / "other", tmp_path / "logs")
+    assert calls == ["export", install], "nothing of the team was started"
+    # With the checked binaries the team is started once, and the release's tool is back in its place after.
+    calls = []
+    live_helpers(monkeypatch, dict(release.binaries), calls)
+    work = tmp_path / "same"
+    assert recorder.HostedSteps().boot(inputs, work, tmp_path / "logs") == work / "team/.mobkit/state-before-apply"
+    assert calls == ["export", install, "placeholder-key", start]
+    assert (work / "team/.bin/meta_gateway").read_bytes() == release.binaries["meta_gateway"]
+    assert not (work / "team/.bin/meta_gateway.release").exists()
+    # A start that applied no storage migration kept no state from before it: nothing is recorded from it,
+    # and the release's tool is back in its place all the same.
+    live_helpers(monkeypatch, dict(release.binaries), [], migrates=False)
+    work = tmp_path / "unmigrated"
+    with pytest.raises(recorder.Refused, match="applied no storage migration"):
+        recorder.HostedSteps().boot(inputs, work, tmp_path / "logs")
+    assert (work / "team/.bin/meta_gateway").read_bytes() == release.binaries["meta_gateway"]
+    assert not (work / "team/.bin/meta_gateway.release").exists()
+
+
+# What a row hands the recorder as its view of the environment: a mapping in memory. No row sets a provider
+# variable in a process's environment, and the rows that use this mapping start no process.
+HELD = {"OPENAI_API_KEY": "held-openai", "ANTHROPIC_API_KEY": "held-anthropic", "GEMINI_API_KEY": "held-gemini",
+        "MOBKIT_RPC_GATEWAY_BIN": "/elsewhere/rpc_gateway", "MOBKIT_PORT": "1"}
+
+
+def test_what_the_recording_runs_gets_no_provider_key_and_no_gateway_override(tmp_path, monkeypatch):
+    assert recorder.clean_environment({**HELD, "PATH": "/usr/bin"}) == {"PATH": "/usr/bin"}
+    # The release's tool, and every command of the recording itself. Nothing is started here: the recorder's
+    # view of the environment and its way of starting a process are stand-ins.
+    started = []
+
+    def run(command, **options):
+        started.append(([str(part) for part in command], options))
+        return types.SimpleNamespace(returncode=0, stdout="printed")
+
+    monkeypatch.setattr(recorder, "os", types.SimpleNamespace(environ={**HELD, "PATH": "/usr/bin"}))
+    monkeypatch.setattr(recorder, "subprocess", types.SimpleNamespace(
+        run=run, DEVNULL=subprocess.DEVNULL, STDOUT=subprocess.STDOUT))
+    assert recorder.HostedSteps().tool(["meta_gateway", "storage-migrate"]) == (0, "printed")
+    recorder.logged(["python", "-m", "venv", "somewhere"], tmp_path / "log", timeout=60)
+    assert [command for command, _ in started] == [
+        ["meta_gateway", "storage-migrate"], ["python", "-m", "venv", "somewhere"]]
+    assert [options["env"] for _, options in started] == [{"PATH": "/usr/bin"}] * 2
+    assert (tmp_path / "log").read_text() == "$ python -m venv somewhere\n"
+
+
+def test_the_catalog_is_read_by_the_pinned_wheel_alone_and_not_with_the_callers_environment(tmp_path, monkeypatch):
+    release = Release()
+    downloads = tmp_path / "downloads"
+    inputs = {"version": VERSION, "wheel": {"sha256": release.pins["wheel_sha256"], "path": downloads / "wheel" / WHEEL},
+              "binaries": {"rpc_gateway": {"archive_path": downloads / release.archive("rpc_gateway")}},
+              "manifests": {"checksums.sha256": downloads / "checksums.sha256"}}
+    ran = []
+    # Stand-ins again: the catalog step's three commands are taken down, not run.
+    monkeypatch.setattr(recorder, "os", types.SimpleNamespace(environ={**HELD, "PATH": "/usr/bin"}))
+    monkeypatch.setattr(recorder, "logged", lambda command, log, **options: ran.append(
+        ([str(part) for part in command], log, options)))
+    work, logs, catalog = tmp_path / "work", tmp_path / "logs", tmp_path / "catalog.json"
+    work.mkdir()
+    recorder.HostedSteps().catalog(inputs, work, catalog, logs)
+    python = str(work / "catalog-environment/bin/python")
+    assert [command for command, _, _ in ran] == [
+        [sys.executable, "-m", "venv", str(work / "catalog-environment")],
+        [python, "-m", "pip", "install", "--no-deps", "--no-index", "--require-hashes", "--find-links",
+         str(downloads / "wheel"), "-r", str(work / "requirements.sdk.txt")],
+        [python, "-m", "launchkit.public_meta_runtime", "--archive", str(downloads / release.archive("rpc_gateway")),
+         "--manifest", str(downloads / "checksums.sha256"), "--output", str(catalog)]]
+    # The one wheel by its pinned digest: with --no-deps, --no-index and --require-hashes nothing else is installed.
+    assert (work / "requirements.sdk.txt").read_text() == (
+        f"meerkat-meta=={VERSION} --hash=sha256:{release.pins['wheel_sha256']}\n")
+    # The two installs take the cleaned environment that every logged command takes. The catalog read takes it
+    # with launchkit's place and the placeholder, which is no provider's key, and nothing else of the caller's.
+    assert [options.get("environment") for _, _, options in ran] == [None, None, {
+        "PATH": "/usr/bin", "PYTHONPATH": str(recorder.INSTALLER), "OPENAI_API_KEY": recorder.PLACEHOLDER_KEY}]
+    assert recorder.PLACEHOLDER_KEY not in HELD.values() and "placeholder" in recorder.PLACEHOLDER_KEY
+    assert ran[2][2]["cwd"] == work and all(log == logs / "catalog.log" for _, log, _ in ran)
+
+
 def test_a_report_that_names_a_runner_path_is_not_recorded(tmp_path):
     release = Release()
 
@@ -359,19 +652,43 @@ def test_the_output_folder_must_be_new(tmp_path):
     assert release.events == []
 
 
-def test_the_recorded_catalog_is_beside_launchkits_own_before_the_team_is_compiled(tmp_path):
+def test_the_recorded_catalog_and_gateway_archives_are_beside_launchkits_own_before_the_team_is_compiled(tmp_path):
     release = Release()
     seen = []
 
     class Compiling(Steps):
         def boot(self, inputs, work, logs):
-            name = f"meta_model_catalog_{VERSION.replace('.', '_')}.json"
-            seen.append(json.loads((tmp_path / "installer/launchkit" / name).read_text())["version"])
+            for place in (CATALOG, GATEWAYS):
+                held = tmp_path / "installer/launchkit" / Path(place).name
+                seen.append((Path(place).name, json.loads(held.read_text())["version"]))
             return super().boot(inputs, work, logs)
 
     output = record(tmp_path, release, steps=Compiling(release.events))
-    assert seen == [VERSION]
-    assert json.loads((output / "RECORD.json").read_text())["files"][CATALOG]["tree"] == "absent"
+    assert seen == [(Path(CATALOG).name, VERSION), (Path(GATEWAYS).name, VERSION)]
+    # What the tree held before the recording put its own files there is what the record says.
+    files = json.loads((output / "RECORD.json").read_text())["files"]
+    assert (files[CATALOG]["tree"], files[GATEWAYS]["tree"]) == ("absent", "absent")
+    for place in (CATALOG, GATEWAYS):
+        assert (tmp_path / "installer/launchkit" / Path(place).name).read_bytes() == (output / place).read_bytes()
+
+
+def test_the_pinned_releases_recorded_manifests_give_the_eight_gateway_rows():
+    # No network: the two checksum manifests of the pinned release are in the tree's fixture.
+    from launchkit import public_meta_runtime
+
+    version = public_meta_runtime.VERSION
+    suffix = version.replace(".", "_")
+    fixture = recorder.INSTALLER / f"tests/fixtures/meta_release_{suffix}"
+    value = recorder.gateway_archives(
+        version, {name: (fixture / name).read_bytes() for name in recorder.CHECKSUM_MANIFESTS})
+    assert value["version"] == version and len(value["archives"]) == 8
+    assert value["source"] == {"release": public_meta_runtime.RELEASE_URL,
+                               "manifests": ["checksums.sha256", "checksums-trailing.sha256"]}
+    assert all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in value["archives"].values())
+    # Where the tree holds the file for the pinned release, it holds what the recorder writes.
+    held = recorder.INSTALLER / f"launchkit/meta_gateway_archives_{suffix}.json"
+    if held.is_file():
+        assert held.read_text() == json.dumps(value, indent=2, ensure_ascii=True) + "\n"
 
 
 def test_the_tree_pins_are_read_from_the_runtime_module():
@@ -408,29 +725,96 @@ def test_the_shim_copies_the_state_once_before_the_first_apply(tmp_path):
         f"storage-migrate --state-dir {state} --json --apply"]
 
 
+# The three commands the job runs, the four lines that hold an expression, and the whole file, line for line
+# (comment and blank lines, an action's pin and the comment after it left out).
+RUNS = [
+    "python -m pip install ./sdk/python",
+    "python -m pip install -e ./installer",
+    "env -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u GEMINI_API_KEY python installer/tests/installer_record_release.py "
+    'record --tag "$RELEASE_TAG" --output "$RUNNER_TEMP/meta-release-record"',
+]
+EXPRESSIONS = [
+    "group: meta-installer-record-${{ github.run_id }}",
+    "RELEASE_TAG: ${{ inputs.tag }}",
+    "name: meta-release-record-${{ github.run_attempt }}",
+    "path: ${{ runner.temp }}/meta-release-record/",
+]
+WORKFLOW_LINES = f"""\
+name: Meta installer release record
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The published Meta release to record, as its tag: meta-vX.Y.Z"
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  {EXPRESSIONS[0]}
+  cancel-in-progress: false
+defaults:
+  run:
+    working-directory: meta
+jobs:
+  record:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@<pin>
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@<pin>
+        with:
+          python-version: '3.12'
+          check-latest: true
+      - run: {RUNS[0]}
+      - run: {RUNS[1]}
+      - name: Record the release
+        env:
+          {EXPRESSIONS[1]}
+        run: {RUNS[2]}
+      - name: Retain the record
+        if: always()
+        uses: actions/upload-artifact@<pin>
+        with:
+          {EXPRESSIONS[2]}
+          {EXPRESSIONS[3]}
+          if-no-files-found: warn
+          retention-days: 14
+"""
+
+
 def test_the_workflow_is_dispatch_only_holds_no_grant_and_pushes_nothing():
     text = WORKFLOW.read_text()
-    lines = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
-    body = "\n".join(lines)
+    lines = [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    body = "\n".join(lines) + "\n"
+    # The file holds these lines and no other: no further event, input, permission, variable, default, job or
+    # step, no other checkout, and no other place for the record than the folder that is uploaded.
+    assert re.sub(r"@[0-9a-f]{40}(?: # \S+)?$", "@<pin>", body, flags=re.M) == WORKFLOW_LINES
+    # What those lines say, each held on its own as well.
     # One event, with the release named by a tag input.
-    events = re.search(r"^on:\n((?:  .*\n|\n)+)", body + "\n", re.M).group(1)
+    events = re.search(r"^on:\n((?:  .*\n)+)", body, re.M).group(1)
     assert re.findall(r"^  ([a-z_]+):", events, re.M) == ["workflow_dispatch"], events
     assert re.search(r"^      tag:\n(?:        .*\n)*        required: true$", events, re.M), events
     # Read access to the repository, and nothing else: no secret, no other permission, no write.
-    assert re.findall(r"^permissions:\n((?:  .*\n)+)", body + "\n", re.M) == ["  contents: read\n"]
+    assert re.findall(r"^permissions:\n((?:  .*\n)+)", body, re.M) == ["  contents: read\n"]
     assert body.count("permissions:") == 1
-    for word in ("secrets.", "write", "id-token", "git push", "gh pr", "gh release", "GITHUB_TOKEN", "github.token"):
+    for word in ("secrets.", "vars.", "write", "id-token", "git push", "gh pr", "gh release", "GITHUB_TOKEN",
+                 "github.token", "continue-on-error", "container:", "services:"):
         assert word not in body, word
     assert re.findall(r"persist-credentials: (\S+)", body) == ["false"]
-    # A GitHub-hosted runner, named outright.
-    assert re.findall(r"runs-on: (.+)", body) == ["ubuntu-24.04"]
-    # The tag reaches the script through the environment, never through the shell's text.
-    assert "RELEASE_TAG: ${{ inputs.tag }}" in body
-    runs = re.findall(r"^ +(?:- )?run: (.+)$", body, re.M)
-    assert not any("${{" in run for run in runs), runs
-    assert any('installer/tests/installer_record_release.py record --tag "$RELEASE_TAG"' in run for run in runs), runs
-    # What it recorded leaves the runner as an artifact only, also when a step after the checks failed.
+    # One job, on a GitHub-hosted runner named outright.
+    assert body.count("runs-on") == 1 and re.findall(r"runs-on: (.+)", body) == ["ubuntu-24.04"]
+    # The tag reaches the script through the environment, never through the shell's text: the job runs these
+    # three commands, each on its own line, and an expression stands in these four lines only.
+    assert re.findall(r"^ +(?:- )?run: (.+)$", body, re.M) == RUNS
+    assert [line.strip() for line in lines if "${{" in line] == EXPRESSIONS
+    # What it recorded leaves the runner as an artifact only, also when a step after the checks failed, and
+    # the artifact is the folder the recorder wrote, kept for 14 days.
     assert re.search(r"^ +if: always\(\)\n +uses: actions/upload-artifact@", body, re.M), "the record is retained"
+    assert '--output "$RUNNER_TEMP/meta-release-record"' in RUNS[2] and EXPRESSIONS[3].endswith(
+        "${{ runner.temp }}/meta-release-record/")
     # Every action is pinned by commit, as in the installer workflow beside it.
     uses = re.findall(r"uses: (\S+)", body)
     assert uses and all(re.fullmatch(r"actions/[a-z-]+@[0-9a-f]{40}", item) for item in uses), uses

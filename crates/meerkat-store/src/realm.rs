@@ -2207,6 +2207,11 @@ mod tests {
                 include_str!("approval_file_store.rs"),
                 "fn sync_dir(&self, dir: &Path)",
             ),
+            (
+                "approval_file_store.rs",
+                include_str!("approval_file_store.rs"),
+                "fn open_dir(&self, dir: &Path)",
+            ),
         ];
         for (file, source, signature) in helpers {
             let opens = file_opens_in(source, signature);

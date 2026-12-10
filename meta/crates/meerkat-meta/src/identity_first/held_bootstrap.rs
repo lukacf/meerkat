@@ -1265,7 +1265,11 @@ mod tests {
     /// members were all held before the deadline, but which is asked only
     /// after it, refuses with `DeadlineElapsed` and records the terminal
     /// `Abort`, so no member can be activated afterwards.
-    #[tokio::test]
+    ///
+    /// The clock is paused: it reaches the deadline only where the row
+    /// sleeps past it, so the member is held before the deadline however
+    /// late the row's thread runs.
+    #[tokio::test(start_paused = true)]
     async fn already_held_members_are_not_reported_past_the_deadline() {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
         let pass = pass_until(deadline, [identity("a")], 1);
@@ -1301,7 +1305,11 @@ mod tests {
     /// An `Activate` asked for together with the deadline, or after it, is
     /// recorded as an `Abort`; one recorded before the deadline stays the
     /// terminal decision after it, and `aborted()` never resolves for it.
-    #[tokio::test]
+    ///
+    /// The clock is paused: it stands exactly at the first pass's deadline
+    /// for the late `Activate`, and before the second pass's deadline for
+    /// the accepted one, however late the row's thread runs.
+    #[tokio::test(start_paused = true)]
     async fn an_activate_at_the_deadline_is_an_abort_and_one_before_it_stays() {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
         let late = pass_until(deadline, [identity("a")], 1);
@@ -1331,7 +1339,11 @@ mod tests {
     /// A member still waiting for a construction slot when the deadline
     /// passes gets none, and the deadline is recorded as the pass's terminal
     /// `Abort`, which the host's completion observes.
-    #[tokio::test]
+    ///
+    /// The clock is paused: the first member takes its slot before the
+    /// deadline however late the row's thread runs, and the clock reaches
+    /// the deadline only while the second member waits for the slot.
+    #[tokio::test(start_paused = true)]
     async fn a_construction_slot_wait_ends_at_the_deadline() {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
         let pass = pass_until(deadline, [identity("a"), identity("b")], 1);
@@ -1355,7 +1367,10 @@ mod tests {
     /// The caller's loss recorded before the deadline is the terminal
     /// `Abort`'s cause: waiting for held members observes the deadline
     /// later, and still reports the caller's loss, not the deadline.
-    #[tokio::test]
+    ///
+    /// The clock is paused: the caller's loss is recorded before the
+    /// deadline however late the row's thread runs.
+    #[tokio::test(start_paused = true)]
     async fn waiting_for_held_members_keeps_an_earlier_caller_loss() {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
         let pass = pass_until(deadline, [identity("a")], 1);

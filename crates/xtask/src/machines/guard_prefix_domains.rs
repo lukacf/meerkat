@@ -10,6 +10,7 @@ pub(crate) enum DomainKind {
     Number,
     String,
     Option(Box<Self>),
+    Map(Box<Self>, Box<Self>),
 }
 
 #[derive(Clone, Debug)]
@@ -159,7 +160,7 @@ impl DomainResolver {
                 .and_then(|text| text.strip_suffix('}'))
         {
             let inner = self.resolve_inner(inner, visiting)?;
-            if matches!(inner.kind, DomainKind::Option(_)) {
+            if matches!(inner.kind, DomainKind::Option(_) | DomainKind::Map(_, _)) {
                 return None;
             }
             self.used_recipes.insert(
@@ -172,6 +173,44 @@ impl DomainResolver {
             );
             return Some(TotalDomain {
                 kind: DomainKind::Option(Box::new(inner.kind)),
+                nonempty: true,
+                bool_values: 0,
+            });
+        }
+        // Exactly the canonical empty-function plus singleton-map recipe.
+        // Both independently closed scalar domains must be total, even if one
+        // is empty. The outer domain is nonempty because it retains the empty
+        // function. Arbitrary function/collection expressions remain refused.
+        if self.option_constructors
+            && let Some(body) = domain
+                .strip_prefix("{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in ")
+                .and_then(|text| text.strip_suffix(" }"))
+        {
+            let (key_root, value_root) = body.split_once(", v \\in ")?;
+            // These names occur inside the recipe's lexical binders. Never
+            // mistake a captured local for a closed model/config domain.
+            if [key_root, value_root]
+                .iter()
+                .any(|root| !identifier(root) || matches!(*root, "x" | "k" | "v"))
+            {
+                return None;
+            }
+            let key = self.resolve_inner(key_root, visiting)?;
+            let value = self.resolve_inner(value_root, visiting)?;
+            if [&key.kind, &value.kind].iter().any(|kind| {
+                !matches!(
+                    kind,
+                    DomainKind::Empty | DomainKind::Bool | DomainKind::Number | DomainKind::String
+                )
+            }) {
+                return None;
+            }
+            self.used_recipes.insert(
+                "model:None".into(),
+                "[tag |-> \"none\", value |-> \"none\"]".into(),
+            );
+            return Some(TotalDomain {
+                kind: DomainKind::Map(Box::new(key.kind), Box::new(value.kind)),
                 nonempty: true,
                 bool_values: 0,
             });
@@ -348,5 +387,114 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    fn singleton_maps(keys: &str, values: &str) -> String {
+        format!(
+            "{{[x \\in {{}} |-> None]}} \\cup {{ [x \\in {{k}} |-> v] : k \\in {keys}, v \\in {values} }}"
+        )
+    }
+
+    #[test]
+    fn canonical_scalar_maps_are_total_and_retain_the_empty_function() {
+        let model = format!(
+            "{CONSTRUCTORS}Strings == {{\"a\", \"b\"}}\nNumbers == 0..2\nEnums == {{\"Committed\", \"Abandoned\"}}\nEmpty == {{}}\nEmptyRange == 2..1\nAlias == Strings\nMaps == {}\n",
+            singleton_maps("Alias", "Numbers")
+        );
+        let mut resolver = DomainResolver::new(&model, "CONSTANTS\n Root <- Maps\n");
+        assert_eq!(
+            resolver.resolve("Root").expect("map alias").kind,
+            DomainKind::Map(Box::new(DomainKind::String), Box::new(DomainKind::Number))
+        );
+        assert_eq!(resolver.used_recipes["cfg:Root"], "Maps");
+        assert_eq!(resolver.used_recipes["model:Alias"], "Strings");
+        assert_eq!(
+            resolver.used_recipes["model:Maps"],
+            singleton_maps("Alias", "Numbers")
+        );
+        for (keys, values, key_kind, value_kind) in [
+            ("Strings", "Enums", DomainKind::String, DomainKind::String),
+            ("Numbers", "Strings", DomainKind::Number, DomainKind::String),
+            ("BOOLEAN", "Numbers", DomainKind::Bool, DomainKind::Number),
+            ("Empty", "Numbers", DomainKind::Empty, DomainKind::Number),
+            ("Strings", "Empty", DomainKind::String, DomainKind::Empty),
+            ("Empty", "Empty", DomainKind::Empty, DomainKind::Empty),
+            (
+                "Strings",
+                "EmptyRange",
+                DomainKind::String,
+                DomainKind::Number,
+            ),
+        ] {
+            let proved = resolver
+                .resolve(&singleton_maps(keys, values))
+                .expect("closed scalar map");
+            assert!(proved.nonempty, "empty K or V leaves one empty function");
+            assert_eq!(
+                proved.kind,
+                DomainKind::Map(Box::new(key_kind), Box::new(value_kind))
+            );
+            assert_eq!(proved.bool_values, 0);
+        }
+    }
+
+    #[test]
+    fn map_certificate_refuses_capture_partial_unknown_and_nested_domains() {
+        let model = format!(
+            "{CONSTRUCTORS}Keys == {{\"a\"}}\nValues == 0..2\nEmpty == {{}}\nA == B\nB == A\nPartial == {{[ok |-> 0].missing}}\nLazy == {{v \\in SUBSET {{0}} : IF v = {{}} THEN TRUE ELSE [ok |-> 0].missing}}\nSetValues == SUBSET {{0}}\nMaybe == {{None}} \\cup {{Some(x) : x \\in Values}}\nNested == {}\nx == Keys\nk == Keys\nv == Values\n",
+            singleton_maps("Keys", "Values")
+        );
+        let mut resolver = DomainResolver::new(&model, "CONSTANTS\n Cycle <- A\n");
+        for root in [
+            "Unknown",
+            "Cycle",
+            "Partial",
+            "Lazy",
+            "SetValues",
+            "Maybe",
+            "Nested",
+            "x",
+            "k",
+            "v",
+        ] {
+            for other in ["Values", "Empty"] {
+                assert!(
+                    resolver.resolve(&singleton_maps(root, other)).is_none(),
+                    "key {root}"
+                );
+                assert!(
+                    resolver.resolve(&singleton_maps(other, root)).is_none(),
+                    "value {root}"
+                );
+            }
+        }
+        let canonical = singleton_maps("Keys", "Values");
+        for changed in [
+            canonical.replace("|-> v]", "|-> v.missing]"),
+            canonical.replace("{k}", "{k, [ok |-> 0].missing}"),
+            canonical.replace("None]", "[ok |-> 0].missing]"),
+            canonical.replace("Values }", "Values \\cup {[ok |-> 0].missing} }"),
+            "{[x \\in Keys |-> 0]}".into(),
+            "[Keys -> Values]".into(),
+            "SUBSET Values".into(),
+            "{<<0>>, <<1>>}".into(),
+            "{None} \\cup {Some(x) : x \\in Nested}".into(),
+        ] {
+            assert!(resolver.resolve(&changed).is_none(), "refuse {changed}");
+        }
+        for constructors in ["", "None == [ok |-> 0].missing\nSome(v) == v\n"] {
+            let changed = format!("{constructors}Keys == {{\"a\"}}\nValues == 0..2\n");
+            assert!(
+                DomainResolver::new(&changed, "")
+                    .resolve(&canonical)
+                    .is_none()
+            );
+        }
+        assert!(
+            resolver
+                .resolve(&canonical)
+                .expect("failure does not poison proof")
+                .nonempty
+        );
     }
 }

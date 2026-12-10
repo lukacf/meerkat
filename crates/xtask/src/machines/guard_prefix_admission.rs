@@ -189,9 +189,23 @@ fn guard_prefix_domain_kind(
         },
         TypeRef::Option(inner) => {
             let inner = guard_prefix_domain_kind(inner, named)?;
-            (!matches!(inner, DomainKind::Option(_))).then(|| DomainKind::Option(Box::new(inner)))
+            (!matches!(inner, DomainKind::Option(_) | DomainKind::Map(_, _)))
+                .then(|| DomainKind::Option(Box::new(inner)))
         }
-        TypeRef::Seq(_) | TypeRef::Set(_) | TypeRef::Map(_, _) => None,
+        TypeRef::Map(key, value) => {
+            let key = guard_prefix_domain_kind(key, named)?;
+            let value = guard_prefix_domain_kind(value, named)?;
+            [&key, &value]
+                .iter()
+                .all(|kind| {
+                    matches!(
+                        kind,
+                        DomainKind::Bool | DomainKind::Number | DomainKind::String
+                    )
+                })
+                .then(|| DomainKind::Map(Box::new(key), Box::new(value)))
+        }
+        TypeRef::Seq(_) | TypeRef::Set(_) => None,
     }
 }
 
@@ -203,6 +217,13 @@ fn guard_prefix_kind_matches(
     match (actual, expected) {
         (DomainKind::Option(actual), DomainKind::Option(expected)) => {
             **actual == DomainKind::Empty || actual == expected
+        }
+        (
+            DomainKind::Map(actual_key, actual_value),
+            DomainKind::Map(expected_key, expected_value),
+        ) => {
+            (**actual_key == DomainKind::Empty || actual_key == expected_key)
+                && (**actual_value == DomainKind::Empty || actual_value == expected_value)
         }
         _ => actual == expected,
     }
@@ -248,5 +269,57 @@ impl MachineTlaCompiler<'_> {
             }
         }
         order
+    }
+}
+
+#[cfg(test)]
+mod map_domain_tests {
+    use super::super::guard_prefix_domains::DomainKind;
+    use super::*;
+
+    #[test]
+    fn map_binding_kind_requires_scalar_components_and_preserves_type_matching() {
+        let named = BTreeMap::new();
+        let map = TypeRef::Map(Box::new(TypeRef::String), Box::new(TypeRef::U64));
+        let expected = guard_prefix_domain_kind(&map, &named).expect("scalar map");
+        assert!(guard_prefix_kind_matches(
+            &DomainKind::Map(Box::new(DomainKind::String), Box::new(DomainKind::Number)),
+            &expected,
+        ));
+        for (key, value) in [
+            (DomainKind::Empty, DomainKind::Number),
+            (DomainKind::String, DomainKind::Empty),
+            (DomainKind::Empty, DomainKind::Empty),
+        ] {
+            assert!(guard_prefix_kind_matches(
+                &DomainKind::Map(Box::new(key), Box::new(value)),
+                &expected
+            ));
+        }
+        for (key, value) in [
+            (DomainKind::Number, DomainKind::Number),
+            (DomainKind::String, DomainKind::String),
+        ] {
+            assert!(!guard_prefix_kind_matches(
+                &DomainKind::Map(Box::new(key), Box::new(value)),
+                &expected
+            ));
+        }
+        for ty in [
+            TypeRef::Option(Box::new(map.clone())),
+            TypeRef::Map(Box::new(map.clone()), Box::new(TypeRef::U64)),
+            TypeRef::Map(Box::new(TypeRef::String), Box::new(map)),
+            TypeRef::Map(
+                Box::new(TypeRef::String),
+                Box::new(TypeRef::Option(Box::new(TypeRef::U64))),
+            ),
+            TypeRef::Set(Box::new(TypeRef::U64)),
+            TypeRef::Seq(Box::new(TypeRef::U64)),
+        ] {
+            assert!(
+                guard_prefix_domain_kind(&ty, &named).is_none(),
+                "unsupported {ty:?}"
+            );
+        }
     }
 }

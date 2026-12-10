@@ -95,9 +95,11 @@ build computer:
    and push the branch.
 2. `gh workflow run meta-installer-record.yml --ref <branch> -f tag=meta-v<version>`.
    The run downloads the release's manifests, the two gateway archives for
-   `x86_64-unknown-linux-gnu` and the wheel, and checks each one (the archives
-   against the release's `checksums.sha256`, the wheel against the pinned
-   digest) before it runs anything. It then reads the catalog through the
+   `x86_64-unknown-linux-gnu` and the wheel, and checks each one before it
+   runs anything: `index.json` names the tag and the version and lists both
+   archives, each archive is the one row of the release's `checksums.sha256`
+   that names it (the index carries no digests), and the wheel has the pinned
+   digest. It then reads the catalog through the
    release's `rpc_gateway`, compiles, installs and starts the starter agent
    team once, and has the release's `meta_gateway` write the five storage
    reports. It holds no secret and pushes nothing.

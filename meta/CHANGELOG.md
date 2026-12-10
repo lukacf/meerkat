@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- The gateway writes a line for each member its start leaves broken, with
+  the reason: `the mob's start left this member broken` at WARN, with
+  `member`, `code` (Core's refusal code, `none` where Core recorded none)
+  and `reason`. Its ready warning counted and named the members without a
+  reason, so the cause was readable only from `broken_members`. The lines
+  are bounded as the names in the ready warning are, at eight: the reason
+  of a ninth member is read from `meta/status`. Shown by rows over the real
+  gateway: one line for one member left broken, eight for nine.
 - Python and TypeScript SDKs: a typed `DecisionPresentation` for what a host
   showed of a durable decision. `MobHandle.decisions_present` /
   `decisionsPresent` and the `presentation` of a `DecisionAttestation` take
@@ -122,6 +130,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     the host gives the item to both, and otherwise only that a wait on the
     item ended.
 
+- Grant gates and identity tools: a member whose profile both denies an
+  identity tool and puts it behind a grant (`tools.deny` and
+  `tools.grant_gated` name the same identity tool) is now built, and the
+  deny wins (the tool is not offered and a call of it is refused
+  `access_denied`), where its build was refused before (`'<tool>' is
+  grant-gated, but the build's tool policy refuses it`). A member whose
+  profile gates an identity tool on a launch that offers no identity tool
+  is built now too, where its build was refused before (`... but no tool
+  source of this build provides it`): no identity tool is offered and a
+  call of the name is answered `tool_not_found`. Both come with the change
+  under Fixed for a member whose own profile puts an identity tool behind a
+  grant.
 - Python and TypeScript SDKs: the declared type of
   `DecisionAttestation.presentation` is the typed `DecisionPresentation` or
   the mapping (Python `DecisionPresentation | dict[str, Any] | None`,
@@ -134,6 +154,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A member whose own profile puts an identity tool behind a grant is no
+  longer left broken by the start that follows a kill of the gateway
+  process. Such a profile names, as a tool of its `tools.grant_gated`, one
+  of `identity_create`, `identity_update`, `identity_archive`,
+  `identity_unarchive`, `identity_remove`, `identity_list`, `identity_get`
+  and `identity_directory`. Since 0.9.15 by the code, and confirmed by runs
+  on the published 0.9.21 and 0.9.22 gateways, such a member that was in a
+  run when the process was killed (a model turn is enough: no tool call
+  need be in flight) was named in `broken_members` by the next start, with
+  an `error` that reads `failed to restore durable session '<id>': session
+  error: agent error: scoped tool grant gate refused: 'identity_archive' is
+  grant-gated, ...`, a gated identity tool as the name. On a release from
+  0.9.15 to 0.9.22, bring such a member back by stopping the gateway
+  normally (`meta/shutdown`) and starting it again within fifteen minutes,
+  the time a normal stop keeps a turn for: that start lists no broken
+  member and resumes the run the member was in. A later start ends the run
+  instead of resuming it. Do not reload the member before the stop
+  (`meta/reload_member` is refused and ends the run in the same way), and
+  do not retire, respawn or reset it. The cause: a member is offered the
+  identity tools only while the host's identity surface is mounted on its
+  session, and a start after a kill restores a member that was in a run
+  before the gateway has mounted that surface. A member's own grant gate
+  refuses its build for a gated tool name the build does not mount, so the
+  build was refused for the identity tool's name. The hook every member
+  build passes now hands Core each identity tool name of the member's own
+  gate as an entry the gate installs where the build mounts the tool. Such
+  an entry never refuses a build and gates the tool from the moment it
+  appears: the start builds the member, the member's run goes on at that
+  start, the gated tool is not offered, and a call of it is held
+  `tool_grant_required` in the words it had before the kill. Only the eight
+  names are handed over. A gate that names any other tool the build does
+  not mount is refused as before, a misspelt identity tool name included,
+  at a member's first build and at the start after a kill, which names that
+  tool. Two builds that were refused are built now, and neither opens a
+  tool. On a launch that offers no identity tool (it gives no identity
+  policy), a profile that gates one builds its member, and a call of the
+  name is answered `tool_not_found`. A profile that both denies an identity
+  tool and gates it builds its member, and the deny wins: the tool is not
+  offered and a call of it is refused `access_denied`. Not changed: a gate
+  that names a tool of the host's agent customizer, which Known issues
+  describes. Shown by rows over the real gateway with a scripted model (a
+  command in flight at the kill, a model turn at the kill alone and with an
+  input queued, two kills in a row, a misspelt gate at the first build and
+  at the start after a kill, the two builds that were refused) and by rows
+  of the hook with Core's factory.
 - The Console names the skill, and says why, when a preloaded skill does not
   resolve. Its row for a `skill_resolution_failed` event read "Skill
   resolution failed" with the bare name of the reason (`not_found`, `load`)

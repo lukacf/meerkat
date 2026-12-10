@@ -36,6 +36,8 @@ import {
 import type { InitProgress } from "../dist/index.js";
 import { InitDeadlineExceeded, InitWatch } from "../dist/transport.js";
 
+import { enterOwnHomes } from "./own-homes.js";
+
 // Shared prelude: read the init request, record it, expose answer helpers.
 // `steps` is an async function body using them.
 const PRELUDE = `
@@ -738,13 +740,21 @@ describe("onInitProgress: the host observes the gateway's startup phases", () =>
         .onInitProgress((progress) => {
           seen.push(progress);
         });
+      // The gateway takes this process's environment when it is started. It
+      // gets homes under the row's directory, so that it writes nothing
+      // under the caller's home.
+      const leaveOwnHomes = enterOwnHomes(dir);
       const rt = new MetaRuntime((builder as any)._config);
       let atReturn: InitProgress[] = [];
       try {
         await rt.connect();
         atReturn = [...seen];
       } finally {
-        await rt.shutdown();
+        try {
+          await rt.shutdown();
+        } finally {
+          leaveOwnHomes();
+        }
       }
       const phases = atReturn.map((progress) => progress.phase);
       // A start that settles ready: its first durable step first, serving

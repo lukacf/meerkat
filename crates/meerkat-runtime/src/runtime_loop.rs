@@ -3323,7 +3323,6 @@ pub(crate) enum UnfinishedLoopTeardown {
     /// for it under the caller grace, and the end of that grace cancels
     /// nothing: the unregister's coordinator owns it and completes it, and
     /// the registration leaves with it. Nothing waits for a resume.
-    #[allow(dead_code)] // ROWS FIRST: no error is answered with it yet.
     UnregisterInFlight,
     /// The teardown ended in an error, or the registration must reload: the
     /// registration stays, detached, until an explicit resume (a member
@@ -3337,10 +3336,10 @@ impl UnfinishedLoopTeardown {
     /// unregister in flight; every other error leaves the registration to an
     /// explicit resume.
     pub(crate) fn of(error: &crate::RuntimeDriverError) -> Self {
-        // ROWS FIRST: every error is still answered "detached", as the
-        // watcher's one warning did.
-        let _ = error;
-        Self::Detached
+        match error {
+            crate::RuntimeDriverError::UnregisterInProgress { .. } => Self::UnregisterInFlight,
+            _ => Self::Detached,
+        }
     }
 }
 

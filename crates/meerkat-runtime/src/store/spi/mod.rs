@@ -110,16 +110,19 @@
 //! none. A read that finds no view takes the runtime's scope when it is
 //! free, by a try that joins no queue and takes no share of the gate,
 //! publishes what memory holds of the runtime and answers from that; the
-//! host is asked nothing. A call publishes the status of a runtime as soon
-//! as it has taken its scope, before it waits for anything else (another
-//! scope, the host), publishes the full view once it has loaded the body and
-//! before it changes anything, and publishes the view again once its batch
-//! landed, before it lets the scope go. A read the view cannot answer waits
-//! for the scope while it listens for the next published view. A read that
-//! found the scope just taken answers at that call's publish, and only
-//! memory's own reads come before it. A read of a body that is being loaded
-//! answers when the load ends, not when the save that loaded it has
-//! settled.
+//! host is asked nothing. The id a read names gets a view whether or not it
+//! names a runtime: for an id that names none, the view holds what the
+//! status reads answer while there is none.
+//!
+//! A call publishes the status of a runtime as soon as it has taken its
+//! scope, before it waits for anything else (another scope, the host),
+//! publishes the full view once it has loaded the body and before it
+//! changes anything, and publishes the view again once its batch landed,
+//! before it lets the scope go. A read the view cannot answer waits for the
+//! scope while it listens for the next published view. A read that found
+//! the scope just taken answers at that call's publish, and only memory's
+//! own reads come before it. A read of a body that is being loaded answers
+//! when the load ends, not when the save that loaded it has settled.
 //!
 //! So a read of a runtime's status never waits for a call that has the
 //! runtime's scope, on one condition that every function taking a scope has
@@ -132,15 +135,17 @@
 //! takes it out wherever a scope's committed state changes or stops being
 //! known: at every adopted batch (a delete included), at every poison and
 //! at a quarantine; the adapter takes it out before a body leaves memory. A
-//! view is published only for a usable scope, a realm that lost its fence
-//! refuses before the view is asked, and a runtime without a view is read
-//! under its scope's lock. So a path that changes a scope and publishes
-//! nothing leaves the runtime without a view, never with a stale one. A
-//! scope that refuses its calls has no view: a read of it answers the
+//! realm that loses its fence takes every view out, and publishes none
+//! after that. A view is published only for a usable scope, a realm that
+//! lost its fence refuses before the view is asked, and a runtime without a
+//! view is read under its scope's lock. So a path that changes a scope and
+//! publishes nothing leaves the runtime without a view, never with a stale
+//! one. A scope that refuses its calls has no view: a read of it answers the
 //! scope's refusal, under the scope's lock when the scope is free and from
-//! the realm's record of the scope when a call has it. The
-//! view holds no copy of the session's document: it shares the allocation
-//! memory holds.
+//! the realm's record of the scope when a call has it. A read that is
+//! waiting when the scope, or the realm, starts to refuse is woken and
+//! answers that refusal. The view holds no copy of the session's document:
+//! it shares the allocation memory holds.
 //!
 //! A step that changes what memory or the host holds for a runtime scope
 //! must run under that scope's lock; where the scope can be usable at that

@@ -983,11 +983,12 @@ pub struct SpiRealm {
     /// scope. An entry is taken out wherever the scope's committed state
     /// changes or stops being known: at every adopted batch, at every
     /// poison, at a quarantine, and when the adapter drops the scope's body
-    /// from memory.
+    /// from memory. The loss of the realm takes every entry out.
     committed_views: StdMutex<HashMap<ScopeId, Arc<dyn Any + Send + Sync>>>,
-    /// Told whenever a view is published
+    /// Told whenever a view is published, and whenever a scope, or the
+    /// realm, starts to refuse its calls
     /// ([`Self::committed_view_published`]): a read that waits for a scope
-    /// listens, and looks at the scope's view again.
+    /// listens, and looks at the scope's view and at its refusal again.
     view_published: tokio::sync::Notify,
     /// Which calls wait for a scope's cell or for an adapter's gate, and how
     /// those locks are let go ([`super::handoff`]).
@@ -1750,13 +1751,26 @@ impl SpiRealm {
         *lock(&self.lease_start)
     }
 
-    /// Apply `input` to the writer fence; see [`WriterFence::apply`].
+    /// Apply `input` to the writer fence; see [`WriterFence::apply`]. An
+    /// input that loses the realm takes every committed view out and wakes
+    /// the reads that wait: from then on every call refuses, and no reader
+    /// is told a scope's state.
     fn apply_fence(
         &self,
         input: FenceInput,
         loss: impl FnOnce(WriterFenceLostCause) -> String,
     ) -> Vec<FenceEffect> {
-        lock(&self.writer_fence).apply(input, loss)
+        let effects = lock(&self.writer_fence).apply(input, loss);
+        if effects
+            .iter()
+            .any(|effect| matches!(effect, FenceEffect::RealmLost { .. }))
+        {
+            // The writer fence's lock is let go: the views' lock is never
+            // held with it.
+            lock(&self.committed_views).clear();
+            self.view_published.notify_waiters();
+        }
+        effects
     }
 
     /// The refusal of a call once the realm is lost: its recorded cause.
@@ -2559,6 +2573,9 @@ impl SpiRealm {
             }
         }
         state.classification = classification;
+        // The writer fence has the refusal on record: a read that waits for
+        // this scope is woken to answer it, whoever holds the scope.
+        self.view_published.notify_waiters();
     }
 
     /// Renew once per renew interval while the writer runs. A failed renew
@@ -2945,13 +2962,14 @@ impl SpiRealm {
     /// just adopted, or no call has changed memory since the lock was
     /// taken. What the view holds is the adapter's: of a scope whose body
     /// is still on the host it publishes only what its memory holds without
-    /// the body. Nothing is published for a scope that refuses its calls.
+    /// the body. Nothing is published for a scope that refuses its calls,
+    /// and nothing once the realm is lost.
     ///
     /// The realm takes the view out again wherever that state changes or
-    /// stops being known (an adopted batch, a poison, a quarantine), and
-    /// the adapter where its memory of the scope goes away
-    /// ([`Self::withdraw_committed_view`]). A view a reader finds is
-    /// therefore the scope's committed state, and a scope without one is
+    /// stops being known (an adopted batch, a poison, a quarantine, the
+    /// loss of the realm), and the adapter where its memory of the scope
+    /// goes away ([`Self::withdraw_committed_view`]). A view a reader finds
+    /// is therefore the scope's committed state, and a scope without one is
     /// read under its lock.
     pub(crate) fn publish_committed_view(
         &self,
@@ -2961,14 +2979,25 @@ impl SpiRealm {
         if state.classification != Classification::Usable {
             return;
         }
-        lock(&self.committed_views).insert(state.id.clone(), view);
+        {
+            let mut views = lock(&self.committed_views);
+            // Asked under the views' lock. The loss of the realm clears the
+            // views after the writer fence has recorded it, so a view
+            // published around that moment is either refused here or
+            // cleared there: none outlives the loss.
+            if lock(&self.writer_fence).phase() == FencePhase::Lost {
+                return;
+            }
+            views.insert(state.id.clone(), view);
+        }
         self.view_published.notify_waiters();
     }
 
     /// Told at the next view any scope of the realm gets
-    /// ([`Self::publish_committed_view`]). A read that waits for a scope
-    /// creates this before it looks at the scope's view, so that a view
-    /// published in between still wakes it.
+    /// ([`Self::publish_committed_view`]), and when a scope, or the realm,
+    /// starts to refuse its calls. A read that waits for a scope creates
+    /// this before it looks at the scope's view and at its refusal, so that
+    /// a view published, or a refusal recorded, in between still wakes it.
     pub(crate) fn committed_view_published(&self) -> tokio::sync::futures::Notified<'_> {
         self.view_published.notified()
     }
@@ -3304,6 +3333,9 @@ impl SpiRealm {
             known.remove(&(conflicted.kind, conflicted.name.as_str().to_string()));
         }
         state.classification = lock(&self.writer_fence).classification(&key, state.name.as_ref());
+        // The writer fence has the refusal on record: a read that waits for
+        // this scope is woken to answer it.
+        self.view_published.notify_waiters();
         if recorded {
             tracing::error!(
                 scope = %state.id,

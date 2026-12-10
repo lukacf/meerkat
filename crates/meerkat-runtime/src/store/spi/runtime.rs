@@ -1598,7 +1598,9 @@ impl SpiRuntimeStore {
     /// is in ([`Self::locked`], [`Self::save_whole`]).
     ///
     /// Every runtime scope gets a view, whatever its reads answer: a status
-    /// read that failed in memory is told as that failure. The body's
+    /// read that failed in memory is told as that failure, and an id that
+    /// names no session gets the view of that, what its status reads answer
+    /// while there is none, once a read or a call names it. The body's
     /// answers are left out when one of their reads fails, and when the
     /// session's stored authority has no document beside it: memory's read
     /// of the decoded document answers a conflict there and its read of the
@@ -1796,7 +1798,10 @@ impl SpiRuntimeStore {
     /// A scope that refuses its calls has no view and gets none. A read
     /// that finds such a scope taken answers its refusal from the realm's
     /// record of the scope ([`SpiRealm::scope_refusal`]): it does not wait
-    /// for the call that has the scope, whatever that call waits for.
+    /// for the call that has the scope, whatever that call waits for. A
+    /// read that is waiting when the scope starts to refuse, or when the
+    /// realm loses its fence, is woken by the realm and answers that
+    /// refusal then.
     ///
     /// Cancel safety: as [`Self::call`]. Leaving the queue drops a read that
     /// has armed nothing, which changes nothing.
@@ -1836,7 +1841,8 @@ impl SpiRuntimeStore {
         let mut under_the_scope = std::pin::pin!(self.call(name, mode, vec![id.clone()], op));
         loop {
             // Listening before the view is looked at: a view published from
-            // here on wakes this read.
+            // here on wakes this read, and so does a refusal the scope, or
+            // the realm, starts from here on.
             let mut published = std::pin::pin!(self.realm.committed_view_published());
             published.as_mut().enable();
             if let Some(answer) = self.told_by_the_view(name, runtime_id, &told)? {

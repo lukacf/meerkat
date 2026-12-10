@@ -16,6 +16,8 @@ pub(crate) struct MachineGuardPrefixAdmission {
     /// Actual non-forced quantifier names in evaluation order. Domain roots
     /// above and Checked action arguments retain their original positions.
     pub(crate) binding_orders: BTreeMap<String, Vec<String>>,
+    /// Payloads proven absent from the complete Checked relation.
+    pub(crate) dead_bindings: BTreeMap<String, Vec<String>>,
 }
 
 /// Prepare a companion only when all three incoming files are byte-identical to
@@ -24,9 +26,13 @@ pub(crate) struct MachineGuardPrefixAdmission {
 /// transition schedule; an entirely unsupported input returns `None`.
 ///
 /// This schedule is for exhaustive safety exploration of the generated
-/// `ExclusivitySpec`. It preserves every parameter tuple, per-tuple guard order,
-/// successor and evaluation-error presence. It does not preserve which of
-/// several invalid tuples reports first, and is not a Boolean-existential,
+/// `ExclusivitySpec`. Guard scheduling preserves every parameter tuple and its
+/// guard order. Separately certified unused payloads may use one in-domain value:
+/// this preserves the full state/action relation and evaluation-error presence,
+/// but not duplicate-successor multiplicities or generated-state counts. This
+/// applies only to the generated TLA/Checked relation; runtime emitted effects
+/// may use those payloads and are unchanged, not covered by this equivalence.
+/// It does not preserve which of several invalid tuples reports first, and is not a Boolean-existential,
 /// `ENABLED`, fairness, simulation or witness-order equivalence contract.
 pub(crate) fn render_machine_guard_prefix_admission(
     schema: &MachineSchema,
@@ -112,7 +118,7 @@ impl<'a> CanonicalGuardPrefixInputs<'a> {
                 let Some(proved) = resolver.resolve(&domain) else {
                     return false;
                 };
-                if !proved.nonempty || !guard_prefix_kind_matches(&proved.kind, &expected) {
+                if !guard_prefix_domain_admissible(&proved, &expected) {
                     return false;
                 }
                 // These checks remain after the quantifiers in the emitted action.
@@ -133,14 +139,33 @@ impl<'a> CanonicalGuardPrefixInputs<'a> {
                     transition.name.to_string(),
                     compiler.dependency_binding_order(transition),
                 );
+                let dead =
+                    compiler.certified_dead_bindings(transition, &domains, &resolver.used_recipes);
+                if !dead.is_empty() {
+                    compiler
+                        .guard_dead_bindings
+                        .insert(transition.name.to_string(), dead);
+                }
                 if compiler.guard_prefix_cuts(transition).is_empty() {
                     compiler
                         .guard_prefix_admitted
                         .remove(transition.name.as_str());
-                    compiler
-                        .guard_binding_orders
-                        .remove(transition.name.as_str());
-                } else {
+                    if !compiler
+                        .guard_dead_bindings
+                        .contains_key(transition.name.as_str())
+                    {
+                        compiler
+                            .guard_binding_orders
+                            .remove(transition.name.as_str());
+                    }
+                }
+                if compiler
+                    .guard_prefix_admitted
+                    .contains(transition.name.as_str())
+                    || compiler
+                        .guard_dead_bindings
+                        .contains_key(transition.name.as_str())
+                {
                     transitions.insert(transition.name.to_string(), domains);
                 }
             }
@@ -155,6 +180,11 @@ impl<'a> CanonicalGuardPrefixInputs<'a> {
             transitions,
             domain_recipes: resolver.used_recipes,
             binding_orders: compiler.guard_binding_orders.clone(),
+            dead_bindings: compiler
+                .guard_dead_bindings
+                .iter()
+                .map(|(name, bindings)| (name.clone(), bindings.iter().cloned().collect()))
+                .collect(),
         }))
     }
 }
@@ -189,10 +219,33 @@ fn guard_prefix_domain_kind(
         },
         TypeRef::Option(inner) => {
             let inner = guard_prefix_domain_kind(inner, named)?;
-            (!matches!(inner, DomainKind::Option(_))).then(|| DomainKind::Option(Box::new(inner)))
+            (!matches!(inner, DomainKind::Option(_) | DomainKind::Map(_, _)))
+                .then(|| DomainKind::Option(Box::new(inner)))
         }
-        TypeRef::Seq(_) | TypeRef::Set(_) | TypeRef::Map(_, _) => None,
+        TypeRef::Map(key, value) => {
+            let key = guard_prefix_domain_kind(key, named)?;
+            let value = guard_prefix_domain_kind(value, named)?;
+            [&key, &value]
+                .iter()
+                .all(|kind| {
+                    matches!(
+                        kind,
+                        DomainKind::Bool | DomainKind::Number | DomainKind::String
+                    )
+                })
+                .then(|| DomainKind::Map(Box::new(key), Box::new(value)))
+        }
+        TypeRef::Seq(_) | TypeRef::Set(_) => None,
     }
+}
+
+// This is the production proof boundary, independently of how a canonical
+// profile happens to encode an empty domain's kind.
+fn guard_prefix_domain_admissible(
+    proved: &super::guard_prefix_domains::TotalDomain,
+    expected: &super::guard_prefix_domains::DomainKind,
+) -> bool {
+    proved.nonempty && guard_prefix_kind_matches(&proved.kind, expected)
 }
 
 fn guard_prefix_kind_matches(
@@ -203,6 +256,13 @@ fn guard_prefix_kind_matches(
     match (actual, expected) {
         (DomainKind::Option(actual), DomainKind::Option(expected)) => {
             **actual == DomainKind::Empty || actual == expected
+        }
+        (
+            DomainKind::Map(actual_key, actual_value),
+            DomainKind::Map(expected_key, expected_value),
+        ) => {
+            (**actual_key == DomainKind::Empty || actual_key == expected_key)
+                && (**actual_value == DomainKind::Empty || actual_value == expected_value)
         }
         _ => actual == expected,
     }
@@ -248,5 +308,171 @@ impl MachineTlaCompiler<'_> {
             }
         }
         order
+    }
+}
+
+#[cfg(test)]
+mod map_domain_tests {
+    use super::super::guard_prefix_domains::DomainKind;
+    use super::*;
+
+    #[test]
+    fn resolver_admission_boundary_requires_nonempty_independently_of_kind() {
+        use super::super::guard_prefix_domains::DomainResolver;
+
+        // Boundary input only: 2..1 is accepted by the resolver grammar, but
+        // is not claimed to be emitted by a valid canonical schema/profile.
+        // Unlike {}, it retains Number, so kind matching cannot mask emptiness.
+        let mut resolver = DomainResolver::new("", "");
+        let empty = resolver.resolve("2..1").expect("empty numeric range");
+        assert_eq!(empty.kind, DomainKind::Number);
+        assert!(!empty.nonempty);
+        assert!(guard_prefix_kind_matches(&empty.kind, &DomainKind::Number));
+        assert!(!guard_prefix_domain_admissible(&empty, &DomainKind::Number));
+
+        let inhabited = resolver.resolve("0..0").expect("singleton numeric range");
+        assert!(inhabited.nonempty);
+        assert!(guard_prefix_domain_admissible(
+            &inhabited,
+            &DomainKind::Number
+        ));
+        // The inverse discriminator keeps nonemptiness true while kind fails.
+        assert!(!guard_prefix_domain_admissible(
+            &inhabited,
+            &DomainKind::String
+        ));
+
+        // Synthetic internal-cache boundary: a valid numeric fixture supplies
+        // the structure, but BOTH its cached and actual config are given the
+        // same range recipe. This exercises admit's real callsite after the
+        // exact-input gate; it does not claim canonical schema reachability.
+        use meerkat_machine_schema::catalog::dsl::dsl_schedule_lifecycle_machine;
+        use meerkat_machine_schema::identity::{FieldId, InputVariantId};
+        use meerkat_machine_schema::{
+            FieldDisclosure, FieldSchema, InputFieldDomain, InputFieldDomainKind,
+        };
+
+        let mut schema = dsl_schedule_lifecycle_machine();
+        schema.tlc_model = None;
+        schema.invariants.clear();
+        schema.helpers.clear();
+        schema.derived.clear();
+        schema.command_plans.clear();
+        schema.tlc_representative_inputs.clear();
+        schema.deep_domain_overrides.clear();
+        schema
+            .inputs
+            .variants
+            .retain(|input| input.name.as_str() == "Pause");
+        schema.inputs.variants[0].fields = vec![FieldSchema {
+            name: FieldId::parse("x").expect("binding"),
+            ty: TypeRef::U64,
+            disclosure: FieldDisclosure::Visible,
+        }];
+        schema.input_field_domains = vec![InputFieldDomain {
+            input: InputVariantId::parse("Pause").expect("input"),
+            field: FieldId::parse("x").expect("binding"),
+            domain: InputFieldDomainKind::CiValues(BTreeSet::from([0])),
+        }];
+        schema.signals.variants.clear();
+        schema.effects.variants.clear();
+        schema
+            .transitions
+            .retain(|transition| transition.name.as_str() == "PauseActiveOrPaused");
+        let transition = &mut schema.transitions[0];
+        transition.on = TriggerMatch::Input {
+            variant: InputVariantId::parse("Pause").expect("input"),
+            bindings: vec![FieldId::parse("x").expect("binding")],
+        };
+        transition.guards.clear();
+        transition.updates.clear();
+        transition.emit.clear();
+
+        let domain = input_samples_constant_name("Pause", "x");
+        let original = format!("  {domain} = {{0}}\n");
+        for (range, nonempty) in [("0..0", true), ("2..1", false)] {
+            let mut inputs = CanonicalGuardPrefixInputs::new(&schema).expect("valid fixture");
+            assert_eq!(
+                inputs
+                    .canonical
+                    .exclusivity_ci_cfg
+                    .matches(&original)
+                    .count(),
+                1
+            );
+            inputs.canonical.exclusivity_ci_cfg = inputs.canonical.exclusivity_ci_cfg.replacen(
+                &original,
+                &format!("  {domain} = {range}\n"),
+                1,
+            );
+            let actual_model = &inputs.canonical.model;
+            let actual_companion = &inputs.canonical.exclusivity_model;
+            let actual_cfg = &inputs.canonical.exclusivity_ci_cfg;
+            let proved = DomainResolver::new(actual_model, actual_cfg)
+                .resolve(&domain)
+                .expect("total closed numeric recipe");
+            assert_eq!(proved.kind, DomainKind::Number);
+            assert_eq!(proved.nonempty, nonempty);
+            let admission = inputs
+                .admit(actual_model, actual_companion, actual_cfg)
+                .expect("real admission path");
+            if nonempty {
+                let admission = admission.expect("singleton unused binding admits");
+                assert_eq!(admission.transitions.len(), 1);
+                assert_eq!(
+                    admission.transitions["PauseActiveOrPaused"],
+                    std::slice::from_ref(&domain)
+                );
+                assert_eq!(admission.dead_bindings["PauseActiveOrPaused"], ["x"]);
+            } else {
+                assert!(admission.is_none(), "empty binding must not admit the arm");
+            }
+        }
+    }
+
+    #[test]
+    fn map_binding_kind_requires_scalar_components_and_preserves_type_matching() {
+        let named = BTreeMap::new();
+        let map = TypeRef::Map(Box::new(TypeRef::String), Box::new(TypeRef::U64));
+        let expected = guard_prefix_domain_kind(&map, &named).expect("scalar map");
+        assert!(guard_prefix_kind_matches(
+            &DomainKind::Map(Box::new(DomainKind::String), Box::new(DomainKind::Number)),
+            &expected,
+        ));
+        for (key, value) in [
+            (DomainKind::Empty, DomainKind::Number),
+            (DomainKind::String, DomainKind::Empty),
+            (DomainKind::Empty, DomainKind::Empty),
+        ] {
+            assert!(guard_prefix_kind_matches(
+                &DomainKind::Map(Box::new(key), Box::new(value)),
+                &expected
+            ));
+        }
+        for (key, value) in [
+            (DomainKind::Number, DomainKind::Number),
+            (DomainKind::String, DomainKind::String),
+        ] {
+            assert!(!guard_prefix_kind_matches(
+                &DomainKind::Map(Box::new(key), Box::new(value)),
+                &expected
+            ));
+        }
+        for ty in [
+            TypeRef::Option(Box::new(map.clone())),
+            TypeRef::Map(Box::new(map.clone()), Box::new(TypeRef::U64)),
+            TypeRef::Map(Box::new(TypeRef::String), Box::new(map)),
+            TypeRef::Map(
+                Box::new(TypeRef::String),
+                Box::new(TypeRef::Option(Box::new(TypeRef::U64))),
+            ),
+            TypeRef::Set(Box::new(TypeRef::U64)),
+            TypeRef::Seq(Box::new(TypeRef::U64)),
+        ] {
+            assert!(
+                guard_prefix_domain_kind(&ty, &named).is_none(),
+                "unsupported {ty:?}"
+            );
+        }
     }
 }

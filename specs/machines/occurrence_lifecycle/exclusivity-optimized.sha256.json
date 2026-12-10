@@ -8,8 +8,11 @@
     "model_sha256": "b1577965d6b0a59cc3bc4d590de48dbfc7e32c914c2c502f0ad4e448dde7d3ee",
     "config_sha256": "826b8b01a9c76d6296c3e9c9c8459b56ebc4a75956372e1a9fe7ffd89745f604",
     "incoming_companion_sha256": "b32c2ac6622fa368b5692a4f186eda87171b2a5584574f73a10c2e45e69e1aa1",
-    "output_companion_sha256": "696d3a4721c1ee42c23d07ea3e782b975040016f9602e22123f3b08f6be155e9",
+    "output_companion_sha256": "55e3ed71eace3841f524f099c9fcaed04803a0f688e571482788b44e79fb75ff",
     "admitted_transitions": {
+      "AwaitCompletionAfterSupersession": [
+        "0..2"
+      ],
       "ClaimPending": [
         "ClaimOwnerValues",
         "0..2",
@@ -35,6 +38,10 @@
         "ClaimedDispatchSchedulePhaseValues",
         "0..2"
       ],
+      "ClassifyCompletionSupersessionAlreadySuperseded": [
+        "ClaimedDispatchSchedulePhaseValues",
+        "0..2"
+      ],
       "ClassifyCompletionSupersessionDeleted": [
         "ClaimedDispatchSchedulePhaseValues",
         "0..2"
@@ -55,6 +62,14 @@
         "0..2",
         "AdmissionEvidenceValues"
       ],
+      "ClassifyDueCompletedNoAction": [
+        "0..2",
+        "AdmissionEvidenceValues"
+      ],
+      "ClassifyDueDeliveryFailedNoAction": [
+        "0..2",
+        "AdmissionEvidenceValues"
+      ],
       "ClassifyDueDispatchingLeaseCurrent": [
         "0..2",
         "AdmissionEvidenceValues"
@@ -63,7 +78,19 @@
         "0..2",
         "AdmissionEvidenceValues"
       ],
+      "ClassifyDueMisfiredNoAction": [
+        "0..2",
+        "AdmissionEvidenceValues"
+      ],
       "ClassifyDuePendingFuture": [
+        "0..2",
+        "AdmissionEvidenceValues"
+      ],
+      "ClassifyDueSkippedNoAction": [
+        "0..2",
+        "AdmissionEvidenceValues"
+      ],
+      "ClassifyDueSupersededNoAction": [
         "0..2",
         "AdmissionEvidenceValues"
       ],
@@ -136,6 +163,16 @@
         "0..2"
       ],
       "DueMisfirePending": [
+        "OptionStringValues",
+        "0..2"
+      ],
+      "LateDeliveryCompletionFailureAfterSupersession": [
+        "DeliveryCompletionFailureReasonValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "LateDeliveryFailureAfterSupersession": [
+        "DeliveryFailureReasonValues",
         "OptionStringValues",
         "0..2"
       ],
@@ -240,8 +277,15 @@
         "OptionSessionIdValues",
         "OptionRuntimeOutcomeKeyValues"
       ],
+      "ReleaseClaimBeforeDispatchAfterSupersession": [
+        "AdmissionEvidenceValues",
+        "0..2"
+      ],
       "ReleaseClaimBeforeDispatchFromClaimed": [
         "AdmissionEvidenceValues",
+        "0..2"
+      ],
+      "ReleaseLeaseForPausedScheduleAfterSupersession": [
         "0..2"
       ],
       "RenewLeaseFromAwaitingCompletion": [
@@ -272,6 +316,10 @@
       "RuntimeCompletionTransportError": [
         "RuntimeCompletionOutcomeValues",
         "OptionStringValues",
+        "0..2"
+      ],
+      "SupersedeAlreadySuperseded": [
+        "0..2",
         "0..2"
       ],
       "SyncTargetSnapshotDispatching": [
@@ -361,6 +409,9 @@
       "model:Some(v)": "[tag |-> \"some\", value |-> v]"
     },
     "binding_orders": {
+      "AwaitCompletionAfterSupersession": [
+        "at_utc_ms"
+      ],
       "ClaimPending": [
         "at_utc_ms",
         "admission_evidence",
@@ -386,6 +437,10 @@
         "current_schedule_revision",
         "schedule_phase"
       ],
+      "ClassifyCompletionSupersessionAlreadySuperseded": [
+        "schedule_phase",
+        "current_schedule_revision"
+      ],
       "ClassifyCompletionSupersessionDeleted": [
         "schedule_phase",
         "current_schedule_revision"
@@ -406,6 +461,14 @@
         "now_utc_ms",
         "admission_evidence"
       ],
+      "ClassifyDueCompletedNoAction": [
+        "now_utc_ms",
+        "admission_evidence"
+      ],
+      "ClassifyDueDeliveryFailedNoAction": [
+        "now_utc_ms",
+        "admission_evidence"
+      ],
       "ClassifyDueDispatchingLeaseCurrent": [
         "now_utc_ms",
         "admission_evidence"
@@ -414,7 +477,19 @@
         "now_utc_ms",
         "admission_evidence"
       ],
+      "ClassifyDueMisfiredNoAction": [
+        "now_utc_ms",
+        "admission_evidence"
+      ],
       "ClassifyDuePendingFuture": [
+        "now_utc_ms",
+        "admission_evidence"
+      ],
+      "ClassifyDueSkippedNoAction": [
+        "now_utc_ms",
+        "admission_evidence"
+      ],
+      "ClassifyDueSupersededNoAction": [
         "now_utc_ms",
         "admission_evidence"
       ],
@@ -487,6 +562,16 @@
       "DueMisfirePending": [
         "at_utc_ms",
         "detail"
+      ],
+      "LateDeliveryCompletionFailureAfterSupersession": [
+        "reason",
+        "detail",
+        "at_utc_ms"
+      ],
+      "LateDeliveryFailureAfterSupersession": [
+        "reason",
+        "detail",
+        "at_utc_ms"
       ],
       "LateRuntimeCompletionCompletedAfterSupersession": [
         "outcome",
@@ -589,8 +674,15 @@
         "materialized_session_id",
         "runtime_outcome_key"
       ],
+      "ReleaseClaimBeforeDispatchAfterSupersession": [
+        "admission_evidence",
+        "at_utc_ms"
+      ],
       "ReleaseClaimBeforeDispatchFromClaimed": [
         "admission_evidence",
+        "at_utc_ms"
+      ],
+      "ReleaseLeaseForPausedScheduleAfterSupersession": [
         "at_utc_ms"
       ],
       "RenewLeaseFromAwaitingCompletion": [
@@ -621,6 +713,10 @@
       "RuntimeCompletionTransportError": [
         "outcome",
         "detail",
+        "at_utc_ms"
+      ],
+      "SupersedeAlreadySuperseded": [
+        "superseded_by_revision",
         "at_utc_ms"
       ],
       "SyncTargetSnapshotDispatching": [
@@ -673,6 +769,95 @@
         "at_utc_ms",
         "detail"
       ]
+    },
+    "dead_bindings": {
+      "AwaitCompletionAfterSupersession": [
+        "at_utc_ms"
+      ],
+      "ClassifyCompletionSupersessionAlreadySuperseded": [
+        "current_schedule_revision",
+        "schedule_phase"
+      ],
+      "ClassifyDueAwaitingCompletionLeaseCurrent": [
+        "admission_evidence"
+      ],
+      "ClassifyDueAwaitingCompletionLeaseExpired": [
+        "admission_evidence"
+      ],
+      "ClassifyDueClaimedLeaseCurrent": [
+        "admission_evidence"
+      ],
+      "ClassifyDueClaimedLeaseExpired": [
+        "admission_evidence"
+      ],
+      "ClassifyDueCompletedNoAction": [
+        "admission_evidence",
+        "now_utc_ms"
+      ],
+      "ClassifyDueDeliveryFailedNoAction": [
+        "admission_evidence",
+        "now_utc_ms"
+      ],
+      "ClassifyDueDispatchingLeaseCurrent": [
+        "admission_evidence"
+      ],
+      "ClassifyDueDispatchingLeaseExpired": [
+        "admission_evidence"
+      ],
+      "ClassifyDueMisfiredNoAction": [
+        "admission_evidence",
+        "now_utc_ms"
+      ],
+      "ClassifyDueSkippedNoAction": [
+        "admission_evidence",
+        "now_utc_ms"
+      ],
+      "ClassifyDueSupersededNoAction": [
+        "admission_evidence",
+        "now_utc_ms"
+      ],
+      "ConditionMetFromClaimed": [
+        "at_utc_ms",
+        "detail"
+      ],
+      "LateDeliveryCompletionFailureAfterSupersession": [
+        "reason"
+      ],
+      "LateDeliveryFailureAfterSupersession": [
+        "reason"
+      ],
+      "ReleaseClaimBeforeDispatchAfterSupersession": [
+        "admission_evidence",
+        "at_utc_ms"
+      ],
+      "ReleaseLeaseForPausedScheduleAfterSupersession": [
+        "at_utc_ms"
+      ],
+      "RenewLeaseFromAwaitingCompletion": [
+        "at_utc_ms"
+      ],
+      "RenewLeaseFromDispatching": [
+        "at_utc_ms"
+      ],
+      "RuntimeCompletionCompleted": [
+        "detail"
+      ],
+      "SupersedeAlreadySuperseded": [
+        "at_utc_ms",
+        "superseded_by_revision"
+      ],
+      "TargetProbeBusyAllowedByPolicy": [
+        "at_utc_ms",
+        "detail"
+      ],
+      "TargetProbeBusyExistingRedelivery": [
+        "at_utc_ms",
+        "detail"
+      ],
+      "TargetProbeReadyClaimed": [
+        "at_utc_ms",
+        "detail"
+      ]
     }
   },
   "deep": {
@@ -682,8 +867,11 @@
     "model_sha256": "b1577965d6b0a59cc3bc4d590de48dbfc7e32c914c2c502f0ad4e448dde7d3ee",
     "config_sha256": "202bb432a2e606ccda68f74bcef3b2cffbd643a8595fb4cf9ada2a4360a2f1d4",
     "incoming_companion_sha256": "b32c2ac6622fa368b5692a4f186eda87171b2a5584574f73a10c2e45e69e1aa1",
-    "output_companion_sha256": "696d3a4721c1ee42c23d07ea3e782b975040016f9602e22123f3b08f6be155e9",
+    "output_companion_sha256": "55e3ed71eace3841f524f099c9fcaed04803a0f688e571482788b44e79fb75ff",
     "admitted_transitions": {
+      "AwaitCompletionAfterSupersession": [
+        "0..2"
+      ],
       "ClaimPending": [
         "ClaimOwnerValues",
         "0..2",
@@ -709,6 +897,10 @@
         "ClaimedDispatchSchedulePhaseValues",
         "0..2"
       ],
+      "ClassifyCompletionSupersessionAlreadySuperseded": [
+        "ClaimedDispatchSchedulePhaseValues",
+        "0..2"
+      ],
       "ClassifyCompletionSupersessionDeleted": [
         "ClaimedDispatchSchedulePhaseValues",
         "0..2"
@@ -729,6 +921,14 @@
         "0..2",
         "AdmissionEvidenceValues"
       ],
+      "ClassifyDueCompletedNoAction": [
+        "0..2",
+        "AdmissionEvidenceValues"
+      ],
+      "ClassifyDueDeliveryFailedNoAction": [
+        "0..2",
+        "AdmissionEvidenceValues"
+      ],
       "ClassifyDueDispatchingLeaseCurrent": [
         "0..2",
         "AdmissionEvidenceValues"
@@ -737,7 +937,19 @@
         "0..2",
         "AdmissionEvidenceValues"
       ],
+      "ClassifyDueMisfiredNoAction": [
+        "0..2",
+        "AdmissionEvidenceValues"
+      ],
       "ClassifyDuePendingFuture": [
+        "0..2",
+        "AdmissionEvidenceValues"
+      ],
+      "ClassifyDueSkippedNoAction": [
+        "0..2",
+        "AdmissionEvidenceValues"
+      ],
+      "ClassifyDueSupersededNoAction": [
         "0..2",
         "AdmissionEvidenceValues"
       ],
@@ -810,6 +1022,16 @@
         "0..2"
       ],
       "DueMisfirePending": [
+        "OptionStringValues",
+        "0..2"
+      ],
+      "LateDeliveryCompletionFailureAfterSupersession": [
+        "DeliveryCompletionFailureReasonValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "LateDeliveryFailureAfterSupersession": [
+        "DeliveryFailureReasonValues",
         "OptionStringValues",
         "0..2"
       ],
@@ -914,8 +1136,15 @@
         "OptionSessionIdValues",
         "OptionRuntimeOutcomeKeyValues"
       ],
+      "ReleaseClaimBeforeDispatchAfterSupersession": [
+        "AdmissionEvidenceValues",
+        "0..2"
+      ],
       "ReleaseClaimBeforeDispatchFromClaimed": [
         "AdmissionEvidenceValues",
+        "0..2"
+      ],
+      "ReleaseLeaseForPausedScheduleAfterSupersession": [
         "0..2"
       ],
       "RenewLeaseFromAwaitingCompletion": [
@@ -946,6 +1175,10 @@
       "RuntimeCompletionTransportError": [
         "RuntimeCompletionOutcomeValues",
         "OptionStringValues",
+        "0..2"
+      ],
+      "SupersedeAlreadySuperseded": [
+        "0..2",
         "0..2"
       ],
       "SyncTargetSnapshotDispatching": [
@@ -1035,6 +1268,9 @@
       "model:Some(v)": "[tag |-> \"some\", value |-> v]"
     },
     "binding_orders": {
+      "AwaitCompletionAfterSupersession": [
+        "at_utc_ms"
+      ],
       "ClaimPending": [
         "at_utc_ms",
         "admission_evidence",
@@ -1060,6 +1296,10 @@
         "current_schedule_revision",
         "schedule_phase"
       ],
+      "ClassifyCompletionSupersessionAlreadySuperseded": [
+        "schedule_phase",
+        "current_schedule_revision"
+      ],
       "ClassifyCompletionSupersessionDeleted": [
         "schedule_phase",
         "current_schedule_revision"
@@ -1080,6 +1320,14 @@
         "now_utc_ms",
         "admission_evidence"
       ],
+      "ClassifyDueCompletedNoAction": [
+        "now_utc_ms",
+        "admission_evidence"
+      ],
+      "ClassifyDueDeliveryFailedNoAction": [
+        "now_utc_ms",
+        "admission_evidence"
+      ],
       "ClassifyDueDispatchingLeaseCurrent": [
         "now_utc_ms",
         "admission_evidence"
@@ -1088,7 +1336,19 @@
         "now_utc_ms",
         "admission_evidence"
       ],
+      "ClassifyDueMisfiredNoAction": [
+        "now_utc_ms",
+        "admission_evidence"
+      ],
       "ClassifyDuePendingFuture": [
+        "now_utc_ms",
+        "admission_evidence"
+      ],
+      "ClassifyDueSkippedNoAction": [
+        "now_utc_ms",
+        "admission_evidence"
+      ],
+      "ClassifyDueSupersededNoAction": [
         "now_utc_ms",
         "admission_evidence"
       ],
@@ -1161,6 +1421,16 @@
       "DueMisfirePending": [
         "at_utc_ms",
         "detail"
+      ],
+      "LateDeliveryCompletionFailureAfterSupersession": [
+        "reason",
+        "detail",
+        "at_utc_ms"
+      ],
+      "LateDeliveryFailureAfterSupersession": [
+        "reason",
+        "detail",
+        "at_utc_ms"
       ],
       "LateRuntimeCompletionCompletedAfterSupersession": [
         "outcome",
@@ -1263,8 +1533,15 @@
         "materialized_session_id",
         "runtime_outcome_key"
       ],
+      "ReleaseClaimBeforeDispatchAfterSupersession": [
+        "admission_evidence",
+        "at_utc_ms"
+      ],
       "ReleaseClaimBeforeDispatchFromClaimed": [
         "admission_evidence",
+        "at_utc_ms"
+      ],
+      "ReleaseLeaseForPausedScheduleAfterSupersession": [
         "at_utc_ms"
       ],
       "RenewLeaseFromAwaitingCompletion": [
@@ -1295,6 +1572,10 @@
       "RuntimeCompletionTransportError": [
         "outcome",
         "detail",
+        "at_utc_ms"
+      ],
+      "SupersedeAlreadySuperseded": [
+        "superseded_by_revision",
         "at_utc_ms"
       ],
       "SyncTargetSnapshotDispatching": [
@@ -1344,6 +1625,95 @@
       ],
       "UnprovenLateNotAdmittedFromDispatching": [
         "admission_evidence",
+        "at_utc_ms",
+        "detail"
+      ]
+    },
+    "dead_bindings": {
+      "AwaitCompletionAfterSupersession": [
+        "at_utc_ms"
+      ],
+      "ClassifyCompletionSupersessionAlreadySuperseded": [
+        "current_schedule_revision",
+        "schedule_phase"
+      ],
+      "ClassifyDueAwaitingCompletionLeaseCurrent": [
+        "admission_evidence"
+      ],
+      "ClassifyDueAwaitingCompletionLeaseExpired": [
+        "admission_evidence"
+      ],
+      "ClassifyDueClaimedLeaseCurrent": [
+        "admission_evidence"
+      ],
+      "ClassifyDueClaimedLeaseExpired": [
+        "admission_evidence"
+      ],
+      "ClassifyDueCompletedNoAction": [
+        "admission_evidence",
+        "now_utc_ms"
+      ],
+      "ClassifyDueDeliveryFailedNoAction": [
+        "admission_evidence",
+        "now_utc_ms"
+      ],
+      "ClassifyDueDispatchingLeaseCurrent": [
+        "admission_evidence"
+      ],
+      "ClassifyDueDispatchingLeaseExpired": [
+        "admission_evidence"
+      ],
+      "ClassifyDueMisfiredNoAction": [
+        "admission_evidence",
+        "now_utc_ms"
+      ],
+      "ClassifyDueSkippedNoAction": [
+        "admission_evidence",
+        "now_utc_ms"
+      ],
+      "ClassifyDueSupersededNoAction": [
+        "admission_evidence",
+        "now_utc_ms"
+      ],
+      "ConditionMetFromClaimed": [
+        "at_utc_ms",
+        "detail"
+      ],
+      "LateDeliveryCompletionFailureAfterSupersession": [
+        "reason"
+      ],
+      "LateDeliveryFailureAfterSupersession": [
+        "reason"
+      ],
+      "ReleaseClaimBeforeDispatchAfterSupersession": [
+        "admission_evidence",
+        "at_utc_ms"
+      ],
+      "ReleaseLeaseForPausedScheduleAfterSupersession": [
+        "at_utc_ms"
+      ],
+      "RenewLeaseFromAwaitingCompletion": [
+        "at_utc_ms"
+      ],
+      "RenewLeaseFromDispatching": [
+        "at_utc_ms"
+      ],
+      "RuntimeCompletionCompleted": [
+        "detail"
+      ],
+      "SupersedeAlreadySuperseded": [
+        "at_utc_ms",
+        "superseded_by_revision"
+      ],
+      "TargetProbeBusyAllowedByPolicy": [
+        "at_utc_ms",
+        "detail"
+      ],
+      "TargetProbeBusyExistingRedelivery": [
+        "at_utc_ms",
+        "detail"
+      ],
+      "TargetProbeReadyClaimed": [
         "at_utc_ms",
         "detail"
       ]

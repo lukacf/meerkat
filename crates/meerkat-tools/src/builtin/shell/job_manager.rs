@@ -9612,8 +9612,17 @@ mod durable_tests {
             .spawn_job_for_call_in_run(&command, None, 60, call_id, Some(&run_id), None)
             .await
             .expect("the run starts the job");
+        // The job's process exists when the spawn returns; the process table
+        // shows its command line once its exec has set that up, which a read
+        // made at once can precede.
         #[cfg(target_os = "linux")]
-        assert_eq!(live_processes_carrying(&marker), 1, "the job runs");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while live_processes_carrying(&marker) != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the job runs");
 
         // The run resumes in this process while its job runs on.
         let evidence = custody.run_resumes(&run_id).await.expect("the run resumes");

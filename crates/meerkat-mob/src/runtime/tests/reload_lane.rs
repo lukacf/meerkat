@@ -2672,3 +2672,33 @@ async fn a_degraded_member_seated_under_another_members_session_is_retired() {
     }
     assert_the_seated_member_is_retired(&pair, owner.as_ref(), &standing).await;
 }
+
+/// The retirement of a degraded seated member discards the degraded
+/// registration while it quiesces the member's runtime. Its turn boundary
+/// then meets the registration that replaced it, which has no runtime owner,
+/// reads the member's binding there and asks for no reload: here a reload
+/// asked for at the boundary is refused, and the retirement answers and
+/// leaves nothing open all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_degraded_member_seated_under_another_members_session_retires_with_no_boundary_reload() {
+    use crate::runtime::provisioner::disposal_reload_test_hooks as disposal;
+    let pair = ReportingSessions::seated().await;
+    let owner = owner_registry(&pair).await;
+    let standing = the_standing_operation(owner.as_ref(), &pair);
+    degrade_the_seated_member(&pair).await;
+    disposal::refuse_next_boundary_reload(&pair.reporter_session);
+
+    let retired = tokio::time::timeout(
+        Duration::from_secs(30),
+        pair.mob.handle.retire(pair.reporter.clone()),
+    )
+    .await
+    .expect("the retirement settles");
+    if let Err(error) = retired {
+        panic!(
+            "the retirement of a degraded member seated under another member's session, with a \
+             reload at its turn boundary refused, answered {error:?}"
+        );
+    }
+    assert_the_seated_member_is_retired(&pair, owner.as_ref(), &standing).await;
+}

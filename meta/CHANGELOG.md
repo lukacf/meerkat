@@ -84,9 +84,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   <error>; N events lost: this was the log's last flush and there is no
   retry`. The line of every other refused flush now says how many events
   wait for the retry it promises (`N events kept for retry; will retry in
-  ...`). The shutdown report is as it was: the line carries the outcome of
-  the last flush. A runtime that is dropped without a shutdown is as
-  before: its last flush runs only if the executor lives long enough.
+  ...`). The log's first flush tick comes one flush interval after the log
+  starts, like every later one. It was due at the start, so events the log
+  was handed before its flush task first ran were written at once, whatever
+  the interval was; where the store refused that write and the runtime
+  stopped next, the line of that flush promised a retry ahead of the last
+  flush's line. The shutdown report is as it was: the line carries the
+  outcome of the last flush. A runtime that is dropped without a shutdown
+  is as before: its last flush runs only if the executor lives long enough.
 
 ### Known issues
 

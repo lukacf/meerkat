@@ -180,7 +180,8 @@ pub struct EventLogConfig {
     /// before it takes the next event; no event is dropped to make room.
     pub batch_size: usize,
     /// Maximum time between flushes while the store takes them, even if the
-    /// batch is not full. Default: 1 second.
+    /// batch is not full. The first flush tick comes one interval after the
+    /// log starts. Default: 1 second.
     ///
     /// After the store refuses an append, the next flush waits this interval,
     /// doubled for each further refusal in a row, up to 30 seconds (or this
@@ -404,8 +405,10 @@ impl EventLogHandle {
     /// wait that is itself cut off leaves the task in its place too. Once a
     /// wait has seen the task end, every later wait gives that answer.
     ///
-    /// A deadline that has already passed gives the task one poll: a task
-    /// that has ended is seen, any other is still running.
+    /// A deadline that passed before the runtime's current timer tick gives
+    /// the task one poll and no wait: a task that has ended is seen, any
+    /// other is still running. A deadline that passes within the current
+    /// tick is waited for to the end of that tick, a millisecond at most.
     pub(crate) async fn last_flush(&self, deadline: tokio::time::Instant) -> LastFlush {
         let mut slot = self.flush_task.lock().await;
         let task = match &mut *slot {
@@ -526,7 +529,13 @@ async fn run_flush_loop(
     } = shared;
     let mut batch: Vec<PersistedEvent> = Vec::with_capacity(batch_size);
     let mut retry = FlushRetry::counting_into(flush_interval, unwritten);
-    let mut interval = tokio::time::interval(flush_interval);
+    // The first tick comes one interval after the log starts. A tick due at
+    // the start fires at the runtime's next timer tick, a millisecond away
+    // at most: it finds an empty buffer, unless the task has its first turn
+    // only once events are queued, and then it writes them at once,
+    // whatever the interval is.
+    let mut interval =
+        tokio::time::interval_at(tokio::time::Instant::now() + flush_interval, flush_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let closed = until_intake_closed(closed);
     tokio::pin!(closed);
@@ -575,8 +584,6 @@ async fn run_flush_loop(
     if !batch.is_empty() {
         flush_last(&store, &mut batch, batch_size, &mut retry, &error_hook).await;
     }
-    // What the last flush left in the buffer goes with the task.
-    retry.left_the_log(batch.len());
 }
 
 /// Put one event of the intake buffer into the flush buffer, unless the
@@ -627,11 +634,15 @@ struct FlushRetry {
 }
 
 impl FlushRetry {
+    /// A state with a count of its own, for a row that drives a flush
+    /// directly.
+    #[cfg(test)]
     fn new(interval: Duration) -> Self {
         Self::counting_into(interval, Arc::default())
     }
 
-    /// As [`Self::new`], with `unwritten` as the count the handle reads.
+    /// The state of a flush task that starts now, lowering `unwritten`,
+    /// the count the handle reads.
     fn counting_into(interval: Duration, unwritten: Arc<std::sync::atomic::AtomicUsize>) -> Self {
         Self {
             interval,
@@ -794,7 +805,8 @@ async fn flush_batch(
 
 /// The log's last flush: send the store everything buffered, as
 /// [`flush_batch`] does. The log ends after it, so nothing is kept for a
-/// retry: what the store refuses is lost, and reported as lost.
+/// retry: what the store refuses leaves the buffer, lost, and is reported as
+/// lost.
 async fn flush_last(
     store: &Arc<dyn EventLogStore>,
     batch: &mut Vec<PersistedEvent>,
@@ -808,7 +820,14 @@ async fn flush_last(
         None if dropped == 0 => return,
         None => dropped_at_the_cap(dropped),
         Some(err) => {
-            let lost = n_events(batch.len());
+            // What the store refused goes with the log, and leaves its
+            // count before the report: a shutdown whose wait ends in this
+            // instant then reads no event the store has yet to answer for,
+            // and gives no second line for the loss this one reports.
+            let lost = batch.len();
+            batch.clear();
+            retry.left_the_log(lost);
+            let lost = n_events(lost);
             if dropped > 0 {
                 format!(
                     "event log flush failed: {err}; {lost} lost: this was the log's last flush and there is no retry; {dropped} older events were dropped before it to bound the retry buffer at {EVENT_LOG_RETRY_BUFFER_CAP}"

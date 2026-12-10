@@ -1,0 +1,900 @@
+{
+  "version": 1,
+  "schema": "MobStoreRestoreLifecycleMachine",
+  "ci": {
+    "requested_profile": "ci",
+    "admission_profile": "ci",
+    "disposition": "optimized",
+    "model_sha256": "a0e1e2ef8b519611715cff1a5f7f8778dc0db87dadddabbaced04e0ad844fe3a",
+    "config_sha256": "1a84bc1fa295a9df7173dc48aac037ccccd75245b5d14143330a6421299264ff",
+    "incoming_companion_sha256": "1c10a6ff89bf21d5677742b311058eee72bb48f9e10ee74ac7821e270e62186d",
+    "output_companion_sha256": "f9df31c2421bcc98660a7273ce38b523350cc57b9124ae07616375785f34063a",
+    "admitted_transitions": {
+      "DeclareDormant": [
+        "BOOLEAN",
+        "InputSamples_Declare_begin"
+      ],
+      "DeclareDormantBeginNotAhead": [
+        "BOOLEAN",
+        "InputSamples_Declare_begin"
+      ],
+      "DeclareDormantDeclared": [
+        "BOOLEAN",
+        "InputSamples_Declare_begin"
+      ],
+      "ReadStopDormantKnown": [
+        "BOOLEAN"
+      ],
+      "RegisterDormant": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "RegisterDormantBeginNotAhead": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "RegisterDormantLaunchOwned": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "RegisterManagedHostHandle": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "RegisterManagedHostHandleBeginNotAhead": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "RegisterManagedHostHandleOverEnded": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "RegisterManagedHostHandleOverEndedBeginNotAhead": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "RegisterManagedHostHandleSetRun": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "RegisterManagedLaunchOwned": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "ReleaseHeldKept": [
+        "MobStoreRestoreOutcomeValues",
+        "InputSamples_ReleaseHeld_begin"
+      ],
+      "ReleaseHeldManaged": [
+        "MobStoreRestoreOutcomeValues",
+        "InputSamples_ReleaseHeld_begin"
+      ],
+      "ReleaseHeldManagedBeginNotAhead": [
+        "MobStoreRestoreOutcomeValues",
+        "InputSamples_ReleaseHeld_begin"
+      ],
+      "ReleaseHeldSettled": [
+        "MobStoreRestoreOutcomeValues",
+        "InputSamples_ReleaseHeld_begin"
+      ],
+      "ReleaseHeldSettledDeclared": [
+        "MobStoreRestoreOutcomeValues",
+        "InputSamples_ReleaseHeld_begin"
+      ],
+      "RequestCreateDormant": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateDormantBeginNotAhead": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateDormantKnown": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateDormantLaunch": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateDormantLaunchBeginNotAhead": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateDormantLaunchHoldsAMob": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateDormantLaunchOwned": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateDormantNotDeclared": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestLoadDormant": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadDormantAwaitsLaunch": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadDormantBeginNotAhead": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadDormantDemand": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadDormantDemandBeginNotAhead": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadDormantLaunchOwned": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadDormantStopUnread": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadDormantStopped": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadDormantVacant": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestRetryQuarantined": [
+        "MobStoreRetryTriggerValues",
+        "InputSamples_RequestRetry_begin"
+      ],
+      "RequestRetryQuarantinedAwaitsLaunch": [
+        "MobStoreRetryTriggerValues",
+        "InputSamples_RequestRetry_begin"
+      ],
+      "RequestRetryQuarantinedBeginNotAhead": [
+        "MobStoreRetryTriggerValues",
+        "InputSamples_RequestRetry_begin"
+      ],
+      "RequestRetryQuarantinedNotRetryable": [
+        "MobStoreRetryTriggerValues",
+        "InputSamples_RequestRetry_begin"
+      ],
+      "ResolveCreateCreatedDeclared": [
+        "MobStoreCreateOutcomeValues",
+        "BOOLEAN"
+      ],
+      "ResolveCreateFailed": [
+        "MobStoreCreateOutcomeValues",
+        "BOOLEAN"
+      ],
+      "ResolveCreateFailedDeclared": [
+        "MobStoreCreateOutcomeValues",
+        "BOOLEAN"
+      ],
+      "ResolveLoadFailed": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveLoadHeld": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveLoadManaged": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveLoadSettled": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveLoadSettledDeclared": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveRetryFailed": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveRetryHeld": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveRetryManaged": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveRetrySettled": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveRetrySettledDeclared": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveUnloadBusy": [
+        "MobStoreUnloadOutcomeValues",
+        "MobStoreStopValues"
+      ],
+      "ResolveUnloadClosed": [
+        "MobStoreUnloadOutcomeValues",
+        "MobStoreStopValues"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:InputSamples_Census_begin": "{0, 1}",
+      "cfg:InputSamples_Declare_begin": "{0, 1}",
+      "cfg:InputSamples_Register_begin": "{1, 2, 3}",
+      "cfg:InputSamples_ReleaseHeld_begin": "{1, 2, 3}",
+      "cfg:InputSamples_RequestCreate_begin": "{0, 1, 2, 3}",
+      "cfg:InputSamples_RequestLoad_begin": "{1, 2, 3}",
+      "cfg:InputSamples_RequestRetry_begin": "{1, 2, 3}",
+      "cfg:MobQuarantineClassValues": "{\"StoreUnavailable\", \"StoreUnreadable\", \"ResumeRefused\"}",
+      "cfg:MobStoreCreateOutcomeValues": "{\"Created\", \"Failed\"}",
+      "cfg:MobStoreLoadTriggerValues": "{\"Lookup\", \"Pass\", \"Launch\", \"Demand\"}",
+      "cfg:MobStoreRestoreOutcomeValues": "{\"Managed\", \"Held\", \"Settled\", \"Failed\"}",
+      "cfg:MobStoreRetryTriggerValues": "{\"Explicit\", \"OnDemand\"}",
+      "cfg:MobStoreStopValues": "{\"Unread\", \"NotStopped\", \"Stopped\"}",
+      "cfg:MobStoreUnloadOutcomeValues": "{\"Closed\", \"Busy\"}"
+    },
+    "binding_orders": {
+      "DeclareDormant": [
+        "begin",
+        "vacant"
+      ],
+      "DeclareDormantBeginNotAhead": [
+        "begin",
+        "vacant"
+      ],
+      "DeclareDormantDeclared": [
+        "vacant",
+        "begin"
+      ],
+      "ReadStopDormantKnown": [
+        "stopped"
+      ],
+      "RegisterDormant": [
+        "begin",
+        "holder_ended"
+      ],
+      "RegisterDormantBeginNotAhead": [
+        "begin",
+        "holder_ended"
+      ],
+      "RegisterDormantLaunchOwned": [
+        "holder_ended",
+        "begin"
+      ],
+      "RegisterManagedHostHandle": [
+        "begin",
+        "holder_ended"
+      ],
+      "RegisterManagedHostHandleBeginNotAhead": [
+        "begin",
+        "holder_ended"
+      ],
+      "RegisterManagedHostHandleOverEnded": [
+        "begin"
+      ],
+      "RegisterManagedHostHandleOverEndedBeginNotAhead": [
+        "begin"
+      ],
+      "RegisterManagedHostHandleSetRun": [
+        "begin"
+      ],
+      "RegisterManagedLaunchOwned": [
+        "holder_ended",
+        "begin"
+      ],
+      "ReleaseHeldKept": [
+        "outcome",
+        "begin"
+      ],
+      "ReleaseHeldManaged": [
+        "outcome",
+        "begin"
+      ],
+      "ReleaseHeldManagedBeginNotAhead": [
+        "outcome",
+        "begin"
+      ],
+      "ReleaseHeldSettled": [
+        "outcome",
+        "begin"
+      ],
+      "ReleaseHeldSettledDeclared": [
+        "outcome",
+        "begin"
+      ],
+      "RequestCreateDormant": [
+        "begin"
+      ],
+      "RequestCreateDormantBeginNotAhead": [
+        "begin"
+      ],
+      "RequestCreateDormantKnown": [
+        "begin"
+      ],
+      "RequestCreateDormantLaunch": [
+        "begin"
+      ],
+      "RequestCreateDormantLaunchBeginNotAhead": [
+        "begin"
+      ],
+      "RequestCreateDormantLaunchHoldsAMob": [
+        "begin"
+      ],
+      "RequestCreateDormantLaunchOwned": [
+        "begin"
+      ],
+      "RequestCreateDormantNotDeclared": [
+        "begin"
+      ],
+      "RequestLoadDormant": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadDormantAwaitsLaunch": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadDormantBeginNotAhead": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadDormantDemand": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadDormantDemandBeginNotAhead": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadDormantLaunchOwned": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadDormantStopUnread": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadDormantStopped": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadDormantVacant": [
+        "trigger",
+        "begin"
+      ],
+      "RequestRetryQuarantined": [
+        "trigger",
+        "begin"
+      ],
+      "RequestRetryQuarantinedAwaitsLaunch": [
+        "trigger",
+        "begin"
+      ],
+      "RequestRetryQuarantinedBeginNotAhead": [
+        "trigger",
+        "begin"
+      ],
+      "RequestRetryQuarantinedNotRetryable": [
+        "trigger",
+        "begin"
+      ],
+      "ResolveCreateCreatedDeclared": [
+        "outcome",
+        "in_memory"
+      ],
+      "ResolveCreateFailed": [
+        "outcome",
+        "in_memory"
+      ],
+      "ResolveCreateFailedDeclared": [
+        "outcome",
+        "in_memory"
+      ],
+      "ResolveLoadFailed": [
+        "outcome",
+        "class"
+      ],
+      "ResolveLoadHeld": [
+        "outcome",
+        "class"
+      ],
+      "ResolveLoadManaged": [
+        "outcome",
+        "class"
+      ],
+      "ResolveLoadSettled": [
+        "outcome",
+        "class"
+      ],
+      "ResolveLoadSettledDeclared": [
+        "outcome",
+        "class"
+      ],
+      "ResolveRetryFailed": [
+        "outcome",
+        "class"
+      ],
+      "ResolveRetryHeld": [
+        "outcome",
+        "class"
+      ],
+      "ResolveRetryManaged": [
+        "outcome",
+        "class"
+      ],
+      "ResolveRetrySettled": [
+        "outcome",
+        "class"
+      ],
+      "ResolveRetrySettledDeclared": [
+        "outcome",
+        "class"
+      ],
+      "ResolveUnloadBusy": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadClosed": [
+        "outcome",
+        "stop"
+      ]
+    }
+  },
+  "deep": {
+    "requested_profile": "deep",
+    "admission_profile": "deep",
+    "disposition": "optimized",
+    "model_sha256": "a0e1e2ef8b519611715cff1a5f7f8778dc0db87dadddabbaced04e0ad844fe3a",
+    "config_sha256": "c861a0c840a208a29a4a701035d34493248c0ae6752b6ef08ae238f3a2181031",
+    "incoming_companion_sha256": "1c10a6ff89bf21d5677742b311058eee72bb48f9e10ee74ac7821e270e62186d",
+    "output_companion_sha256": "f9df31c2421bcc98660a7273ce38b523350cc57b9124ae07616375785f34063a",
+    "admitted_transitions": {
+      "DeclareDormant": [
+        "BOOLEAN",
+        "InputSamples_Declare_begin"
+      ],
+      "DeclareDormantBeginNotAhead": [
+        "BOOLEAN",
+        "InputSamples_Declare_begin"
+      ],
+      "DeclareDormantDeclared": [
+        "BOOLEAN",
+        "InputSamples_Declare_begin"
+      ],
+      "ReadStopDormantKnown": [
+        "BOOLEAN"
+      ],
+      "RegisterDormant": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "RegisterDormantBeginNotAhead": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "RegisterDormantLaunchOwned": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "RegisterManagedHostHandle": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "RegisterManagedHostHandleBeginNotAhead": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "RegisterManagedHostHandleOverEnded": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "RegisterManagedHostHandleOverEndedBeginNotAhead": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "RegisterManagedHostHandleSetRun": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "RegisterManagedLaunchOwned": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "ReleaseHeldKept": [
+        "MobStoreRestoreOutcomeValues",
+        "InputSamples_ReleaseHeld_begin"
+      ],
+      "ReleaseHeldManaged": [
+        "MobStoreRestoreOutcomeValues",
+        "InputSamples_ReleaseHeld_begin"
+      ],
+      "ReleaseHeldManagedBeginNotAhead": [
+        "MobStoreRestoreOutcomeValues",
+        "InputSamples_ReleaseHeld_begin"
+      ],
+      "ReleaseHeldSettled": [
+        "MobStoreRestoreOutcomeValues",
+        "InputSamples_ReleaseHeld_begin"
+      ],
+      "ReleaseHeldSettledDeclared": [
+        "MobStoreRestoreOutcomeValues",
+        "InputSamples_ReleaseHeld_begin"
+      ],
+      "RequestCreateDormant": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateDormantBeginNotAhead": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateDormantKnown": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateDormantLaunch": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateDormantLaunchBeginNotAhead": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateDormantLaunchHoldsAMob": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateDormantLaunchOwned": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateDormantNotDeclared": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestLoadDormant": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadDormantAwaitsLaunch": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadDormantBeginNotAhead": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadDormantDemand": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadDormantDemandBeginNotAhead": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadDormantLaunchOwned": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadDormantStopUnread": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadDormantStopped": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadDormantVacant": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestRetryQuarantined": [
+        "MobStoreRetryTriggerValues",
+        "InputSamples_RequestRetry_begin"
+      ],
+      "RequestRetryQuarantinedAwaitsLaunch": [
+        "MobStoreRetryTriggerValues",
+        "InputSamples_RequestRetry_begin"
+      ],
+      "RequestRetryQuarantinedBeginNotAhead": [
+        "MobStoreRetryTriggerValues",
+        "InputSamples_RequestRetry_begin"
+      ],
+      "RequestRetryQuarantinedNotRetryable": [
+        "MobStoreRetryTriggerValues",
+        "InputSamples_RequestRetry_begin"
+      ],
+      "ResolveCreateCreatedDeclared": [
+        "MobStoreCreateOutcomeValues",
+        "BOOLEAN"
+      ],
+      "ResolveCreateFailed": [
+        "MobStoreCreateOutcomeValues",
+        "BOOLEAN"
+      ],
+      "ResolveCreateFailedDeclared": [
+        "MobStoreCreateOutcomeValues",
+        "BOOLEAN"
+      ],
+      "ResolveLoadFailed": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveLoadHeld": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveLoadManaged": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveLoadSettled": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveLoadSettledDeclared": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveRetryFailed": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveRetryHeld": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveRetryManaged": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveRetrySettled": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveRetrySettledDeclared": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveUnloadBusy": [
+        "MobStoreUnloadOutcomeValues",
+        "MobStoreStopValues"
+      ],
+      "ResolveUnloadClosed": [
+        "MobStoreUnloadOutcomeValues",
+        "MobStoreStopValues"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:InputSamples_Census_begin": "{0, 1, 2}",
+      "cfg:InputSamples_Declare_begin": "{0, 1, 2}",
+      "cfg:InputSamples_Register_begin": "{0, 1, 2, 3}",
+      "cfg:InputSamples_ReleaseHeld_begin": "{0, 1, 2, 3}",
+      "cfg:InputSamples_RequestCreate_begin": "{0, 1, 2, 3}",
+      "cfg:InputSamples_RequestLoad_begin": "{0, 1, 2, 3}",
+      "cfg:InputSamples_RequestRetry_begin": "{0, 1, 2, 3}",
+      "cfg:MobQuarantineClassValues": "{\"StoreUnavailable\", \"StoreUnreadable\", \"ResumeRefused\"}",
+      "cfg:MobStoreCreateOutcomeValues": "{\"Created\", \"Failed\"}",
+      "cfg:MobStoreLoadTriggerValues": "{\"Lookup\", \"Pass\", \"Launch\", \"Demand\"}",
+      "cfg:MobStoreRestoreOutcomeValues": "{\"Managed\", \"Held\", \"Settled\", \"Failed\"}",
+      "cfg:MobStoreRetryTriggerValues": "{\"Explicit\", \"OnDemand\"}",
+      "cfg:MobStoreStopValues": "{\"Unread\", \"NotStopped\", \"Stopped\"}",
+      "cfg:MobStoreUnloadOutcomeValues": "{\"Closed\", \"Busy\"}"
+    },
+    "binding_orders": {
+      "DeclareDormant": [
+        "begin",
+        "vacant"
+      ],
+      "DeclareDormantBeginNotAhead": [
+        "begin",
+        "vacant"
+      ],
+      "DeclareDormantDeclared": [
+        "vacant",
+        "begin"
+      ],
+      "ReadStopDormantKnown": [
+        "stopped"
+      ],
+      "RegisterDormant": [
+        "begin",
+        "holder_ended"
+      ],
+      "RegisterDormantBeginNotAhead": [
+        "begin",
+        "holder_ended"
+      ],
+      "RegisterDormantLaunchOwned": [
+        "holder_ended",
+        "begin"
+      ],
+      "RegisterManagedHostHandle": [
+        "begin",
+        "holder_ended"
+      ],
+      "RegisterManagedHostHandleBeginNotAhead": [
+        "begin",
+        "holder_ended"
+      ],
+      "RegisterManagedHostHandleOverEnded": [
+        "begin"
+      ],
+      "RegisterManagedHostHandleOverEndedBeginNotAhead": [
+        "begin"
+      ],
+      "RegisterManagedHostHandleSetRun": [
+        "begin"
+      ],
+      "RegisterManagedLaunchOwned": [
+        "holder_ended",
+        "begin"
+      ],
+      "ReleaseHeldKept": [
+        "outcome",
+        "begin"
+      ],
+      "ReleaseHeldManaged": [
+        "outcome",
+        "begin"
+      ],
+      "ReleaseHeldManagedBeginNotAhead": [
+        "outcome",
+        "begin"
+      ],
+      "ReleaseHeldSettled": [
+        "outcome",
+        "begin"
+      ],
+      "ReleaseHeldSettledDeclared": [
+        "outcome",
+        "begin"
+      ],
+      "RequestCreateDormant": [
+        "begin"
+      ],
+      "RequestCreateDormantBeginNotAhead": [
+        "begin"
+      ],
+      "RequestCreateDormantKnown": [
+        "begin"
+      ],
+      "RequestCreateDormantLaunch": [
+        "begin"
+      ],
+      "RequestCreateDormantLaunchBeginNotAhead": [
+        "begin"
+      ],
+      "RequestCreateDormantLaunchHoldsAMob": [
+        "begin"
+      ],
+      "RequestCreateDormantLaunchOwned": [
+        "begin"
+      ],
+      "RequestCreateDormantNotDeclared": [
+        "begin"
+      ],
+      "RequestLoadDormant": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadDormantAwaitsLaunch": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadDormantBeginNotAhead": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadDormantDemand": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadDormantDemandBeginNotAhead": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadDormantLaunchOwned": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadDormantStopUnread": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadDormantStopped": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadDormantVacant": [
+        "trigger",
+        "begin"
+      ],
+      "RequestRetryQuarantined": [
+        "trigger",
+        "begin"
+      ],
+      "RequestRetryQuarantinedAwaitsLaunch": [
+        "trigger",
+        "begin"
+      ],
+      "RequestRetryQuarantinedBeginNotAhead": [
+        "trigger",
+        "begin"
+      ],
+      "RequestRetryQuarantinedNotRetryable": [
+        "trigger",
+        "begin"
+      ],
+      "ResolveCreateCreatedDeclared": [
+        "outcome",
+        "in_memory"
+      ],
+      "ResolveCreateFailed": [
+        "outcome",
+        "in_memory"
+      ],
+      "ResolveCreateFailedDeclared": [
+        "outcome",
+        "in_memory"
+      ],
+      "ResolveLoadFailed": [
+        "outcome",
+        "class"
+      ],
+      "ResolveLoadHeld": [
+        "outcome",
+        "class"
+      ],
+      "ResolveLoadManaged": [
+        "outcome",
+        "class"
+      ],
+      "ResolveLoadSettled": [
+        "outcome",
+        "class"
+      ],
+      "ResolveLoadSettledDeclared": [
+        "outcome",
+        "class"
+      ],
+      "ResolveRetryFailed": [
+        "outcome",
+        "class"
+      ],
+      "ResolveRetryHeld": [
+        "outcome",
+        "class"
+      ],
+      "ResolveRetryManaged": [
+        "outcome",
+        "class"
+      ],
+      "ResolveRetrySettled": [
+        "outcome",
+        "class"
+      ],
+      "ResolveRetrySettledDeclared": [
+        "outcome",
+        "class"
+      ],
+      "ResolveUnloadBusy": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadClosed": [
+        "outcome",
+        "stop"
+      ]
+    }
+  }
+}

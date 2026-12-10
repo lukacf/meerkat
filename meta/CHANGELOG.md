@@ -59,6 +59,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   carries. It reads the same in the activity rail, the logs, the Today story
   and the transcript. A reason the Console does not know still shows the row
   and the skill.
+- The event log's last flush runs inside `UnifiedRuntime::shutdown`. A batch
+  the log still held at a clean stop was written only when the runtime was
+  dropped, after `shutdown()` had returned. A host that closed its store's
+  client between the two lost the batch, and the `event_log_flush_failure`
+  line it got promised a retry that nothing could make; a host whose
+  executor ended right after the drop lost the batch with no line at all.
+  Shutdown now closes the log's intake when it closes the event router, the
+  log sends the store what it holds in one last flush, and shutdown waits
+  for that flush until the end of its event drain window (`drain_timeout`,
+  30 seconds by default and on the stock gateways): a store that answers
+  within what is left of the window has the batch when the call returns,
+  and the published shutdown horizon is unchanged. The window is the one
+  the event drains already share, and it starts before the mob's own stop
+  and teardown: a shutdown whose teardown uses it up gives the last flush
+  no wait. A last flush still running when shutdown stops waiting is
+  reported with the number of events the store has not taken (`event log
+  flush did not end within the shutdown's event drain window; N events not
+  yet in the store, lost if the process exits before the store answers`)
+  and left running; a log that holds no event is not reported. A stop over
+  a store that never answers therefore takes the rest of the window where
+  it returned without waiting. A refused last flush is not retried, and its
+  line says so and how many events are lost: `event log flush failed:
+  <error>; N events lost: this was the log's last flush and there is no
+  retry`. The line of every other refused flush now says how many events
+  wait for the retry it promises (`N events kept for retry; will retry in
+  ...`). The shutdown report is as it was: the line carries the outcome of
+  the last flush. A runtime that is dropped without a shutdown is as
+  before: its last flush runs only if the executor lives long enough.
 
 ### Known issues
 

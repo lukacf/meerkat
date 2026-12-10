@@ -191,6 +191,22 @@ rkat skill inspect <SKILL_NAME> --source-uuid <SOURCE_UUID> [--json]
 - `preload_skills: [{"source_uuid": "...", "skill_name": "..."}]` on session
   create (RPC `session/create`, REST `POST /sessions`, SDKs) puts the full
   skills in the system prompt.
+- A preloaded skill that does not resolve is left out, not refused: the
+  session starts with the others and the run goes on (`rkat run` exits 0).
+  One `skill_resolution_failed` event for each names the `skill_key` and a
+  typed `reason`; it is on the session's event stream when the build ends
+  and first among the first turn's events. From 0.9.23 an answer read
+  without events names the skills in `skill_resolution_failures`, beside the
+  run result: RPC `session/create` and `turn/start` with
+  `"session_events": false`, REST create and continue, MCP `meerkat_run` and
+  `meerkat_resume` without `stream`, `rkat run --output json`. It is written
+  only when a skill was left out, on the answers of the first turn after the
+  build that ends with a run result. `rkat run` prints one warning line on
+  stderr for each skill. SDKs: Python `RunResult.skill_resolution_failures`,
+  TypeScript `RunResult.skillResolutionFailures` (streaming or not; absent
+  when nothing was reported). In a mob the report is the member's event
+  only; a member placed on a member host starts the same way since 0.9.23
+  (before, such a launch failed with `Failed to preload skill`).
 - `skill_refs: [{"kind": "structured", "source_uuid": "...", "skill_name":
   "..."}]` on RPC `session/create` and `turn/start`, or REST create and
   continue, injects the skills for that turn, before the user message. RPC

@@ -853,6 +853,82 @@ Pass `preload_skills` to inject skills into the system prompt at session creatio
 
 See the [Python SDK](/sdks/python/reference) and [TypeScript SDK](/sdks/typescript/reference#skills) for SDK wrappers. CLI `--skill` is a builtin-slug preload convenience; it is not the same surface as typed per-turn `skill_refs`.
 
+#### A preloaded skill that does not resolve
+
+A session starts without a preloaded skill that does not resolve where the
+session is built: no configured source has a skill of that key, or its source
+cannot load it. The build leaves that skill out, creates the session with the
+skills that do resolve, and the first turn runs. It is not a failed start, and
+`rkat run` exits 0. One build does refuse: a Rust embedding that builds an
+agent on no session at all takes its preload list strictly and fails with
+`Failed to preload skill`.
+
+The build says which skills it left out with one `skill_resolution_failed`
+event for each. The event carries the `skill_key` that was asked for and a
+typed `reason`: `not_found` with the key, or `load` with the source's message.
+Since 0.9.23 the event is on the session's event stream as soon as the session
+is built, so a session that never runs a turn shows it too, and the events of
+the first turn begin with it.
+
+A caller that reads an answer and no events finds the same list in its
+answer, in `skill_resolution_failures`, beside the run result:
+
+```json
+{
+  "session_id": "01936f8a-7b2c-7000-8000-000000000001",
+  "text": "Hello!",
+  "turns": 1,
+  "tool_calls": 0,
+  "usage": { "input_tokens": 10, "output_tokens": 5, "total_tokens": 15 },
+  "skill_resolution_failures": [
+    {
+      "skill_key": {
+        "source_uuid": "dc256086-0d2f-4f61-a307-320d4148107f",
+        "skill_name": "extraction-email"
+      },
+      "reason": {
+        "reason_type": "not_found",
+        "key": {
+          "source_uuid": "dc256086-0d2f-4f61-a307-320d4148107f",
+          "skill_name": "extraction-email"
+        }
+      }
+    }
+  ]
+}
+```
+
+The member is written only when the build left a skill out, and only on the
+answers of one turn. An answer without it is the run result as it was before
+0.9.23.
+
+Which answers carry it: the answering turn is the first turn after the build
+that ends with a run result. Every answer whose request that turn applied
+carries the list, and no later turn's answer does. A turn that ends in an
+error, a pending callback or an interrupt has no run result to carry the list
+and does not use it up: the next turn that ends with a result carries it.
+The list is read by runtime input id where the surface has one, so two
+requests applied by one turn both read it and the answer does not depend on
+when it is written: JSON-RPC, REST and the CLI read it so. Two answers read
+it without an id, as the list until a later turn starts: MCP's `meerkat_run`
+and `meerkat_resume`, which run their turn directly, and the JSON-RPC
+`keep_alive` create, which answers when its session is built. The events are
+given once, to the first turn that starts.
+
+| Surface | Where a caller reads it |
+|---------|-------------------------|
+| JSON-RPC `session/create`, `turn/start` | The `session/event` notifications of the first turn. A request that sent `"session_events": false` reads `skill_resolution_failures` in its answer instead. |
+| REST `POST /sessions`, `POST /sessions/{id}/messages` | `skill_resolution_failures` in the answer. |
+| MCP `meerkat_run`, `meerkat_resume` | The event notifications of a call with `stream: true`. Any other call reads `skill_resolution_failures` in the tool answer. |
+| `rkat run`, `rkat resume` | One warning line on stderr for each skill; with `--stream` it is the stream's own line. With `--output json` the answer carries `skill_resolution_failures` and no line is printed. |
+| Python and TypeScript SDK | `RunResult.skill_resolution_failures` and `RunResult.skillResolutionFailures`, whichever way the call was made. |
+| Mob members | The member's event stream only. No spawn answer, tool answer or `mob/turn_start` answer names it. A member placed on a member host is built the same way since 0.9.23: its launch does not fail on a skill that host cannot resolve, and the event is in the member's event log on that host from the launch on, where the mob's supervisor reads the member's events. |
+
+A rebuild reports what it leaves out too: a resume in a new process builds
+the session again from its stored skill list, and a stored skill that no
+longer resolves there is left out and reported with the first turn after that
+build.
+
 ## Skill introspection
 
 Skill introspection lets you see all skills — including shadowed ones — with their provenance information. This is useful for debugging skill resolution, understanding which source provides which skills, and inspecting shadowed skills before overriding them.

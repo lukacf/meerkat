@@ -46,6 +46,54 @@ them.
   refused run is reported once and no remote turn outcome is owed. Tests
   only; no product line changes.
 
+- A session that starts without one of its preloaded skills now says which
+  skill it left out to every caller, not only to one that reads the right
+  events. A preloaded skill that does not resolve where the session is built
+  (no source has a skill of that key, or its source cannot load it) never
+  stopped a session on a stock surface: the build leaves it out, the session
+  starts with the others and the build reports the skill with a
+  `skill_resolution_failed` event. Until now that event waited for the first
+  turn. A session that ran no turn never showed it, `rkat run --stream` did
+  not show it, and a caller that read only an answer saw nothing.
+  - The event is on the session's event stream, and in its durable event
+    log, as soon as the session is built, and the events of the first turn
+    after the build begin with it, once. `rkat run --stream` shows it.
+  - An answer read without events names the skills in a new member,
+    `skill_resolution_failures` (a list of `skill_key` and typed `reason`),
+    beside the run result: JSON-RPC `session/create` and `turn/start` for a
+    request that sent `"session_events": false`, REST `POST /sessions` and
+    `POST /sessions/{id}/messages`, MCP `meerkat_run` and `meerkat_resume`
+    without `stream`, and `rkat run` and `rkat resume` with `--output json`.
+    It is written only when a skill was left out, and only on the answers of
+    one turn, the first turn after the build that ends with a run result, so
+    every other answer is byte for byte what it was. Every request that turn
+    applied reads it, and no request of a later turn does; a turn that ends
+    in an error has no run result to carry the list and does not use it up.
+    A JSON-RPC `keep_alive` create reads it in the answer it writes when the
+    build is done.
+  - `rkat run` and `rkat resume` print one warning line on stderr for each
+    skill in the text and HTML outputs (with `--stream`, the stream's own
+    line) and still exit 0.
+  - Python `RunResult.skill_resolution_failures` and TypeScript
+    `RunResult.skillResolutionFailures` hold the list whichever way the call
+    was made: from the answer on a call that does not stream, from the events
+    the stream delivered on one that does. `None`, or an absent property,
+    means nothing was reported; a server before 0.9.23 never reports on a
+    call that does not stream. TypeScript adds the guard
+    `isSkillResolutionFailed`.
+  - In a mob the report stays on the member's event stream: no spawn answer,
+    tool answer or `mob/turn_start` answer names it.
+  - Rust: `meerkat_core::SkillResolutionFailure`,
+    `meerkat_contracts::{WireRunAnswer, WireSkillResolutionFailure}`, and
+    `build_skill_resolution_failures` and
+    `build_skill_resolution_failures_for_input` on `EphemeralSessionService`
+    and `PersistentSessionService`. The list is never part of `RunResult`
+    and is stored nowhere. `rpc-methods.json` names `WireRunAnswer` as the
+    result of `session/create` and `turn/start`, and the REST OpenAPI
+    document names it as the answer of the two session routes; with nothing
+    left out its JSON is `WireRunResult`'s. The build's warning log line now
+    names the skills it left out.
+
 - Recovery controls cover terminal supervisor rotations alongside
   distinct-ID terminal history and verify rejection of malformed stored
   rotation receipts.
@@ -59,10 +107,37 @@ them.
   domains to 81 and neither-seen pairs to 6, using the completed Ci census.
   Deep limits remain unchanged.
 
+- The `skill_resolution_failed` events of a session's build are published
+  when the build ends, and the first turn that starts after the build hands
+  them to its own caller once, before its other events. Two readers receive
+  events they did not receive before: `rkat run --stream` and
+  `rkat resume --stream` print the stream's `skill failed` line for a
+  `--skill` that does not resolve, and a reader of REST
+  `GET /sessions/{id}/events` receives the event of a build that a
+  `POST /sessions/{id}/messages` ran (the server builds a session it does
+  not hold live again there). The same holds for any caller of the session
+  service that gives the first turn an event sink. A reader of the
+  session's event stream (JSON-RPC `session/stream_open`, the durable event
+  log) finds the event before the first turn's `run_started` and still
+  once; the JSON-RPC `session/event` notifications of a first turn carried
+  it before and carry it once. A build sends no other event before it ends,
+  so no other event moves.
+
 - Finite-routing persistence tests replay captured fixtures without waiting
   for a host lease to expire, preserving the existing recovery checks.
 
 ### Fixed
+
+- A member placed on a member host starts without a preloaded skill that
+  host cannot resolve, as a member spawned on the controlling host does, and
+  reports it: the `skill_resolution_failed` event that names the skill is in
+  the member's event log on that host from the launch on, where the mob's
+  supervisor reads the member's events. Until now such a launch failed with
+  `Failed to preload skill`, unless it carried the member's
+  operator-instruction snapshot. A fresh launch now always mints its session
+  on a session carrier of the pre-assigned id, which is how every stock
+  surface builds a new session; a launch whose skills all resolve is built
+  as it was.
 
 - TLA model generation preserves structural enum domains whose variants share
   field names with different payload types, including terminal-operation

@@ -2743,12 +2743,22 @@ struct SessionState {
     window_finished_user_turns: Vec<GptLiveRepresentedUserTurn>,
     /// The previous delegation's executor request, re-presented when a
     /// delegation arrives without any new user transcript in its window.
+    /// A text-chat row ends it: the spoken request before a typed turn was
+    /// asked once and is never re-presented after that turn.
     last_request: Option<String>,
     /// Provider id of the client delegation created while a user turn was
     /// open (mid-utterance): the next user turn with words to finish before
-    /// another client delegation continues that utterance. A user turn
-    /// without words in between is no part of it and leaves the mark.
+    /// another client delegation continues that utterance, while the user's
+    /// sentence is still going on. A user turn without words in between is
+    /// no part of it and leaves the mark. A later client delegation ends it
+    /// whether it is accepted or refused for want of a request, and so does
+    /// the pause that ends a sentence
+    /// ([`Self::end_continuation_after_a_sentence_pause`]).
     continuation_of: Option<String>,
+    /// Session-timeline end of the user's speech so far: the furthest
+    /// `end_ms` of an input transcript delta that carried words. The point a
+    /// sentence pause is measured from.
+    user_speech_end_ms: Option<f64>,
     window: DelegationWindow,
     seen_delegation_ids: HashSet<String>,
     queued_observations: VecDeque<GptLiveBrokerObservation>,
@@ -2929,6 +2939,7 @@ impl Default for SessionState {
             window_finished_user_turns: Vec::new(),
             last_request: None,
             continuation_of: None,
+            user_speech_end_ms: None,
             window: DelegationWindow::default(),
             seen_delegation_ids: HashSet::new(),
             queued_observations: VecDeque::new(),
@@ -3554,11 +3565,20 @@ impl SessionState {
     /// local runs forcing that overlap). Unlike a deferred cue it does not
     /// wait for the user's floor: context typed in the chat must be in
     /// place before the model answers the user.
+    ///
+    /// A text-chat row is also a boundary for the re-present rule of client
+    /// delegations: the user's turn after the last spoken request was typed,
+    /// so a delegation the model creates next with nothing spoken has no
+    /// request of its own and must not run that earlier request again.
+    /// Speech after the typed turn fills the next delegation's window as
+    /// always. The boundary is the row's reservation, held or sent: the
+    /// release of a held row is not a second one.
     fn hold_or_send_text_chat(
         &mut self,
         token: GptLiveAppendToken,
         events: Vec<ClientEvent>,
     ) -> Option<Vec<ClientEvent>> {
+        self.last_request = None;
         if self.close_requested || self.closed_observed {
             // Never held past a close: sent (or refused) now, and settled
             // by the close like any in-flight append.
@@ -3730,6 +3750,7 @@ impl SessionState {
                     self.unanswered_user_input = true;
                     self.user_request_open = true;
                 }
+                self.end_continuation_after_a_sentence_pause(&delta, start_ms, end_ms);
                 self.record_transcript_delta(GptLiveTurnRole::User, delta);
                 self.measure_provider_input_latency(end_ms);
             }
@@ -4085,6 +4106,54 @@ impl SessionState {
         self.reflected_input_samples.saturating_mul(1000) / SIDEBAND_INPUT_SAMPLE_RATE_HZ
     }
 
+    /// Apply one user transcript delta's span to the continuation rule,
+    /// before the delta joins a turn.
+    ///
+    /// A delegation created at a pause inside the user's sentence is
+    /// continued by the rest of that sentence, and by nothing else: a word
+    /// that begins more than [`USER_FLOOR_SILENCE_RELEASE_MS`] after the
+    /// user's speech so far ended starts a new utterance, and from then on
+    /// what the user says is not more words for the earlier request's job
+    /// (with no such end, a question asked 18 s later, which the voice
+    /// answered itself, was reported as continuing the delegation and
+    /// steered into its job). The bound is the one that ends the user's
+    /// floor: a pause inside a sentence never reaches it.
+    ///
+    /// The pause is read from positions on the session timeline, never from
+    /// arrival or from the model's speech, so a word of the delegated
+    /// sentence that is transcribed late still continues it. It is measured
+    /// from the user's speech so far, not from the delegation, so a
+    /// sentence carried on word by word stays one sentence. A turn that
+    /// holds words from both sides of the pause is not reported at all: a
+    /// turn is reported whole.
+    ///
+    /// A delta without words is not speech (the transcriber's lone space
+    /// once the model has begun to answer) and no part of an utterance: it
+    /// neither ends a continuation nor moves the point the pause is
+    /// measured from.
+    fn end_continuation_after_a_sentence_pause(&mut self, delta: &str, start_ms: f64, end_ms: f64) {
+        if delta.trim().is_empty() {
+            return;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let sentence_pause_ms = USER_FLOOR_SILENCE_RELEASE_MS as f64;
+        if self.continuation_of.is_some()
+            && self
+                .user_speech_end_ms
+                .is_some_and(|speech_end_ms| start_ms - speech_end_ms > sentence_pause_ms)
+        {
+            tracing::debug!(
+                start_ms,
+                "public Live user speech began after a sentence pause; the earlier delegation's continuation ended"
+            );
+            self.continuation_of = None;
+        }
+        self.user_speech_end_ms = Some(
+            self.user_speech_end_ms
+                .map_or(end_ms, |speech_end_ms| speech_end_ms.max(end_ms)),
+        );
+    }
+
     fn measure_provider_input_latency(&mut self, transcribed_through_ms: f64) {
         let measured_at_reflected_clock_ms = self.reflected_input_clock_ms();
         // Provider spans are non-negative milliseconds; anything else
@@ -4283,12 +4352,21 @@ impl SessionState {
         // and carry no turn boundary, so an assistant delta between two
         // parts of one request does not split it; what the assistant said
         // in the window travels separately as context. A delegation with
-        // no new user transcript re-presents the previous request.
+        // no new user transcript re-presents the previous request, unless a
+        // typed turn followed that request (`hold_or_send_text_chat` ends
+        // it): then, as on a channel that has heard no request at all, the
+        // delegation has nothing to act on.
         let request_transcript = if request_transcript.is_empty() {
             match self.last_request.as_ref() {
                 Some(previous) => previous.clone(),
                 None => {
-                    // No user input exists to become the task.
+                    // No spoken request exists to become the task. Like an
+                    // accepted client delegation (below), this one ends any
+                    // earlier continuation: the user's next turn is not
+                    // more words for the job before it. It joins no turn:
+                    // an open user turn stays open and finishes at the next
+                    // speaker change.
+                    self.continuation_of = None;
                     self.queued_observations.push_back(
                         GptLiveBrokerObservation::DelegationActionableInputUnsupported {
                             delegation: reference,

@@ -244,6 +244,117 @@ impl MachineTlaCompiler<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use meerkat_machine_schema::identity::FieldId;
+
+    fn unused_binding_probe(binding: &str) -> MachineSchema {
+        use meerkat_machine_schema::catalog::dsl::dsl_schedule_lifecycle_machine;
+        use meerkat_machine_schema::{FieldDisclosure, FieldSchema};
+
+        let mut schema = dsl_schedule_lifecycle_machine();
+        schema.tlc_model = None;
+        schema.invariants.clear();
+        schema.helpers.clear();
+        schema.derived.clear();
+        schema.command_plans.clear();
+        schema.input_field_domains.clear();
+        schema.tlc_representative_inputs.clear();
+        schema.deep_domain_overrides.clear();
+        schema
+            .inputs
+            .variants
+            .retain(|input| input.name.as_str() == "Pause");
+        schema.inputs.variants[0].fields = vec![FieldSchema {
+            name: FieldId::parse(binding).expect("binding"),
+            ty: TypeRef::U64,
+            disclosure: FieldDisclosure::Visible,
+        }];
+        schema.signals.variants.clear();
+        schema.effects.variants.clear();
+        schema
+            .transitions
+            .retain(|transition| transition.name.as_str() == "PauseActiveOrPaused");
+        let transition = &mut schema.transitions[0];
+        transition.on = TriggerMatch::Input {
+            variant: meerkat_machine_schema::identity::InputVariantId::parse("Pause")
+                .expect("input"),
+            bindings: vec![FieldId::parse(binding).expect("binding")],
+        };
+        transition.guards.clear();
+        transition.updates.clear();
+        transition.emit.clear();
+        schema
+    }
+
+    #[test]
+    fn for_each_updates_refuse_dead_binding_certificates() {
+        let schema = unused_binding_probe("x");
+        let domains = vec!["0..2".to_owned()];
+        let recipes = BTreeMap::new();
+        let compiler = MachineTlaCompiler::new(&schema);
+        assert_eq!(
+            compiler.certified_dead_bindings(&schema.transitions[0], &domains, &recipes),
+            BTreeSet::from(["x".to_owned()])
+        );
+
+        // Either the collection or a nested update can use the payload. The
+        // whole certificate must refuse this unsupported nested binding.
+        for update in [
+            Update::ForEach {
+                binding: "item".into(),
+                over: Expr::SeqLiteral(vec![Expr::Binding("x".into())]),
+                updates: vec![],
+            },
+            Update::ForEach {
+                binding: "item".into(),
+                over: Expr::SeqLiteral(vec![Expr::U64(0)]),
+                updates: vec![Update::Assign {
+                    field: FieldId::parse("revision").expect("state field"),
+                    expr: Expr::Binding("x".into()),
+                }],
+            },
+        ] {
+            let mut changed = schema.clone();
+            changed.transitions[0].updates.push(update);
+            assert!(
+                MachineTlaCompiler::new(&changed)
+                    .certified_dead_bindings(&changed.transitions[0], &domains, &recipes)
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn domain_recipe_binding_capture_refuses_whole_certificate() {
+        use super::super::guard_prefix_domains::{DomainKind, DomainResolver};
+
+        // A payload can share the spelling of a domain operator. Test the
+        // certificate entrypoint, not only its lexical-scanner helper.
+        let schema = unused_binding_probe("NatValues");
+        let compiler = MachineTlaCompiler::new(&schema);
+        let transition = &schema.transitions[0];
+        assert_eq!(
+            compiler.certified_dead_bindings(transition, &["0..2".into()], &BTreeMap::new()),
+            BTreeSet::from(["NatValues".to_owned()])
+        );
+
+        for domain in ["NatValues", "Alias"] {
+            let mut resolver = DomainResolver::new("NatValues == 0..2\nAlias == NatValues\n", "");
+            let proved = resolver.resolve(domain).expect("closed numeric domain");
+            assert_eq!(proved.kind, DomainKind::Number);
+            assert!(proved.nonempty);
+            // NatValues collides at the root; Alias collides only through its
+            // transitive recipe. Neither totality nor kind matching refuses it.
+            assert!(
+                compiler
+                    .certified_dead_bindings(
+                        transition,
+                        &[domain.to_owned()],
+                        &resolver.used_recipes,
+                    )
+                    .is_empty()
+            );
+        }
+    }
 
     #[test]
     fn helper_and_shadowing_are_not_free_variable_proofs() {

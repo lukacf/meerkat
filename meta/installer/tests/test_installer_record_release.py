@@ -11,7 +11,9 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tarfile
+import types
 
 import pytest
 
@@ -79,13 +81,20 @@ class Release:
         self.index(sha256(self.wheel))
         self.files[WHEEL_URL] = self.wheel
 
-    def index(self, digest, *, yanked=False, url=WHEEL_URL):
+    def index(self, digest, *, yanked=False, url=WHEEL_URL, wheels=1):
+        wheel = {"filename": WHEEL, "packagetype": "bdist_wheel", "url": url, "size": len(self.wheel),
+                 "digests": {"sha256": digest}, "yanked": yanked}
         self.files[INDEX] = json.dumps({"info": {"name": "meerkat-meta", "version": VERSION}, "urls": [
-            {"filename": WHEEL, "packagetype": "bdist_wheel", "url": url, "size": len(self.wheel),
-             "digests": {"sha256": digest}, "yanked": yanked},
+            *[wheel] * wheels,
             {"filename": f"meerkat_meta-{VERSION}.tar.gz", "packagetype": "sdist",
              "url": "https://files.pythonhosted.org/packages/cc/dd/x/meerkat_meta-9.9.9.tar.gz", "size": 3,
              "digests": {"sha256": "b" * 64}, "yanked": False}]}).encode()
+
+    def list_artifacts(self, names):
+        """Publish another list of artifacts in index.json."""
+        index = json.loads(self.files[RELEASE + "index.json"])
+        index["artifacts"] = names
+        self.files[RELEASE + "index.json"] = json.dumps(index, indent=2).encode()
 
     def archive(self, binary):
         return f"{'meta-rpc-gateway' if binary == 'rpc_gateway' else 'meta-gateway'}-{VERSION}-{TARGET}.tar.gz"
@@ -260,7 +269,8 @@ def refused(tmp_path, release, **changes):
     "archive-not-the-listed-bytes", "archive-listed-twice", "archive-not-listed", "two-members", "another-member-name",
     "member-is-a-link", "wheel-not-the-pinned-bytes", "index-lists-another-digest", "wheel-yanked",
     "wheel-kept-elsewhere", "index-names-another-tag", "a-manifest-is-missing", "tags-name-two-commits",
-    "tag-names-no-commit"])
+    "tag-names-no-commit", "archive-not-in-the-index", "archive-in-the-index-twice", "index-lists-no-artifacts",
+    "index-records-two-wheels"])
 def test_a_download_that_fails_its_check_refuses_the_recording_before_anything_runs(tmp_path, case):
     release = Release()
     name = release.archive("meta_gateway")
@@ -271,6 +281,14 @@ def test_a_download_that_fails_its_check_refuses_the_recording_before_anything_r
     elif case == "archive-not-listed":
         release.files[RELEASE + "checksums.sha256"] = release.files[RELEASE + "checksums.sha256"].replace(
             name.encode(), b"another-name.tar.gz")
+    elif case == "archive-not-in-the-index":
+        release.list_artifacts([item for item in sorted(release.archives) if item != name])
+    elif case == "archive-in-the-index-twice":
+        release.list_artifacts(sorted(release.archives) + [name])
+    elif case == "index-lists-no-artifacts":
+        release.list_artifacts({item: True for item in release.archives})
+    elif case == "index-records-two-wheels":
+        release.index(sha256(release.wheel), wheels=2)
     elif case == "two-members":
         release.replace_archive("meta_gateway", tar_gz([("meta_gateway", "file", b"one"), ("extra", "file", b"two")]))
     elif case == "another-member-name":
@@ -332,6 +350,118 @@ def test_only_this_repositorys_release_and_the_index_are_read(tmp_path):
         with pytest.raises(recorder.Refused):
             recorder.download(url, tmp_path / "file", 10, opened.append)
     assert opened == [] and not (tmp_path / "file").exists()
+
+
+def test_a_redirect_that_leaves_https_is_refused(tmp_path):
+    class Response(io.BytesIO):
+        def __init__(self, landed):
+            super().__init__(b"content")
+            self.landed = landed
+
+        def geturl(self):
+            return self.landed
+
+    asked = []
+
+    def landing(place):
+        def opener(request, timeout):
+            asked.append((request.full_url, timeout))
+            return responses[place]
+        return opener
+
+    url = RELEASE + "index.json"
+    kept, plain, local = (f"{scheme}objects.example.test/index.json" for scheme in ("https://", "http://", "file:///"))
+    responses = {place: Response(place) for place in (kept, plain, local)}
+    assert recorder.open_https(url, landing(kept)) is responses[kept] and not responses[kept].closed
+    for place in (plain, local):
+        with pytest.raises(OSError, match="redirected off https"):
+            recorder.open_https(url, landing(place))
+        assert responses[place].closed, "the response of a refused redirect is closed"
+    assert asked == [(url, 60)] * 3
+    # Through a download, such a redirect refuses the recording and leaves no file.
+    responses[plain] = Response(plain)
+    with pytest.raises(recorder.Refused, match="could not be downloaded"):
+        recorder.download(url, tmp_path / "file", 100, lambda place: recorder.open_https(place, landing(plain)))
+    assert not (tmp_path / "file").exists()
+    assert recorder.download(url, tmp_path / "file", 100, lambda place: recorder.open_https(
+        place, landing(kept))) == (7, sha256(b"content"))
+
+
+def test_the_installed_binaries_are_the_ones_checked_first(tmp_path):
+    release = Release()
+    team = tmp_path / "team"
+    (team / ".bin").mkdir(parents=True)
+    checked = {binary: {"sha256": sha256(content)} for binary, content in release.binaries.items()}
+    for binary, content in release.binaries.items():
+        (team / ".bin" / binary).write_bytes(content)
+    recorder.require_installed_binaries(team, checked)
+    for other in (b"another build of meta_gateway\n", None):
+        (team / ".bin/meta_gateway").unlink()
+        if other is not None:
+            (team / ".bin/meta_gateway").write_bytes(other)
+        with pytest.raises(recorder.Refused, match=r"installed another \.bin/meta_gateway than"):
+            recorder.require_installed_binaries(team, checked)
+
+
+def live_helpers(monkeypatch, installed, calls):
+    """Stand-ins for the live rows' helpers the first start uses: nothing is compiled, installed or started."""
+    live = types.ModuleType("installer_live_agent_team")
+
+    def export(team):
+        calls.append("export")
+        (team / ".bin").mkdir(parents=True)
+
+    def run(team, logs, name, command, timeout):
+        calls.append((name, command))
+        if name == "team-install":
+            for binary, content in installed.items():
+                (team / ".bin" / binary).write_bytes(content)
+        else:
+            # The start runs behind the shim, with the release's tool beside it.
+            assert (team / ".bin/meta_gateway").read_text() == recorder.SHIM
+            assert (team / ".bin/meta_gateway").stat().st_mode & 0o777 == 0o700
+            assert (team / ".bin/meta_gateway.release").read_bytes() == installed["meta_gateway"]
+            (team / ".mobkit/state-before-apply").mkdir(parents=True)
+
+    live.export, live.run = export, run
+    live.use_placeholder_key = lambda team: calls.append("placeholder-key")
+    monkeypatch.setitem(sys.modules, "installer_live_agent_team", live)
+
+
+def test_the_team_is_not_started_with_other_binaries_than_the_ones_checked(tmp_path, monkeypatch):
+    release = Release()
+    inputs = {"binaries": {binary: {"sha256": sha256(content)} for binary, content in release.binaries.items()}}
+    install = ("team-install", ["bash", "install.sh", "--non-interactive"])
+    start = ("team-first-start", ["bash", "start.sh", "--list-flows"])
+    # install.sh installed another meta_gateway: the recording stops before the team's first start.
+    calls = []
+    live_helpers(monkeypatch, {**release.binaries, "meta_gateway": b"another build of meta_gateway\n"}, calls)
+    with pytest.raises(recorder.Refused, match=r"installed another \.bin/meta_gateway than"):
+        recorder.HostedSteps().boot(inputs, tmp_path / "other", tmp_path / "logs")
+    assert calls == ["export", install], "nothing of the team was started"
+    # With the checked binaries the team is started once, and the release's tool is back in its place after.
+    calls = []
+    live_helpers(monkeypatch, dict(release.binaries), calls)
+    work = tmp_path / "same"
+    assert recorder.HostedSteps().boot(inputs, work, tmp_path / "logs") == work / "team/.mobkit/state-before-apply"
+    assert calls == ["export", install, "placeholder-key", start]
+    assert (work / "team/.bin/meta_gateway").read_bytes() == release.binaries["meta_gateway"]
+    assert not (work / "team/.bin/meta_gateway.release").exists()
+
+
+def test_what_the_recording_runs_gets_no_provider_key_and_no_gateway_override(tmp_path, monkeypatch):
+    held = {"OPENAI_API_KEY": "held-openai", "ANTHROPIC_API_KEY": "held-anthropic", "GEMINI_API_KEY": "held-gemini",
+            "MOBKIT_RPC_GATEWAY_BIN": "/elsewhere/rpc_gateway", "MOBKIT_PORT": "1"}
+    assert recorder.clean_environment({**held, "PATH": "/usr/bin"}) == {"PATH": "/usr/bin"}
+    for key, value in held.items():
+        monkeypatch.setenv(key, value)
+    probe = [sys.executable, "-c", f"import os; print(sorted(set(os.environ) & set({sorted(held)!r})))"]
+    # The release's tool, and every command of the recording itself.
+    assert recorder.HostedSteps().tool(probe) == (0, "[]\n")
+    recorder.logged(probe, tmp_path / "log", timeout=60)
+    assert (tmp_path / "log").read_text().splitlines()[-1] == "[]"
+    # The catalog read alone is given a key: the placeholder, which is no provider's.
+    assert recorder.PLACEHOLDER_KEY not in held.values() and "placeholder" in recorder.PLACEHOLDER_KEY
 
 
 def test_a_report_that_names_a_runner_path_is_not_recorded(tmp_path):
@@ -408,29 +538,79 @@ def test_the_shim_copies_the_state_once_before_the_first_apply(tmp_path):
         f"storage-migrate --state-dir {state} --json --apply"]
 
 
+# The three commands the job runs, the four lines that hold an expression, and the one job, line for line
+# (an action's pin and the comment after it left out).
+RUNS = [
+    "python -m pip install ./sdk/python",
+    "python -m pip install -e ./installer",
+    "env -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u GEMINI_API_KEY python installer/tests/installer_record_release.py "
+    'record --tag "$RELEASE_TAG" --output "$RUNNER_TEMP/meta-release-record"',
+]
+EXPRESSIONS = [
+    "group: meta-installer-record-${{ github.run_id }}",
+    "RELEASE_TAG: ${{ inputs.tag }}",
+    "name: meta-release-record-${{ github.run_attempt }}",
+    "path: ${{ runner.temp }}/meta-release-record/",
+]
+JOB = f"""\
+jobs:
+  record:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@<pin>
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@<pin>
+        with:
+          python-version: '3.12'
+          check-latest: true
+      - run: {RUNS[0]}
+      - run: {RUNS[1]}
+      - name: Record the release
+        env:
+          {EXPRESSIONS[1]}
+        run: {RUNS[2]}
+      - name: Retain the record
+        if: always()
+        uses: actions/upload-artifact@<pin>
+        with:
+          {EXPRESSIONS[2]}
+          {EXPRESSIONS[3]}
+          if-no-files-found: warn
+          retention-days: 14
+"""
+
+
 def test_the_workflow_is_dispatch_only_holds_no_grant_and_pushes_nothing():
     text = WORKFLOW.read_text()
-    lines = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
-    body = "\n".join(lines)
+    lines = [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    body = "\n".join(lines) + "\n"
     # One event, with the release named by a tag input.
-    events = re.search(r"^on:\n((?:  .*\n|\n)+)", body + "\n", re.M).group(1)
+    events = re.search(r"^on:\n((?:  .*\n)+)", body, re.M).group(1)
     assert re.findall(r"^  ([a-z_]+):", events, re.M) == ["workflow_dispatch"], events
     assert re.search(r"^      tag:\n(?:        .*\n)*        required: true$", events, re.M), events
     # Read access to the repository, and nothing else: no secret, no other permission, no write.
-    assert re.findall(r"^permissions:\n((?:  .*\n)+)", body + "\n", re.M) == ["  contents: read\n"]
+    assert re.findall(r"^permissions:\n((?:  .*\n)+)", body, re.M) == ["  contents: read\n"]
     assert body.count("permissions:") == 1
-    for word in ("secrets.", "write", "id-token", "git push", "gh pr", "gh release", "GITHUB_TOKEN", "github.token"):
+    for word in ("secrets.", "vars.", "write", "id-token", "git push", "gh pr", "gh release", "GITHUB_TOKEN",
+                 "github.token", "continue-on-error", "container:", "services:"):
         assert word not in body, word
     assert re.findall(r"persist-credentials: (\S+)", body) == ["false"]
-    # A GitHub-hosted runner, named outright.
-    assert re.findall(r"runs-on: (.+)", body) == ["ubuntu-24.04"]
-    # The tag reaches the script through the environment, never through the shell's text.
-    assert "RELEASE_TAG: ${{ inputs.tag }}" in body
-    runs = re.findall(r"^ +(?:- )?run: (.+)$", body, re.M)
-    assert not any("${{" in run for run in runs), runs
-    assert any('installer/tests/installer_record_release.py record --tag "$RELEASE_TAG"' in run for run in runs), runs
-    # What it recorded leaves the runner as an artifact only, also when a step after the checks failed.
+    # One job, on a GitHub-hosted runner named outright, and no line of it but these: no further step, no
+    # other checkout, no other place for the record than the folder that is uploaded.
+    assert body.count("runs-on") == 1 and re.findall(r"runs-on: (.+)", body) == ["ubuntu-24.04"]
+    job = re.sub(r"@[0-9a-f]{40}(?: # \S+)?$", "@<pin>", body[body.index("jobs:\n"):], flags=re.M)
+    assert job == JOB
+    # The tag reaches the script through the environment, never through the shell's text: the job runs these
+    # three commands, each on its own line, and an expression stands in these four lines only.
+    assert re.findall(r"^ +(?:- )?run: (.+)$", body, re.M) == RUNS
+    assert [line.strip() for line in lines if "${{" in line] == EXPRESSIONS
+    # What it recorded leaves the runner as an artifact only, also when a step after the checks failed, and
+    # the artifact is the folder the recorder wrote, kept for 14 days.
     assert re.search(r"^ +if: always\(\)\n +uses: actions/upload-artifact@", body, re.M), "the record is retained"
+    assert '--output "$RUNNER_TEMP/meta-release-record"' in RUNS[2] and EXPRESSIONS[3].endswith(
+        "${{ runner.temp }}/meta-release-record/")
     # Every action is pinned by commit, as in the installer workflow beside it.
     uses = re.findall(r"uses: (\S+)", body)
     assert uses and all(re.fullmatch(r"actions/[a-z-]+@[0-9a-f]{40}", item) for item in uses), uses

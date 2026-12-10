@@ -2830,9 +2830,20 @@ mod tests {
             names(&["echo"]),
             "the kept owner holds the load"
         );
+        // The session stored what its owner holds, as a persisted session
+        // does, so this build runs its first step and then the restore of
+        // that state.
+        let mut session = Session::new();
+        session
+            .set_tool_visibility_state(
+                AuthorizedSessionToolVisibilityState::from_generated_authority(
+                    owner.visibility_state().unwrap(),
+                ),
+            )
+            .expect("visibility state should serialize");
 
         let agent = AgentBuilder::new()
-            .resume_session(Session::new())
+            .resume_session(session)
             .with_epoch_cursor_state(Arc::new(crate::runtime_epoch::EpochCursorState::new()))
             .with_runtime_test_visibility_owner(generated_visibility_owner_from(owner.clone()))
             .build_inner(

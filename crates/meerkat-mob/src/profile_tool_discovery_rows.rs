@@ -685,6 +685,11 @@ async fn a_name_on_the_profiles_deny_list_is_absent_from_the_request_the_search_
 /// sub-table now holds `now`. The new build must not be refused, the tool the
 /// member loaded must be in its first request, and the registration must
 /// still hold the load.
+///
+/// The rows run the agent themselves, with no runtime loop to record the end
+/// of its run, so the registration is still in its Running phase at the
+/// second build. The phase does not decide the outcome: the catalog
+/// replacements carry one guard list for every phase.
 async fn a_member_is_built_again_on_its_registration(now: &str) {
     let mob = own_mob_id();
     let machine = meerkat_runtime::MeerkatMachine::ephemeral();

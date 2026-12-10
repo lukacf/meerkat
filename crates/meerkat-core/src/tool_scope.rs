@@ -4201,10 +4201,11 @@ mod tests {
         );
     }
 
-    /// The same build is not refused when it mounts a tool of another source
-    /// under the loaded name. The load stays bound to the source it was
-    /// witnessed with: the other source's tool waits behind the catalog and
-    /// is not offered as loaded.
+    /// The first step of the same build is not refused when the build mounts
+    /// a tool of another source under the loaded name. The load stays bound
+    /// to the source it was witnessed with: the other source's tool waits
+    /// behind the catalog and is not offered as loaded. The whole build, the
+    /// restore included, is in [`builds_after_a_load`].
     #[cfg(feature = "workspace-tests")]
     #[test]
     fn a_build_on_a_kept_owner_does_not_bind_a_load_to_another_source() {
@@ -4319,6 +4320,765 @@ mod tests {
         assert_eq!(
             state.filter_witnesses, witnessed,
             "the ceiling keeps the identities it was witnessed with"
+        );
+    }
+
+    /// One form a build of the session can take for the name `deferred`,
+    /// which the session loaded from the source `owner-a`: the tools the
+    /// build mounts, the names of them that wait behind the catalog, and what
+    /// the visibility state the session stored holds (the state the load
+    /// left, changed by `stored`).
+    #[cfg(feature = "workspace-tests")]
+    struct BuildAfterALoad {
+        case: &'static str,
+        tools: Arc<[Arc<ToolDef>]>,
+        waiting: HashSet<ToolName>,
+        stored: fn(&mut SessionToolVisibilityState),
+    }
+
+    /// What a build left for the name `deferred`: the tools the scope offers
+    /// (the name with the description of the tool that is offered under it),
+    /// the source the owner's load of the name is bound to (`None` when the
+    /// owner holds no load of it), and what a load of the tool the build
+    /// mounts under the name meets.
+    #[cfg(feature = "workspace-tests")]
+    #[derive(Debug, PartialEq, Eq)]
+    struct AfterABuild {
+        offered: Vec<String>,
+        loaded_from: Option<String>,
+        load_of_the_mounted_tool: &'static str,
+    }
+
+    /// Reads [`AfterABuild`] from a scope over `tools`. The load of the
+    /// mounted tool is asked for as the catalog control tool asks for it,
+    /// with the witness of the tool the build mounts, and a boundary follows.
+    /// A refused load is asked for once more after that boundary.
+    #[cfg(feature = "workspace-tests")]
+    fn after_a_build(
+        scope: &ToolScope,
+        tools: &Arc<[Arc<ToolDef>]>,
+        waiting: &HashSet<ToolName>,
+    ) -> AfterABuild {
+        let mut offered = scope
+            .visible_tools_result()
+            .expect("the visible tools read")
+            .iter()
+            .map(|tool| {
+                if tool.name == "deferred" {
+                    format!("deferred: {}", tool.description)
+                } else {
+                    tool.name.to_string()
+                }
+            })
+            .collect::<Vec<_>>();
+        offered.sort();
+        let state = scope
+            .visibility_state()
+            .expect("the owner's visibility state reads");
+        let loaded_from = state
+            .active_requested_deferred_names
+            .iter()
+            .any(|name| *name == "deferred")
+            .then(|| {
+                state
+                    .requested_witnesses
+                    .get("deferred")
+                    .and_then(|witness| witness.last_seen_provenance.as_ref())
+                    .map_or_else(
+                        || "no source".to_string(),
+                        |provenance| provenance.source_id.to_string(),
+                    )
+            });
+        let load_of_the_mounted_tool = match tools.iter().find(|tool| tool.name == "deferred") {
+            None => "not mounted",
+            Some(_) if !waiting.contains(&ToolName::from("deferred")) => "inline",
+            Some(mounted) => {
+                let accepted = || {
+                    let asked = scope.add_requested_deferred_authorities(&[
+                        crate::DeferredToolLoadAuthority::new(
+                            "deferred",
+                            crate::ToolVisibilityWitness {
+                                last_seen_provenance: mounted.provenance.clone(),
+                            },
+                        ),
+                    ]);
+                    match asked {
+                        Ok(_) => true,
+                        Err(refusal) => {
+                            assert!(
+                                refusal.to_string().contains("RequestDeferredTools"),
+                                "a refused load is refused by the generated authority: {refusal}"
+                            );
+                            false
+                        }
+                    }
+                };
+                let a_boundary_offers_it = || {
+                    scope
+                        .apply_staged(Arc::clone(tools))
+                        .expect("a boundary after the build applies")
+                        .visible_names
+                        .iter()
+                        .any(|name| *name == "deferred")
+                };
+                match (accepted(), a_boundary_offers_it()) {
+                    (true, true) => "accepted, offered",
+                    (true, false) => "accepted, not offered",
+                    (false, true) => "refused, yet offered",
+                    (false, false) => match (accepted(), a_boundary_offers_it()) {
+                        (true, true) => "refused until a boundary, then accepted and offered",
+                        (true, false) => "refused until a boundary, then accepted, not offered",
+                        (false, true) => "refused twice, yet offered",
+                        (false, false) => "refused, also after a boundary",
+                    },
+                }
+            }
+        };
+        AfterABuild {
+            offered,
+            loaded_from,
+            load_of_the_mounted_tool,
+        }
+    }
+
+    /// A whole build of a persisted session on `owner`, as the agent builder
+    /// runs it: the first step, then the restore of the visibility state the
+    /// session stored. Answers what the build left, or the step that refused
+    /// with the transition that refused it.
+    #[cfg(feature = "workspace-tests")]
+    fn whole_build(
+        owner: &Arc<super::GeneratedTestToolVisibilityOwner>,
+        stored: &SessionToolVisibilityState,
+        tools: &Arc<[Arc<ToolDef>]>,
+        waiting: &HashSet<ToolName>,
+    ) -> Result<AfterABuild, String> {
+        fn refused(step: &str, refusal: &dyn std::fmt::Display) -> String {
+            let text = refusal.to_string();
+            [
+                "ReplaceDeferredToolAuthorityCatalog",
+                "ReplaceFilterToolAuthorityCatalog",
+                "ReplaceVisibilityState",
+            ]
+            .into_iter()
+            .find(|transition| text.contains(*transition))
+            .map_or_else(
+                || format!("{step}: {text}"),
+                |transition| format!("{step}: {transition} refused"),
+            )
+        }
+        let scope = ToolScope::new_with_visibility_owner(
+            Arc::clone(tools),
+            HashSet::new(),
+            waiting.clone(),
+            generated_visibility_owner_from(Arc::clone(owner)),
+        )
+        .map_err(|refusal| refused("first step", &refusal))?;
+        scope
+            .set_visibility_state(stored.clone())
+            .map_err(|refusal| refused("restore", &refusal))?;
+        Ok(after_a_build(&scope, tools, waiting))
+    }
+
+    /// The forms a build after a load is checked in, each with what it must
+    /// leave, on the owner the load was made on (`kept`) or on a new owner at
+    /// a cold start.
+    ///
+    /// The loaded tool is offered where the build mounts it from the source
+    /// it was loaded from, as that build defines it, unless a filter of the
+    /// stored state hides it. A tool of the build that does not wait is
+    /// offered as any tool that does not wait, whatever its source. Nothing
+    /// is offered under the name where no tool carries it or where a tool of
+    /// another source waits under it: that tool is never the loaded one, the
+    /// load stays bound to its first source, and a load of that tool is
+    /// refused for as long as the owner holds the first one.
+    ///
+    /// A restore replaces the owner's state with the stored one. Where the
+    /// stored state holds no load, the owner holds none after the build, and
+    /// a tool of another source can be loaded: at once on a new owner, after
+    /// one boundary on a kept one, whose deferred catalog names the first
+    /// source until a boundary refreshes it. A boundary precedes every call
+    /// of the model.
+    #[cfg(feature = "workspace-tests")]
+    fn builds_after_a_load(kept: bool) -> Vec<(BuildAfterALoad, Result<AfterABuild, String>)> {
+        fn witness_of(tool: &ToolDef) -> crate::ToolVisibilityWitness {
+            crate::ToolVisibilityWitness {
+                last_seen_provenance: tool.provenance.clone(),
+            }
+        }
+        fn as_the_load_left_it(_: &mut SessionToolVisibilityState) {}
+        fn policy_denies_the_name(state: &mut SessionToolVisibilityState) {
+            state.policy_base_filter = ToolFilter::Deny(set(&["deferred"]));
+        }
+        fn ceiling_without_the_name(state: &mut SessionToolVisibilityState) {
+            state.inherited_base_filter = ToolFilter::Allow(set(&["visible"]));
+            state
+                .filter_witnesses
+                .insert("visible".into(), witness_of(&tools(&["visible"])[0]));
+        }
+        fn without_the_load(state: &mut SessionToolVisibilityState) {
+            state.active_requested_deferred_names.clear();
+            state.staged_requested_deferred_names.clear();
+            state.requested_witnesses.clear();
+        }
+        // The ceiling a fork child holds: its source's visible set, each name
+        // with the witness of the tool the source saw.
+        fn ceiling_of_a_fork_source(state: &mut SessionToolVisibilityState) {
+            state.inherited_base_filter = ToolFilter::Allow(set(&["visible", "deferred"]));
+            state
+                .filter_witnesses
+                .insert("visible".into(), witness_of(&tools(&["visible"])[0]));
+            state.filter_witnesses.insert(
+                "deferred".into(),
+                witness_of(&tool_with_provenance("deferred", "owner-a")),
+            );
+        }
+        fn fork_child_without_a_load(state: &mut SessionToolVisibilityState) {
+            without_the_load(state);
+            ceiling_of_a_fork_source(state);
+        }
+
+        let visible = || tools(&["visible"])[0].clone();
+        let same_source = || tool_with_provenance("deferred", "owner-a");
+        let another_source = || {
+            let mut def = (*tool_with_provenance("deferred", "owner-b")).clone();
+            def.description = "deferred tool of another source".to_string();
+            Arc::new(def)
+        };
+        // The source the tool was loaded from still mounts the name, with
+        // another description, another schema and an artifact it had not
+        // named: nothing a visibility witness holds.
+        let changed_entry = {
+            let mut def = (*same_source()).clone();
+            def.description = "deferred tool, second edition".to_string();
+            def.input_schema = serde_json::json!({
+                "type": "object",
+                "properties": { "depth": { "type": "integer" } }
+            });
+            def.provenance = def.provenance.map(|provenance| {
+                provenance.with_artifact(
+                    crate::types::ToolArtifactRef::new("ext.deferred", "sha256:bb").unwrap(),
+                )
+            });
+            Arc::new(def)
+        };
+        // The same with the artifact alone changed: a witness is bound to
+        // the source, and the artifact is attribution.
+        let another_artifact = {
+            let mut def = (*same_source()).clone();
+            def.provenance = def.provenance.map(|provenance| {
+                provenance.with_artifact(
+                    crate::types::ToolArtifactRef::new("ext.deferred", "sha256:cc").unwrap(),
+                )
+            });
+            Arc::new(def)
+        };
+        let waits = || raw_set(&["deferred"]);
+        let form =
+            |case: &'static str,
+             tools: Vec<Arc<ToolDef>>,
+             waiting: HashSet<ToolName>,
+             stored: fn(&mut SessionToolVisibilityState)| BuildAfterALoad {
+                case,
+                tools: tools.into(),
+                waiting,
+                stored,
+            };
+        let left = |offered: &[&str], loaded_from: Option<&str>, load: &'static str| {
+            Ok(AfterABuild {
+                offered: offered.iter().map(|name| (*name).to_string()).collect(),
+                loaded_from: loaded_from.map(str::to_string),
+                load_of_the_mounted_tool: load,
+            })
+        };
+        let first = Some("owner-a");
+        let loaded = ["deferred: deferred tool", "visible"];
+        let refused = "refused, also after a boundary";
+
+        let mut forms = vec![
+            (
+                form(
+                    "waits, same source",
+                    vec![visible(), same_source()],
+                    waits(),
+                    as_the_load_left_it,
+                ),
+                left(&loaded, first, "accepted, offered"),
+            ),
+            (
+                form(
+                    "waits, same source, changed entry",
+                    vec![visible(), changed_entry],
+                    waits(),
+                    as_the_load_left_it,
+                ),
+                left(
+                    &["deferred: deferred tool, second edition", "visible"],
+                    first,
+                    "accepted, offered",
+                ),
+            ),
+            (
+                form(
+                    "waits, same source, another artifact",
+                    vec![visible(), another_artifact],
+                    waits(),
+                    as_the_load_left_it,
+                ),
+                left(&loaded, first, "accepted, offered"),
+            ),
+            (
+                form(
+                    "inline, same source",
+                    vec![visible(), same_source()],
+                    HashSet::new(),
+                    as_the_load_left_it,
+                ),
+                left(&loaded, first, "inline"),
+            ),
+            (
+                form(
+                    "pinned, another tool waits",
+                    vec![
+                        visible(),
+                        same_source(),
+                        tool_with_provenance("other", "owner-a"),
+                    ],
+                    raw_set(&["other"]),
+                    as_the_load_left_it,
+                ),
+                left(&loaded, first, "inline"),
+            ),
+            (
+                form(
+                    "not mounted",
+                    vec![visible()],
+                    HashSet::new(),
+                    as_the_load_left_it,
+                ),
+                left(&["visible"], first, "not mounted"),
+            ),
+            (
+                form(
+                    "waits, another source",
+                    vec![visible(), another_source()],
+                    waits(),
+                    as_the_load_left_it,
+                ),
+                left(&["visible"], first, refused),
+            ),
+            (
+                form(
+                    "inline, another source",
+                    vec![visible(), another_source()],
+                    HashSet::new(),
+                    as_the_load_left_it,
+                ),
+                left(
+                    &["deferred: deferred tool of another source", "visible"],
+                    first,
+                    "inline",
+                ),
+            ),
+            (
+                form(
+                    "policy denies the name; waits, same source",
+                    vec![visible(), same_source()],
+                    waits(),
+                    policy_denies_the_name,
+                ),
+                left(&["visible"], first, "accepted, not offered"),
+            ),
+            (
+                form(
+                    "policy denies the name; waits, another source",
+                    vec![visible(), another_source()],
+                    waits(),
+                    policy_denies_the_name,
+                ),
+                left(&["visible"], first, refused),
+            ),
+            (
+                form(
+                    "ceiling without the name; waits, same source",
+                    vec![visible(), same_source()],
+                    waits(),
+                    ceiling_without_the_name,
+                ),
+                left(&["visible"], first, "accepted, not offered"),
+            ),
+            (
+                form(
+                    "ceiling without the name; waits, another source",
+                    vec![visible(), another_source()],
+                    waits(),
+                    ceiling_without_the_name,
+                ),
+                left(&["visible"], first, refused),
+            ),
+            (
+                form(
+                    "stored without the load; waits, another source",
+                    vec![visible(), another_source()],
+                    waits(),
+                    without_the_load,
+                ),
+                left(
+                    &["visible"],
+                    None,
+                    if kept {
+                        "refused until a boundary, then accepted and offered"
+                    } else {
+                        "accepted, offered"
+                    },
+                ),
+            ),
+        ];
+        if !kept {
+            // A fork child starts on an owner of its own.
+            forms.push((
+                form(
+                    "fork child, its source's ceiling, no load; waits, another source",
+                    vec![visible(), another_source()],
+                    waits(),
+                    fork_child_without_a_load,
+                ),
+                left(&["visible"], None, "accepted, not offered"),
+            ));
+            forms.push((
+                form(
+                    "fork child, its source's ceiling and its load; waits, another source",
+                    vec![visible(), another_source()],
+                    waits(),
+                    ceiling_of_a_fork_source,
+                ),
+                left(&["visible"], first, refused),
+            ));
+        }
+        forms
+    }
+
+    /// Runs every form of [`builds_after_a_load`] as a whole build and names
+    /// the forms whose outcome is not the one the table gives.
+    #[cfg(feature = "workspace-tests")]
+    fn builds_after_a_load_that_differ(kept: bool) -> Vec<String> {
+        builds_after_a_load(kept)
+            .into_iter()
+            .filter_map(|(form, expected)| {
+                let earlier = kept_owner_with_a_loaded_tool();
+                let mut stored = earlier
+                    .visibility_state()
+                    .expect("the state the load left reads");
+                (form.stored)(&mut stored);
+                let owner = if kept {
+                    earlier
+                } else {
+                    Arc::new(super::GeneratedTestToolVisibilityOwner::new())
+                };
+                let left = whole_build(&owner, &stored, &form.tools, &form.waiting);
+                (left != expected).then(|| format!("`{}`: {left:?}, not {expected:?}", form.case))
+            })
+            .collect()
+    }
+
+    /// A whole build on the owner the load was made on, the restore of the
+    /// stored state included, is refused for no form the loaded name can take
+    /// in the new build, and leaves what [`builds_after_a_load`] says.
+    #[cfg(feature = "workspace-tests")]
+    #[test]
+    fn a_whole_build_on_a_kept_owner_is_refused_for_no_form_of_a_loaded_name() {
+        let differing = builds_after_a_load_that_differ(true);
+        assert!(
+            differing.is_empty(),
+            "{} forms differ on a kept owner:\n{}",
+            differing.len(),
+            differing.join("\n")
+        );
+    }
+
+    /// The same builds at a cold start: a new owner, and the state the
+    /// session stored when it had loaded the tool.
+    #[cfg(feature = "workspace-tests")]
+    #[test]
+    fn a_whole_build_at_a_cold_start_is_refused_for_no_form_of_a_loaded_name() {
+        let differing = builds_after_a_load_that_differ(false);
+        assert!(
+            differing.is_empty(),
+            "{} forms differ at a cold start:\n{}",
+            differing.len(),
+            differing.join("\n")
+        );
+    }
+
+    /// What the restore gives a build is what a boundary already gives a
+    /// session that is not built again. When another source takes the name
+    /// of a loaded tool at a boundary, the boundary applies, the other
+    /// source's tool is not offered, the load stays bound to its first
+    /// source, and a load of the other source's tool is refused, also after
+    /// one more boundary.
+    #[cfg(feature = "workspace-tests")]
+    #[test]
+    fn a_boundary_at_which_another_source_takes_a_loaded_name_keeps_the_load_on_its_first_source() {
+        let owner = kept_owner_with_a_loaded_tool();
+        let visible = tools(&["visible"])[0].clone();
+        let scope = ToolScope::new_with_visibility_owner(
+            vec![
+                Arc::clone(&visible),
+                tool_with_provenance("deferred", "owner-a"),
+            ]
+            .into(),
+            HashSet::new(),
+            raw_set(&["deferred"]),
+            generated_visibility_owner_from(Arc::clone(&owner)),
+        )
+        .expect("the same build on the kept owner");
+        let moved: Arc<[Arc<ToolDef>]> =
+            vec![visible, tool_with_provenance("deferred", "owner-b")].into();
+        let waiting = raw_set(&["deferred"]);
+        let current = scope.visibility_state().unwrap();
+        let applied = scope
+            .apply_staged_projection(
+                Arc::clone(&moved),
+                HashSet::new(),
+                waiting.clone(),
+                &current,
+            )
+            .expect("the boundary at which the other source takes the name applies");
+        assert_eq!(applied.visible_names, vec!["visible".to_string()]);
+        assert_eq!(
+            after_a_build(&scope, &moved, &waiting),
+            AfterABuild {
+                offered: vec!["visible".to_string()],
+                loaded_from: Some("owner-a".to_string()),
+                load_of_the_mounted_tool: "refused, also after a boundary",
+            }
+        );
+    }
+
+    /// A PIN of what a restore refuses whatever its order: the owner holds a
+    /// load of the name from one source and the stored state holds a load of
+    /// the same name from another. No catalog backs both witnesses, and
+    /// neither load is bound to the other's source: the restore is refused,
+    /// whichever of the two sources the build mounts, and the owner keeps
+    /// the load it had.
+    #[cfg(feature = "workspace-tests")]
+    #[test]
+    fn a_restore_is_refused_when_the_owner_and_the_stored_state_hold_a_name_from_two_sources() {
+        for mounted in ["owner-a", "owner-b"] {
+            let owner = kept_owner_with_a_loaded_tool();
+            let mut stored = owner.visibility_state().unwrap();
+            stored.requested_witnesses.insert(
+                "deferred".into(),
+                crate::ToolVisibilityWitness {
+                    last_seen_provenance: tool_with_provenance("deferred", "owner-b")
+                        .provenance
+                        .clone(),
+                },
+            );
+            let mounted_tools: Arc<[Arc<ToolDef>]> = vec![
+                tools(&["visible"])[0].clone(),
+                tool_with_provenance("deferred", mounted),
+            ]
+            .into();
+            let refusal = whole_build(&owner, &stored, &mounted_tools, &raw_set(&["deferred"]))
+                .expect_err("a restore of a load of the same name from another source is refused");
+            assert!(
+                refusal.starts_with("restore: "),
+                "the build mounts {mounted}: the restore is the step that refuses: {refusal}"
+            );
+            let state = owner.visibility_state().unwrap();
+            assert_eq!(
+                state.active_requested_deferred_names,
+                BTreeSet::from(["deferred".into()]),
+                "the build mounts {mounted}: the owner keeps its load"
+            );
+            assert_eq!(
+                state
+                    .requested_witnesses
+                    .get("deferred")
+                    .and_then(|witness| witness.last_seen_provenance.as_ref())
+                    .map(|provenance| provenance.source_id.to_string()),
+                Some("owner-a".to_string()),
+                "the build mounts {mounted}: the load keeps its source"
+            );
+        }
+    }
+
+    /// With the load kept on the source it was witnessed with, a same-name
+    /// tool of another source is never the loaded one, on the owner the load
+    /// was made on and on a new one: it is not offered after the build or
+    /// after a later boundary, the load still names its first source, and
+    /// the session cannot load the other source's tool. The name stays with
+    /// its first source for the session's life.
+    #[cfg(feature = "workspace-tests")]
+    #[test]
+    fn a_kept_load_shadows_a_same_name_tool_of_another_source() {
+        for kept in [true, false] {
+            let earlier = kept_owner_with_a_loaded_tool();
+            let stored = earlier.visibility_state().unwrap();
+            let owner = if kept {
+                earlier
+            } else {
+                Arc::new(super::GeneratedTestToolVisibilityOwner::new())
+            };
+            let other = tool_with_provenance("deferred", "owner-b");
+            let base: Arc<[Arc<ToolDef>]> =
+                vec![tools(&["visible"])[0].clone(), Arc::clone(&other)].into();
+            let scope = ToolScope::new_with_visibility_owner(
+                Arc::clone(&base),
+                HashSet::new(),
+                raw_set(&["deferred"]),
+                generated_visibility_owner_from(Arc::clone(&owner)),
+            )
+            .unwrap_or_else(|err| panic!("kept {kept}: the first step: {err}"));
+            scope
+                .set_visibility_state(stored)
+                .unwrap_or_else(|err| panic!("kept {kept}: the restore: {err}"));
+            assert_eq!(
+                scope.visible_tool_names().unwrap(),
+                BTreeSet::from(["visible".into()]),
+                "kept {kept}: the other source's tool is not offered"
+            );
+            let first_source = |scope: &ToolScope| {
+                scope
+                    .visibility_state()
+                    .unwrap()
+                    .requested_witnesses
+                    .get("deferred")
+                    .and_then(|witness| witness.last_seen_provenance.as_ref())
+                    .map(|provenance| provenance.source_id.to_string())
+            };
+            assert_eq!(
+                first_source(&scope),
+                Some("owner-a".to_string()),
+                "kept {kept}: the load names the source it was witnessed with"
+            );
+
+            let load_of_the_other_source = || {
+                scope
+                    .add_requested_deferred_authorities(&[crate::DeferredToolLoadAuthority::new(
+                        "deferred",
+                        crate::ToolVisibilityWitness {
+                            last_seen_provenance: other.provenance.clone(),
+                        },
+                    )])
+                    .expect_err("the session cannot load the other source's tool")
+                    .to_string()
+            };
+            let refused = load_of_the_other_source();
+            assert!(
+                refused.contains("RequestDeferredTools"),
+                "kept {kept}: the refusal is the generated authority's: {refused}"
+            );
+            let applied = scope
+                .apply_staged(base)
+                .unwrap_or_else(|err| panic!("kept {kept}: a later boundary: {err}"));
+            assert_eq!(
+                applied.visible_names,
+                vec!["visible".to_string()],
+                "kept {kept}: a later boundary does not offer it either"
+            );
+            assert_eq!(first_source(&scope), Some("owner-a".to_string()));
+            let refused_again = load_of_the_other_source();
+            assert!(
+                refused_again.contains("RequestDeferredTools"),
+                "kept {kept}: the load is refused after that boundary too: {refused_again}"
+            );
+        }
+    }
+
+    /// A PIN of what a restore does with a deny, which the restore's deferred
+    /// catalog order does not touch: the filter catalog is still built from
+    /// the build's tools first. A deny is bound to the source it was
+    /// witnessed with. Restored beside the tool of that source it hides the
+    /// tool; restored beside a same-name tool of another source the restore
+    /// is refused, on the owner the deny was made on and on a new one, as it
+    /// was before this row was written. It never hides the other source's
+    /// tool and never shows the denied one.
+    #[cfg(feature = "workspace-tests")]
+    #[test]
+    fn a_restore_keeps_a_deny_on_the_source_it_was_witnessed_with() {
+        let denied = tool_with_provenance("a", "owner-a");
+        let other = tool_with_provenance("a", "owner-b");
+        let visible = tool_with_provenance("b", "owner-b");
+        let with_a_deny = || {
+            let owner = Arc::new(super::GeneratedTestToolVisibilityOwner::new());
+            let earlier: Arc<[Arc<ToolDef>]> =
+                vec![Arc::clone(&denied), Arc::clone(&visible)].into();
+            let scope = ToolScope::new_with_visibility_owner(
+                Arc::clone(&earlier),
+                HashSet::new(),
+                HashSet::new(),
+                generated_visibility_owner_from(Arc::clone(&owner)),
+            )
+            .unwrap();
+            scope
+                .handle()
+                .stage_external_filter(ToolFilter::Deny(set(&["a"])))
+                .unwrap();
+            scope.apply_staged(earlier).unwrap();
+            let stored = scope.visibility_state().unwrap();
+            (owner, stored)
+        };
+        let restored = |owner: Arc<super::GeneratedTestToolVisibilityOwner>,
+                        stored: SessionToolVisibilityState,
+                        mounted: Vec<Arc<ToolDef>>|
+         -> Result<Vec<String>, String> {
+            let scope = ToolScope::new_with_visibility_owner(
+                mounted.into(),
+                HashSet::new(),
+                HashSet::new(),
+                generated_visibility_owner_from(owner),
+            )
+            .map_err(|err| format!("first step: {err}"))?;
+            scope.set_visibility_state(stored).map_err(|err| {
+                if err.to_string().contains("ReplaceVisibilityState") {
+                    "restore: ReplaceVisibilityState refused".to_string()
+                } else {
+                    format!("restore: {err}")
+                }
+            })?;
+            let mut names = scope
+                .visible_tools_result()
+                .map_err(|err| format!("read: {err}"))?
+                .iter()
+                .map(|tool| tool.name.to_string())
+                .collect::<Vec<_>>();
+            names.sort();
+            Ok(names)
+        };
+        let mut table = Vec::new();
+        for (case, mounted) in [
+            (
+                "same source",
+                vec![Arc::clone(&denied), Arc::clone(&visible)],
+            ),
+            (
+                "another source",
+                vec![Arc::clone(&other), Arc::clone(&visible)],
+            ),
+        ] {
+            let (owner, stored) = with_a_deny();
+            table.push((
+                format!("kept owner, {case}"),
+                restored(owner, stored, mounted.clone()),
+            ));
+            let (_, stored) = with_a_deny();
+            let fresh = Arc::new(super::GeneratedTestToolVisibilityOwner::new());
+            table.push((
+                format!("new owner, {case}"),
+                restored(fresh, stored, mounted),
+            ));
+        }
+        let hidden = || Ok(vec!["b".to_string()]);
+        let refused = || Err("restore: ReplaceVisibilityState refused".to_string());
+        assert_eq!(
+            table,
+            vec![
+                ("kept owner, same source".to_string(), hidden()),
+                ("new owner, same source".to_string(), hidden()),
+                ("kept owner, another source".to_string(), refused()),
+                ("new owner, another source".to_string(), refused()),
+            ]
         );
     }
 

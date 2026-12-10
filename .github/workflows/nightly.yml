@@ -932,13 +932,6 @@ jobs:
       # Structural enum normalization adds two TLC cases (4.74 s measured locally).
       # Reserve 10 more local seconds: (864.41 * 2.13 + 1800) * 1.3
       # = 4733.55 seconds, within the unchanged 80-minute group budget.
-      # OperationSource field-completeness adds three bounded TLC cases.
-      # The original local native wrapper took 6.351 s (7.825 s for its whole
-      # control invocation); neither measures canonical Make or hosted/cold CI.
-      # Add a 15-local-second planning allowance for that separate command:
-      # (879.41 * 2.13 + 1800) * 1.3 = 4775.09 s, below the unchanged 80-minute
-      # cap in this estimate. The 30-minute setup reserve is still an estimate;
-      # this arithmetic does not establish actual full-lane hosted completion.
       # Local model seconds: Meerkat 19.85, Mob 19.25, WorkGraph 889.06,
       # SessionDocument 709.41, remaining 25 machines 2012.59.
       # Mob reserves 100 more local seconds for its sampled-profile sweep

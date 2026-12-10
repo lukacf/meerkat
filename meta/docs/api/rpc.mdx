@@ -10174,10 +10174,9 @@ keeps the threshold until the next `meta/compact_member` for the identity.
 A run such a message starts between the try's last read of the member's
 work and Meerkat's step is ended by the step, as `meta/respawn` ends a run
 in flight. The peer that sent the message is told once, by a notice of its
-own runtime, that the member's runtime accepted the message and took it up
-and that it ended before a run finished with it: the member may have
-processed it in part and will not take it up again, so the peer may send it
-again.
+own runtime, with the typed outcome `ended_unfinished`: the member may have
+processed the message in part and will not take it up again, so whether to
+send it again is the sender's to judge.
 
 Two cases leave a member without a seat. The first is a member that was
 retired to take the threshold off and whose seat after the retire is not

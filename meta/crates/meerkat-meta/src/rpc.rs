@@ -575,6 +575,27 @@ pub const WORKGRAPH_ERROR_CODE: i64 = -32000;
 /// with its fields.
 pub const MEMORY_QUARANTINE_REVIEW_REFUSED_CODE: i64 = -32043;
 
+/// JSON-RPC error code `meta/query_events` answers when the event log
+/// refuses the request's cursor instead of answering it short. `data.kind`
+/// says which way: `event_log_history_trimmed` (rows the query could have
+/// selected were dropped after its `after_seq`; or, for a request with
+/// `require_complete` and no cursor, rows of its selection were dropped
+/// before the first row kept) and `event_log_cursor_ahead` (`after_seq` is
+/// past the newest row: the cursor is not of this log). With either kind
+/// `data` carries `after_seq`, `earliest_retained_seq` and `latest_seq`
+/// ([`crate::unified_runtime::EventLogCursorRefusal`]). Keep in sync with
+/// `EventLogHistoryTrimmedError` and `EventLogCursorAheadError` in the
+/// Python and TypeScript SDKs.
+pub const EVENT_LOG_CURSOR_REFUSED_CODE: i64 = -32063;
+
+/// `meta/capabilities.feature_capabilities` name of a gateway that reads
+/// `max_events`, `max_bytes` and `unbounded` in `runtime_options.event_log`,
+/// answers a cursor its event log cannot serve with
+/// [`EVENT_LOG_CURSOR_REFUSED_CODE`], and reads `require_complete` on
+/// `meta/query_events`. A gateway without it ignores those keys and keeps
+/// every event.
+pub(crate) const EVENT_LOG_RETENTION_FEATURE: &str = "event_log_retention";
+
 /// The answer to [`CONSOLE_REVOKE_SESSIONS_METHOD`]: the principal, the fence
 /// (seconds since the epoch) and the earliest `iat` a token of the principal
 /// is accepted with from now on. That is the fence plus the verifier's clock
@@ -3626,6 +3647,19 @@ async fn handle_unified_rpc_json_inner(
                     "mob addressing feature capability refused"
                 ),
             }
+            // The gateway reads how much a declared event log keeps
+            // (`max_events`, `max_bytes`, `unbounded`) and refuses a cursor
+            // the log cannot serve. A client that declared a limit checks
+            // for this: a gateway without it ignores the keys and keeps
+            // every event.
+            match crate::live_contracts::FeatureCapability::new(EVENT_LOG_RETENTION_FEATURE) {
+                Ok(capability) => feature_capabilities.push(capability),
+                Err(error) => tracing::error!(
+                    error,
+                    name = EVENT_LOG_RETENTION_FEATURE,
+                    "event log retention feature capability refused"
+                ),
+            }
             // The gateway serves work orders for this mob (it has a
             // WorkGraph), and says whether its launch carries the applied
             // exchange declaration. A client checks for the first before it
@@ -4261,8 +4295,33 @@ async fn handle_unified_rpc_json_inner(
             let event_mob = event_mob_of(runtime, stored_mob.as_ref()).await;
             query.mob_id = stored_mob.as_ref().map(ToString::to_string);
             query.mob_incarnation = event_mob.as_ref().and_then(|mob| mob.incarnation);
+            // `require_complete` is the request's own key, beside the
+            // query's: a request with no cursor that needs its selection
+            // from the first row on asks to be refused when the start is
+            // gone. A gateway that does not know the key ignores it, and
+            // keeps every event, so its answer is complete.
+            let require_complete = match request.params.get("require_complete") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(require_complete)) => *require_complete,
+                Some(_) => {
+                    return serde_json::to_string(&JsonRpcResponse {
+                        jsonrpc: JSONRPC_VERSION.to_string(),
+                        id: response_id,
+                        result: None,
+                        error: Some(JsonRpcError {
+                            code: -32602,
+                            message: "Invalid params: require_complete must be a boolean"
+                                .to_string(),
+                            data: None,
+                        }),
+                    })
+                    .unwrap_or_else(|_| r#"{"error":"serialization failed"}"#.to_string());
+                }
+            };
+            let options = crate::unified_runtime::EventQueryOptions::new()
+                .with_require_complete(require_complete);
             match runtime.event_log_store() {
-                Some(store) => match store.query(query).await {
+                Some(store) => match store.query_with_options(query, options).await {
                     Ok(mut events) => {
                         events.retain(|event| {
                             row_is_of_the_selection(
@@ -4278,16 +4337,36 @@ async fn handle_unified_rpc_json_inner(
                             error: None,
                         }
                     }
-                    Err(err) => JsonRpcResponse {
-                        jsonrpc: JSONRPC_VERSION.to_string(),
-                        id: response_id,
-                        result: None,
-                        error: Some(JsonRpcError {
-                            code: -32603,
-                            message: format!("query_events failed: {err}"),
-                            data: None,
-                        }),
-                    },
+                    Err(err) => {
+                        // A store that cannot serve the request's cursor
+                        // says so with a typed refusal: the reader is told
+                        // where the log stands, not answered short.
+                        let error = match err
+                            .downcast_ref::<crate::unified_runtime::EventLogCursorRefusal>()
+                        {
+                            Some(refusal) => JsonRpcError {
+                                code: EVENT_LOG_CURSOR_REFUSED_CODE,
+                                message: refusal.to_string(),
+                                data: Some(serde_json::json!({
+                                    "kind": refusal.kind().as_str(),
+                                    "after_seq": refusal.after_seq(),
+                                    "earliest_retained_seq": refusal.earliest_retained_seq(),
+                                    "latest_seq": refusal.latest_seq(),
+                                })),
+                            },
+                            None => JsonRpcError {
+                                code: -32603,
+                                message: format!("query_events failed: {err}"),
+                                data: None,
+                            },
+                        };
+                        JsonRpcResponse {
+                            jsonrpc: JSONRPC_VERSION.to_string(),
+                            id: response_id,
+                            result: None,
+                            error: Some(error),
+                        }
+                    }
                 },
                 None => JsonRpcResponse {
                     jsonrpc: JSONRPC_VERSION.to_string(),

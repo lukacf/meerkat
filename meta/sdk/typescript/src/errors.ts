@@ -223,6 +223,17 @@ export class RpcError extends MetaError {
 export const MOB_EVENTS_STALE_CURSOR_CODE = -32010 as const;
 export const CAPABILITY_UNAVAILABLE_CODE = -32004 as const;
 /**
+ * `meta/query_events` refuses a cursor its event log cannot serve, instead
+ * of answering it short. `data.kind` says which way: rows the query could
+ * have selected were dropped after its `after_seq`, or (with
+ * `require_complete` and no cursor) before the first row kept
+ * ({@link EVENT_LOG_HISTORY_TRIMMED_KIND}); or `after_seq` is past the newest
+ * row, so the cursor is not of this log ({@link EVENT_LOG_CURSOR_AHEAD_KIND}).
+ */
+export const EVENT_LOG_CURSOR_REFUSED_CODE = -32063 as const;
+export const EVENT_LOG_HISTORY_TRIMMED_KIND = "event_log_history_trimmed" as const;
+export const EVENT_LOG_CURSOR_AHEAD_KIND = "event_log_cursor_ahead" as const;
+/**
  * A send named the registered row its input was authored from
  * (`expectedSpecDigest`) and the identity's registered row is no longer that
  * row. Checked before delivery: nothing was submitted.
@@ -584,6 +595,126 @@ export class MobEventsStaleError extends RpcError {
       err.method,
       err.data,
     );
+  }
+}
+
+/**
+ * Raised by `queryEvents` when the event log refuses the query's cursor
+ * instead of answering it short (`-32063`).
+ *
+ * One of its two subclasses is raised: {@link EventLogHistoryTrimmedError}
+ * when rows are missing, and {@link EventLogCursorAheadError} when the
+ * cursor is not of this log. Test for this class
+ * ({@link isEventLogCursorRefusedError}) to handle both. `afterSeq` is the
+ * query's cursor (0 for a query that had none), `earliestRetainedSeq` and
+ * `latestSeq` are the oldest and the newest row the log holds (0 when it
+ * holds none), and `resumeAfterSeq` is the cursor to read on with once the
+ * caller has accepted that rows are missing.
+ */
+export class EventLogCursorRefusedError extends RpcError {
+  constructor(
+    message: string,
+    readonly afterSeq: number,
+    readonly earliestRetainedSeq: number,
+    readonly latestSeq: number,
+    requestId: string,
+    method: string,
+    data?: unknown,
+  ) {
+    super(EVENT_LOG_CURSOR_REFUSED_CODE, message, requestId, method, data);
+    this.name = "EventLogCursorRefusedError";
+  }
+
+  /**
+   * The `afterSeq` to read on with: one below the oldest row the log holds,
+   * so the next query starts at that row.
+   */
+  get resumeAfterSeq(): number {
+    return Math.max(this.earliestRetainedSeq - 1, 0);
+  }
+
+  /**
+   * Reify a `-32063` {@link RpcError} into the typed form its `data.kind`
+   * names. A kind this SDK does not list returns `null`: the error stays
+   * the plain {@link RpcError}.
+   */
+  static fromRpcError(err: RpcError): EventLogCursorRefusedError | null {
+    const payload =
+      typeof err.data === "object" && err.data !== null
+        ? (err.data as Record<string, unknown>)
+        : {};
+    const seq = (key: string): number => {
+      const value = payload[key];
+      return typeof value === "number" && Number.isFinite(value) ? value : 0;
+    };
+    const fields = [
+      err.message,
+      seq("after_seq"),
+      seq("earliest_retained_seq"),
+      seq("latest_seq"),
+      err.requestId,
+      err.method,
+      err.data,
+    ] as const;
+    if (payload.kind === EVENT_LOG_HISTORY_TRIMMED_KIND) {
+      return new EventLogHistoryTrimmedError(...fields);
+    }
+    if (payload.kind === EVENT_LOG_CURSOR_AHEAD_KIND) {
+      return new EventLogCursorAheadError(...fields);
+    }
+    return null;
+  }
+}
+
+/**
+ * Rows the query could have selected are no longer kept.
+ *
+ * The event log keeps its newest rows within its limits. A reader whose
+ * `afterSeq` lies before a dropped row of its selection has lost rows, and
+ * is told so here. So is a query sent with `requireComplete` and no cursor
+ * when rows of its selection were dropped (`afterSeq` is then 0).
+ * `resumeAfterSeq` is one below the oldest row kept: a query with it reads
+ * on from that row.
+ */
+export class EventLogHistoryTrimmedError extends EventLogCursorRefusedError {
+  constructor(
+    message: string,
+    afterSeq: number,
+    earliestRetainedSeq: number,
+    latestSeq: number,
+    requestId: string,
+    method: string,
+    data?: unknown,
+  ) {
+    super(message, afterSeq, earliestRetainedSeq, latestSeq, requestId, method, data);
+    this.name = "EventLogHistoryTrimmedError";
+  }
+}
+
+/**
+ * The query's `afterSeq` is past the newest row of the event log.
+ *
+ * The cursor is not of this log: it was kept from a gateway process that has
+ * since stopped, for one, and the rows that process logged after it are
+ * gone. `resumeAfterSeq` is 0: a query with it reads every row this log
+ * holds.
+ */
+export class EventLogCursorAheadError extends EventLogCursorRefusedError {
+  constructor(
+    message: string,
+    afterSeq: number,
+    earliestRetainedSeq: number,
+    latestSeq: number,
+    requestId: string,
+    method: string,
+    data?: unknown,
+  ) {
+    super(message, afterSeq, earliestRetainedSeq, latestSeq, requestId, method, data);
+    this.name = "EventLogCursorAheadError";
+  }
+
+  get resumeAfterSeq(): number {
+    return 0;
   }
 }
 
@@ -2508,6 +2639,9 @@ export function isRpcError(err: unknown): err is RpcError {
   return (
     candidate.name === "RpcError" ||
     candidate.name === "MobEventsStaleError" ||
+    candidate.name === "EventLogCursorRefusedError" ||
+    candidate.name === "EventLogHistoryTrimmedError" ||
+    candidate.name === "EventLogCursorAheadError" ||
     candidate.name === "CapabilityUnavailableError" ||
     candidate.name === "MemoryBackendUnavailableError" ||
     candidate.name === "ConsoleTimelineReplayUnavailableError" ||
@@ -2527,6 +2661,49 @@ export function isMobEventsStaleError(err: unknown): err is MobEventsStaleError 
     isRpcError(err) &&
     err.code === MOB_EVENTS_STALE_CURSOR_CODE &&
     (err as { name: string }).name === "MobEventsStaleError"
+  );
+}
+
+/**
+ * Structural test for an {@link EventLogCursorRefusedError}, of either kind.
+ * See `isRpcError`.
+ */
+export function isEventLogCursorRefusedError(err: unknown): err is EventLogCursorRefusedError {
+  if (err instanceof EventLogCursorRefusedError) {
+    return true;
+  }
+  if (!isRpcError(err) || err.code !== EVENT_LOG_CURSOR_REFUSED_CODE) {
+    return false;
+  }
+  const name = (err as { name: string }).name;
+  return (
+    name === "EventLogCursorRefusedError" ||
+    name === "EventLogHistoryTrimmedError" ||
+    name === "EventLogCursorAheadError"
+  );
+}
+
+/** Structural test for an {@link EventLogHistoryTrimmedError}. See `isRpcError`. */
+export function isEventLogHistoryTrimmedError(err: unknown): err is EventLogHistoryTrimmedError {
+  if (err instanceof EventLogHistoryTrimmedError) {
+    return true;
+  }
+  return (
+    isRpcError(err) &&
+    err.code === EVENT_LOG_CURSOR_REFUSED_CODE &&
+    (err as { name: string }).name === "EventLogHistoryTrimmedError"
+  );
+}
+
+/** Structural test for an {@link EventLogCursorAheadError}. See `isRpcError`. */
+export function isEventLogCursorAheadError(err: unknown): err is EventLogCursorAheadError {
+  if (err instanceof EventLogCursorAheadError) {
+    return true;
+  }
+  return (
+    isRpcError(err) &&
+    err.code === EVENT_LOG_CURSOR_REFUSED_CODE &&
+    (err as { name: string }).name === "EventLogCursorAheadError"
   );
 }
 

@@ -4902,6 +4902,27 @@ def supports_mob_addressing(capabilities: CapabilitiesResult | list[str] | tuple
     return MOB_ADDRESSING in features
 
 
+EVENT_LOG_RETENTION = "event_log_retention"
+
+
+def supports_event_log_retention(capabilities: CapabilitiesResult | list[str] | tuple[str, ...]) -> bool:
+    """Whether this gateway reads how much a declared event log keeps: its
+    ``feature_capabilities`` name ``"event_log_retention"``.
+
+    Takes a :class:`CapabilitiesResult` or its ``feature_capabilities``. A
+    gateway without it ignores ``max_events``, ``max_bytes`` and
+    ``unbounded`` in the event log declaration and keeps every event, and it
+    never refuses a query's cursor. A launch that declared one of those keys
+    checks this once ``meta/init`` has settled and is refused without it.
+    """
+    features = (
+        capabilities.feature_capabilities
+        if isinstance(capabilities, CapabilitiesResult)
+        else capabilities
+    )
+    return EVENT_LOG_RETENTION in features
+
+
 HOSTED_MOBS = "hosted_mobs"
 
 

@@ -5,14 +5,19 @@
 
 #![allow(clippy::expect_used, clippy::panic)]
 
+use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use crate::unified_runtime::mob_entries_tests::{definition, launch, shut_down};
 use crate::unified_runtime::{
-    EventLogConfig, EventLogStore, EventQuery, PersistedEvent, UnifiedRuntime,
+    EventLogConfig, EventLogCursorRefusal, EventLogCursorRefusalKind, EventLogRetention,
+    EventLogStore, EventQuery, EventQueryOptions, MemoryEventLogStore, NullEventLogStore,
+    PersistedEvent, UnifiedRuntime,
 };
 
 /// The JSON-RPC code `meta/query_events` refuses a reader with whose cursor
@@ -176,4 +181,840 @@ async fn a_reader_behind_the_retained_rows_is_refused_and_told_where_to_read_on(
     assert_eq!(seqs_in(&from_the_oldest), [7, 8, 9, 10]);
     assert_eq!(seqs_in(&kept_up), [10]);
     assert_eq!(seqs_in(&no_cursor), [7, 8, 9, 10]);
+}
+
+/// One row of `member` with the event type `event_type`.
+fn row_of(seq: u64, member: &str, event_type: &str) -> PersistedEvent {
+    PersistedEvent {
+        member_id: Some(member.to_string()),
+        event: crate::types::UnifiedEvent::Agent {
+            agent_id: member.to_string(),
+            event_type: event_type.to_string(),
+            payload: Some(json!({"type": event_type})),
+        },
+        ..row(seq)
+    }
+}
+
+/// A row with no payload, for a log of many rows.
+fn bare_row(seq: u64) -> PersistedEvent {
+    PersistedEvent {
+        event: crate::types::UnifiedEvent::Agent {
+            agent_id: "desk:0".to_string(),
+            event_type: "turn_started".to_string(),
+            payload: None,
+        },
+        ..row(seq)
+    }
+}
+
+/// The time the row `seq` carries.
+fn time_of(seq: u64) -> u64 {
+    row(seq).timestamp_ms
+}
+
+/// A store that keeps `max_events` rows and has no byte limit.
+fn keeping(max_events: usize) -> MemoryEventLogStore {
+    MemoryEventLogStore::new(
+        EventLogRetention::unbounded()
+            .with_max_events(NonZeroUsize::new(max_events).expect("a positive limit")),
+    )
+}
+
+async fn append(store: &dyn EventLogStore, rows: Vec<PersistedEvent>) {
+    store
+        .append_batch(rows)
+        .await
+        .expect("the store takes the rows");
+}
+
+/// A query that asks for a complete answer.
+fn complete() -> EventQueryOptions {
+    EventQueryOptions::new().with_require_complete(true)
+}
+
+/// The sequence numbers of the rows `store` answers `query` under
+/// `options`.
+async fn seqs_with(
+    store: &dyn EventLogStore,
+    query: EventQuery,
+    options: EventQueryOptions,
+) -> Vec<u64> {
+    store
+        .query_with_options(query, options)
+        .await
+        .expect("the store answers the query")
+        .into_iter()
+        .map(|row| row.seq)
+        .collect()
+}
+
+/// What `store` refuses `query` with.
+async fn refusal_of(
+    store: &dyn EventLogStore,
+    query: EventQuery,
+    options: EventQueryOptions,
+) -> EventLogCursorRefusal {
+    let refused = store
+        .query_with_options(query, options)
+        .await
+        .expect_err("the store refuses the query");
+    *refused
+        .downcast_ref::<EventLogCursorRefusal>()
+        .expect("the refusal is typed")
+}
+
+fn after(after_seq: u64) -> EventQuery {
+    EventQuery {
+        after_seq: Some(after_seq),
+        ..EventQuery::default()
+    }
+}
+
+fn of_member(member: &str, after_seq: Option<u64>) -> EventQuery {
+    EventQuery {
+        member_id: Some(member.to_string()),
+        after_seq,
+        ..EventQuery::default()
+    }
+}
+
+/// Six rows of a busy member, one of a quiet member, two more of the busy
+/// one, in a store that keeps four: it holds seq 6 to 9, and the five rows
+/// it dropped are all the busy member's.
+async fn a_log_that_dropped_rows_of_one_member() -> MemoryEventLogStore {
+    let store = keeping(4);
+    let mut log: Vec<PersistedEvent> = (1..=6)
+        .map(|seq| row_of(seq, "busy:0", "text_delta"))
+        .collect();
+    log.push(row_of(7, "quiet:0", "text_delta"));
+    log.extend((8..=9).map(|seq| row_of(seq, "busy:0", "text_delta")));
+    append(&store, log).await;
+    store
+}
+
+/// A memory event log declared with `max_bytes` holds its newest rows
+/// within that many bytes as it counts them, and a row counts at least what
+/// its payload holds. Its newest row stays even when that row alone is over
+/// the limit.
+#[tokio::test]
+async fn a_memory_event_log_keeps_its_rows_within_its_byte_limit() {
+    let store = declared(json!({"storage": "memory", "max_bytes": 20_000}));
+    append(store.as_ref(), rows(1..=100)).await;
+    let kept = seqs_of(store.as_ref(), EventQuery::default()).await;
+    assert!(
+        (2..100).contains(&kept.len()),
+        "a log of 20,000 bytes holds {} of 100 small rows",
+        kept.len()
+    );
+    assert_eq!(
+        kept,
+        (101 - kept.len() as u64..=100).collect::<Vec<u64>>(),
+        "the rows kept are not the newest ones"
+    );
+
+    let heavy = declared(json!({"storage": "memory", "max_bytes": 25_000}));
+    let big = |seq: u64| PersistedEvent {
+        event: crate::types::UnifiedEvent::Agent {
+            agent_id: "desk:0".to_string(),
+            event_type: "text_complete".to_string(),
+            payload: Some(json!({"type": "text_complete", "content": "x".repeat(10_000)})),
+        },
+        ..row(seq)
+    };
+    append(heavy.as_ref(), vec![big(1), big(2), big(3)]).await;
+    assert_eq!(
+        seqs_of(heavy.as_ref(), EventQuery::default()).await,
+        [2, 3],
+        "three rows of 10,000 characters each do not fit in 25,000 bytes, two do"
+    );
+
+    let tiny = declared(json!({"storage": "memory", "max_bytes": 1}));
+    append(tiny.as_ref(), rows(1..=3)).await;
+    assert_eq!(
+        seqs_of(tiny.as_ref(), EventQuery::default()).await,
+        [3],
+        "the newest row stays, whatever it weighs"
+    );
+}
+
+/// A declaration that names no limit is bounded: it keeps the default
+/// number of rows, and a reader behind them is refused.
+#[tokio::test]
+async fn a_memory_event_log_that_names_no_limit_keeps_the_default_number_of_rows() {
+    let store = declared(json!({"storage": "memory"}));
+    let limit = EventLogRetention::DEFAULT_MAX_EVENTS as u64;
+    append(store.as_ref(), (1..=limit + 5).map(bare_row).collect()).await;
+
+    let oldest = EventQuery {
+        limit: Some(1),
+        ..EventQuery::default()
+    };
+    assert_eq!(seqs_of(store.as_ref(), oldest).await, [6]);
+    assert_eq!(
+        seqs_of(store.as_ref(), after(limit + 3)).await,
+        [limit + 4, limit + 5]
+    );
+    assert_eq!(
+        refusal_of(store.as_ref(), after(2), EventQueryOptions::new()).await,
+        EventLogCursorRefusal::history_trimmed(2, 6, limit + 5)
+    );
+}
+
+/// `unbounded: true` is the log as it was before it had limits: every row
+/// is kept, and a reader however far behind is answered.
+#[tokio::test]
+async fn an_unbounded_memory_event_log_keeps_every_row_and_refuses_no_reader() {
+    let store = declared(json!({"storage": "memory", "unbounded": true}));
+    let appended = EventLogRetention::DEFAULT_MAX_EVENTS as u64 + 1_000;
+    append(store.as_ref(), (1..=appended).map(bare_row).collect()).await;
+
+    let first_two = |after_seq: Option<u64>| EventQuery {
+        after_seq,
+        limit: Some(2),
+        ..EventQuery::default()
+    };
+    assert_eq!(seqs_of(store.as_ref(), first_two(None)).await, [1, 2]);
+    assert_eq!(seqs_of(store.as_ref(), first_two(Some(1))).await, [2, 3]);
+    assert_eq!(
+        seqs_with(store.as_ref(), first_two(None), complete()).await,
+        [1, 2],
+        "a log that dropped nothing answers a query that asks for a complete answer"
+    );
+    assert_eq!(
+        seqs_of(store.as_ref(), after(appended - 2)).await,
+        [appended - 1, appended]
+    );
+}
+
+/// A batch the store took and is sent again is kept once, a batch that
+/// repeats rows and adds rows adds the new rows, and a row the store holds
+/// is the same row under another sequence number: the store goes by the
+/// row's id.
+#[tokio::test]
+async fn a_batch_sent_again_is_kept_once() {
+    let store = declared(json!({"storage": "memory"}));
+    append(store.as_ref(), rows(1..=3)).await;
+    append(store.as_ref(), rows(1..=3)).await;
+    assert_eq!(
+        seqs_of(store.as_ref(), EventQuery::default()).await,
+        [1, 2, 3]
+    );
+
+    append(store.as_ref(), rows(1..=5)).await;
+    assert_eq!(
+        seqs_of(store.as_ref(), EventQuery::default()).await,
+        [1, 2, 3, 4, 5]
+    );
+
+    let renumbered = PersistedEvent { seq: 9, ..row(2) };
+    append(store.as_ref(), vec![renumbered]).await;
+    assert_eq!(
+        seqs_of(store.as_ref(), EventQuery::default()).await,
+        [1, 2, 3, 4, 5]
+    );
+}
+
+/// A row the store dropped and is sent again is not kept again.
+#[tokio::test]
+async fn a_dropped_row_sent_again_is_not_kept_again() {
+    let store = keeping(4);
+    append(&store, rows(1..=10)).await;
+    append(&store, rows(5..=8)).await;
+    assert_eq!(seqs_of(&store, EventQuery::default()).await, [7, 8, 9, 10]);
+}
+
+/// A refusal means a loss. The reader of a member whose rows are all still
+/// held is answered while another member's rows are dropped; the reader of
+/// the member that lost rows, and a reader of every member, are refused
+/// from before the newest dropped row and answered from it on.
+#[tokio::test]
+async fn the_reader_of_a_member_that_lost_no_row_is_answered() {
+    let store = a_log_that_dropped_rows_of_one_member().await;
+
+    assert_eq!(seqs_of(&store, of_member("quiet:0", Some(2))).await, [7]);
+    assert_eq!(
+        refusal_of(
+            &store,
+            of_member("busy:0", Some(2)),
+            EventQueryOptions::new()
+        )
+        .await,
+        EventLogCursorRefusal::history_trimmed(2, 6, 9)
+    );
+    assert_eq!(
+        refusal_of(&store, after(2), EventQueryOptions::new()).await,
+        EventLogCursorRefusal::history_trimmed(2, 6, 9)
+    );
+    assert_eq!(
+        refusal_of(
+            &store,
+            of_member("busy:0", Some(4)),
+            EventQueryOptions::new()
+        )
+        .await,
+        EventLogCursorRefusal::history_trimmed(4, 6, 9),
+        "a reader at seq 4 lost the busy member's row 5"
+    );
+    assert_eq!(
+        seqs_of(&store, of_member("busy:0", Some(5))).await,
+        [6, 8, 9],
+        "a reader at the newest dropped row lost nothing"
+    );
+}
+
+/// The same for a mob: the reader of a mob of the host whose rows are all
+/// still held is answered while rows of the launch selection are dropped.
+#[tokio::test]
+async fn the_reader_of_a_mob_that_lost_no_row_is_answered() {
+    let store = keeping(3);
+    let incarnation = meerkat_core::service::MobIncarnationId::mint();
+    let mut log = rows(1..=4);
+    log.push(PersistedEvent {
+        mob_id: Some("side-mob".into()),
+        mob_incarnation: Some(incarnation),
+        ..row(5)
+    });
+    log.extend(rows(6..=7));
+    append(&store, log).await;
+
+    let of_the_side_mob = EventQuery {
+        mob_id: Some("side-mob".to_string()),
+        mob_incarnation: Some(incarnation),
+        after_seq: Some(1),
+        ..EventQuery::default()
+    };
+    assert_eq!(seqs_of(&store, of_the_side_mob).await, [5]);
+    assert_eq!(
+        refusal_of(&store, after(1), EventQueryOptions::new()).await,
+        EventLogCursorRefusal::history_trimmed(1, 5, 7)
+    );
+}
+
+/// The same for event types: a reader of types none of whose rows were
+/// dropped is answered. A query that names a member and event types is
+/// judged by the two separately, so it can be refused although no row of
+/// both was dropped: it errs towards the refusal, never towards a short
+/// answer.
+#[tokio::test]
+async fn a_reader_of_event_types_that_lost_no_row_is_answered() {
+    let store = keeping(2);
+    append(
+        &store,
+        vec![
+            row_of(1, "a:0", "text_delta"),
+            row_of(2, "b:0", "run_completed"),
+            row_of(3, "a:0", "text_delta"),
+            row_of(4, "a:0", "run_completed"),
+            row_of(5, "b:0", "text_delta"),
+        ],
+    )
+    .await;
+    let of_types = |types: &[&str], member: Option<&str>, after_seq: u64| EventQuery {
+        event_types: types.iter().map(ToString::to_string).collect(),
+        member_id: member.map(str::to_string),
+        after_seq: Some(after_seq),
+        ..EventQuery::default()
+    };
+
+    // No row of this type was ever dropped.
+    assert_eq!(
+        seqs_of(&store, of_types(&["tool_call_requested"], None, 1)).await,
+        Vec::<u64>::new()
+    );
+    // The dropped row 2 was a `run_completed` row.
+    assert_eq!(
+        refusal_of(
+            &store,
+            of_types(&["run_completed"], None, 1),
+            EventQueryOptions::new()
+        )
+        .await,
+        EventLogCursorRefusal::history_trimmed(1, 4, 5)
+    );
+    assert_eq!(
+        seqs_of(&store, of_types(&["run_completed"], None, 2)).await,
+        [4]
+    );
+    // Member `a` lost text deltas only, and its `run_completed` row is
+    // held; member `b` lost the `run_completed` row 2. Judged separately,
+    // the query of `a`'s `run_completed` rows is refused before row 2.
+    assert_eq!(
+        refusal_of(
+            &store,
+            of_types(&["run_completed"], Some("a:0"), 1),
+            EventQueryOptions::new()
+        )
+        .await,
+        EventLogCursorRefusal::history_trimmed(1, 4, 5)
+    );
+    assert_eq!(
+        seqs_of(&store, of_types(&["run_completed"], Some("a:0"), 2)).await,
+        [4]
+    );
+}
+
+/// The store keeps a bounded number of drop marks. A reader whose member's
+/// mark was forgotten is judged by a mark at or above it: it is refused,
+/// never answered as if its member had lost nothing. A member whose mark is
+/// kept is judged by its own.
+#[tokio::test]
+async fn a_reader_whose_drop_mark_was_forgotten_is_refused_not_answered_short() {
+    let store = keeping(10);
+    let member = |seq: u64| format!("member-{seq}:0");
+    append(
+        &store,
+        (1..=12_000)
+            .map(|seq| row_of(seq, &member(seq), "text_delta"))
+            .collect(),
+    )
+    .await;
+
+    // Member 2's only row was dropped long ago, with thousands of marks
+    // after its own.
+    assert_eq!(
+        refusal_of(
+            &store,
+            of_member(&member(2), Some(1)),
+            EventQueryOptions::new()
+        )
+        .await
+        .kind(),
+        EventLogCursorRefusalKind::HistoryTrimmed
+    );
+    // A member the log never held a row of cannot be told from it.
+    assert_eq!(
+        refusal_of(
+            &store,
+            of_member("nobody:0", Some(1)),
+            EventQueryOptions::new()
+        )
+        .await
+        .kind(),
+        EventLogCursorRefusalKind::HistoryTrimmed
+    );
+    // Member 11990's row was the last one dropped: its mark is kept.
+    assert_eq!(
+        refusal_of(
+            &store,
+            of_member(&member(11_990), Some(11_989)),
+            EventQueryOptions::new()
+        )
+        .await,
+        EventLogCursorRefusal::history_trimmed(11_989, 11_991, 12_000)
+    );
+    assert_eq!(
+        seqs_of(&store, of_member(&member(11_995), Some(11_990))).await,
+        [11_995]
+    );
+}
+
+/// A query with no cursor, and one with the cursor 0, claim to have seen
+/// nothing: they are answered the rows the log holds. With
+/// `require_complete` such a query is refused when rows of its selection
+/// were dropped, as a reader at the origin; it is answered when only other
+/// selections lost rows, and by a log that dropped nothing.
+#[tokio::test]
+async fn a_query_with_no_cursor_is_answered_unless_it_asks_for_a_complete_answer() {
+    let store = a_log_that_dropped_rows_of_one_member().await;
+
+    assert_eq!(seqs_of(&store, EventQuery::default()).await, [6, 7, 8, 9]);
+    assert_eq!(seqs_of(&store, after(0)).await, [6, 7, 8, 9]);
+    assert_eq!(
+        refusal_of(&store, EventQuery::default(), complete()).await,
+        EventLogCursorRefusal::history_trimmed(0, 6, 9)
+    );
+    assert_eq!(
+        refusal_of(&store, after(0), complete()).await,
+        EventLogCursorRefusal::history_trimmed(0, 6, 9)
+    );
+    assert_eq!(
+        refusal_of(&store, of_member("busy:0", None), complete()).await,
+        EventLogCursorRefusal::history_trimmed(0, 6, 9)
+    );
+    assert_eq!(
+        seqs_with(&store, of_member("quiet:0", None), complete()).await,
+        [7],
+        "the quiet member's rows are all held: its complete answer is its row"
+    );
+
+    let whole = keeping(100);
+    append(&whole, rows(1..=5)).await;
+    assert_eq!(
+        seqs_with(&whole, EventQuery::default(), complete()).await,
+        [1, 2, 3, 4, 5]
+    );
+}
+
+/// A query whose time window starts after the latest time a dropped row
+/// carries lost nothing, with a cursor and without; a window that starts at
+/// that time held the dropped row.
+#[tokio::test]
+async fn a_window_that_starts_after_the_newest_dropped_row_lost_nothing() {
+    let store = keeping(4);
+    append(&store, rows(1..=10)).await;
+    // Rows 1 to 6 were dropped; row 6 carries the latest time of them.
+    let since = |seq: u64, after_seq: Option<u64>| EventQuery {
+        since_ms: Some(time_of(seq)),
+        after_seq,
+        ..EventQuery::default()
+    };
+
+    assert_eq!(
+        seqs_with(&store, since(7, None), complete()).await,
+        [7, 8, 9, 10]
+    );
+    assert_eq!(
+        refusal_of(&store, since(6, None), complete()).await,
+        EventLogCursorRefusal::history_trimmed(0, 7, 10)
+    );
+    assert_eq!(seqs_of(&store, since(7, Some(2))).await, [7, 8, 9, 10]);
+    assert_eq!(
+        refusal_of(&store, since(6, Some(2)), EventQueryOptions::new()).await,
+        EventLogCursorRefusal::history_trimmed(2, 7, 10)
+    );
+}
+
+/// A cursor past the newest row is not a cursor of this log: it is refused,
+/// in an empty log too. A reader at the newest row has kept up and is
+/// answered no row. The refusals say where a reader reads on.
+#[tokio::test]
+async fn a_cursor_past_the_newest_row_is_refused_as_not_of_this_log() {
+    let store = keeping(4);
+    assert_eq!(
+        refusal_of(&store, after(3), EventQueryOptions::new()).await,
+        EventLogCursorRefusal::cursor_ahead(3, 0, 0)
+    );
+    assert_eq!(
+        seqs_of(&store, EventQuery::default()).await,
+        Vec::<u64>::new()
+    );
+
+    append(&store, rows(1..=10)).await;
+    assert_eq!(seqs_of(&store, after(10)).await, Vec::<u64>::new());
+    let ahead = refusal_of(&store, after(11), EventQueryOptions::new()).await;
+    assert_eq!(ahead, EventLogCursorRefusal::cursor_ahead(11, 7, 10));
+    assert_eq!(ahead.kind().as_str(), "event_log_cursor_ahead");
+    assert_eq!(ahead.resume_after_seq(), 0);
+
+    let behind = refusal_of(&store, after(2), EventQueryOptions::new()).await;
+    assert_eq!(behind.kind().as_str(), "event_log_history_trimmed");
+    assert_eq!(behind.resume_after_seq(), 6);
+    assert_eq!(
+        seqs_of(&store, after(behind.resume_after_seq())).await,
+        [7, 8, 9, 10]
+    );
+}
+
+/// A row that arrives below the rows the store dropped is not kept, and the
+/// reader of its member is told that a row of its selection is gone.
+#[tokio::test]
+async fn a_row_that_arrives_below_the_dropped_rows_is_not_kept_and_its_reader_is_told() {
+    let store = keeping(4);
+    append(
+        &store,
+        (1..=10)
+            .map(|seq| row_of(seq, "busy:0", "text_delta"))
+            .collect(),
+    )
+    .await;
+    assert_eq!(
+        seqs_of(&store, of_member("late:0", Some(2))).await,
+        Vec::<u64>::new(),
+        "a member that lost nothing is answered"
+    );
+
+    let late = PersistedEvent {
+        id: "evt-late".to_string(),
+        ..row_of(5, "late:0", "text_delta")
+    };
+    append(&store, vec![late]).await;
+
+    assert_eq!(seqs_of(&store, EventQuery::default()).await, [7, 8, 9, 10]);
+    assert_eq!(
+        refusal_of(
+            &store,
+            of_member("late:0", Some(2)),
+            EventQueryOptions::new()
+        )
+        .await,
+        EventLogCursorRefusal::history_trimmed(2, 7, 10)
+    );
+}
+
+/// A query lets go of the log before it copies its answer: an append that
+/// arrives between the two is taken at once.
+#[tokio::test]
+async fn an_append_does_not_wait_for_a_query_to_copy_its_answer() {
+    let store = Arc::new(keeping(1_000));
+    append(store.as_ref(), rows(1..=100)).await;
+
+    let appended_meanwhile = Arc::new(AtomicBool::new(false));
+    {
+        let store = Arc::clone(&store);
+        let appended_meanwhile = Arc::clone(&appended_meanwhile);
+        crate::unified_runtime::memory_event_log::in_tests::before_next_copy(move || {
+            let (done, appended) = std::sync::mpsc::channel();
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("a runtime for the append");
+                runtime
+                    .block_on(store.append_batch(rows(101..=110)))
+                    .expect("the store takes the rows");
+                let _ = done.send(());
+            });
+            // The query stands between selecting its rows and copying them.
+            appended_meanwhile.store(
+                appended.recv_timeout(Duration::from_secs(20)).is_ok(),
+                Ordering::SeqCst,
+            );
+        });
+    }
+
+    let answered = seqs_of(store.as_ref(), EventQuery::default()).await;
+
+    assert!(
+        appended_meanwhile.load(Ordering::SeqCst),
+        "an append waited for a query that had selected its rows and not yet copied them"
+    );
+    assert_eq!(answered, (1..=100).collect::<Vec<u64>>());
+    assert_eq!(
+        seqs_of(store.as_ref(), after(100)).await,
+        (101..=110).collect::<Vec<u64>>()
+    );
+}
+
+/// A panic while the log's lock is held does not end the log: it takes rows
+/// and answers queries afterwards.
+#[tokio::test]
+async fn a_panic_under_the_logs_lock_does_not_end_the_log() {
+    let store = keeping(4);
+    append(&store, rows(1..=2)).await;
+    store.panic_under_the_lock_in_tests();
+    append(&store, rows(3..=3)).await;
+    assert_eq!(seqs_of(&store, EventQuery::default()).await, [1, 2, 3]);
+}
+
+/// The store that keeps no event answers no row, to a query that asks for a
+/// complete answer too: a host that declared it has no log to be complete.
+#[tokio::test]
+async fn the_null_event_log_answers_no_row_to_a_query_that_asks_for_a_complete_answer() {
+    let store = NullEventLogStore;
+    append(&store, rows(1..=3)).await;
+    assert_eq!(
+        seqs_with(&store, EventQuery::default(), complete()).await,
+        Vec::<u64>::new()
+    );
+}
+
+/// A declaration the gateway cannot honour is refused, not read as "no
+/// limit": a limit that is not a positive integer, a flag that is not a
+/// boolean, `unbounded` beside a limit, and a limit on the store that keeps
+/// nothing.
+#[test]
+fn a_declaration_the_gateway_cannot_honour_is_refused() {
+    for (declaration, said) in [
+        (
+            json!({"storage": "memory", "max_events": 0}),
+            "max_events must be a positive integer",
+        ),
+        (
+            json!({"storage": "memory", "max_events": "many"}),
+            "max_events must be a positive integer",
+        ),
+        (
+            json!({"storage": "memory", "max_events": 1.5}),
+            "max_events must be a positive integer",
+        ),
+        (
+            json!({"storage": "memory", "max_events": null}),
+            "max_events must be a positive integer",
+        ),
+        (
+            json!({"storage": "memory", "max_bytes": 0}),
+            "max_bytes must be a positive integer",
+        ),
+        (
+            json!({"storage": "memory", "max_bytes": -1}),
+            "max_bytes must be a positive integer",
+        ),
+        (
+            json!({"storage": "memory", "unbounded": "yes"}),
+            "unbounded must be a boolean",
+        ),
+        (
+            json!({"storage": "memory", "unbounded": true, "max_events": 10}),
+            "cannot be combined with max_events or max_bytes",
+        ),
+        (
+            json!({"storage": "memory", "unbounded": true, "max_bytes": 10}),
+            "cannot be combined with max_events or max_bytes",
+        ),
+        (
+            json!({"storage": "null", "max_events": 10}),
+            "keeps no event and takes no max_events, max_bytes or unbounded (found: max_events)",
+        ),
+        (
+            json!({"storage": "null", "unbounded": false}),
+            "keeps no event and takes no max_events, max_bytes or unbounded (found: unbounded)",
+        ),
+    ] {
+        let refused = crate::rpc_gateway::declared_event_log_store_in_tests(&declaration)
+            .err()
+            .unwrap_or_else(|| panic!("the gateway takes {declaration}"));
+        assert!(refused.contains(said), "{declaration}: {refused}");
+    }
+}
+
+/// `unbounded: false` says what a declaration without the key says.
+#[tokio::test]
+async fn unbounded_false_is_the_declaration_without_the_key() {
+    let store = declared(json!({"storage": "memory", "unbounded": false, "max_events": 2}));
+    append(store.as_ref(), rows(1..=5)).await;
+    assert_eq!(seqs_of(store.as_ref(), EventQuery::default()).await, [4, 5]);
+}
+
+/// The durability census names what the declared event log keeps, and the
+/// keys of the declaration the gateway did not read. Such a key is not
+/// refused: a declaration an earlier gateway took stays a launch.
+#[test]
+fn the_census_names_what_the_declared_event_log_keeps() {
+    let census = |declaration: Value| {
+        crate::rpc_gateway::event_log_census_in_tests(&declaration)
+            .unwrap_or_else(|refused| panic!("the gateway refuses {declaration}: {refused}"))
+    };
+
+    let stock = census(json!({"storage": "memory"}));
+    assert!(
+        stock.contains(&format!(
+            "'memory' keeps the newest events, at most {} events (max_events) and {} bytes \
+             (max_bytes)",
+            EventLogRetention::DEFAULT_MAX_EVENTS,
+            EventLogRetention::DEFAULT_MAX_BYTES
+        )),
+        "{stock}"
+    );
+    assert!(!stock.contains("keys not read"), "{stock}");
+
+    let declared = census(json!({"storage": "in_memory", "max_events": 10, "max_bytes": 4096}));
+    assert!(
+        declared.contains("at most 10 events (max_events) and 4096 bytes (max_bytes)"),
+        "{declared}"
+    );
+
+    let unbounded = census(json!({"storage": "memory", "unbounded": true}));
+    assert!(
+        unbounded.contains("'memory' keeps every event, with no size limit"),
+        "{unbounded}"
+    );
+
+    let null = census(json!({"storage": "null"}));
+    assert!(null.contains("'null' drops events explicitly"), "{null}");
+
+    let with_other_keys = census(json!({"storage": "memory", "retention_days": 7, "mode": "ring"}));
+    assert!(
+        with_other_keys.ends_with("; keys not read: mode, retention_days"),
+        "{with_other_keys}"
+    );
+}
+
+/// A gateway that does not know `require_complete` reads the request into
+/// its query alone: the key is ignored, not refused. Such a gateway keeps
+/// every event, so the answer it gives is complete.
+#[test]
+fn a_request_with_the_completeness_key_reads_as_the_query_without_it() {
+    let read: EventQuery =
+        serde_json::from_value(json!({"after_seq": 3, "limit": 2, "require_complete": true}))
+            .expect("a query with a key the type does not know is read");
+    assert_eq!(read.after_seq, Some(3));
+    assert_eq!(read.limit, Some(2));
+}
+
+/// The stdio dispatch answers both refusals typed, honours
+/// `require_complete`, refuses a value of it that is no boolean, and names
+/// the feature a client checks for before it declares a limit.
+#[tokio::test]
+async fn the_dispatch_answers_a_cursor_ahead_and_a_complete_answer_that_is_gone() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (mut host, _sessions) = launch(&temp, definition("event-log-complete")).await;
+    host.start_event_log(EventLogConfig {
+        store: declared(json!({"storage": "memory", "max_events": 4})),
+        filter: None,
+        batch_size: 1,
+        flush_interval: Duration::from_millis(50),
+    });
+    host.event_log_store()
+        .expect("the host has an event log")
+        .append_batch(rows(1..=10))
+        .await
+        .expect("the store takes the rows");
+
+    let ahead = stdio(&host, "meta/query_events", json!({"after_seq": 11})).await;
+    let complete_asked = stdio(
+        &host,
+        "meta/query_events",
+        json!({"require_complete": true}),
+    )
+    .await;
+    let origin = stdio(&host, "meta/query_events", json!({"after_seq": 0})).await;
+    let not_asked = stdio(
+        &host,
+        "meta/query_events",
+        json!({"require_complete": false}),
+    )
+    .await;
+    let of_another_member = stdio(
+        &host,
+        "meta/query_events",
+        json!({"require_complete": true, "member_id": "other:0"}),
+    )
+    .await;
+    let no_boolean = stdio(
+        &host,
+        "meta/query_events",
+        json!({"require_complete": "yes"}),
+    )
+    .await;
+    let capabilities = stdio(&host, "meta/capabilities", json!({})).await;
+    shut_down(&host, &[]).await;
+
+    assert_eq!(ahead["error"]["code"], json!(HISTORY_TRIMMED), "{ahead}");
+    assert_eq!(
+        ahead["error"]["data"],
+        json!({
+            "kind": "event_log_cursor_ahead",
+            "after_seq": 11,
+            "earliest_retained_seq": 7,
+            "latest_seq": 10,
+        }),
+        "{ahead}"
+    );
+    assert_eq!(
+        complete_asked["error"]["code"],
+        json!(HISTORY_TRIMMED),
+        "{complete_asked}"
+    );
+    assert_eq!(
+        complete_asked["error"]["data"],
+        json!({
+            "kind": "event_log_history_trimmed",
+            "after_seq": 0,
+            "earliest_retained_seq": 7,
+            "latest_seq": 10,
+        }),
+        "{complete_asked}"
+    );
+    assert_eq!(seqs_in(&origin), [7, 8, 9, 10]);
+    assert_eq!(seqs_in(&not_asked), [7, 8, 9, 10]);
+    assert_eq!(seqs_in(&of_another_member), Vec::<u64>::new());
+    assert_eq!(no_boolean["error"]["code"], json!(-32602), "{no_boolean}");
+    let listed = capabilities["result"]["feature_capabilities"]
+        .as_array()
+        .expect("feature capabilities")
+        .iter()
+        .filter(|name| name.as_str() == Some("event_log_retention"))
+        .count();
+    assert_eq!(listed, 1, "{capabilities}");
 }

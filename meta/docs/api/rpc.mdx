@@ -704,6 +704,7 @@ holds none, the refusal is the `-32602` with
 | `-32048` | A mob announcement method names a subscription, delivery, source or mob that does not exist here. `AnnouncementNotFoundError` in both SDKs. | `{kind: "unknown_subscription"}`, `{kind: "unknown_delivery"}`, `{kind: "unknown_source"}` or `{kind: "unknown_mob", mobs}` |
 | `-32060` | A refusal of the work order exchange methods (`meta/workgraph/exchanges/apply` and `get`; see [Work order methods](#work-order-methods)). Every kind but `exchange_outcome_not_known` says that nothing changed. | `{kind, detail, ...}`; `kind` is `exchange_apply_refused` (with `refusal`: `older_revision`, `other_content`, `too_many_withdrawn` or `route_not_served`), `exchange_declaration_invalid`, `exchange_declaration_unreadable`, `exchange_candidate_launch`, `exchange_records_keep_nothing`, `exchange_not_recorded` or `exchange_outcome_not_known` (with `pending`) |
 | `-32061` | A work order refusal on `meta/workgraph/orders/*`: one code for every refusal, relayed from Core as it is. The refused input wrote nothing of its own. | `{kind, ...}`: `kind` is Core's refusal code (`authority_not_live`, `order_not_found`, `stale_order_version`, ...; see [Errors of the work order methods](#errors-of-the-work-order-methods)) and the other members are the refusal's own fields |
+| `-32063` | From 0.9.23. `meta/query_events` refused the request's cursor instead of answering it short (see [`meta/query_events`](#meta%2Fquery_events)). `event_log_history_trimmed`: rows the request could have selected were dropped after its `after_seq`, or, for a request with `require_complete` and no cursor, before the first row the log holds. `event_log_cursor_ahead`: `after_seq` is past the newest row, so the cursor is not of this log. `EventLogHistoryTrimmedError` and `EventLogCursorAheadError` in both SDKs, each an `EventLogCursorRefusedError` (`EVENT_LOG_CURSOR_REFUSED_CODE`). | `{kind, after_seq, earliest_retained_seq, latest_seq}` |
 
 A send to an identity whose host governs its input answers its host's refusal
 as `-32603` with
@@ -11105,9 +11106,10 @@ The method answers rows only on a host that was started with an event log.
 The SDK gateway ingests events when it is launched with
 `runtime_options.event_log` (see
 [Configuration](/reference/configuration)): `storage: "memory"` keeps the
-rows in the gateway process, with no size limit; `storage: "null"` ingests
-and drops them, so every query is answered no row. Without the option
-nothing is ingested, and the method answers the result
+newest rows in the gateway process, within a number of rows and a number of
+bytes (see **What the log keeps** below); `storage: "null"` ingests and
+drops them, so every query is answered no row. Without the option nothing is
+ingested, and the method answers the result
 `{"status": "no_event_log_configured", "events": []}`, which is not an
 error.
 
@@ -11116,7 +11118,8 @@ error.
 |-------|------|----------|-------------|
 | `mob_id` | `string` | no | The addressing id (see [Addressing a mob](#addressing-a-mob)): the mob whose rows are selected. Without it, the launch mob's rows and those of the mobs its members created. |
 | `member_id` | `string` | no | Rows of one agent. It is matched exactly against a row's `member_id`, the projected agent id, which can end in a generation suffix (for example `desk:0`). Unlike the `agent_id` of `meta/events/subscribe`, a bare alias does not match a suffixed id. |
-| `after_seq` | `integer` | no | Exclusive cursor: only rows whose `seq` is greater. |
+| `after_seq` | `integer` | no | Exclusive cursor: only rows whose `seq` is greater. A cursor of 1 or more that the log cannot serve is refused, not answered short (see **A reader behind the rows kept** and **A cursor that is not of this log** below). No cursor, and the cursor 0, are answered the rows the log holds. |
+| `require_complete` | `boolean` | no | From 0.9.23. Refuse the request, instead of answering the rows that are left, when rows of its selection were dropped before the first row the log holds (see **From the first row on** below). A gateway that does not know the key ignores it. |
 | `limit` | `integer` | no | At most this many rows, lowest `seq` first. The mob is selected before the limit cuts the answer. |
 | `since_ms` | `integer` | no | Only rows whose `timestamp_ms` is this or later. |
 | `until_ms` | `integer` | no | Only rows whose `timestamp_ms` is earlier than this. |
@@ -11164,6 +11167,68 @@ of one `session_id` between a `run_started` and the next `run_completed` or
 stream it writes one row of `event_type` `stream_truncated`; the events of
 the gap are not in the log.
 
+**What the log keeps.** From 0.9.23 the `memory` log keeps its newest rows
+within two limits: `max_events` rows (50,000 unless the launch names another
+number) and `max_bytes` bytes (67,108,864, which is 64 MiB, unless it names
+another). An append that takes the log over a limit drops its oldest rows
+until it is within both; the newest row is always kept. The bytes are
+counted as the gateway holds a row in memory, which is several times the
+row's JSON: a short text delta row of about 430 bytes of JSON counts about
+1,400. A launch with `unbounded: true` keeps every row until the gateway
+stops, as every gateway before 0.9.23 did. A gateway that bounds its log
+lists the feature capability `event_log_retention` in `meta/capabilities`;
+one that does not list it keeps every row, ignores `max_events`,
+`max_bytes`, `unbounded` and `require_complete`, and never answers `-32063`.
+
+**A reader behind the rows kept.** A reader that pages with `after_seq` can
+fall behind a busy log. It is told, not answered short: a request whose
+`after_seq` is 1 or more is refused with JSON-RPC `-32063` when a row it
+could have selected was dropped after its cursor. The error's `data` is
+`{"kind": "event_log_history_trimmed", "after_seq", "earliest_retained_seq",
+"latest_seq"}`: the request's cursor, and the `seq` of the oldest and of the
+newest row the log holds. The reader has lost rows. It reads on with
+`after_seq` set to `earliest_retained_seq - 1`, which starts at the oldest
+row kept.
+
+What a request could have selected is judged by its mob, its `member_id` and
+its `event_types`: the reader of one agent is not refused because another
+agent's rows were dropped. Two judgements err towards the refusal. A request
+that names both `member_id` and `event_types` is judged by each alone, so it
+can be refused although no row of both was dropped. And the gateway
+remembers the newest dropped row of a bounded number of agents and event
+types; a request for one it no longer remembers is judged by a row at or
+after that one. A refusal can therefore come without a loss; an answer never
+hides one. A request whose `since_ms` is later than the time of every
+dropped row lost nothing and is answered.
+
+**From the first row on.** A request with no `after_seq`, or with 0, claims
+to have seen nothing: it is answered the rows the log holds, whether or not
+older rows were dropped. A reader that needs its selection whole sends
+`require_complete: true`; the request is then refused with the same `-32063`
+(`after_seq` is 0 in `data`) when rows of its selection were dropped. A
+gateway from before 0.9.23 ignores the key and keeps every row, so its
+answer is complete.
+
+**A cursor that is not of this log.** A request whose `after_seq` is greater
+than the `seq` of the newest row is refused with `-32063` and `data.kind`
+`event_log_cursor_ahead` (the same fields; both sequence numbers are 0 while
+the log holds no row). Such a cursor was kept from another log, usually that
+of a gateway process that has since stopped: read on with `after_seq` 0.
+This catches a restart only while the new log is shorter than the old
+cursor. Once the new process has logged more rows than the old cursor
+counts, the old cursor is a cursor of the new log too and is answered from
+there. To notice a restart whatever the cursor, compare `source_epoch`.
+
+**Reading usage.** A `run_completed` row's `usage` is the session's total to
+date, not the run's share (see
+[Token usage payload](/concepts/events#token-usage-payload)): read a
+session's total from its newest `run_completed` row, and do not add such
+rows up. One call's usage, with its provider and model, is on a
+`turn_completed` row. A sum over those rows needs every one of them: page
+from the first row with `require_complete: true`, keep the last `seq` as the
+cursor, and treat `-32063`, like a `stream_truncated` row of that agent, as
+rows missing from the sum.
+
 **Across a restart.** No stock gateway keeps this log durably, on
 persistent state either: after a restart the log is empty, and `seq` starts
 at 1 again. Events of before the restart cannot be read; events after it
@@ -11174,8 +11239,9 @@ process, not by `seq`.
 [Addressing a mob](#addressing-a-mob)): a request that names a mob that is
 not loaded is answered the rows kept of it and the mob stays not loaded.
 
-Invalid params are refused with JSON-RPC `-32602`; a store that fails
-answers `-32603` (`query_events failed: ...`).
+Invalid params are refused with JSON-RPC `-32602`, a `require_complete` that
+is not a boolean among them; a cursor the log cannot serve answers `-32063`;
+a store that fails answers `-32603` (`query_events failed: ...`).
 
 ---
 

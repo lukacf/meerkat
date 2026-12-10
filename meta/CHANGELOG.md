@@ -7,6 +7,118 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- The event log a gateway keeps in memory takes limits.
+  `runtime_options.event_log` with `storage = "memory"` reads `max_events`
+  and `max_bytes` (positive integers) and `unbounded` (a boolean). The
+  Python SDK declares them with
+  `event_log.memory(max_events=..., max_bytes=..., unbounded=...)`, the
+  TypeScript SDK with `eventLog.memory({ maxEvents, maxBytes, unbounded })`.
+  The log keeps its newest events within both limits and drops the oldest
+  beyond them. A limit that is not named has its default: 50,000 events,
+  and 64 MiB counted as the gateway holds an event in memory, which is
+  several times its JSON size. `unbounded` keeps every event until the
+  gateway stops and cannot be combined with a limit. A value the gateway
+  cannot honour fails initialization, and so does any of the three keys
+  with `storage = "null"`. Any other key of the object is not read, as
+  before; the storage census (`meta/status`, `storage.slots`) now names
+  such keys, and the limits in force.
+  A gateway that reads the three keys lists the feature capability
+  `event_log_retention` (`supports_event_log_retention`,
+  `supportsEventLogRetention`). An earlier gateway ignores them and keeps
+  every event, so both SDKs refuse a launch that names one of them against
+  a gateway without the capability: the start fails with
+  `CapabilityUnavailableError` once `meta/init` has settled, and the
+  gateway is stopped. See `docs/reference/configuration.mdx`.
+- `meta/query_events` refuses a cursor its log cannot serve, with the new
+  code `-32063` and `data`
+  `{kind, after_seq, earliest_retained_seq, latest_seq}`, instead of
+  answering it short. `event_log_history_trimmed`: a row the request could
+  have selected was dropped after its `after_seq`. `event_log_cursor_ahead`:
+  `after_seq` is past the newest row, so the cursor is not of this log (a
+  cursor kept from a gateway process that has since stopped). What a
+  request could have selected is judged by its mob, its `member_id` and its
+  `event_types`: the reader of one agent is not refused because another
+  agent's rows were dropped. Both SDKs raise the refusal typed:
+  `EventLogHistoryTrimmedError` and `EventLogCursorAheadError`, each an
+  `EventLogCursorRefusedError` with `after_seq`, `earliest_retained_seq`,
+  `latest_seq` and `resume_after_seq` (camel case in TypeScript, with the
+  guards `isEventLogCursorRefusedError`, `isEventLogHistoryTrimmedError`
+  and `isEventLogCursorAheadError`), and export
+  `EVENT_LOG_CURSOR_REFUSED_CODE`. See `docs/api/rpc.mdx`.
+- `meta/query_events` takes `require_complete`. A request with no
+  `after_seq`, or with 0, is answered the rows the log holds; with
+  `require_complete: true` it is refused with `-32063`
+  (`event_log_history_trimmed`, `after_seq` 0) when rows of its selection
+  were dropped, so a reader that needs its selection from the first row on
+  is told when the start is gone. `query_events(require_complete=True)` in
+  the Python SDK, `queryEvents(query, { requireComplete: true })` in the
+  TypeScript SDK. A gateway from before this release ignores the key and
+  keeps every event, so its answer is complete.
+- For Rust hosts: `MemoryEventLogStore`, the event log a gateway keeps in
+  memory, with its `EventLogRetention`; `EventLogCursorRefusal` (with
+  `EventLogCursorRefusalKind`), the error a store returns from a query to
+  have `meta/query_events` answer `-32063`, so a store of a host's own
+  that drops rows can tell its readers the same way;
+  `EventLogStore::query_with_options` with `EventQueryOptions`, a provided
+  method that carries `require_complete` to the store (the provided form
+  answers as `query` does, which is right for a store that keeps every
+  row); and `EVENT_LOG_CURSOR_REFUSED_CODE`.
+
+### Changed
+
+- A gateway's in-memory event log is bounded unless its launch says
+  otherwise. A launch with `runtime_options.event_log = {"storage":
+  "memory"}` and no further key (`event_log.memory()`,
+  `eventLog.memory()`) kept every event until the gateway stopped; it now
+  keeps the newest 50,000 events within 64 MiB. Two things change for a
+  reader of `meta/query_events` on such a gateway. A reader that pages with
+  `after_seq` and falls behind the rows kept is refused with `-32063`
+  until it reads on from the oldest row kept (`resume_after_seq`), where
+  it was answered every row before. And a request without a cursor is
+  answered the rows kept, not every row since the gateway started. The
+  Python and TypeScript SDKs of earlier releases do not know `-32063`:
+  they raise their plain `RpcError` with the `code` and the `data`, so
+  such a reader fails where it was answered before, and must catch that
+  error and read on from `data.earliest_retained_seq - 1`. To keep the
+  earlier behaviour on this release's gateway, launch with
+  `"unbounded": true` (`event_log.memory(unbounded=True)`,
+  `eventLog.memory({ unbounded: true })`). An earlier gateway keeps every
+  event without the key, and the SDKs refuse the key against it (see
+  Added).
+- `meta/query_events` refuses a request whose `after_seq` is greater than
+  the `seq` of the newest row (`-32063`, `event_log_cursor_ahead`), on a
+  bounded and on an unbounded log; it answered no row before. A reader
+  that kept a cursor across a gateway restart was answered no row until
+  the new log had grown past its cursor, and then rows of the new log as
+  if they followed the old ones. It is still answered that way once the
+  new log is longer than the old cursor: compare `source_epoch` to notice
+  a restart.
+
+### Fixed
+
+- A gateway's in-memory event log (`runtime_options.event_log` with
+  `storage = "memory"`) grew for as long as the gateway ran, and every
+  `meta/query_events` copied the whole log while holding its lock, so a
+  poll that returned no row cost time in proportion to the log, and the
+  ingestion of new events waited behind it. On a gateway with one agent
+  streaming text, 103,419 rows held about 149 MiB, each page a reader took
+  copied the whole log, and a poll that returned no row took 36 ms at
+  21,210 rows and 200 ms at 103,419 (a debug build). The log is now
+  bounded (see Changed), a query finds its first row by its sequence
+  number and copies the rows it answers and no other, and it copies them
+  after it has let go of the lock, so an append waits for no copy.
+- The gateway's in-memory event log kept a row again each time the
+  ingestion sent it again, which it does when it could not tell that an
+  append had succeeded: a reader then saw the event twice. The store now
+  keeps a row once by its id, as the store contract asks, and is run
+  against the published store conformance chapter for event logs, whose
+  first step it failed.
+- A panic while the gateway's in-memory event log held its lock made every
+  later append and every later `meta/query_events` fail. The log now keeps
+  taking rows and answering.
+
 ## [0.9.22] - 2026-12-10
 
 ### Breaking

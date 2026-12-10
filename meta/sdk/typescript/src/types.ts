@@ -2048,6 +2048,19 @@ export function eventQueryToDict(query: EventQuery): Record<string, unknown> {
   return d;
 }
 
+/** What `MobHandle.queryEvents` takes beside its query. */
+export interface QueryEventsOptions {
+  /**
+   * Refuse the query, instead of answering the rows that are left, when
+   * rows of its selection were dropped before the first row the event log
+   * still holds. It matters to a query with no `afterSeq` (or with 0), which
+   * is otherwise answered whatever the log holds: a caller that needs its
+   * selection from the first row on, to sum it for one, asks for this and
+   * gets an `EventLogHistoryTrimmedError` when the start is gone.
+   */
+  readonly requireComplete?: boolean;
+}
+
 // -- MobStructuralEvent ---------------------------------------------------
 
 /**
@@ -7155,6 +7168,30 @@ export function supportsMobAddressing(
     ? (capabilities as readonly string[])
     : (capabilities as CapabilitiesResult).featureCapabilities;
   return features.includes(MOB_ADDRESSING);
+}
+
+/**
+ * The `meta/capabilities` feature capability that says the gateway reads how
+ * much a declared event log keeps.
+ */
+export const EVENT_LOG_RETENTION = "event_log_retention" as const;
+
+/**
+ * Whether this gateway reads how much a declared event log keeps: its
+ * `featureCapabilities` name `"event_log_retention"`. Takes a
+ * {@link CapabilitiesResult} or its `featureCapabilities`. A gateway without
+ * it ignores `max_events`, `max_bytes` and `unbounded` in the event log
+ * declaration and keeps every event, and it never refuses a query's cursor.
+ * A launch that declared one of those keys checks this once `meta/init` has
+ * settled and is refused without it.
+ */
+export function supportsEventLogRetention(
+  capabilities: CapabilitiesResult | readonly string[],
+): boolean {
+  const features = Array.isArray(capabilities)
+    ? (capabilities as readonly string[])
+    : (capabilities as CapabilitiesResult).featureCapabilities;
+  return features.includes(EVENT_LOG_RETENTION);
 }
 
 /**

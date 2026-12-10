@@ -1940,8 +1940,9 @@ runtime = await (
     .persistent_state("state/meta")
     # Declare an in-memory runtime store (sessions do not survive restart).
     .runtime_store(runtime_store.memory())
-    # Declare a queryable in-process event log (it has no size limit) — or event_log.null().
-    .event_log(event_log.memory(batch_size=64))
+    # Declare a queryable in-process event log that keeps its newest events
+    # (here at most 20,000, within the default byte limit), or event_log.null().
+    .event_log(event_log.memory(batch_size=64, max_events=20_000))
     .gateway("/path/to/rpc_gateway")
     .build()
 )
@@ -1950,6 +1951,46 @@ runtime = await (
 `handle.query_events(...)` reads the declared event log. A gateway with no
 event log configured reads as an empty list through the SDK: an empty result
 does not show that no event happened.
+
+**The event log is bounded.** From 0.9.23 `event_log.memory()` declares a
+log that keeps its newest events within two limits, `max_events` and
+`max_bytes` (the gateway's defaults when not named; see
+[Configuration](/reference/configuration)); `unbounded=True` keeps every
+event until the gateway stops. Naming any of the three needs a gateway that
+lists the `event_log_retention` feature capability
+(`supports_event_log_retention`): an earlier gateway would ignore the key
+and keep every event, so the launch fails with `CapabilityUnavailableError`
+once `meta/init` has settled, and the gateway is stopped.
+
+A reader that pages with `after_seq` can fall behind the rows kept. It is
+told, never answered short:
+
+```python
+from meerkat_meta import EventLogCursorRefusedError
+
+cursor = 0
+while True:
+    try:
+        rows = await handle.query_events(after_seq=cursor, limit=500)
+    except EventLogCursorRefusedError as refused:
+        # EventLogHistoryTrimmedError: rows after the cursor were dropped.
+        # EventLogCursorAheadError: the cursor is not of this log (the
+        # gateway restarted). Either way rows are missing; read on.
+        cursor = refused.resume_after_seq
+        continue
+    if not rows:
+        break
+    cursor = rows[-1].seq
+```
+
+Both errors carry `after_seq`, `earliest_retained_seq` and `latest_seq`. A
+reader of one member (`member_id=`), of event types or of another mob is not
+refused while only other rows are dropped. A query with no `after_seq` is
+answered the rows the log holds; pass `require_complete=True` when the
+answer must hold the selection from its first row on, and it raises
+`EventLogHistoryTrimmedError` when the start is gone. The
+[RPC reference](/api/rpc#meta%2Fquery_events) has the rules, and what to
+read usage from.
 
 The resolved picture is the typed storage census: `StatusResult.storage` /
 `CapabilitiesResult.storage` parse the gateway's `storage` object into
@@ -3348,6 +3389,8 @@ from meerkat_meta import (
     # Errors
     MetaError, TransportError, RpcError,
     MobEventsStaleError, MOB_EVENTS_STALE_CURSOR_CODE,
+    EventLogCursorRefusedError, EventLogHistoryTrimmedError,
+    EventLogCursorAheadError, EVENT_LOG_CURSOR_REFUSED_CODE,
     StorageResolutionError, STORAGE_RESOLUTION_CODE,
     CompositionProvenanceError, COMPOSITION_PROVENANCE_CODE,
     NotConnectedError, CapabilityUnavailableError, ContractMismatchError,
@@ -3419,6 +3462,7 @@ from meerkat_meta import (
     MOB_STANDINGS, MOB_STANDING_REASONS, MOB_UNKNOWN_CAUSES,
     MOB_ADDRESSING, supports_mob_addressing, HOSTED_MOBS, supports_hosted_mobs,
     MOB_STANDING, supports_mob_standing,
+    EVENT_LOG_RETENTION, supports_event_log_retention,
     MobHostingRefusal, MobHostingRefusedError,
     MOB_HOSTING_REFUSAL_KINDS, MOB_HOSTING_REFUSED_CODE,
     # Work orders

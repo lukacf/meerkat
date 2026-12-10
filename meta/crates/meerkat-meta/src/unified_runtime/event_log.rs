@@ -109,6 +109,42 @@ pub struct EventQuery {
     pub mob_incarnation: Option<meerkat_core::service::MobIncarnationId>,
 }
 
+/// What a caller asks of one query beyond its [`EventQuery`], passed to
+/// [`EventLogStore::query_with_options`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EventQueryOptions {
+    /// Refuse the query, instead of answering the rows that are left, when
+    /// rows of its selection were dropped before the first row the store
+    /// still holds. It matters to a query with no `after_seq` (or with 0),
+    /// which is otherwise answered whatever the store holds: a reader that
+    /// needs its selection from the first row on (to sum it, for one) asks
+    /// for this and is told with an
+    /// [`EventLogCursorRefusal`](super::EventLogCursorRefusal) when the
+    /// start is gone. A query with a cursor of 1 or more is refused over a
+    /// dropped row with or without it. `meta/query_events` sets it from the
+    /// request's `require_complete`.
+    pub require_complete: bool,
+}
+
+impl EventQueryOptions {
+    /// No option set: the query is answered as [`EventLogStore::query`]
+    /// answers it.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            require_complete: false,
+        }
+    }
+
+    /// Set [`Self::require_complete`].
+    #[must_use]
+    pub const fn with_require_complete(mut self, require_complete: bool) -> Self {
+        self.require_complete = require_complete;
+        self
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Storage trait
 // ---------------------------------------------------------------------------
@@ -119,6 +155,13 @@ pub struct EventQuery {
 /// storage backend (BigQuery, Postgres, SQLite, in-memory, etc.).
 ///
 /// Same pattern as `Discovery`, `EdgeDiscovery`, `SessionAgentBuilder`.
+///
+/// A store that drops rows (a retention of its own) tells a reader whose
+/// cursor it can no longer serve: it returns an
+/// [`EventLogCursorRefusal`](super::EventLogCursorRefusal), boxed, from
+/// [`Self::query`] and [`Self::query_with_options`], and `meta/query_events`
+/// answers that as the typed error `-32063`. Any other error is answered as
+/// an internal error.
 pub trait EventLogStore: Send + Sync {
     /// Persist a batch of events. Called periodically by the ingestion engine.
     ///
@@ -144,6 +187,24 @@ pub trait EventLogStore: Send + Sync {
         &self,
         query: EventQuery,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<PersistedEvent>, EventLogError>> + Send + '_>>;
+
+    /// Query as [`Self::query`] does, honouring `options`. This is the call
+    /// `meta/query_events` makes.
+    ///
+    /// The provided form reads no option and answers as [`Self::query`]
+    /// does. That is the right answer of a store that keeps every row it
+    /// was given: its answer is complete, so
+    /// [`EventQueryOptions::require_complete`] has nothing to refuse. A
+    /// store that drops rows implements this and refuses a query that asks
+    /// for a complete answer once rows of its selection are gone.
+    fn query_with_options(
+        &self,
+        query: EventQuery,
+        options: EventQueryOptions,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<PersistedEvent>, EventLogError>> + Send + '_>> {
+        let _ = options;
+        self.query(query)
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -103,24 +103,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   admission failure is new. Taking the threshold off costs one more seat of
   the member: its generation advances, a run it has in flight is ended as a
   respawn ends it, and for an agent the host's configuration declares the
-  host's `customize_build` is asked for that seat.
+  host's `customize_build` is asked for that seat. The host is asked before
+  anything is retired: a host that refuses the build keeps the member on
+  its seat with the threshold, the answer says so, and the removal is owed.
+  While it is owed the member compacts every third model request, and a
+  turn on a short conversation can fail with "compaction is irreducible at
+  the configured retention".
   One case of taking the threshold off leaves a member without a seat: a
-  member the same-session step does not serve, retired to take the
-  threshold off, whose seat after the retire the host refuses to compose.
-  It holds no seat until its next delivery wakes it. For that time a
-  compaction call for the identity fails with nothing seated, a session
-  kept in a store reads archived, and a gateway restart ends the mobs the
-  session owns, as a restart between the retire and the wake of any
-  rebuild of such a member does (read from the source; not run). The
-  threshold is off, the answer is the plain failure and the gateway logs a
-  warning.
-  Not changed: a gateway that stops while the threshold is on the seat
-  leaves it there with no record, and nothing at a start takes it off; no
-  RPC method reads whether a seat carries the threshold, or how an
-  operation ended after an early answer (the gateway's log has it); and a
-  member that an earlier release left with the threshold keeps it through
-  the upgrade. The `meta/compact_member` section of the RPC reference lists
-  the answers and what clears the threshold.
+  member that is retired with no build composed for a successor (an agent
+  placed on another host, a member that holds no session, a member whose
+  session is kept in memory only, a composition whose session bridge does
+  not say whether a session outlives its member), whose seat after the
+  retire the host refuses to compose. It holds no seat until its next
+  delivery wakes it. For that time a compaction call for the identity fails
+  with nothing seated, a session kept in a store reads archived, and a
+  gateway restart ends the mobs the session owns, as a restart between the
+  retire and the wake of any rebuild of such a member does (read from the
+  source; not run). The threshold is off, the answer is the plain failure
+  and the gateway logs a warning.
+  Not changed: an owed removal is tried again only by the next
+  `meta/compact_member` for the identity, not at the member's next
+  delivery, and a gateway restart forgets that it is owed; a gateway that
+  stops while the threshold is on the seat leaves it there with no record,
+  and nothing at a start takes it off; no RPC method reads whether a seat
+  carries the threshold, or how an operation ended after an early answer
+  (the gateway's log has it); and a member that an earlier release left
+  with the threshold keeps it through the upgrade. The
+  `meta/compact_member` section of the RPC reference lists the answers and
+  what clears the threshold.
 
 ### Known issues
 

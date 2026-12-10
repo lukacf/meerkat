@@ -9935,19 +9935,21 @@ pending record the earlier call left:
   entitled to take the threshold off and could not, or a successor on the
   same session replaced its member. The later call first asks Meerkat for
   the step that seats the member without the threshold, without waking it:
-  the member's generation advances once more, a run it has in flight is
-  ended as a respawn ends it, and for an agent the host's configuration
-  declares the host's `customize_build` is asked for that seat. A member
-  the same-session step does not serve is retired by that step and seated
-  again at once without the threshold, with the build the host composed
-  for the step; its wake is tried, and a wake that fails leaves it seated.
-  When the step is refused (the host's refusal to compose that seat is one
-  such refusal, for either kind of member), the later call answers
+  for an agent the host's configuration declares the host's
+  `customize_build` is asked for that seat first, then the member's
+  generation advances once more, and a run it has in flight is ended as a
+  respawn ends it. A member the same-session step does not serve is retired
+  by that step and seated again at once without the threshold, with the
+  build the host composed for the step; its wake is tried, and a wake that
+  fails leaves it seated. When the step is refused, the later call answers
   `compact_member_busy` with why and with the words, and the record stays
-  as it was. When it succeeds, the record is gone, whatever becomes of the
-  rest of that call. Where Meerkat holds no member for the identity,
-  nothing is asked and the record goes; the rest of that call then fails
-  with nothing seated, as said below for a member without a seat.
+  as it was. The host's refusal to compose that seat is one such refusal:
+  it comes before anything is retired, so the member keeps its seat, with
+  the threshold. When the step succeeds, the record is gone, whatever
+  becomes of the rest of that call. Where Meerkat holds no member for the
+  identity, nothing is asked and the record goes; the rest of that call
+  then fails with nothing seated, as said below for a member without a
+  seat.
 - a record that is not settled: the earlier call ended with a terminal that
   is not definite. Nothing proves that its maintenance turn ended for good,
   so no call may rebuild the member, and later calls answer
@@ -9958,8 +9960,9 @@ pending record the earlier call left:
 `meta/respawn` and `meta/reset` do not touch the record. A record that owes
 the removal is still settled by the next `meta/compact_member` for the
 identity, by one more seat, also where the respawn or the reset already left
-the member without the threshold. A restart drops the record and clears only
-the busy refusal, not the threshold.
+the member without the threshold. In 0.9.23 nothing but that next call tries
+an owed removal: the member's next delivery does not, and a restart drops
+the record and clears only the busy refusal, not the threshold.
 
 On Meta 0.9.9 through 0.9.14, if the identity created mobs or delegates, use
 the creator-specific guidance below instead of the general remedies.
@@ -10081,27 +10084,29 @@ then wakes it. When it fails once that seat was asked for, the call answers
 `compact_member_rebuild_failed` at stage `floor_install` and stops: no
 maintenance turn runs and no restoring rebuild follows.
 
-From 0.9.23 the call takes the threshold off again before it answers. What
-it does depends on what Meerkat holds for the identity after the failure
-(the wake failed, the wake did not keep the session the call captured, or
-the member it woke could not be read):
+From 0.9.23 the call takes the threshold off again before it answers. When
+Meerkat holds a member for the identity after the failure (the wake failed,
+the wake did not keep the session the call captured, or the member it woke
+could not be read), the threshold comes off by the step every seat is asked
+through, in one order: the seat's build first, then Meerkat, then the seat.
 
-- the successor that Meerkat's same-session step seated with the threshold:
-  Meerkat seats the member once more on the same session, without the
+- For an agent the host's configuration declares, the host's
+  `customize_build` is asked for the seat without the threshold before
+  anything else. A build it refuses stops the removal there: nothing is
+  retired, the member keeps its seat with the threshold, and the answer
+  ends with the words (see below);
+- Meerkat seats the member once more on the same session, without the
   threshold and without waking it; the member's next delivery wakes it. The
-  member is seated twice in such a call, so its generation advances twice,
-  and for an agent the host's configuration declares the host's
-  `customize_build` is asked once more, for that seat. A run the member has
-  begun is ended, as a respawn ends it;
+  member is seated twice in such a call, so its generation advances twice.
+  A run the member has begun is ended, as a respawn ends it;
 - a member that step does not serve (the changelog's Known limitations name
-  them): the first rebuild retired it, and its wake seated it again with the
-  threshold. The member is retired once more, with no build composed for
-  the retire, so that no seat carries the threshold, and is seated again at
-  once without it, through the door its wake uses: for an agent the host's
-  configuration declares the host's `customize_build` is asked for that
-  seat, and the wake is tried again. A wake that fails again leaves the
-  member seated;
-- no member (the wake seated nothing): no seat carries the threshold.
+  them) was retired by the first rebuild and seated again by its wake, with
+  the threshold. Meerkat answers again that the step does not serve it, the
+  member is retired, so that no seat carries the threshold, and it is
+  seated again at once without it, with the build the host composed; its
+  wake is tried again, and a wake that fails again leaves the member
+  seated;
+- with no member (the wake seated nothing), no seat carries the threshold.
 
 In these cases the call keeps no pending record, so a second
 `meta/compact_member` is not refused busy. When the threshold cannot be taken
@@ -10112,12 +10117,28 @@ temporary threshold may still be on the member", and the pending record is
 kept with the removal owed: the next call for the identity takes the
 threshold off first, as described above.
 
-Two cases leave a member without a seat. A member the same-session step
-does not serve that was retired to take the threshold off, and whose seat
-after the retire cannot be made (the host refuses to compose it), holds no
-seat until its next delivery. So does the member of the last case above,
-where the wake seated nothing. The threshold is off, the answer is the plain
-failure, and the gateway logs a warning. While the member holds no seat, a
+While the removal is owed the member keeps the temporary threshold: it
+compacts every third model request, and a turn on a short conversation can
+fail with "compaction is irreducible at the configured retention" (see
+[A conversation the compaction cannot make smaller](#a-conversation-the-compaction-cannot-make-smaller)).
+In 0.9.23 only the next `meta/compact_member` for the identity tries the
+removal again: nothing tries it at the member's next delivery, and a gateway
+restart forgets that it is owed while the threshold stays on the seat. A
+`meta/compact_member` that completes clears the threshold, and for an agent
+the host's configuration declares so does `meta/respawn`.
+
+Two cases leave a member without a seat. The first is a member that is
+retired with no build composed for a successor, whichever rebuild asks: an
+agent placed on another host, a member that holds no session, a member whose
+session is kept in memory only, and a member of a composition whose session
+bridge does not say whether a session outlives its member. Its build is
+composed by the seat after the retire, so a host that refuses it then, or a
+seat Meerkat refuses, leaves the identity without a member until its next
+delivery. For every other agent the host's configuration declares the build
+is composed before the retire, and a host that refuses it costs no seat. The
+second case is the last one above, where the wake seated nothing. In both
+the threshold is off, the answer is the plain failure, and the gateway logs
+a warning. While the member holds no seat, a
 `meta/compact_member` for the identity fails with nothing seated: at its
 first rebuild (`compact_member_rebuild_failed` at `floor_install`, the plain
 failure), or before it where the identity reads no session
@@ -10126,8 +10147,9 @@ delivery has woken the member. A session kept in a store reads
 archived while its member holds no seat, and a gateway restart in that time
 ends the mobs the session owns, as a restart between the retire and the
 wake of any rebuild of such a member does (read from the source; not run).
-Send the member a message before the gateway is stopped. The same holds for
-the removal a later call finishes for such a member.
+Send the member a message before the gateway is stopped. The removal a later
+call finishes takes the same steps in the same order, so the same holds
+there.
 
 The step that seats the member with the threshold can fail itself. A step
 refused before it started (Meerkat refuses it, or the host refuses the
@@ -10145,11 +10167,14 @@ Covered by tests: on the stock bridge, the wake refused for the session
 limit, for an agent the host's configuration declares and for one created at
 run time, and the removal refused by the host and finished by a later call;
 over a scripted stand-in for Meerkat, the member the same-session step does
-not serve (seated again after the retire, left without a seat where the
-host refuses that seat, and seated again by a later call's removal), the
-wake that does not keep the session, and the three ways Meerkat can hold
-the member after a failed step. Not run on a gateway. A gateway that stops
-inside such a call still leaves the threshold, as said above.
+not serve (seated again after the retire; kept on its seat, with the removal
+owed and a delivery answered, where the host refuses the seat's build; left
+without a seat where it is retired with no build composed and the host
+refuses the seat after the retire; seated again, or kept seated by a host
+that refuses, at a later call's removal), the wake that does not keep the
+session, and the three ways Meerkat can hold the member after a failed step.
+Not run on a gateway. A gateway that stops inside such a call still leaves
+the threshold, as said above.
 
 Through 0.9.22 the threshold stayed on the member's seat and the answer did
 not say so. The member was not refused: it compacted at its next run, after

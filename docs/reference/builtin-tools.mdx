@@ -385,9 +385,17 @@ authoritative visibility state.
 
 The response contains `catalog_exact`, `accepted_names`, `noop_names`, and one
 resolution per requested name. Rejection reasons are `unknown_key`,
-`not_deferred_eligible`, `not_filterable`, or `temporarily_unavailable`.
-Already staged or visible names are successful no-ops. Accepted loads take
-effect at the next boundary, not during the current tool call.
+`not_deferred_eligible`, `not_filterable`, `temporarily_unavailable`, or
+`held_by_another_source`. Already staged or visible names are successful
+no-ops. Accepted loads take effect at the next boundary, not during the
+current tool call.
+
+`held_by_another_source` answers a name the session already holds a load of
+from another source than the one that carries the name now. A name a session
+loaded stays bound to the source it was loaded from for the session's life,
+so the name cannot be loaded in this session: do not retry it. The other
+names of the same load are judged as usual, and the run goes on. On 0.9.22
+such a load was accepted and then failed the run.
 
 A Rust host's own tool source that lists a tool as deferrable
 (`ToolCatalogEntry::session_deferred`) must put the same provenance on the

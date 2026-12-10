@@ -1289,6 +1289,13 @@ impl CompactOperation {
     /// says the threshold is off and the rebuild failed after that. An
     /// entry that is still there owes the removal where the threshold may
     /// remain, and goes otherwise ([`Self::leave_threshold`]).
+    ///
+    /// The reading errs towards the words. A step that answered a failure
+    /// although Core carried it out (the member reads seated at the next
+    /// generation, without the threshold) leaves the entry in place, and so
+    /// is answered as a threshold that may remain, with the removal owed:
+    /// the next call's removal then seats the member once more than was
+    /// needed.
     async fn failed_restore(
         &self,
         runtime: &crate::identity_first::IdentityRuntime,

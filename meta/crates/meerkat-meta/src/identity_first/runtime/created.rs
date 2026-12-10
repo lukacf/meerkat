@@ -149,9 +149,9 @@ fn log_retired_for_successor(
             step,
             "a maintenance rebuild failed after its wake's declaration seated the identity's \
              member with the compaction floor, and no same-session successor serves that \
-             member: it is retired, so that no seat carries the floor, and the identity's next \
-             wake seats it again without the floor. Until that wake a session kept in a store \
-             reads archived"
+             member: it is retired, so that no seat carries the floor, and is seated again \
+             right after without the floor. Until that seat a session kept in a store reads \
+             archived"
         ),
     }
 }
@@ -183,8 +183,8 @@ pub(super) enum SuccessorCause {
     /// declaration seated the member with the rebuild's compaction floor,
     /// for a member no one-step successor serves (the rebuild's own step
     /// answered that): the member is retired, with nothing composed and no
-    /// successor asked for, so that no seat carries the floor. The
-    /// identity's next wake seats it again.
+    /// successor asked for, so that no seat carries the floor. The caller
+    /// seats the identity again right after, without the floor.
     FloorOffUnserved,
 }
 

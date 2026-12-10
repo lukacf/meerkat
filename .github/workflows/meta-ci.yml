@@ -444,7 +444,7 @@ jobs:
           }
           need 1 "^ +PASS \\[[^]]*\\] +(\\([0-9]+/[0-9]+\\) +)?meerkat-meta::sdk_productization ${row}\$"
           need 1 '^ +Summary \[[^]]*\] 1 test run: 1 passed( \(1 slow\))?, 0 skipped$'
-          need 1 '^ *TypeScript gateway acceptance: 50 named cases passed$'
+          need 1 '^ *TypeScript gateway acceptance: 51 named cases passed$'
           need 1 '^ *SDK SUMMARY typescript parity: 8 passed, 0 failed: .+'
           need 1 '^ *SDK SUMMARY typescript productization: 12 passed, 0 failed: .+'
           need 1 '^ *SDK SUMMARY python parity: 8 passed, 0 failed: .+'

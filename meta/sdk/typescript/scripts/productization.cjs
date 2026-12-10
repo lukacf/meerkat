@@ -62,6 +62,7 @@ function runGatewayCases() {
       "tests/host-tool-call-cut-real-gateway.test.ts",
       "tests/init-protocol.test.ts",
       "tests/identities-real-gateway.test.ts",
+      "tests/mob-announcements.test.ts",
     ], {
       cwd: sdk, encoding: "utf8",
       env: { ...env, HOME: home, USERPROFILE: home, TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot },
@@ -128,6 +129,7 @@ function runGatewayCases() {
     "a disabled policy refuses every change",
     "a policy without a matching rule denies the change",
     "params the gateway cannot read are the family's refusal",
+    "announcement_sources_round_trip",
   ];
   // Match TAP results, not '# Subtest:' headings. A skipped suite, a TODO or
   // a repeated result must not produce a pass receipt, even on exit zero.
